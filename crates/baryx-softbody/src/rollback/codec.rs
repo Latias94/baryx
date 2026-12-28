@@ -138,7 +138,7 @@ impl<P: WorldPos3> Frame<P> {
         if self.local_collider_count > 0 {
             mask |= SEC_LOCAL_COLLIDERS;
         }
-        if self.wind_zone_count > 0 {
+        if self.wind_zone_count > 0 || self.wind_time != 0.0 {
             mask |= SEC_WIND_ZONES;
         }
         if self.lod_blend != 1.0
@@ -482,7 +482,7 @@ impl<P: WorldPos3> Frame<P> {
             let count = rd.next_u32() as usize;
             self.wind_time = f32::from_bits(rd.next_u32());
             require(
-                count > 0
+                (count > 0 || self.wind_time > 0.0)
                     && count <= self.max_wind_zones
                     && rd.remaining >= count * WindZone3d::WORDS_PER_ENTRY,
             )?;

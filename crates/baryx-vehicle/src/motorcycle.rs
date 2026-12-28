@@ -171,7 +171,7 @@ impl MotorcycleDesc3d {
         &self,
         context: &crate::patch::ProbeContext<'_, P>,
         frame: &mut Frame<P>,
-        supports: [Option<BodyId>; 2],
+        supports: [Option<crate::patch::Hit<P>>; 2],
     ) -> Result {
         let (world, chassis, pose, dt) = (context.world, context.chassis, context.pose, context.dt);
         let Controls::Motorcycle(input, lean) = &mut frame.controls else {
@@ -192,7 +192,14 @@ impl MotorcycleDesc3d {
         } else {
             1.
         };
-        for body in supports.into_iter().flatten() {
+        for hit in supports.into_iter().flatten() {
+            let body = hit.body;
+            if let Some((link, _)) = world.articulation_shape(hit.shape_id) {
+                let (v, w) = crate::patch::link_motion(world, link, context.com)?;
+                ground += v * weight;
+                spin += w * weight;
+                continue;
+            }
             if world.body_type(body) == Some(baryx_3d::BodyType::Static) {
                 continue;
             }

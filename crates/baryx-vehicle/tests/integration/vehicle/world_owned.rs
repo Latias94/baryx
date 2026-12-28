@@ -100,7 +100,7 @@ fn registered_road_friction_drives_grip_and_custom_combiner() {
             .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
             .unwrap();
         let mut shape = box_shape(Vec3::new(10., 0.5, 10.), 0.);
-        shape.user_data = 19;
+        shape.material_id = 19;
         shape.friction = 1.;
         w.attach_shape(road, shape).unwrap();
         let mut d = settings(mode);
@@ -131,4 +131,23 @@ fn registered_road_friction_drives_grip_and_custom_combiner() {
         c.step(&mut w, DT, Default::default()).unwrap();
         assert_eq!(c.wheel_state(&w, 0).unwrap().friction, 1.);
     }
+}
+
+#[test]
+fn box_road_material_ignores_gameplay_user_data() {
+    let mut w = world();
+    let road = w
+        .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
+        .unwrap();
+    let mut shape = box_shape(Vec3::new(10., 0.5, 10.), 0.);
+    shape.material_id = 4;
+    shape.user_data = 9999;
+    w.attach_shape(road, shape).unwrap();
+    let mut c = car(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
+        settings(WheelProbeMode::Raycast),
+    );
+    c.step(&mut w, DT, Default::default()).unwrap();
+    assert_eq!(c.wheel_state(&w, 0).unwrap().material_id, 4);
 }

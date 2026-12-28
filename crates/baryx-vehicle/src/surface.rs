@@ -6,7 +6,7 @@ use baryx_foundation::{
     math::{Vec3, max_f32, min_f64},
 };
 
-/// Tire and feedback response for a terrain cell or a shape's low 32 user-data bits.
+/// Tire and feedback response for a terrain cell or a shape's material ID.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VehicleSurface3d {
     /// Lookup key.
@@ -90,7 +90,7 @@ impl VehicleSurfaceTable3d {
 }
 
 /// Combine the tangent drag at each loaded wheel before clamping the chassis
-/// impulse. Wheel spin is damped independently in the wheel frame.
+/// impulse. Locked wheels share both resisting torque and inertia.
 pub(crate) fn resistance<P: WorldPos3>(
     desc: &VehicleDesc3d,
     frame: &mut Frame<P>,
@@ -107,18 +107,17 @@ pub(crate) fn resistance<P: WorldPos3>(
     let dt = f64::from(frame.setup.dt);
     let mut force = [0.0f64; 3];
     let mut coefficient = 0.;
-    for (d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
+    let mut resistance = [0.0; crate::desc::MAX_WHEELS];
+    for (i, (d, w)) in desc.wheels.iter().zip(&frame.wheels).enumerate() {
         if !w.grounded || w.suspension_force <= 0. {
             continue;
         }
         let s = table.lookup(w.material_id);
         let rolling = f64::from(w.suspension_force) * f64::from(s.rolling_resistance);
         let drag = f64::from(s.viscous_drag);
-        let Some(body) = w.contact_body else {
-            continue;
-        };
+
         let relative = world.try_velocity_at_point(chassis, w.contact_point)?
-            - world.try_predicted_velocity_at_point(body, w.contact_point, frame.setup.dt)?;
+            - crate::patch::support_velocity(world, w, w.contact_point, frame.setup.dt)?;
         let tangent = relative - w.contact_normal * relative.dot(w.contact_normal);
         let speed = f64::from(tangent.length());
         finite(speed.is_finite())?;
@@ -132,8 +131,26 @@ pub(crate) fn resistance<P: WorldPos3>(
         let omega = f64::from(w.angular_velocity.abs());
         if omega > 0. && (rolling > 0. || drag > 0.) {
             let radius = f64::from(d.radius);
-            let decel = (rolling + omega * radius * drag) * radius * dt / f64::from(d.inertia);
-            w.angular_velocity *= (1. - min_f64(1., decel / omega)) as f32;
+            resistance[i] = (rolling + omega * radius * drag) * radius * dt;
+        }
+    }
+    let mut inertia = [0.; crate::desc::MAX_WHEELS];
+    for (slot, wheel) in inertia.iter_mut().zip(&desc.wheels) {
+        *slot = f64::from(wheel.inertia);
+    }
+    for axle in &desc.differentials {
+        if axle.kind == crate::DifferentialKind::Locked {
+            let (l, r) = (axle.left, axle.right);
+            resistance[l] += resistance[r];
+            resistance[r] = resistance[l];
+            inertia[l] += inertia[r];
+            inertia[r] = inertia[l];
+        }
+    }
+    for (i, w) in frame.wheels[..desc.wheels.len()].iter_mut().enumerate() {
+        let omega = f64::from(w.angular_velocity.abs());
+        if omega > 0. && resistance[i] > 0. {
+            w.angular_velocity *= (1. - min_f64(1., resistance[i] / inertia[i] / omega)) as f32;
         }
     }
     if coefficient == 0. || inv == 0. {

@@ -21,7 +21,8 @@ pub struct WheelState3d<P = Vec3> {
     pub contact_point: P,
     /// Unit normal pointing away from the surface. Zero while airborne.
     pub contact_normal: Vec3,
-    /// Generational handle of the surface's owner, if grounded.
+    /// Rigid owner or articulation callback handle. Resolve a link via the world's
+    /// articulation_shape lookup on shape_id, since the callback handle identifies the tree.
     pub contact_body: Option<BodyId>,
     /// Fixture and subshape used for this contact.
     pub shape_id: Option<ShapeId>,
@@ -68,6 +69,13 @@ pub struct WheelState3d<P = Vec3> {
     pub aligning_torque: f32,
     /// Mesh pose for a wheel with its axle on mesh-local +Y, like [baryx_3d::Cylinder3d].
     pub world_wheel_transform: BodyPose3d<P>,
+}
+
+impl<P> WheelState3d<P> {
+    // The host reserves even generations for articulation callback handles.
+    pub(crate) fn on_link(&self) -> bool {
+        self.shape_id.is_some_and(|id| id.generation & 1 == 0)
+    }
 }
 
 impl<P: WorldPos3> Default for WheelState3d<P> {
@@ -390,6 +398,7 @@ pub(crate) struct FrameCodec<P> {
     gear_count: usize,
     wheel_count: usize,
     idle_rpm: f32,
+    redline_rpm: f32,
     marker: PhantomData<P>,
 }
 
@@ -401,6 +410,7 @@ impl<P: WorldPos3> FrameCodec<P> {
             gear_count: desc.transmission.forward_ratios.len(),
             wheel_count: desc.wheels.len(),
             idle_rpm: desc.engine.idle_rpm,
+            redline_rpm: desc.engine.redline_rpm,
             marker: PhantomData,
         }
     }
@@ -538,6 +548,7 @@ impl<P: WorldPos3> FrameCodec<P> {
         let mut reader = Reader(&mut words);
         let (drivetrain, shift_time, prepared_tick) = reader.header(self.gear_count)?;
         let mut frame = Frame::new(self.idle_rpm);
+        require((self.idle_rpm..=self.redline_rpm).contains(&drivetrain.engine_rpm))?;
         frame.drivetrain = drivetrain;
         frame.shift_time = shift_time;
         frame.controls = match self.controls {
@@ -578,6 +589,13 @@ impl<P: WorldPos3> FrameCodec<P> {
         frame.prepared_tick = prepared_tick;
         frame.setup = Setup::read(&mut reader)?;
         let setup = frame.setup;
+        let unit = |axis: Vec3| (axis.length_squared() - 1.).abs() <= 1e-5;
+        require(
+            (setup.previous_rpm == 0.
+                || (self.idle_rpm..=self.redline_rpm).contains(&setup.previous_rpm))
+                && (setup.roll_axis == Vec3::ZERO || unit(setup.roll_axis))
+                && (setup.cone_axis == Vec3::ZERO || unit(setup.cone_axis)),
+        )?;
         require(
             (if prepared_tick.is_some() {
                 (1e-8..=1e3).contains(&setup.dt)
@@ -615,7 +633,14 @@ impl<P: WorldPos3> FrameCodec<P> {
             .zip(&frame.corners)
         {
             *wheel = reader.wheel()?;
-            require(!wheel.grounded || (c.alignment >= 0.5 && c.reference_speed > 0.))?;
+            require(
+                !wheel.grounded
+                    || (c.alignment >= 0.5
+                        && c.reference_speed > 0.
+                        && unit(c.forward)
+                        && unit(c.right)),
+            )?;
+            require(!wheel.on_link() || c.dynamic == 0.)?;
         }
         for (ext, wheel) in frame.ext_corners[..self.wheel_count]
             .iter_mut()
@@ -651,6 +676,21 @@ fn position<P: WorldPos3>(point: P) -> [u32; 6] {
     [xl, xh, yl, yh, zl, zh]
 }
 
+// Check all principal minors in f64. Allow relative reconstruction error in
+// singular world-space tensors (e.g. locked axes), without a fixed mass floor.
+fn positive_semidefinite(m: SymMat3) -> bool {
+    let [x, y, z, a, b, c] = [m.xx, m.yy, m.zz, m.xy, m.xz, m.yz].map(f64::from);
+    let tol = 16. * f64::from(f32::EPSILON);
+    let product = x * y * z;
+    x >= 0.
+        && y >= 0.
+        && z >= 0.
+        && a * a <= x * y * (1. + tol)
+        && b * b <= x * z * (1. + tol)
+        && c * c <= y * z * (1. + tol)
+        && product + 2. * a * b * c - x * c * c - y * b * b - z * a * a >= -tol * product
+}
+
 struct Reader<I>(I);
 
 impl<I: Iterator<Item = u32>> Reader<I> {
@@ -662,7 +702,7 @@ impl<I: Iterator<Item = u32>> Reader<I> {
         Ok(Vec3::new(self.scalar()?, self.scalar()?, self.scalar()?))
     }
     fn mobility(&mut self) -> Result<Mobility> {
-        Ok(Mobility {
+        let mobility = Mobility {
             linear: self.vector()?,
             angular: SymMat3 {
                 xx: self.scalar()?,
@@ -672,15 +712,20 @@ impl<I: Iterator<Item = u32>> Reader<I> {
                 xz: self.scalar()?,
                 yz: self.scalar()?,
             },
-        })
+        };
+        let v = mobility.linear;
+        require(v.x >= 0. && v.y >= 0. && v.z >= 0. && positive_semidefinite(mobility.angular))?;
+        Ok(mobility)
     }
     fn double_word(&mut self) -> Result<u64> {
         Ok(u64::from(self.word()?) | (u64::from(self.word()?) << 32))
     }
 
     fn scalar(&mut self) -> Result<f32> {
-        let x = f32::from_bits(self.word()?);
+        let raw = self.word()?;
+        let x = f32::from_bits(raw);
         finite(x.is_finite())?;
+        require(bits(x) == raw)?;
         Ok(x)
     }
 
@@ -692,7 +737,12 @@ impl<I: Iterator<Item = u32>> Reader<I> {
         );
         let point = P::from_dvec3(p);
         finite(p.is_finite() && point.to_dvec3().is_finite())?;
-        require(point.to_dvec3() == p)?;
+        require(
+            point.to_dvec3() == p
+                && [p.x, p.y, p.z]
+                    .into_iter()
+                    .all(|x| x.to_bits() == 0 || x.abs() >= 1e-20),
+        )?;
         Ok(point)
     }
 
@@ -719,9 +769,9 @@ impl<I: Iterator<Item = u32>> Reader<I> {
 
     fn wheel<P: WorldPos3>(&mut self) -> Result<WheelState3d<P>> {
         let body = BodyId::from_raw(self.word()?, self.word()?);
-        require(body.is_null() || body.generation % 2 == 1)?;
         let contact_body = (!body.is_null()).then_some(body);
         let shape = ShapeId::from_raw(self.word()?, self.word()?);
+        require(body.is_null() || (body.generation & 1) == (shape.generation & 1))?;
         let subshape_id = self.word()?;
         let material_id = self.word()?;
         let effect_id = self.word()?;
@@ -763,6 +813,13 @@ impl<I: Iterator<Item = u32>> Reader<I> {
                 ),
             ),
         };
+        let q = wheel.world_wheel_transform.q;
+        require((q.dot(q) - 1.).abs() <= 1e-5 && q == q.canonical_hemisphere())?;
+        require(if wheel.grounded {
+            (wheel.contact_normal.length_squared() - 1.).abs() <= 1e-5
+        } else {
+            wheel.contact_normal == Vec3::ZERO
+        })?;
         require(
             wheel.suspension_length >= 0.0
                 && (0.0..=MAX_COMPRESSION).contains(&wheel.compression)

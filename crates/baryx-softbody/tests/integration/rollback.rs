@@ -372,3 +372,37 @@ fn manual_pin_mask_must_match_the_staged_frame() {
     sheet.restore_state(&valid).unwrap();
     assert_eq!(sheet.state_digest(), before);
 }
+
+#[test]
+fn cleared_wind_clock_survives_binary_replay() {
+    let mut w = World3d::new();
+    let mut a = make(Vec3::ZERO);
+    let zones = [WindZone3d::Turbulence {
+        strength: 4.,
+        frequency: 1.5,
+        speed: 2.,
+        seed: 99,
+    }];
+    a.set_wind_zones(&zones).unwrap();
+    for _ in 0..8 {
+        a.step(&mut w, DT).unwrap();
+    }
+    a.clear_wind_zones();
+    let mut bytes = Vec::new();
+    a.capture_state(&mut bytes);
+    let mut b = make(Vec3::ZERO);
+    b.restore_state(&bytes).unwrap();
+    for c in [&mut a, &mut b] {
+        c.set_wind_zones(&zones).unwrap();
+    }
+    let mut snapshot = World3dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    let mut other = World3d::new();
+    other.restore_snapshot(&snapshot).unwrap();
+    for _ in 0..20 {
+        a.step(&mut w, DT).unwrap();
+        b.step(&mut other, DT).unwrap();
+    }
+    assert_eq!(a.state_digest(), b.state_digest());
+    assert_eq!(a.particle_positions(), b.particle_positions());
+}

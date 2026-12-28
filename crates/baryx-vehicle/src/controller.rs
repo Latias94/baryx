@@ -415,7 +415,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 };
             }
         }
-        self.store_frame(world, &frame)?;
+        VehicleConstraint::<P>::edit_state(world, self.constraint_id, false)?.frame = frame;
         Ok(if changed && result == ReconcileOutcome::Skipped {
             ReconcileOutcome::SoftReconciled
         } else {
@@ -458,7 +458,8 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 P::from_dvec3(baryx_3d::DVec3::new(p.x - d.x, p.y - d.y, p.z - d.z));
             finite(wheel.world_wheel_transform.p.to_dvec3().is_finite())?;
         }
-        self.store_frame(world, &frame)
+        VehicleConstraint::<P>::edit_state(world, self.constraint_id, false)?.frame = frame;
+        Ok(())
     }
 
     /// Publishes queries, probes the wheels, and queues equal-and-opposite
@@ -846,9 +847,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     let force_point = d
                         .force_point
                         .map_or(w.contact_point, |p| pose.p.add_f32(pose.q.rotate(p)));
-                    let contact_body = w.contact_body.ok_or(PhysicsError::InvalidHandle)?;
-                    let ground_v =
-                        world.try_predicted_velocity_at_point(contact_body, w.contact_point, dt)?;
+                    let ground_v = patch::support_velocity(world, w, w.contact_point, dt)?;
                     let v = world.try_velocity_at_point(self.chassis, force_point)? - ground_v;
                     patch_vels[i] = Vec2::new(v.dot(c.forward), v.dot(c.right));
                     c.update_speed(d, w.angular_velocity, patch_vels[i])?;
@@ -878,12 +877,26 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
 
             frame.prepared_tick = Some(tick);
             validate_frame_finiteness(&frame, n, dt)?;
-            commit_prepared(world, self.constraint_id, self.chassis, &frame, n, wake)?;
+            commit_prepared(
+                world,
+                self.constraint_id,
+                self.chassis,
+                &mut frame,
+                desc,
+                wake,
+            )?;
 
-            // The post hook observes the current world, including the solver's final frame.
+            // A parked island skips the solver. Keep the fresh probes for a possible post-step wake.
+            let parked = world.is_body_awake(self.chassis) == Some(false);
             let final_pose = if let Some(scheduler) = scheduler {
                 world.step_with_scheduler(dt, scheduler)?;
-                refresh_meshes(world, self.constraint_id, self.chassis, desc, &mut frame)?
+                if parked && world.is_body_awake(self.chassis) == Some(false) {
+                    world
+                        .body_transform(self.chassis)
+                        .ok_or(PhysicsError::InvalidHandle)?
+                } else {
+                    refresh_meshes(world, self.constraint_id, self.chassis, desc, &mut frame)?
+                }
             } else {
                 pose
             };
@@ -921,6 +934,9 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             };
             post_wrenches.validate()?;
             if post_wrenches.is_nonzero() && world.is_body_awake(self.chassis) == Some(false) {
+                // Publish the probes without applying a second set of link loads on a sleep transition.
+                wake_supports(world, &frame, n)?;
+                store_constraint_frame(world, self.constraint_id, &frame)?;
                 world.wake_body(self.chassis)?;
             }
             post_wrenches.apply(world, self.chassis)?;
@@ -1087,7 +1103,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                         &mut contacts.sweep,
                     )?;
                 }
-                bike.balance(&context, frame, bike_hits.map(|hit| hit.map(|h| h.body)))?;
+                bike.balance(&context, frame, bike_hits)?;
             }
             for (i, (&d, probe)) in desc.wheels.iter().zip(&contacts.probes).enumerate() {
                 context.wheel_index = i;
@@ -1180,7 +1196,14 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 probe_and_validate(&query, &mut frame, &mut self.contacts)?
             };
             assists.apply(world, self.chassis)?;
-            commit_prepared(world, self.constraint_id, self.chassis, &frame, n, wake)?;
+            commit_prepared(
+                world,
+                self.constraint_id,
+                self.chassis,
+                &mut frame,
+                desc,
+                wake,
+            )?;
             if let Some(scheduler) = scheduler {
                 world.step_with_scheduler(dt, scheduler)?;
                 refresh_meshes(world, self.constraint_id, self.chassis, desc, &mut frame)?;
@@ -1198,6 +1221,7 @@ fn contact_requires_wake<P: WorldPos3>(
     corner: &crate::state::Corner,
 ) -> bool {
     wheel.contact_body != previous.contact_body
+        || (wheel.on_link() && wheel.shape_id != previous.shape_id)
         || corner.prescribed != Vec3::ZERO
         || abs_f32(previous.compression - wheel.compression) > 0.001
         || (corner.dynamic > 0.
@@ -1213,10 +1237,11 @@ fn commit_prepared<P: WorldPos3 + 'static>(
     world: &mut World3dCore<P>,
     id: baryx_3d::UserConstraintId,
     chassis: BodyId,
-    frame: &Frame<P>,
-    n: usize,
+    frame: &mut Frame<P>,
+    desc: &VehicleDesc3d,
     wake: bool,
 ) -> Result {
+    let n = desc.wheels.len();
     // Keep duplicate-tick protection in rollback state without waking a parked island.
     if !wake && world.is_body_awake(chassis) == Some(false) {
         let parked = &mut VehicleConstraint::<P>::edit_state(world, id, false)?.frame;
@@ -1224,7 +1249,22 @@ fn commit_prepared<P: WorldPos3 + 'static>(
         parked.setup.dt = frame.setup.dt;
         return Ok(());
     }
+    if frame.wheels[..n].iter().any(WheelState3d::on_link) {
+        let drive = load_constraint_drive(world, id)?;
+        crate::constraint::solve_link_contacts(world, chassis, desc, frame, drive)?;
+        validate_frame_finiteness(frame, n, frame.setup.dt)?;
+    }
+    wake_supports(world, frame, n)?;
+    store_constraint_frame(world, id, frame)
+}
+
+fn wake_supports<P: WorldPos3>(world: &mut World3dCore<P>, frame: &Frame<P>, n: usize) -> Result {
     for (c, w) in frame.corners[..n].iter().zip(&frame.wheels) {
+        if let Some((link, _)) = w.shape_id.and_then(|sid| world.articulation_shape(sid))
+            && world.is_articulation_sleeping(link.articulation()) == Some(true)
+        {
+            world.wake_articulation(link.articulation())?;
+        }
         if c.dynamic > 0.
             && let Some(support) = w.contact_body
             && world.is_body_awake(support) == Some(false)
@@ -1232,7 +1272,7 @@ fn commit_prepared<P: WorldPos3 + 'static>(
             world.wake_body(support)?;
         }
     }
-    store_constraint_frame(world, id, frame)
+    Ok(())
 }
 
 fn refresh_meshes<P: WorldPos3 + 'static>(
@@ -1249,9 +1289,9 @@ fn refresh_meshes<P: WorldPos3 + 'static>(
     for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
         w.world_wheel_transform = patch::mesh_pose(pose, d, w)?;
     }
-    if world.is_body_awake(chassis) == Some(true) {
-        store_constraint_frame(world, id, frame)?;
-    }
+    VehicleConstraint::<P>::edit_state(world, id, false)?
+        .frame
+        .clone_from(frame);
     Ok(pose)
 }
 
@@ -1567,14 +1607,14 @@ fn has_damped_support<P: WorldPos3>(
     let dt = frame.setup.dt;
     for (i, d) in desc.wheels.iter().enumerate() {
         let w = frame.wheels[i];
-        let Some(body) = w.contact_body else {
+        if !w.grounded {
             continue;
-        };
+        }
         let point = d
             .force_point
             .map_or(w.contact_point, |p| pose.p.add_f32(pose.q.rotate(p)));
         let v = world.try_velocity_at_point(chassis, point)?
-            - world.try_predicted_velocity_at_point(body, w.contact_point, dt)?;
+            - patch::support_velocity(world, &w, w.contact_point, dt)?;
         let speed = v.dot(w.contact_normal);
         let c = frame.corners[i];
         let damper = if speed < 0. { c.bump } else { c.rebound };

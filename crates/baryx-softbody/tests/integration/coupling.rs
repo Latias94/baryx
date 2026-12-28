@@ -237,3 +237,258 @@ fn rotating_kinematic_bar_is_included_in_coupling_reach() {
     s.step(&mut w, DT).unwrap();
     assert!(s.particle_positions()[0].y > 0.2);
 }
+
+#[test]
+fn quarter_gravity_hair_floats_in_zero_g_area() {
+    let mut w = World3d::new();
+    w.set_gravity(-Vec3::Y * 9.81).unwrap();
+    let mut strand = HairStrandDesc3d::new(vec![Vec3::ZERO, Vec3::X * 0.1, Vec3::X * 0.2], 1.);
+    strand.pin_root = false;
+    strand.material.gravity_factor = StrandGradient3d::constant(0.25);
+    strand.material.gravity_preload_factor = 0.;
+    let asset = SoftBodyAsset3d::hair_strands(&[strand]).unwrap();
+    let mut c = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            damping: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut areas = PhysicsAreaSystem3d::new();
+    areas
+        .add_area(PhysicsAreaDesc3d {
+            gravity: AreaGravityMode3d::Override(Vec3::ZERO),
+            ..Default::default()
+        })
+        .unwrap();
+    c.apply_area_fields(&w.sync_queries().unwrap(), &areas, DT)
+        .unwrap();
+    c.step(&mut w, DT).unwrap();
+    assert!(
+        c.particle_velocity(1).unwrap().y.abs() < 0.001,
+        "{:?}",
+        c.particle_velocity(1)
+    );
+}
+
+#[test]
+fn area_force_is_shared_by_a_hundred_cloth_particles() {
+    let mut w = World3d::new();
+    let mut areas = PhysicsAreaSystem3d::new();
+    areas
+        .add_area(PhysicsAreaDesc3d {
+            linear_force: Vec3::X * 10.,
+            ..Default::default()
+        })
+        .unwrap();
+    let asset =
+        SoftBodyAsset3d::cloth_grid_with_options(10, 10, 0.05, 2., 0., 0., 0., Some(&[])).unwrap();
+    let mut c = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        c.apply_area_fields(&w.sync_queries().unwrap(), &areas, DT)
+            .unwrap(),
+        100
+    );
+    for i in 0..100 {
+        assert!((c.particle_velocity(i).unwrap().x / DT - 10. / 200.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn tick_zero_buoyancy_uses_host_gravity() {
+    for g in [-2., 0., 2.] {
+        let mut w = World3d::new();
+        w.set_gravity(Vec3::Y * g).unwrap();
+        let mut c = point(Vec3::ZERO);
+        let surface = BuoyancySurface3d::try_new(Vec3::Y, Vec3::Y, 1000.).unwrap();
+        c.apply_buoyancy(&w.sync_queries().unwrap(), &surface, DT)
+            .unwrap();
+        let expected = -g * DT * 4. * std::f32::consts::PI / 3.;
+        assert!((c.particle_velocity(0).unwrap().y - expected).abs() < 1e-5);
+    }
+}
+
+fn face_impact(blade: bool) -> (f32, f32) {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let asset =
+        SoftBodyAsset3d::cloth_grid_with_options(3, 3, 1., 10., 0., 0., 0., Some(&[])).unwrap();
+    let mut c = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(-Vec3::X + Vec3::Y, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            collision_margin: 0.,
+            rigid_sweep_speed: 200.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (p, v, shape) = if blade {
+        (
+            Vec3::new(0.25, 0.5, 0.3),
+            3.,
+            Shape3d::Box(Box3d::try_new(Vec3::new(0.15, 0.15, 0.04)).unwrap()),
+        )
+    } else {
+        (
+            Vec3::new(0.006, 0.004, -0.12),
+            120.,
+            Shape3d::Sphere(Sphere3d::try_new(0.08).unwrap()),
+        )
+    };
+    let mut b = BodyDesc3d::dynamic_at(p);
+    b.linear_velocity = Vec3::Z * v;
+    let id = w.create_body(b).unwrap();
+    let mut desc = ShapeDesc3d::new(shape);
+    desc.density = 10.;
+    if blade {
+        desc.local_transform.p = -Vec3::Z * 0.32;
+    }
+    w.attach_shape(id, desc).unwrap();
+    c.step(&mut w, DT).unwrap();
+    let z = w.body_transform(id).unwrap().p.z - if blade { 0.32 } else { 0. };
+    (z, w.body_velocity(id).unwrap().0.z)
+}
+
+#[test]
+fn valence_six_vertex_stops_sphere_without_repeated_pullback() {
+    let (z, v) = face_impact(false);
+    assert!(
+        v.abs() < 2. && (-0.16..=-0.07).contains(&z),
+        "z={z}, speed={v}"
+    );
+}
+
+#[test]
+fn initially_overlapping_offset_blade_separates_on_shape_side() {
+    let (z, v) = face_impact(true);
+    assert!(z < -0.025 && v < 2., "z={z}, speed={v}");
+}
+
+#[test]
+fn falling_cloth_exchanges_link_impulse_and_replays_exactly() {
+    use baryx_core::RollbackParticipant;
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(20., Vec3::ZERO, Vec3::splat(10.))),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    let id = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    w.attach_articulation_shape(
+        link,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(2., 0.1, 2.)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let asset =
+        SoftBodyAsset3d::cloth_grid_with_options(3, 3, 0.1, 1., 0., 0., 0., Some(&[])).unwrap();
+    let mut c = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(
+            Vec3::new(-0.1, 0.145, 0.1),
+            Quat::from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_2),
+        ),
+        Default::default(),
+    )
+    .unwrap();
+    for i in 0..9 {
+        c.apply_particle_impulse(i, -Vec3::Y * 4.).unwrap();
+    }
+    let mut snapshot = World3dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    let mut bytes = Vec::new();
+    c.capture_state(&mut bytes);
+    let run = |w: &mut World3d, c: &mut SoftBodyController3d| {
+        let mut contacts = 0;
+        for _ in 0..5 {
+            c.step(w, DT).unwrap();
+            contacts += c.manifold().len();
+            let top = w.articulation_link_pose(link).unwrap().p.y + 0.1;
+            assert!(c.particle_positions().iter().all(|p| p.y >= top - 0.005));
+        }
+        assert!(contacts > 0);
+        assert!(w.articulation_link_velocity(link).unwrap().linear.y < -0.1);
+        (
+            c.state_digest(),
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+        )
+    };
+    let expected = run(&mut w, &mut c);
+    w.restore_snapshot(&snapshot).unwrap();
+    c.restore_state(&bytes).unwrap();
+    assert_eq!(expected, run(&mut w, &mut c));
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn moving_face_hits_stationary_link_between_vertices_at_large_origin() {
+    let origin = DVec3::new(50_000.111, -50_000.225, 50_000.321);
+    let mut w = World3dF64::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(2., Vec3::ZERO, Vec3::ONE)),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    let id = w.create_articulation_at(tree.clone(), origin).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    w.attach_articulation_shape(
+        link,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap())),
+    )
+    .unwrap();
+    let mut saved = tree;
+    w.save_articulation_state(id, &mut saved).unwrap();
+    w.restore_articulation_state(id, &saved, true, 1.).unwrap();
+    assert_eq!(w.is_articulation_sleeping(id), Some(true));
+    let a = SoftBodyAsset3d::try_new(
+        vec![-Vec3::X - Vec3::Y, Vec3::X - Vec3::Y, Vec3::Y],
+        vec![1.; 3],
+        vec![0.01; 3],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap()
+    .with_faces(vec![[0, 1, 2]])
+    .unwrap();
+    let mut c = SoftBodyController3d::new(
+        a,
+        BodyPose3d::new(origin.offset(-Vec3::Z * 0.1), Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            aerodynamic_drag: 0.,
+            aerodynamic_lift: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..3 {
+        c.apply_particle_impulse(i, Vec3::Z * 30.).unwrap();
+    }
+    c.step(&mut w, DT).unwrap();
+    assert!(!c.manifold().is_empty());
+    assert_eq!(w.is_articulation_sleeping(id), Some(false));
+    let v = w.articulation_link_velocity(link).unwrap().linear.z;
+    assert!(v > 0.);
+    let momentum: f32 = c.particle_velocities().iter().map(|v| v.z).sum();
+    assert!(
+        (momentum + 2. * v - 90.).abs() < 1e-3,
+        "momentum={momentum} v={v} hits={:?}",
+        c.manifold().particle_contacts()
+    );
+}

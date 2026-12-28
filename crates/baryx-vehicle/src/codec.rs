@@ -494,3 +494,70 @@ fn precision_tags_and_legacy_world_context_are_checked_independently() {
     check::<Vec3, baryx_3d::DVec3>();
     check::<baryx_3d::DVec3, Vec3>();
 }
+
+#[test]
+fn veh3_rejects_nonphysical_and_noncanonical_frame_words() {
+    let body = BodyId::from_raw(0, 1);
+    let desc = VehicleDesc3d::new(alloc::vec![WheelDesc3d::new(Vec3::ZERO)]);
+    let (binding, drive) = Binding::new(1, body, Kind::Car, desc).unwrap();
+    let mut frame = crate::state::Frame::<Vec3>::new(binding.desc.engine.idle_rpm);
+    frame.wheels[0].grounded = true;
+    frame.wheels[0].contact_body = Some(BodyId::from_raw(1, 1));
+    frame.wheels[0].shape_id = Some(baryx_3d::ShapeId::from_raw(0, 1));
+    frame.wheels[0].contact_normal = Vec3::Y;
+    frame.corners[0].alignment = 1.;
+    frame.corners[0].reference_speed = 1.;
+    frame.corners[0].forward = Vec3::Z;
+    frame.corners[0].right = Vec3::X;
+    let mut block = binding.block(frame, drive);
+    let codec = VehicleCodec3d::<Vec3>::default();
+    let encode = |c: &VehicleConstraint<Vec3>| {
+        let mut out = Vec::new();
+        assert!(codec.encode_payload(c, &mut out).unwrap());
+        out
+    };
+    let valid = encode(&block);
+    let decoded = VehicleCodec3d::<Vec3>::decode(&valid).unwrap();
+    assert_eq!(encode(&decoded), valid);
+    let original = block.frame.clone();
+    for i in 0..10 {
+        block.frame.clone_from(&original);
+        let f = &mut block.frame;
+        match i {
+            0 => f.setup.chassis.linear.x = -1.,
+            1 => f.setup.chassis.angular.xx = -1.,
+            2 => f.corners[0].ground.angular.xy = 1.,
+            3 => f.wheels[0].contact_normal = Vec3::Y * 2.,
+            4 => f.wheels[0].world_wheel_transform.q.w = 0.,
+            5 => f.drivetrain.engine_rpm = 1e9,
+            6 => f.setup.previous_rpm = 1e9,
+            7 => f.setup.roll_axis = Vec3::X * 2.,
+            8 => f.corners[0].right = Vec3::X * 2.,
+            _ => {
+                f.setup.chassis.angular = baryx_3d::SymMat3 {
+                    xx: 1.,
+                    yy: 1.,
+                    zz: 1.,
+                    xy: -0.9,
+                    xz: -0.9,
+                    yz: -0.9,
+                }
+            }
+        }
+        assert_eq!(
+            codec.validate_payload(&encode(&block)),
+            Err(PhysicsError::InvalidParameter),
+            "case {i}"
+        );
+    }
+    for raw in [1u32, (-0.0f32).to_bits()] {
+        let mut bad = valid.clone();
+        // Skip the extension words and mutate the mesh quaternion's x component.
+        let offset = bad.len() - 4 * (7 + 4);
+        bad[offset..offset + 4].copy_from_slice(&raw.to_le_bytes());
+        assert_eq!(
+            codec.validate_payload(&bad),
+            Err(PhysicsError::InvalidParameter)
+        );
+    }
+}

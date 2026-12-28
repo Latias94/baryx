@@ -26,6 +26,10 @@ fn all_particle_fields_wake_and_reuse_storage() {
         let surface = BuoyancySurface3d::try_new(Vec3::Y, Vec3::Y, 1000.).unwrap();
         let blast = ExplosionDesc3d::new(-Vec3::X, 2., 0., 10.);
         [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| {
+            // Let the area accelerate a gravity-responsive particle in a weightless world.
+            if axis == Vec3::Z {
+                world.set_gravity(Vec3::ZERO).unwrap();
+            }
             let asset = SoftBodyAsset3d::try_new(
                 vec![Vec3::ZERO, Vec3::X * 0.4],
                 vec![1., 0.],
@@ -40,7 +44,7 @@ fn all_particle_fields_wake_and_reuse_storage() {
                 BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
                 SoftBodyConfig3d {
                     allow_sleeping: true,
-                    gravity_scale: 0.,
+                    gravity_scale: if axis == Vec3::Z { 1. } else { 0. },
                     sleep_time_threshold: 0.05,
                     ..Default::default()
                 },
@@ -56,7 +60,7 @@ fn all_particle_fields_wake_and_reuse_storage() {
                 if axis == Vec3::X {
                     s.apply_explosion(&query, &blast)
                 } else if axis == Vec3::Y {
-                    s.apply_buoyancy(&surface, DT)
+                    s.apply_buoyancy(&query, &surface, DT)
                 } else {
                     s.apply_area_fields(&query, &fields, DT)
                 }

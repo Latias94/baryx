@@ -1,6 +1,6 @@
 use baryx_3d::{
-    BodyId, BodyPose3d, BodyType, Quat, QueryFilter3d, Shape3d, ShapeCastScratch3d,
-    ShapeCastStatus, ShapeId, Transform3, Vec3, World3dCore, WorldPos3, WorldRayHit3d,
+    Aabb3, BodyId, BodyPose3d, BodyType, DVec3, Quat, QueryFilter3d, QueryTarget3d, Shape3d,
+    ShapeCastScratch3d, ShapeCastStatus, ShapeId, Transform3, Vec3, World3dCore, WorldPos3,
     geom::{PointProjection3d, project_point_3d},
 };
 use baryx_foundation::math::{
@@ -47,12 +47,111 @@ pub(crate) struct ProbeContext<'a, P: WorldPos3> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Hit<P> {
-    shape_id: ShapeId,
+    pub shape_id: ShapeId,
     subshape_id: u32,
     point: P,
     normal: Vec3,
     pub body: BodyId,
     length: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ProbeRay<P> {
+    t: f64,
+    body_id: BodyId,
+    shape_id: ShapeId,
+    subshape_id: u32,
+    point: P,
+    normal: Vec3,
+}
+
+// Keep the filtered rigid collector for backfaces, rejected walls and terrain IDs.
+// Mixed queries break exact ties in favor of rigid bodies.
+fn probe_ray<P: WorldPos3>(
+    world: &World3dCore<P>,
+    origin: DVec3,
+    dir: Vec3,
+    limit: f64,
+    filter: QueryFilter3d,
+    mut accept: impl FnMut(&ProbeRay<P>) -> bool,
+) -> Result<Option<ProbeRay<P>>> {
+    let convert = |h: &baryx_3d::WorldRayHit3d<P>| ProbeRay {
+        t: h.t,
+        body_id: h.body_id,
+        shape_id: h.shape_id,
+        subshape_id: h.subshape_id,
+        point: h.point,
+        normal: h.normal,
+    };
+    let mut best = world
+        .cast_ray_f64_with_collector(origin, dir, limit, filter, |h| accept(&convert(h)))?
+        .as_ref()
+        .map(convert);
+    // The nearest unfiltered hit can be a rejected curb above a valid link. Keep the
+    // same predicate and retain the triangle ID for every candidate on the segment.
+    let mut owner = best.map(|h| QueryTarget3d::RigidBody(h.body_id));
+    let local_origin = P::from_dvec3(origin);
+    let ray = baryx_3d::Ray3d {
+        origin: origin.sub_to_f32(local_origin.to_dvec3()),
+        dir,
+        max_t: limit as f32,
+    };
+    let end = dir * ray.max_t;
+    let bounds = Aabb3::new(end.min(Vec3::ZERO), end.max(Vec3::ZERO));
+    let options = baryx_3d::RayCastOptions3d {
+        back_face_mode: filter.back_face_mode,
+        treat_convex_as_solid: filter.treat_convex_as_solid,
+    };
+    world.visit_articulation_shapes_in_aabb(
+        local_origin,
+        Aabb3::from_f64_offset(bounds, origin),
+        filter,
+        |link, sid, desc, tf| {
+            let Some(h) = baryx_geom3d::raycast_shape_3d_with_options(
+                &desc.shape,
+                tf,
+                ray,
+                options,
+                world.config().simd_mode,
+            ) else {
+                return;
+            };
+            let target = QueryTarget3d::ArticulationLink(link);
+            let t = f64::from(h.t);
+            if let (Some(old), Some(old_owner)) = (best, owner)
+                && (old.t, old_owner, old.shape_id, old.subshape_id)
+                    <= (t, target, sid, h.subshape_id)
+            {
+                return;
+            }
+            let Some(body_id) = world.shape_owner(sid) else {
+                return;
+            };
+            let sample = ProbeRay {
+                t,
+                body_id,
+                shape_id: sid,
+                subshape_id: h.subshape_id,
+                point: P::from_dvec3(origin + dir.to_dvec3() * t),
+                normal: h.normal,
+            };
+            if accept(&sample) {
+                best = Some(sample);
+                owner = Some(target);
+            }
+        },
+    )?;
+    Ok(best)
+}
+
+struct ProbeCast<P> {
+    target: QueryTarget3d,
+    shape: ShapeId,
+    subshape: u32,
+    fraction: f64,
+    witness_target: P,
+    contact_normal: Vec3,
+    surface_normal: Vec3,
 }
 
 // Support of a smaller cylindrical core dilated by the shoulder radius.
@@ -118,27 +217,88 @@ impl Probe {
         let droop = wheel.suspension.max_length + offset;
         if let Some(shape) = &self.shape {
             let pose = BodyPose3d::new(mount.p, mount.q * axle_orientation());
-            let Some(hit) = query.cast_shape_with_scratch(
-                shape,
-                pose,
-                -up * droop,
-                filter,
-                scratch,
-                |hit| {
+            let mut best = query
+                .cast_shape_with_scratch(shape, pose, -up * droop, filter, scratch, |hit| {
                     matches!(
                         hit.status,
                         ShapeCastStatus::Hit | ShapeCastStatus::InitialOverlap
                     ) && support_normal(hit.contact_normal)
+                })?
+                .map(|h| ProbeCast {
+                    target: QueryTarget3d::RigidBody(h.body),
+                    shape: h.shape,
+                    subshape: h.subshape,
+                    fraction: h.precise_fraction,
+                    witness_target: h.witness_target,
+                    contact_normal: h.contact_normal,
+                    surface_normal: h.surface_normal,
+                });
+            // Unified closest-only sweeps cannot reject vertical walls or retain per-triangle IDs.
+            // Visit link leaves in the swept bounds and compare accepted witnesses without a spill buffer.
+            let start = Transform3 {
+                p: Vec3::ZERO,
+                q: pose.q.normalize(),
+            };
+            let delta = -up * droop;
+            let bounds = shape.compute_aabb(start);
+            let origin = pose.p.to_dvec3();
+            let area = pose
+                .p
+                .conservative_world_aabb(bounds)
+                .union(Aabb3::from_f64_offset(bounds, origin.offset(delta)));
+            query.visit_articulation_shapes_in_aabb(
+                pose.p,
+                area,
+                filter,
+                |link, sid, desc, tf| {
+                    let target = QueryTarget3d::ArticulationLink(link);
+                    let Ok(link_pose) = query.articulation_link_pose(link) else {
+                        return;
+                    };
+                    let relative = (link_pose.p.to_dvec3() - origin)
+                        .offset(link_pose.q.rotate(desc.local_transform.p));
+                    baryx_geom3d::visit_wide_cast_hits_3d(
+                        shape,
+                        start,
+                        delta,
+                        Vec3::ZERO,
+                        &desc.shape,
+                        relative,
+                        tf.q,
+                        query.config().simd_mode,
+                        |h| {
+                            if matches!(
+                                h.status,
+                                ShapeCastStatus::Hit | ShapeCastStatus::InitialOverlap
+                            ) && support_normal(h.contact_normal)
+                                && best.as_ref().is_none_or(|old| {
+                                    (h.precise_fraction, target, sid, h.subshape)
+                                        < (old.fraction, old.target, old.shape, old.subshape)
+                                })
+                            {
+                                best = Some(ProbeCast {
+                                    target,
+                                    shape: sid,
+                                    subshape: h.subshape,
+                                    fraction: h.precise_fraction,
+                                    witness_target: P::from_dvec3(origin + h.precise_witnesses[1]),
+                                    contact_normal: h.contact_normal,
+                                    surface_normal: h.surface_normal,
+                                });
+                            }
+                        },
+                    );
                 },
-            )?
-            else {
+            )?;
+            let Some(hit) = best else {
                 // A parallel barrel can make the convex cast degenerate.
                 // Confirm the projected median on the same supporting fixture.
                 let Shape3d::Cylinder(cylinder) = shape else {
                     return Ok(None);
                 };
                 let axle = mount.q.rotate(Vec3::X);
-                let Some(ray) = query.cast_ray_f64_with_collector(
+                let Some(ray) = probe_ray(
+                    query,
                     mount.p.to_dvec3(),
                     -up,
                     f64::from(droop + cylinder.radius * 2.),
@@ -154,7 +314,8 @@ impl Probe {
                     return Ok(None);
                 }
                 let center = mount.p.to_dvec3().offset(-up * length);
-                let Some(surface) = query.cast_ray_f64_with_collector(
+                let Some(surface) = probe_ray(
+                    query,
                     center,
                     -n,
                     f64::from(cylinder.radius + TREAD_PLANE_TOLERANCE),
@@ -215,35 +376,38 @@ impl Probe {
                     0.02,
                 );
                 let origin = center.to_dvec3().offset(normal * tolerance);
-                query
-                    .cast_ray_f64_with_collector(
-                        origin,
-                        -normal,
-                        f64::from(2.0 * tolerance),
-                        filter,
-                        |surface| {
-                            surface.shape_id == hit.shape
-                                && surface.t > 0.0
-                                && surface.normal.dot(normal) >= 0.99999
-                        },
-                    )?
-                    .map_or((hit.witness_target, hit.subshape), |surface| {
-                        (surface.point, surface.subshape_id)
-                    })
+                probe_ray(
+                    query,
+                    origin,
+                    -normal,
+                    f64::from(2.0 * tolerance),
+                    filter,
+                    |surface| {
+                        surface.shape_id == hit.shape
+                            && surface.t > 0.0
+                            && surface.normal.dot(normal) >= 0.99999
+                    },
+                )?
+                .map_or((hit.witness_target, hit.subshape), |surface| {
+                    (surface.point, surface.subshape_id)
+                })
             } else {
                 (hit.witness_target, hit.subshape)
             };
             Ok(Some(Hit {
                 point,
                 normal,
-                body: hit.body,
+                body: query
+                    .shape_owner(hit.shape)
+                    .ok_or(baryx_3d::PhysicsError::InvalidHandle)?,
                 shape_id: hit.shape,
                 subshape_id,
                 length: length - offset,
             }))
         } else {
             let max_t = droop + wheel.radius + wheel.probe_clearance;
-            let hit = query.cast_ray_f64_with_collector(
+            let hit = probe_ray(
+                query,
                 mount.p.to_dvec3().offset(up * wheel.probe_clearance),
                 -up,
                 f64::from(max_t),
@@ -390,6 +554,7 @@ impl Probe {
             .map_or(
                 world
                     .shape(hit.shape_id)
+                    .or_else(|| world.articulation_shape(hit.shape_id).map(|(_, desc)| desc))
                     .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
                     .friction,
                 |m| m.friction,
@@ -469,7 +634,10 @@ impl Probe {
             ..Default::default()
         };
         let mut ext = CornerExt::default();
-        let ground_v = world.try_predicted_velocity_at_point(hit.body, hit.point, context.dt)?;
+        let ground_v = support_velocity(world, wheel, hit.point, context.dt)?;
+        if wheel.on_link() {
+            c.prescribed = ground_v;
+        }
         let v = world.try_velocity_at_point(context.chassis, force_point)? - ground_v;
         match world.body_type(hit.body) {
             Some(BodyType::Dynamic) => {
@@ -530,12 +698,46 @@ impl Corner {
     }
 }
 
+pub(crate) fn link_motion<P: WorldPos3>(
+    world: &World3dCore<P>,
+    link: baryx_3d::ArticulationLinkId,
+    point: P,
+) -> Result<(Vec3, Vec3)> {
+    let pose = world.articulation_link_pose(link)?;
+    let v = world.articulation_link_velocity(link)?;
+    Ok((
+        v.linear + v.angular.cross(point.sub_to_f32(pose.p)),
+        v.angular,
+    ))
+}
+
+pub(crate) fn support_velocity<P: WorldPos3>(
+    world: &World3dCore<P>,
+    w: &WheelState3d<P>,
+    point: P,
+    dt: f32,
+) -> Result<Vec3> {
+    if let Some((link, _)) = w.shape_id.and_then(|sid| world.articulation_shape(sid)) {
+        Ok(link_motion(world, link, point)?.0)
+    } else {
+        world.try_predicted_velocity_at_point(
+            w.contact_body
+                .ok_or(baryx_3d::PhysicsError::InvalidHandle)?,
+            point,
+            dt,
+        )
+    }
+}
+
 pub(crate) fn shape_material<P: WorldPos3>(
     world: &World3dCore<P>,
     id: ShapeId,
     subshape: u32,
 ) -> u32 {
-    let Some(desc) = world.shape(id) else {
+    let Some(desc) = world
+        .shape(id)
+        .or_else(|| world.articulation_shape(id).map(|(_, shape)| shape))
+    else {
         return 0;
     };
     match desc.shape.baked() {
@@ -550,26 +752,33 @@ pub(crate) fn shape_material<P: WorldPos3>(
             if mat != 0 {
                 u32::from(mat)
             } else {
-                desc.user_data as u32
+                u32::from(desc.material_id)
             }
         }
-        _ => desc.user_data as u32,
+        _ => u32::from(desc.material_id),
     }
 }
 // The host can return a synthetic upward ray normal when the hardpoint is
 // inside a solid. Use the actual penetration direction for that same shape.
 fn interior_boundary<P: WorldPos3>(
     world: &World3dCore<P>,
-    hit: &WorldRayHit3d<P>,
+    hit: &ProbeRay<P>,
 ) -> Option<PointProjection3d> {
     if hit.t != 0.0 {
         return None;
     }
-    let shape = world.shape(hit.shape_id)?;
+    let (pose, shape) = if let Some((link, shape)) = world.articulation_shape(hit.shape_id) {
+        (world.articulation_link_pose(link).ok()?, shape)
+    } else {
+        (
+            world.body_transform(hit.body_id)?,
+            world.shape(hit.shape_id)?,
+        )
+    };
     if shape.shape.is_concave() {
         return None;
     }
-    let pose = world.body_transform(hit.body_id)?;
+
     let origin = pose
         .p
         .to_dvec3()
@@ -606,7 +815,17 @@ pub(crate) struct Patch {
 }
 impl Patch {
     pub fn new(c: Corner, chassis: Mobility, n: Vec3, radius: f32, inertia: f32) -> Self {
-        let response = |dir| chassis.response(c.arm, dir) + c.ground.response(c.ground_arm, dir);
+        Self::with_response(c, n, radius, inertia, |dir| {
+            chassis.response(c.arm, dir) + c.ground.response(c.ground_arm, dir)
+        })
+    }
+    pub fn with_response(
+        c: Corner,
+        n: Vec3,
+        radius: f32,
+        inertia: f32,
+        response: impl Fn(Vec3) -> Vec3,
+    ) -> Self {
         let xx = f64::from(max_zero_f32(c.forward.dot(response(c.forward))));
         let xy = f64::from(c.right.dot(response(c.forward)));
         let yy = f64::from(max_zero_f32(c.right.dot(response(c.right))));

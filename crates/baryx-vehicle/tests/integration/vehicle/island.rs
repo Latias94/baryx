@@ -678,3 +678,247 @@ fn translating_dynamic_ferry_wakes_sleeping_chassis_during_prepare() {
     w.step(DT).unwrap();
     assert!(velocity(&w, &car).x > 0.);
 }
+
+#[test]
+fn parked_post_step_impulse_refreshes_suspension_and_wakes_ferry() {
+    struct Kick;
+    impl VehicleStepHooks for Kick {
+        fn post_step(&mut self, ctx: &mut VehicleHookContext<'_>) {
+            ctx.add_chassis_impulse(Vec3::X * MASS);
+        }
+    }
+    let mut w = world();
+    let (deck, mut c) = ferry(&mut w);
+    advance(&mut w, &mut c, 240, Default::default());
+    let old = c.wheel_state(&w, 0).unwrap();
+    for id in [deck, c.chassis()] {
+        assert_eq!(w.is_body_awake(id), Some(false));
+    }
+    c.step_with_stage_hooks(&mut w, DT, Default::default(), &mut Kick)
+        .unwrap();
+    assert!(velocity(&w, &c).x > 0.99);
+    for id in [deck, c.chassis()] {
+        assert_eq!(w.is_body_awake(id), Some(true));
+    }
+    let fresh = c.wheel_state(&w, 0).unwrap();
+    assert_eq!(fresh.contact_body, Some(deck));
+    assert_ne!(fresh.contact_point, old.contact_point);
+}
+
+#[test]
+fn parked_reconcile_and_rebase_preserve_sleep() {
+    for rebase in [true, false] {
+        let mut w = world();
+        let (_, mut c) = ferry(&mut w);
+        advance(&mut w, &mut c, 240, Default::default());
+        let id = c.chassis();
+        assert_eq!(w.is_body_awake(id), Some(false));
+        if rebase {
+            w.shift_origin(Vec3::X).unwrap();
+            c.shift_origin(&mut w, Vec3::X).unwrap();
+        } else {
+            let pose = w.body_transform(id).unwrap();
+            let (v, a) = w.body_velocity(id).unwrap();
+            let samples = [0, 1, 2, 3].map(|i| {
+                let x = c.wheel_state(&w, i).unwrap();
+                WheelCorrection3d {
+                    compression: x.compression,
+                    spin_angle: x.spin_angle,
+                    angular_velocity: x.angular_velocity,
+                }
+            });
+            c.reconcile_state(&mut w, pose, v, a, &samples, Default::default())
+                .unwrap();
+        }
+        assert_eq!(w.is_body_awake(id), Some(false), "rebase={rebase}");
+    }
+}
+
+#[test]
+fn wheel_mesh_matches_pose_on_first_sleep_tick() {
+    let mut w = world();
+    let (_, mut c) = ferry(&mut w);
+    for _ in 0..240 {
+        c.step(&mut w, DT, Default::default()).unwrap();
+        if w.is_body_awake(c.chassis()) == Some(false) {
+            for i in 0..4 {
+                assert_eq!(
+                    c.wheel_state(&w, i).unwrap().world_wheel_transform,
+                    c.wheel_transform(&w, i).unwrap()
+                );
+            }
+            return;
+        }
+    }
+    panic!("vehicle never slept");
+}
+
+#[test]
+fn locked_axle_mud_drag_is_symmetric_and_additive() {
+    let run = |mud: [bool; 2]| {
+        let mut w = world();
+        for (x, drag) in [-1., 1.].into_iter().zip(mud) {
+            let road = w
+                .create_body(BodyDesc3d::static_at(Vec3::new(x, -0.5, 0.)))
+                .unwrap();
+            let mut shape = box_shape(Vec3::new(1., 0.5, 5.), 0.);
+            shape.material_id = u16::from(drag);
+            shape.friction = 0.;
+            w.attach_shape(road, shape).unwrap();
+        }
+        let mut desc = settings(MODES[0]);
+        desc.differentials[0].kind = DifferentialKind::Locked;
+        desc.engine.clutch_strength = 0.;
+        desc.surface_table = Some(Arc::new(
+            VehicleSurfaceTable3d::new(
+                vec![VehicleSurface3d {
+                    material_id: 1,
+                    rolling_resistance: 0.1,
+                    viscous_drag: 20.,
+                    ..Default::default()
+                }],
+                Default::default(),
+            )
+            .unwrap(),
+        ));
+        let mut c = car(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * RIDE), desc);
+        let pose = w.body_transform(c.chassis()).unwrap();
+        let samples = [WheelCorrection3d {
+            angular_velocity: 30.,
+            spin_angle: 0.,
+            compression: 0.,
+        }; 4];
+        c.reconcile_state(
+            &mut w,
+            pose,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &samples,
+            Default::default(),
+        )
+        .unwrap();
+        c.step(&mut w, DT, Default::default()).unwrap();
+        let speed = c.wheel_state(&w, 2).unwrap().angular_velocity;
+        assert_eq!(speed, c.wheel_state(&w, 3).unwrap().angular_velocity);
+        speed
+    };
+    let clean = run([false, false]);
+    let left = run([true, false]);
+    assert!(left < clean);
+    assert_eq!(left, run([false, true]));
+    assert!((2. * left - clean - run([true, true])).abs() < 1e-4);
+}
+
+#[test]
+fn articulated_bridge_supports_all_wheel_probes_and_replays_exactly() {
+    for mode in MODES {
+        let mut w = world();
+        w.set_gravity(Vec3::ZERO).unwrap();
+        let tree = ArticulationTree::new(
+            Base::Floating(LinkBody::from_diagonal(
+                5000.,
+                Vec3::ZERO,
+                Vec3::splat(8000.),
+            )),
+            Transform3::IDENTITY,
+        )
+        .unwrap();
+        let id = w.create_articulation(tree).unwrap();
+        let link = w.articulation_link(id, 0).unwrap();
+        let mut road = box_shape(Vec3::new(4., 0.1, 5.), 0.);
+        road.material_id = 4;
+        road.user_data = 9999;
+        w.attach_articulation_shape(link, road).unwrap();
+        if mode == WheelProbeMode::Raycast {
+            // A nearly vertical fixture intersects the ray but cannot support the wheel.
+            let curb = w
+                .create_body(BodyDesc3d::static_at(Vec3::new(-0.82, 0.38, 1.25)))
+                .unwrap();
+            let mut side = box_shape(Vec3::new(0.15, 0.005, 0.1), 0.);
+            side.local_transform.q = Quat::from_axis_angle(Vec3::Z, 1.47);
+            w.attach_shape(curb, side).unwrap();
+        }
+        let mut b = BodyDesc3d::dynamic_at(Vec3::Y * (RIDE + 0.1));
+        b.linear_velocity = Vec3::Z * 4.;
+        let mut c = car(&mut w, b, settings(mode));
+        let mut snapshot = World3dSnapshot::default();
+        w.capture_snapshot(&mut snapshot);
+        let run = |w: &mut World3d, c: &mut VehicleController3d| {
+            c.step(w, DT, Default::default()).unwrap();
+            let wheel = c.wheel_state(w, 0).unwrap();
+            assert!(wheel.grounded && wheel.suspension_force > 0., "{mode:?}");
+            assert_eq!(wheel.material_id, 4);
+            assert_eq!(
+                w.articulation_shape(wheel.shape_id.unwrap()).unwrap().0,
+                link
+            );
+            let v = w.articulation_link_velocity(link).unwrap().linear;
+            assert!(
+                v.y < 0. && v.z > 0. && velocity(w, c).y > 0.,
+                "{mode:?} {v:?}"
+            );
+            w.state_digest(DigestMode::ExactInternal).unwrap()
+        };
+        let expected = run(&mut w, &mut c);
+        w.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(expected, run(&mut w, &mut c));
+    }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn prepared_link_witness_survives_f64_binary_import() {
+    let origin = DVec3::new(50_000.111, -50_000.225, 50_000.321);
+    for mode in MODES {
+        let mut w = World3dF64::new();
+        w.set_gravity(Vec3::ZERO).unwrap();
+        let tree = ArticulationTree::new(
+            Base::Floating(LinkBody::from_diagonal(
+                5000.,
+                Vec3::ZERO,
+                Vec3::splat(8000.),
+            )),
+            Transform3::IDENTITY,
+        )
+        .unwrap();
+        let id = w.create_articulation_at(tree.clone(), origin).unwrap();
+        let link = w.articulation_link(id, 0).unwrap();
+        w.attach_articulation_shape(link, box_shape(Vec3::new(4., 0.125, 5.), 0.))
+            .unwrap();
+        let mut saved = tree;
+        w.save_articulation_state(id, &mut saved).unwrap();
+        w.restore_articulation_state(id, &saved, true, 1.).unwrap();
+        let mut c = car(
+            &mut w,
+            BodyDesc3d::dynamic_at(origin.offset(Vec3::Y * (RIDE + 0.125))),
+            settings(mode),
+        );
+        assert_eq!(w.is_articulation_sleeping(id), Some(true));
+        c.prepare_step(&mut w, DT, Default::default()).unwrap();
+        assert_eq!(w.is_articulation_sleeping(id), Some(false));
+        let wheel = c.wheel_state(&w, 0).unwrap();
+        assert!(
+            (wheel.contact_point.y - origin.y - 0.125).abs() < 3e-7,
+            "{mode:?}"
+        );
+        assert!(w.articulation_link_velocity(link).unwrap().linear.y < 0.);
+        let mut registry = CustomConstraintRegistry3d::new();
+        c.register_codec(&mut registry).unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state_with_registry(&mut bytes, &registry)
+            .unwrap();
+        let mut peer = World3dF64::new();
+        peer.decode_binary_state_with_registry(&bytes, &registry)
+            .unwrap();
+        let mut roundtrip = Vec::new();
+        peer.encode_binary_state_with_registry(&mut roundtrip, &registry)
+            .unwrap();
+        assert_eq!(bytes, roundtrip);
+        w.step(DT).unwrap();
+        peer.step(DT).unwrap();
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            peer.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+}

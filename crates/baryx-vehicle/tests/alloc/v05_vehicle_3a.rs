@@ -7,7 +7,7 @@ use baryx_vehicle::*;
 use std::sync::Arc;
 
 const DT: f32 = 1. / 60.;
-const ID: u32 = 70001;
+const ID: u32 = 65001;
 fn scene(height: f32, surface: VehicleSurface3d) -> (World3d, VehicleController3d) {
     let mut world = World3d::try_with_config(
         Vec3::ZERO,
@@ -23,7 +23,7 @@ fn scene(height: f32, surface: VehicleSurface3d) -> (World3d, VehicleController3
     let mut road = ShapeDesc3d::new(Shape3d::Box(
         Box3d::try_new(Vec3::new(20., 0.25, 20.)).unwrap(),
     ));
-    road.user_data = ID.into();
+    road.material_id = ID.try_into().unwrap();
     road.enable_hit_events = true;
     world.attach_shape(floor, road).unwrap();
     let id = world

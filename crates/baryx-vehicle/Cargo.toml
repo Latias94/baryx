@@ -48,7 +48,7 @@ serde = [
 baryx-foundation = { workspace = true }
 baryx-core = { workspace = true }
 baryx-geom3d = { workspace = true }
-baryx-3d = { workspace = true }
+baryx-3d = { workspace = true, features = ["articulation"] }
 
 [lints]
 workspace = true

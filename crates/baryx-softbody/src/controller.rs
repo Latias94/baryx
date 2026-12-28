@@ -1047,7 +1047,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     // and local reference frames follow the same conventions as particle impulses.
     fn apply_samples(
         &mut self,
-        mut sample: impl FnMut(P, Vec3, f32, f32) -> Result<Vec3>,
+        mut sample: impl FnMut(P, Vec3, f32, f32, f32) -> Result<Vec3>,
     ) -> Result<usize> {
         let _fp = DeterministicFpGuard::enter();
         let n = self.frame.active_particles;
@@ -1064,11 +1064,19 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                 .get(i)
                 .copied()
                 .unwrap_or_else(|| self.frame.dyn_radii[i]);
+            let bi = base_vertex(i, self.frame.base_particles, &self.frame.split_parent);
+            let scale = self.config.gravity_scale
+                * self
+                    .asset
+                    .weight_map
+                    .as_ref()
+                    .map_or(1., |map| map.gravity_scale[bi]);
             let j = sample(
                 self.particle_position(i)?,
                 self.particle_velocity(i)?,
                 radius,
                 w,
+                scale,
             )?;
             if j == Vec3::ZERO {
                 continue;
@@ -1102,7 +1110,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         {
             return Ok(0);
         }
-        self.apply_samples(|point, _, radius, _| {
+        self.apply_samples(|point, _, radius, _, _| {
             if radius == 0. {
                 return Ok(Vec3::ZERO);
             }
@@ -1117,18 +1125,18 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         })
     }
 
-    /// Apply lift and implicit current drag using the most recent host gravity
-    /// (standard downward gravity before the first step). Returns affected particles.
-    pub fn apply_buoyancy(&mut self, surface: &BuoyancySurface3d<P>, dt: f32) -> Result<usize> {
+    /// Apply lift and implicit current drag using the current host gravity, even before tick one.
+    pub fn apply_buoyancy(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        surface: &BuoyancySurface3d<P>,
+        dt: f32,
+    ) -> Result<usize> {
         surface.validate()?;
         finite(dt.is_finite())?;
         require(dt > 0.)?;
-        let gravity = if self.frame.tick.is_none() {
-            -Vec3::Y * 9.81
-        } else {
-            self.frame.last_gravity
-        };
-        self.apply_samples(|point, v, r, w| fluid_impulse(surface, dt, gravity, point, v, r, w))
+        let gravity = query.gravity();
+        self.apply_samples(|point, v, r, w, _| fluid_impulse(surface, dt, gravity, point, v, r, w))
     }
 
     /// Sample force volumes once per movable particle. The host step supplies
@@ -1142,9 +1150,19 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         finite(dt.is_finite())?;
         require(dt > 0.)?;
         let filter = self.config.collision_filter;
-        self.apply_samples(|point, v, r, w| {
+        let _fp = DeterministicFpGuard::enter();
+        // Compute the mass of the movable part once, including live split vertices.
+        let mut mass = 0.0;
+        for i in 0..self.frame.active_particles {
+            let inv = self.frame.effective_inv_mass(&self.asset, i);
+            if inv > 0. {
+                mass += 1. / f64::from(inv);
+            }
+        }
+        self.apply_samples(|point, v, r, w, scale| {
             let field = areas.sample_field_at(query, point, filter)?;
-            let mut j = (field.gravity - query.gravity()) * (dt / w) + field.linear_force * dt;
+            let mut j = (field.gravity - query.gravity()) * (scale * dt / w)
+                + field.linear_force * (f64::from(dt) / (mass * f64::from(w))) as f32;
             j -= v * ((1. - baryx_foundation::math::exp(-dt * field.linear_damping)) / w);
             if let Some(wind) = field.wind {
                 let flow = wind.velocity - v;
