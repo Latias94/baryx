@@ -44,10 +44,17 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
     /// Vector capacity and allocation errors return [`PhysicsError::CapacityExceeded`].
     /// Individual `Arc` allocations and `T::default` remain infallible APIs on stable Rust.
     pub fn try_reserve_pages_only(&mut self, count: usize) -> Result<(), PhysicsError> {
+        self.reserve_pages(count, false)
+    }
+
+    fn reserve_pages(&mut self, count: usize, include_directory: bool) -> Result<(), PhysicsError> {
         core::alloc::Layout::array::<[T; N]>(count).map_err(|_| CapacityExceeded)?;
         self.pages
             .try_reserve(count.saturating_sub(self.pages.len()))
             .map_err(|_| CapacityExceeded)?;
+        if include_directory && count > 0 && self.root_limit.is_none() {
+            self.try_reserve_directories(1, self.root_width.max(1))?;
+        }
         let limit = self.page_limit.map_or(count, |limit| limit.max(count));
         if self.pages.len() > limit {
             self.pages.truncate(limit);
@@ -71,14 +78,7 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
     /// Vector capacity and allocation errors return [`PhysicsError::CapacityExceeded`].
     /// Individual `Arc` allocations and `T::default` remain infallible APIs on stable Rust.
     pub fn try_reserve_pages(&mut self, count: usize) -> Result<(), PhysicsError> {
-        core::alloc::Layout::array::<[T; N]>(count).map_err(|_| CapacityExceeded)?;
-        self.pages
-            .try_reserve(count.saturating_sub(self.pages.len()))
-            .map_err(|_| CapacityExceeded)?;
-        if count > 0 && self.root_limit.is_none() {
-            self.try_reserve_directories(1, self.root_width.max(1))?;
-        }
-        self.try_reserve_pages_only(count)
+        self.reserve_pages(count, true)
     }
 
     /// Prepares spare directories separately for large worlds with sparse writes.

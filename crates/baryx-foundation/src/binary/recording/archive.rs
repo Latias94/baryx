@@ -11,7 +11,7 @@ use super::{
 use crate::{
     binary::{
         BinaryReader, BinaryWriter, WorldKind, check_limit,
-        compress::{compress_block, decoded_len, decompress_block},
+        compress::{decoded_len, decompress_block, encode_block, encoded_bound},
     },
     error::{BinaryLimitKind, PhysicsError},
 };
@@ -199,51 +199,96 @@ pub fn encode_recording_with_options(
         flags |= RECORDING_FLAG_HAS_PROFILES;
     }
 
-    let mut raw_payload = Vec::new();
-    {
-        let mut w = BinaryWriter::new(&mut raw_payload);
-        w.u32(archive.label.len() as u32)?;
-        w.bytes(archive.label.as_bytes())?;
-        for frame in &archive.frames {
-            encode_frame_into(&mut w, frame)?;
-        }
-    }
-
-    let wire_payload = if options.compress {
-        let mut compressed = Vec::new();
-        compress_block(&raw_payload, &mut compressed)?;
-        compressed
-    } else {
-        raw_payload
-    };
-
-    let total = HEADER_LEN
-        .checked_add(wire_payload.len())
-        .ok_or(PhysicsError::CapacityExceeded)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve(total)
-        .map_err(|_| PhysicsError::CapacityExceeded)?;
-    bytes.extend_from_slice(RECORDING_MAGIC);
-    bytes.extend_from_slice(&RECORDING_SCHEMA_MAJOR.to_le_bytes());
-    bytes.extend_from_slice(&RECORDING_SCHEMA_MINOR.to_le_bytes());
-    bytes.push(archive.world_kind as u8);
-    bytes.extend_from_slice(&flags.to_le_bytes());
-    bytes.extend_from_slice(&canonical_f32_bits(archive.fixed_dt).to_le_bytes());
-    bytes.extend_from_slice(&(archive.frames.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&(wire_payload.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&[0u8; 32]);
-    bytes.extend_from_slice(&wire_payload);
-
+    encode_payload(
+        out,
+        HEADER_LEN,
+        Some(&archive.label),
+        &archive.frames,
+        options.compress,
+    )?;
+    let (header, payload) = out.split_at_mut(HEADER_LEN);
+    let (bytes, checksum) = header.split_at_mut(37);
+    bytes[..8].copy_from_slice(RECORDING_MAGIC);
+    bytes[8..10].copy_from_slice(&RECORDING_SCHEMA_MAJOR.to_le_bytes());
+    bytes[10..12].copy_from_slice(&RECORDING_SCHEMA_MINOR.to_le_bytes());
+    bytes[12] = archive.world_kind as u8;
+    bytes[13..17].copy_from_slice(&flags.to_le_bytes());
+    bytes[17..21].copy_from_slice(&canonical_f32_bits(archive.fixed_dt).to_le_bytes());
+    bytes[21..29].copy_from_slice(&(archive.frames.len() as u64).to_le_bytes());
+    bytes[29..37].copy_from_slice(&(payload.len() as u64).to_le_bytes());
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&bytes[..37]);
-    hasher.update(&wire_payload);
-    bytes[37..HEADER_LEN].copy_from_slice(hasher.finalize().as_bytes());
+    hasher.update(bytes);
+    hasher.update(payload);
+    checksum.copy_from_slice(hasher.finalize().as_bytes());
+    Ok(())
+}
 
-    out.try_reserve(bytes.len().saturating_sub(out.len()))
+// The stream flush threshold historically excludes optional length prefixes.
+pub(super) fn frame_estimate(frame: &RecordingFrame) -> usize {
+    41usize
+        .saturating_add(frame.world_state.as_ref().map_or(0, Vec::len))
+        .saturating_add(frame.note.as_ref().map_or(0, |n| n.len()))
+        .saturating_add(frame.commands.as_ref().map_or(0, Vec::len))
+        .saturating_add(if frame.profile.is_some() {
+            super::RECORDING_STEP_PROFILE_BYTES
+        } else {
+            0
+        })
+}
+
+// All frames are validated before entry. Preflight every byte (including length
+// prefixes) so BinaryWriter cannot grow the vector or reject a profile after
+// replacing the old output. Only archives include a label in their payload.
+pub(super) fn encode_payload(
+    out: &mut Vec<u8>,
+    header: usize,
+    label: Option<&str>,
+    frames: &[RecordingFrame],
+    compress: bool,
+) -> Result<(), PhysicsError> {
+    let mut raw_len = label.map_or(0, |s| 4 + s.len());
+    for frame in frames {
+        let lengths = 8 * usize::from(frame.world_state.is_some())
+            + 4 * usize::from(frame.note.is_some())
+            + 4 * usize::from(frame.commands.is_some());
+        raw_len = raw_len
+            .checked_add(frame_estimate(frame))
+            .and_then(|n| n.checked_add(lengths))
+            .ok_or(PhysicsError::CapacityExceeded)?;
+    }
+    // BXLZ needs random access to the uncompressed bytes. Stage them in the
+    // same allocation beyond the largest possible encoded block.
+    let start = if compress {
+        header
+            .checked_add(encoded_bound(raw_len))
+            .ok_or(PhysicsError::CapacityExceeded)?
+    } else {
+        header
+    };
+    let total = start
+        .checked_add(raw_len)
+        .ok_or(PhysicsError::CapacityExceeded)?;
+    out.try_reserve(total.saturating_sub(out.len()))
         .map_err(|_| PhysicsError::CapacityExceeded)?;
-    out.clear();
-    out.extend_from_slice(&bytes);
+    out.resize(start, 0);
+    let mut w = BinaryWriter::new(out);
+    if let Some(label) = label {
+        w.u32(label.len() as u32)?;
+        w.bytes(label.as_bytes())?;
+    }
+    for frame in frames {
+        encode_frame_into(&mut w, frame)?;
+    }
+    debug_assert_eq!(out.len(), total);
+    if compress {
+        let (wire, raw) = out.split_at_mut(start);
+        let mut cursor = header;
+        encode_block(raw, |part| {
+            wire[cursor..cursor + part.len()].copy_from_slice(part);
+            cursor += part.len();
+        });
+        out.truncate(cursor);
+    }
     Ok(())
 }
 

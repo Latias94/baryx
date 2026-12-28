@@ -9,8 +9,6 @@ use crate::{
     math::{Aabb2 as Area, Vec2 as Vector},
     simd::SimdMode,
 };
-use Tree as RefitTree;
-use Tree as SahTree;
 use alloc::{sync::Arc, vec::Vec};
 
 pub use Manager as DynamicBvh4_2d;
@@ -35,9 +33,7 @@ fn bounds(n: &Node, s: usize) -> Area {
 }
 
 impl Tree {
-    fn writable(&mut self) -> Option<&mut RefitTree> {
-        Some(self)
-    }
+    fn mark_dynamic(&mut self) {}
     fn set_root(&mut self, area: Area, filter: CollisionFilter) {
         self.root_bounds = area;
         self.root_filter = filter;

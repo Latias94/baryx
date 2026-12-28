@@ -35,7 +35,6 @@ struct Topology {
 #[derive(Clone, Debug, Default)]
 struct Build {
     scratch: Scratch,
-    tree: SahTree,
     input: Vec<Leaf>,
 }
 
@@ -331,10 +330,9 @@ impl Manager {
         reserve(&mut self.changes.marks, count)?;
         let back = self.back.get_or_insert_with(|| self.front.clone());
         for buf in [&mut self.front, back] {
-            if let Some(t) = Arc::make_mut(buf).writable() {
-                reserve(&mut t.leaves, count)?;
-                t.reserve_nodes(count)?;
-            }
+            let t = Arc::make_mut(buf);
+            reserve(&mut t.leaves, count)?;
+            t.reserve_nodes(count)?;
         }
         Ok(())
     }
@@ -354,9 +352,18 @@ impl Manager {
                 });
             }
         }
-        b.tree.rebuild_sah_with_scratch(&b.input, &mut b.scratch);
-        let n = b.tree.node_count();
-        let count = b.tree.leaf_count();
+        // Reuse an unpinned publication. Never clone a pinned tree just to overwrite it.
+        let back = self.back.get_or_insert_with(Arc::default);
+        if Arc::get_mut(back).is_some() {
+            core::mem::swap(&mut self.front, back);
+        } else if Arc::get_mut(&mut self.front).is_none() {
+            self.front = Arc::default();
+        }
+        let t = Arc::make_mut(&mut self.front);
+        t.rebuild_sah_with_scratch(&b.input, &mut b.scratch);
+        t.mark_dynamic();
+        let n = t.node_count();
+        let count = t.leaf_count();
         let links = &mut self.links;
         links.leaf_proxy.clear();
         links.leaf_parent.resize(count, Parent::default());
@@ -379,61 +386,28 @@ impl Manager {
         reserve_growth(&mut self.changes.nodes, n);
         reserve_growth(&mut self.changes.leaves, cap);
         self.changes.marks.resize(count, 0);
-        let back = self.back.get_or_insert_with(Arc::default);
-        for buf in [&mut self.front, &mut *back] {
-            if Arc::get_mut(buf).is_none() {
-                *buf = Arc::default();
-            }
-            if let Some(t) = Arc::make_mut(buf).writable() {
-                reserve_growth(&mut t.leaves, cap);
-                t.resize_nodes(n + n.div_ceil(8));
-                t.resize_nodes(n);
-                t.set_root(b.tree.root_bounds(), b.tree.root_filter());
-            }
-        }
-        let Some(t) = Arc::make_mut(&mut self.front).writable() else {
-            return;
-        };
-        t.leaves.clear();
-        for (i, &leaf) in b.tree.leaves().iter().enumerate() {
-            if let Some(p) = &mut self.proxies[leaf.leaf_id as usize] {
+        reserve_growth(&mut t.leaves, cap);
+        for (i, leaf) in t.leaves.iter_mut().enumerate() {
+            let id = DynamicProxyId(leaf.leaf_id);
+            if let Some(p) = &mut self.proxies[id.0 as usize] {
                 p.leaf = i;
-                links.leaf_proxy.push(DynamicProxyId(leaf.leaf_id));
-                t.leaves.push(Leaf {
-                    leaf_id: p.leaf_id,
-                    ..leaf
-                });
+                links.leaf_proxy.push(id);
+                leaf.leaf_id = p.leaf_id;
             }
         }
-        // Only the cold SAH permutation guarantees children follow their parent.
-        for (i, node) in b.tree.nodes().iter().enumerate().rev() {
+        // SAH already populated bounds, masks and open tags. Children follow parents.
+        for (i, node) in t.nodes.iter().enumerate().rev() {
             for (k, &child) in node.child_id.iter().enumerate() {
-                let parent = Parent::new(i, k);
-                if child == EMPTY_SLOT {
-                    t.write_child(parent, child, Area::EMPTY, CollisionFilter::NONE);
-                    continue;
+                if child != EMPTY_SLOT {
+                    links.link(child, Parent::new(i, k));
                 }
-                links.link(child, parent);
-                let j = (child & CHILD_INDEX_MASK) as usize;
-                let mask = if child & IS_LEAF_BIT != 0 {
-                    t.leaves[j].filter.filters
-                } else {
-                    (0..4).fold(0, |mask, lane| mask | t.mask(j, lane))
-                };
-                t.write_child(
-                    parent,
-                    child,
-                    bounds(node, k),
-                    CollisionFilter::new(node.memberships[k], mask),
-                );
             }
             links.refresh_room(i, node);
         }
-        if let Some(other) = Arc::make_mut(back).writable() {
-            other.leaves.clone_from(&t.leaves);
-            for i in 0..n {
-                other.copy_node(&self.front, i);
-            }
+        self.changes.full = true;
+        if let Some(other) = Arc::get_mut(back) {
+            reserve_growth(&mut other.leaves, cap);
+            self.changes.replay(t, other);
         }
         self.quality_cost = tree_cost(&self.front);
         self.quality_leaves = self.active.len();
@@ -448,7 +422,7 @@ impl Manager {
             return;
         }
         if let Some(back) = &mut self.back
-            && let Some(t) = Arc::get_mut(back).and_then(Tree::writable)
+            && let Some(t) = Arc::get_mut(back)
         {
             self.changes.replay(&self.front, t);
             core::mem::swap(&mut self.front, back);
@@ -460,9 +434,7 @@ impl Manager {
 
     fn edit_sparse(&mut self) {
         self.prepare_edit();
-        let Some(t) = Arc::make_mut(&mut self.front).writable() else {
-            return;
-        };
+        let t = Arc::make_mut(&mut self.front);
         let links = &mut self.links;
         let changes = &mut self.changes;
         // Descending order keeps every queued slot valid across swap removals.
@@ -527,12 +499,7 @@ impl Manager {
         if !t.nodes.is_empty() {
             t.refit_marked(links, dirty, 0, changes);
         }
-        if let Some(back) = self
-            .back
-            .as_mut()
-            .and_then(Arc::get_mut)
-            .and_then(Tree::writable)
-        {
+        if let Some(back) = self.back.as_mut().and_then(Arc::get_mut) {
             changes.replay(&self.front, back);
         }
     }
@@ -620,16 +587,27 @@ impl Manager {
     }
     fn query(&self, other: &Tree, mode: SimdMode, same: bool, out: &mut Vec<(u32, u32)>) {
         out.clear();
-        for &slot in &self.moved_leaves {
-            let leaf = &self.front.leaves()[slot];
-            let a = leaf.leaf_id;
-            other.query_aabb_with(leaf.bounds, leaf.filter, mode, |b| {
-                if !same {
-                    out.push((a, b));
-                } else if a != b {
-                    out.push((a.min(b), a.max(b)));
-                }
-            });
+        // Dense commits can traverse the two trees together. Sparse commits
+        // only seed queries from changed leaves, independent of sleeper count.
+        if self.moved_leaves.len() == self.front.leaf_count() {
+            if same {
+                self.front.query_self_pairs(out);
+                out.retain(|(a, b)| a != b);
+            } else {
+                self.front.query_cross_pairs(other, out);
+            }
+        } else {
+            for &slot in &self.moved_leaves {
+                let leaf = &self.front.leaves()[slot];
+                let a = leaf.leaf_id;
+                other.query_aabb_with(leaf.bounds, leaf.filter, mode, |b| {
+                    if !same {
+                        out.push((a, b));
+                    } else if a != b {
+                        out.push((a.min(b), a.max(b)));
+                    }
+                });
+            }
         }
         out.sort_unstable();
         out.dedup();
@@ -690,6 +668,7 @@ fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), PhysicsError> {
 // when a swap removal and a subsequent split reuse it in the same publication.
 #[derive(Clone, Debug, Default)]
 struct Changes {
+    full: bool,
     marks: Vec<u8>,
     nodes: Vec<usize>,
     leaves: Vec<usize>,
@@ -714,23 +693,32 @@ impl Changes {
         }
     }
     fn clear(&mut self) {
+        self.full = false;
         for i in self.nodes.drain(..).chain(self.leaves.drain(..)) {
             self.marks[i] = 0;
         }
     }
-    fn replay(&mut self, src: &Tree, dst: &mut RefitTree) {
+    fn replay(&mut self, src: &Tree, dst: &mut Tree) {
+        dst.mark_dynamic();
         dst.resize_nodes(src.node_count());
-        for &i in &self.nodes {
-            if i < dst.nodes.len() {
+        if self.full {
+            for i in 0..src.node_count() {
                 dst.copy_node(src, i);
             }
-        }
-        dst.leaves.truncate(src.leaf_count());
-        dst.leaves
-            .extend_from_slice(&src.leaves()[dst.leaves.len()..]);
-        for &i in &self.leaves {
-            if i < dst.leaves.len() {
-                dst.leaves[i] = src.leaves()[i];
+            dst.leaves.clone_from(&src.leaves);
+        } else {
+            for &i in &self.nodes {
+                if i < dst.nodes.len() {
+                    dst.copy_node(src, i);
+                }
+            }
+            dst.leaves.truncate(src.leaf_count());
+            dst.leaves
+                .extend_from_slice(&src.leaves()[dst.leaves.len()..]);
+            for &i in &self.leaves {
+                if i < dst.leaves.len() {
+                    dst.leaves[i] = src.leaves[i];
+                }
             }
         }
         dst.set_root(src.root_bounds(), src.root_filter());
@@ -778,7 +766,7 @@ impl Topology {
     }
 }
 
-impl RefitTree {
+impl Tree {
     fn aggregate(&self, i: usize) -> (Area, CollisionFilter) {
         let n = &self.nodes[i];
         let mut area = Area::EMPTY;
@@ -973,6 +961,56 @@ impl RefitTree {
 #[cfg(test)]
 mod incremental_tests {
     use super::*;
+
+    #[test]
+    fn rebuild_reuses_both_buffers_and_replays_after_a_pinned_generation() {
+        let mut manager = Manager::new(0.0);
+        manager.reserve(64).unwrap();
+        for id in 0..64 {
+            let point = Vector::splat(id as f32);
+            manager
+                .insert_proxy(
+                    Area::new(point, point),
+                    Vector::ZERO,
+                    CollisionFilter::ALL,
+                    id,
+                    id as u64,
+                )
+                .unwrap();
+        }
+        manager.commit_updates(0.0);
+        let buffers = |tree: &Tree| (tree.nodes.as_ptr(), tree.leaves.as_ptr());
+        let front = buffers(manager.committed());
+        let back = buffers(manager.back.as_ref().unwrap());
+        let held = manager.snapshot();
+        let id = manager.active_proxy(0).unwrap();
+        let update = |m: &mut Manager, x| {
+            let p = Vector::splat(x);
+            assert!(
+                m.try_update_proxy(id, Area::new(p, p), Vector::ZERO)
+                    .unwrap()
+            );
+        };
+        update(&mut manager, -10.0);
+        manager.rebuild();
+        assert_eq!(buffers(manager.committed()), back);
+        assert_eq!(held.root_bounds().min, Vector::ZERO);
+        drop(held);
+        let newer = manager.snapshot();
+        update(&mut manager, -20.0);
+        manager.commit_sparse_updates();
+        assert_eq!(buffers(manager.committed()), front);
+        assert_eq!(newer.root_bounds().min, Vector::splat(-10.0));
+        assert_eq!(manager.committed().root_bounds().min, Vector::splat(-20.0));
+        validate(&manager);
+        drop(newer);
+        manager.rebuild();
+        assert_eq!(buffers(manager.committed()), back);
+        assert_eq!(
+            manager.committed().nodes(),
+            manager.back.as_ref().unwrap().nodes()
+        );
+    }
 
     fn validate(tree: &Manager) {
         let t = tree.committed();

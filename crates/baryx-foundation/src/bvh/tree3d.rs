@@ -17,7 +17,7 @@ use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
 const MAX_SAH_DEPTH: usize = 12;
-pub(super) const TRAVERSAL_STACK_CAP: usize = 128;
+use super::{TRAVERSAL_STACK_CAP, VisitControl, visit_ordered};
 
 /// Input leaf descriptor for [`crate::bvh::Bvh4Tree3d::build_sah`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -72,15 +72,16 @@ pub struct Bvh4BuildScratch3d {
     right_buf: Vec<u32>,
 }
 
-/// Compact immutable/DFS-ordered 3D 4-wide `Bvh4` tree.
+/// Shared static and dynamic 3D 4-wide `Bvh4` tree.
 #[derive(Clone, Debug, Default)]
 pub struct Bvh4Tree3d {
-    nodes: Vec<Bvh4Node3d>,
+    pub(super) dynamic: bool,
+    pub(super) nodes: Vec<Bvh4Node3d>,
     /// Cold per-node `filters` touched only when `!ALL_FILTERS_OPEN_BIT`.
-    node_filters: Vec<[u32; 4]>,
-    leaves: Vec<Bvh4Leaf3d>,
-    root_bounds: Aabb3,
-    root_filter: CollisionFilter,
+    pub(super) node_filters: Vec<[u32; 4]>,
+    pub(super) leaves: Vec<Bvh4Leaf3d>,
+    pub(super) root_bounds: Aabb3,
+    pub(super) root_filter: CollisionFilter,
 }
 
 impl Bvh4Tree3d {
@@ -140,6 +141,7 @@ impl Bvh4Tree3d {
             input_leaves.len() <= (CHILD_INDEX_MASK as usize) / 2,
             "Bvh4Tree3d leaf count exceeds 29-bit index space"
         );
+        self.dynamic = false;
         self.nodes.clear();
         self.node_filters.clear();
         self.leaves.clear();
@@ -285,6 +287,72 @@ impl Bvh4Tree3d {
     where
         F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
     {
+        let mut best = None;
+        self.visit_ray_bounded(ray, limit, filter, mode, |leaf, entry, max| {
+            record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max)
+        });
+        best.filter(|hit| hit.t <= limit)
+    }
+
+    /// Visits ray candidates in front-to-back sibling order. The callback receives
+    /// the leaf, conservative slab entry and current maximum t. Slab padding can
+    /// admit candidates just beyond that maximum, so refine before accepting a hit.
+    pub fn visit_ray(
+        &self,
+        ray: Ray3d,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        visit: impl FnMut(&Bvh4Leaf3d, f32, f32) -> VisitControl,
+    ) {
+        self.visit_ray_bounded(ray, ray.max_t, filter, mode, visit);
+    }
+
+    /// Visits leaves by increasing squared point-to-box distance within each node.
+    /// The callback receives the leaf, squared distance and current squared limit.
+    pub fn visit_closest_point(
+        &self,
+        point: Vec3,
+        max_dist_sq: f32,
+        filter: CollisionFilter,
+        visit: impl FnMut(&Bvh4Leaf3d, f32, f32) -> VisitControl,
+    ) {
+        if self.nodes.is_empty()
+            || !point.is_finite()
+            || max_dist_sq.is_nan()
+            || max_dist_sq < 0.0
+            || !self.root_filter.matches(filter)
+        {
+            return;
+        }
+        visit_ordered(
+            &self.leaves,
+            max_dist_sq,
+            core::convert::identity,
+            |index, _| {
+                let ids = self.nodes[index].child_id;
+                let mut distances = [0.0; 4];
+                let mut mask = 0;
+                for (slot, &id) in ids.iter().enumerate() {
+                    if id != EMPTY_SLOT && self.slot_filter(index, slot).matches(filter) {
+                        let b = self.slot_aabb(index, slot);
+                        distances[slot] = (point.max(b.min).min(b.max) - point).length_squared();
+                        mask |= 1 << slot;
+                    }
+                }
+                (ids, distances, mask)
+            },
+            visit,
+        );
+    }
+
+    fn visit_ray_bounded(
+        &self,
+        ray: Ray3d,
+        limit: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        visit: impl FnMut(&Bvh4Leaf3d, f32, f32) -> VisitControl,
+    ) {
         if self.nodes.is_empty()
             || !limit.is_finite()
             || limit < 0.0
@@ -294,18 +362,19 @@ impl Bvh4Tree3d {
             || ray.max_t < 0.0
             || !self.root_filter.matches(filter)
         {
-            return None;
+            return;
         }
         dispatch_simd4(
             mode,
             RayQuery3d {
+                upper: ray.origin,
                 limit,
                 tree: self,
                 ray,
                 filter,
-                leaf_eval: &mut leaf_eval,
+                visit,
             },
-        )
+        );
     }
 
     /// 4-wide SIMD Minkowski-inflated AABB sweep traversal visiting candidate leaf IDs
@@ -383,20 +452,25 @@ impl Bvh4Tree3d {
         {
             return None;
         }
+        let mut best = None;
         dispatch_simd4(
             mode,
-            AabbSweepQuery3d {
-                nodes: &self.nodes,
-                node_filters: &self.node_filters,
-                leaves: &self.leaves,
-                root_bounds: self.root_bounds,
-                bounds,
-                dir,
-                max_t,
+            RayQuery3d {
+                tree: self,
+                ray: Ray3d {
+                    origin: bounds.min,
+                    dir,
+                    max_t,
+                },
+                upper: bounds.max,
+                limit: max_t,
                 filter,
-                leaf_eval: &mut leaf_eval,
+                visit: |leaf: &Bvh4Leaf3d, entry, max| {
+                    record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max)
+                },
             },
-        )
+        );
+        best
     }
 
     /// Zero-duplicate self-overlap BVTT across unordered child pairs `(0 <= i < j < 4)`.
@@ -685,6 +759,21 @@ pub struct StaticChunkBvh4_3d {
 }
 
 impl StaticChunkBvh4_3d {
+    /// Whether the local hierarchy was built as an immutable static BLAS.
+    pub fn is_static_blas(&self) -> bool {
+        !self.tree.dynamic
+    }
+    /// Validates a prebuilt static hierarchy before mounting it at a world origin.
+    pub fn try_from_tree(origin: DVec3, tree: Arc<Bvh4Tree3d>) -> Result<Self, PhysicsError> {
+        if !origin.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let chunk = Self { origin, tree };
+        if !chunk.is_static_blas() {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        Ok(chunk)
+    }
     /// Prepares an immutable static chunk BLAS completely off-thread.
     pub fn prepare(origin: DVec3, local_leaves: Vec<Bvh4Leaf3d>) -> Self {
         Self {
@@ -708,20 +797,43 @@ impl StaticChunkBvh4_3d {
         max_t: f32,
         filter: CollisionFilter,
         mode: SimdMode,
-        leaf_eval: F,
+        mut leaf_eval: F,
     ) -> Option<RayHit3d>
     where
         F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
     {
+        let mut best = None;
+        self.visit_ray_f64(
+            world_origin,
+            dir,
+            max_t,
+            filter,
+            mode,
+            |leaf, entry, max| record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max),
+        );
+        best
+    }
+
+    /// Visits nearby ray candidates after subtracting the chunk origin in f64.
+    /// Entries and clips use the original ray parameter.
+    pub fn visit_ray_f64(
+        &self,
+        world_origin: DVec3,
+        dir: Vec3,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        visit: impl FnMut(&Bvh4Leaf3d, f32, f32) -> VisitControl,
+    ) {
         if !self.origin.is_finite() {
-            return None;
+            return;
         }
         let local_ray = Ray3d {
             origin: world_origin.sub_to_f32(self.origin),
             dir,
             max_t,
         };
-        self.tree.cast_ray(local_ray, filter, mode, leaf_eval)
+        self.tree.visit_ray(local_ray, filter, mode, visit);
     }
 
     /// Executes an `f64` raycast that clips to the chunk's `f64` entry interval `t_enter`, rebases
@@ -742,6 +854,44 @@ impl StaticChunkBvh4_3d {
     where
         F: FnMut(&Bvh4Leaf3d, Vec3, f32, f32) -> Option<f32>,
     {
+        let mut best = None;
+        let t_enter = self.visit_ray_f64_rebased(
+            world_origin,
+            dir,
+            max_t,
+            filter,
+            mode,
+            |leaf, origin, entry, limit| {
+                record_hit(
+                    &mut best,
+                    leaf,
+                    leaf_eval(leaf, origin, entry, limit),
+                    limit,
+                )
+            },
+        )?;
+        let hit = best?;
+        let t_global = canonicalize_zero_f64(t_enter + (hit.t as f64));
+        (t_global <= max_t).then_some(RayHit3dF64 {
+            t: t_global,
+            leaf_id: hit.leaf_id,
+            tie_key: hit.tie_key,
+        })
+    }
+
+    /// Visits distant ray candidates and returns the global parameter of the
+    /// rebased origin, or None if the ray could not be rebased. Entries, limits
+    /// and clips are local to the supplied origin. Add the returned offset to
+    /// a refined local parameter in f64 to obtain its global value.
+    pub fn visit_ray_f64_rebased(
+        &self,
+        world_origin: DVec3,
+        dir: Vec3,
+        max_t: f64,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut visit: impl FnMut(&Bvh4Leaf3d, Vec3, f32, f32) -> VisitControl,
+    ) -> Option<f64> {
         if !world_origin.is_finite()
             || !self.origin.is_finite()
             || !dir.is_finite()
@@ -810,17 +960,11 @@ impl StaticChunkBvh4_3d {
             dir,
             max_t: local_max_t,
         };
-        let hit = self
-            .tree
-            .cast_ray(local_ray, filter, mode, |leaf, entry_t, best_t| {
-                leaf_eval(leaf, rebased_origin, entry_t, best_t)
-            })?;
-        let t_global = canonicalize_zero_f64(t_enter + (hit.t as f64));
-        (t_global <= max_t).then_some(RayHit3dF64 {
-            t: t_global,
-            leaf_id: hit.leaf_id,
-            tie_key: hit.tie_key,
-        })
+        self.tree
+            .visit_ray(local_ray, filter, mode, |leaf, entry, limit| {
+                visit(leaf, rebased_origin, entry, limit)
+            });
+        Some(t_enter)
     }
 }
 
@@ -843,7 +987,6 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery3d<'_, F> {
         let q_max_y = s.splat_f32(self.aabb.max.y);
         let q_max_z = s.splat_f32(self.aabb.max.z);
         let q_filters = s.splat_u32(self.filter.filters);
-        let q_memberships = s.splat_u32(self.filter.memberships);
         let zero_u = s.splat_u32(0);
 
         let mut stack = [0usize; TRAVERSAL_STACK_CAP];
@@ -896,13 +1039,12 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery3d<'_, F> {
                     }
                 }
             }
-            let _ = q_memberships;
         }
     }
 }
 
 #[inline(always)]
-pub(super) fn sweep_node_prepared<S: Simd4>(
+fn sweep_node_prepared<S: Simd4>(
     s: S,
     node: &Bvh4Node3d,
     ray: PreparedSweep3d<S>,
@@ -938,16 +1080,16 @@ pub(super) fn sweep_node_prepared<S: Simd4>(
     (s.bitmask(hit), t_enter)
 }
 
-pub(super) struct ClosestAabbSweep3d<'a, F> {
-    pub(super) nodes: &'a [Bvh4Node3d],
-    pub(super) node_filters: &'a [[u32; 4]],
-    pub(super) leaves: &'a [Bvh4Leaf3d],
-    pub(super) root_bounds: Aabb3,
-    pub(super) bounds: Aabb3,
-    pub(super) dir: Vec3,
-    pub(super) max_t: f32,
-    pub(super) filter: CollisionFilter,
-    pub(super) refine: F,
+struct ClosestAabbSweep3d<'a, F> {
+    nodes: &'a [Bvh4Node3d],
+    node_filters: &'a [[u32; 4]],
+    leaves: &'a [Bvh4Leaf3d],
+    root_bounds: Aabb3,
+    bounds: Aabb3,
+    dir: Vec3,
+    max_t: f32,
+    filter: CollisionFilter,
+    refine: F,
 }
 
 impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
@@ -1388,255 +1530,82 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
     }
 }
 
-pub(super) struct AabbSweepQuery3d<'a, F> {
-    pub(super) nodes: &'a [Bvh4Node3d],
-    pub(super) node_filters: &'a [[u32; 4]],
-    pub(super) leaves: &'a [Bvh4Leaf3d],
-    pub(super) root_bounds: Aabb3,
-    pub(super) bounds: Aabb3,
-    pub(super) dir: Vec3,
-    pub(super) max_t: f32,
-    pub(super) filter: CollisionFilter,
-    pub(super) leaf_eval: &'a mut F,
-}
-
-impl<F> Simd4Dispatch for AabbSweepQuery3d<'_, F>
-where
-    F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
-{
-    type Output = Option<RayHit3d>;
-
-    #[inline(always)]
-    fn call<S: Simd4>(self, s: S) -> Self::Output {
-        let q_filters = s.splat_u32(self.filter.filters);
-        let prepared = PreparedSweep3d::new(s, self.bounds, self.dir, self.root_bounds, self.max_t);
-        let mut best: Option<RayHit3d> = None;
-        let mut best_t = self.max_t;
-        let mut best_t_pad = padded_limit(best_t);
-        let mut best_t_pad_v = s.splat_f32(best_t_pad);
-
-        let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_CAP];
-        let mut sp = 1usize;
-        stack[0] = (0, 0.0);
-
-        while sp > 0 {
-            sp -= 1;
-            let (node_idx, node_t) = stack[sp];
-            if node_t > best_t_pad {
-                continue;
-            }
-
-            let node = &self.nodes[node_idx];
-            let (mask, t_enter) = sweep_node_prepared(s, node, prepared, q_filters, best_t_pad_v);
-            if mask == 0 {
-                continue;
-            }
-
-            let mut t_arr = [0.0f32; 4];
-            s.store_f32s(t_enter, &mut t_arr);
-
-            let mut child_hits = [(0usize, 0.0f32); 4];
-            let mut child_count = 0usize;
-
-            let mut m = mask;
-            while m != 0 {
-                let slot = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let cid = node.child_id[slot];
-                if cid == EMPTY_SLOT {
-                    continue;
-                }
-                if (cid & ALL_FILTERS_OPEN_BIT) == 0
-                    && (self.node_filters[node_idx][slot] & self.filter.memberships) == 0
-                {
-                    continue;
-                }
-                let entry_t = t_arr[slot];
-                if entry_t > best_t_pad {
-                    continue;
-                }
-                if (cid & IS_LEAF_BIT) != 0 {
-                    let leaf = &self.leaves[(cid & CHILD_INDEX_MASK) as usize];
-                    if let Some(hit_t) = (self.leaf_eval)(leaf, entry_t, best_t)
-                        && hit_t >= 0.0
-                        && hit_t <= best_t
-                    {
-                        let is_better = match best {
-                            None => true,
-                            Some(prev) => {
-                                hit_t < prev.t
-                                    || (hit_t == prev.t
-                                        && (leaf.tie_key, leaf.leaf_id)
-                                            < (prev.tie_key, prev.leaf_id))
-                            }
-                        };
-                        if is_better {
-                            let canon_t = canonicalize_zero_f32(hit_t);
-                            best_t = canon_t;
-                            best_t_pad = padded_limit(canon_t);
-                            best_t_pad_v = s.splat_f32(best_t_pad);
-                            best = Some(RayHit3d {
-                                t: canon_t,
-                                leaf_id: leaf.leaf_id,
-                                tie_key: leaf.tie_key,
-                            });
-                        }
-                    }
-                } else {
-                    child_hits[child_count] = ((cid & CHILD_INDEX_MASK) as usize, entry_t);
-                    child_count += 1;
-                }
-            }
-
-            for i in 1..child_count {
-                let key = child_hits[i];
-                let mut j = i;
-                while j > 0 && child_hits[j - 1].1 < key.1 {
-                    child_hits[j] = child_hits[j - 1];
-                    j -= 1;
-                }
-                child_hits[j] = key;
-            }
-            for item in child_hits.iter().take(child_count) {
-                if item.1 <= best_t_pad {
-                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                    if sp < stack.len() {
-                        stack[sp] = *item;
-                        sp += 1;
-                    }
-                }
-            }
-        }
-        best
-    }
-}
-
 struct RayQuery3d<'a, F> {
     tree: &'a Bvh4Tree3d,
     ray: Ray3d,
+    upper: Vec3,
     limit: f32,
     filter: CollisionFilter,
-    leaf_eval: &'a mut F,
+    visit: F,
 }
 
 impl<F> Simd4Dispatch for RayQuery3d<'_, F>
 where
-    F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
+    F: FnMut(&Bvh4Leaf3d, f32, f32) -> VisitControl,
 {
-    type Output = Option<RayHit3d>;
+    type Output = ();
 
     #[inline(always)]
     fn call<S: Simd4>(self, s: S) -> Self::Output {
         let q_filters = s.splat_u32(self.filter.filters);
         let prepared = PreparedSweep3d::new(
             s,
-            Aabb3::new(self.ray.origin, self.ray.origin),
+            Aabb3::new(self.ray.origin, self.upper),
             self.ray.dir,
             self.tree.root_bounds,
             self.ray.max_t,
         );
-        let mut best: Option<RayHit3d> = None;
-        let mut best_t = self.ray.max_t;
-        let mut best_t_pad = padded_limit(crate::math::min_f32(best_t, self.limit));
-        let mut best_t_pad_v = s.splat_f32(best_t_pad);
-
-        let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_CAP];
-        let mut sp = 1usize;
-        stack[0] = (0, 0.0);
-
-        while sp > 0 {
-            sp -= 1;
-            let (node_idx, node_t) = stack[sp];
-            // Single-pass deterministic tie-breaking: strict `>` with conservative ULP pad preserves
-            // equidistant ties even under reciprocal rounding!
-            if node_t > best_t_pad {
-                continue;
-            }
-
-            let node = &self.tree.nodes[node_idx];
-            let (mask, t_enter) = sweep_node_prepared(s, node, prepared, q_filters, best_t_pad_v);
-            if mask == 0 {
-                continue;
-            }
-
-            let mut t_arr = [0.0f32; 4];
-            s.store_f32s(t_enter, &mut t_arr);
-
-            // Collect internal hits (to push farthest-first so nearest pops first) and evaluate leaves.
-            let mut child_hits = [(0usize, 0.0f32); 4];
-            let mut child_count = 0usize;
-
-            let mut m = mask;
-            while m != 0 {
-                let slot = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let cid = node.child_id[slot];
-                if cid == EMPTY_SLOT {
-                    continue;
-                }
-                if (cid & ALL_FILTERS_OPEN_BIT) == 0
-                    && (self.tree.node_filters[node_idx][slot] & self.filter.memberships) == 0
-                {
-                    continue;
-                }
-                let entry_t = t_arr[slot];
-                if entry_t > best_t_pad {
-                    continue;
-                }
-                if (cid & IS_LEAF_BIT) != 0 {
-                    let leaf = &self.tree.leaves[(cid & CHILD_INDEX_MASK) as usize];
-                    if let Some(hit_t) = (self.leaf_eval)(leaf, entry_t, best_t)
-                        && hit_t >= 0.0
-                        && hit_t <= best_t
+        visit_ordered(
+            &self.tree.leaves,
+            self.ray.max_t,
+            |t| padded_limit(crate::math::min_f32(t, self.limit)),
+            |node_idx, best_t_pad| {
+                let node = &self.tree.nodes[node_idx];
+                let (mask, t_enter) =
+                    sweep_node_prepared(s, node, prepared, q_filters, s.splat_f32(best_t_pad));
+                let mut entries = [0.0; 4];
+                s.store_f32s(t_enter, &mut entries);
+                let mut mask = mask;
+                let mut lanes = mask;
+                while lanes != 0 {
+                    let slot = lanes.trailing_zeros() as usize;
+                    lanes &= lanes - 1;
+                    if node.child_id[slot] & ALL_FILTERS_OPEN_BIT == 0
+                        && self.tree.node_filters[node_idx][slot] & self.filter.memberships == 0
                     {
-                        let is_better = match best {
-                            None => true,
-                            Some(prev) => {
-                                hit_t < prev.t
-                                    || (hit_t == prev.t
-                                        && (leaf.tie_key, leaf.leaf_id)
-                                            < (prev.tie_key, prev.leaf_id))
-                            }
-                        };
-                        if is_better {
-                            let canon_t = canonicalize_zero_f32(hit_t);
-                            best_t = canon_t;
-                            best_t_pad = padded_limit(crate::math::min_f32(canon_t, self.limit));
-                            best_t_pad_v = s.splat_f32(best_t_pad);
-                            best = Some(RayHit3d {
-                                t: canon_t,
-                                leaf_id: leaf.leaf_id,
-                                tie_key: leaf.tie_key,
-                            });
-                        }
+                        mask &= !(1 << slot);
                     }
-                } else {
-                    child_hits[child_count] = ((cid & CHILD_INDEX_MASK) as usize, entry_t);
-                    child_count += 1;
                 }
-            }
+                (node.child_id, entries, mask)
+            },
+            self.visit,
+        );
+    }
+}
 
-            // 4-element insertion sort descending by `t` so nearest child sits on top of stack.
-            for i in 1..child_count {
-                let key = child_hits[i];
-                let mut j = i;
-                while j > 0 && child_hits[j - 1].1 < key.1 {
-                    child_hits[j] = child_hits[j - 1];
-                    j -= 1;
-                }
-                child_hits[j] = key;
-            }
-            for item in child_hits.iter().take(child_count) {
-                if item.1 <= best_t_pad {
-                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                    if sp < stack.len() {
-                        stack[sp] = *item;
-                        sp += 1;
-                    }
-                }
-            }
-        }
-        best.filter(|hit| hit.t <= self.limit)
+fn record_hit(
+    best: &mut Option<RayHit3d>,
+    leaf: &Bvh4Leaf3d,
+    hit: Option<f32>,
+    limit: f32,
+) -> VisitControl {
+    if let Some(t) = hit
+        && t >= 0.0
+        && t <= limit
+        && best.is_none_or(|prev| {
+            t < prev.t
+                || (t == prev.t && (leaf.tie_key, leaf.leaf_id) < (prev.tie_key, prev.leaf_id))
+        })
+    {
+        let t = canonicalize_zero_f32(t);
+        *best = Some(RayHit3d {
+            t,
+            leaf_id: leaf.leaf_id,
+            tie_key: leaf.tie_key,
+        });
+        VisitControl::Clip(t)
+    } else {
+        VisitControl::Continue
     }
 }
 

@@ -30,26 +30,21 @@ pub fn encode_frame(
     let total = HEADER_LEN
         .checked_add(payload.len())
         .ok_or(PhysicsError::CapacityExceeded)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve(total)
-        .map_err(|_| PhysicsError::CapacityExceeded)?;
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&SCHEMA_MAJOR.to_le_bytes());
-    bytes.extend_from_slice(&SCHEMA_MINOR.to_le_bytes());
-    bytes.push(kind as u8);
-    bytes.extend_from_slice(&capabilities.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&[0; 32]);
-    bytes.extend_from_slice(payload);
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&bytes[..25]);
-    hasher.update(payload);
-    bytes[25..57].copy_from_slice(hasher.finalize().as_bytes());
-    out.try_reserve(bytes.len().saturating_sub(out.len()))
+    out.try_reserve(total.saturating_sub(out.len()))
         .map_err(|_| PhysicsError::CapacityExceeded)?;
     out.clear();
-    out.extend_from_slice(&bytes);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&SCHEMA_MAJOR.to_le_bytes());
+    out.extend_from_slice(&SCHEMA_MINOR.to_le_bytes());
+    out.push(kind as u8);
+    out.extend_from_slice(&capabilities.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&[0; 32]);
+    out.extend_from_slice(payload);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&out[..25]);
+    hasher.update(payload);
+    out[25..57].copy_from_slice(hasher.finalize().as_bytes());
     Ok(())
 }
 /// Validates a complete frame and all section bounds.

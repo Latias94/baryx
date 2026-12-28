@@ -549,3 +549,79 @@ fn streaming_reader_truncated_250mib_wire_len_fails_without_oom_and_retries_eint
         .unwrap();
     assert_eq!(dec.archive.frames.len(), 1);
 }
+
+#[test]
+fn encoding_reuses_reserved_output_and_rejects_invalid_frames_atomically() {
+    let mut frame = RecordingFrame::new(5, [9; 32]);
+    frame.world_state = Some(vec![1; 4096]);
+    frame.commands = Some(vec![2; 128]);
+    frame.note = Some("example".to_string());
+    frame.profile = Some(RecordingStepProfile::default());
+    let mut archive = RecordingArchive {
+        world_kind: WorldKind::World2d,
+        fixed_dt: 0.01,
+        label: "test".to_string(),
+        frames: vec![frame],
+    };
+    let mut out = Vec::with_capacity(16384);
+    let ptr = out.as_ptr();
+    for compress in [false, true] {
+        let options = RecordingEncodeOptions { compress };
+        encode_recording_with_options(&archive, options, &mut out).unwrap();
+        assert_eq!(out.as_ptr(), ptr);
+        let before = out.clone();
+        archive.frames.push(RecordingFrame::new(4, [0; 32]));
+        assert_eq!(
+            encode_recording_with_options(&archive, options, &mut out),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(out, before);
+        archive.frames.pop();
+        assert_eq!(
+            decode_recording_owned(&out, RecordingLimits::default())
+                .unwrap()
+                .archive,
+            archive
+        );
+    }
+    crate::binary::compress::compress_block(&[7; 1024], &mut out).unwrap();
+    assert_eq!(out.as_ptr(), ptr);
+    assert_eq!(
+        out,
+        b"BXLZ\x00\x04\x00\x00\x00\x00\x00\x00\x00\x07\xbf\xbc\x03\x00"
+    );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn stream_adapters_agree_on_bytes_and_truncated_records() {
+    for compress in [false, true] {
+        let config = StreamChunkConfig {
+            compress,
+            frames_per_chunk: 3,
+            max_chunk_bytes: 150,
+        };
+        let mut memory =
+            ChunkedRecordingWriter::try_new(WorldKind::World3d, 0.01, "peer", config).unwrap();
+        let mut io =
+            StreamingRecordingWriter::try_new(Vec::new(), WorldKind::World3d, 0.01, "peer", config)
+                .unwrap();
+        for tick in 0..7 {
+            let mut frame = RecordingFrame::new(tick, [tick as u8; 32]);
+            frame.note = Some("note".to_string());
+            memory.push_frame(frame.clone()).unwrap();
+            io.write_frame(frame).unwrap();
+        }
+        let wire = memory.finish().unwrap();
+        assert_eq!(wire, io.finish().unwrap());
+        let limits = RecordingLimits::default();
+        for end in 0..wire.len() {
+            let partial = &wire[..end];
+            let slice_error = ChunkedRecordingDecoder::decode_all(partial, limits).unwrap_err();
+            let err = StreamingRecordingReader::new(partial, limits)
+                .and_then(|r| r.read_all())
+                .unwrap_err();
+            assert!(matches!(err, StreamingRecordingError::Physics(e) if e == slice_error));
+        }
+    }
+}

@@ -25,26 +25,22 @@ fn hash4(bytes: &[u8]) -> usize {
     (word.wrapping_mul(2_654_435_761) >> (32 - HASH_BITS)) as usize
 }
 
-fn emit_literals(mut slice: &[u8], out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+fn emit_literals(mut slice: &[u8], emit: &mut impl FnMut(&[u8])) {
     while !slice.is_empty() {
         let take = slice.len().min(MAX_LITERAL_CHUNK);
-        let overhead = if take <= 127 { 1 } else { 3 };
-        out.try_reserve(overhead + take)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
         if take <= 127 {
-            out.push((take - 1) as u8);
+            emit(&[(take - 1) as u8]);
         } else {
-            out.push(127);
+            emit(&[127]);
             let extra = (take - 128) as u16;
-            out.extend_from_slice(&extra.to_le_bytes());
+            emit(&extra.to_le_bytes());
         }
-        out.extend_from_slice(&slice[..take]);
+        emit(&slice[..take]);
         slice = &slice[take..];
     }
-    Ok(())
 }
 
-fn emit_match(offset: usize, mut match_len: usize, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+fn emit_match(offset: usize, mut match_len: usize, emit: &mut impl FnMut(&[u8])) {
     debug_assert!((1..=MAX_OFFSET).contains(&offset));
     debug_assert!(match_len >= MIN_MATCH_LEN);
     let long_offset = offset > 256;
@@ -62,52 +58,57 @@ fn emit_match(offset: usize, mut match_len: usize, out: &mut Vec<u8>) -> Result<
         if long_offset {
             token |= 0x40;
         }
-        out.try_reserve(5)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
         if take <= 66 {
             token |= (take - MIN_MATCH_LEN) as u8;
-            out.push(token);
+            emit(&[token]);
         } else {
             token |= 63;
-            out.push(token);
+            emit(&[token]);
             let extra = (take - 67) as u16;
-            out.extend_from_slice(&extra.to_le_bytes());
+            emit(&extra.to_le_bytes());
         }
         if long_offset {
             let raw = (offset - 1) as u16;
-            out.extend_from_slice(&raw.to_le_bytes());
+            emit(&raw.to_le_bytes());
         } else {
-            out.push((offset - 1) as u8);
+            emit(&[(offset - 1) as u8]);
         }
         match_len -= take;
     }
-    Ok(())
+}
+
+// Every match costs at least one byte less than its input, paying for the
+// preceding short literal token. Long literals need three bytes per >=128
+// input bytes. Allow one final short run without a following match.
+pub(super) fn encoded_bound(len: usize) -> usize {
+    len.saturating_add(HEADER_LEN + 1 + 3 * (len / 128))
 }
 
 /// Deterministically compresses `input` into a self-describing `BXLZ` block.
 ///
 /// The destination buffer `out` is replaced atomically only on success.
 pub fn compress_block(input: &[u8], out: &mut Vec<u8>) -> Result<(), PhysicsError> {
-    let mut encoded = Vec::new();
-    let initial_cap = HEADER_LEN.saturating_add(input.len() / 2);
-    encoded
-        .try_reserve(initial_cap)
-        .map_err(|_| PhysicsError::CapacityExceeded)?;
-    encoded.extend_from_slice(COMPRESS_MAGIC);
-    encoded.extend_from_slice(&(input.len() as u64).to_le_bytes());
-
-    if input.len() < MIN_MATCH_LEN {
-        emit_literals(input, &mut encoded)?;
-        *out = encoded;
-        return Ok(());
+    // Only count tokens on a cold or tightly sized buffer. A warm buffer can
+    // emit in one pass without a fallible operation after clearing the old data.
+    if out.capacity() < encoded_bound(input.len()) {
+        let mut size = 0usize;
+        encode_block(input, |part| size = size.saturating_add(part.len()));
+        out.try_reserve(size.saturating_sub(out.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
     }
+    out.clear();
+    encode_block(input, |part| out.extend_from_slice(part));
+    Ok(())
+}
 
-    let mut table = Vec::new();
-    table
-        .try_reserve_exact(HASH_SIZE)
-        .map_err(|_| PhysicsError::CapacityExceeded)?;
-    table.resize(HASH_SIZE, u32::MAX);
-
+pub(super) fn encode_block(input: &[u8], mut emit: impl FnMut(&[u8])) {
+    emit(COMPRESS_MAGIC);
+    emit(&(input.len() as u64).to_le_bytes());
+    if input.len() < MIN_MATCH_LEN {
+        emit_literals(input, &mut emit);
+        return;
+    }
+    let mut table = [u32::MAX; HASH_SIZE];
     let mut anchor = 0usize;
     let mut pos = 0usize;
     let limit = input.len() - MIN_MATCH_LEN;
@@ -158,9 +159,9 @@ pub fn compress_block(input: &[u8], out: &mut Vec<u8>) -> Result<(), PhysicsErro
             }
 
             if anchor < pos {
-                emit_literals(&input[anchor..pos], &mut encoded)?;
+                emit_literals(&input[anchor..pos], &mut emit);
             }
-            emit_match(offset, match_len, &mut encoded)?;
+            emit_match(offset, match_len, &mut emit);
 
             // Populate hash entries near the end of long matches for better back-reference hits.
             if match_len >= 6
@@ -179,11 +180,8 @@ pub fn compress_block(input: &[u8], out: &mut Vec<u8>) -> Result<(), PhysicsErro
     }
 
     if anchor < input.len() {
-        emit_literals(&input[anchor..], &mut encoded)?;
+        emit_literals(&input[anchor..], &mut emit);
     }
-
-    *out = encoded;
-    Ok(())
 }
 
 pub(super) fn decoded_len(input: &[u8]) -> Result<usize, PhysicsError> {
@@ -211,13 +209,21 @@ pub fn decompress_block(
         return Err(PhysicsError::CapacityExceeded);
     }
 
-    // Reserve conservatively so a tiny forged header claiming a huge length cannot OOM upfront.
-    let initial_cap = expected_len.min(input.len().saturating_mul(8).max(64));
-    let mut decoded = Vec::new();
-    decoded
-        .try_reserve(initial_cap)
+    // Validate token lengths and back-references before reserving the claimed
+    // size or overwriting old bytes. Both passes parse the same immutable input.
+    walk_block(input, expected_len, None)?;
+    out.try_reserve(expected_len.saturating_sub(out.len()))
         .map_err(|_| PhysicsError::CapacityExceeded)?;
+    out.clear();
+    walk_block(input, expected_len, Some(out))
+}
 
+fn walk_block(
+    input: &[u8],
+    expected_len: usize,
+    mut output: Option<&mut Vec<u8>>,
+) -> Result<(), PhysicsError> {
+    let mut produced = 0usize;
     let mut pos = HEADER_LEN;
     while pos < input.len() {
         let token = input[pos];
@@ -240,17 +246,13 @@ pub fn decompress_block(
             let lit = input.get(pos..end).ok_or(PhysicsError::BinaryMalformed)?;
             pos = end;
 
-            let new_len = decoded
-                .len()
-                .checked_add(lit_len)
-                .ok_or(PhysicsError::BinaryMalformed)?;
-            if new_len > expected_len || new_len > max_output_bytes {
+            if lit_len > expected_len - produced {
                 return Err(PhysicsError::BinaryMalformed);
             }
-            decoded
-                .try_reserve(lit_len)
-                .map_err(|_| PhysicsError::CapacityExceeded)?;
-            decoded.extend_from_slice(lit);
+            produced += lit_len;
+            if let Some(decoded) = &mut output {
+                decoded.extend_from_slice(lit);
+            }
         } else {
             let long_offset = (token & 0x40) != 0;
             let low = (token & 0x3F) as usize;
@@ -275,23 +277,16 @@ pub fn decompress_block(
                 raw as usize + 1
             };
 
-            if offset == 0 || offset > decoded.len() {
+            if offset > produced || match_len > expected_len - produced {
                 return Err(PhysicsError::BinaryMalformed);
             }
-            let new_len = decoded
-                .len()
-                .checked_add(match_len)
-                .ok_or(PhysicsError::BinaryMalformed)?;
-            if new_len > expected_len || new_len > max_output_bytes {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            decoded
-                .try_reserve(match_len)
-                .map_err(|_| PhysicsError::CapacityExceeded)?;
-
+            produced += match_len;
+            let Some(decoded) = &mut output else {
+                continue;
+            };
             if offset == 1 {
                 let byte = decoded[decoded.len() - 1];
-                decoded.resize(new_len, byte);
+                decoded.resize(produced, byte);
             } else if offset >= match_len {
                 let start = decoded.len() - offset;
                 decoded.extend_from_within(start..start + match_len);
@@ -303,12 +298,9 @@ pub fn decompress_block(
             }
         }
     }
-
-    if decoded.len() != expected_len {
+    if produced != expected_len {
         return Err(PhysicsError::BinaryMalformed);
     }
-
-    *out = decoded;
     Ok(())
 }
 
