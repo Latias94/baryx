@@ -41,7 +41,7 @@ const PRIO_STATIC: u8 = 2;
 const REFERENCE_HZ: f32 = 60.;
 const PENETRATION_PUSH_RATE: f32 = 0.2 * REFERENCE_HZ;
 
-pub(crate) type ContactKey = (bool, u64, u64, u64, u32);
+pub(crate) type ContactKey = (u8, u64, u64, u64, u32);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Hit<V, P> {
@@ -95,7 +95,7 @@ impl<V: Vector, P: Copy> Hit<V, P> {
 
     pub(crate) fn key(self) -> ContactKey {
         (
-            self.contact.peer.is_some(),
+            self.contact.target_kind(),
             self.contact.body.raw(),
             self.contact.shape.raw(),
             self.contact.peer.unwrap_or(0),
@@ -331,7 +331,24 @@ pub(crate) struct Push<V, P> {
     pub(crate) impulse: V,
 }
 
+// Computing the response of an articulated link requires mutable ABA scratch.
+// Preserve the listener-approved approach speed until the host releases its view.
+#[cfg(feature = "3d")]
+#[derive(Clone, Copy)]
+pub(crate) struct DeferredPush<V, P> {
+    pub(crate) body: BodyId,
+    pub(crate) point: P,
+    pub(crate) normal: V,
+    pub(crate) speed: f32,
+    pub(crate) order: usize,
+    pub(crate) down: V,
+}
+
 pub(crate) struct Scratch<V: Vector, P> {
+    #[cfg(feature = "3d")]
+    pub(crate) deferred: Vec<DeferredPush<V, P>>,
+    #[cfg(feature = "3d")]
+    pub(crate) remaining_budget: f32,
     crushed: bool,
     hits: Vec<Hit<V, P>>,
     pub(crate) reduced: Vec<Hit<V, P>>,
@@ -363,6 +380,14 @@ impl<V: Vector, P> Scratch<V, P> {
         result
     }
 
+    // A single moving link can contribute both a predictive and a blocking
+    // impact per pass as its speed changes across frames.
+    #[cfg(feature = "3d")]
+    pub(crate) fn reserve_impacts(&mut self, sweeps: u32) {
+        self.impacts.clear();
+        self.impacts.reserve(2 * sweeps as usize);
+    }
+
     pub(crate) fn commit_contacts(&mut self, active: &mut ActiveContacts<V, P>) {
         core::mem::swap(active, &mut self.temp_active);
     }
@@ -386,6 +411,10 @@ impl<V: Vector, P> Default for Scratch<V, P> {
             impacts: Vec::new(),
             push_candidates: Vec::new(),
             temp_active: ActiveContacts::new(),
+            #[cfg(feature = "3d")]
+            deferred: Vec::new(),
+            #[cfg(feature = "3d")]
+            remaining_budget: 0.,
             pushes: Vec::new(),
         }
     }

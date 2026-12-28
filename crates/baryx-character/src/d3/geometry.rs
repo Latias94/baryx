@@ -244,7 +244,7 @@ pub(super) fn conveyor_velocity_3d<P: WorldPos3>(
     if contact.peer.is_some() {
         return Vec3::ZERO;
     }
-    let Some(desc) = query.shape(contact.shape) else {
+    let Some(desc) = descriptor(query, contact.shape) else {
         return Vec3::ZERO;
     };
     if desc.tangent_speed == 0. || !desc.tangent_speed.is_finite() {
@@ -362,6 +362,7 @@ pub(super) struct QueryScratch3d<P> {
     pub(super) casts: ShapeCastScratch3d,
     pub(super) hits: Vec<WorldShapeCastHit3d<P>>,
     pub(super) excluded: Vec<ShapeId>,
+    pub(super) links: Vec<(baryx_3d::ArticulationLinkId, ShapeId, Transform3)>,
     pub(super) padded_hulls: Vec<(Shape3d, f32, Shape3d)>,
     pub(super) saved_contacts: ActiveContacts<Vec3, P>,
 }
@@ -373,6 +374,7 @@ impl<P> Default for QueryScratch3d<P> {
             casts: ShapeCastScratch3d::default(),
             hits: Vec::new(),
             excluded: Vec::new(),
+            links: Vec::new(),
             padded_hulls: Vec::new(),
             saved_contacts: ActiveContacts::new(),
         }
@@ -469,5 +471,76 @@ pub(super) fn lift<P: WorldPos3>(
             can_receive_impulses: !is_sensor,
             had_collision: false,
         },
+    }
+}
+
+// Link colliders occupy a separate even-generation handle space. A tree callback
+// body alone cannot distinguish its links. Mirror the collider key in the motion
+// solver's body slot so it is reversible and never resolves as a rigid body.
+pub(super) fn link_body(shape: ShapeId) -> BodyId {
+    BodyId::from_raw(shape.index, shape.generation)
+}
+
+pub(super) fn link_id<P: WorldPos3>(
+    world: &baryx_3d::World3dCore<P>,
+    body: BodyId,
+) -> Option<baryx_3d::ArticulationLinkId> {
+    if body.generation & 1 != 0 || body.is_null() {
+        return None;
+    }
+    world
+        .articulation_shape(ShapeId::from_raw(body.index, body.generation))
+        .map(|(id, _)| id)
+}
+
+pub(super) fn descriptor<P: WorldPos3>(
+    world: &baryx_3d::World3dCore<P>,
+    shape: ShapeId,
+) -> Option<&baryx_3d::ShapeDesc3d> {
+    if shape.generation & 1 == 0 {
+        world.articulation_shape(shape).map(|(_, desc)| desc)
+    } else {
+        world.shape(shape)
+    }
+}
+
+pub(super) fn material(shape: &Shape3d, sub: u32, fallback: u16) -> u32 {
+    let id = match shape.baked() {
+        Shape3d::TriMesh(mesh) => mesh.surface_by_subshape(sub).map(|(_, id)| id),
+        Shape3d::HeightField(g) => g
+            .decode_subshape_id(sub)
+            .map(|(x, z, _)| g.cell_material(x, z)),
+        Shape3d::Voxels(g) => g
+            .decode_subshape_id(sub)
+            .map(|(x, y, z, _, _)| g.cell_material(x, y, z)),
+        _ => None,
+    };
+    u32::from(id.filter(|&id| id != 0).unwrap_or(fallback))
+}
+
+impl<P: WorldPos3> CharacterContact<Vec3, P> {
+    /// Resolve this contact's live owner, including a specific articulated link.
+    pub fn target_3d(&self, world: &baryx_3d::World3dCore<P>) -> Option<baryx_3d::QueryTarget3d> {
+        use baryx_3d::QueryTarget3d;
+        if self.peer.is_some() {
+            return None;
+        }
+        if self.shape.generation & 1 == 0 {
+            world
+                .articulation_shape(self.shape)
+                .map(|(id, _)| QueryTarget3d::ArticulationLink(id))
+        } else {
+            world.shape_owner(self.shape).map(QueryTarget3d::RigidBody)
+        }
+    }
+
+    /// Resolve registered surface friction or the fixture's fallback coefficient.
+    pub fn friction_3d(&self, world: &baryx_3d::World3dCore<P>) -> Option<f32> {
+        let desc = descriptor(world, self.shape)?;
+        Some(
+            world
+                .material(u16::try_from(self.material).ok()?)
+                .map_or(desc.friction, |m| m.friction),
+        )
     }
 }

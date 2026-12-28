@@ -27,7 +27,7 @@ std = [
     "baryx-3d?/std",
 ]
 "2d" = ["dep:baryx-foundation", "dep:baryx-core", "dep:baryx-geom2d", "dep:baryx-2d"]
-"3d" = ["dep:baryx-foundation", "dep:baryx-core", "dep:baryx-geom3d", "dep:baryx-3d"]
+"3d" = ["dep:baryx-foundation", "dep:baryx-core", "dep:baryx-geom3d", "dep:baryx-3d", "baryx-3d/articulation"]
 f64-world = ["baryx-2d?/f64-world", "baryx-3d?/f64-world"]
 glam = [
     "baryx-foundation?/glam",

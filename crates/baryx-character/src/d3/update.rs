@@ -1,8 +1,8 @@
-use super::geometry::{conveyor_velocity_3d, validate_peers_3d};
+use super::geometry::{conveyor_velocity_3d, link_id, validate_peers_3d};
 use super::scene::VelView3d;
 use super::{CharacterPeer3d, CharacterUpdateSettings3d, CharacterVirtual3d};
 use crate::{
-    motion::{self, StepMotion},
+    motion::{self, SceneVelocity, StepMotion},
     state::*,
 };
 use baryx_3d::{
@@ -150,6 +150,9 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             if contact.peer.is_some() {
                 return Ok(Some(contact.velocity));
             }
+            if link_id(query, contact.body).is_some() {
+                return Ok(VelView3d { query, peers: &[] }.contact_velocity(contact));
+            }
             if query.is_body_enabled(contact.body) == Some(true) {
                 let base = query.try_velocity_at_point(contact.body, contact.position)?;
                 let conv = conveyor_velocity_3d(query, contact);
@@ -174,6 +177,17 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         motion::refresh_velocity(&mut self.state, |contact| {
             if contact.peer.is_some() {
                 return Ok(Some(contact.velocity));
+            }
+            if link_id(query, contact.body).is_some() {
+                let view = VelView3d { query, peers: &[] };
+                if let Some(motion) = view.dynamic_motion(contact.body, dt) {
+                    return Ok(Some(
+                        (motion.displacement(position, 1.) * (1. / dt)
+                            + conveyor_velocity_3d(query, contact))
+                        .flush_subnormal(),
+                    ));
+                }
+                return Ok(view.contact_velocity(contact));
             }
             if query.is_body_enabled(contact.body) != Some(true) {
                 return Ok(None);
@@ -370,6 +384,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             peers,
             self.peer_id,
         );
+        self.scratch.reserve_impacts(cfg.sweeps);
         let state = self.scratch.stage_contacts(|pending, scratch| {
             motion::step(
                 cfg, state, pending, dt, gravity, settings, &mut scene, listener, scratch,
@@ -388,7 +403,15 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     ) -> Result {
         let proxy = self.prepare_proxy_sync(query, state.profile)?;
         self.scratch.commit_contacts(&mut self.active_contacts);
+        self.link_pushes.stage(
+            &mut self.scratch,
+            state.tuning(self.static_cfg).inverse_mass,
+        );
         for push in &self.scratch.pushes {
+            if push.body.generation & 1 == 0 {
+                self.link_pushes.weight = Some(*push);
+                continue;
+            }
             commands.push(
                 push.body,
                 BodyWrite3d::ImpulseAtPoint {

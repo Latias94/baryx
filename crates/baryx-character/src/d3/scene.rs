@@ -1,7 +1,7 @@
 use super::CharacterPeer3d;
 use super::geometry::{
-    QueryScratch3d, bottom, conveyor_velocity_3d, horiz_extent_3d, inflate_shape_3d, lift, mid_up,
-    shape_center_local_3d, shape_radius_3d,
+    QueryScratch3d, bottom, conveyor_velocity_3d, descriptor, horiz_extent_3d, inflate_shape_3d,
+    lift, link_body, link_id, material, mid_up, shape_center_local_3d, shape_radius_3d,
 };
 use crate::{
     motion::{self, Hit, Rotation, Scene, SceneVelocity, StepMotion},
@@ -31,7 +31,90 @@ pub(super) struct Scene3d<'a, P: WorldPos3> {
     pub(super) scratch: &'a mut QueryScratch3d<P>,
 }
 
+impl<P: WorldPos3> QueryScratch3d<P> {
+    fn collect_links(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        origin: P,
+        area: baryx_foundation::math::Aabb3,
+        filter: QueryFilter3d,
+    ) -> Result {
+        self.links.clear();
+        query.visit_articulation_shapes_in_aabb(origin, area, filter, |link, shape, _, pose| {
+            self.links.push((link, shape, pose))
+        })?;
+        self.links
+            .sort_unstable_by_key(|&(link, shape, _)| (link, shape));
+        Ok(())
+    }
+}
+
 impl<P: WorldPos3> Scene3d<'_, P> {
+    fn link_contacts(
+        &mut self,
+        pose: BodyPose3d<P>,
+        margin: f32,
+        filter: QueryFilter3d,
+        options: ShapeQueryOptions3d,
+        out: &mut Vec<Hit<Vec3, P>>,
+    ) -> Result {
+        let ta = Transform3 {
+            p: Vec3::ZERO,
+            q: pose.q,
+        };
+        let mut area = self.shape.compute_aabb(ta);
+        area.min -= Vec3::splat(margin);
+        area.max += Vec3::splat(margin);
+        self.scratch.collect_links(
+            self.query,
+            pose.p,
+            pose.p.conservative_world_aabb(area),
+            filter,
+        )?;
+        for &(_, shape, tb) in &self.scratch.links {
+            let (_, desc) = self
+                .query
+                .articulation_shape(shape)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            baryx_geom3d::manifold::visit_oriented_patches_3d_with_options(
+                self.shape,
+                ta,
+                &desc.shape,
+                tb,
+                margin,
+                options,
+                self.query.config().simd_mode,
+                |sub, m, n, _| {
+                    for i in 0..m.point_count as usize {
+                        if let Some(h) = ShapeCastHit3d::from_manifold(&m, i, ta, tb, sub) {
+                            out.push(Hit {
+                                fraction: 0.,
+                                status: h.status.into(),
+                                contact: CharacterContact {
+                                    body: link_body(shape),
+                                    shape,
+                                    peer: None,
+                                    subshape: sub,
+                                    material: material(&desc.shape, sub, desc.material_id),
+                                    position: pose.p.shifted(h.witness_target),
+                                    normal: h.contact_normal,
+                                    surface_normal: -n,
+                                    velocity: Vec3::ZERO,
+                                    separation: h.separation,
+                                    is_sensor: false,
+                                    can_push_character: true,
+                                    can_receive_impulses: true,
+                                    had_collision: false,
+                                },
+                            });
+                        }
+                    }
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn shape_pos(&self, position: P, rotation: Quat) -> P {
         if self.shape_offset == Vec3::ZERO {
             position
@@ -100,105 +183,107 @@ impl<P: WorldPos3> Scene3d<'_, P> {
             p: arm,
             q: self.rotation,
         };
+        let radius =
+            arm.length() + shape_center_local_3d(self.shape).length() + shape_radius_3d(self.shape);
+        let arc = baryx_foundation::math::Aabb3::new(Vec3::splat(-radius), Vec3::splat(radius));
+        self.scratch.collect_links(
+            query,
+            position,
+            position.conservative_world_aabb(arc),
+            self.solid_filter,
+        )?;
         let mut used = 0;
-        let mut sweep =
-            |target: &Shape3d, pose: Transform3, body, shape, peer, padding: f32| -> Result {
-                let emit = |h: baryx_geom3d::ShapeCastHit3d| {
-                    if matches!(h.status, Separating | ZeroMotion)
-                        || (h.back_face
-                            && self.solid_filter.back_face_mode == BackFaceMode::IgnoreBackFaces)
-                    {
-                        return;
-                    }
-                    consider(Hit {
-                        fraction: h.fraction,
-                        status: h.status.into(),
-                        contact: CharacterContact {
-                            body,
-                            shape,
-                            peer,
-                            subshape: h.subshape,
-                            material: match target.baked() {
-                                Shape3d::HeightField(grid) => grid
-                                    .decode_subshape_id(h.subshape)
-                                    .map_or(0, |(x, z, _)| u32::from(grid.cell_material(x, z))),
-                                Shape3d::Voxels(grid) => grid
-                                    .decode_subshape_id(h.subshape)
-                                    .map_or(0, |(x, y, z, _, _)| {
-                                        u32::from(grid.cell_material(x, y, z))
-                                    }),
-                                _ => 0,
-                            },
-                            position: position.shifted(h.witness_target),
-                            normal: h.contact_normal,
-                            surface_normal: h.surface_normal,
-                            velocity: Vec3::ZERO,
-                            separation: h.separation,
-                            is_sensor: false,
-                            can_push_character: true,
-                            can_receive_impulses: peer.is_none(),
-                            had_collision: false,
-                        },
-                    });
-                };
-                let mode = query.config().simd_mode;
-                if arm == Vec3::ZERO {
-                    baryx_geom3d::visit_cast_hits_3d_with_options(
-                        self.shape,
-                        start,
-                        Vec3::ZERO,
-                        angular,
-                        target,
-                        pose,
-                        1.,
-                        128,
-                        ShapeQueryOptions3d {
-                            extra_convex_radius: padding,
-                            ..Default::default()
-                        },
-                        mode,
-                        emit,
-                    );
-                } else {
-                    let mut moving = None;
-                    let mut padded = None;
-                    if padding > 0. {
-                        padded = inflate_shape_3d(target, padding);
-                        if padded.is_none() {
-                            moving = inflate_shape_3d(self.shape, padding);
-                            if moving.is_none() {
-                                padded = Some(super::geometry::padded_pivot_peer(
-                                    target,
-                                    padding,
-                                    &mut self.scratch.padded_hulls,
-                                    &mut used,
-                                )?);
-                            }
+        let mut sweep = |target: &Shape3d,
+                         pose: Transform3,
+                         body,
+                         shape,
+                         peer,
+                         padding: f32,
+                         fallback: u16|
+         -> Result {
+            let emit = |h: baryx_geom3d::ShapeCastHit3d| {
+                if matches!(h.status, Separating | ZeroMotion)
+                    || (h.back_face
+                        && self.solid_filter.back_face_mode == BackFaceMode::IgnoreBackFaces)
+                {
+                    return;
+                }
+                consider(Hit {
+                    fraction: h.fraction,
+                    status: h.status.into(),
+                    contact: CharacterContact {
+                        body,
+                        shape,
+                        peer,
+                        subshape: h.subshape,
+                        material: material(target, h.subshape, fallback),
+                        position: position.shifted(h.witness_target),
+                        normal: h.contact_normal,
+                        surface_normal: h.surface_normal,
+                        velocity: Vec3::ZERO,
+                        separation: h.separation,
+                        is_sensor: false,
+                        can_push_character: true,
+                        can_receive_impulses: peer.is_none(),
+                        had_collision: false,
+                    },
+                });
+            };
+            let mode = query.config().simd_mode;
+            if arm == Vec3::ZERO {
+                baryx_geom3d::visit_cast_hits_3d_with_options(
+                    self.shape,
+                    start,
+                    Vec3::ZERO,
+                    angular,
+                    target,
+                    pose,
+                    1.,
+                    128,
+                    ShapeQueryOptions3d {
+                        extra_convex_radius: padding,
+                        ..Default::default()
+                    },
+                    mode,
+                    emit,
+                );
+            } else {
+                let mut moving = None;
+                let mut padded = None;
+                if padding > 0. {
+                    padded = inflate_shape_3d(target, padding);
+                    if padded.is_none() {
+                        moving = inflate_shape_3d(self.shape, padding);
+                        if moving.is_none() {
+                            padded = Some(super::geometry::padded_pivot_peer(
+                                target,
+                                padding,
+                                &mut self.scratch.padded_hulls,
+                                &mut used,
+                            )?);
                         }
                     }
-                    baryx_geom3d::visit_pivot_hits_3d(
-                        moving.as_ref().unwrap_or(self.shape),
-                        start,
-                        Vec3::ZERO,
-                        angular,
-                        arm,
-                        padded.as_ref().unwrap_or(target),
-                        pose,
-                        Vec3::ZERO,
-                        Vec3::ZERO,
-                        1.,
-                        mode,
-                        emit,
-                    );
                 }
-                Ok(())
-            };
+                baryx_geom3d::visit_pivot_hits_3d(
+                    moving.as_ref().unwrap_or(self.shape),
+                    start,
+                    Vec3::ZERO,
+                    angular,
+                    arm,
+                    padded.as_ref().unwrap_or(target),
+                    pose,
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                    1.,
+                    mode,
+                    emit,
+                );
+            }
+            Ok(())
+        };
         if arm != Vec3::ZERO {
             // A sphere about the pivot encloses every orientation, including the
             // part of the arc outside the swept chord. Visit each fixture once.
-            let radius = arm.length()
-                + shape_center_local_3d(self.shape).length()
-                + shape_radius_3d(self.shape);
             let bounds = Shape3d::Sphere(Sphere3d {
                 center: Vec3::ZERO,
                 radius,
@@ -230,17 +315,45 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                     p: tf.p.difference(position),
                     q: tf.q,
                 } * desc.local_transform;
-                sweep(&desc.shape, pose, h.body, h.shape, None, 0.)?;
+                sweep(
+                    &desc.shape,
+                    pose,
+                    h.body,
+                    h.shape,
+                    None,
+                    0.,
+                    desc.material_id,
+                )?;
             }
+        }
+        for &(_, shape, pose) in &self.scratch.links {
+            let (_, desc) = query
+                .articulation_shape(shape)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            sweep(
+                &desc.shape,
+                pose,
+                link_body(shape),
+                shape,
+                None,
+                0.,
+                desc.material_id,
+            )?;
         }
         for peer in self.peers {
             if self.self_peer_id == Some(peer.id) {
                 continue;
             }
             let pose = Transform3 {
-                p: peer.position.difference(position),
+                p: peer.position.difference(position) + peer.linear_velocity * self.peer_elapsed,
                 q: peer.rotation,
             };
+            let mut padded = arc;
+            padded.min -= Vec3::splat(peer.padding);
+            padded.max += Vec3::splat(peer.padding);
+            if !pose.p.is_finite() || !padded.intersects(peer.shape.compute_aabb(pose)) {
+                continue;
+            }
             sweep(
                 peer.shape,
                 pose,
@@ -248,6 +361,7 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                 ShapeId::NULL,
                 Some(peer.id),
                 peer.padding,
+                0,
             )?;
         }
         self.scratch.padded_hulls.truncate(used);
@@ -304,6 +418,9 @@ impl<P: WorldPos3> SceneVelocity<Vec3, P> for VelView3d<'_, P> {
         if let Some(peer_id) = contact.peer {
             return Ok(self.peer_by_id(peer_id).map(|p| p.linear_velocity));
         }
+        if contact.body.generation & 1 == 0 {
+            return Ok(self.contact_velocity(contact));
+        }
         if self.query.is_body_enabled(contact.body) != Some(true) {
             return Ok(None);
         }
@@ -333,9 +450,14 @@ impl<P: WorldPos3> SceneVelocity<Vec3, P> for VelView3d<'_, P> {
         if let Some(peer_id) = contact.peer {
             return self.peer_by_id(peer_id).map(|p| p.linear_velocity);
         }
-        let base = self
-            .query
-            .velocity_at_point(contact.body, contact.position)?;
+        let base = if let Some(link) = link_id(self.query, contact.body) {
+            let pose = self.query.articulation_link_pose(link).ok()?;
+            let v = self.query.articulation_link_velocity(link).ok()?;
+            Self::point_velocity_from_body(pose.p, contact.position, v.linear, v.angular)
+        } else {
+            self.query
+                .velocity_at_point(contact.body, contact.position)?
+        };
         let conv = conveyor_velocity_3d(self.query, contact);
         Some((base + conv).flush_subnormal())
     }
@@ -345,6 +467,11 @@ impl<P: WorldPos3> SceneVelocity<Vec3, P> for VelView3d<'_, P> {
     }
 
     fn body_motion_state(&self, body: BodyId, dt: Option<f32>) -> Option<(P, Vec3, Vec3)> {
+        if let Some(link) = link_id(self.query, body) {
+            let pose = self.query.articulation_link_pose(link).ok()?;
+            let v = self.query.articulation_link_velocity(link).ok()?;
+            return Some((pose.p, v.linear, v.angular));
+        }
         let tf = self.query.body_transform(body)?;
         let (lin, ang) = match self.query.body_type(body)? {
             BodyType::Static => (Vec3::ZERO, Vec3::ZERO),
@@ -527,7 +654,13 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                 .filter(|hit| self.overflow_excluded != Some(hit.body))
                 .map(|hit| lift(query, hit)),
         );
-        Ok(())
+        self.link_contacts(
+            BodyPose3d::new(shape_pos, self.rotation),
+            margin,
+            dyn_filter,
+            options,
+            out,
+        )
     }
 
     fn contacts_at(
@@ -564,6 +697,13 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                 .map(|hit| lift(query, hit)),
         );
 
+        self.link_contacts(
+            BodyPose3d::new(shape_pos, rotation),
+            margin,
+            self.filter,
+            options,
+            out,
+        )?;
         // Pure read-only peer character-vs-character contacts with combined padding (P0-7).
         if self.peers.is_empty() {
             return Ok(());
@@ -684,6 +824,8 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         let area = shape_pos.conservative_world_aabb(bounds).union(
             baryx_foundation::math::Aabb3::from_f64_offset(bounds, origin.offset(delta)),
         );
+        self.scratch
+            .collect_links(query, shape_pos, area, self.solid_filter)?;
         let candidates = &mut self.scratch.excluded;
         query.query_aabb(area, self.solid_filter, candidates)?;
         let inflated = if extra_radius > 0. {
@@ -744,17 +886,25 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                 }
             }
         }
+        candidates.extend(self.scratch.links.iter().map(|&(_, shape, _)| shape));
         for &shape in candidates.iter() {
-            let body = query
-                .shape_owner(shape)
-                .ok_or(PhysicsError::InvalidHandle)?;
-            if overflow == Some(body) {
-                continue;
-            }
-            let desc = query.shape(shape).ok_or(PhysicsError::InvalidHandle)?;
-            let tf = query
-                .body_transform(body)
-                .ok_or(PhysicsError::InvalidHandle)?;
+            let (body, desc, tf) = if let Some((id, desc)) = query.articulation_shape(shape) {
+                (link_body(shape), desc, query.articulation_link_pose(id)?)
+            } else {
+                let body = query
+                    .shape_owner(shape)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                if overflow == Some(body) {
+                    continue;
+                }
+                (
+                    body,
+                    query.shape(shape).ok_or(PhysicsError::InvalidHandle)?,
+                    query
+                        .body_transform(body)
+                        .ok_or(PhysicsError::InvalidHandle)?,
+                )
+            };
             let target = (tf.p.to_dvec3() - origin).offset(tf.q.rotate(desc.local_transform.p));
             baryx_geom3d::visit_wide_cast_hits_3d_with_options(
                 self.shape,
@@ -770,15 +920,6 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                     if callback_err.is_some() {
                         return;
                     }
-                    let material = match desc.shape.baked() {
-                        Shape3d::Voxels(grid) => grid
-                            .decode_subshape_id(h.subshape)
-                            .map_or(0, |(x, y, z, _, _)| grid.cell_material(x, y, z)),
-                        Shape3d::HeightField(grid) => grid
-                            .decode_subshape_id(h.subshape)
-                            .map_or(0, |(x, z, _)| grid.cell_material(x, z)),
-                        _ => 0,
-                    };
                     let mut hit = Hit {
                         fraction: h.fraction,
                         status: h.status.into(),
@@ -787,7 +928,7 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                             shape,
                             peer: None,
                             subshape: h.subshape,
-                            material: u32::from(material),
+                            material: material(&desc.shape, h.subshape, desc.material_id),
                             position: P::from_dvec3(origin + h.precise_witnesses[1]),
                             normal: h.contact_normal,
                             surface_normal: h.surface_normal,
@@ -808,7 +949,11 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                                         (hit.contact.separation + 0.)
                                             .total_cmp(&(old.contact.separation + 0.)),
                                     )
-                                    .then(hit.contact.body.cmp(&old.contact.body))
+                                    .then_with(|| {
+                                        hit.contact
+                                            .target_3d(query)
+                                            .cmp(&old.contact.target_3d(query))
+                                    })
                                     .then(hit.contact.shape.cmp(&old.contact.shape))
                                     .then(
                                         (old.contact.surface_normal.dot(old.contact.normal) + 0.)
@@ -931,6 +1076,9 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
     }
 
     fn step_motion(&self, body: BodyId, dt: f32) -> Result<Option<StepMotion<Vec3, P, Quat>>> {
+        if link_id(self.query, body).is_some() {
+            return Ok(self.vel_view().dynamic_motion(body, dt));
+        }
         if self.query.is_body_enabled(body) != Some(true) {
             return Ok(None);
         }
@@ -970,10 +1118,19 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
     }
 
     fn body_type(&self, body: BodyId) -> Option<BodyType> {
+        if link_id(self.query, body).is_some() {
+            return Some(BodyType::Dynamic);
+        }
         self.query.body_type(body)
     }
 
     fn is_body_awake(&self, body: BodyId) -> Option<bool> {
+        if let Some(link) = link_id(self.query, body) {
+            return self
+                .query
+                .is_articulation_sleeping(link.articulation())
+                .map(|s| !s);
+        }
         self.query.is_body_awake(body)
     }
 
@@ -1027,17 +1184,24 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
             center: Vec3::ZERO,
             radius: 0.01,
         });
-        let query = self.query;
-        let overflow = self.overflow_excluded;
-        let hit = query.cast_shape_with_scratch(
-            &probe,
-            BodyPose3d::new(origin, Quat::IDENTITY),
+        let mut scene = Scene3d {
+            shape: &probe,
+            shape_offset: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            peers: &[],
+            scratch: self.scratch,
+            ..*self
+        };
+        scene.cast(
+            origin,
+            Quat::IDENTITY,
             delta,
-            self.solid_filter,
-            &mut self.scratch.casts,
-            |h| overflow != Some(h.body),
-        )?;
-        Ok(hit.map(|h| lift(query, h)))
+            0.,
+            None,
+            None,
+            &mut DefaultContactListener,
+            |_| true,
+        )
     }
 
     fn grazes_support(
@@ -1067,6 +1231,8 @@ fn grazes_support<P: WorldPos3>(
     if contact.peer.is_some() || support.peer.is_some() {
         return false;
     }
+    let stationary =
+        || VelView3d { query, peers: &[] }.contact_velocity(contact) == Some(Vec3::ZERO);
     let normal = support.surface_normal;
     if enhanced {
         let cos_normal = normal.dot(contact.normal);
@@ -1075,9 +1241,7 @@ fn grazes_support<P: WorldPos3>(
             && cos_normal < 0.99999
             && abs_f32(contact.position.difference(support.position).dot(normal)) <= 2.0e-3
             && displacement.dot(normal) >= -1.0e-4 * displacement.length()
-            && (contact.body == support.body
-                || (support.velocity == Vec3::ZERO
-                    && query.velocity_at_point(contact.body, contact.position) == Some(Vec3::ZERO)))
+            && (contact.body == support.body || (support.velocity == Vec3::ZERO && stationary()))
         {
             return true;
         }
@@ -1093,13 +1257,56 @@ fn grazes_support<P: WorldPos3>(
             .abs()
             <= 1e-4
         && displacement.dot(normal) >= -1e-5 * displacement.length()
-        && (contact.body == support.body
-            || support.velocity == Vec3::ZERO
-                && query.velocity_at_point(contact.body, contact.position) == Some(Vec3::ZERO))
-        && query.shape(contact.shape).is_some_and(|target| {
+        && (contact.body == support.body || support.velocity == Vec3::ZERO && stationary())
+        && descriptor(query, contact.shape).is_some_and(|target| {
             target.shape.is_concave()
-                && query
-                    .shape(support.shape)
+                && descriptor(query, support.shape)
                     .is_some_and(|floor| floor.filter.memberships == target.filter.memberships)
         })
+}
+
+#[test]
+fn rotation_uses_elapsed_peer_position_for_hits_and_misses() {
+    let mut world = baryx_3d::World3d::new();
+    let query = world.sync_queries().unwrap();
+    let shape = Shape3d::Sphere(Sphere3d::try_new(0.12).unwrap());
+    let arc = Vec3::new(1., 0., -1.) * core::f32::consts::SQRT_2;
+    for incoming in [true, false] {
+        let mut player = super::CharacterVirtual3d::new(
+            super::CharacterSettings3d::new(shape.clone()),
+            if incoming { arc + Vec3::Y * 5. } else { arc },
+        )
+        .unwrap();
+        player
+            .set_relative_velocity(if incoming {
+                -Vec3::Y * 10.
+            } else {
+                Vec3::Y * 10.
+            })
+            .unwrap();
+        let peers = [player.as_peer(5)];
+        let mut scratch = QueryScratch3d::default();
+        let mut scene = scratch.bind(
+            &query,
+            &shape,
+            Quat::IDENTITY,
+            Vec3::X * 2.,
+            QueryFilter3d::ALL,
+            BackFaceMode::CollideWithBackFaces,
+            false,
+            None,
+            &peers,
+            None,
+        );
+        scene.set_peer_interval(0.5, 0.);
+        let fraction = scene
+            .rotation_fraction(
+                Vec3::ZERO,
+                Vec3::Y * core::f32::consts::FRAC_PI_2,
+                None,
+                &mut DefaultContactListener,
+            )
+            .unwrap();
+        assert_eq!(fraction < 0.6, incoming);
+    }
 }

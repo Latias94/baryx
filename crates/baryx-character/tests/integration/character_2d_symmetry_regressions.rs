@@ -505,3 +505,16 @@ fn offset_rotation_hits_only_the_padded_peer_2d() {
         assert_eq!(result.applied_rotation.sin < 0.7, padding > 0.);
     }
 }
+
+#[cfg(feature = "2d")]
+#[test]
+fn character_2d_rollback_rejects_noncanonical_rotation_components() {
+    let mut p = CharacterVirtual2d::new(Default::default(), Vec2::ZERO).unwrap();
+    let mut bytes = Vec::new();
+    p.capture_state(&mut bytes);
+    let sin = 4 + 32 + 32 + 4;
+    for bad in [-0.0f32, f32::from_bits(1), 1e-25] {
+        bytes[sin..sin + 4].copy_from_slice(&bad.to_le_bytes());
+        assert_eq!(p.restore_state(&bytes), Err(PhysicsError::InvalidParameter));
+    }
+}

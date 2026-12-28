@@ -7,7 +7,7 @@ use crate::{
     BoneControl3d, HitReactionBlend3d, PhysicsControlSettings3d, RagdollBoneDesc3d, RagdollDrive3d,
     WorldSpaceControl3d,
     drive::Target,
-    math::{Res, check, finite, rotation, unit, validate_position},
+    math::{Res, check, finite, rotation, validate_position},
 };
 
 const HIT_INACTIVE_BONE: u32 = u32::MAX;
@@ -20,7 +20,7 @@ fn max_world_controls(bone_count: usize) -> usize {
 }
 
 fn canonical_f64(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x }
+    if x == 0.0 || x.is_subnormal() { 0.0 } else { x }
 }
 
 fn f64_to_words(x: f64) -> [u32; 2] {
@@ -132,26 +132,14 @@ fn decode_world_target(
     let pz = words_to_f64(words[4], words[5]);
     finite(px.is_finite() && py.is_finite() && pz.is_finite())?;
     for v in [px, py, pz] {
-        check(v.to_bits() != (-0.0f64).to_bits())?;
+        check(v.to_bits() == canonical_f64(v).to_bits())?;
         if !is_f64 {
             let f = v as f32;
             finite(f.is_finite())?;
             check(f64::from(flush_subnormal_f32(f)).to_bits() == v.to_bits())?;
         }
     }
-    let q = Quat::from_xyzw(
-        f32::from_bits(words[6]),
-        f32::from_bits(words[7]),
-        f32::from_bits(words[8]),
-        f32::from_bits(words[9]),
-    );
-    finite(q.is_finite() && q.dot(q).is_finite())?;
-    check((q.dot(q) - 1.0).abs() <= 1e-4)?;
-    check(q == q.canonical_hemisphere())?;
-    for component in [q.x, q.y, q.z, q.w] {
-        check(component.to_bits() != (-0.0f32).to_bits())?;
-        check(flush_subnormal_f32(component).to_bits() == component.to_bits())?;
-    }
+    let q = decode_rotation([words[6], words[7], words[8], words[9]])?;
     let lin = Vec3::new(
         f32::from_bits(words[10]),
         f32::from_bits(words[11]),
@@ -562,14 +550,15 @@ impl SlotState {
             s.motors_dirty = true;
         }
         for i in 0..bones {
-            let orientation = to_quat(take_words(bytes)?);
-            unit(orientation)?;
+            let orientation = decode_rotation(take_words(bytes)?)?;
             let velocity = take_words(bytes)?;
-            check(velocity[3] == 0 && to_vec(velocity).is_finite())?;
+            let v = to_vec(velocity);
+            finite(v.is_finite())?;
+            check([v.x, v.y, v.z, 0.].map(|x| flush_subnormal_f32(x).to_bits()) == velocity)?;
             if let Some(s) = dst.as_deref_mut() {
                 s.targets[i] = Target {
                     orientation,
-                    velocity: to_vec(velocity),
+                    velocity: v,
                 };
             }
         }
@@ -626,6 +615,11 @@ impl SlotState {
                 let [x, y, z, a, b, c] = take_array::<6>(bytes)?.map(f32::from_bits);
                 let pair = (Vec3::new(x, y, z), Vec3::new(a, b, c));
                 finite(pair.0.is_finite() && pair.1.is_finite())?;
+                check(
+                    [x, y, z, a, b, c]
+                        .into_iter()
+                        .all(|v| v.to_bits() == flush_subnormal_f32(v).to_bits()),
+                )?;
                 if let Some(s) = dst.as_deref_mut() {
                     s.sweep_velocities[i] = pair;
                 }
@@ -745,7 +739,7 @@ impl SlotState {
             write((tick >> 32) as u32);
             for &(v, w) in &self.sweep_velocities {
                 for x in [v.x, v.y, v.z, w.x, w.y, w.z] {
-                    write(x.to_bits());
+                    write(flush_subnormal_f32(x).to_bits());
                 }
             }
         }
@@ -756,14 +750,14 @@ impl SlotState {
 }
 
 fn encode_hit_reaction(hit: HitReactionBlend3d) -> [u32; 4] {
-    if !hit.is_active() {
+    if !hit.is_active() || flush_subnormal_f32(hit.remaining_seconds) == 0. {
         [HIT_INACTIVE_BONE, 0, 0, 0]
     } else {
         [
             hit.bone_index as u32,
-            hit.relax_strength.to_bits(),
-            hit.recovery_seconds.to_bits(),
-            hit.remaining_seconds.to_bits(),
+            flush_subnormal_f32(hit.relax_strength).to_bits(),
+            flush_subnormal_f32(hit.recovery_seconds).to_bits(),
+            flush_subnormal_f32(hit.remaining_seconds).to_bits(),
         ]
     }
 }
@@ -807,12 +801,18 @@ fn target_words(target: Target) -> [u32; 8] {
         orientation: q,
         velocity: v,
     } = target;
-    [q.x, q.y, q.z, q.w, v.x, v.y, v.z, 0.].map(f32::to_bits)
+    let q = q.canonical_hemisphere();
+    [q.x, q.y, q.z, q.w, v.x, v.y, v.z, 0.].map(|x| flush_subnormal_f32(x).to_bits())
 }
 
-fn to_quat(words: [u32; 4]) -> Quat {
+fn decode_rotation(words: [u32; 4]) -> Res<Quat> {
     let [x, y, z, w] = words.map(f32::from_bits);
-    Quat::from_xyzw(x, y, z, w)
+    let q = Quat::from_xyzw(x, y, z, w);
+    let norm = q.dot(q);
+    finite(q.is_finite() && norm.is_finite())?;
+    check((norm - 1.).abs() <= 1e-5 && q == q.canonical_hemisphere())?;
+    check([x, y, z, w].map(|v| flush_subnormal_f32(v).to_bits()) == words)?;
+    Ok(q)
 }
 
 fn take_u32(bytes: &mut &[u8]) -> Res<u32> {

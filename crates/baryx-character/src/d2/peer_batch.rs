@@ -49,6 +49,9 @@ struct Body {
 /// updates, while the incoming velocities still contain the closing speed.
 #[derive(Default)]
 pub struct CharacterPeerBatch2d<P = Vec2> {
+    #[cfg(test)]
+    narrow_pairs: usize,
+    sweep: crate::peer_sweep::PeerSweep<2>,
     bodies: Vec<Body>,
     indices: Vec<(usize, usize)>,
     impulses: Vec<CharacterPairImpulse2d<P>>,
@@ -62,6 +65,7 @@ pub type CharacterPeerBatch2dF64 = CharacterPeerBatch2d<baryx_2d::DVec2>;
 // over their common snapshot and velocity operations.
 pub trait PushController {
     type Point: Copy;
+    fn coordinates(p: Self::Point) -> [f64; 2];
     fn difference(a: Self::Point, b: Self::Point) -> Vec2;
     fn shifted(point: Self::Point, delta: Vec2) -> Self::Point;
     fn point_finite(point: Self::Point) -> bool;
@@ -73,6 +77,9 @@ macro_rules! push_controller {
     ($controller:ty, $point:ty) => {
         impl PushController for $controller {
             type Point = $point;
+            fn coordinates(p: $point) -> [f64; 2] {
+                [f64::from(p.x), f64::from(p.y)]
+            }
             fn difference(a: $point, b: $point) -> Vec2 {
                 Position::difference(a, b)
             }
@@ -110,6 +117,10 @@ impl<P> CharacterPeerBatch2d<P> {
         P: Copy,
     {
         let _fp = DeterministicFpGuard::enter();
+        #[cfg(test)]
+        {
+            self.narrow_pairs = 0;
+        }
         self.bodies.clear();
         self.indices.clear();
         self.impulses.clear();
@@ -129,48 +140,65 @@ impl<P> CharacterPeerBatch2d<P> {
         }
         self.bodies.sort_unstable_by_key(|b| b.id);
         check(self.bodies.windows(2).all(|w| w[0].id != w[1].id))?;
-        // Enumerating the sorted upper triangle generates each key exactly once.
-        for (i, a) in self.bodies.iter().enumerate() {
+        self.sweep.clear();
+        for a in &self.bodies {
+            let pa = peers[a.index].controller.snapshot()?;
+            let bounds = pa.shape.compute_aabb(Transform2 {
+                p: Vec2::ZERO,
+                q: pa.rotation,
+            });
+
+            self.sweep.add(
+                C::coordinates(pa.position),
+                [bounds.min.x, bounds.min.y],
+                [bounds.max.x, bounds.max.y],
+                pa.padding,
+            );
+        }
+        for &(i, j) in self.sweep.candidates() {
+            let (a, b) = (&self.bodies[i], &self.bodies[j]);
             let pa = peers[a.index].controller.snapshot()?;
             let ta = Transform2 {
                 p: Vec2::ZERO,
                 q: pa.rotation,
             };
-            for (j, b) in self.bodies.iter().enumerate().skip(i + 1) {
-                let pb = peers[b.index].controller.snapshot()?;
-                let tb = Transform2 {
-                    p: C::difference(pb.position, pa.position),
-                    q: pb.rotation,
-                };
-                if !tb.p.is_finite() {
-                    continue;
+
+            let pb = peers[b.index].controller.snapshot()?;
+            let tb = Transform2 {
+                p: C::difference(pb.position, pa.position),
+                q: pb.rotation,
+            };
+            if !tb.p.is_finite() {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.narrow_pairs += 1;
+            }
+            let mut best = None;
+            let mut depth = f32::INFINITY;
+            let margin = pa.padding + pb.padding;
+            let m = collide_shape_2d(pa.shape, ta, pb.shape, tb, margin, SimdMode::Auto);
+            for k in 0..m.points().len() {
+                if let Some(h) = ShapeCastHit2d::from_manifold(&m, k, ta, tb, 0)
+                    && h.separation <= margin
+                    && h.separation < depth
+                {
+                    depth = h.separation;
+                    let point = C::shifted(pa.position, (h.witness_query + h.witness_target) * 0.5);
+                    best = Some(CharacterPairImpulse2d {
+                        a: a.id,
+                        b: b.id,
+                        point,
+                        normal: -h.contact_normal,
+                        impulse: 0.,
+                    });
                 }
-                let mut best = None;
-                let mut depth = f32::INFINITY;
-                let margin = pa.padding + pb.padding;
-                let m = collide_shape_2d(pa.shape, ta, pb.shape, tb, margin, SimdMode::Auto);
-                for k in 0..m.points().len() {
-                    if let Some(h) = ShapeCastHit2d::from_manifold(&m, k, ta, tb, 0)
-                        && h.separation <= margin
-                        && h.separation < depth
-                    {
-                        depth = h.separation;
-                        let point =
-                            C::shifted(pa.position, (h.witness_query + h.witness_target) * 0.5);
-                        best = Some(CharacterPairImpulse2d {
-                            a: a.id,
-                            b: b.id,
-                            point,
-                            normal: -h.contact_normal,
-                            impulse: 0.,
-                        });
-                    }
-                }
-                if let Some(pair) = best {
-                    finite(C::point_finite(pair.point) && pair.normal.is_finite())?;
-                    self.indices.push((i, j));
-                    self.impulses.push(pair);
-                }
+            }
+            if let Some(pair) = best {
+                finite(C::point_finite(pair.point) && pair.normal.is_finite())?;
+                self.indices.push((i, j));
+                self.impulses.push(pair);
             }
         }
         let count = self.indices.len();
@@ -213,4 +241,51 @@ impl<P> CharacterPeerBatch2d<P> {
         }
         Ok(&self.impulses)
     }
+}
+
+#[test]
+fn sparse_peer_batch_culls_and_preserves_pair_order_2d() {
+    let run = |reverse: bool| {
+        let mut players: Vec<_> = (0..64)
+            .map(|id| {
+                let x = match id {
+                    0 => 1.,
+                    1 => 0.,
+                    2 => 0.5,
+                    _ => id as f32 * 5.,
+                };
+                let mut player = CharacterVirtual2d::new(
+                    crate::CharacterSettings2d::new(baryx_geom2d::Shape2d::Circle(
+                        baryx_geom2d::Circle2d::try_new(0.24).unwrap(),
+                    )),
+                    Vec2::X * x,
+                )
+                .unwrap()
+                .with_peer_id(id);
+                player.set_relative_velocity(Vec2::X * (0.5 - x)).unwrap();
+                player
+            })
+            .collect();
+        let mut peers: Vec<_> = players
+            .iter_mut()
+            .map(|controller| CharacterPushPeer2d {
+                controller,
+                resistance: 1.,
+                locked: false,
+            })
+            .collect();
+        if reverse {
+            peers.reverse();
+        }
+        let mut batch = CharacterPeerBatch2d::default();
+        let hits = batch.resolve(&mut peers).unwrap().to_vec();
+        assert_eq!(
+            hits.iter().map(|p| (p.a, p.b)).collect::<Vec<_>>(),
+            [(0, 2), (1, 2)]
+        );
+        assert!(hits.iter().all(|p| p.impulse > 0.));
+        assert_eq!(batch.narrow_pairs, 2);
+        hits
+    };
+    assert_eq!(run(false), run(true));
 }

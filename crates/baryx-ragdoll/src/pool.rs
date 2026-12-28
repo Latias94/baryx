@@ -315,6 +315,7 @@ pub struct RagdollPool3d<P: WorldPos3 = Vec3> {
     body_index: Vec<(BodyId, usize, usize)>,
     checkpoint: CoreCheckpoint3d<P>,
     commands: CommandBuffer3d<P>,
+    projection: Vec<(BodyPose3d<P>, Vec3)>,
     velocity_scratch: Vec<(Vec3, Vec3)>,
     target_scratch: Vec<Target>,
     grav_force_scratch: Vec<Vec3>,
@@ -399,6 +400,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             state,
             checkpoint,
             commands: CommandBuffer3d::default(),
+            projection: Vec::with_capacity(bone_count),
             velocity_scratch: vec![(Vec3::ZERO, Vec3::ZERO); bone_count],
             target_scratch,
             grav_force_scratch: vec![Vec3::ZERO; bone_count],
@@ -1254,15 +1256,43 @@ impl<P: WorldPos3> RagdollPool3d<P> {
     }
 
     /// Project anchor separation in stable slot and joint order after a step.
-    /// Each nonlinear Gauss-Seidel update uses the latest world-space inertia
-    /// and anchors. Kinematic bones and velocities are left untouched.
+    /// Solve only translation so angular limits, locks and velocities are preserved.
+    /// Sleeping bones retain their residual drift.
     pub fn project_joint_positions(&mut self, world: &mut World3dCore<P>, iterations: u32) -> Res {
-        if iterations == 0 {
+        // Avoid even checkpointing the world when every active slot is asleep.
+        if iterations == 0
+            || self.state.slots.iter().all(|instance| {
+                instance.mode() == RagdollMode::Parked
+                    || instance
+                        .bodies
+                        .iter()
+                        .all(|&body| world.is_body_awake(body) == Some(false))
+            })
+        {
             return Ok(());
         }
         world.try_core_transaction(&mut self.checkpoint, |world| {
             for instance in &self.state.slots {
                 if instance.mode() == RagdollMode::Parked {
+                    continue;
+                }
+                let poses = &mut self.projection;
+                poses.clear();
+                for &body in &instance.bodies {
+                    let pose = world
+                        .body_transform(body)
+                        .ok_or(PhysicsError::InvalidHandle)?;
+                    let mobility = if world.is_body_awake(body) == Some(true) {
+                        world
+                            .body_mobility_world(body)
+                            .ok_or(PhysicsError::InvalidHandle)?
+                            .1
+                    } else {
+                        Vec3::ZERO
+                    };
+                    poses.push((pose, mobility));
+                }
+                if poses.iter().all(|(_, m)| *m == Vec3::ZERO) {
                     continue;
                 }
                 for _ in 0..iterations {
@@ -1289,7 +1319,12 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                         check(
                             desc.body_a == instance.bodies[a] && desc.body_b == instance.bodies[b],
                         )?;
-                        project_anchors(world, &desc)?;
+                        project_anchors(poses, a, b, &desc)?;
+                    }
+                }
+                for (&body, &(pose, mobility)) in instance.bodies.iter().zip(poses.iter()) {
+                    if mobility != Vec3::ZERO && world.body_transform(body) != Some(pose) {
+                        world.sync_body_transform(body, pose.p, pose.q, false)?;
                     }
                 }
             }
@@ -1409,73 +1444,34 @@ impl<P: WorldPos3> RollbackParticipant<P> for RagdollPool3d<P> {
     }
 }
 
-fn project_anchors<P: WorldPos3>(world: &mut World3dCore<P>, joint: &JointDesc3d) -> Res {
-    let ids = [joint.body_a, joint.body_b];
-    let anchors = [joint.frame.local_anchor_a, joint.frame.local_anchor_b];
-    let read = |id| {
-        let pose = world
-            .body_transform(id)
-            .ok_or(PhysicsError::InvalidHandle)?;
-        let (com, mass, inertia) = world
-            .body_mobility_world(id)
-            .ok_or(PhysicsError::InvalidHandle)?;
-        Ok::<_, PhysicsError>((pose, com, mass, inertia))
-    };
-    let bodies = [read(ids[0])?, read(ids[1])?];
-    let [(a, ca, ma, ia), (b, cb, mb, ib)] = bodies;
-    let error = b.p.sub_to_f32(a.p) + b.q.rotate(anchors[1]) - a.q.rotate(anchors[0]);
-    let distance = error.length();
+fn project_anchors<P: WorldPos3>(
+    poses: &mut [(BodyPose3d<P>, Vec3)],
+    a: usize,
+    b: usize,
+    joint: &JointDesc3d,
+) -> Res {
+    let (pa, ma) = poses[a];
+    let (pb, mb) = poses[b];
+    let residual = pb.p.sub_to_f32(pa.p) + pb.q.rotate(joint.frame.local_anchor_b)
+        - pa.q.rotate(joint.frame.local_anchor_a);
+    let distance = residual.length();
     finite(distance.is_finite())?;
     if distance <= 1e-6 {
         return Ok(());
     }
-    let n = error * (1. / distance);
-    let offsets = [ca.sub_to_f32(a.p), cb.sub_to_f32(b.p)];
-    let ra = a.q.rotate(anchors[0]) - offsets[0];
-    let rb = b.q.rotate(anchors[1]) - offsets[1];
-    let ja = ra.cross(n);
-    let jb = rb.cross(n);
-    let angular = [ia.mul_vec3(ja), ib.mul_vec3(jb)];
     let mass = ma + mb;
-    let weight = n.x * n.x * mass.x
-        + n.y * n.y * mass.y
-        + n.z * n.z * mass.z
-        + ja.dot(angular[0])
-        + jb.dot(angular[1]);
-    finite(weight.is_finite())?;
-    if weight <= 0. {
-        return Ok(());
-    }
-    let lambda = distance / weight;
-    let mut rotations = [a.q, b.q];
-    let mut origin_delta = [Vec3::ZERO; 2];
-    // Bound each angular update to keep the linearized lever arm meaningful
-    // even if an explosion has separated the anchors by many body lengths.
-    for i in 0..2 {
-        let dq = angular[i] * if i == 0 { lambda } else { -lambda };
-        finite(dq.is_finite())?;
-        if dq != Vec3::ZERO {
-            let q = rotations[i];
-            rotations[i] = q.integrate_angular_velocity(clamp_vec3_len(dq, 0.25), 1.);
-            origin_delta[i] = offsets[i] - rotations[i].rotate(q.inv_rotate(offsets[i]));
-        }
-    }
-    // Recompute the residual after rotation and solve its three translational
-    // rows exactly on unlocked axes, preserving the mass-weighted center.
-    let residual = b.p.sub_to_f32(a.p) + origin_delta[1] - origin_delta[0]
-        + rotations[1].rotate(anchors[1])
-        - rotations[0].rotate(anchors[0]);
-    for i in 0..2 {
-        let (pose, _, m, _) = bodies[i];
-        let share = |w, total| if total > 0. { w / total } else { 0. };
+    finite(mass.is_finite())?;
+    let share = |w, total| if total > 0. { w / total } else { 0. };
+    for (i, sign) in [(a, 1.), (b, -1.)] {
+        let (pose, m) = &mut poses[i];
         let dx = Vec3::new(
             residual.x * share(m.x, mass.x),
             residual.y * share(m.y, mass.y),
             residual.z * share(m.z, mass.z),
-        );
-        let dp = origin_delta[i] + if i == 0 { dx } else { -dx };
-        if dp != Vec3::ZERO || rotations[i] != pose.q {
-            world.sync_body_transform(ids[i], pose.p.add_f32(dp), rotations[i], false)?;
+        )
+        .flush_subnormal();
+        if dx != Vec3::ZERO {
+            pose.p = pose.p.add_f32(dx * sign);
         }
     }
     Ok(())

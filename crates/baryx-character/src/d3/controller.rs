@@ -28,6 +28,7 @@ impl<P: WorldPos3> Clone for CharacterVirtual3d<P> {
             profiles: self.profiles.clone(),
             query_scratch: QueryScratch3d::default(),
             scratch: Scratch::default(),
+            link_pushes: Default::default(),
         }
     }
 }
@@ -69,6 +70,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             profiles: vec![profile(settings.shape)?],
             query_scratch: QueryScratch3d::default(),
             scratch: Scratch::default(),
+            link_pushes: Default::default(),
         })
     }
 
@@ -162,6 +164,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         self.active_contacts
             .entries
             .extend_from_slice(&temp[..count]);
+        self.link_pushes.clear();
         self.state = state;
         self.rotation = rotation;
         Ok(())
@@ -203,7 +206,9 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
         input.float()?,
         input.float()?,
     );
-    check((rotation.dot(rotation) - 1.).abs() <= 1e-4)?;
+    check(
+        (rotation.dot(rotation) - 1.).abs() <= 1e-5 && rotation == rotation.canonical_hemisphere(),
+    )?;
     let mut params = DynamicTuning::<Vec3>::read(&mut input, false)?;
     let flags = input.word()?;
     check(flags & !RUNTIME_FLAG_ALL == 0)?;
@@ -241,7 +246,7 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
     } else {
         None
     };
-    let departed = Surface::read_optional(&mut input)?;
+    let departed = Surface::read_optional::<Vec3>(&mut input)?;
     check(departed.is_none() || support.is_none())?;
     let count = input.word()? as usize;
     check(count <= MAX_ACTIVE_CONTACTS)?;
@@ -278,5 +283,5 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
         crushed: flags & RUNTIME_FLAG_CRUSHED != 0,
     };
     finite((state.velocity + state.carry()).is_finite())?;
-    Ok((state, rotation.canonical_hemisphere(), count))
+    Ok((state, rotation, count))
 }

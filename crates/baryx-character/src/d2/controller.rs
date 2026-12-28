@@ -309,7 +309,7 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
         let mut cursor = Read(passages_bytes);
         for _ in 0..count {
             let surface =
-                Surface::read_optional(&mut cursor)?.ok_or(PhysicsError::InvalidHandle)?;
+                Surface::read_optional::<Vec2>(&mut cursor)?.ok_or(PhysicsError::InvalidHandle)?;
             self.next_passages.push(surface);
         }
         self.active_contacts.entries.clear();
@@ -355,7 +355,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
         sin: input.float()?,
     };
     check(rotation_valid(rotation))?;
-    let ignored = Surface::read_optional(&mut input)?;
+    let ignored = Surface::read_optional::<Vec2>(&mut input)?;
     let mut params = DynamicTuning::<Vec2>::read(&mut input, true)?;
     let flags = input.word()?;
     check(flags & !RUNTIME_FLAG_ALL == 0)?;
@@ -393,7 +393,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
     } else {
         None
     };
-    let departed = Surface::read_optional(&mut input)?;
+    let departed = Surface::read_optional::<Vec2>(&mut input)?;
     check(departed.is_none() || support.is_none())?;
     let active_count = input.word()? as usize;
     check(active_count <= MAX_ACTIVE_CONTACTS)?;
@@ -439,7 +439,8 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
     let passages_bytes = input.0;
     let mut last_shape: Option<ShapeId> = None;
     for _ in 0..count {
-        let surface = Surface::read_optional(&mut input)?.ok_or(PhysicsError::InvalidHandle)?;
+        let surface =
+            Surface::read_optional::<Vec2>(&mut input)?.ok_or(PhysicsError::InvalidHandle)?;
         check(
             allowed(surface.shape)
                 && ignored.is_none_or(|ignored| ignored.shape != surface.shape)

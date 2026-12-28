@@ -143,6 +143,8 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
     scratch: &mut Scratch<V, P>,
 ) {
     scratch.pushes.clear();
+    #[cfg(feature = "3d")]
+    scratch.deferred.clear();
 
     let budget = min_f64(cfg.max_strength as f64 * dt as f64, f32::MAX as f64) as f32;
     let gravity_len = gravity.length();
@@ -197,20 +199,14 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
         .chunk_by(|lhs, rhs| lhs.hit.contact.body == rhs.hit.contact.body)
     {
         let mut strongest: Option<(f32, Push<V, P>)> = None;
-        for &Impact { hit, velocity, .. } in impacts {
+        for impact in impacts {
+            let Impact { hit, velocity, .. } = *impact;
             let contact = hit.contact;
             if contact.peer.is_some() || contact.is_sensor || !contact.can_receive_impulses {
                 continue;
             }
             let normal = hit.normal().unit();
             if normal == V::ZERO {
-                continue;
-            }
-            let Some(inverse_mass) = scene.inverse_mass(contact.body, contact.position, normal)
-            else {
-                continue;
-            };
-            if inverse_mass <= 0. {
                 continue;
             }
             // Both sides of the closing speed must refer to the same point.
@@ -221,6 +217,8 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
                     .is_some_and(|s| s.peer.is_none() && s.body == contact.body)
             {
                 state.carry()
+            } else if V::LINKS && contact.body.generation & 1 == 0 {
+                contact.velocity
             } else {
                 scene.contact_velocity(contact).unwrap_or(V::ZERO)
             };
@@ -231,6 +229,30 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
                 0.
             };
             let closing_speed = (other - velocity).dot(normal) + pen_speed;
+            #[cfg(feature = "3d")]
+            if V::LINKS && contact.body.generation & 1 == 0 {
+                if closing_speed.is_finite() && closing_speed > 0. {
+                    if scratch.deferred.is_empty() {
+                        scratch.deferred.reserve(2 * cfg.sweeps as usize);
+                    }
+                    scratch.deferred.push(super::DeferredPush {
+                        body: contact.body,
+                        point: contact.position,
+                        normal,
+                        speed: closing_speed,
+                        order: impact.order,
+                        down: g_dir,
+                    });
+                }
+                continue;
+            }
+            let Some(inverse_mass) = scene.inverse_mass(contact.body, contact.position, normal)
+            else {
+                continue;
+            };
+            if inverse_mass <= 0. {
+                continue;
+            }
             let impulse_mag = closing_speed / (inverse_mass + cfg.inverse_mass);
             if !impulse_mag.is_finite() || impulse_mag <= 0. {
                 continue;
@@ -261,6 +283,10 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
 
     // Fair proportional budget distribution instead of BodyId-order starvation (P0-8).
     let total: f32 = scratch.push_candidates.iter().map(|(m, _)| *m).sum();
+    #[cfg(feature = "3d")]
+    {
+        scratch.remaining_budget = max_f32(budget - total, 0.);
+    }
     let scale = if total > budget && total > 0. {
         budget / total
     } else {
