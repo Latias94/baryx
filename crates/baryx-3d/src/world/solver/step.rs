@@ -175,7 +175,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let topology = &mut self.solver.prepared.topology;
         // Custom blocks and awake articulated rows can reserve colors independently
         // of rigid endpoints. Rebuild throughout those epochs and on exit.
-        let cacheable = s.custom.is_empty();
+        let cacheable = !s.custom.has_active(s);
         #[cfg(feature = "articulation")]
         let cacheable = cacheable && !s.trees.any_awake();
         let reuse = topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !relinked;
@@ -760,9 +760,13 @@ impl<P: WorldPos3> World3dCore<P> {
         self.commit_breakage()?;
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
-            self.s
-                .trees
-                .finish_tick(dt, self.s.config, self.s.gravity, &mut self.events)?;
+            self.s.trees.finish_tick(
+                dt,
+                self.s.config,
+                self.s.gravity,
+                &mut self.events,
+                &mut self.s.sets.awake_set.states,
+            )?;
             self.commit_tree_wakes()?;
         }
         Ok(())

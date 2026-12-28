@@ -936,9 +936,18 @@ impl<P: WorldPos3> World3dCore<P> {
                             }
                         }
                         worst = max_f32(worst, excess);
-                        let shift = n * (excess / mass);
+                        let distance = excess / mass;
+                        finite(distance.is_finite())?;
+                        let shift = n * distance;
+                        finite(shift.is_finite() && ma.is_finite() && mb.is_finite())?;
                         let da_shift = product(ma, shift);
                         let db_shift = product(mb, shift);
+                        finite(
+                            da_shift.is_finite()
+                                && db_shift.is_finite()
+                                && (self.broad.ccd.states[i].delta_pos - da_shift).is_finite()
+                                && (self.broad.ccd.states[j].delta_pos + db_shift).is_finite(),
+                        )?;
                         if da_shift != Vec3::ZERO {
                             self.broad.ccd.states[i].delta_pos -= da_shift;
                             self.broad.ccd.carried_next[i] = true;
@@ -1166,6 +1175,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let p = b.com().add_f32(v.delta_pos + hit.lever);
             let locks = self.s.slot(b.id)?.locked_axes().0;
             let mut candidate = *v;
+            let mut approach_speed = 0.;
             let mut load = 0.;
             let mut friction = Vec3::ZERO;
             if self
@@ -1200,6 +1210,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         };
                         let impulse = (1. + bounce) * speed / mass;
                         load = impulse;
+                        approach_speed = speed;
                         let mut transmitted = n * (impulse * hit.scale.inv_mass[1]);
                         v.lin_vel -= linear * impulse;
                         v.ang_vel -= angular * impulse;
@@ -1230,13 +1241,30 @@ impl<P: WorldPos3> World3dCore<P> {
                 *v = candidate;
                 let (a, c, _) = hit.key;
                 let first = a < c;
+                let bodies = if first {
+                    [b.id, link.0.body()]
+                } else {
+                    [link.0.body(), b.id]
+                };
+                if load > 0.
+                    && solver::meets_hit_event_threshold(self.s.config, approach_speed)
+                    && (self.s.shape(a)?.data().enable_hit_events
+                        || self.s.trees.shape_desc(c)?.enable_hit_events)
+                {
+                    self.events.contacts.push(ContactEvent {
+                        body_a: bodies[0],
+                        body_b: bodies[1],
+                        shape_a: a.min(c),
+                        shape_b: a.max(c),
+                        kind: ContactEventKind::Hit {
+                            normal_impulse: load,
+                            approach_speed,
+                        },
+                    });
+                }
                 self.broad.hook_cache.record(
                     [a.min(c), a.max(c)],
-                    if first {
-                        [b.id, link.0.body()]
-                    } else {
-                        [link.0.body(), b.id]
-                    },
+                    bodies,
                     0,
                     true,
                     ContactImpulse3d {

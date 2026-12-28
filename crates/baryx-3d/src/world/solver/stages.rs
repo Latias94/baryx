@@ -28,7 +28,7 @@ impl<P: WorldPos3> Context<'_, P> {
         if self.s.trees.any_awake() {
             return self.run_stages::<W, true, true>(level, pack);
         }
-        if self.s.custom.is_empty() {
+        if !self.s.custom.has_prepared_rows() {
             self.run_stages::<W, false, false>(level, pack)
         } else {
             self.run_stages::<W, true, false>(level, pack)
@@ -683,7 +683,11 @@ impl<P: WorldPos3> Context<'_, P> {
                     #[cfg(feature = "articulation")]
                     if TREES {
                         gang.serial(|_, _, _, _, _, _, (_, _, _, (trees, _, events))| {
-                            trees.commit_substep(cfg, events)
+                            trees.commit_substep(cfg, events)?;
+                            if self.policy.hooks.is_some() {
+                                trees.capture_solved();
+                            }
+                            Ok(())
                         })?;
                     }
                 }

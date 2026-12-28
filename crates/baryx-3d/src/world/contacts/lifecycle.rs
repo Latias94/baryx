@@ -33,11 +33,18 @@ impl<P: WorldPos3> World3dCore<P> {
     // either shape. Geometry additions query the sleeping layer separately.
     pub(in crate::world) fn index_slab(&mut self, slab: &SleepingIslandSlab3d<P>, insert: bool) {
         let key = slab.bodies[0].id;
-        for id in slab.contacts.pairs.iter().flat_map(|p| p.bodies).chain(
-            slab.joints
-                .iter()
-                .flat_map(|j| [j.desc.body_a, j.desc.body_b]),
-        ) {
+        for id in slab
+            .contacts
+            .pairs
+            .iter()
+            .flat_map(|p| p.bodies)
+            .chain(
+                slab.joints
+                    .iter()
+                    .flat_map(|j| [j.desc.body_a, j.desc.body_b]),
+            )
+            .chain(self.s.custom.slab_supports(slab))
+        {
             if self
                 .s
                 .slot(id)

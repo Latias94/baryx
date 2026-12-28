@@ -88,7 +88,7 @@ fn store_contact<P: WorldPos3, const W: usize>(
             .zip(::core::iter::once(&data.first).chain(&data.extra[..data.extra_len]))
         {
             valid &= c.write_warm(i, lane_h, w);
-            peak = max_f32(peak, c.peak.0[i]);
+            peak += c.peak.0[i];
             if c.any_measure
                 && let Some(cold) = c.cold.as_deref()
             {
@@ -282,8 +282,10 @@ impl<const W: usize> Pack<W> {
                         }
                     }
                     if plan.global_count != 0 {
-                        for (v, r) in states.iter_mut().zip(&budgets[*base..]) {
-                            r.finish_motion(v);
+                        for (i, (v, r)) in states.iter_mut().zip(&budgets[*base..]).enumerate() {
+                            if groups.is_empty() || plan.body_owner[*base + i].0 >= plan.count {
+                                r.finish_motion(v);
+                            }
                         }
                     }
                     for (p, slot) in pairs.iter_mut().zip(map.iter_mut()) {

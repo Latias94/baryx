@@ -322,12 +322,24 @@ impl<P: WorldPos3> Drop for WorldStep3d<'_, P> {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    fn reserved_step_can_fail_late(&self) -> bool {
+        if self.limits.is_none() {
+            return false;
+        }
+        // Ordinary rigid pairs are capacity-checked before solving. Tree substeps,
+        // sleeping migrations and sensor sweeps can exceed a reservation later.
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            return true;
+        }
+        !self.s.sensors.ids.is_empty() || self.layers.sleeping.active_proxy(0).is_some()
+    }
     pub(super) fn needs_step_journal(&self, dt: f32, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
         hooks.is_some()
             || self.combiners.friction.is_some()
             || self.combiners.restitution.is_some()
             || self.s.custom.requires_step_journal()
-            || self.limits.is_some()
+            || self.reserved_step_can_fail_late()
             || self
                 .s
                 .queue
@@ -490,4 +502,20 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(step)
     }
+}
+
+#[test]
+fn reserved_free_flight_skips_journal_and_replays() {
+    let mut w = World3d::new();
+    w.reserve_rollback_capacity(16, 16, 128, 16).unwrap();
+    w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+    let dt = 1. / 60.;
+    assert!(!w.needs_step_journal(dt, None));
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    w.step(dt).unwrap();
+    let expected = w.state_digest(DigestMode::ExactInternal).unwrap();
+    w.restore_snapshot(&snap).unwrap();
+    w.step(dt).unwrap();
+    assert_eq!(expected, w.state_digest(DigestMode::ExactInternal).unwrap());
 }

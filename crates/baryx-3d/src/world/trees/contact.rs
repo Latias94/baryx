@@ -325,7 +325,6 @@ impl Patches<'_> {
                 target: 0.,
                 incoming: 0.,
                 propagate_lambda: 0.,
-                peak_lambda: 0.,
                 bounced: false,
                 friction: edit.friction,
                 bounce: edit.restitution,

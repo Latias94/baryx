@@ -161,6 +161,8 @@ pub struct ContactContext3d {
     pub continuous: bool,
 }
 /// Editable geometry and response for one patch. Point identities and positions are read-only.
+/// Gaps, coefficients, inverse mass and inertia scales, and surface speeds are
+/// limited to a magnitude of 1e6. Invalid edits reject the step atomically.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct SolverContact3d {
@@ -228,6 +230,7 @@ impl SolverContact3d {
         }
         let spin = self.normal.dot(field.angular);
         finite(velocity.is_finite() && spin.is_finite())?;
+        check(velocity.length_squared() <= Self::EDIT_LIMIT * Self::EDIT_LIMIT)?;
         Ok((velocity.flush_subnormal(), flush_subnormal_f32(spin)))
     }
     pub(super) fn sensor_event(&self) -> Option<SensorEvent> {
@@ -327,21 +330,32 @@ impl SolverContact3d {
     pub(super) fn geometry_edited(&self) -> bool {
         self.normal_edited || self.gap_edits != 0
     }
+    // Leave headroom for squared lever arms, mass scaling and friction products.
+    const EDIT_LIMIT: f32 = 1e6;
     fn finish_geometry(&mut self, original: &Self) -> Res {
         self.positions = original.positions;
+        self.normal = self.normal.flush_subnormal();
         self.normal_edited = self.normal != original.normal;
+        self.separation = flush_subnormal_f32(self.separation);
         finite(self.normal.is_finite() && self.separation.is_finite())?;
         if self.normal_edited {
-            self.normal = self.normal.normalize_or_zero();
+            self.normal = self.normal.normalize_or_zero().flush_subnormal();
             check(self.normal != Vec3::ZERO && self.normal.is_finite())?;
         }
+        check(abs_f32(self.separation) <= Self::EDIT_LIMIT)?;
         let shift = self.separation - original.separation;
+        self.separations = self.separations.map(flush_subnormal_f32);
+        // Never cache edits to slots outside the original manifold.
+        check((1..=4).contains(&self.point_count))?;
+        self.separations[self.point_count as usize..].fill(0.);
         self.separation = f32::INFINITY;
         for i in 0..self.point_count as usize {
             if self.separations[i] == original.separations[i] {
                 self.separations[i] += shift;
             }
             finite(self.separations[i].is_finite())?;
+            self.separations[i] = flush_subnormal_f32(self.separations[i]);
+            check(abs_f32(self.separations[i]) <= Self::EDIT_LIMIT)?;
             if self.separations[i] != original.separations[i] {
                 self.gap_edits |= 1 << i;
             }
@@ -349,26 +363,44 @@ impl SolverContact3d {
         }
         Ok(())
     }
-    pub(super) fn validate(&self) -> Res {
+    pub(super) fn validate(&mut self) -> Res {
+        for value in [
+            &mut self.friction,
+            &mut self.restitution,
+            &mut self.tangent_velocity,
+            &mut self.rolling_resistance,
+            &mut self.twist_resistance,
+        ]
+        .into_iter()
+        .chain(&mut self.mass_scale.inv_mass)
+        .chain(&mut self.mass_scale.inv_inertia)
+        {
+            finite(value.is_finite())?;
+            *value = flush_subnormal_f32(*value);
+            check(abs_f32(*value) <= Self::EDIT_LIMIT)?;
+        }
+        let field = &mut self.surface_motion;
+        for v in [
+            &mut field.linear,
+            &mut field.angular,
+            &mut field.reference_offset,
+        ] {
+            finite(v.is_finite())?;
+            *v = v.flush_subnormal();
+            finite(v.length_squared().is_finite())?;
+            check(v.length_squared() <= Self::EDIT_LIMIT * Self::EDIT_LIMIT)?;
+        }
+        if let Some(p) = &mut self.reference_offset_f64 {
+            finite(p.is_finite())?;
+            for x in [&mut p.x, &mut p.y, &mut p.z] {
+                *x = foundation::math::flush_subnormal_f64_eps(*x, 1e-20);
+            }
+        }
         let mut scales = self
             .mass_scale
             .inv_mass
             .into_iter()
             .chain(self.mass_scale.inv_inertia);
-        finite(
-            self.friction.is_finite()
-                && self.restitution.is_finite()
-                && self.tangent_velocity.is_finite()
-                && self.rolling_resistance.is_finite()
-                && self.twist_resistance.is_finite()
-                && self.surface_motion.linear.is_finite()
-                && self.surface_motion.angular.is_finite()
-                && self.surface_motion.reference_offset.is_finite()
-                && self
-                    .reference_offset_f64
-                    .is_none_or(|pivot| pivot.is_finite())
-                && scales.clone().all(f32::is_finite),
-        )?;
         check(
             scales.all(|scale| scale >= 0.)
                 && self.rolling_resistance >= 0.
@@ -860,14 +892,14 @@ impl HookCache {
                 // The same decision can be reused for a later sweep or articulation substep.
                 let mut cached = self.edits[i].1;
                 if !cached.normal_edited {
-                    cached.normal = edit.normal;
+                    cached.normal = edit.normal.flush_subnormal();
                 }
                 if cached.gap_edits == 0 {
-                    cached.separation = edit.separation;
+                    cached.separation = flush_subnormal_f32(edit.separation);
                 }
                 for i in 0..4 {
                     if cached.gap_edits & (1 << i) == 0 {
-                        cached.separations[i] = edit.separations[i];
+                        cached.separations[i] = flush_subnormal_f32(edit.separations[i]);
                     }
                 }
                 cached.positions = edit.positions;

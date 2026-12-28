@@ -79,11 +79,16 @@ pub(super) fn rolling_skin_radius(shape: &Shape3d) -> f32 {
 pub(super) fn plane_mass(u: Vec3, v: Vec3, k: impl Fn(Vec3) -> Vec3) -> SymMat2 {
     let x = k(u);
     let y = k(v);
-    crate::mass::solve_spd2(SymMat2 {
+    let m = SymMat2 {
         xx: u.dot(x),
         xy: v.dot(x),
         yy: v.dot(y),
-    })
+    };
+    if m.xx.is_finite() && m.xy.is_finite() && m.yy.is_finite() {
+        crate::mass::solve_spd2(m)
+    } else {
+        SymMat2::default()
+    }
 }
 pub(super) fn project(x: Vec3, n: Vec3) -> Vec3 {
     (x - n * n.dot(x)).flush_subnormal()

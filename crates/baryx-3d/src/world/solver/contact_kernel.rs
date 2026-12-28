@@ -232,7 +232,9 @@ impl<S: Simd> Sweep<S> {
 #[inline(always)]
 pub(super) fn friction_limit<S: Simd>(load: X<S>, coefficient: X<S>) -> X<S> {
     let z = X::splat(load.0, 0.);
-    (load * coefficient).when(load.gt(z), z)
+    (load * coefficient)
+        .min(X::splat(load.0, f32::MAX))
+        .when(load.gt(z), z)
 }
 #[inline(always)]
 pub(super) fn plane_clamp_uv<S: Simd>(
@@ -458,7 +460,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             cold_mut.propagate_lambda.0[i] = total_prop;
             cold_mut.propagate_twist_load.0[i] =
                 flush_subnormal_f32(cold_mut.propagate_twist_load.0[i] + dp_l[i] * arm_l[i]);
-            c.peak.0[i] = max_f32(c.peak.0[i], total_prop);
+            c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], total_prop);
             if c.any_measure {
                 cold_mut.approach.0[i] = max_f32(cold_mut.approach.0[i], spd_l[i]);
             }
@@ -514,7 +516,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                         continue;
                     }
                     cold.bounced[i] = true;
-                    c.peak.0[i] = max_f32(c.peak.0[i], loads[i]);
+                    c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], loads[i]);
                     let mut remaining_load = 0.0;
                     for k in 0..count {
                         if cold.incoming[k].0[i] > cfg.restitution_threshold {
@@ -684,7 +686,17 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                         load += point.lambda.0[i] + point.extra_load.0[i];
                     }
                 }
-                c.peak.0[i] = max_f32(c.peak.0[i], load);
+                c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], load);
+            }
+        }
+        // Finish(1) runs exactly once per active substep. Keep the final lambda
+        // for warm starting, and report the sum of completed substeps separately.
+        for (i, &live) in active.iter().enumerate() {
+            if live {
+                c.peak.0[i] += ::core::mem::take(&mut c.substep_peak.0[i]);
+                for p in &mut c.points[..count] {
+                    p.reported.0[i] += p.lambda.0[i] + ::core::mem::take(&mut p.extra_load.0[i]);
+                }
             }
         }
         // Clear propagated-bounce-only friction warm cache after Relax so velocities retain the
@@ -1044,7 +1056,8 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             c.points[k].lambda.store(s, l);
         }
         if relax && c.any_measure {
-            c.peak.store(s, c.peak.read(s).max(compression));
+            c.substep_peak
+                .store(s, c.substep_peak.read(s).max(compression));
         }
     } else {
         let values = lambda.map(
@@ -1062,7 +1075,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                     c.points[k].lambda.0[i] = v[i];
                 }
                 if relax && c.any_measure {
-                    c.peak.0[i] = max_f32(c.peak.0[i], loads[i]);
+                    c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], loads[i]);
                 }
             }
         }

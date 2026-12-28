@@ -792,15 +792,15 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     .trees
                     .ccd_link_sweeps(area, origin, |link, sid, desc, tb0, tb1| {
                         let owner = link.0.body();
+                        let rigid = (id, b.id, da.user_data);
+                        let target = (sid, owner, desc.user_data);
+                        let (a, c) = if id <= sid {
+                            (rigid, target)
+                        } else {
+                            (target, rigid)
+                        };
                         if !da.filter.matches(desc.filter)
-                            || !self.filter.should_collide(
-                                id,
-                                b.id,
-                                da.user_data,
-                                sid,
-                                owner,
-                                desc.user_data,
-                            )
+                            || !self.filter.should_collide(a.0, a.1, a.2, c.0, c.1, c.2)
                         {
                             return Ok(());
                         }

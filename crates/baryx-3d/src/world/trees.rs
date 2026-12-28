@@ -19,6 +19,14 @@ impl ArticulationId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ArticulationLinkId(pub(super) ArticulationId, pub(super) usize);
 impl ArticulationLinkId {
+    /// Tree owning this link.
+    pub fn articulation(self) -> ArticulationId {
+        self.0
+    }
+    /// Dense index within the owning tree.
+    pub fn link_index(self) -> usize {
+        self.1
+    }
     pub(super) fn hash(self, h: &mut CanonicalHasher) {
         h.push_u32(self.0.0);
         h.push_u32(self.0.1);
@@ -117,7 +125,7 @@ impl<P: Copy> Clone for Entry<P> {
             sleeping: self.sleeping,
             cached_aabb: self.cached_aabb,
             supported: false,
-            quarantined: false,
+            quarantined: self.quarantined,
             steps: 0,
             h: 0.,
         }
@@ -131,7 +139,7 @@ impl<P: Copy> Clone for Entry<P> {
         self.sleeping = b.sleeping;
         self.cached_aabb = b.cached_aabb;
         self.supported = false;
-        self.quarantined = false;
+        self.quarantined = b.quarantined;
         self.steps = 0;
         self.h = 0.;
     }
@@ -176,7 +184,6 @@ struct Row {
     target: f32,
     incoming: f32,
     propagate_lambda: f32,
-    peak_lambda: f32,
     bounced: bool,
     friction: f32,
     bounce: f32,
@@ -222,6 +229,8 @@ pub(super) struct Trees<P> {
     pub pairs_emitted: usize,
     pub any_bounced: bool,
     hit_start: usize,
+    solved: Vec<([ShapeId; 2], [BodyId; 2], usize, ContactImpulse3d)>,
+    rigid_checkpoints: Vec<Option<BodyState3d>>,
     late: Vec<(BodyId, BodyState3d, u32)>,
 }
 impl<P: WorldPos3> Trees<P> {
@@ -230,6 +239,7 @@ impl<P: WorldPos3> Trees<P> {
         self.link_indices.resize(self.shape_owners.len(), (0, 0));
         for (i, e) in self.entries.iter().enumerate() {
             for (j, c) in e.shapes.iter().enumerate() {
+                self.link_indices[c.id.index as usize] = (i, j);
                 if c.desc.shape.is_empty() {
                     continue;
                 }
@@ -239,7 +249,6 @@ impl<P: WorldPos3> Trees<P> {
                     tie_key: c.id.raw(),
                     filter: c.desc.filter,
                 });
-                self.link_indices[c.id.index as usize] = (i, j);
             }
         }
         Arc::make_mut(&mut self.link_bvh)
@@ -278,6 +287,8 @@ impl<P: WorldPos3> Trees<P> {
     }
     fn clear_step(&mut self) {
         self.rows.clear();
+        self.solved.clear();
+        self.rigid_checkpoints.clear();
         self.order.clear();
         self.targets.clear();
         self.late.clear();
@@ -417,7 +428,7 @@ impl<P: WorldPos3> Trees<P> {
         self.entries.iter().any(|entry| entry.sleeping)
     }
     pub fn any_awake(&self) -> bool {
-        self.entries.iter().any(|e| !e.sleeping)
+        self.entries.iter().any(|e| !e.sleeping && !e.quarantined)
     }
     pub(super) fn collect_wakes(
         &self,
@@ -509,7 +520,7 @@ impl<P: WorldPos3> Trees<P> {
             e.tree.hash(h, exact)?;
             if exact {
                 h.push_f32(e.sleep_time)?;
-                h.push_u32(e.sleeping as u32);
+                h.push_u32(e.sleeping as u32 | ((e.quarantined as u32) << 1));
                 h.push_u64(e.shapes.len() as u64);
                 for c in e.shapes.iter() {
                     h.push_u64(c.id.raw());
@@ -1086,6 +1097,7 @@ impl<P: WorldPos3> World3dCore<P> {
         e.origin = origin;
         e.cached_aabb = bounds;
         e.sleeping = sleeping;
+        e.quarantined = false;
         e.sleep_time = sleep_time;
         self.s.trees.clear_step();
         self.invalidate_link_queries()?;

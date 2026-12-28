@@ -251,7 +251,13 @@ impl<P: WorldPos3> World3dCore<P> {
             sweep = (0..awake.sims.len()).any(needs_static);
         }
         self.broad.sleep.clear();
+        let awake_before_sweeps = awake.sims.len();
         let mut staged = self.stage_sweeps(filter, scheduler, hooks)?;
+        // A force or constraint may accelerate a bullet after the initial wake sweep.
+        // Rebuild from pending moves only if CCD actually migrated an island.
+        if self.s.sets.awake_set.sims.len() != awake_before_sweeps {
+            self.stage_moves();
+        }
         // Staged impacts may have woken a sleeping target. Rebuilding the graph
         // on the next eligible tick drains all old nodes before adding new ones.
         let sleeping = c.enable_sleeping && self.has_sleep_eligible_awake();

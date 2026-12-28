@@ -766,10 +766,12 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             View::Spherical(j) => j.reset(batch.len),
             View::Joint(j) => j.anchors.reset(batch.len),
         }
-        if rebuild && batch.len < W {
+        if batch.len < W {
             for i in batch.len..W {
                 batch.a.set_zero(i);
                 batch.b.set_zero(i);
+                batch.h.0[i] = 1.;
+                batch.rate[i] = Rate::default();
             }
         }
         for i in 0..batch.len {
@@ -889,7 +891,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 }
                 match batch.data.view() {
                     View::Joint(j) => {
-                        j.kind = Kind::joint(d.kind);
+                        j.kind = Kind::joint(*d);
                         j.anchors.set_peak(i, peak);
                         j.anchors.set(i, &joint);
                         j.joint[i] = joint;

@@ -57,7 +57,7 @@ impl Budget {
             (v.ang_vel + self.angular * h) * (1.0 / (1.0 + h * b.angular_damping)),
             self.bits >> 3,
         );
-        let cap = ::core::f32::consts::FRAC_PI_2 / h;
+        let cap = self.angular_cap();
         w = clamp_vec3_speed(w, cap);
         let w_max = max_f32(abs_f32(w.x), max_f32(abs_f32(w.y), abs_f32(w.z)));
         let m = b.inertia;
@@ -87,13 +87,23 @@ impl Budget {
     }
 
     #[inline]
+    fn angular_cap(&self) -> f32 {
+        if self.motion.angular == f32::MAX {
+            ::core::f32::consts::FRAC_PI_2 / self.h
+        } else {
+            self.motion.angular
+        }
+    }
+    #[inline]
     fn bounded_linear(&self, velocity: Vec3) -> Vec3 {
-        let cap = if self.bullet {
+        let cap = if self.motion.linear != f32::MAX {
+            self.motion.linear
+        } else if self.bullet {
             MAX_BULLET_LINEAR_SPEED_3D
         } else {
             MAX_LINEAR_SPEED_3D
         };
-        clamp_vec3_speed(velocity, min_f32(cap, self.motion.linear))
+        clamp_vec3_speed(velocity, cap)
     }
 
     // Apply the same final guard to predictions and both solve paths before CCD.
@@ -111,7 +121,6 @@ impl Budget {
 
     #[inline(always)]
     pub(super) fn integrate_position(&self, v: &mut BodyState3d) -> bool {
-        let max_rot = ::core::f32::consts::FRAC_PI_2;
         if !self.kinematic {
             // Let constraints resolve large finite momenta across all substeps before
             // `finish_motion` quarantines any residual overflow velocity. Prescribed
@@ -129,24 +138,28 @@ impl Budget {
             if !extreme_linear_velocity(v.lin_vel) {
                 v.lin_vel = travel_velocity;
             }
-            v.ang_vel = clamp_vec3_speed(v.ang_vel, min_f32(max_rot / self.h, self.motion.angular));
+            v.ang_vel = clamp_vec3_speed(v.ang_vel, self.angular_cap());
             v.delta_pos += travel_velocity * self.h;
         } else {
             v.delta_pos += v.lin_vel * self.h;
         }
-        integrate_rotation(v, self.h, self.kinematic)
+        integrate_rotation(v, self.h, self.kinematic || self.motion.angular != f32::MAX)
     }
 }
 
 #[inline]
-pub(in crate::world) fn integrate_rotation(v: &mut BodyState3d, h: f32, kinematic: bool) -> bool {
+pub(in crate::world) fn integrate_rotation(
+    v: &mut BodyState3d,
+    h: f32,
+    unrestricted: bool,
+) -> bool {
     let w = v.ang_vel;
     let speed = w.length();
     if speed > 1e-20 && speed.is_finite() {
         let prev = v.delta_rot;
         let dq = Quat::from_axis_angle(
             w * (1. / speed),
-            if kinematic {
+            if unrestricted {
                 speed * h
             } else {
                 min_f32(speed * h, ::core::f32::consts::FRAC_PI_2)
