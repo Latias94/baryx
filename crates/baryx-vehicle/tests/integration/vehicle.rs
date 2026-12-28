@@ -60,6 +60,29 @@ fn floor(w: &mut World3d) -> BodyId {
     )
 }
 
+fn bridge(w: &mut World3d, mass: f32, com: Vec3) -> ArticulationLinkId {
+    let tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(mass, com, Vec3::splat(10. * mass))),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    let tree = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(tree, 0).unwrap();
+    let mut plank = box_shape(Vec3::new(4., 0.1, 8.), 0.);
+    plank.local_transform.p = Vec3::new(0., -0.1, 3.);
+    w.attach_articulation_shape(link, plank).unwrap();
+    let lift = Vec3::Y * (mass * G);
+    w.set_articulation_link_external_wrench(
+        link,
+        SpatialVec6 {
+            linear: lift,
+            angular: com.cross(lift),
+        },
+    )
+    .unwrap();
+    link
+}
+
 fn terrain(w: &mut World3d, origin: Vec3, rows: u32, height: impl Fn(u32) -> f32) -> BodyId {
     let cols = 8;
     let heights = (0..rows).flat_map(|z| [height(z); 8]).collect();

@@ -16,6 +16,9 @@ use baryx_foundation::{
 use core::{any::Any, marker::PhantomData};
 
 /// Register once before encoding or decoding a world, including an empty receiver.
+/// If the world was saved between vehicle preparation and stepping on articulated
+/// support, reconnect the decoded world's support handles with
+/// [`VehicleController3d::restore_prepared_supports`] before stepping.
 #[derive(Default)]
 pub struct VehicleCodec3d<P = Vec3>(PhantomData<P>);
 

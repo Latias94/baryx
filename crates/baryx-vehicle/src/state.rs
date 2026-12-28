@@ -1,4 +1,4 @@
-use crate::mobility::Mobility;
+use crate::mobility::{LinkSupport, Mobility};
 #[cfg(test)]
 use alloc::vec::Vec;
 use baryx_3d::{ShapeId, SymMat3};
@@ -22,7 +22,7 @@ pub struct WheelState3d<P = Vec3> {
     /// Unit normal pointing away from the surface. Zero while airborne.
     pub contact_normal: Vec3,
     /// Rigid owner or articulation callback handle. Resolve a link via the world's
-    /// articulation_shape lookup on shape_id, since the callback handle identifies the tree.
+    /// resolve_query_target lookup on shape_id, since the callback handle identifies the tree.
     pub contact_body: Option<BodyId>,
     /// Fixture and subshape used for this contact.
     pub shape_id: Option<ShapeId>,
@@ -69,13 +69,6 @@ pub struct WheelState3d<P = Vec3> {
     pub aligning_torque: f32,
     /// Mesh pose for a wheel with its axle on mesh-local +Y, like [baryx_3d::Cylinder3d].
     pub world_wheel_transform: BodyPose3d<P>,
-}
-
-impl<P> WheelState3d<P> {
-    // The host reserves even generations for articulation callback handles.
-    pub(crate) fn on_link(&self) -> bool {
-        self.shape_id.is_some_and(|id| id.generation & 1 == 0)
-    }
 }
 
 impl<P: WorldPos3> Default for WheelState3d<P> {
@@ -362,6 +355,7 @@ pub(crate) struct Frame<P> {
     pub setup: Setup,
     pub corners: [Corner; MAX_WHEELS],
     pub ext_corners: [CornerExt; MAX_WHEELS],
+    pub links: [Option<LinkSupport>; MAX_WHEELS],
     pub excluded: [Option<BodyId>; 4],
     pub controls: Controls,
     pub wheels: [WheelState3d<P>; MAX_WHEELS],
@@ -376,6 +370,7 @@ impl<P: WorldPos3> Frame<P> {
             setup: Default::default(),
             corners: [Corner::default(); MAX_WHEELS],
             ext_corners: [CornerExt::default(); MAX_WHEELS],
+            links: [None; MAX_WHEELS],
             excluded: [None; 4],
             controls: Controls::Car,
             wheels: [WheelState3d::default(); MAX_WHEELS],
@@ -533,6 +528,19 @@ impl<P: WorldPos3> FrameCodec<P> {
         {
             push_words(&mut emit, ext.words(wheel.aligning_torque));
         }
+        let links = &frame.links[..self.wheel_count];
+        if links.iter().any(Option::is_some) {
+            let mask = links
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (i, link)| mask | (u32::from(link.is_some()) << i));
+            emit(mask);
+            for link in links.iter().flatten() {
+                for row in link.inverse {
+                    push_words(&mut emit, row.map(bits));
+                }
+            }
+        }
     }
 
     pub(crate) fn decode(&self, bytes: &[u8]) -> Result<Frame<P>> {
@@ -640,7 +648,6 @@ impl<P: WorldPos3> FrameCodec<P> {
                         && unit(c.forward)
                         && unit(c.right)),
             )?;
-            require(!wheel.on_link() || c.dynamic == 0.)?;
         }
         for (ext, wheel) in frame.ext_corners[..self.wheel_count]
             .iter_mut()
@@ -650,7 +657,23 @@ impl<P: WorldPos3> FrameCodec<P> {
             *ext = e;
             wheel.aligning_torque = torque;
         }
-        require(reader.0.next().is_none())?;
+        if let Some(mask) = reader.0.next() {
+            require(mask != 0 && u64::from(mask) < (1u64 << self.wheel_count))?;
+            for i in 0..self.wheel_count {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                require(frame.wheels[i].grounded && frame.corners[i].dynamic == 0.)?;
+                let mut inverse = [[0.; 6]; 6];
+                for row in &mut inverse {
+                    for value in row {
+                        *value = reader.scalar()?;
+                    }
+                }
+                frame.links[i] = Some(LinkSupport { id: None, inverse });
+            }
+            require(reader.0.next().is_none())?;
+        }
         Ok(frame)
     }
 }
@@ -771,7 +794,6 @@ impl<I: Iterator<Item = u32>> Reader<I> {
         let body = BodyId::from_raw(self.word()?, self.word()?);
         let contact_body = (!body.is_null()).then_some(body);
         let shape = ShapeId::from_raw(self.word()?, self.word()?);
-        require(body.is_null() || (body.generation & 1) == (shape.generation & 1))?;
         let subshape_id = self.word()?;
         let material_id = self.word()?;
         let effect_id = self.word()?;

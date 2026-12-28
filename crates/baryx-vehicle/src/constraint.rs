@@ -9,8 +9,8 @@ use crate::{
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use baryx_3d::{
-    BodyId, ConstraintStageContext, MAX_USER_CONSTRAINT_ROWS_3D, UserConstraint, UserConstraint3d,
-    Vec3, WorldPos3,
+    ArticulationLinkId, BodyId, ConstraintStageContext, MAX_USER_CONSTRAINT_ROWS_3D,
+    UserConstraint, UserConstraint3d, Vec3, WorldPos3,
 };
 use baryx_foundation::{
     hash::CanonicalHasher,
@@ -146,6 +146,29 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
             }
         }
     }
+    fn articulation_support_links(&self, out: &mut Vec<ArticulationLinkId>) {
+        out.extend(self.frame.links.iter().zip(&self.frame.wheels).filter_map(
+            |(support, wheel)| {
+                support
+                    .filter(|_| wheel.grounded)
+                    .and_then(|support| support.id)
+            },
+        ));
+    }
+
+    fn link_jacobian(&self, row: usize, link: ArticulationLinkId) -> (Vec3, Vec3) {
+        let i = row / STRIDE;
+        if !self.work.active
+            || row >= self.base()
+            || !self.frame.wheels[i].grounded
+            || self.frame.links[i].and_then(|support| support.id) != Some(link)
+        {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let axis = -self.wheel_row_axis(row);
+        (axis, self.frame.corners[i].ground_arm.cross(axis))
+    }
+
     fn jacobian(&self, row: usize, body: BodyId) -> (Vec3, Vec3) {
         let zero = (Vec3::ZERO, Vec3::ZERO);
         if !self.work.active {
@@ -169,14 +192,10 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         let i = row / STRIDE;
         let c = f.corners[i];
         let w = f.wheels[i];
-        if w.on_link() || !w.grounded || (!chassis && w.contact_body != Some(body)) {
+        if !w.grounded || (!chassis && (f.links[i].is_some() || w.contact_body != Some(body))) {
             return zero;
         }
-        let n = match row % STRIDE {
-            0 | 1 => w.contact_normal,
-            2 => c.forward,
-            _ => c.right,
-        };
+        let n = self.wheel_row_axis(row);
         if chassis {
             (n, c.arm.cross(n))
         } else {
@@ -204,6 +223,10 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             ctx.rows_mut().fill(Default::default());
             return;
         }
+        if f.links.iter().flatten().any(|support| support.id.is_none()) {
+            ctx.rows_mut().fill(Default::default());
+            return;
+        }
         self.work.active = true;
         self.work.drive.import_spin(
             &self.frame,
@@ -219,15 +242,25 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             } else {
                 self.binding.desc.wheels[i].radius
             };
-            self.work.patches[i] = Patch::new(
+            let link = f.links[i].as_ref();
+            self.work.patches[i] = Patch::with_response(
                 c,
-                f.setup.chassis,
                 w.contact_normal,
                 r,
                 self.work.drive.wheel(i).inertia,
+                |axis| {
+                    let support = link.map_or_else(
+                        || c.ground.response(c.ground_arm, axis),
+                        |link| link.response(c.ground_arm, axis).at(c.ground_arm),
+                    );
+                    f.setup.chassis.response(c.arm, axis) + support
+                },
             );
             self.work.support[i] = (0..i)
-                .find(|&j| f.wheels[j].contact_body == w.contact_body)
+                .find(|&j| match link {
+                    Some(link) => f.links[j].is_some_and(|other| other.id == link.id),
+                    None => f.links[j].is_none() && f.wheels[j].contact_body == w.contact_body,
+                })
                 .unwrap_or(i);
         }
     }
@@ -243,7 +276,7 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             let w = self.frame.wheels[i];
             let c = self.frame.corners[i];
             let row = &mut rows[i * STRIDE..][..STRIDE];
-            if w.on_link() || !w.grounded || (step == 0 && (c.warm == 0. || c.dynamic > 0.)) {
+            if !w.grounded || (step == 0 && (c.warm == 0. || c.dynamic > 0.)) {
                 row.fill(Default::default());
             }
             // Never replay impact, motor or brake impulses. Only the persistent
@@ -319,9 +352,6 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             } else {
                 angle
             };
-            if w.on_link() {
-                continue;
-            }
             w.bump_impulse = p.total_stop;
             if w.grounded {
                 let ext = frame.ext_corners[i];
@@ -411,6 +441,15 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         self.work.drive
     }
 
+    fn wheel_row_axis(&self, row: usize) -> Vec3 {
+        let i = row / STRIDE;
+        match row % STRIDE {
+            0 | 1 => self.frame.wheels[i].contact_normal,
+            2 => self.frame.corners[i].forward,
+            _ => self.frame.corners[i].right,
+        }
+    }
+
     fn base(&self) -> usize {
         self.binding.desc.wheels.len() * STRIDE
     }
@@ -492,7 +531,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
             let mut load = 0.;
             for i in 0..n {
                 let wheel = f.wheels[i];
-                if wheel.on_link() || !wheel.grounded {
+                if !wheel.grounded {
                     continue;
                 }
                 let c = f.corners[i];
@@ -543,7 +582,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                         max_normal,
                     );
                 chassis.add(mass, c.arm, j);
-                ground.add(c.ground, c.ground_arm, -j);
+                ground.add_support(c.ground, f.links[i].as_ref(), c.ground_arm, -j);
                 pivot += c.arm * p.normal();
                 load += p.normal();
             }
@@ -613,7 +652,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 };
 
                 let w = f.wheels[i];
-                if w.on_link() || !w.grounded {
+                if !w.grounded {
                     continue;
                 }
                 let c = f.corners[i];
@@ -644,7 +683,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 )?;
                 let j = c.forward * change.x + c.right * change.y;
                 chassis.add(mass, c.arm, j);
-                ground.add(c.ground, c.ground_arm, -j);
+                ground.add_support(c.ground, f.links[i].as_ref(), c.ground_arm, -j);
                 if tracks {
                     work.drive
                         .sync(n / 2, [setup.shaft_left, setup.shaft_right]);
@@ -654,7 +693,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         for i in 0..n {
             let p = &mut work.patches[i];
             let c = f.corners[i];
-            if f.wheels[i].on_link() || !f.wheels[i].grounded {
+            if !f.wheels[i].grounded {
                 continue;
             }
             let v = chassis.at(c.arm) - supports[work.support[i]].at(c.ground_arm) - c.prescribed;
@@ -730,103 +769,4 @@ fn custom_tick_budget(ext: CornerExt, total_normal_impulse: f32, dt: f32) -> Vec
         flush_subnormal_f32((ext.custom_long_impulse / dt) * scale),
         flush_subnormal_f32((ext.custom_lat_impulse / dt) * scale),
     )
-}
-
-// User constraint rows address rigid handles only. Resolve link patches during preparation
-// so split prepare/step and atomic steps exchange the same impulses exactly once.
-pub(crate) fn solve_link_contacts<P: WorldPos3>(
-    world: &mut baryx_3d::World3dCore<P>,
-    chassis: BodyId,
-    desc: &VehicleDesc3d,
-    frame: &mut Frame<P>,
-    mut drive: Drivetrain,
-) -> Result<()> {
-    let tracks = matches!(frame.controls, Controls::Tracked(_));
-    let n = desc.wheels.len();
-    drive.import_spin(frame, tracks, n);
-    let setup = frame.setup;
-    let h = setup.dt;
-    let (com, _, _) = world
-        .body_mobility_world(chassis)
-        .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
-    for (i, &d) in desc.wheels.iter().enumerate() {
-        let w = &mut frame.wheels[i];
-        let Some((link, _)) = w.shape_id.and_then(|sid| world.articulation_shape(sid)) else {
-            continue;
-        };
-        let c = frame.corners[i];
-        let ext = frame.ext_corners[i];
-        let normal = w.contact_normal;
-        let point = w.contact_point;
-        let response = world.articulation_link_spatial_response(link, point)?;
-        let relative_response = |axis: Vec3| {
-            let component = |r: usize| {
-                (response[r][0] * f64::from(axis.x)
-                    + response[r][1] * f64::from(axis.y)
-                    + response[r][2] * f64::from(axis.z)) as f32
-            };
-            setup.chassis.response(c.arm, axis)
-                + Vec3::new(component(0), component(1), component(2))
-        };
-        let radius = if tracks { 1. } else { d.radius };
-        let axis = drive.wheel_mut(i);
-        let mut patch = Patch::with_response(c, normal, radius, axis.inertia, relative_response);
-        let force_point = com.add_f32(c.arm);
-        let v = world.try_velocity_at_point(chassis, force_point)?
-            - crate::patch::link_motion(world, link, point)?.0;
-        let transfer = w.suspension_force - max_zero_f32(c.load);
-        let load = patch.suspension(
-            c,
-            v.dot(normal),
-            transfer,
-            h,
-            true,
-            setup.push_limit,
-            d.suspension.bump_stop_compliance,
-            1.,
-            desc.max_wheel_impulse.unwrap_or(0.),
-        );
-        let v = v + relative_response(normal * load);
-        let grip = if ext.custom_tire_active > 0. {
-            custom_substep_budget(ext, load, h, h)
-        } else {
-            let ls = d.tire.load_sensitivity_scale(load / h);
-            budget([w.grip[0] * ls, w.grip[1] * ls], load)
-        };
-        let tire = patch.solve_tire(
-            Vec2::new(v.dot(c.forward), v.dot(c.right)),
-            d,
-            axis,
-            radius,
-            grip,
-            surface_budget(ext, w.grip, d.tire, load, h),
-        )?;
-        let j = (normal * load + c.forward * tire.x + c.right * tire.y).flush_subnormal();
-        if j != Vec3::ZERO {
-            world.apply_impulse_at_point(chassis, j, force_point)?;
-            if response.iter().take(3).flatten().any(|&x| x != 0.) {
-                world.apply_articulation_link_impulse(link, point, -j, Vec3::ZERO)?;
-            }
-        }
-        w.suspension_force = load / h;
-        w.bump_impulse = patch.stop;
-        w.longitudinal_force = tire.x / h;
-        w.lateral_force = tire.y / h;
-        w.aligning_torque = if load <= 0. {
-            0.
-        } else if ext.custom_tire_active > 0. {
-            ext.custom_aligning_torque
-        } else {
-            -d.tire.pneumatic_trail * w.lateral_force
-        };
-        let speed = axis.angular_velocity * radius;
-        let reference = max_f32(abs_f32(patch.speed.x), d.tire.static_speed);
-        w.longitudinal_slip = (speed - patch.speed.x) / max_f32(reference, abs_f32(speed));
-        w.lateral_slip = atan2(patch.speed.y, reference);
-        if tracks {
-            drive.sync(n / 2, [setup.shaft_left, setup.shaft_right]);
-        }
-    }
-    drive.export_spin(frame, desc, tracks);
-    Ok(())
 }

@@ -7,6 +7,78 @@ use baryx_3d::*;
 use baryx_vehicle::*;
 
 #[test]
+fn warmed_articulated_car_prepare_step_and_rollback_do_not_allocate() {
+    let _guard = crate::MEASURE.lock().unwrap();
+    let mut world = World3d::new();
+    world.reserve_rollback_capacity(8, 8, 16, 12).unwrap();
+    let model = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(
+            100_000.,
+            Vec3::ZERO,
+            Vec3::splat(1_000_000.),
+        )),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    let tree = world.create_articulation(model).unwrap();
+    let link = world.articulation_link(tree, 0).unwrap();
+    world
+        .set_articulation_link_external_wrench(
+            link,
+            SpatialVec6 {
+                linear: -world.gravity() * 100_000.,
+                angular: Vec3::ZERO,
+            },
+        )
+        .unwrap();
+    let mut plank = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(4., 0.1, 15.)).unwrap(),
+    ));
+    plank.local_transform.p = -Vec3::Y * 0.1;
+    world.attach_articulation_shape(link, plank).unwrap();
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 0.65);
+    body.enable_sleep = false;
+    let chassis = world.create_body(body).unwrap();
+    let mut hull = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(0.8, 0.2, 1.45)).unwrap(),
+    ));
+    hull.density = 650.;
+    world.attach_shape(chassis, hull).unwrap();
+    let wheels = [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)]
+        .map(|(x, z)| WheelDesc3d::new(Vec3::new(x, 0., z)));
+    let mut car =
+        VehicleController3d::register(&mut world, 1, chassis, VehicleDesc3d::new(wheels.into()))
+            .unwrap();
+    let mut snapshot = World3dSnapshot::default();
+    let mut advance = || {
+        let dt = 1. / 60.;
+        car.prepare_step(&mut world, dt, Default::default())
+            .unwrap();
+        world.capture_snapshot(&mut snapshot);
+        world.restore_snapshot(&snapshot).unwrap();
+        world.step(dt).unwrap();
+        let wheel = car.wheel_state(&world, 0).unwrap();
+        assert!(
+            wheel.grounded && wheel.suspension_force > 0.,
+            "tick={} wheel={wheel:?}",
+            world.step_index()
+        );
+        assert_eq!(
+            world.articulation_shape(wheel.shape_id.unwrap()).unwrap().0,
+            link
+        );
+    };
+    for _ in 0..32 {
+        advance();
+    }
+    let before = COUNTER.counts();
+    for _ in 0..60 {
+        advance();
+    }
+    assert_eq!(COUNTER.counts(), before);
+}
+
+#[test]
 fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
     let _guard = crate::MEASURE.lock().unwrap();
     warmed_motorcycle_and_tracks(4);

@@ -194,7 +194,9 @@ impl MotorcycleDesc3d {
         };
         for hit in supports.into_iter().flatten() {
             let body = hit.body;
-            if let Some((link, _)) = world.articulation_shape(hit.shape_id) {
+            if let Some(baryx_3d::ResolvedQueryTarget3d::ArticulationLink { link, .. }) =
+                world.resolve_query_target(hit.shape_id)
+            {
                 let (v, w) = crate::patch::link_motion(world, link, context.com)?;
                 ground += v * weight;
                 spin += w * weight;

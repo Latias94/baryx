@@ -101,10 +101,7 @@ impl<P: WorldPos3> Solver<P> {
             let cap = max_n
                 .checked_mul(c.max_rigid_contacts_per_particle)
                 .ok_or(baryx_3d::PhysicsError::CapacityExceeded)?;
-            manifold
-                .contacts
-                .try_reserve(cap)
-                .map_err(|_| baryx_3d::PhysicsError::CapacityExceeded)?;
+            manifold.reserve(cap)?;
         }
         let lra_n = if a.lra.is_empty() { 0 } else { max_n };
         let hair_grid = HairGridScratch::new(a, c.hair_grid);
@@ -196,7 +193,7 @@ impl<P: WorldPos3> Solver<P> {
         f: &mut Frame<P>,
         dt: f32,
         scheduler: &dyn TaskScheduler,
-        mut listener: Option<&mut (dyn SoftBodyContactListener + '_)>,
+        listener: Option<&mut (dyn SoftBodyContactListener + '_)>,
     ) -> Result {
         let rest_rotation = if f.local_frame_active {
             Quat::IDENTITY
@@ -285,14 +282,8 @@ impl<P: WorldPos3> Solver<P> {
 
         // Clear manifold and gather colliding shapes ONCE per tick.
         self.manifold.clear();
-        self.coupling.determine_colliding_shapes(
-            world,
-            a,
-            c,
-            f,
-            eff_dt,
-            listener.as_deref_mut(),
-        )?;
+        self.coupling
+            .determine_colliding_shapes(world, a, c, f, eff_dt, listener)?;
 
         // While sleeping, wake on any awake moving candidate or pinned body motion; otherwise skip solve.
         if f.sleeping {
@@ -725,6 +716,7 @@ impl<P: WorldPos3> Solver<P> {
                 c,
                 f,
                 &self.weights,
+                &self.previous[..active_n],
                 h,
                 frame_delta,
                 &mut self.manifold,
@@ -807,7 +799,7 @@ impl<P: WorldPos3> Solver<P> {
             // limits yield to final body clearance without another friction impulse.
             let repair_cones = !a.angle_limits.is_empty()
                 && (has_local_colliders || has_multilayer_or_surface_self)
-                && self.manifold.contacts.iter().all(|hit| hit.is_sensor);
+                && !self.manifold.has_solid_contact();
             if repair_cones {
                 let radii = if f.split_dirty {
                     &f.dyn_radii
@@ -971,12 +963,7 @@ impl<P: WorldPos3> Solver<P> {
         commit_local_collider_prevs(f);
         commit_skinned_prevs(f);
 
-        // Notify listener once at tick end if any contact occurred.
-        if !self.manifold.is_empty()
-            && let Some(l) = listener
-        {
-            l.on_contact_added(&self.manifold);
-        }
+        self.manifold.finish();
 
         // Auto-recenter local origin when local bounds center drifts beyond threshold (disabled in
         // local reference-frame mode where `origin` tracks `ref_pos` directly).

@@ -1,9 +1,8 @@
-use baryx_3d::WorldPos3;
 use baryx_foundation::math::{abs_f32, abs_f64, clamp_f32, clamp_f64, max_f64, max_zero_f32};
 
 use crate::{
-    DifferentialKind, Gear, Result, TransmissionMode, VehicleDesc3d, VehicleInput,
-    desc::MAX_WHEELS, finite, state::Frame,
+    DifferentialKind, DrivetrainState, Gear, Result, TransmissionMode, VehicleDesc3d, VehicleInput,
+    desc::MAX_WHEELS, finite,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -178,15 +177,46 @@ impl Drivetrain {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DriveWheel {
+    pub angular_velocity: f32,
+    pub longitudinal_slip: f32,
+    pub grounded: bool,
+}
+
+pub(crate) struct DriveFrame {
+    pub drivetrain: DrivetrainState,
+    pub shift_time: f32,
+    pub previous_rpm: f32,
+    pub clutch: f32,
+    pub wheels: [DriveWheel; MAX_WHEELS],
+}
+
+#[cfg(test)]
+impl DriveFrame {
+    fn new(idle_rpm: f32) -> Self {
+        Self {
+            drivetrain: DrivetrainState {
+                gear: Gear::Forward(1),
+                engine_rpm: idle_rpm,
+            },
+            shift_time: 0.,
+            previous_rpm: 0.,
+            clutch: 0.,
+            wheels: [DriveWheel::default(); MAX_WHEELS],
+        }
+    }
+}
+
 pub(crate) struct DrivetrainModulation<'a> {
     pub drive_scales: &'a [f32],
     pub brake_scales: &'a [f32],
     pub extra_brakes: &'a [f32],
 }
 
-pub(crate) fn advance<P: WorldPos3>(
+pub(crate) fn advance(
     desc: &VehicleDesc3d,
-    frame: &mut Frame<P>,
+    frame: &mut DriveFrame,
     input: VehicleInput,
     dt: f32,
     drivetrain: &mut Drivetrain,
@@ -194,9 +224,9 @@ pub(crate) fn advance<P: WorldPos3>(
     advance_with_modulation(desc, frame, input, dt, drivetrain, None)
 }
 
-pub(crate) fn advance_modulated<P: WorldPos3>(
+pub(crate) fn advance_modulated(
     desc: &VehicleDesc3d,
-    frame: &mut Frame<P>,
+    frame: &mut DriveFrame,
     input: VehicleInput,
     dt: f32,
     drivetrain: &mut Drivetrain,
@@ -205,9 +235,9 @@ pub(crate) fn advance_modulated<P: WorldPos3>(
     advance_with_modulation(desc, frame, input, dt, drivetrain, Some(modulation))
 }
 
-fn advance_with_modulation<P: WorldPos3>(
+fn advance_with_modulation(
     desc: &VehicleDesc3d,
-    frame: &mut Frame<P>,
+    frame: &mut DriveFrame,
     input: VehicleInput,
     dt: f32,
     drivetrain: &mut Drivetrain,
@@ -247,7 +277,7 @@ fn advance_with_modulation<P: WorldPos3>(
                     && abs_f32(w.longitudinal_slip) <= desc.wheels[i].tire.longitudinal.peak_slip
             });
         let next = if traction
-            && rpm >= frame.setup.previous_rpm
+            && rpm >= frame.previous_rpm
             && rpm >= transmission.upshift_rpm
             && usize::from(number) < transmission.forward_ratios.len()
         {
@@ -276,7 +306,7 @@ fn advance_with_modulation<P: WorldPos3>(
             }
         }
     }
-    frame.setup.previous_rpm = clamp_f32(rpm, engine.idle_rpm, engine.redline_rpm);
+    frame.previous_rpm = clamp_f32(rpm, engine.idle_rpm, engine.redline_rpm);
     frame.drivetrain.gear = gear;
     finite(rpm.is_finite())?;
 
@@ -287,7 +317,7 @@ fn advance_with_modulation<P: WorldPos3>(
     } else {
         1.
     };
-    let engagement = clamp_f32((phase - 0.1) / 0.25, 0., 1.) * (1. - frame.setup.clutch);
+    let engagement = clamp_f32((phase - 0.1) / 0.25, 0., 1.) * (1. - frame.clutch);
     let rpm = clamp_f32(previous, engine.idle_rpm, engine.redline_rpm);
     let motor = if rpm >= engine.redline_rpm {
         0.
@@ -471,7 +501,7 @@ fn total_share(desc: &VehicleDesc3d) -> f32 {
         .sum()
 }
 
-fn carrier_speed<P>(desc: &VehicleDesc3d, frame: &Frame<P>) -> f32 {
+fn carrier_speed(desc: &VehicleDesc3d, frame: &DriveFrame) -> f32 {
     let total = total_share(desc);
     desc.differentials
         .iter()
@@ -487,10 +517,9 @@ fn carrier_speed<P>(desc: &VehicleDesc3d, frame: &Frame<P>) -> f32 {
 mod tests {
     use alloc::vec;
 
-    use baryx_3d::Vec3;
-
     use super::*;
     use crate::{DifferentialDesc, TorquePoint, WheelDesc3d};
+    use baryx_3d::Vec3;
 
     fn driven_axle() -> VehicleDesc3d {
         let mut wheel = WheelDesc3d::new(Vec3::ZERO);
@@ -517,7 +546,7 @@ mod tests {
             (1, 2400.0, 2),
             (2, 500.0, 1),
         ] {
-            let mut frame = Frame::<Vec3>::new(desc.engine.idle_rpm);
+            let mut frame = DriveFrame::new(desc.engine.idle_rpm);
             let mut drivetrain = Drivetrain::new(&desc);
             frame.drivetrain.gear = Gear::Forward(initial_gear);
             let speed = rpm * (core::f32::consts::TAU / 60.0);
@@ -575,7 +604,7 @@ mod tests {
         ];
         desc.validate().unwrap();
         let run = |slow: usize, fast: usize| {
-            let mut frame = Frame::<Vec3>::new(desc.engine.idle_rpm);
+            let mut frame = DriveFrame::new(desc.engine.idle_rpm);
             frame.drivetrain.gear = Gear::Forward(2);
             frame.wheels[fast].angular_velocity = 2.0;
             let mut drivetrain = Drivetrain::new(&desc);
@@ -620,7 +649,7 @@ mod tests {
         let dt = 1.0 / 60.0;
         // 1. Both wheels disconnected (`drive_scales = [0.0, 0.0]`): fast-spinning wheel 0
         //    must neither back-drive the engine nor be braked by the clutch.
-        let mut frame = Frame::<Vec3>::new(desc.engine.idle_rpm);
+        let mut frame = DriveFrame::new(desc.engine.idle_rpm);
         frame.drivetrain.gear = Gear::Forward(1);
         frame.wheels[0].angular_velocity = 50.0;
         frame.wheels[1].angular_velocity = 0.0;
@@ -645,7 +674,7 @@ mod tests {
         // 2. Single wheel disconnected (`drive_scales = [0.0, 1.0]`): wheel 0 (50 rad/s) is
         //    completely decoupled from shaft speed, mobility, engine RPM, and impulse, while
         //    wheel 1 (0 rad/s) and the engine share one passive bidirectional clutch port.
-        let mut frame_one = Frame::<Vec3>::new(desc.engine.idle_rpm);
+        let mut frame_one = DriveFrame::new(desc.engine.idle_rpm);
         frame_one.drivetrain.gear = Gear::Forward(1);
         frame_one.drivetrain.engine_rpm = 3000.0;
         frame_one.wheels[0].angular_velocity = 50.0;

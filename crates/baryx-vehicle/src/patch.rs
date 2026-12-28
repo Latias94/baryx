@@ -1,6 +1,7 @@
 use baryx_3d::{
-    Aabb3, BodyId, BodyPose3d, BodyType, DVec3, Quat, QueryFilter3d, QueryTarget3d, Shape3d,
-    ShapeCastScratch3d, ShapeCastStatus, ShapeId, Transform3, Vec3, World3dCore, WorldPos3,
+    Aabb3, BodyId, BodyPose3d, BodyType, DVec3, Quat, QueryFilter3d, QueryTarget3d,
+    ResolvedQueryTarget3d, Shape3d, ShapeCastScratch3d, ShapeCastStatus, ShapeId, Transform3, Vec3,
+    World3dCore, WorldPos3,
     geom::{PointProjection3d, project_point_3d},
 };
 use baryx_foundation::math::{
@@ -528,7 +529,20 @@ impl Probe {
         }
         let right = normal.cross(forward).normalize_or_zero();
         require(forward != Vec3::ZERO && right != Vec3::ZERO)?;
-        let id = shape_material(world, hit.shape_id, hit.subshape_id);
+        let target = world
+            .resolve_query_target(hit.shape_id)
+            .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
+        let shape = match target {
+            ResolvedQueryTarget3d::Rigid { shape, .. } => world.shape(shape),
+            ResolvedQueryTarget3d::ArticulationLink { shape, .. } => {
+                world.articulation_shape(shape).map(|(_, desc)| desc)
+            }
+        }
+        .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
+        let material = world
+            .shape_sub_material_id(hit.shape_id, hit.subshape_id)
+            .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
+        let id = u32::from(material);
         let surface = context.surfaces.map(|s| s.lookup(id)).unwrap_or_default();
         let length = hit.length + surface.sinkage;
         finite(length.is_finite())?;
@@ -548,17 +562,9 @@ impl Probe {
             .spring
             .at_mass(if inverse > 0. { 1. / inverse } else { 1. })?;
         let load = suspension.preload + rates.stiffness * compression;
-        let road_friction = u16::try_from(id)
-            .ok()
-            .and_then(|key| world.material(key))
-            .map_or(
-                world
-                    .shape(hit.shape_id)
-                    .or_else(|| world.articulation_shape(hit.shape_id).map(|(_, desc)| desc))
-                    .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
-                    .friction,
-                |m| m.friction,
-            );
+        let road_friction = world
+            .material(material)
+            .map_or(shape.friction, |m| m.friction);
         let (wheel_friction, grip) = if let Some(combiner) = context.friction_combiner {
             let contact = WheelSurfaceContact {
                 wheel_index: context.wheel_index,
@@ -634,12 +640,13 @@ impl Probe {
             ..Default::default()
         };
         let mut ext = CornerExt::default();
-        let ground_v = support_velocity(world, wheel, hit.point, context.dt)?;
-        if wheel.on_link() {
-            c.prescribed = ground_v;
-        }
+        let ground_v = target_velocity(world, target, hit.point, context.dt)?;
         let v = world.try_velocity_at_point(context.chassis, force_point)? - ground_v;
-        match world.body_type(hit.body) {
+        let body_type = match target {
+            ResolvedQueryTarget3d::Rigid { body, .. } => world.body_type(body),
+            ResolvedQueryTarget3d::ArticulationLink { .. } => None,
+        };
+        match body_type {
             Some(BodyType::Dynamic) => {
                 if load > 0.
                     || v.dot(normal) < 0.
@@ -717,15 +724,26 @@ pub(crate) fn support_velocity<P: WorldPos3>(
     point: P,
     dt: f32,
 ) -> Result<Vec3> {
-    if let Some((link, _)) = w.shape_id.and_then(|sid| world.articulation_shape(sid)) {
-        Ok(link_motion(world, link, point)?.0)
-    } else {
-        world.try_predicted_velocity_at_point(
-            w.contact_body
-                .ok_or(baryx_3d::PhysicsError::InvalidHandle)?,
-            point,
-            dt,
-        )
+    let target = w
+        .shape_id
+        .and_then(|shape| world.resolve_query_target(shape))
+        .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
+    target_velocity(world, target, point, dt)
+}
+
+fn target_velocity<P: WorldPos3>(
+    world: &World3dCore<P>,
+    target: ResolvedQueryTarget3d,
+    point: P,
+    dt: f32,
+) -> Result<Vec3> {
+    match target {
+        ResolvedQueryTarget3d::ArticulationLink { link, .. } => {
+            Ok(link_motion(world, link, point)?.0)
+        }
+        ResolvedQueryTarget3d::Rigid { body, .. } => {
+            world.try_predicted_velocity_at_point(body, point, dt)
+        }
     }
 }
 
@@ -734,29 +752,11 @@ pub(crate) fn shape_material<P: WorldPos3>(
     id: ShapeId,
     subshape: u32,
 ) -> u32 {
-    let Some(desc) = world
-        .shape(id)
-        .or_else(|| world.articulation_shape(id).map(|(_, shape)| shape))
-    else {
-        return 0;
-    };
-    match desc.shape.baked() {
-        Shape3d::Voxels(grid) => grid
-            .decode_subshape_id(subshape)
-            .map_or(0, |(x, y, z, _, _)| u32::from(grid.cell_material(x, y, z))),
-        Shape3d::HeightField(grid) => grid
-            .decode_subshape_id(subshape)
-            .map_or(0, |(x, z, _)| u32::from(grid.cell_material(x, z))),
-        Shape3d::TriMesh(mesh) if !mesh.triangle_materials().is_empty() => {
-            let mat = mesh.triangle_material(subshape);
-            if mat != 0 {
-                u32::from(mat)
-            } else {
-                u32::from(desc.material_id)
-            }
-        }
-        _ => u32::from(desc.material_id),
-    }
+    u32::from(
+        world
+            .shape_sub_material_id(id, subshape)
+            .unwrap_or_default(),
+    )
 }
 // The host can return a synthetic upward ray normal when the hardpoint is
 // inside a solid. Use the actual penetration direction for that same shape.
@@ -767,13 +767,14 @@ fn interior_boundary<P: WorldPos3>(
     if hit.t != 0.0 {
         return None;
     }
-    let (pose, shape) = if let Some((link, shape)) = world.articulation_shape(hit.shape_id) {
-        (world.articulation_link_pose(link).ok()?, shape)
-    } else {
-        (
-            world.body_transform(hit.body_id)?,
-            world.shape(hit.shape_id)?,
-        )
+    let (pose, shape) = match world.resolve_query_target(hit.shape_id)? {
+        ResolvedQueryTarget3d::ArticulationLink { link, shape } => (
+            world.articulation_link_pose(link).ok()?,
+            world.articulation_shape(shape)?.1,
+        ),
+        ResolvedQueryTarget3d::Rigid { body, shape } => {
+            (world.body_transform(body)?, world.shape(shape)?)
+        }
     };
     if shape.shape.is_concave() {
         return None;
@@ -814,11 +815,6 @@ pub(crate) struct Patch {
     pub speed: Vec2,
 }
 impl Patch {
-    pub fn new(c: Corner, chassis: Mobility, n: Vec3, radius: f32, inertia: f32) -> Self {
-        Self::with_response(c, n, radius, inertia, |dir| {
-            chassis.response(c.arm, dir) + c.ground.response(c.ground_arm, dir)
-        })
-    }
     pub fn with_response(
         c: Corner,
         n: Vec3,

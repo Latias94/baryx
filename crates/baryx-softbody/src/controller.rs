@@ -281,6 +281,7 @@ impl<P: WorldPos3> RollbackParticipant<P> for SoftBodyController3d<P> {
         }
         core::mem::swap(&mut self.frame, self.staging.get_mut());
         self.solver.tear_events.clear();
+        self.solver.manifold.clear();
         Ok(())
     }
 }
@@ -1566,17 +1567,18 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         dt: f32,
         scheduler: &dyn TaskScheduler,
         step: bool,
-        listener: Option<&mut (dyn SoftBodyContactListener + '_)>,
+        mut listener: Option<&mut (dyn SoftBodyContactListener + '_)>,
     ) -> Result {
         let _fp = DeterministicFpGuard::enter();
         self.solver.tear_events.clear();
+        self.solver.manifold.clear();
         finite(dt.is_finite())?;
         require((1e-8..=1e3).contains(&dt))?;
         let tick = world.step_index();
         require(self.frame.tick != Some(tick))?;
 
         self.staging.get_mut().copy_from(&self.frame);
-        let solve = |world: &mut World3dCore<P>| {
+        let mut solve = |world: &mut World3dCore<P>| {
             if self.config.enable_rigid_coupling && self.frame.lod_blend > 0.0 {
                 world.commit_static_chunks()?;
                 world.sync_queries()?;
@@ -1588,7 +1590,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                 &mut self.frame,
                 dt,
                 scheduler,
-                listener,
+                listener.as_deref_mut(),
             )?;
             if step {
                 world.step_with_scheduler(dt, scheduler)?;
@@ -1603,8 +1605,14 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         if result.is_err() {
             core::mem::swap(&mut self.frame, self.staging.get_mut());
             self.solver.tear_events.clear();
+            self.solver.manifold.clear();
         } else {
             self.frame.tick = Some(tick);
+            if !self.solver.manifold.is_empty()
+                && let Some(listener) = listener
+            {
+                listener.on_contact_added(&self.solver.manifold);
+            }
         }
         result
     }

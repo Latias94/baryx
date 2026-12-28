@@ -809,6 +809,57 @@ fn locked_axle_mud_drag_is_symmetric_and_additive() {
     assert!((2. * left - clean - run([true, true])).abs() < 1e-4);
 }
 
+#[derive(Clone)]
+struct PlankSpeedProbe {
+    bodies: [BodyId; 1],
+    link: ArticulationLinkId,
+    velocity: f32,
+    substeps: [f32; 4],
+}
+
+impl UserConstraint for PlankSpeedProbe {
+    fn bodies(&self) -> &[BodyId] {
+        &self.bodies
+    }
+
+    fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+        if let Some(sample) = self.substeps.get_mut(ctx.substep as usize) {
+            *sample = self.velocity;
+        }
+    }
+}
+
+impl UserConstraint3d for PlankSpeedProbe {
+    fn articulation_support_links(&self, out: &mut Vec<ArticulationLinkId>) {
+        out.push(self.link);
+    }
+
+    fn link_jacobian(&self, _: usize, _: ArticulationLinkId) -> (Vec3, Vec3) {
+        (Vec3::Y, Vec3::ZERO)
+    }
+
+    fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+        (Vec3::ZERO, Vec3::ZERO)
+    }
+
+    fn row_velocity(&mut self, _: usize, velocity: f32) {
+        self.velocity = velocity;
+    }
+
+    fn encode_deterministic(
+        &self,
+        hash: &mut baryx_3d::foundation::hash::CanonicalHasher,
+    ) -> Result<(), PhysicsError> {
+        hash.push_u64(self.link.articulation().raw());
+        hash.push_u64(self.link.link_index() as u64);
+        hash.push_f32(self.velocity)?;
+        for speed in self.substeps {
+            hash.push_f32(speed)?;
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn articulated_bridge_supports_all_wheel_probes_and_replays_exactly() {
     for mode in MODES {
@@ -841,6 +892,14 @@ fn articulated_bridge_supports_all_wheel_probes_and_replays_exactly() {
         let mut b = BodyDesc3d::dynamic_at(Vec3::Y * (RIDE + 0.1));
         b.linear_velocity = Vec3::Z * 4.;
         let mut c = car(&mut w, b, settings(mode));
+        let probe = w
+            .register_user_constraint(PlankSpeedProbe {
+                bodies: [c.chassis()],
+                link,
+                velocity: 0.,
+                substeps: [0.; 4],
+            })
+            .unwrap();
         let mut snapshot = World3dSnapshot::default();
         w.capture_snapshot(&mut snapshot);
         let run = |w: &mut World3d, c: &mut VehicleController3d| {
@@ -853,6 +912,14 @@ fn articulated_bridge_supports_all_wheel_probes_and_replays_exactly() {
                 link
             );
             let v = w.articulation_link_velocity(link).unwrap().linear;
+            let speeds = w
+                .user_constraint::<PlankSpeedProbe>(probe)
+                .unwrap()
+                .substeps;
+            assert!(
+                speeds[0] < 0. && speeds.windows(2).all(|pair| pair[1] < pair[0]),
+                "{mode:?} {speeds:?}"
+            );
             assert!(
                 v.y < 0. && v.z > 0. && velocity(w, c).y > 0.,
                 "{mode:?} {v:?}"
@@ -901,7 +968,10 @@ fn prepared_link_witness_survives_f64_binary_import() {
             (wheel.contact_point.y - origin.y - 0.125).abs() < 3e-7,
             "{mode:?}"
         );
-        assert!(w.articulation_link_velocity(link).unwrap().linear.y < 0.);
+        assert_eq!(
+            w.articulation_link_velocity(link).unwrap().linear,
+            Vec3::ZERO
+        );
         let mut registry = CustomConstraintRegistry3d::new();
         c.register_codec(&mut registry).unwrap();
         let mut bytes = Vec::new();
@@ -914,11 +984,77 @@ fn prepared_link_witness_survives_f64_binary_import() {
         peer.encode_binary_state_with_registry(&mut roundtrip, &registry)
             .unwrap();
         assert_eq!(bytes, roundtrip);
+        let peer_id = peer.constraint_handle(c.constraint_id().raw()).unwrap();
+        let peer_car = VehicleController3d::rebind(&peer, peer_id, Default::default()).unwrap();
+        peer_car.restore_prepared_supports(&mut peer).unwrap();
         w.step(DT).unwrap();
         peer.step(DT).unwrap();
+        assert!(w.articulation_link_velocity(link).unwrap().linear.y < 0.);
         assert_eq!(
             w.state_digest(DigestMode::ExactInternal).unwrap(),
             peer.state_digest(DigestMode::ExactInternal).unwrap()
         );
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn car_drives_onto_articulated_plank_with_repeatable_reaction() {
+    let run = |mode, workers| {
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * G,
+            SolverConfig {
+                simd_mode: mode,
+                substeps: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        box_body(
+            &mut w,
+            BodyDesc3d::static_at(Vec3::new(0., -0.5, -10.)),
+            Vec3::new(4., 0.5, 5.),
+            0.,
+        );
+        let link = bridge(&mut w, 60_000., Vec3::new(0.1, -0.05, 0.2));
+        let mut chassis = BodyDesc3d::dynamic_at(Vec3::new(0., RIDE, -6.5));
+        chassis.linear_velocity = Vec3::Z * 5.;
+        let mut car = car(&mut w, chassis, settings(WheelProbeMode::Raycast));
+        let scheduler = ScopedThreadScheduler::new(workers);
+        let mut snapshot = World3dSnapshot::default();
+        w.capture_snapshot(&mut snapshot);
+        let trace = |w: &mut World3d, car: &mut VehicleController3d| {
+            let mut previous = Vec3::ZERO;
+            let mut landed = false;
+            let mut all_supported = false;
+            let mut reacted = false;
+            let digests = (0..52).map(|_| {
+                car.step_with_scheduler(w, DT, VehicleInput { throttle: 0.2, ..Default::default() }, &scheduler).unwrap();
+                let on_plank = |i| car.wheel_state(w, i).unwrap().shape_id
+                    .and_then(|id| w.resolve_query_target(id))
+                    .is_some_and(|target| matches!(target, ResolvedQueryTarget3d::ArticulationLink { link: support, .. } if support == link));
+                landed |= on_plank(0) && on_plank(1);
+                all_supported |= (0..4).all(on_plank);
+                let velocity = w.articulation_link_velocity(link).unwrap().linear;
+                let reaction = velocity - previous;
+                reacted |= landed && reaction.y < -0.0001;
+                assert!(reaction.y.abs() < 0.05 && reaction.z.abs() < 0.05, "{reaction:?}");
+                previous = velocity;
+                w.state_digest(DigestMode::ExactInternal).unwrap()
+            }).collect::<Vec<_>>();
+            assert!(landed && all_supported && reacted);
+            digests
+        };
+        let expected = trace(&mut w, &mut car);
+        w.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(expected, trace(&mut w, &mut car));
+        expected
+    };
+    let scalar = run(SimdMode::Scalar4, 1);
+    for workers in 1..=16 {
+        assert_eq!(run(SimdMode::Scalar4, workers), scalar);
+        assert_eq!(run(SimdMode::Wide4, workers), scalar);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(run(SimdMode::Avx2, workers), scalar);
     }
 }

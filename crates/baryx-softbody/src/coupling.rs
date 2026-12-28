@@ -13,106 +13,15 @@ use baryx_3d::{
 use baryx_foundation::math::{
     Mat3, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, min_f32, sqrt_f32,
 };
-use baryx_geom3d::{ConvexSupport3d, SoftBodyVertexHit3d, closest_points};
+use baryx_geom3d::SoftBodyVertexHit3d;
 
-/// Per-shape contact overrides negotiated by [`SoftBodyContactListener::on_validate`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SoftBodyContactSettings {
-    /// Multiplier applied to soft-body particle inverse mass (`>= 0.0`, default `1.0`).
-    pub inv_mass_scale_soft: f32,
-    /// Multiplier applied to rigid-body inverse mass and inverse inertia (`>= 0.0`, default `1.0`).
-    pub inv_mass_scale_rigid: f32,
-    /// Combined Coulomb friction coefficient (`>= 0.0`).
-    pub friction: f32,
-    /// Combined restitution coefficient (`0.0..=1.0`).
-    pub restitution: f32,
-    /// When true, records sensor overlap without applying physical pushout or impulses.
-    pub is_sensor: bool,
-}
+mod face_sweep;
+mod manifold;
 
-/// Optional per-tick contact validation and manifold observation hook.
-pub trait SoftBodyContactListener {
-    /// Called once per candidate `(BodyId, ShapeId)` during tick broadphase gathering.
-    /// Return `false` to ignore collision with this shape for the current tick.
-    fn on_validate(
-        &mut self,
-        _body: BodyId,
-        _shape: ShapeId,
-        _settings: &mut SoftBodyContactSettings,
-    ) -> bool {
-        true
-    }
-
-    /// Called once at tick end if any particle contacted a solid or sensor shape.
-    fn on_contact_added(&mut self, _manifold: &SoftBodyManifold3d) {}
-}
-
-/// Read-only per-particle rigid contact record from the most recent tick.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SoftBodyParticleContact3d {
-    /// Particle index in the soft-body asset.
-    pub particle: usize,
-    /// Contacted rigid body handle.
-    pub body: BodyId,
-    /// Contacted rigid shape handle.
-    pub shape: ShapeId,
-    /// Stable triangle or subshape ID (`0` for convex solids and half-spaces).
-    pub sub_shape_id: u32,
-    /// Outward unit contact normal pointing from the obstacle surface toward the particle.
-    pub normal: Vec3,
-    /// Maximum penetration depth resolved across substeps in the tick (metres).
-    pub penetration: f32,
-    /// Contact point relative to the soft body's local origin.
-    pub local_point: Vec3,
-    /// Total impulse applied to the particle over the tick in N*s (`Vec3::ZERO` for sensors).
-    pub impulse: Vec3,
-    /// True if this contact came from a sensor shape.
-    pub is_sensor: bool,
-}
-
-/// Read-only contact manifold collected during the most recent soft-body tick.
-#[derive(Clone, Debug, Default)]
-pub struct SoftBodyManifold3d {
-    pub(crate) contacts: Vec<SoftBodyParticleContact3d>,
-}
-
-impl SoftBodyManifold3d {
-    /// Slice of per-particle rigid and sensor contacts recorded on the latest tick.
-    pub fn particle_contacts(&self) -> &[SoftBodyParticleContact3d] {
-        &self.contacts
-    }
-
-    /// Number of recorded contacts.
-    pub fn len(&self) -> usize {
-        self.contacts.len()
-    }
-
-    /// Returns true if no particle contacted any rigid or sensor shape on the latest tick.
-    pub fn is_empty(&self) -> bool {
-        self.contacts.is_empty()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.contacts.clear();
-    }
-
-    pub(crate) fn record(&mut self, entry: SoftBodyParticleContact3d) {
-        if let Some(existing) = self
-            .contacts
-            .iter_mut()
-            .find(|c| c.particle == entry.particle && c.shape == entry.shape)
-        {
-            existing.normal = entry.normal;
-            existing.penetration = max_f32(existing.penetration, entry.penetration);
-            existing.local_point = entry.local_point;
-            existing.impulse += entry.impulse;
-            existing.sub_shape_id = entry.sub_shape_id;
-            existing.is_sensor = entry.is_sensor;
-        } else {
-            self.contacts.push(entry);
-        }
-    }
-}
+use face_sweep::{FaceHit, FaceSweep, convex_support, convex_sweep_geometry};
+pub use manifold::{
+    SoftBodyContactListener, SoftBodyContactSettings, SoftBodyManifold3d, SoftBodyParticleContact3d,
+};
 
 #[derive(Clone, Copy)]
 struct CachedBody<P> {
@@ -305,6 +214,7 @@ pub(crate) struct CollidingShapeCache<P: WorldPos3> {
     bvh_shapes: Vec<ShapeId>,
     moving_shapes: Vec<ShapeId>,
     bodies: Vec<CachedBody<P>>,
+    body_keys: Vec<(BodyId, Option<ArticulationLinkId>)>,
     shapes: Vec<CachedShape>,
     pin_rows: Vec<PinRow>,
     local_frame_active: bool,
@@ -331,15 +241,20 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             .try_reserve(64)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
         let mut pin_rows = Vec::new();
+        let mut body_keys = Vec::new();
         if c.enable_rigid_coupling {
             pin_rows
                 .try_reserve(max_n)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            body_keys
+                .try_reserve(max_n.saturating_add(64))
                 .map_err(|_| PhysicsError::CapacityExceeded)?;
         }
         Ok(Self {
             bvh_shapes,
             moving_shapes: Vec::with_capacity(64),
             bodies,
+            body_keys,
             shapes,
             pin_rows,
             local_frame_active: false,
@@ -396,6 +311,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
     ) -> Result {
         self.bvh_shapes.clear();
         self.bodies.clear();
+        self.body_keys.clear();
         self.shapes.clear();
         self.pin_rows.clear();
         self.local_frame_active = f.local_frame_active;
@@ -433,10 +349,10 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 view.body_transform(body)
                     .ok_or(PhysicsError::InvalidHandle)?;
                 require(view.is_body_enabled(body) == Some(true))?;
-                let body_idx = self.register_body_stub(body, None);
+                self.body_keys.push((body, None));
                 self.pin_rows.push(PinRow {
                     body_id: body,
-                    body_idx,
+                    body_idx: 0,
                     particle: i,
                     local_anchor,
                 });
@@ -623,6 +539,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             |_, sid, _, _| self.bvh_shapes.push(sid),
         )?;
         self.bvh_shapes.sort_unstable();
+        self.bvh_shapes.dedup();
         for shape_index in 0..self.bvh_shapes.len() {
             let sid = self.bvh_shapes[shape_index];
             let (link, desc) = if let Some((link, desc)) = view.articulation_shape(sid) {
@@ -695,7 +612,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 }
             }
 
-            let body_idx = self.register_body_stub(owner, link);
+            self.body_keys.push((owner, link));
             let is_half_space = matches!(desc.shape.baked(), Shape3d::HalfSpace(_));
             let local_aabb = if is_half_space {
                 Aabb3::new(Vec3::ZERO, Vec3::ZERO)
@@ -715,7 +632,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 link,
                 body_id: owner,
                 shape_id: sid,
-                body_idx,
+                body_idx: 0,
                 shape: desc.shape.clone(),
                 local_tf: desc.local_transform,
                 local_aabb,
@@ -734,7 +651,13 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         }
 
         // A tree shares a callback body handle. Include link identity in cache keys.
-        self.bodies.sort_unstable_by_key(|b| (b.id, b.link));
+        self.body_keys.sort_unstable();
+        self.body_keys.dedup();
+        self.bodies.extend(
+            self.body_keys
+                .iter()
+                .map(|&(id, link)| CachedBody::new(id, link)),
+        );
         for sh in &mut self.shapes {
             sh.body_idx = self
                 .bodies
@@ -865,17 +788,11 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         }
         Ok(())
     }
+}
 
-    fn register_body_stub(&mut self, id: BodyId, link: Option<ArticulationLinkId>) -> usize {
-        if let Some(idx) = self
-            .bodies
-            .iter()
-            .position(|b| b.id == id && b.link == link)
-        {
-            return idx;
-        }
-        let idx = self.bodies.len();
-        self.bodies.push(CachedBody {
+impl<P: WorldPos3> CachedBody<P> {
+    fn new(id: BodyId, link: Option<ArticulationLinkId>) -> Self {
+        Self {
             id,
             link,
             response: [[0.; 6]; 6],
@@ -912,10 +829,11 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             ang_vel: Vec3::ZERO,
             cur_inv_mass: SymMat3::ZERO,
             cur_inv_i: SymMat3::ZERO,
-        });
-        idx
+        }
     }
+}
 
+impl<P: WorldPos3> CollidingShapeCache<P> {
     /// Advances cached rigid body predicted poses to substep time `t = step * h`,
     /// projecting into the substep-interpolated reference frame `(ref_p(u), ref_q(u))` when active.
     pub fn advance_substep(&mut self, step: u32, substeps: u32, h: f32) {
@@ -1062,6 +980,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         c: SoftBodyConfig3d,
         f: &mut Frame<P>,
         w: &[f32],
+        previous: &[Vec3],
         h: f32,
         frame_delta: SubstepFrameDelta,
         manifold: &mut SoftBodyManifold3d,
@@ -1315,8 +1234,19 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
 
         // 3. Moving-rigid vs surface-face CCD so fast bullets cannot slip between mesh vertices.
         if !a.faces.is_empty() {
-            self.solve_face_ccd(a, c, f, w, h, frame_delta, restitution_threshold, manifold)?;
+            self.solve_face_ccd(
+                a,
+                c,
+                f,
+                w,
+                previous,
+                h,
+                frame_delta,
+                restitution_threshold,
+                manifold,
+            )?;
         }
+        manifold.merge_substep();
         Ok(())
     }
 
@@ -1327,13 +1257,12 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         c: SoftBodyConfig3d,
         f: &mut Frame<P>,
         w: &[f32],
+        previous: &[Vec3],
         h: f32,
         frame_delta: SubstepFrameDelta,
         restitution_threshold: f32,
         manifold: &mut SoftBodyManifold3d,
     ) -> Result {
-        // Compute conservative mesh swept AABB once per substep (world-space fast cull)
-        // when at least one non-sensor awake convex shape is moving.
         let use_mesh_cull = !self.local_frame_active || !frame_delta.has_motion;
         let mut mesh_bounds: Option<(Vec3, Vec3)> = None;
 
@@ -1353,12 +1282,6 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             let cs_inv_mass_scale_soft = cs.inv_mass_scale_soft;
             let cs_inv_mass_scale_rigid = cs.inv_mass_scale_rigid;
             let rb = &self.bodies[cs_body_idx];
-            // A moving triangle can strike a stationary or sleeping link between vertices.
-            if rb.link.is_none()
-                && (rb.body_type == BodyType::Static || !(rb.was_awake || rb.has_impulse))
-            {
-                continue;
-            }
             let Some(support) = convex_support(&cs.shape) else {
                 continue;
             };
@@ -1379,12 +1302,6 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 angular_bound: turn * (local_pt.length() + shape_radius),
                 margin: c.collision_margin,
             };
-            if rb.link.is_none()
-                && motion.angular_bound == 0.
-                && (rb.cur_pos - rb.prev_pos).length_squared() < 1e-12
-            {
-                continue;
-            }
             let s0 = rb.prev_pos + rb.prev_rot.rotate(local_pt);
             let s1 = rb.cur_pos + rb.cur_rot.rotate(local_pt);
             let pad = Vec3::splat(shape_radius + c.collision_margin + turn * local_pt.length());
@@ -1394,21 +1311,14 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             if use_mesh_cull {
                 let (mesh_lo, mesh_hi) = *mesh_bounds.get_or_insert_with(|| {
                     let active_n = f.active_particles;
-                    let mut lo = f.x[0];
-                    let mut hi = lo;
-                    let mut v_min = f.velocity[0];
-                    let mut v_max = v_min;
-                    for i in 1..active_n {
-                        lo = lo.min(f.x[i]);
-                        hi = hi.max(f.x[i]);
-                        v_min = v_min.min(f.velocity[i]);
-                        v_max = v_max.max(f.velocity[i]);
-                    }
+                    let (lo, hi) = f.x[..active_n]
+                        .iter()
+                        .zip(previous)
+                        .fold((f.x[0], f.x[0]), |(lo, hi), (&end, &start)| {
+                            (lo.min(end).min(start), hi.max(end).max(start))
+                        });
                     let slack = Vec3::splat(1e-4);
-                    (
-                        lo - v_max.max(Vec3::ZERO) * h - slack,
-                        hi - v_min.min(Vec3::ZERO) * h + slack,
-                    )
+                    (lo - slack, hi + slack)
                 });
                 if mesh_hi.x < sweep_lo.x
                     || mesh_lo.x > sweep_hi.x
@@ -1445,8 +1355,9 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let p0 = f.x[i0];
                 let p1 = f.x[i1];
                 let p2 = f.x[i2];
-                let [v0, v1, v2] = [i0, i1, i2].map(|i| {
-                    let v_frame_extra = if self.local_frame_active && frame_delta.has_motion {
+                let verts = [i0, i1, i2];
+                let frame_velocity = verts.map(|i| {
+                    if self.local_frame_active && frame_delta.has_motion {
                         let inf = a.weight_map.as_ref().map_or(1.0, |wm| {
                             wm.world_transform_influence
                                 [base_vertex(i, f.base_particles, &f.split_parent)]
@@ -1461,23 +1372,13 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                             - carried
                     } else {
                         Vec3::ZERO
-                    };
-                    f.velocity[i] + v_frame_extra
+                    }
                 });
-                let v_avg = (v0 + v1 + v2) * (1.0 / 3.0);
-                let p0_start = p0 - v_avg * h;
-                let tri_lo = p0
-                    .min(p1)
-                    .min(p2)
-                    .min(p0_start)
-                    .min(p1 - v_avg * h)
-                    .min(p2 - v_avg * h);
-                let tri_hi = p0
-                    .max(p1)
-                    .max(p2)
-                    .max(p0_start)
-                    .max(p1 - v_avg * h)
-                    .max(p2 - v_avg * h);
+                let end = [p0, p1, p2];
+                let start = core::array::from_fn(|i| previous[verts[i]] - frame_velocity[i] * h);
+                let travel = core::array::from_fn(|i| end[i] - start[i]);
+                let tri_lo = p0.min(p1).min(p2).min(start[0]).min(start[1]).min(start[2]);
+                let tri_hi = p0.max(p1).max(p2).max(start[0]).max(start[1]).max(start[2]);
                 if tri_hi.x < sweep_lo.x
                     || tri_lo.x > sweep_hi.x
                     || tri_hi.y < sweep_lo.y
@@ -1487,23 +1388,23 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 {
                     continue;
                 }
-                let cross = (p1 - p0).cross(p2 - p0);
-                let area2 = cross.length();
-                if area2 < 1e-12 {
-                    continue;
-                }
-                let n_face = cross * (1.0 / area2);
-
-                let Some((n_hit, witness, arm, pen, toi)) =
-                    motion.cast([p0, p1, p2], v_avg * h, n_face, local_com)
+                let Some(FaceHit {
+                    normal: n_hit,
+                    bary,
+                    point: closest,
+                    arm,
+                    depth: pen,
+                    toi,
+                }) = motion.cast(start, travel, end, local_com)
                 else {
                     continue;
                 };
-                let (bary, closest) = closest_barycentric_on_triangle(witness, p0, p1, p2);
                 let rb = &mut self.bodies[cs_body_idx];
                 let r2 = arm;
                 let v_rb = rb.lin_vel + rb.ang_vel.cross(r2);
-                let v_tri = v0 * bary[0] + v1 * bary[1] + v2 * bary[2];
+                let velocity: [Vec3; 3] =
+                    core::array::from_fn(|i| f.velocity[verts[i]] + frame_velocity[i]);
+                let v_tri = velocity[0] * bary[0] + velocity[1] * bary[1] + velocity[2] * bary[2];
                 let vn = (v_tri - v_rb).dot(n_hit);
                 if vn >= 0.0 {
                     continue;
@@ -1554,7 +1455,6 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     0.
                 };
                 let shift_sim = mobility * push_scale;
-                let verts = [i0, i1, i2];
                 for k in 0..3 {
                     let vi = verts[k];
                     if w[vi] > 0.0 && cs_inv_mass_scale_soft > 0.0 {
@@ -1766,162 +1666,6 @@ fn collide_vertex_against_cached<P: WorldPos3>(
 fn rotation_angle(a: Quat, b: Quat) -> f32 {
     let q = a.inv_mul(b);
     2. * atan2(Vec3::new(q.x, q.y, q.z).length(), abs_f32(q.w))
-}
-
-fn convex_support(shape: &Shape3d) -> Option<&dyn ConvexSupport3d> {
-    Some(match shape.baked() {
-        Shape3d::Sphere(x) => x,
-        Shape3d::Capsule(x) => x,
-        Shape3d::TaperedCapsule(x) => x,
-        Shape3d::Box(x) => x,
-        Shape3d::Cylinder(x) => x,
-        Shape3d::TaperedCylinder(x) => x,
-        Shape3d::ConvexHull(x) => x.as_ref(),
-        _ => return None,
-    })
-}
-
-struct Triangle([Vec3; 3]);
-impl ConvexSupport3d for Triangle {
-    fn support(&self, d: Vec3) -> Vec3 {
-        let [a, b, c] = self.0;
-        let ab = if (b - a).dot(d) > 0. { b } else { a };
-        if (c - ab).dot(d) > 0. { c } else { ab }
-    }
-}
-
-struct FaceSweep<'a> {
-    shape: &'a dyn ConvexSupport3d,
-    local: Transform3,
-    start: Transform3,
-    end: Transform3,
-    angular_bound: f32,
-    margin: f32,
-}
-impl FaceSweep<'_> {
-    // Conservative advancement in the translating face frame. GJK witnesses
-    // include primitive margins. Only a separating plane bounds the next step.
-    fn cast(
-        &self,
-        vertices: [Vec3; 3],
-        travel: Vec3,
-        face_normal: Vec3,
-        com: Vec3,
-    ) -> Option<(Vec3, Vec3, Vec3, f32, f32)> {
-        let tri = Triangle(vertices);
-        let delta = self.end.p - self.start.p - travel;
-        let mut t = 0.;
-        let mut normal = if delta.dot(face_normal) >= 0. {
-            face_normal
-        } else {
-            -face_normal
-        };
-        for _ in 0..64 {
-            let q = self.start.q.slerp(self.end.q, t);
-            let p = self.start.p + travel + delta * t;
-            let tf = Transform3 {
-                p: p + q.rotate(self.local.p),
-                q: q * self.local.q,
-            };
-            let (rigid, face) = closest_points(self.shape, tf, &tri, Transform3::IDENTITY)?;
-            let diff = face - rigid;
-            let distance = diff.length();
-            if distance > 1e-6 {
-                normal = diff * (1. / distance);
-            }
-            if distance <= self.margin + 1e-5 {
-                if t == 0. && distance <= 1e-6 && (tf.p - vertices[0]).dot(normal) > 0. {
-                    normal = -normal;
-                }
-                let end_q = self.end.q * self.local.q;
-                let extreme = self.shape.support(end_q.inv_rotate(normal));
-                let end = self.end.p + self.end.q.rotate(self.local.transform_point(extreme));
-                let depth = (end - face).dot(normal) + self.shape.radius() + self.margin;
-                return Some((
-                    normal,
-                    face,
-                    rigid - p - q.rotate(com),
-                    max_f32(0., depth),
-                    t,
-                ));
-            }
-            let speed = delta.dot(normal) + self.angular_bound;
-            if speed <= 1e-9 {
-                return None;
-            }
-            let support = tf.transform_point(self.shape.support(tf.q.inv_rotate(normal)));
-            let gap =
-                (tri.support(-normal) - support).dot(normal) - self.shape.radius() - self.margin;
-            t += max_f32(gap, 1e-6) / speed;
-            if t > 1. {
-                return None;
-            }
-        }
-        None
-    }
-}
-
-fn convex_sweep_geometry(shape: &Shape3d) -> Option<(Vec3, f32)> {
-    // Keep the complete convex extent for the face CCD broadphase.  The old
-    // implementation used the inscribed radius, which could tunnel a box,
-    // cylinder, tapered cylinder, or hull through a cloth face.
-    if shape.is_concave() || matches!(shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_)) {
-        return None;
-    }
-    let aabb = shape.compute_aabb(Transform3::IDENTITY);
-    if aabb == Aabb3::EMPTY {
-        return None;
-    }
-    let center = aabb.center();
-    Some((center, (aabb.max - center).length()))
-}
-
-fn closest_barycentric_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ([f32; 3], Vec3) {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = p - a;
-    let d1 = ab.dot(ap);
-    let d2 = ac.dot(ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return ([1.0, 0.0, 0.0], a);
-    }
-    let bp = p - b;
-    let d3 = ab.dot(bp);
-    let d4 = ac.dot(bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return ([0.0, 1.0, 0.0], b);
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        return ([1.0 - v, v, 0.0], a + ab * v);
-    }
-    let cp = p - c;
-    let d5 = ab.dot(cp);
-    let d6 = ac.dot(cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return ([0.0, 0.0, 1.0], c);
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        return ([1.0 - w, 0.0, w], a + ac * w);
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return ([0.0, 1.0 - w, w], b + (c - b) * w);
-    }
-    let sum = va + vb + vc;
-    if sum > 1e-20 {
-        let inv = 1.0 / sum;
-        let v = vb * inv;
-        let w = vc * inv;
-        let u = 1.0 - v - w;
-        ([u, v, w], a * u + b * v + c * w)
-    } else {
-        ([1.0 / 3.0; 3], (a + b + c) * (1.0 / 3.0))
-    }
 }
 
 fn mask_translation(v: Vec3, locks: LockedAxes3d) -> Vec3 {

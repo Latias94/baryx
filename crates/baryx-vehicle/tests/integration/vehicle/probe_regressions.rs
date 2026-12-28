@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn terrain_cell_without_override_inherits_collider_material() {
+    for voxels in [false, true] {
+        let mut w = world();
+        let shape = if voxels {
+            Shape3d::Voxels(
+                VoxelGrid3d::try_new([2, 1, 1], Vec3::splat(4.), vec![3], Some(vec![0, 9]))
+                    .unwrap()
+                    .into(),
+            )
+        } else {
+            Shape3d::HeightField(
+                HeightField3d::try_new(2, 3, Vec3::splat(4.), vec![0.; 6], None, Some(vec![0, 9]))
+                    .unwrap()
+                    .into(),
+            )
+        };
+        let id = w
+            .create_body(BodyDesc3d::static_at(Vec3::new(
+                -4.,
+                if voxels { -4. } else { 0. },
+                -2.,
+            )))
+            .unwrap();
+        let mut shape = ShapeDesc3d::new(shape);
+        shape.material_id = 7;
+        w.attach_shape(id, shape).unwrap();
+        let mut car = car(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
+            settings(WheelProbeMode::Raycast),
+        );
+        car.prepare_step(&mut w, DT, Default::default()).unwrap();
+        for (i, expected) in [7, 9, 7, 9].into_iter().enumerate() {
+            let wheel = car.wheel_state(&w, i).unwrap();
+            assert!(
+                wheel.grounded && wheel.contact_body == Some(id),
+                "{voxels} {wheel:?}"
+            );
+            assert_eq!(wheel.material_id, expected, "{voxels} {wheel:?}");
+        }
+    }
+}
+
+#[test]
 fn reversed_and_mixed_triangle_winding_supports_all_probe_modes() {
     for mode in MODES {
         for indices in [[[0, 1, 2], [0, 2, 3]], [[0, 1, 2], [0, 3, 2]]] {

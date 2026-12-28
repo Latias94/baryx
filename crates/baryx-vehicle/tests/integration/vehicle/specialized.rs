@@ -112,6 +112,42 @@ fn tracks_pivot_and_differential() {
 }
 
 #[test]
+fn motorcycle_balances_initial_lean_while_driving_on_articulated_bridge() {
+    let mut w = world();
+    let link = bridge(&mut w, 30_000., Vec3::new(0.08, -0.1, 0.));
+    let mut chassis = BodyDesc3d::dynamic_at(Vec3::Y * 0.70);
+    chassis.rotation = Quat::from_axis_angle(Vec3::Z, 0.18);
+    let mut motorcycle = bike(&mut w, chassis, Default::default());
+    for tick in 0..45 {
+        motorcycle
+            .step(
+                &mut w,
+                DT,
+                MotorcycleInput3d {
+                    throttle: 0.2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let state = motorcycle.telemetry(&w).unwrap();
+        for wheel in [state.front, state.rear] {
+            assert!(wheel.grounded && wheel.suspension_force > 0.);
+            assert_eq!(
+                w.articulation_shape(wheel.shape_id.unwrap()).unwrap().0,
+                link
+            );
+        }
+        assert!(state.balance_active, "tick={tick} state={state:?}");
+        if tick == 0 {
+            assert!(state.lean_torque.abs() > 1.);
+        }
+    }
+    let pose = w.body_transform(motorcycle.chassis()).unwrap();
+    assert!(pose.q.rotate(Vec3::Y).dot(Vec3::Y) > 0.99, "{pose:?}");
+    assert!(pose.p.z > 0.2, "{pose:?}");
+}
+
+#[test]
 fn tracked_reconcile_rejects_conflicting_side_wheel_speeds() {
     let mut w = world();
     let mut t = tracks(&mut w, BodyDesc3d::dynamic_at(Vec3::Y), Default::default());

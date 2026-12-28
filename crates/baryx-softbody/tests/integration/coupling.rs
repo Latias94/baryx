@@ -36,6 +36,183 @@ fn point(p: Vec3) -> SoftBodyController3d {
     .unwrap()
 }
 
+fn sweeping_face(height: f32, speeds: [f32; 3]) -> SoftBodyController3d {
+    let asset = SoftBodyAsset3d::try_new(
+        vec![-Vec3::X - Vec3::Z, Vec3::X - Vec3::Z, Vec3::Z],
+        vec![1.; 3],
+        vec![0.005; 3],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap()
+    .with_faces(vec![[0, 1, 2]])
+    .unwrap();
+    let mut soft = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::Y * height, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            aerodynamic_drag: 0.,
+            aerodynamic_lift: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (vertex, speed) in speeds.into_iter().enumerate() {
+        soft.apply_particle_impulse(vertex, Vec3::Y * speed)
+            .unwrap();
+    }
+    soft
+}
+
+#[test]
+fn folding_face_hits_thin_static_box_with_zero_centroid_velocity() {
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    let id = world
+        .create_body(BodyDesc3d::static_at(Vec3::Z * 0.45))
+        .unwrap();
+    world
+        .attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(0.09, 0.01, 0.08)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let mut cloth = sweeping_face(0.12, [20., 20., -40.]);
+    cloth.step(&mut world, DT).unwrap();
+    let [contact] = cloth.manifold().particle_contacts() else {
+        panic!(
+            "Expected a face hit between vertices, got {:?}",
+            cloth.manifold()
+        );
+    };
+    assert_eq!(contact.body, id);
+    assert!(contact.impulse.y > 0. && contact.penetration > 0.);
+    let vertices = cloth.particle_positions();
+    let at_box = (vertices[0].y + vertices[1].y) * 0.1375 + vertices[2].y * 0.725;
+    assert!(at_box >= 0., "face crossed the box: {at_box}");
+}
+
+#[test]
+fn fast_face_wakes_sleeping_rigid_and_transfers_momentum() {
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    let id = body(
+        &mut world,
+        BodyDesc3d::dynamic_at(Vec3::ZERO),
+        0.04,
+        1. / 0.08f32.powi(3),
+    );
+    world.set_body_sleeping(id, true).unwrap();
+    assert_eq!(world.is_body_awake(id), Some(false));
+    let mut mesh = sweeping_face(0.15, [-42.; 3]);
+    mesh.step(&mut world, DT).unwrap();
+    assert_eq!(world.is_body_awake(id), Some(true));
+    let reaction = world.body_velocity(id).unwrap().0.y;
+    assert!(reaction < -1., "{reaction}");
+    let momentum = mesh.particle_velocities().iter().map(|v| v.y).sum::<f32>();
+    assert!(
+        (momentum + reaction + 126.).abs() < 0.01,
+        "{momentum} {reaction}"
+    );
+    assert_eq!(mesh.manifold().particle_contacts()[0].body, id);
+}
+
+#[derive(Default)]
+struct ContactObserver {
+    validated: usize,
+    added: usize,
+}
+
+impl SoftBodyContactListener for ContactObserver {
+    fn on_validate(&mut self, _: BodyId, _: ShapeId, _: &mut SoftBodyContactSettings) -> bool {
+        self.validated += 1;
+        true
+    }
+
+    fn on_contact_added(&mut self, manifold: &SoftBodyManifold3d) {
+        assert!(!manifold.is_empty());
+        self.added += 1;
+    }
+}
+
+#[test]
+fn restoring_particle_state_clears_transient_contacts() {
+    let mut world = World3d::new();
+    body(&mut world, BodyDesc3d::static_at(Vec3::ZERO), 0.5, 1.);
+    let mut soft = point(Vec3::Y * 0.55);
+    let mut payload = Vec::new();
+    soft.capture_state(&mut payload);
+    let mut observer = ContactObserver::default();
+    soft.step_with_listener(&mut world, DT, &InlineScheduler, &mut observer)
+        .unwrap();
+    assert_eq!(observer.added, 1);
+    assert!(!soft.manifold().is_empty());
+    soft.restore_state(&payload).unwrap();
+    assert!(soft.manifold().is_empty());
+}
+
+#[derive(Clone)]
+struct RejectHostStep([BodyId; 1]);
+
+impl UserConstraint for RejectHostStep {
+    fn bodies(&self) -> &[BodyId] {
+        &self.0
+    }
+
+    fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+        ctx.rows_mut()[0].impulse = f32::NAN;
+    }
+}
+
+impl UserConstraint3d for RejectHostStep {
+    fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+        (Vec3::X, Vec3::ZERO)
+    }
+
+    fn encode_deterministic(
+        &self,
+        _: &mut baryx_foundation::hash::CanonicalHasher,
+    ) -> Result<(), PhysicsError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn host_step_failure_discards_manifold_and_suppresses_added_callback() {
+    let mut world = World3d::new();
+    body(&mut world, BodyDesc3d::static_at(Vec3::ZERO), 0.5, 1.);
+    let mut soft = point(Vec3::Y * 0.55);
+    let mut observer = ContactObserver::default();
+    soft.step_with_listener(&mut world, DT, &InlineScheduler, &mut observer)
+        .unwrap();
+    assert_eq!(observer.added, 1);
+    assert!(!soft.manifold().is_empty());
+    soft.apply_particle_impulse(0, -Vec3::Y * 10.).unwrap();
+    let failing_body = body(&mut world, BodyDesc3d::dynamic_at(Vec3::X * 10.), 0.5, 1.);
+    let failure = world
+        .register_user_constraint(RejectHostStep([failing_body]))
+        .unwrap();
+    let before = world.step_index();
+    let validated = observer.validated;
+    assert!(
+        soft.step_with_listener(&mut world, DT, &InlineScheduler, &mut observer)
+            .is_err()
+    );
+    assert!(observer.validated > validated);
+    assert_eq!(world.step_index(), before);
+    assert_eq!(observer.added, 1);
+    assert!(soft.manifold().is_empty());
+    world.remove_user_constraint(failure).unwrap();
+    soft.step_with_listener(&mut world, DT, &InlineScheduler, &mut observer)
+        .unwrap();
+    assert_eq!(observer.added, 2);
+}
+
 #[test]
 fn off_center_contact_conserves_linear_and_angular_momentum() {
     let mut w = World3d::new();
