@@ -48,20 +48,7 @@ impl Simd64 for Scalar2Token {
 
     #[inline(always)]
     fn sqrt(self, a: Self::F64s) -> Self::F64s {
-        a.map(|x| {
-            if x >= 0.0 {
-                #[cfg(feature = "std")]
-                {
-                    x.sqrt()
-                }
-                #[cfg(not(feature = "std"))]
-                {
-                    crate::sqrt_f64(x)
-                }
-            } else {
-                super::canonical_nan_f64()
-            }
-        })
+        a.map(super::sqrt_f64_fast)
     }
 
     #[inline(always)]

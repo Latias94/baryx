@@ -66,6 +66,18 @@ impl Simd64 for Wasm128Token {
         f64x2_neg(a)
     }
 
+    // Wasm pseudo-min/max keep the first operand on ties and unordered comparisons.
+    // Reverse the operands to preserve b's exact zero sign or NaN payload in both cases.
+    #[inline(always)]
+    fn min(self, a: Self::F64s, b: Self::F64s) -> Self::F64s {
+        f64x2_pmin(b, a)
+    }
+
+    #[inline(always)]
+    fn max(self, a: Self::F64s, b: Self::F64s) -> Self::F64s {
+        f64x2_pmax(b, a)
+    }
+
     #[inline(always)]
     fn lt(self, a: Self::F64s, b: Self::F64s) -> Self::Mask64 {
         f64x2_lt(a, b)

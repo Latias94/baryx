@@ -138,13 +138,14 @@ impl Vec2 {
 
     /// Returns a unit vector or [`Self::ZERO`] when length is at or below `1e-20`.
     ///
-    /// Uses the MKS physics threshold [`SUBNORMAL_FLUSH_THRESHOLD`]. For micro-scale geometry,
-    /// normalized RL observations, or astronomical coordinates, use [`Self::normalize_or_zero_eps`].
+    /// The fast and rescaled paths both flush output magnitudes strictly below
+    /// [`SUBNORMAL_FLUSH_THRESHOLD`] to positive zero. To retain tiny components
+    /// and only clear zero signs, use [`Self::normalize_or_zero_eps`].
     #[inline(always)]
     pub fn normalize_or_zero(self) -> Self {
         let len_sq = self.length_squared();
         if len_sq > SUBNORMAL_FLUSH_THRESHOLD && len_sq < f32::INFINITY {
-            return self * (1.0 / sqrt_f32_nonneg(len_sq));
+            return (self * (1.0 / sqrt_f32_nonneg(len_sq))).flush_subnormal();
         }
         let packed = normalize_slow_factors([self.x, self.y]);
         if packed == 0 {
@@ -336,13 +337,14 @@ impl Vec3 {
 
     /// Returns a unit vector or [`Self::ZERO`] when length is at or below `1e-20`.
     ///
-    /// Uses the MKS physics threshold [`SUBNORMAL_FLUSH_THRESHOLD`]. For micro-scale geometry,
-    /// normalized RL observations, or astronomical coordinates, use [`Self::normalize_or_zero_eps`].
+    /// The fast and rescaled paths both flush output magnitudes strictly below
+    /// [`SUBNORMAL_FLUSH_THRESHOLD`] to positive zero. To retain tiny components
+    /// and only clear zero signs, use [`Self::normalize_or_zero_eps`].
     #[inline(always)]
     pub fn normalize_or_zero(self) -> Self {
         let len_sq = self.length_squared();
         if len_sq > SUBNORMAL_FLUSH_THRESHOLD && len_sq < f32::INFINITY {
-            return self * (1.0 / sqrt_f32_nonneg(len_sq));
+            return (self * (1.0 / sqrt_f32_nonneg(len_sq))).flush_subnormal();
         }
         let packed = normalize_slow_factors([self.x, self.y, self.z]);
         if packed == 0 {
@@ -560,8 +562,9 @@ impl Vec4 {
 
     /// Returns a unit vector, or [Self::ZERO] on non-finite input or length at most `1e-20`.
     ///
-    /// Uses the MKS physics threshold [`SUBNORMAL_FLUSH_THRESHOLD`]. For micro-scale geometry,
-    /// normalized RL observations, or astronomical coordinates, use [`Self::normalize_or_zero_eps`].
+    /// The fast and rescaled paths both flush output magnitudes strictly below
+    /// [`SUBNORMAL_FLUSH_THRESHOLD`] to positive zero. To retain tiny components
+    /// and only clear zero signs, use [`Self::normalize_or_zero_eps`].
     #[inline]
     pub fn normalize_or_zero(self) -> Self {
         let len_sq = self.length_squared();

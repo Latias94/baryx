@@ -8,6 +8,7 @@
 use core::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 use crate::math::{Quat, Vec3, abs_f64, clamp_f32, lerp_f64, round_rne_f32};
+use crate::simd::sqrt_f64_nonneg;
 
 /// Packs a quaternion into a two-bit index and three ten-bit components.
 ///
@@ -46,19 +47,6 @@ pub fn unpack_quat_smallest_three_u64(bits: u64) -> Quat {
     unpack_quat::<20>(bits)
 }
 
-// Both paths round once to binary64. Inputs here are finite and nonnegative.
-#[inline(always)]
-fn quat_sqrt(value: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        value.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        crate::math::sqrt_f64(value)
-    }
-}
-
 #[inline(always)]
 fn pack_quat<const BITS: u32>(q: Quat) -> u64 {
     let x = f64::from(q.x);
@@ -89,7 +77,7 @@ fn pack_quat<const BITS: u32>(q: Quat) -> u64 {
     let b = if largest <= 1 { z } else { y };
     let c = if largest <= 2 { w } else { z };
     let max_code = (1_u32 << (BITS - 1)) - 1;
-    let scale = (f64::from(max_code) * SQRT_2) / quat_sqrt(length_squared);
+    let scale = (f64::from(max_code) * SQRT_2) / sqrt_f64_nonneg(length_squared);
     let sign = u64::from(omitted_bits & 0x8000_0000) << 32;
     let scale = f64::from_bits(scale.to_bits() | sign);
     let encode = |v: f64| {
@@ -123,9 +111,9 @@ fn unpack_quat<const BITS: u32>(bits: u64) -> Quat {
     let (a, b, c) = (decode(2), decode(2 + BITS), decode(2 + 2 * BITS));
     let sum = (a * a + b * b) + c * c;
     let [a, b, c, omitted] = if sum <= 1.0 {
-        [a, b, c, quat_sqrt(1.0 - sum)]
+        [a, b, c, sqrt_f64_nonneg(1.0 - sum)]
     } else {
-        let scale = 1.0 / quat_sqrt(sum);
+        let scale = 1.0 / sqrt_f64_nonneg(sum);
         [a * scale, b * scale, c * scale, 0.0]
     }
     .map(|v| v as f32);

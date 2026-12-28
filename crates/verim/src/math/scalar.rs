@@ -139,40 +139,13 @@ pub(crate) fn sqrt_f32_nonneg(x: f32) -> f32 {
     crate::simd::sqrt_f32_nonneg(x)
 }
 
-/// Correctly rounded IEEE-754 binary64 square root using an integer significand.
+/// Correctly rounded IEEE-754 binary64 square root with an exact integer fallback.
 ///
 /// Preserves both zero signs and positive infinity. Negative inputs and NaNs return a canonical
-/// quiet NaN. The integer implementation always rounds to nearest, ties to even.
+/// quiet NaN.
+#[inline(always)]
 pub fn sqrt_f64(x: f64) -> f64 {
-    const HIDDEN_BIT: u64 = 1 << 52;
-    const FRACTION_MASK: u64 = HIDDEN_BIT - 1;
-
-    let bits = x.to_bits();
-    let magnitude = bits & (u64::MAX >> 1);
-    if magnitude == 0 || bits == f64::INFINITY.to_bits() {
-        return x;
-    }
-    if bits != magnitude || magnitude > f64::INFINITY.to_bits() {
-        return f64::NAN;
-    }
-
-    let fraction = bits & FRACTION_MASK;
-    let exponent = (bits >> 52) as i32;
-    let (mut significand, mut exponent) = if exponent == 0 {
-        let shift = fraction.leading_zeros() - 11;
-        (fraction << shift, -1022 - shift as i32)
-    } else {
-        (fraction | HIDDEN_BIT, exponent - 1023)
-    };
-    // Make the exponent even and compute the root in units of the output significand.
-    significand <<= exponent & 1;
-    exponent &= !1;
-    let radicand = u128::from(significand) << 52;
-    let root = radicand.isqrt();
-    // (root + 0.5)^2 = root^2 + root + 0.25, so the integer radicand cannot tie.
-    let rounded = root as u64 + u64::from(radicand - root * root > root);
-    let biased_exponent = (exponent / 2 + 1023) as u64;
-    f64::from_bits((biased_exponent << 52) + (rounded - HIDDEN_BIT))
+    crate::simd::sqrt_f64_fast(x)
 }
 
 /// Linear interpolation or extrapolation computed as `a + (b - a) * t`.

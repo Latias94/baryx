@@ -103,7 +103,7 @@
 //!
 //! | Feature | Effect |
 //! | --- | --- |
-//! | `std` (default) | Detect AVX2 at runtime on x86-64 and use the standard `f32` square root. Without it, AVX2 requires a compile-time target feature. |
+//! | `std` (default) | Detect AVX2 at runtime on x86-64 and use standard binary32 and binary64 square roots. Without it, AVX2 requires a compile-time target feature. |
 //! | `serde` | Fixed tuples of public fields in declaration order, including nested column vectors. |
 //! | `glam` | Convert supported math types with `From` at application boundaries. |
 //! | `bytemuck` | Enable `Pod` and `Zeroable` for supported plain data types. |

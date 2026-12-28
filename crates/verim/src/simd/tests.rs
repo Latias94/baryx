@@ -297,6 +297,85 @@ fn sqrt_f32_nonneg_matches_sqrt_f32_on_all_nonneg_boundaries() {
 }
 
 #[test]
+fn binary64_square_root_matches_integer_rounding_and_canonical_bits() {
+    let _guard = DeterministicFpGuard::enter();
+    let check = |x: f64| {
+        let x = core::hint::black_box(x);
+        let expected = super::double::sqrt_f64_portable(x).to_bits();
+        if x >= 0.0 {
+            assert_eq!(super::sqrt_f64_nonneg(x).to_bits(), expected, "{x:e}");
+        } else {
+            assert_eq!(expected, 0x7ff8_0000_0000_0000);
+        }
+        assert_eq!(super::sqrt_f64_fast(x).to_bits(), expected, "{x:e}");
+        assert_eq!(crate::sqrt_f64(x).to_bits(), expected, "{x:e}");
+    };
+    for x in [
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        f64::from_bits(f64::MIN_POSITIVE.to_bits() - 1),
+        f64::MIN_POSITIVE,
+        1.0,
+        2.0,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -1.0,
+        -0.0001,
+        -f64::from_bits(1),
+        f64::from_bits(0x7ff8_0000_0000_1234),
+        f64::from_bits(0xfff8_0000_0000_1234),
+        f64::from_bits(0x7ff0_0000_0000_0001),
+        f64::from_bits(0xfff0_0000_0000_0001),
+    ] {
+        check(x);
+    }
+    for exponent in 1..0x7ff_u64 {
+        let bits = exponent << 52;
+        for edge in [bits - 1, bits, bits + 1] {
+            check(f64::from_bits(edge));
+        }
+    }
+    let mut bits = 0xd3c7_45d9_5a82_152d_u64;
+    for _ in 0..65_536 {
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        check(f64::from_bits(bits));
+    }
+}
+
+#[test]
+fn mat4_vector_product_canonicalizes_only_nan_lanes() {
+    use crate::{Mat4, Vec4};
+    let bits = |v: Vec4| [v.x, v.y, v.z, v.w].map(f32::to_bits);
+    let check = |m: Mat4, v: Vec4, expected: Vec4| {
+        let v = core::hint::black_box(v);
+        assert_eq!(bits(m * v), bits(expected));
+        assert_eq!(
+            bits(Mat4::mul_vec4_with(super::Scalar4Token, m, v)),
+            bits(expected)
+        );
+    };
+    let v = Vec4::new(2.0, -2.0, 1.0, 1.0);
+    check(Mat4::IDENTITY, v, v);
+    let m = Mat4::from_cols(
+        Vec4::new(f32::MAX, f32::MAX, -0.0, 1.0),
+        Vec4::new(f32::MAX, 0.0, 0.0, 3.0),
+        Vec4::new(0.0, 0.0, -0.0, 4.0),
+        Vec4::new(0.0, 0.0, -0.0, 5.0),
+    );
+    check(m, v, Vec4::new(f32::NAN, f32::INFINITY, -0.0, 5.0));
+    for nan in [f32::from_bits(0xffc0_1234), f32::from_bits(0x7f80_0001)] {
+        let mut m = Mat4::IDENTITY;
+        m.z_axis.y = nan;
+        check(m, v, Vec4::new(v.x, f32::NAN, v.z, v.w));
+        check(Mat4::IDENTITY, Vec4::splat(nan), Vec4::splat(f32::NAN));
+    }
+}
+
+#[test]
 fn mat4_mul_single_nan_and_opposite_inf_canonicalization_matches_scalar() {
     use super::Scalar4Token;
     use crate::math::{Mat4, Vec4};

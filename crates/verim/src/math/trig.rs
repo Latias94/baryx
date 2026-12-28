@@ -8,10 +8,7 @@
 use core::f32::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, PI};
 
 use super::scalar::{abs_f32, canonicalize_zero_f32, max_zero_f32, sqrt_f32_nonneg};
-use crate::simd::{
-    MAX_SIMD_LANES, RNE_MAGIC_BITS, RNE_MAGIC_F32, Scalar4Token, Simd, Simd4, Simd4Dispatch,
-    SimdMode, dispatch_simd4,
-};
+use crate::simd::{MAX_SIMD_LANES, RNE_MAGIC_BITS, RNE_MAGIC_F32, Scalar4Token, Simd};
 
 // Cody-Waite split of pi/2. Rounding the first term to 13 fraction bits
 // makes the second small enough to keep a much more accurate final tail.
@@ -456,25 +453,10 @@ pub fn sin(x: f32) -> f32 {
     sin_cos(x).0
 }
 
-/// Evaluate both numerators and the denominator in one fixed-width batch.
+/// Sine weights and common denominator for quaternion extrapolation.
 #[inline]
 pub(super) fn slerp_sines(a: f32, b: f32, theta: f32) -> [f32; 3] {
-    struct Sines([f32; 4]);
-
-    impl Simd4Dispatch for Sines {
-        type Output = [f32; 3];
-
-        #[inline(always)]
-        fn call<S: Simd4>(self, s: S) -> Self::Output {
-            let (sines, _) = sin_cos_simd(s, s.load_f32s(&self.0));
-            let mut lanes = [0.0; 4];
-            s.store_f32s(sines, &mut lanes);
-            let [a, b, theta, _] = lanes;
-            [a, b, theta]
-        }
-    }
-
-    dispatch_simd4(SimdMode::Wide4, Sines([a, b, theta, 0.0]))
+    [sin(a), sin(b), sin(theta)]
 }
 
 /// Deterministic scalar cosine in radians, bit-identical to the cosine from [sin_cos_simd].
@@ -497,7 +479,11 @@ pub fn tan_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
 /// Deterministic scalar tangent in radians using the same path as [tan_simd].
 #[inline]
 pub fn tan(x: f32) -> f32 {
-    tan_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
+    if !x.is_finite() {
+        return crate::simd::canonical_nan_f32();
+    }
+    let (sin, cos) = sin_cos(x);
+    canonicalize_zero_f32(sin / cos)
 }
 
 /// Deterministic scalar `asin(x)` clamped to `[-1, 1]` (propagates `NaN`).
@@ -628,6 +614,49 @@ mod tests {
                 off += S::LANES;
             }
             out
+        }
+    }
+
+    #[test]
+    fn slerp_sines_and_tangent_match_each_simd_lane() {
+        struct Angles([f32; 8]);
+        impl SimdDispatch for Angles {
+            type Output = ();
+
+            #[inline(always)]
+            fn call<S: Simd>(self, s: S) {
+                for angles in self.0.chunks_exact(S::LANES) {
+                    let v = s.load_f32s(angles);
+                    let mut sines = [0; 8];
+                    let mut tangents = [0; 8];
+                    s.store_u32s(s.f32_to_bits(sin_cos_simd(s, v).0), &mut sines);
+                    s.store_u32s(s.f32_to_bits(tan_simd(s, v)), &mut tangents);
+                    for (i, triple) in angles.windows(3).enumerate() {
+                        let got = slerp_sines(triple[0], triple[1], triple[2]);
+                        assert_eq!(got.map(f32::to_bits), sines[i..i + 3], "{:?}", S::LEVEL);
+                    }
+                    for (&x, bits) in angles.iter().zip(tangents) {
+                        assert_eq!(tan(x).to_bits(), bits, "{:?} x={x:?}", S::LEVEL);
+                    }
+                }
+            }
+        }
+        for level in core::iter::once(SimdLevel::Scalar4).chain(native_test_levels()) {
+            for angles in [
+                [-0.0, 0.0, FRAC_PI_4, -FRAC_PI_2, PI, -PI, 0.125, -0.375],
+                [
+                    MAX_DIRECT_RAD,
+                    f32::from_bits(MAX_DIRECT_RAD.to_bits() + 1),
+                    -1e20,
+                    f32::MAX,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::from_bits(0xff80_0001),
+                    f32::from_bits(1),
+                ],
+            ] {
+                dispatch_simd(level, Angles(angles));
+            }
         }
     }
 

@@ -307,14 +307,10 @@ macro_rules! impl_vector {
 
             /// Returns a unit vector or zero for zero and non-finite inputs.
             /// Dividing by the largest magnitude first also handles subnormal inputs.
+            /// Only exact zeros are canonicalized. Tiny nonzero components are preserved.
+            #[inline]
             pub fn normalize_or_zero(self) -> Self {
-                let scale = self.max_abs();
-                if scale == 0.0 || !self.is_finite() {
-                    return Self::ZERO;
-                }
-                let scaled = self / scale;
-                let unit = scaled / sqrt_f64(scaled.length_squared());
-                Self::new($(canonicalize_zero_f64(unit.$c)),+)
+                self.normalize_or_zero_eps(0.0)
             }
 
             /// Returns a unit vector when `self` is finite and `||self||^2 > min_len_sq`, or
@@ -324,6 +320,7 @@ macro_rules! impl_vector {
             /// micro-scale vectors, normalized RL observations, and astronomical coordinates
             /// normalize without intermediate overflow or underflow. Passing `min_len_sq = 0.0`
             /// matches [`Self::normalize_or_zero`] bit-for-bit.
+            #[inline]
             pub fn normalize_or_zero_eps(self, min_len_sq: f64) -> Self {
                 if !min_len_sq.is_finite() || min_len_sq < 0.0 {
                     return Self::ZERO;

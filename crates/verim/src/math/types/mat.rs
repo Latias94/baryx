@@ -313,6 +313,13 @@ pub struct SymMat3 {
     pub yz: f32,
 }
 
+struct ScaledAdjugate {
+    inv_s: f64,
+    det: f64,
+    // Symmetric storage order: xx, yy, zz, xy, xz, yz.
+    cofactors: [f64; 6],
+}
+
 impl SymMat3 {
     /// Zero symmetric 3×3 matrix.
     pub const ZERO: Self = Self {
@@ -347,10 +354,8 @@ impl SymMat3 {
         )
     }
 
-    /// Computes exact pre-scaled symmetric inverse via cofactors, or [`Self::ZERO`] when singular
-    /// (scale-invariant across `[1e-20, 1e20]`, ADR-0014).
     #[inline]
-    pub fn inverse_or_zero(self) -> Self {
+    fn max_abs(self) -> f32 {
         let d_max = max_f32(
             abs_f32(self.xx),
             max_f32(abs_f32(self.yy), abs_f32(self.zz)),
@@ -359,30 +364,48 @@ impl SymMat3 {
             abs_f32(self.xy),
             max_f32(abs_f32(self.xz), abs_f32(self.yz)),
         );
-        let scale = max_f32(d_max, o_max);
+        max_f32(d_max, o_max)
+    }
+
+    #[inline]
+    fn scaled_components(self, inv_s: f64) -> [f64; 6] {
+        [self.xx, self.yy, self.zz, self.xy, self.xz, self.yz].map(|v| f64::from(v) * inv_s)
+    }
+
+    // Keep the same scaling and determinant evaluation order for both consumers.
+    #[inline]
+    fn scaled_adjugate(self) -> Option<ScaledAdjugate> {
+        let scale = self.max_abs();
         if scale <= 0.0 || !scale.is_finite() {
-            return Self::ZERO;
+            return None;
         }
         let inv_s = 1.0 / f64::from(scale);
-        let xx = f64::from(self.xx) * inv_s;
-        let yy = f64::from(self.yy) * inv_s;
-        let zz = f64::from(self.zz) * inv_s;
-        let xy = f64::from(self.xy) * inv_s;
-        let xz = f64::from(self.xz) * inv_s;
-        let yz = f64::from(self.yz) * inv_s;
-
+        let [xx, yy, zz, xy, xz, yz] = self.scaled_components(inv_s);
         let c00 = (yy * zz) - (yz * yz);
         let c01 = (xz * yz) - (xy * zz);
         let c02 = (xy * yz) - (xz * yy);
         let det = ((xx * c00) + (xy * c01)) + (xz * c02);
-        if abs_f64(det) <= RELATIVE_DET_TOLERANCE || !det.is_finite() {
-            return Self::ZERO;
-        }
-        let factor = inv_s / det;
         let c11 = (xx * zz) - (xz * xz);
         let c12 = (xy * xz) - (xx * yz);
         let c22 = (xx * yy) - (xy * xy);
-        let [xx, yy, zz, xy, xz, yz] = narrow_matrix_result([c00, c11, c22, c01, c02, c12], factor);
+        Some(ScaledAdjugate {
+            inv_s,
+            det,
+            cofactors: [c00, c11, c22, c01, c02, c12],
+        })
+    }
+
+    /// Computes exact pre-scaled symmetric inverse via cofactors, or [`Self::ZERO`] when singular
+    /// (scale-invariant across `[1e-20, 1e20]`, ADR-0014).
+    #[inline]
+    pub fn inverse_or_zero(self) -> Self {
+        let Some(adj) = self.scaled_adjugate() else {
+            return Self::ZERO;
+        };
+        if abs_f64(adj.det) <= RELATIVE_DET_TOLERANCE || !adj.det.is_finite() {
+            return Self::ZERO;
+        }
+        let [xx, yy, zz, xy, xz, yz] = narrow_matrix_result(adj.cofactors, adj.inv_s / adj.det);
         Self {
             xx,
             yy,
@@ -398,44 +421,15 @@ impl SymMat3 {
     /// `1e-20` and beyond without `f32` product underflow).
     #[inline]
     pub fn is_positive_definite_f64(self) -> bool {
-        if !(self.xx.is_finite()
-            && self.yy.is_finite()
-            && self.zz.is_finite()
-            && self.xy.is_finite()
-            && self.xz.is_finite()
-            && self.yz.is_finite())
-        {
-            return false;
-        }
         if self.xx <= 0.0 || self.yy <= 0.0 || self.zz <= 0.0 {
             return false;
         }
-        let d_max = max_f32(self.xx, max_f32(self.yy, self.zz));
-        let o_max = max_f32(
-            abs_f32(self.xy),
-            max_f32(abs_f32(self.xz), abs_f32(self.yz)),
-        );
-        let scale = max_f32(d_max, o_max);
-        if scale <= 0.0 || !scale.is_finite() {
+        let Some(adj) = self.scaled_adjugate() else {
             return false;
-        }
-        let inv_s = 1.0 / f64::from(scale);
-        let xx = f64::from(self.xx) * inv_s;
-        let yy = f64::from(self.yy) * inv_s;
-        let zz = f64::from(self.zz) * inv_s;
-        let xy = f64::from(self.xy) * inv_s;
-        let xz = f64::from(self.xz) * inv_s;
-        let yz = f64::from(self.yz) * inv_s;
-
-        let minor2 = (xx * yy) - (xy * xy);
-        if minor2 <= 0.0 || !minor2.is_finite() {
-            return false;
-        }
-        let c00 = (yy * zz) - (yz * yz);
-        let c01 = (xz * yz) - (xy * zz);
-        let c02 = (xy * yz) - (xz * yy);
-        let det = ((xx * c00) + (xy * c01)) + (xz * c02);
-        det.is_finite() && det > RELATIVE_DET_TOLERANCE
+        };
+        // The leading 2x2 minor is the (2, 2) cofactor. Every input contributes
+        // to the determinant, so the finite check also rejects non-finite entries.
+        adj.cofactors[2] > 0.0 && adj.det.is_finite() && adj.det > RELATIVE_DET_TOLERANCE
     }
 
     /// Computes `R * diag(d) * R^T` for world-space inverse inertia tensor rotation.
@@ -481,24 +475,10 @@ impl SymMat3 {
     /// flushing true IEEE `f32` subnormals (`< f32::MIN_POSITIVE`) to `+0.0`.
     #[inline]
     pub fn rotate_sym(rot: Mat3, local: Self) -> Self {
-        let d_max = max_f32(
-            abs_f32(local.xx),
-            max_f32(abs_f32(local.yy), abs_f32(local.zz)),
-        );
-        let o_max = max_f32(
-            abs_f32(local.xy),
-            max_f32(abs_f32(local.xz), abs_f32(local.yz)),
-        );
-        let scale = max_f32(d_max, o_max);
+        let scale = local.max_abs();
         if scale > 0.0 && scale < 1.0e-12 && scale.is_finite() {
             let s = f64::from(scale);
-            let inv_s = 1.0 / s;
-            let xx = f64::from(local.xx) * inv_s;
-            let yy = f64::from(local.yy) * inv_s;
-            let zz = f64::from(local.zz) * inv_s;
-            let xy = f64::from(local.xy) * inv_s;
-            let xz = f64::from(local.xz) * inv_s;
-            let yz = f64::from(local.yz) * inv_s;
+            let [xx, yy, zz, xy, xz, yz] = local.scaled_components(1.0 / s);
 
             let r0 = [
                 f64::from(rot.x_axis.x),

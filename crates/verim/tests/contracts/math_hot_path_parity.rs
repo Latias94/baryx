@@ -338,12 +338,87 @@ fn slerp_matches_endpoints_arc_ties_cutoffs_and_extrapolation() {
 }
 
 #[test]
+fn symmetric_inverse_accepts_indefinite_matrices_with_positive_determinant() {
+    // Eigenvalues 5, -1, -1 give a positive determinant but a negative leading 2x2 minor.
+    let m = SymMat3 {
+        xx: 1.0,
+        yy: 1.0,
+        zz: 1.0,
+        xy: 2.0,
+        xz: 2.0,
+        yz: 2.0,
+    };
+    assert!(!m.is_positive_definite_f64());
+    assert_eq!(
+        m.inverse_or_zero(),
+        SymMat3 {
+            xx: -0.6,
+            yy: -0.6,
+            zz: -0.6,
+            xy: 0.4,
+            xz: 0.4,
+            yz: 0.4,
+        }
+    );
+}
+
+#[test]
+fn normalization_flushes_only_default_binary32_outputs_below_threshold() {
+    let limit = SUBNORMAL_FLUSH_THRESHOLD;
+    for y in [
+        -0.0,
+        f32::from_bits(1),
+        -next_down_f32(limit),
+        limit,
+        -limit,
+        next_up_f32(limit),
+    ] {
+        let expected = if abs_f32(y) < limit { 0 } else { y.to_bits() };
+        // Exact powers of two exercise the fast path, rescaling, and squared-length overflow.
+        for scale in [
+            1.0,
+            f32::from_bits((127 - 40) << 23),
+            f32::from_bits((127 + 80) << 23),
+        ] {
+            let v2 = Vec2::new(scale, scale * y);
+            let v3 = Vec3::new(scale, scale * y, -0.0);
+            let v4 = Vec4::new(scale, scale * y, -0.0, 0.0);
+            // The smallest component can round away when scaling down.
+            let exact = canonicalize_zero_f32((scale * y) / scale).to_bits();
+            for value in [
+                v2.normalize_or_zero().y,
+                v3.normalize_or_zero().y,
+                v4.normalize_or_zero().y,
+            ] {
+                assert_eq!(value.to_bits(), expected, "scale={scale:e} y={y:e}");
+            }
+            for value in [
+                v2.normalize_or_zero_eps(0.0).y,
+                v3.normalize_or_zero_eps(0.0).y,
+                v4.normalize_or_zero_eps(0.0).y,
+            ] {
+                assert_eq!(value.to_bits(), exact, "scale={scale:e} y={y:e}");
+            }
+        }
+    }
+    let tiny = -f64::from_bits(1);
+    let v = DVec3::new(1.0, tiny, -0.0).normalize_or_zero();
+    assert_eq!(v.y.to_bits(), tiny.to_bits());
+    assert_eq!(v.z.to_bits(), 0);
+    assert_eq!(
+        DVec2::new(1.0, tiny).normalize_or_zero().y.to_bits(),
+        tiny.to_bits()
+    );
+}
+
+#[test]
 fn normalize_matches_overflow_underflow_and_flush_boundaries() {
     let check = |v: Vec3| {
         let bits = |u: Vec3| [u.x, u.y, u.z].map(f32::to_bits);
         assert_eq!(
             bits(v.normalize_or_zero()),
-            bits(baseline::Normalize::normalize_or_zero(v)),
+            // The original fast path left tiny components and negative zeros intact.
+            bits(baseline::Normalize::normalize_or_zero(v).flush_subnormal()),
             "{v:?}"
         );
     };

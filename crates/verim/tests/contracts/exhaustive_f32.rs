@@ -3,11 +3,12 @@
 //! - Fast smoke test runs in regular CI to keep the harness exercised.
 //! - Full 4,294,967,296-input parallel sweep (`#[ignore]`) verifies bit-exact parity across
 //!   all native SIMD backends (`Scalar4 == Sse2 == Avx2` on x86_64, `Scalar4 == Neon` on
-//!   aarch64), scalar-vs-SIMD equivalence for `acos` and `sqrt_f32`, exact IEEE rounding for
+//!   aarch64), scalar-vs-SIMD equivalence for `sin_cos`, `tan`, `acos`, and `sqrt_f32`,
+//!   exact IEEE rounding for
 //!   `floor`/`ceil`/`trunc`/`round_rne`, and exact worst-case ULP bounds against `f64` oracles.
 //!
 //! Run full sweep in Release:
-//! `cargo test --locked --release -p verim --test exhaustive_f32 -- --ignored --nocapture`
+//! `cargo test --locked --release -p verim --test contracts -- exhaustive_f32 --ignored --nocapture`
 
 #![allow(clippy::disallowed_methods)] // Host `f64` libm is used strictly as the reference oracle.
 
@@ -17,7 +18,7 @@ use std::time::Instant;
 use verim::fp_guard::DeterministicFpGuard;
 use verim::math::{
     acos, acos_simd, asin_simd, atan_simd, ceil_f32, exp_simd, exp2_simd, floor_f32, ln_simd,
-    log2_simd, round_rne_f32, sin_cos, sin_cos_simd, sqrt_f32, tan_simd, trunc_f32,
+    log2_simd, round_rne_f32, sin_cos, sin_cos_simd, sqrt_f32, tan, tan_simd, trunc_f32,
 };
 use verim::simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd};
 
@@ -265,7 +266,7 @@ fn verify_chunk(
         let x = inputs[i];
         let xb = x.to_bits();
 
-        // Scalar single-lane `sin_cos`, `acos`, and `sqrt_f32` must match SIMD bit-for-bit.
+        // Single-lane functions must match SIMD bit-for-bit.
         let (scalar_sin, scalar_cos) = sin_cos(x);
         assert_eq!(
             scalar_sin.to_bits(),
@@ -280,6 +281,11 @@ fn verify_chunk(
             "scalar cos mismatch on 0x{xb:08x} ({x:?}): scalar=0x{:08x}, simd=0x{:08x}",
             scalar_cos.to_bits(),
             scalar_out.cos[i]
+        );
+        assert_eq!(
+            tan(x).to_bits(),
+            scalar_out.tan[i],
+            "scalar tan mismatch on 0x{xb:08x}"
         );
         let scalar_acos = acos(x).to_bits();
         assert_eq!(

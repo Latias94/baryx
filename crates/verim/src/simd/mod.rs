@@ -6,7 +6,7 @@
 //! subnormal flush at `1e-20`, 7-bit mantissa index embedding, and magic-constant RNE rounding.
 
 mod double;
-pub(crate) use double::canonical_nan_f64;
+pub(crate) use double::{canonical_nan_f64, sqrt_f64_fast, sqrt_f64_nonneg};
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
 mod scalar;
