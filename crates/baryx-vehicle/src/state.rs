@@ -8,7 +8,7 @@ use baryx_3d::{BodyId, BodyPose3d, DVec3, PhysicsError, Quat, Vec3, WorldPos3};
 use baryx_foundation::math::{canonicalize_zero_f64, flush_subnormal_f32};
 
 use crate::{
-    Gear, MotorcycleInput3d, Result, TrackedVehicleInput3d, desc::MAX_WHEELS, finite,
+    Gear, MotorcycleInput3d, Result, TrackedVehicleInput3d, VehicleInput, desc::MAX_WHEELS, finite,
     motorcycle::Lean, require,
 };
 
@@ -548,7 +548,8 @@ impl<P: WorldPos3> FrameCodec<P> {
                     right_drive: reader.scalar()?,
                     left_brake: reader.scalar()?,
                     right_brake: reader.scalar()?,
-                };
+                }
+                .canonical();
                 i.validate()?;
                 Controls::Tracked(i)
             }
@@ -557,7 +558,8 @@ impl<P: WorldPos3> FrameCodec<P> {
                     throttle: reader.scalar()?,
                     brake: reader.scalar()?,
                     steer: reader.scalar()?,
-                };
+                }
+                .canonical();
                 i.validate()?;
                 let lean = Lean {
                     angle: reader.scalar()?,
@@ -774,6 +776,37 @@ impl<I: Iterator<Item = u32>> Reader<I> {
     }
 }
 
+impl VehicleInput {
+    pub(crate) fn canonical(mut self) -> Self {
+        self.air_pitch = flush_subnormal_f32(self.air_pitch);
+        self.air_roll = flush_subnormal_f32(self.air_roll);
+        self.air_yaw = flush_subnormal_f32(self.air_yaw);
+        self.throttle = flush_subnormal_f32(self.throttle);
+        self.brake = flush_subnormal_f32(self.brake);
+        self.handbrake = flush_subnormal_f32(self.handbrake);
+        self.steer = flush_subnormal_f32(self.steer);
+        self
+    }
+}
+
+impl MotorcycleInput3d {
+    pub(crate) fn canonical(mut self) -> Self {
+        self.throttle = flush_subnormal_f32(self.throttle);
+        self.brake = flush_subnormal_f32(self.brake);
+        self.steer = flush_subnormal_f32(self.steer);
+        self
+    }
+}
+
+impl TrackedVehicleInput3d {
+    pub(crate) fn canonical(mut self) -> Self {
+        self.left_drive = flush_subnormal_f32(self.left_drive);
+        self.right_drive = flush_subnormal_f32(self.right_drive);
+        self.left_brake = flush_subnormal_f32(self.left_brake);
+        self.right_brake = flush_subnormal_f32(self.right_brake);
+        self
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

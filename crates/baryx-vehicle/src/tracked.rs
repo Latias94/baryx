@@ -240,6 +240,7 @@ impl TrackedVehicleInput3d {
             right_drive: (throttle - steer) / scale,
             ..Self::default()
         }
+        .canonical()
     }
 
     pub(crate) fn validate(self) -> Result {

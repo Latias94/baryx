@@ -1786,3 +1786,63 @@ fn ccd_iteration_cap_inside_slop_still_stops() {
     assert!(pos(&w, b).x < -0.505, "{:?}", pos(&w, b));
     assert!(w.events().contacts.is_empty());
 }
+
+#[test]
+fn huge_finite_velocity_is_clamped_or_quarantined_before_translation() {
+    for angular in [false, true] {
+        for speed in [2e15, 1e19, f32::MAX] {
+            let mut w = world(Vec3::ZERO);
+            let b = add(&mut w, BodyDesc3d::default(), unit()).0;
+            let velocity = Vec3::X * speed;
+            if angular {
+                w.set_body_angular_velocity(b, velocity).unwrap();
+            } else {
+                w.set_body_linear_velocity(b, velocity).unwrap();
+                if speed == 2e15 {
+                    assert_eq!(w.try_predicted_step_velocity(b, DT).unwrap().0.x, 400.);
+                }
+            }
+            w.step(DT).unwrap();
+            if speed == 2e15 {
+                assert!(w.events().quarantined.is_empty());
+                let (linear, spin) = w.body_velocity(b).unwrap();
+                if angular {
+                    assert!(
+                        spin.x > 0.
+                            && spin.x
+                                <= std::f32::consts::FRAC_PI_2 * w.config().substeps as f32 / DT
+                    );
+                } else {
+                    assert_eq!(linear.x, 400.);
+                    assert!((pos(&w, b).x - 400. * DT).abs() < 1e-5);
+                }
+            } else {
+                assert_eq!(w.events().quarantined.len(), 1);
+                assert_eq!(pos(&w, b), Vec3::ZERO);
+            }
+        }
+    }
+}
+
+#[test]
+fn state_diff_reports_each_motion_option_and_ignored_layer() {
+    let build = |desc, layer| {
+        let mut w = world(Vec3::ZERO);
+        let a = add(&mut w, desc, unit()).0;
+        let b = add(&mut w, BodyDesc3d::dynamic_at(Vec3::X * 3.), unit()).0;
+        w.ignore_pair_in_layer(a, b, layer).unwrap();
+        w
+    };
+    let d = BodyDesc3d::default();
+    let a = build(d, 1);
+    let mut variants = [d; 5];
+    variants[0].max_linear_velocity = 3.;
+    variants[1].max_angular_velocity = 4.;
+    variants[2].apply_gyroscopic_force = !d.apply_gyroscopic_force;
+    variants[3].enhanced_internal_edge_removal = !d.enhanced_internal_edge_removal;
+    for (i, desc) in variants.into_iter().enumerate() {
+        let b = build(desc, if i == 4 { 2 } else { 1 });
+        assert_ne!(digest(&a), digest(&b));
+        assert!(diff_world_state_3d(&a, &b).is_some());
+    }
+}

@@ -20,13 +20,20 @@ use core::{any::Any, marker::PhantomData};
 pub struct VehicleCodec3d<P = Vec3>(PhantomData<P>);
 
 impl<P: WorldPos3 + 'static> VehicleCodec3d<P> {
-    fn decode(bytes: &[u8]) -> Result<VehicleConstraint<P>> {
+    const PRECISION: u8 = if P::IS_F64 { 0x80 } else { 0x40 };
+
+    fn decode(bytes: &[u8], legacy_world: bool) -> Result<VehicleConstraint<P>> {
         let _fp = DeterministicFpGuard::enter();
         let mut r = Reader::new(bytes);
         let block_order = r.u32()?;
         let chassis = BodyId::from_raw(r.u32()?, r.u32()?);
         require(!chassis.is_null())?;
-        let (kind, desc, controls) = match r.u8()? {
+        // Original VEH3 blocks used only the kind. Accept them in a world
+        // whose header establishes precision, or as legacy standalone f32.
+        let tag = r.u8()?;
+        let precision = tag & 0xc0;
+        require(precision == Self::PRECISION || (precision == 0 && (legacy_world || !P::IS_F64)))?;
+        let (kind, desc, controls) = match tag & 0x3f {
             0 => (Kind::Car, VehicleDesc3d::read(&mut r)?, Controls::Car),
             1 => {
                 let d = MotorcycleDesc3d::read(&mut r)?;
@@ -60,7 +67,7 @@ impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
         1
     }
     fn validate_payload(&self, bytes: &[u8]) -> Result {
-        Self::decode(bytes).map(drop)
+        Self::decode(bytes, false).map(drop)
     }
     fn encode_payload(&self, object: &dyn Any, out: &mut Vec<u8>) -> Result<bool> {
         let Some(c) = object.downcast_ref::<VehicleConstraint<P>>() else {
@@ -71,17 +78,18 @@ impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
         w.u32(b.block_order)?;
         w.u32(b.chassis.index)?;
         w.u32(b.chassis.generation)?;
+        let precision = Self::PRECISION;
         match &b.kind {
             Kind::Car => {
-                w.u8(0)?;
+                w.u8(precision)?;
                 b.desc.write(&mut w)?;
             }
             Kind::Motorcycle(d) => {
-                w.u8(1)?;
+                w.u8(precision | 1)?;
                 d.write(&mut w)?;
             }
             Kind::Tracked(d) => {
-                w.u8(2)?;
+                w.u8(precision | 2)?;
                 d.write(&mut w)?;
             }
         }
@@ -90,7 +98,18 @@ impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
         Ok(true)
     }
     fn decode_payload(&self, bodies: &[BodyId], bytes: &[u8]) -> Result<DecodedConstraint3d> {
-        let c = Self::decode(bytes)?;
+        let c = Self::decode(bytes, false)?;
+        require(bodies == [c.binding.chassis])?;
+        Ok(DecodedConstraint3d::new(c))
+    }
+    fn decode_world_payload(
+        &self,
+        bodies: &[BodyId],
+        bytes: &[u8],
+        is_f64: bool,
+    ) -> Result<DecodedConstraint3d> {
+        require(P::IS_F64 == is_f64)?;
+        let c = Self::decode(bytes, true)?;
         require(bodies == [c.binding.chassis])?;
         Ok(DecodedConstraint3d::new(c))
     }
@@ -426,3 +445,37 @@ record!(VehicleSurface3d {
     sinkage,
     effect_id,
 });
+
+#[cfg(all(test, feature = "f64-world"))]
+#[test]
+fn precision_tags_and_legacy_world_context_are_checked_independently() {
+    fn check<P: WorldPos3 + 'static, Q: WorldPos3 + 'static>() {
+        let body = BodyId::from_raw(0, 1);
+        let desc = VehicleDesc3d::new(alloc::vec![WheelDesc3d::new(Vec3::ZERO)]);
+        let (binding, drive) = Binding::new(1, body, Kind::Car, desc).unwrap();
+        let frame = crate::state::Frame::<P>::new(binding.desc.engine.idle_rpm);
+        let block = binding.block(frame, drive);
+        let codec = VehicleCodec3d::<P>::default();
+        let other = VehicleCodec3d::<Q>::default();
+        let mut bytes = Vec::new();
+        assert!(codec.encode_payload(&block, &mut bytes).unwrap());
+        codec.validate_payload(&bytes).unwrap();
+        assert!(other.validate_payload(&bytes).is_err());
+        assert!(
+            other
+                .decode_world_payload(&[body], &bytes, Q::IS_F64)
+                .is_err()
+        );
+        bytes[12] &= 0x3f;
+        codec
+            .decode_world_payload(&[body], &bytes, P::IS_F64)
+            .unwrap();
+        assert!(
+            other
+                .decode_world_payload(&[body], &bytes, P::IS_F64)
+                .is_err()
+        );
+    }
+    check::<Vec3, baryx_3d::DVec3>();
+    check::<baryx_3d::DVec3, Vec3>();
+}

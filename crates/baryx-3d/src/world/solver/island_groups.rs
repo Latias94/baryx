@@ -57,9 +57,11 @@ impl<const W: usize> PartitionedIslandPlan<W> {
         }
         #[cfg(feature = "articulation")]
         if s.trees.any_awake() {
-            for id in s.trees.solver_bodies() {
-                exclude(s.slot(id)?);
-            }
+            // Later substeps can introduce new link contacts. Coupling writes
+            // global velocities, so no local copy may overwrite those impulses.
+            self.body_owner.fill((GLOBAL, 0));
+            self.built = true;
+            return Ok(());
         }
         for (_, slot) in &topology.awake {
             if slot.body_type() == BodyType::Kinematic {
@@ -384,7 +386,9 @@ impl<const W: usize> IslandGroup<W> {
             }
             run(self, Pass::Finish, 1);
         }
-        sanitize(&mut self.states);
+        for (v, r) in self.states.iter_mut().zip(&self.budgets) {
+            r.finish_motion(v);
+        }
         Ok(())
     }
 }

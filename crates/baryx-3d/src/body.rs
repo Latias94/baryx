@@ -511,16 +511,29 @@ pub(crate) const MAX_LINEAR_SPEED_3D: f32 = 400.0;
 pub(crate) const MAX_BULLET_LINEAR_SPEED_3D: f32 = 5000.0;
 pub(crate) const QUARANTINE_VELOCITY_LIMIT: f32 = 1e15;
 
+// A rigid velocity bounded by 2^63 per component has representable squared
+// length (3 * 2^126 < f32::MAX). Larger values must reach quarantine. The
+// lower articulation and gyroscopic limit protects their higher-order math.
+const RIGID_VELOCITY_LIMIT: f32 = (1u64 << 63) as f32;
+
+#[inline]
+pub(crate) fn extreme_linear_velocity(v: Vec3) -> bool {
+    max_f32(abs_f32(v.x), max_f32(abs_f32(v.y), abs_f32(v.z))) > QUARANTINE_VELOCITY_LIMIT
+}
+
+#[inline]
+pub(crate) fn exceeds_velocity_limit(v: Vec3) -> bool {
+    !v.is_finite()
+        || max_f32(abs_f32(v.x), max_f32(abs_f32(v.y), abs_f32(v.z))) > RIGID_VELOCITY_LIMIT
+}
+
 #[inline(always)]
 pub(crate) fn clamp_vec3_speed(v: Vec3, max_speed: f32) -> Vec3 {
     if !v.is_finite() {
         return v;
     }
     let m = max_f32(abs_f32(v.x), max_f32(abs_f32(v.y), abs_f32(v.z)));
-    // Leave extreme velocities above QUARANTINE_VELOCITY_LIMIT untouched so the
-    // quarantine firewall catches numerical overflow bombs, while rescaling via
-    // infinity-norm so clamping never overflows intermediate squares.
-    if m <= max_speed * 0.577_350_26 || m > QUARANTINE_VELOCITY_LIMIT {
+    if m <= max_speed * 0.577_350_26 || m > RIGID_VELOCITY_LIMIT {
         return v;
     }
     let inv_m = 1.0 / m;

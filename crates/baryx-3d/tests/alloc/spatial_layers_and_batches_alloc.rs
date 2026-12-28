@@ -532,3 +532,43 @@ fn parked_halfspace_sensor_tracks_pose_and_restore() {
         assert_eq!(w.is_body_awake(sleeper), Some(false));
     });
 }
+
+#[test]
+fn query_publication_recycles_one_reserved_page() {
+    crate::measure();
+    let mut w = World3d::new();
+    let id = w.create_body(BodyDesc3d::default()).unwrap();
+    w.reserve_rollback_capacity(1, 1, 1, 1).unwrap();
+    let mut snapshot = w.capture_query_snapshot();
+    steady(|| {
+        for bits in [1, 0] {
+            w.capture_query_snapshot_into(&mut snapshot);
+            w.set_body_locked_axes(id, LockedAxes3d(bits)).unwrap();
+        }
+    });
+}
+
+#[test]
+fn query_pages_remain_pinned_until_the_last_snapshot_reader_leaves() {
+    crate::measure();
+    let mut w = zero();
+    let (body, shape) = add(&mut w, BodyDesc3d::default(), ball());
+    w.reserve_rollback_capacity(1, 1, 1, 1).unwrap();
+    let mut snapshot = w.capture_query_snapshot();
+    let reader = snapshot.clone();
+    w.set_shape_tangent_speed(shape, 1.).unwrap();
+    w.capture_query_snapshot_into(&mut snapshot);
+    assert_eq!(
+        w.set_shape_tangent_speed(shape, 2.),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(reader.shape_owner(shape), Some(body));
+    drop(reader);
+    w.set_shape_tangent_speed(shape, 2.).unwrap();
+    for _ in 0..32 {
+        w.capture_query_snapshot_into(&mut snapshot);
+        w.set_body_sleeping(body, true).unwrap();
+        w.capture_query_snapshot_into(&mut snapshot);
+        w.wake_body(body).unwrap();
+    }
+}

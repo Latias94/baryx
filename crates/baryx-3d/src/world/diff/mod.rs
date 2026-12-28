@@ -196,7 +196,7 @@ pub enum WorldStateDiff3d<P: WorldPos3 = Vec3> {
         /// Exact bit value in world B.
         b_bits: u64,
     },
-    /// Ignored body-pair exclusion lists differ.
+    /// Ignored body-pair exclusion lists differ. Equal pairs indicate different layer masks.
     IgnoredPair {
         /// Exclusion entry index.
         index: usize,
@@ -512,6 +512,38 @@ pub fn diff_world_state_3d<P: WorldPos3>(
                 f32_bits(vb.ang_vel.z),
             )
         })
+        .or_else(|| {
+            check_body(
+                id,
+                "max_linear_velocity",
+                f32_bits(ba.motion.linear),
+                f32_bits(bb.motion.linear),
+            )
+        })
+        .or_else(|| {
+            check_body(
+                id,
+                "max_angular_velocity",
+                f32_bits(ba.motion.angular),
+                f32_bits(bb.motion.angular),
+            )
+        })
+        .or_else(|| {
+            check_body(
+                id,
+                "apply_gyroscopic_force",
+                ba.motion.gyro.into(),
+                bb.motion.gyro.into(),
+            )
+        })
+        .or_else(|| {
+            check_body(
+                id,
+                "enhanced_internal_edge_removal",
+                ba.motion.enhanced_edges.into(),
+                bb.motion.enhanced_edges.into(),
+            )
+        })
         .or_else(|| check_body(id, "sleep_time", f32_bits(ba.sleep), f32_bits(bb.sleep)))
         .or_else(|| {
             for (point, name) in ["sleep_drift.com", "sleep_drift.x", "sleep_drift.y"]
@@ -786,7 +818,7 @@ pub fn diff_world_state_3d<P: WorldPos3>(
     for index in 0..max_ign {
         let pa = ia.get(index).copied();
         let pb = ib.get(index).copied();
-        if pa != pb {
+        if pa != pb || a.s.ignored.masks().get(index) != b.s.ignored.masks().get(index) {
             return Some(WorldStateDiff3d::IgnoredPair {
                 index,
                 a: pa,
@@ -795,6 +827,27 @@ pub fn diff_world_state_3d<P: WorldPos3>(
         }
     }
 
+    // Opaque constraints and remaining internal queues have no field-level
+    // inspector. Report the first differing digest word if both hashes exist.
+    let left = a.state_digest(DigestMode::ExactInternal).ok()?;
+    let right = b.state_digest(DigestMode::ExactInternal).ok()?;
+    let fields = [
+        "exact_internal[0]",
+        "exact_internal[1]",
+        "exact_internal[2]",
+        "exact_internal[3]",
+    ];
+    for ((x, y), field) in left
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(right.as_chunks::<8>().0)
+        .zip(fields)
+    {
+        if x != y {
+            return check_global(field, u64::from_le_bytes(*x), u64::from_le_bytes(*y));
+        }
+    }
     None
 }
 

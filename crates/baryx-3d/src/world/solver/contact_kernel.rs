@@ -93,6 +93,16 @@ pub(super) struct Gap<S: Simd> {
 }
 impl<S: Simd> Gap<S> {
     #[inline(always)]
+    fn separated(&self, x: V<S>, y: V<S>, lambda: X<S>) -> S::Mask {
+        let d = self.at(x, y);
+        let s = d.0;
+        let z = X::splat(s, 0.);
+        s.mask_or(
+            d.gt(X::splat(s, 1e-4)),
+            s.mask_and(d.gt(z), s.mask_not(lambda.gt(z))),
+        )
+    }
+    #[inline(always)]
     pub(super) fn at(&self, x: V<S>, y: V<S>) -> X<S> {
         self.translation + (self.db.dot(y) - self.da.dot(x)) + self.base
     }
@@ -649,15 +659,30 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             }
         }
         if projected.iter().any(|p| s.any_true(p.gt(z))) {
+            // A multi-point patch may still have separated witnesses even
+            // when one corner projects. Use the same eligibility as Relax.
+            let mut eligible = [[true; W]; 4];
+            if count > 1 {
+                for (k, point) in c.points.iter().enumerate().take(count) {
+                    let (x, y) = point.arms(s);
+                    eligible[k] = z
+                        .when(gap.separated(x, y, lambda[k]), one)
+                        .lanes::<W>()
+                        .map(|value| value > 0.);
+                }
+            }
             let projected = projected.map(|p| p.lanes::<W>());
             for (i, &enabled) in active.iter().enumerate() {
-                if !enabled {
+                // Another lane's projection cannot turn speculative warm impulses into a hit.
+                if !enabled || !projected[..count].iter().any(|p| p[i] > 0.) {
                     continue;
                 }
                 let mut load = 0.;
-                for (point, projection) in c.points.iter_mut().zip(&projected).take(count) {
-                    point.extra_load.0[i] += projection[i];
-                    load += point.lambda.0[i] + point.extra_load.0[i];
+                for (k, point) in c.points.iter_mut().enumerate().take(count) {
+                    point.extra_load.0[i] += projected[k][i];
+                    if eligible[k][i] {
+                        load += point.lambda.0[i] + point.extra_load.0[i];
+                    }
                 }
                 c.peak.0[i] = max_f32(c.peak.0[i], load);
             }
@@ -998,11 +1023,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
     {
         for (k, l) in lambda.iter().enumerate().take(count) {
             let (x, y) = c.points[k].arms(s);
-            let d = gap.at(x, y);
-            let separated = s.mask_or(
-                d.gt(X::splat(s, 1e-4)),
-                s.mask_and(d.gt(z), s.mask_not(l.gt(z))),
-            );
+            let separated = gap.separated(x, y, *l);
             compression = compression + z.when(separated, *l);
             let inc = cold.incoming[k].read(s);
             let next_inc = z.when(separated, inc);

@@ -357,6 +357,8 @@ impl<P: WorldPos3> World3dCore<P> {
     // Resolve by source identity and origin, so a stale job cannot overwrite a
     // replacement chunk reusing the same application key or shape slot.
     fn halo_target(&self, origin: DVec3, mesh: &Arc<TriMesh3d>) -> Res<ShapeId> {
+        // Match the precision used by queue_static_chunk_mount for offline jobs.
+        let origin = P::from_dvec3(origin).to_dvec3();
         let area = Aabb3::from_f64_offset(mesh.bvh().root_bounds(), origin);
         let mut found = None;
         self.s.chunks.tree.query_aabb_with(
@@ -407,7 +409,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut dirty = Vec::new();
         for &area in &self.broad.chunk_dirty_bounds[start..] {
             self.s.chunks.tree.query_aabb_with(
-                chunk_search(area, 0.),
+                // BLAS bounds exclude ghosts. Pad each side by 1e-4 plus an ULP for welded seams.
+                chunk_search(area, 2e-4),
                 CollisionFilter::ALL,
                 mode,
                 |i| dirty.push(i),

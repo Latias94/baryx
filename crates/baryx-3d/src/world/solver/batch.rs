@@ -1010,13 +1010,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         flush_subnormal_f32(w.spin * warm_scale),
                     )
                 };
-                let paired = m.point_count == 4
-                    && (cap
-                        || corners
-                            && m.points
-                                .iter()
-                                .enumerate()
-                                .all(|(i, p)| p.feature_id.0 & 0xffff00ff == 0x100f0 + i as u32));
+                let paired = m.point_count == 4 && (cap || corners && paired_corners(m));
                 if disabled == 0
                     && p.count == 1
                     && (1..=4).contains(&m.point_count)
@@ -1476,5 +1470,28 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Overflow<'_, '_, W, D> {
             }
         }
         Ok(())
+    }
+}
+
+fn paired_corners(m: &Manifold3d) -> bool {
+    let first = m.points[0].feature_id;
+    let faces = (first.0 >> 8) as u8;
+    let from_a = first == FeatureId3d::box_corner(faces, true, 0);
+    m.points
+        .iter()
+        .enumerate()
+        .all(|(i, p)| p.feature_id == FeatureId3d::box_corner(faces, from_a, i as u8))
+}
+
+#[test]
+fn paired_rows_accept_both_corner_domains_in_order() {
+    for from_a in [false, true] {
+        let mut m = Manifold3d::default();
+        for (i, p) in m.points.iter_mut().enumerate() {
+            p.feature_id = FeatureId3d::box_corner(26, from_a, i as u8);
+        }
+        assert!(paired_corners(&m));
+        m.points.swap(1, 2);
+        assert!(!paired_corners(&m));
     }
 }

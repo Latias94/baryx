@@ -6,7 +6,8 @@ enum LinkSearch {
 }
 fn sweep_area<P: WorldPos3>(origin: P, shape: &Shape3d, t: Transform3, delta: Vec3) -> Aabb3 {
     let b = shape.compute_aabb(t);
-    origin.conservative_world_aabb(b.union(Aabb3::new(b.min + delta, b.max + delta)))
+    let start = origin.to_dvec3();
+    Aabb3::from_f64_offset(b, start).union(Aabb3::from_f64_offset(b, start.offset(delta)))
 }
 type LinkRayHit<P> = (UnifiedRayHit3d<P>, Option<u32>, u32);
 impl<P: WorldPos3> QueryContext3d<'_, P> {

@@ -2,7 +2,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use baryx_3d::{
     BodyId, BodyPose3d, BodyType, CoreCheckpoint3d, InlineScheduler, PhysicsError, QueryFilter3d,
-    ShapeCastScratch3d, TaskScheduler, Vec3, World3dCore, WorldPos3,
+    ShapeCastScratch3d, TaskScheduler, UserConstraint3d, Vec3, World3dCore, WorldPos3,
 };
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
@@ -611,6 +611,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         let mut extra_brake_torques = [0.0f32; MAX_WHEELS];
         let mut drive_torque_scales = [1.0f32; MAX_WHEELS];
 
+        input = input.canonical();
         // Stage 1: pre_step
         let pre_wrenches = {
             let mut ctx = VehicleHookContext {
@@ -643,6 +644,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             }
         };
         pre_wrenches.validate()?;
+        input = input.canonical();
         input.validate(&self.desc.transmission)?;
 
         let desc = &self.desc;
@@ -948,6 +950,11 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         let _fp = DeterministicFpGuard::enter();
         finite(dt.is_finite())?;
         require((1.0e-8..=1.0e3).contains(&dt))?;
+        let drive = match drive {
+            Drive::Car(i) => Drive::Car(i.canonical()),
+            Drive::Motorcycle(d, i) => Drive::Motorcycle(d, i.canonical()),
+            Drive::Tracked(d, i) => Drive::Tracked(d, i.canonical()),
+        };
         match drive {
             Drive::Car(input) => input.validate(&self.desc.transmission)?,
             Drive::Motorcycle(_, input) => input.validate()?,
@@ -1210,8 +1217,11 @@ fn commit_prepared<P: WorldPos3 + 'static>(
     n: usize,
     wake: bool,
 ) -> Result {
-    // A mutable constraint borrow wakes its island. Leave stationary sleepers untouched.
+    // Keep duplicate-tick protection in rollback state without waking a parked island.
     if !wake && world.is_body_awake(chassis) == Some(false) {
+        let parked = &mut VehicleConstraint::<P>::edit_state(world, id, false)?.frame;
+        parked.prepared_tick = frame.prepared_tick;
+        parked.setup.dt = frame.setup.dt;
         return Ok(());
     }
     for (c, w) in frame.corners[..n].iter().zip(&frame.wheels) {
@@ -1259,10 +1269,10 @@ fn store_constraint_frame<P: WorldPos3 + 'static>(
     id: baryx_3d::UserConstraintId,
     frame: &Frame<P>,
 ) -> Result {
-    world
-        .user_constraint_mut::<VehicleConstraint<P>>(id)
-        .map(|c| c.frame.clone_from(frame))
-        .ok_or(PhysicsError::InvalidHandle)
+    VehicleConstraint::<P>::edit_state(world, id, true)?
+        .frame
+        .clone_from(frame);
+    Ok(())
 }
 fn load_constraint_drive<P: WorldPos3 + 'static>(
     world: &World3dCore<P>,
@@ -1851,6 +1861,7 @@ macro_rules! controller_api {
             /// Validates and stores a command for [Self::prepare_stored] or [Self::step_stored].
             pub fn set_input(&mut self, world: &mut World3dCore<P>, value: $input) -> Result {
                 let _fp = DeterministicFpGuard::enter();
+                let value = value.canonical();
                 value.validate()?;
                 let mut frame = self.vehicle.frame(world)?.clone();
                 let Controls::$variant(input, ..) = &mut frame.controls else {

@@ -667,6 +667,12 @@ pub(super) fn extruded_faces(
     let z1 = [min_f32(a.z, d.z + b.z), min_f32(b.z, -d.z + a.z)];
     let z_first = [z0[usize::from(swap)], z1[usize::from(swap)]];
     let z_second = [z0[usize::from(!swap)], z1[usize::from(!swap)]];
+    // Match SAT's A-corner domain when both tangent intervals come from A.
+    let from_a = (if swap {
+        lo == -a.x && hi == a.x
+    } else {
+        lo > -b.x && hi < b.x
+    }) && a.z + d.z.abs() < b.z;
     let sign_hy = sign * h.y;
     let neg_sign_ky = -sign * k.y;
     // Since `tr.q` is a pure Z rotation (`x == 0, y == 0`), rotating a point
@@ -691,7 +697,7 @@ pub(super) fn extruded_faces(
         };
         p.separation = gap;
         p.point = Vec3::new(base_pt.x, base_pt.y, base_pt.z + z_first[zi]);
-        p.feature_id = geom::FeatureId3d::new(1, face, 0xf0 | i as u8, false);
+        p.feature_id = geom::FeatureId3d::box_corner(face, from_a, i as u8);
     }
     Some(m)
 }
@@ -887,6 +893,8 @@ pub(super) fn aligned_faces(
     let na = product(n, a);
     let nb = product(n, b);
     let half_gap_n = n * (gap * 0.5);
+    let extent = a + d.abs();
+    let from_a = extent.dot(u) < b.dot(u) && extent.dot(v) < b.dot(v);
     let face_code = 8 * (2 * face + u8::from(n == axis)) + (2 * face + u8::from(n != axis));
     for (i, p) in m.points.iter_mut().enumerate() {
         let tangent = u * u.dot(if i & 1 == 0 { lo } else { hi })
@@ -897,7 +905,7 @@ pub(super) fn aligned_faces(
             - nb;
         p.point = ta.p + p.local_anchor_a + half_gap_n;
         p.separation = gap;
-        p.feature_id = geom::FeatureId3d::new(1, face_code, 0xf0 | i as u8, false);
+        p.feature_id = geom::FeatureId3d::box_corner(face_code, from_a, i as u8);
     }
     Some(m)
 }

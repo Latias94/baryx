@@ -40,6 +40,24 @@ pub use baryx_core::UserConstraintId;
 /// each row, including limits and softness. The world scatters only the impulse delta through
 /// the supplied Jacobians.
 pub trait UserConstraint3d: UserConstraint + Send + Sync {
+    /// Borrow a registered block for a fallible controller update. Pass false only
+    /// for bookkeeping that leaves sleeping endpoints, support edges and rows unchanged.
+    /// Parameter edits should wake the island as in [World3dCore::user_constraint_mut].
+    fn edit_state<P: WorldPos3>(
+        world: &mut World3dCore<P>,
+        id: UserConstraintId,
+        wake: bool,
+    ) -> Res<&mut Self>
+    where
+        Self: Sized + 'static,
+    {
+        if wake {
+            world.edit_registered(id)
+        } else {
+            world.registered_mut(id)
+        }
+    }
+
     /// Stable execution order within a dynamic or ground pass. Ties use registration ID.
     fn block_order(&self) -> u32 {
         0
@@ -93,6 +111,18 @@ pub trait UserConstraintCodec3d: Send + Sync {
     /// The world carries body handles and solver rows separately.
     fn encode_payload(&self, _object: &dyn Any, _out: &mut Vec<u8>) -> Res<bool> {
         Ok(false)
+    }
+    /// Validate and reconstruct a block inside a world whose position precision
+    /// has already been checked against the binary header. Precision-dependent
+    /// codecs may use this context to read older, untagged payloads.
+    fn decode_world_payload(
+        &self,
+        bodies: &[BodyId],
+        bytes: &[u8],
+        _is_f64: bool,
+    ) -> Res<DecodedConstraint3d> {
+        self.validate_payload(bytes)?;
+        self.decode_payload(bodies, bytes)
     }
     /// Reconstruct a cloneable block without access to the sending process.
     fn decode_payload(&self, _bodies: &[BodyId], _bytes: &[u8]) -> Res<DecodedConstraint3d> {
@@ -217,16 +247,23 @@ impl Clone for Block {
 }
 #[derive(Default)]
 pub(super) struct Custom {
-    owner: baryx_core::ConstraintOwner,
+    pub(super) owner: Option<Arc<baryx_core::ConstraintOwner>>,
     next: u64,
     blocks: Vec<Block>,
     spare: Vec<Block>,
     order: Vec<(bool, u32, u64, usize)>,
 }
 impl Custom {
+    fn index(&self, id: UserConstraintId) -> Res<usize> {
+        self.blocks
+            .binary_search_by_key(&id.raw(), |b| b.id.raw())
+            .ok()
+            .filter(|&i| self.blocks[i].id == id)
+            .ok_or(BAD)
+    }
     pub(super) fn adopt_handles(&mut self) {
         for block in &mut self.blocks {
-            self.owner.adopt(&mut block.id);
+            self.owner.get_or_insert_default().adopt(&mut block.id);
         }
     }
 
@@ -943,7 +980,12 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             dependencies(&object, &self.s, &mut owners)?;
         }
-        let id = self.s.custom.owner.bind(self.s.custom.next);
+        let id = self
+            .s
+            .custom
+            .owner
+            .get_or_insert_default()
+            .bind(self.s.custom.next);
         let next = id
             .raw()
             .checked_add(1)
@@ -1004,11 +1046,8 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Borrow a registered constraint by concrete type.
     pub fn user_constraint<T: 'static>(&self, id: UserConstraintId) -> Option<&T> {
-        self.s
-            .custom
-            .blocks
-            .iter()
-            .find(|block| block.id == id)?
+        let custom = &self.s.custom;
+        custom.blocks[custom.index(id).ok()?]
             .object
             .as_any()
             .downcast_ref()
@@ -1018,38 +1057,28 @@ impl<P: WorldPos3> World3dCore<P> {
         self.edit_registered(id).ok()
     }
     pub(super) fn edit_registered<T: 'static>(&mut self, id: UserConstraintId) -> Res<&mut T> {
-        let i = self
-            .s
-            .custom
-            .blocks
-            .iter()
-            .position(|b| b.id == id && b.object.as_any().is::<T>())
-            .ok_or(PhysicsError::InvalidHandle)?;
+        let i = self.s.custom.index(id)?;
+        if !self.s.custom.blocks[i].object.as_any().is::<T>() {
+            return Err(BAD);
+        }
         self.wake_constraint(i)?;
         self.s.custom.blocks[i]
             .object
             .any()
             .downcast_mut()
-            .ok_or(PhysicsError::InvalidHandle)
+            .ok_or(BAD)
     }
     pub(super) fn registered_mut<T: 'static>(&mut self, id: UserConstraintId) -> Res<&mut T> {
-        self.s
-            .custom
-            .blocks
-            .iter_mut()
-            .find(|b| b.id == id)
-            .and_then(|b| b.object.any().downcast_mut())
-            .ok_or(PhysicsError::InvalidHandle)
+        let i = self.s.custom.index(id)?;
+        self.s.custom.blocks[i]
+            .object
+            .any()
+            .downcast_mut()
+            .ok_or(BAD)
     }
     /// Release the block and retire its island edges.
     pub fn remove_user_constraint(&mut self, id: UserConstraintId) -> Res {
-        let i = self
-            .s
-            .custom
-            .blocks
-            .iter()
-            .position(|b| b.id == id)
-            .ok_or(BAD)?;
+        let i = self.s.custom.index(id)?;
         self.wake_constraint(i)?;
         self.s.custom.retire(i, &mut self.islands);
         self.broad.relink = true;

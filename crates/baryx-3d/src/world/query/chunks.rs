@@ -121,6 +121,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return Err(PhysicsError::CapacityExceeded);
         }
         if self.limits.is_some() {
+            self.prepare_query_write();
             for i in next_indices(&self.s.ids.shape).take(leaves.len()) {
                 pooled(&mut self.s.shapes, i, &mut self.pools.cow.shape, true)?;
             }

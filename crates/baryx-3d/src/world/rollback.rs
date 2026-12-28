@@ -222,6 +222,7 @@ impl<P: WorldPos3> World3dCore<P> {
             reserve(dir, bodies)?;
         }
         let dirs = dir_budget(pages);
+        self.pools.publications.reserve(dirs)?;
         reserve(&mut self.pools.roots, dirs.saturating_add(2))?;
         reserve(&mut self.pools.sleep, pages.saturating_add(1))?;
         for root in &mut self.pools.roots {
@@ -316,8 +317,11 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.candidates.clone(),
         );
         let combiners = self.combiners;
+        let owner = self.s.custom.owner.clone();
         let result = run(self);
         if result.is_err() {
+            // Whole-world decode may have replaced the process-local binding identity.
+            self.s.custom.owner = owner;
             self.restore_snapshot(&before)?;
             (self.events, self.moves, self.log, self.profile) = publication;
             (
@@ -337,6 +341,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return Err(BAD);
         }
         let next = self.prepare_restore_pools(snap)?;
+        self.prepare_query_write();
         self.restore_core(snap, next)?;
         self.epoch_kind = QueryEpoch3d::Committed;
         self.moves.clear();
@@ -367,6 +372,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 pools.reserve(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
             }
             let dirs = dir_budget(snap.pages);
+            self.pools.publications.reserve(dirs)?;
             let body_cap = snap
                 .limits
                 .map_or(snap.s.slots.len(), |(bodies, _, _)| bodies);
@@ -968,6 +974,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     pub(super) fn capture_step_checkpoint(&mut self, j: &mut CoreCheckpoint3d<P>) {
+        self.prepare_query_write();
         let snap = &mut j.before;
         self.s.copy_to(&mut snap.s, &mut self.pools);
         snap.limits = self.limits;

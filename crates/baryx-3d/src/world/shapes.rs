@@ -33,6 +33,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     pub(super) fn shape_mut(&mut self, id: ShapeId) -> Res<&mut ShapeSlot3d> {
+        self.prepare_query_write();
         pooled(
             &mut self.s.shapes,
             id.index as usize,

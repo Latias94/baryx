@@ -539,9 +539,8 @@ fn box_corners(patch: &mut Manifold3d, face_a: usize, face_b: usize) {
             }
         }
     }
-    let domain = if from_a { 0xe0 } else { 0xf0 };
     for (p, c) in patch.points.iter_mut().zip(corners) {
-        p.feature_id = FeatureId3d::new(1, (8 * face_a + face_b) as u8, domain | c, false);
+        p.feature_id = FeatureId3d::box_corner((8 * face_a + face_b) as u8, from_a, c);
     }
 }
 

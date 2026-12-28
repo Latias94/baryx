@@ -356,6 +356,7 @@ fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: P, d: &ShapeDesc3d) -> Transform3 {
 }
 #[derive(Default)]
 struct Pools<P> {
+    publications: QueryPublications<P>,
     roots: Vec<Arc<SleepDirectory<P>>>,
     writes: Vec<Option<(BodySim3d<P>, BodyState3d, u8)>>,
     plan: WritePlan,

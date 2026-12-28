@@ -777,3 +777,169 @@ fn empty_world_hot_join_rebinds_both_specialized_models_and_continues_exactly() 
         .unwrap();
     assert_eq!(bike.telemetry(&peer), Err(PhysicsError::InvalidHandle));
 }
+
+#[test]
+fn canonical_inputs_match_stored_commands_and_binary_continuation() {
+    let run = |tiny: f32, stored: bool| {
+        let mut w = world();
+        let (mut b, mut t) = pair(&mut w, Vec3::ZERO);
+        let mut c = car(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::Y * 3.),
+            settings(MODES[0]),
+        );
+        let rider = MotorcycleInput3d {
+            throttle: tiny,
+            brake: -0.,
+            steer: -tiny,
+        };
+        let driver = TrackedVehicleInput3d {
+            left_drive: tiny,
+            right_drive: -tiny,
+            left_brake: -0.,
+            right_brake: tiny,
+        };
+        if stored {
+            b.set_input(&mut w, rider).unwrap();
+            t.set_input(&mut w, driver).unwrap();
+            assert_eq!(t.input(&w).unwrap().right_drive.to_bits(), 0);
+            assert_eq!(b.input(&w).unwrap().brake.to_bits(), 0);
+            b.prepare_stored(&mut w, DT).unwrap();
+            t.prepare_stored(&mut w, DT).unwrap();
+        } else {
+            b.prepare_step(&mut w, DT, rider).unwrap();
+            t.prepare_step(&mut w, DT, driver).unwrap();
+        }
+        c.prepare_step(
+            &mut w,
+            DT,
+            VehicleInput {
+                throttle: tiny,
+                steer: -tiny,
+                brake: -0.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(b.input(&w).unwrap().steer.to_bits(), 0);
+        assert_eq!(t.input(&w).unwrap().left_drive.to_bits(), 0);
+        let mut reg = CustomConstraintRegistry3d::new();
+        c.register_codec(&mut reg).unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state_with_registry(&mut bytes, &reg)
+            .unwrap();
+        let mut dst = World3d::new();
+        dst.decode_binary_state_with_registry(&bytes, &reg).unwrap();
+        assert_eq!(digest(&w), digest(&dst));
+        w.step(DT).unwrap();
+        dst.step(DT).unwrap();
+        assert_eq!(digest(&w), digest(&dst));
+        (bytes, digest(&w))
+    };
+    let expected = run(0., false);
+    for stored in [false, true] {
+        assert_eq!(run(1e-21, stored), expected);
+    }
+}
+
+#[test]
+fn sleeping_prepare_records_tick_without_wake_and_survives_failed_import() {
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let body = box_body(&mut w, BodyDesc3d::default(), Vec3::splat(0.5), MASS);
+    let mut c = VehicleController3d::register(&mut w, 1, body, settings(MODES[0])).unwrap();
+    let id = c.constraint_id();
+    w.set_body_sleeping(body, true).unwrap();
+    let mut bytes = Vec::new();
+    World3d::new().encode_binary_state(&mut bytes).unwrap();
+    let result: Result<(), PhysicsError> = w.try_sync_transaction(|world| {
+        world.decode_binary_state(&bytes)?;
+        Err(PhysicsError::InvalidParameter)
+    });
+    assert_eq!(result, Err(PhysicsError::InvalidParameter));
+    assert_eq!(w.constraint_handle(id.raw()), Some(id));
+    c.prepare_step(&mut w, DT, Default::default()).unwrap();
+    assert_eq!(w.is_body_awake(body), Some(false));
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let stamp = digest(&w);
+    assert!(c.prepare_step(&mut w, DT, Default::default()).is_err());
+    assert_eq!(digest(&w), stamp);
+    w.step(DT).unwrap();
+    c.prepare_step(&mut w, DT, Default::default()).unwrap();
+    w.restore_snapshot(&snap).unwrap();
+    assert!(c.prepare_step(&mut w, DT, Default::default()).is_err());
+    assert_eq!(w.is_body_awake(body), Some(false));
+    let mut registry = CustomConstraintRegistry3d::new();
+    c.register_codec(&mut registry).unwrap();
+    bytes.clear();
+    w.encode_binary_state_with_registry(&mut bytes, &registry)
+        .unwrap();
+    let mut peer = World3d::new();
+    peer.decode_binary_state_with_registry(&bytes, &registry)
+        .unwrap();
+    let fresh = peer.constraint_handle(id.raw()).unwrap();
+    assert_ne!(fresh, id);
+    let mut rebound = VehicleController3d::rebind(&peer, fresh, Default::default()).unwrap();
+    assert!(
+        rebound
+            .prepare_step(&mut peer, DT, Default::default())
+            .is_err()
+    );
+    assert_eq!(peer.is_body_awake(body), Some(false));
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn vehicle_codec_rejects_opposite_position_precision_before_rebind() {
+    fn check<P: WorldPos3 + 'static, Q: WorldPos3 + 'static>() {
+        let mut w = World3dCore::<P>::default();
+        let c = car(
+            &mut w,
+            BodyDesc3d::dynamic_at(P::from_dvec3(DVec3::ZERO)),
+            settings(MODES[0]),
+        );
+        let mut reg = CustomConstraintRegistry3d::new();
+        c.register_codec(&mut reg).unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state_with_registry(&mut bytes, &reg)
+            .unwrap();
+        let mut wrong = CustomConstraintRegistry3d::new();
+        wrong.register(VehicleCodec3d::<Q>::default()).unwrap();
+        let mut peer = World3dCore::<P>::default();
+        assert!(
+            peer.decode_binary_state_with_registry(&bytes, &wrong)
+                .is_err()
+        );
+        assert_eq!(peer.custom_constraint_count(), 0);
+        peer.decode_binary_state_with_registry(&bytes, &reg)
+            .unwrap();
+    }
+    check::<Vec3, DVec3>();
+    check::<DVec3, Vec3>();
+}
+
+#[test]
+fn stored_input_preserves_wake_error_and_retries_after_reader_release() {
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let body = box_body(&mut w, BodyDesc3d::default(), Vec3::splat(0.5), MASS);
+    let mut bike = MotorcycleController3d::try_new(&mut w, 1, body, Default::default()).unwrap();
+    w.set_body_sleeping(body, true).unwrap();
+    w.reserve_rollback_capacity(1, 1, 1, 0).unwrap();
+    let reader = w.capture_query_snapshot();
+    let before = digest(&w);
+    let input = MotorcycleInput3d {
+        throttle: 0.5,
+        ..Default::default()
+    };
+    assert_eq!(
+        bike.set_input(&mut w, input),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(digest(&w), before);
+    assert_eq!(w.is_body_awake(body), Some(false));
+    assert_eq!(bike.input(&w).unwrap().throttle, 0.);
+    drop(reader);
+    bike.set_input(&mut w, input).unwrap();
+    assert_eq!(w.is_body_awake(body), Some(true));
+    assert_eq!(bike.input(&w).unwrap().throttle, 0.5);
+}
