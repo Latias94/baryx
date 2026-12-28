@@ -68,7 +68,7 @@ impl sealed::Sealed for Vec2 {
         tf: Transform2,
         teleported: bool,
     ) -> Result<(), PhysicsError> {
-        world.local_sync_body_transform(id, tf, teleported)
+        world.local_sync_body_transform(id, tf, None, teleported)
     }
     fn publish(_: &mut World2d) {}
     fn translate(world: &mut World2d, delta: Self) -> Result<(), PhysicsError> {
@@ -117,6 +117,26 @@ impl sealed::Sealed for DVec2 {
     }
 }
 impl<P: WorldPos2> storage::World2d<P> {
+    // Compose before narrowing so a large fixture offset can cancel the body position.
+    pub(super) fn fixture_position(&self, s: &ShapeRecord2d) -> DVec2 {
+        let i = s.body_id.index as usize;
+        let q = self.bodies[i].transform.q;
+        let p = s.local_transform.p;
+        let (c, sin) = (f64::from(q.cos), f64::from(q.sin));
+        let (x, y) = (f64::from(p.x), f64::from(p.y));
+        self.bodies.position(i) + DVec2::new(c * x - sin * y, sin * x + c * y)
+    }
+    pub(super) fn fixture_transform(&self, s: &ShapeRecord2d) -> Transform2 {
+        let tf = self.bodies[s.body_id.index as usize].transform;
+        if P::DOUBLE {
+            Transform2 {
+                p: self.fixture_position(s).sub_to_f32(self.origin.to_dvec2()),
+                q: tf.q * s.local_transform.q,
+            }
+        } else {
+            compose_transform_2d(tf, s.local_transform)
+        }
+    }
     /// Create a rigid body. The descriptor position is relative to the solver origin.
     pub fn create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
         P::create(self, desc)
@@ -268,10 +288,12 @@ impl World2dF64 {
             p: transform.p.sub_to_f32(self.origin),
             q: transform.q,
         };
-        self.local_sync_body_transform(body_id, local_tf, teleported)?;
-        let idx = body_id.index as usize;
-        self.bodies.history_mut(idx)[0] = canonical_position(transform.p);
-        Ok(())
+        self.local_sync_body_transform(
+            body_id,
+            local_tf,
+            Some(canonical_position(transform.p)),
+            teleported,
+        )
     }
 
     /// Returns the authoritative `f64` world transform of `body_id`.
@@ -335,7 +357,7 @@ impl World2dF64 {
                 self.validate_pose_bounds(idx, local_p, b.transform.q, Some(wp - new_origin))?;
                 if !shifted(self.bodies.previous(idx)).is_finite()
                     || !local_p.is_finite()
-                    || !(local_p + (b.prev_transform.p - b.transform.p)).is_finite()
+                    || !project(self.bodies.previous(idx)).is_finite()
                     || !(local_p + b.transform.q.rotate(b.local_center)).is_finite()
                 {
                     return Err(PhysicsError::NonFinite);
@@ -377,10 +399,11 @@ impl World2dF64 {
                 let h = self.bodies.history_mut(idx);
                 h[0] = wp;
                 h[1] = shifted(h[1]);
+                let local_prev = h[1].sub_to_f32(new_origin);
                 let b = &mut self.bodies[idx];
-                let prev_delta = b.prev_transform.p - b.transform.p;
+
                 b.transform.p = local_p;
-                b.prev_transform.p = local_p + prev_delta;
+                b.prev_transform.p = local_prev;
                 b.world_center = local_p + b.transform.q.rotate(b.local_center);
             }
         }

@@ -20,12 +20,15 @@ const RECAST_BUDGET: u8 = 4;
 #[derive(Clone, Debug, Default)]
 pub(super) struct RecastScratch {
     counts: Vec<u8>,
-    stopped: Vec<usize>,
+    stopped: Vec<(usize, f32)>,
+    follow_stops: Vec<(usize, f32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SensorSweepHit {
     pub toi: f32,
+    // A follow-up segment has its own end, independent of the original free sweep.
+    segment_end: Option<f32>,
     pub moving_body: u32,
     pub other_body: u32,
     pub sensor_shape: ShapeId,
@@ -76,6 +79,12 @@ impl PartialEq for Impact {
     }
 }
 impl Eq for Impact {}
+struct FollowContext<'a> {
+    filter: &'a dyn PureParallelContactFilter,
+    hooks: Option<&'a dyn PhysicsHooks2d>,
+    sensors: &'a mut Vec<SensorSweepHit>,
+    stopped: &'a mut Vec<(usize, f32)>,
+}
 struct SweepOptions<'a> {
     filter: &'a dyn PureParallelContactFilter,
     hooks: Option<&'a dyn PhysicsHooks2d>,

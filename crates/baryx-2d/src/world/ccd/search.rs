@@ -79,7 +79,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         path: Motion,
         opt: &SweepOptions<'_>,
         hits: &mut Vec<Impact>,
-        mut sensor_hits: Option<&mut Vec<SensorSweepHit>>,
+        sensor_hits: &mut Vec<SensorSweepHit>,
     ) {
         let body = self.bodies[idx];
         let mut cursor = body.first_shape;
@@ -89,9 +89,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if !moving.alive {
                 continue;
             }
-            if moving.is_sensor && sensor_hits.is_none() {
-                continue;
-            }
             let sweep = path.fixture(id, moving, &body);
             let swept = bounds(
                 moving.shape.compute_aabb(sweep.start),
@@ -99,23 +96,23 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 path.delta,
                 opt.angular_travel,
             );
-            let sweep_sensors = sensor_hits.is_some();
+
             let mut query = |other| {
                 let candidate = &self.shapes[other as usize];
                 let i = candidate.body_id.index as usize;
                 let st = self.motion(i).0;
                 if moving.is_sensor || candidate.is_sensor {
-                    if let Some(sh_out) = sensor_hits.as_deref_mut()
-                        && (opt.bullet
-                            || opt.fast_static
-                            || (self
-                                .body_slots
-                                .get(i)
-                                .is_some_and(|slot| slot.body_type() == BodyType::Kinematic)
-                                && (st.delta_pos != Vec2::ZERO || st.signed_angle != 0.)))
+                    if (path.last.is_some()
+                        || opt.bullet
+                        || opt.fast_static
+                        || (self
+                            .body_slots
+                            .get(i)
+                            .is_some_and(|slot| slot.body_type() == BodyType::Kinematic)
+                            && (st.delta_pos != Vec2::ZERO || st.signed_angle != 0.)))
                         && let Some(sh) = self.sensor_sweep_hit(idx, sweep, other, opt.filter)
                     {
-                        sh_out.push(sh);
+                        sensor_hits.push(sh);
                     }
                     return;
                 }
@@ -132,7 +129,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     &mut query,
                 );
             }
-            if (opt.bullet && self.config.enable_dynamic_ccd) || (opt.fast_static && sweep_sensors)
+            if (opt.bullet && self.config.enable_dynamic_ccd)
+                || opt.fast_static
+                || path.last.is_some()
             {
                 self.sleeping_bvh.committed().query_aabb_with(
                     swept,
@@ -181,11 +180,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let (motion, _) = self.motion(ti);
         let tb = &self.bodies[ti];
         let target_arm = arm(target, tb);
-        let q = tb.transform.q * target.local_transform.q;
-        let rel = sweep.delta - motion.delta_pos;
+        let elapsed = sweep.elapsed;
+        let remaining = 1. - elapsed;
+        let target_center = tb.world_center + motion.delta_pos * elapsed;
+        let q = Rot2::from_radians(motion.signed_angle * elapsed)
+            * tb.transform.q
+            * target.local_transform.q;
+        let rel = sweep.delta - motion.delta_pos * remaining;
         let relative_center = DVec2::new(
-            tb.world_center.x as f64 - sweep.pivot.p.x as f64,
-            tb.world_center.y as f64 - sweep.pivot.p.y as f64,
+            target_center.x as f64 - sweep.pivot.p.x as f64,
+            target_center.y as f64 - sweep.pivot.p.y as f64,
         );
         let hit = cast_relative_2d(
             &moving.shape,
@@ -197,7 +201,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             relative_center,
             q,
             target_arm,
-            motion.signed_angle,
+            motion.signed_angle * remaining,
             1.0,
             64,
         )?;
@@ -221,7 +225,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 (other, sweep.id, st, sm, target.body_id, moving.body_id)
             };
         Some(SensorSweepHit {
-            toi: hit.fraction,
+            toi: elapsed + remaining * hit.fraction,
+            segment_end: None,
             moving_body: moving_body as u32,
             other_body: ti as u32,
             sensor_shape,
@@ -299,7 +304,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let i = moving.body_id.index as usize;
             recasts.counts[i] += 1;
             if recasts.counts[i] > RECAST_BUDGET {
-                recasts.stopped.push(i);
+                recasts.stopped.push((i, elapsed));
                 return None;
             }
         }
@@ -413,7 +418,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         };
         let mut local_query =
             local_anchor(moving, Rot2::from_radians(query_angle * t) * pivot.q, r);
-        let local_target = local_anchor(
+        let mut local_target = local_anchor(
             target,
             Rot2::from_radians(motion.signed_angle * remaining * t) * q,
             rt,
@@ -490,8 +495,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if witness_intrusion < budget * 0.5 {
                     hit.fraction = allow;
                     r = sup.support_arm(-n, allow);
-                    local_query =
-                        local_anchor(moving, Rot2::from_radians(query_angle * allow) * pivot.q, r);
                     switched_corner = true;
                 }
             }
@@ -506,10 +509,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         // The cast returns one witness, often the first corner of a flat
         // face. Rebuild the patch at TOI in the query COM frame.
         if !rear
-            && !switched_corner
             && !matches!(moving.shape.primitive(), Shape2d::Circle(_))
             && !matches!(shape.primitive(), Shape2d::Circle(_))
         {
+            let t = if switched_corner { hit.fraction } else { t };
             let qa = Rot2::from_radians(angle * t) * pivot.q;
             let qb = Rot2::from_radians(other_angle * t) * q;
             let ta = Transform2 {
@@ -521,7 +524,26 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 q: qb,
             };
             let patch = collide_shapes_2d(&moving.shape, ta, shape, tb, 1.0e-5);
-            if patch.point_count == 2
+            if switched_corner {
+                // The support envelope uses an infinite plane. Use the plunging
+                // end of the finite patch, falling back to the cast's on-surface
+                // witness if the corner has already cleared the platform.
+                if let Some(point) = patch.points().iter().min_by(|a, b| {
+                    a.separation.total_cmp(&b.separation).then_with(|| {
+                        let distance = |v: Vec2| (ta.p + qa.rotate(v) - r).length_squared();
+                        distance(a.local_anchor_a).total_cmp(&distance(b.local_anchor_a))
+                    })
+                }) {
+                    rt = qb.rotate(target_arm + point.local_anchor_b);
+                }
+                r = (target_center - center) - rel * t + rt;
+                support_arm = rt;
+                local_query = local_anchor(moving, qa, r);
+                local_target = local_anchor(target, qb, rt);
+                hit.witness_query = center + delta * t + r;
+                hit.witness_target = target_center + rt;
+            } else if patch.point_count == 2
+                && angle == other_angle
                 && patch.normal.dot(n) < -0.9999
                 && abs_f32(patch.points[0].separation - patch.points[1].separation) <= 1e-5
             {
@@ -555,6 +577,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
 #[test]
 fn switching_corner_preserves_plunging_arm() {
+    check_switching_corner(2., 0.85);
+}
+
+#[test]
+fn switching_corner_stays_on_finite_platform() {
+    check_switching_corner(0.2, 0.18);
+}
+
+#[cfg(test)]
+fn check_switching_corner(width: f32, min_arm: f32) {
     let mut w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();
     let mut add = |d, x, y| {
         let b = w.create_body(d).unwrap();
@@ -566,7 +598,7 @@ fn switching_corner_preserves_plunging_arm() {
         )
         .unwrap()
     };
-    let floor = add(BodyDesc2d::static_at(Vec2::new(0., -0.5)), 0.2, 0.5);
+    let floor = add(BodyDesc2d::static_at(Vec2::new(0., -0.5)), width, 0.5);
     let s = add(BodyDesc2d::dynamic_at(Vec2::Y * 0.5), 1., 0.5);
     w.solver_scratch
         .body_to_encoded
@@ -586,7 +618,8 @@ fn switching_corner_preserves_plunging_arm() {
     for angle in [-0.3, 0.3] {
         let path = Motion {
             center: Vec2::Y * 0.5,
-            rotation: Rot2::IDENTITY,
+            // On a wide platform tilt the lifting corner into initial contact.
+            rotation: Rot2::from_radians(if width > 1. { -angle * 0.002 } else { 0. }),
             delta: Vec2::ZERO,
             angle,
             elapsed: 0.,
@@ -595,7 +628,8 @@ fn switching_corner_preserves_plunging_arm() {
         let shape = &w.shapes[s.index as usize];
         let sweep = path.fixture(s.index, shape, &w.bodies[shape.body_id.index as usize]);
         let impact = w.fixture_impact(sweep, floor.index, &opt, None).unwrap();
-        assert!(impact.hit.fraction > 0.001);
-        assert!(impact.arm.x * angle < -0.25, "{impact:?}");
+        assert!(impact.hit.fraction > 0.001, "{impact:?}");
+        assert!(impact.arm.x * angle.signum() < -min_arm, "{impact:?}");
+        assert!(impact.arm.x.abs() <= width, "{impact:?}");
     }
 }

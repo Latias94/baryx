@@ -344,3 +344,44 @@ fn reserved_motion_edits_and_branch_replay_reuse_storage() {
     }
     assert_eq!(before, crate::ALLOC.counts());
 }
+
+#[test]
+fn active_snapshot_rings_reuse_joint_rows_and_logged_shape_ranks() {
+    crate::measure();
+    for n in 2..=8 {
+        let mut w = World2d::try_with_config(
+            Vec2::ZERO,
+            SolverConfig {
+                enable_sleeping: false,
+                enable_determinism_log: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+        let disk = || ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap()));
+        let first = w.attach_shape(a, disk()).unwrap();
+        w.attach_shape(b, disk()).unwrap();
+        w.detach_shape(first).unwrap();
+        assert_eq!(w.attach_shape(a, disk()).unwrap().index, first.index);
+        w.create_joint(JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.))
+            .unwrap();
+        w.reserve_rollback_capacity(2, 2, 2, 2).unwrap();
+        let mut slots = vec![World2dSnapshot::default(); n];
+        let mut cycle = || {
+            for slot in &mut slots {
+                w.capture_snapshot(slot);
+                w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
+            }
+        };
+        for _ in 0..5 {
+            cycle();
+        }
+        let before = crate::ALLOC.counts();
+        for _ in 0..8 {
+            cycle();
+        }
+        assert_eq!(before, crate::ALLOC.counts(), "ring size {n}");
+    }
+}

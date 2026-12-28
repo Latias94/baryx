@@ -554,6 +554,18 @@ impl JointDesc2d {
         }
     }
 
+    pub(crate) fn effective_spring(
+        &self,
+        explicit: Option<JointSpring2d>,
+    ) -> Option<JointSpring2d> {
+        explicit.or_else(|| {
+            self.kind
+                .ranged_distance()
+                .filter(|_| self.hertz > 0.)
+                .map(|length| JointSpring2d::new(self.hertz, self.damping_ratio, length))
+        })
+    }
+
     /// Returns `true` if this joint has an active motor drive or unresolved positional/limit
     /// residual beyond `tol` that must keep its island awake.
     pub(crate) fn prevents_sleep(
@@ -565,7 +577,9 @@ impl JointDesc2d {
     ) -> bool {
         let (pa, qa) = (ba.transform.p, ba.transform.q);
         let (pb, qb) = (bb.transform.p, bb.transform.q);
-        let spring = spring.filter(|s| s.hertz > 0.0 && s.max_effort != Some(0.0));
+        let spring = self
+            .effective_spring(spring)
+            .filter(|s| s.hertz > 0.0 && s.max_effort != Some(0.0));
         let tol_sq = tol * tol;
         match self.kind {
             JointKind2d::Revolute {

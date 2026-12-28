@@ -79,15 +79,7 @@ pub(super) fn encode(
     if let Some(h) = hybrid {
         write_len(&mut w, h.bodies.len())?;
         for i in 0..h.bodies.len() {
-            let p = h.bodies.previous(i);
-            // V1 left the history of unmoved static bodies zero-filled. Their
-            // position is already stored at full precision in the body section.
-            let redundant = world
-                .body_slots
-                .get(i)
-                .is_some_and(|slot| slot.body_type() == BodyType::Static)
-                && h.bodies.position(i) == p;
-            write_dvec2(&mut w, if redundant { DVec2::ZERO } else { p })?;
+            write_dvec2(&mut w, h.bodies.previous(i))?;
         }
         write_len(&mut w, h.moves.len())?;
         for m in &h.moves {
@@ -206,7 +198,11 @@ pub(super) fn decode(
     #[cfg(feature = "f64-world")]
     if _f64_world {
         let mut hybrid = Hybrid::default();
-        for _ in 0..r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 16)? {
+        let slots = r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 16)?;
+        if slots != world.bodies.len() {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        for _ in 0..slots {
             hybrid.previous.push(read_dvec2(&mut r)?);
         }
         if count(&mut r, world.moved_bodies.len(), 32)? != world.moved_bodies.len() {
@@ -239,4 +235,30 @@ pub(super) fn decode(
     }
     finish(&r)?;
     Ok(Hybrid::default())
+}
+
+#[cfg(all(test, feature = "f64-world"))]
+#[test]
+fn hybrid_history_requires_one_position_per_slot() {
+    let mut w = World2dF64::try_with_origin(DVec2::ZERO, Vec2::ZERO, Default::default()).unwrap();
+    let p = DVec2::new(12.25, 3.);
+    w.create_body_f64(p, BodyDesc2d::static_at(Vec2::ZERO))
+        .unwrap();
+    let mut bytes = Vec::new();
+    encode(&w, &mut bytes, Some(&w)).unwrap();
+    let budget = BinaryBudget::new(BinaryLimits::default());
+    let decoded = decode(&bytes, &mut w, true, &budget).unwrap();
+    assert_eq!(decoded.previous, [p]);
+    // No moves. Replace just the length-prefixed position array with a valid
+    // shorter or longer array, retaining the trailing zero move count.
+    let start = bytes.len() - 8 - 16 - 8;
+    for count in [0u64, 2] {
+        bytes.truncate(start);
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.resize(bytes.len() + 16 * count as usize + 8, 0);
+        assert!(matches!(
+            decode(&bytes, &mut w, true, &budget),
+            Err(PhysicsError::BinaryMalformed)
+        ));
+    }
 }

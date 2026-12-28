@@ -7,8 +7,8 @@ use baryx_foundation::math::{Vec2, clamp_f32, flush_subnormal_f32};
 use crate::body::{BodyData2d, BodyState2d};
 
 use super::{
-    JointKind2d, JointRecord2d, JointSpring2d, PreparedJoint2d, ReactionPeak, active_angular_limit,
-    active_limit, relative_angle_error, rigid_softness,
+    JointKind2d, JointRecord2d, PreparedJoint2d, ReactionPeak, active_angular_limit, active_limit,
+    relative_angle_error, rigid_softness,
 };
 
 impl PreparedJoint2d {
@@ -64,11 +64,7 @@ impl PreparedJoint2d {
         // A ranged distance has independent spring and unilateral impulses.
         // An explicit spring overrides the descriptor's rest-length drive.
         let distance = record.desc.kind.ranged_distance();
-        let spring = record.spring.or_else(|| {
-            distance.filter(|_| record.desc.hertz > 0.).map(|length| {
-                JointSpring2d::new(record.desc.hertz, record.desc.damping_ratio, length)
-            })
-        });
+        let spring = record.desc.effective_spring(record.spring);
         let is_soft = record.desc.hertz > 0.0 && distance.is_none();
         let mut kind = record.desc.kind;
         if let JointKind2d::Motor {

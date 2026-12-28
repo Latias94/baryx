@@ -116,12 +116,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let body = BodyData2d {
             transform: tf,
             prev_transform: tf,
-            lin_vel: if desc.body_type == BodyType::Static {
+            lin_vel: if desc.start_asleep || desc.body_type == BodyType::Static {
                 Vec2::ZERO
             } else {
                 linear_locks.mask(desc.linear_velocity.flush_subnormal())
             },
-            ang_vel: if desc.body_type == BodyType::Static || fixed {
+            ang_vel: if desc.start_asleep || desc.body_type == BodyType::Static || fixed {
                 0.0
             } else {
                 flush_subnormal_f32(desc.angular_velocity)
@@ -173,8 +173,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if desc.start_asleep {
             let b = &mut self.bodies[idx];
             b.awake = false;
-            b.lin_vel = Vec2::ZERO;
-            b.ang_vel = 0.;
             b.sleep_next = index;
             b.island_root = index;
             self.bodies.park(idx);
@@ -290,6 +288,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &mut self,
         body_id: BodyId,
         transform: Transform2,
+        absolute: Option<DVec2>,
         teleported: bool,
     ) -> Result<(), PhysicsError> {
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
@@ -314,6 +313,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::NonFinite);
         }
         self.wake_body_footprint_sleepers(idx);
+        if let Some(p) = absolute {
+            self.bodies.history_mut(idx)[0] = p;
+        }
         let b = &mut self.bodies[idx];
         b.transform = tf;
         b.world_center = center;

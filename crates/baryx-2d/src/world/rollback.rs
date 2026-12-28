@@ -235,6 +235,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
     fn restore_core(&mut self, snapshot: &World2dCoreSnapshot<Pos>) {
         self.disabled_pairs.clear();
+        let same_origin = self.origin.to_dvec2() == snapshot.origin.to_dvec2();
         self.origin = snapshot.origin;
         snapshot.custom.copy_to(&mut self.custom);
         self.custom.adopt_handles();
@@ -248,6 +249,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.gravity = snapshot.gravity;
         let same_shapes = Arc::ptr_eq(&self.shape_revision, &snapshot.shape_revision);
         let same_layout = same_shapes
+            && same_origin
             && self.bodies.len() == snapshot.bodies.len()
             && self.config.linear_slop == snapshot.config.linear_slop
             && self.config.speculative_distance == snapshot.config.speculative_distance;
@@ -260,16 +262,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     .changed_sleeping_poses(&self.bodies, &mut self.wake_queue);
             }
             // Include both endpoints for sleep and wake transitions.
-            for &id in self.bodies.awake().iter().chain(if same_sleepers {
-                &[]
-            } else {
-                snapshot.bodies.awake()
-            }) {
+            for &id in self.bodies.awake().iter().chain(
+                snapshot
+                    .bodies
+                    .awake()
+                    .iter()
+                    .filter(|&&id| !self.bodies.in_awake_set(id)),
+            ) {
                 let i = id as usize;
                 let old = &self.bodies[i];
                 let new = &snapshot.bodies[i];
                 if new.first_shape != u32::MAX
                     && (old.transform != new.transform
+                        || (Pos::DOUBLE && self.bodies.position(i) != snapshot.bodies.position(i))
                         || old.awake != new.awake
                         || old.disabled != new.disabled
                         || old.quarantined != new.quarantined)
@@ -285,6 +290,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.body_user_data.restore_from(&snapshot.body_user_data);
         snapshot.body_ids.copy_into(&mut self.body_ids);
         snapshot.shape_ids.copy_into(&mut self.shape_ids);
+        self.rank_cache.0.epoch = None;
         snapshot.joint_ids.copy_into(&mut self.joint_ids);
         self.compounds.clone_from(&snapshot.compounds);
 
@@ -480,6 +486,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.solver_scratch.awake_allow_fast_rot, bodies)?;
         reserve(&mut self.solver_scratch.target_angles, bodies)?;
         reserve(&mut self.solver_scratch.body_to_encoded, bodies)?;
+        self.joints.reserve_spares()?;
+        self.sleeping_contacts.reserve_spares()?;
+        self.rank_cache.0.try_reserve(shapes)?;
         reserve(&mut self.shapes, shapes)?;
         reserve(&mut self.shape_proxies, shapes)?;
         reserve(&mut self.changed_shapes, shapes)?;

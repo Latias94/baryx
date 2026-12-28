@@ -9,10 +9,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         self.final_solid_time[i] = min_f32(self.final_solid_time[i], time);
     }
-    pub(in crate::world) fn wake_swept_sleepers(&mut self, dt: f32) {
+    pub(in crate::world) fn wake_swept_sleepers(
+        &mut self,
+        dt: f32,
+        filter: &dyn PureParallelContactFilter,
+    ) {
         if self.sleeping_bvh.committed().leaf_count() == 0 {
             return;
         }
+        let mut wakes = core::mem::take(&mut self.wake_queue);
         for leaf in self.awake_bvh.committed().leaves() {
             let s = &self.shapes[leaf.leaf_id as usize];
             let i = s.body_id.index as usize;
@@ -43,18 +48,21 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     if !s.is_sensor
                         && !o.is_sensor
                         && contacts::padded_bounds(o.aabb, &self.config).intersects(swept)
-                        && !self.ignored.contains(s.body_id, o.body_id)
+                        && self
+                            .allowed_pair(ContactKey2d::new(leaf.leaf_id, other), filter)
+                            .is_some()
                         && !self.bodies[j].awake
                         && self
                             .body_slots
                             .get(j)
                             .is_some_and(|v| v.body_type() == BodyType::Dynamic)
                     {
-                        self.wake_queue.push(j);
+                        wakes.push(j);
                     }
                 },
             );
         }
+        self.wake_queue = wakes;
         self.flush_wakes();
     }
     pub(in crate::world) fn resolve_sweeps(
@@ -204,7 +212,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 elapsed: 0.,
                 last: None,
             };
-            self.collect_impacts(i, path, &opt, &mut hits, Some(&mut sensor_hits));
+            self.collect_impacts(i, path, &opt, &mut hits, &mut sensor_hits);
         }
         // Heapify once. Newly clamped targets add individual O(log M) entries
         // without repeatedly sorting the remaining M initial predictions.
@@ -242,6 +250,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let mut st = self.solver_scratch.awake_states[slot];
             let t = hit.hit.fraction;
             self.block_sweep(i, t);
+            recasts.follow_stops.clear();
+            let mut follow = FollowContext {
+                filter,
+                hooks,
+                sensors: &mut sensor_hits,
+                stopped: &mut recasts.follow_stops,
+            };
             let free = st.delta_pos;
             clamp_pose(&mut st, t);
             let mut target = self.motion(j).0;
@@ -268,7 +283,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     let n = hit.hit.contact_normal;
                     let remaining = free - st.delta_pos;
                     let slide = free - n * remaining.dot(n);
-                    self.follow_support(i, &mut st, hit, slide, filter, hooks)?;
+                    self.follow_support(i, &mut st, hit, slide, &mut follow)?;
                 } else if !parked && !hit.frozen_target {
                     let other = target.delta_pos;
                     clamp_pose(&mut target, t);
@@ -295,8 +310,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             &mut st,
                             hit,
                             free + crate::body::response(shift, ma),
-                            filter,
-                            hooks,
+                            &mut follow,
                         )?;
                         // The other half of a grazing pair also retained translation.
                         // Reverse the support identity so its own path is validated.
@@ -308,14 +322,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             &mut target,
                             reverse,
                             other - crate::body::response(shift, mb),
-                            filter,
-                            hooks,
+                            &mut follow,
                         )?;
                     }
                 }
                 self.solver_scratch.awake_states[target_slot] = target;
             } else {
-                self.follow_support(i, &mut st, hit, free, filter, hooks)?;
+                self.follow_support(i, &mut st, hit, free, &mut follow)?;
             }
             self.solver_scratch.awake_states[slot] = st;
             if bullets > 0 && t < 1. && self.config.enable_dynamic_ccd {
@@ -330,9 +343,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if self.sweep_blocked[j] && !hit.frozen_target {
                     self.recast_clamped(j, t, &opt, &mut hits, &mut recasts);
                 }
+                for k in 0..recasts.follow_stops.len() {
+                    let (body, elapsed) = recasts.follow_stops[k];
+                    self.recast_clamped(body, elapsed, &opt, &mut hits, &mut recasts);
+                }
                 // Discard unchecked travel. Each newly stopped body becomes a
                 // frozen target exactly once, even when a whole queue jams.
-                while let Some(body) = recasts.stopped.pop() {
+                while let Some((body, t)) = recasts.stopped.pop() {
                     let slot = decode_state_index(self.solver_scratch.body_to_encoded[body]);
                     clamp_pose(&mut self.solver_scratch.awake_states[slot], t);
                     self.block_sweep(body, t);
@@ -365,6 +382,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.limit_carried_pairs(region, kin_pad, filter, hooks)?;
         }
         // Emit continuous pseudo-hit sensor events (`M4-P0-2`) filtered by finalized solid TOI.
+        // Reject discarded free travel before deduplication. A later, real pass
+        // on a retained segment must survive a stale earlier prediction.
+        sensor_hits.retain(|sh| {
+            let end = sh
+                .segment_end
+                .unwrap_or(self.final_solid_time[sh.moving_body as usize]);
+            sh.toi < min_f32(end, self.final_solid_time[sh.other_body as usize])
+        });
         if !sensor_hits.is_empty() {
             sensor_hits.sort_unstable_by(|a, b| {
                 a.sensor_shape
@@ -384,13 +409,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     .then(a.visitor_shape.raw().cmp(&b.visitor_shape.raw()))
             });
             for sh in &sensor_hits {
-                let solid_limit = min_f32(
-                    self.final_solid_time[sh.moving_body as usize],
-                    self.final_solid_time[sh.other_body as usize],
-                );
-                if sh.toi >= solid_limit {
-                    continue;
-                }
                 let key = ContactKey2d::new(sh.sensor_idx, sh.visitor_idx);
                 if self
                     .contacts

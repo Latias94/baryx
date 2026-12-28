@@ -207,7 +207,7 @@ pub(super) fn encode(
     }
     // Legacy frames imply ascending slot order. Only histories with a slot-recycling
     // order inversion emit canonical 1-based dense ranks for live shapes.
-    for rank in world.shape_order_ranks() {
+    for &rank in world.shape_order_ranks().iter() {
         w.u32(rank)?;
     }
     Ok(())

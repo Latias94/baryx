@@ -65,6 +65,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &mut self,
         id: BodyId,
         pose: Transform2,
+        absolute: Option<DVec2>,
         delta: DVec2,
         velocity: (Vec2, f32),
         policy: ReconcilePolicy,
@@ -97,7 +98,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             delta.x * delta.x + delta.y * delta.y,
             abs_f32(atan2(rot.sin, rot.cos)),
         ) {
-            self.local_sync_body_transform(id, pose, true)?;
+            self.local_sync_body_transform(id, pose, absolute, true)?;
             for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
                 if !c.retired && (c.body_a == id || c.body_b == id) {
                     if c.touching {
@@ -131,6 +132,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.wake_body_internal(i);
         }
         self.cancel_target(id);
+        if let Some(p) = absolute {
+            self.bodies.history_mut(i)[0] = p;
+        }
         let old_transform = self.bodies[i].transform;
         let b = &mut self.bodies[i];
         if moved {
@@ -371,7 +375,7 @@ impl World2d {
     ) -> Result<ReconcileOutcome, PhysicsError> {
         let old = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
         let delta = DVec2::from(pose.p) - DVec2::from(old.p);
-        self.reconcile_local(id, pose, delta, (lin_vel, ang_vel), policy)
+        self.reconcile_local(id, pose, None, delta, (lin_vel, ang_vel), policy)
     }
 }
 
@@ -444,9 +448,13 @@ impl World2dF64 {
             p: pose.p.sub_to_f32(self.origin),
             q: pose.q,
         };
-        let outcome =
-            self.reconcile_local(id, local, pose.p - old.p, (lin_vel, ang_vel), policy)?;
-        self.bodies.history_mut(id.index as usize)[0] = precision::canonical_position(pose.p);
-        Ok(outcome)
+        self.reconcile_local(
+            id,
+            local,
+            Some(precision::canonical_position(pose.p)),
+            pose.p - old.p,
+            (lin_vel, ang_vel),
+            policy,
+        )
     }
 }

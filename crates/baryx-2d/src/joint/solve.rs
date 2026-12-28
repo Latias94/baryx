@@ -446,10 +446,23 @@ impl PreparedJoint2d {
                     let cdot = (vb - va) + bias;
                     let old = self.linear_impulse;
                     let mut next = old - inv_k.mul_vec2(cdot);
-                    let max_imp = max_force * h;
-                    let len = next.length();
-                    if len > max_imp && len > 1.0e-20 {
-                        next = next * (max_imp / len);
+                    // A rounded diagonal can exceed the cap in the widened reaction
+                    // measurement. Project in that same precision and round inward.
+                    let cap = f64::from(max_force) * f64::from(h);
+                    let norm_sq = |v: Vec2| {
+                        let (x, y) = (f64::from(v.x), f64::from(v.y));
+                        x * x + y * y
+                    };
+                    let squared = norm_sq(next);
+                    if squared > cap * cap {
+                        let scale = cap / baryx_foundation::math::sqrt_f64(squared);
+                        next = Vec2::new(
+                            (f64::from(next.x) * scale) as f32,
+                            (f64::from(next.y) * scale) as f32,
+                        );
+                        if norm_sq(next) > cap * cap {
+                            next = next * (1. - f32::EPSILON);
+                        }
                     }
                     let dp = next - old;
                     self.linear_impulse = next;

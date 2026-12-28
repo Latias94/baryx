@@ -82,6 +82,7 @@ pub(crate) struct BodyStore<P: WorldPos2 = Vec2> {
     sleeping: usize,
     islands: usize,
     disabled: usize,
+    fixed_set_epoch: u64,
     vacant: Row<P>,
     pool: Pool<P>,
 }
@@ -140,6 +141,11 @@ impl<P: WorldPos2> BodyStore<P> {
     pub(super) fn awake(&self) -> &[u32] {
         &self.sets.awake_set.body_indices
     }
+    pub(super) fn in_awake_set(&self, id: u32) -> bool {
+        self.locations
+            .get(id as usize)
+            .is_some_and(|l| l.set == SET_AWAKE)
+    }
     pub(super) fn awake_roots(&self) -> usize {
         self.roots.distinct
     }
@@ -167,9 +173,13 @@ impl<P: WorldPos2> BodyStore<P> {
         self.disabled
     }
     pub(super) fn same_fixed_sets(&self, other: &Self) -> bool {
-        self.cold
-            .static_set
-            .shares_directory_with(&other.cold.static_set)
+        self.fixed_set_epoch == other.fixed_set_epoch
+            && self.disabled == other.disabled
+            && self.cold.statics == other.cold.statics
+            && self
+                .cold
+                .static_set
+                .shares_directory_with(&other.cold.static_set)
             && self
                 .cold
                 .disabled_set
@@ -198,7 +208,8 @@ impl<P: WorldPos2> BodyStore<P> {
                 let i = id as usize;
                 if body.first_shape != u32::MAX
                     && !old[i].awake
-                    && old[i].transform != body.transform
+                    && (old[i].transform != body.transform
+                        || (P::DOUBLE && old.position(i) != self.position(i)))
                 {
                     out.push(i);
                 }
@@ -208,7 +219,9 @@ impl<P: WorldPos2> BodyStore<P> {
     // The reverse index is runtime scratch. Never copy its slot high-water mark
     // into snapshots. Touch only the old and new active ordinals on restore.
     pub(super) fn restore_from(&mut self, source: &Self) {
+        let epoch = self.fixed_set_epoch;
         source.copy_into(self);
+        self.fixed_set_epoch = self.fixed_set_epoch.max(epoch);
         for &root in &self.sets.awake_set.states {
             self.roots.add(root);
         }
@@ -237,6 +250,7 @@ impl<P: WorldPos2> BodyStore<P> {
         dst.sleeping = self.sleeping;
         dst.islands = self.islands;
         dst.disabled = self.disabled;
+        dst.fixed_set_epoch = self.fixed_set_epoch;
         self.sets.copy_sleeping_into_pooled(
             &mut dst.sets,
             &mut dst.pool.roots,
@@ -263,6 +277,11 @@ impl<P: WorldPos2> BodyStore<P> {
     fn locate(&mut self, i: usize, set: u32, local: u32) {
         while self.len() <= i {
             self.locations.push(Location::default());
+        }
+        // Leaving a fixed set does not write its old page.
+        let old = self.locations.get(i).expect("allocated body slot").set;
+        if old != set && (old < FIRST_SLEEPING_SET || set < FIRST_SLEEPING_SET) {
+            self.fixed_set_epoch = self.fixed_set_epoch.saturating_add(1);
         }
         *self
             .locations
@@ -487,13 +506,29 @@ impl<P: WorldPos2> BodyStore<P> {
 #[derive(Debug)]
 pub(super) struct SharedRows<T> {
     rows: Arc<Vec<T>>,
-    spare: Option<Arc<Vec<T>>>,
+    spares: Vec<Arc<Vec<T>>>,
+}
+impl<T> SharedRows<T> {
+    const MAX_SPARES: usize = 8;
+
+    pub(super) fn reserve_spares(&mut self) -> Result<(), PhysicsError> {
+        self.spares
+            .try_reserve(Self::MAX_SPARES - self.spares.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)
+    }
+
+    fn retain_rows(&mut self, rows: Arc<Vec<T>>) {
+        if self.spares.len() == Self::MAX_SPARES {
+            self.spares.remove(0);
+        }
+        self.spares.push(rows);
+    }
 }
 impl<T> Default for SharedRows<T> {
     fn default() -> Self {
         Self {
             rows: Arc::default(),
-            spare: None,
+            spares: Vec::new(),
         }
     }
 }
@@ -501,14 +536,15 @@ impl<T> Clone for SharedRows<T> {
     fn clone(&self) -> Self {
         Self {
             rows: self.rows.clone(),
-            spare: None,
+            spares: Vec::new(),
         }
     }
     fn clone_from(&mut self, src: &Self) {
         if !Arc::ptr_eq(&self.rows, &src.rows) {
+            self.spares.retain(|r| !Arc::ptr_eq(r, &src.rows));
             let old = core::mem::replace(&mut self.rows, src.rows.clone());
             if Arc::strong_count(&old) == 1 {
-                self.spare = Some(old);
+                self.retain_rows(old);
             }
         }
     }
@@ -522,9 +558,16 @@ impl<T> core::ops::Deref for SharedRows<T> {
 impl<T: Clone> core::ops::DerefMut for SharedRows<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if Arc::get_mut(&mut self.rows).is_none() {
-            let mut next = self.spare.take().unwrap_or_default();
+            // Each ring slot pins a different generation until its next capture.
+            let mut next = self
+                .spares
+                .iter_mut()
+                .position(|r| Arc::get_mut(r).is_some())
+                .map(|i| self.spares.swap_remove(i))
+                .unwrap_or_default();
             Arc::make_mut(&mut next).clone_from(self.rows.as_ref());
-            self.spare = Some(core::mem::replace(&mut self.rows, next));
+            let old = core::mem::replace(&mut self.rows, next);
+            self.retain_rows(old);
         }
         Arc::get_mut(&mut self.rows).expect("detached rows")
     }

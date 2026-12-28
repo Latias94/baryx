@@ -11,6 +11,7 @@ enum Layer {
 pub(super) struct ShapeProxy {
     layer: Layer,
     handle: DynamicProxyId,
+    owner: BodyId,
     sensor: bool,
     sensor_index: usize,
 }
@@ -34,7 +35,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 
     fn leaf(&mut self, id: u32) -> Option<(Layer, Bvh4Leaf2d, bool)> {
-        let s = self.shapes.get_mut(id as usize)?;
+        let s = self.shapes.get(id as usize)?;
         if !s.alive {
             return None;
         }
@@ -50,9 +51,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         } else {
             Layer::Sleeping
         };
-        let a = s
-            .shape
-            .compute_aabb(compose_transform_2d(b.transform, s.local_transform));
+        let a = s.shape.compute_aabb(self.fixture_transform(s));
+        let s = &mut self.shapes[id as usize];
         s.aabb = a;
         if !a.min.is_finite() || !a.max.is_finite() {
             return None;
@@ -84,6 +84,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         if let (Some(p), Some((layer, leaf, sensor))) = (old, next)
             && p.layer == layer
+            // Rebind incident PairTable edges even if the new owner's bounds match.
+            && p.owner == self.shapes[i].body_id
             && p.sensor == sensor
             && self
                 .manager(layer)
@@ -113,6 +115,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     self.shape_proxies[i] = Some(ShapeProxy {
                         layer,
                         handle,
+                        owner: self.shapes[i].body_id,
                         sensor,
                         sensor_index: self.inactive_sensors.len(),
                     });
@@ -384,8 +387,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let (sid_a, sid_b) = self.allowed_pair(key, filter)?;
         let ba_idx = sa.body_id.index as usize;
         let bb_idx = sb.body_id.index as usize;
-        let tf_a = compose_transform_2d(self.bodies[ba_idx].transform, sa.local_transform);
-        let tf_b = compose_transform_2d(self.bodies[bb_idx].transform, sb.local_transform);
+        let tf_a = self.fixture_transform(sa);
+        let tf_b = self.fixture_transform(sb);
         let is_sensor = sa.is_sensor || sb.is_sensor;
         let sensor_is_b = self.sensor_is_b(key);
         let spec = if is_sensor {

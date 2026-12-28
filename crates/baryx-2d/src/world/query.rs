@@ -258,12 +258,11 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
     fn offset(&self, s: &ShapeRecord2d) -> DVec2 {
         let i = s.body_id.index as usize;
         let tf = self.world.bodies[i].transform;
-        let p = if Pos::DOUBLE {
-            self.world.bodies.position(i)
+        if Pos::DOUBLE {
+            self.world.fixture_position(s) - self.anchor
         } else {
-            DVec2::from(tf.p)
-        };
-        (p - self.anchor).offset(tf.q.rotate(s.local_transform.p))
+            (DVec2::from(tf.p) - self.anchor).offset(tf.q.rotate(s.local_transform.p))
+        }
     }
     fn position(&self, i: usize) -> Vec2 {
         if Pos::DOUBLE {
@@ -319,15 +318,21 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
                 return;
             }
             if let Some(generation) = w.shape_ids.generation_of(index) {
-                let tf = Transform2 {
-                    p: self.position(i),
-                    q: w.bodies[i].transform.q,
+                let tf = if Pos::DOUBLE {
+                    Transform2 {
+                        p: w.fixture_position(s).sub_to_f32(self.anchor),
+                        q: w.bodies[i].transform.q * s.local_transform.q,
+                    }
+                } else {
+                    compose_transform_2d(
+                        Transform2 {
+                            p: self.position(i),
+                            q: w.bodies[i].transform.q,
+                        },
+                        s.local_transform,
+                    )
                 };
-                f(
-                    ShapeId::from_raw(index, generation),
-                    s,
-                    compose_transform_2d(tf, s.local_transform),
-                );
+                f(ShapeId::from_raw(index, generation), s, tf);
             }
         };
         for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {

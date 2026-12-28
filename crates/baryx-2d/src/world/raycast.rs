@@ -116,10 +116,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let Some(srec) = self.shapes.get(sid.index as usize) else {
                 return false;
             };
-            let Some(bdata) = self.bodies.get(srec.body_id.index as usize) else {
-                return false;
-            };
-            let w_tf = compose_transform_2d(bdata.transform, srec.local_transform);
+            let w_tf = self.fixture_transform(srec);
             point_in_shape_2d(&srec.shape, w_tf, point)
         });
     }
@@ -262,14 +259,11 @@ impl World2dF64 {
             if b.quarantined {
                 return;
             }
-            let bounds = s.shape.compute_aabb(compose_transform_2d(
-                Transform2 {
-                    p: Vec2::ZERO,
-                    q: b.transform.q,
-                },
-                s.local_transform,
-            ));
-            let p = self.bodies.position(bi);
+            let bounds = s.shape.compute_aabb(Transform2 {
+                p: Vec2::ZERO,
+                q: b.transform.q * s.local_transform.q,
+            });
+            let p = self.fixture_position(s);
             let lo = p.offset(bounds.min);
             let hi = p.offset(bounds.max);
             if lo.x <= max.x
@@ -307,14 +301,10 @@ impl World2dF64 {
             let s = &self.shapes[id.index as usize];
             let bi = s.body_id.index as usize;
             let tf = Transform2 {
-                p: self.bodies.position(bi).sub_to_f32(p),
-                q: self.bodies[bi].transform.q,
+                p: self.fixture_position(s).sub_to_f32(p),
+                q: self.bodies[bi].transform.q * s.local_transform.q,
             };
-            point_in_shape_2d(
-                &s.shape,
-                compose_transform_2d(tf, s.local_transform),
-                Vec2::ZERO,
-            )
+            point_in_shape_2d(&s.shape, tf, Vec2::ZERO)
         });
     }
 }
@@ -389,10 +379,7 @@ impl World2dF64 {
                 p: Vec2::ZERO,
                 q: b.transform.q * s.local_transform.q,
             };
-            let pos = self
-                .bodies
-                .position(bi)
-                .offset(b.transform.q.rotate(s.local_transform.p));
+            let pos = self.fixture_position(s);
             let x = world_origin.x - pos.x;
             let y = world_origin.y - pos.y;
             let bounds = s.shape.compute_aabb(tf);
@@ -497,7 +484,7 @@ impl<P: WorldPos2> storage::World2d<P> {
             if b.quarantined || !predicate(id, s.body_id) {
                 return None;
             }
-            let tf = compose_transform_2d(b.transform, s.local_transform);
+            let tf = self.fixture_transform(s);
             let h = direction.cast(&s.shape, tf, ray.origin, max_t)?;
             if best.is_none_or(|prev| (h.t, id.raw()) < (prev.t, prev.shape_id.raw())) {
                 best = Some(WorldRayHit2d {

@@ -47,14 +47,7 @@ const ISLANDS: u32 = u32::from_le_bytes(*b"ISLS");
 const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
 const CUSTOM: u32 = u32::from_le_bytes(*b"CUST");
 const SLEEP_DRIFT: u32 = u32::from_le_bytes(*b"SLP2");
-const SUBSTEP_H: u32 = u32::from_le_bytes(*b"HST2");
 
-#[inline]
-fn canon_substep_h(h: f32) -> f32 {
-    if h == 0.0 { 0.0 } else { h }
-}
-
-// Omit zero windows to preserve the v1 byte stream and digest of legacy frames.
 fn encode_sleep_drift(
     world: &World2dCore<impl WorldPos2>,
     out: &mut Vec<u8>,
@@ -103,113 +96,6 @@ fn decode_sleep_drift(
         }
         b.sleep_drift = drift;
         next = i + 1;
-    }
-    Ok(())
-}
-
-fn encode_substep_h(
-    world: &World2dCore<impl WorldPos2>,
-    out: &mut Vec<u8>,
-) -> Result<(), PhysicsError> {
-    let default_bits = canon_substep_h(world.prev_substep_h).to_bits();
-    let active: Vec<(u32, f32)> = world
-        .contacts
-        .iter()
-        .filter(|c| !c.retired)
-        .enumerate()
-        .filter_map(|(i, c)| {
-            let h = canon_substep_h(c.last_h);
-            (h > 0.0 && h.to_bits() != default_bits).then_some((i as u32, h))
-        })
-        .collect();
-    let sleeping: Vec<(u32, f32)> = world
-        .sleeping_contacts
-        .iter()
-        .filter(|c| !c.retired)
-        .enumerate()
-        .filter_map(|(i, c)| {
-            let h = canon_substep_h(c.last_h);
-            (h > 0.0 && h.to_bits() != default_bits).then_some((i as u32, h))
-        })
-        .collect();
-    let joints: Vec<(u32, f32)> = world
-        .joints
-        .iter()
-        .enumerate()
-        .filter_map(|(i, j)| {
-            if !j.alive {
-                return None;
-            }
-            let h = canon_substep_h(j.last_h);
-            (h > 0.0 && h.to_bits() != default_bits).then_some((i as u32, h))
-        })
-        .collect();
-    if active.is_empty() && sleeping.is_empty() && joints.is_empty() {
-        return Ok(());
-    }
-    let mut bytes = Vec::new();
-    let mut w = BinaryWriter::new(&mut bytes);
-    for list in [&active, &sleeping, &joints] {
-        write_len(&mut w, list.len())?;
-        for &(idx, h) in list {
-            w.u32(idx)?;
-            w.finite_f32(h)?;
-        }
-    }
-    append_section(out, SUBSTEP_H, 1, &bytes)
-}
-
-fn decode_substep_h(
-    bytes: &[u8],
-    world: &mut World2dCore<impl WorldPos2>,
-) -> Result<(), PhysicsError> {
-    let default_bits = canon_substep_h(world.prev_substep_h).to_bits();
-    let mut r = BinaryReader::new(bytes);
-    let mut total = 0usize;
-
-    let read_list =
-        |r: &mut BinaryReader<'_>, max: usize| -> Result<Vec<(u32, f32)>, PhysicsError> {
-            let n = count(r, max, 8)?;
-            let mut out = Vec::new();
-            out.try_reserve_exact(n)
-                .map_err(|_| PhysicsError::CapacityExceeded)?;
-            let mut prev: Option<u32> = None;
-            for _ in 0..n {
-                let idx = r.u32()?;
-                let h = canon_substep_h(r.finite_f32()?);
-                if prev.is_some_and(|p| idx <= p)
-                    || idx as usize >= max
-                    || h <= 0.0
-                    || h.to_bits() == default_bits
-                {
-                    return Err(PhysicsError::BinaryMalformed);
-                }
-                prev = Some(idx);
-                out.push((idx, h));
-            }
-            Ok(out)
-        };
-
-    let active = read_list(&mut r, world.contacts.len())?;
-    let sleeping = read_list(&mut r, world.sleeping_contacts.len())?;
-    let joints = read_list(&mut r, world.joints.len())?;
-    finish(&r)?;
-    total += active.len() + sleeping.len() + joints.len();
-    if total == 0 {
-        return Err(PhysicsError::BinaryMalformed);
-    }
-    for (idx, h) in active {
-        world.contacts[idx as usize].last_h = h;
-    }
-    for (idx, h) in sleeping {
-        world.sleeping_contacts[idx as usize].last_h = h;
-    }
-    for (idx, h) in joints {
-        let j = &mut world.joints[idx as usize];
-        if !j.alive {
-            return Err(PhysicsError::InvalidHandle);
-        }
-        j.last_h = h;
     }
     Ok(())
 }
@@ -478,18 +364,7 @@ fn decode_into<Pos: WorldPos2>(
     world.shape_ids = shape_ids;
     world.joint_ids = joint_ids;
     let (positions, hybrid) = restore_topology(&mut world, &mut sections, &mut budget, origin)?;
-    // V1 carries one world-wide duration by default; optional HST2 overrides per-row durations.
-    for c in world
-        .contacts
-        .iter_mut()
-        .chain(&mut world.sleeping_contacts)
-    {
-        c.last_h = world.prev_substep_h;
-    }
-    for j in &mut world.joints {
-        j.last_h = world.prev_substep_h;
-    }
-    let mut stage = 0u8; // 0 = before JCP2, 1 = after JCP2, 2 = after CUST, 3 = after HST2, 4 = after SLP2
+    let mut stage = 0u8;
     while sections.remaining() != 0 {
         let (tag, body) = any_section(&mut sections, &budget)?;
         if tag == additions::TAG && stage < 1 {
@@ -498,12 +373,9 @@ fn decode_into<Pos: WorldPos2>(
         } else if tag == CUSTOM && stage < 2 {
             decode_custom(body, &mut world, &mut budget, registry)?;
             stage = 2;
-        } else if tag == SUBSTEP_H && stage < 3 {
-            decode_substep_h(body, &mut world)?;
-            stage = 3;
-        } else if tag == SLEEP_DRIFT && stage < 4 {
+        } else if tag == SLEEP_DRIFT && stage < 3 {
             decode_sleep_drift(body, &mut world)?;
-            stage = 4;
+            stage = 3;
         } else {
             return Err(PhysicsError::BinaryMalformed);
         }
@@ -563,7 +435,9 @@ fn restore_topology(
     world.sleeping_bvh_dirty = true;
     // Rebuild sorts active slots. Preserve the submitted order of pending edits.
     let unsorted = (!world.active.is_sorted()).then(|| world.active.clone());
-    world.refresh_all_proxies();
+    if !f64_world {
+        world.refresh_all_proxies();
+    }
     world.commit_query_epoch();
     if let Some(active) = unsorted {
         world.active = active;
@@ -635,7 +509,7 @@ fn encode_all(
             .encode_binary(&mut BinaryWriter::new(&mut section), registry)?;
         append_section(&mut payload, CUSTOM, 1, &section)?;
     }
-    encode_substep_h(w, &mut payload)?;
+
     encode_sleep_drift(w, &mut payload, &mut section)?;
     encode_frame(
         out,
@@ -807,19 +681,15 @@ impl World2dF64 {
             moves: decoded.hybrid.moves,
             ..decoded.world
         };
-        for (i, p) in decoded.positions.into_iter().enumerate() {
-            let mut previous = decoded.hybrid.previous.get(i).copied().unwrap_or(p);
-            if previous == DVec2::ZERO
-                && staged
-                    .body_slots
-                    .get(i)
-                    .is_some_and(|s| s.body_type() == BodyType::Static)
-                && staged.bodies[i].prev_transform.p == staged.bodies[i].transform.p
-            {
-                previous = p;
-            }
+        for (i, (p, previous)) in decoded
+            .positions
+            .into_iter()
+            .zip(decoded.hybrid.previous)
+            .enumerate()
+        {
             staged.bodies.history_mut(i).copy_from_slice(&[p, previous]);
         }
+        staged.refresh_all_proxies();
         if staged.canonical_digest(DigestMode::ExactInternal)? != decoded.digest {
             return Err(PhysicsError::BinaryMalformed);
         }

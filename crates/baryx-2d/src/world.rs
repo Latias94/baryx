@@ -205,6 +205,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     // Geometry and descriptors change only at topology boundaries. AABB caches
     // are rebuilt on restore and never participate in a snapshot digest.
     shape_revision: Arc<()>,
+    rank_cache: digest::ShapeRanks,
     compounds: Arc<compound::Bindings>,
     shapes: Vec<ShapeRecord2d>,
     joints: storage::SharedRows<JointRecord2d>,
@@ -401,6 +402,7 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
             bodies: self.bodies.clone(),
             targets: self.targets.clone(),
             shape_revision: self.shape_revision.clone(),
+            rank_cache: Default::default(),
             compounds: self.compounds.clone(),
             shapes: self.shapes.clone(),
             joints: self.joints.clone(),
@@ -500,6 +502,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             bodies: BodyStore::default(),
             targets: Vec::new(),
             shape_revision: Arc::default(),
+            rank_cache: Default::default(),
             compounds: Arc::default(),
             shapes: Vec::new(),
             joints: Default::default(),

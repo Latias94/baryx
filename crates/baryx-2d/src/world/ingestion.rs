@@ -7,6 +7,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &mut self,
         items: &[BodyBatchItem2d<'_>],
         out: &mut Vec<BodyId>,
+        init_position: impl Fn(&mut Self, BodyId, usize),
     ) -> Result<(), PhysicsError> {
         if items.is_empty() {
             return Ok(());
@@ -72,10 +73,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if !item.enabled {
                     body.disabled = true;
                     body.awake = false;
-                    if desc.start_asleep {
-                        body.lin_vel = Vec2::ZERO;
-                        body.ang_vel = 0.;
-                    }
                 }
                 prepared.push((id, body, flags));
             }
@@ -101,7 +98,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             Arc::make_mut(&mut self.shape_revision);
         }
         let mut slots = slots.into_iter().enumerate();
-        for (item, (id, mut body, flags)) in items.iter().zip(prepared) {
+        for (ordinal, (item, (id, mut body, flags))) in items.iter().zip(prepared).enumerate() {
             for (i, slot) in slots.by_ref().take(item.shapes.len()) {
                 let mut s = core::mem::take(&mut self.shapes[base + i]);
                 s.next_body_shape = body.first_shape;
@@ -109,6 +106,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.shapes[slot as usize] = s;
             }
             self.insert_prepared_body(id, item.body, body, flags);
+            init_position(self, id, ordinal);
             if !item.shapes.is_empty() {
                 self.finish_attach(id, item.body.body_type, item.shapes.len() as u32);
             }
@@ -149,7 +147,7 @@ impl World2d {
         items: &[BodyBatchItem2d<'_>],
         out: &mut Vec<BodyId>,
     ) -> Result<(), PhysicsError> {
-        self.local_create_bodies_batch(items, out)
+        self.local_create_bodies_batch(items, out, |_, _, _| {})
     }
 }
 
@@ -195,11 +193,8 @@ impl World2dF64 {
                 enabled: item.enabled,
             });
         }
-        let start = out.len();
-        self.local_create_bodies_batch(&local, out)?;
-        for (item, &id) in items.iter().zip(&out[start..]) {
-            self.init_position(id, item.body.position);
-        }
-        Ok(())
+        self.local_create_bodies_batch(&local, out, |w, id, i| {
+            w.init_position(id, items[i].body.position)
+        })
     }
 }

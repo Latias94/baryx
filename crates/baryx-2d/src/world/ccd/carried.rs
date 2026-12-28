@@ -286,12 +286,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         st: &mut BodyState2d,
         mut impact: Impact,
         free: Vec2,
-        filter: &dyn PureParallelContactFilter,
-        hooks: Option<&dyn PhysicsHooks2d>,
+        ctx: &mut FollowContext<'_>,
     ) -> Result<(), PhysicsError> {
         let opt = &SweepOptions {
-            filter,
-            hooks,
+            filter: ctx.filter,
+            hooks: ctx.hooks,
             bullet: self
                 .body_slots
                 .get(i)
@@ -333,7 +332,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             };
             let mut hits = core::mem::take(&mut self.sweep_followups);
             hits.clear();
-            self.collect_impacts(i, path, opt, &mut hits, None);
+            let first = ctx.sensors.len();
+            self.collect_impacts(i, path, opt, &mut hits, ctx.sensors);
             hits.sort_unstable_by(|a, b| b.cmp(a));
             self.sweep_followups = hits;
             let mut best = None;
@@ -343,6 +343,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     break;
                 }
             }
+            let end = best.map_or(1., |next| elapsed + (1. - elapsed) * next.hit.fraction);
+            for pass in &mut ctx.sensors[first..] {
+                pass.segment_end = Some(end);
+            }
             let Some(next) = best else {
                 st.delta_pos += delta;
                 break;
@@ -350,7 +354,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             impact = next;
             let t = impact.hit.fraction;
             st.delta_pos += delta * t;
-            elapsed += t * (1. - elapsed);
+            elapsed = end;
             let j = self.shapes[impact.surface.index as usize].body_id.index as usize;
             let mut target = self.motion(j).0;
             if let Some((impulse, approach)) = impact.apply(
@@ -370,6 +374,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let slot = self.ensure_sweep_body(j);
                 if !impact.frozen_target {
                     clamp_pose(&mut target, elapsed);
+                    ctx.stopped.push((j, elapsed));
                 }
                 self.solver_scratch.awake_states[slot] = target;
                 self.block_sweep(j, elapsed);

@@ -200,7 +200,7 @@ fn binary_limits() {
         );
     }
     let combined = edit_section(&original, b"CNST", |section| {
-        const CONTACT_BYTES: usize = 160;
+        const CONTACT_BYTES: usize = 164;
         section[8..16].copy_from_slice(&1u64.to_le_bytes());
         section[16..24].copy_from_slice(&1u64.to_le_bytes());
         section.splice(16..16, [0; CONTACT_BYTES]);

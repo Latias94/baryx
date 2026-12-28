@@ -283,7 +283,15 @@ fn contact_write(w: &mut BinaryWriter<'_>, c: &ContactRecord2d) -> Result<(), Ph
     ] {
         w.u8(v as u8)?;
     }
-    Ok(())
+    w.finite_f32(c.last_h)
+}
+// Zero means the row has never been solved, even after the world has stepped.
+fn read_duration(r: &mut BinaryReader<'_>) -> Result<f32, PhysicsError> {
+    let h = r.finite_f32()?;
+    if h < 0. {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok(h)
 }
 fn contact_read(r: &mut BinaryReader<'_>) -> Result<ContactRecord2d, PhysicsError> {
     let retired = read_bool(r)?;
@@ -309,7 +317,7 @@ fn contact_read(r: &mut BinaryReader<'_>) -> Result<ContactRecord2d, PhysicsErro
     let sensor_is_b = read_bool(r)?;
     let enable_hit_events = read_bool(r)?;
     Ok(ContactRecord2d {
-        last_h: 0.0,
+        last_h: read_duration(r)?,
         retired,
         key,
         shape_a,
@@ -344,6 +352,7 @@ fn joint_write(w: &mut BinaryWriter<'_>, j: &JointRecord2d) -> Result<(), Physic
     w.finite_f32(j.angular_impulse)?;
     w.finite_f32(j.motor_impulse)?;
     w.finite_f32(j.limit_impulse)?;
+    w.finite_f32(j.last_h)?;
     w.u8(j.spring.is_some() as u8)?;
     if let Some(sp) = j.spring {
         w.finite_f32(sp.hertz)?;
@@ -369,6 +378,7 @@ fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
     let angular_impulse = r.finite_f32()?;
     let motor_impulse = r.finite_f32()?;
     let limit_impulse = r.finite_f32()?;
+    let last_h = read_duration(r)?;
     let spring = if read_bool(r)? {
         let sp = crate::joint::JointSpring2d {
             hertz: r.finite_f32()?,
@@ -400,7 +410,7 @@ fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
         return Err(PhysicsError::BinaryMalformed);
     }
     Ok(JointRecord2d {
-        last_h: 0.0,
+        last_h,
         alive,
         desc: JointDesc2d {
             break_force: None,
@@ -481,7 +491,7 @@ pub(super) fn decode(
 ) -> Result<(), PhysicsError> {
     let limits = budget.limits();
     let mut r = BinaryReader::new(bytes);
-    let joints = r.limited_records(BinaryLimitKind::Joints, limits.max_joints, 60)?;
+    let joints = r.limited_records(BinaryLimitKind::Joints, limits.max_joints, 64)?;
     if joints != world.joint_ids.high_water_mark() {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -493,8 +503,8 @@ pub(super) fn decode(
         world.joints.push(joint_read(&mut r)?);
     }
     let pairs = limits.max_shapes.saturating_mul(limits.max_shapes);
-    let contact_cap = pairs.min(limits.max_total_bytes / 160);
-    let contacts = count(&mut r, contact_cap, 160)?;
+    let contact_cap = pairs.min(limits.max_total_bytes / 164);
+    let contacts = count(&mut r, contact_cap, 164)?;
     world
         .contacts
         .try_reserve(contacts)
@@ -502,7 +512,7 @@ pub(super) fn decode(
     for _ in 0..contacts {
         world.contacts.push(contact_read(&mut r)?);
     }
-    let sleeping = count(&mut r, contact_cap - contacts, 160)?;
+    let sleeping = count(&mut r, contact_cap - contacts, 164)?;
     world
         .sleeping_contacts
         .try_reserve(sleeping)

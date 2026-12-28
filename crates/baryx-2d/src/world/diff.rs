@@ -411,9 +411,13 @@ fn diff_world_2d_core<Pos: WorldPos2>(
         if Pos::DOUBLE {
             let pa = a.bodies.position(i);
             let pb = b.bodies.position(i);
+            let prev_a = a.bodies.previous(i);
+            let prev_b = b.bodies.previous(i);
             if let Some(d) = first_diff!(check_bits_body, id;
                 "world_position.x" => f64_bits(pa.x), f64_bits(pb.x),
                 "world_position.y" => f64_bits(pa.y), f64_bits(pb.y),
+                "prev_world_position.x" => f64_bits(prev_a.x), f64_bits(prev_b.x),
+                "prev_world_position.y" => f64_bits(prev_a.y), f64_bits(prev_b.y),
             ) {
                 return Some(d);
             }
@@ -626,7 +630,7 @@ fn diff_world_2d_core<Pos: WorldPos2>(
         let (Some(ja), Some(jb)) = (ja, jb) else {
             continue;
         };
-        if let Some(d) = diff_joint_record_2d(ida, ja, jb, a.prev_substep_h) {
+        if let Some(d) = diff_joint_record_2d(ida, ja, jb) {
             return Some(d);
         }
     }
@@ -663,7 +667,7 @@ fn diff_world_2d_core<Pos: WorldPos2>(
                 b: pair_b,
             });
         }
-        if let Some(d) = diff_contact_record_2d(pair_a, ca, cb, a.prev_substep_h) {
+        if let Some(d) = diff_contact_record_2d(pair_a, ca, cb) {
             return Some(d);
         }
     }
@@ -874,23 +878,12 @@ fn joint_kind_tag_2d(k: JointKind2d) -> u64 {
     }
 }
 
-// A missing row duration inherits the previous substep on binary restore.
-fn effective_h(h: f32, default_h: f32) -> f32 {
-    if h > 0. { h } else { default_h }
-}
-
 fn diff_joint_record_2d(
     id: JointId,
     a: &JointRecord2d,
     b: &JointRecord2d,
-    default_h: f32,
 ) -> Option<WorldStateDiff2d> {
-    if let Some(d) = check_bits_joint(
-        id,
-        "last_h",
-        f32_bits(effective_h(a.last_h, default_h)),
-        f32_bits(effective_h(b.last_h, default_h)),
-    ) {
+    if let Some(d) = check_bits_joint(id, "last_h", f32_bits(a.last_h), f32_bits(b.last_h)) {
         return Some(d);
     }
     let (da, db) = (&a.desc, &b.desc);
@@ -1208,7 +1201,6 @@ fn diff_contact_record_2d(
     shapes: [ShapeId; 2],
     a: &ContactRecord2d,
     b: &ContactRecord2d,
-    default_h: f32,
 ) -> Option<WorldStateDiff2d> {
     for (field, x, y) in [
         ("body_a", a.body_a.raw(), b.body_a.raw()),
@@ -1227,11 +1219,7 @@ fn diff_contact_record_2d(
         }
     }
     for (field, x, y) in [
-        (
-            "last_h",
-            effective_h(a.last_h, default_h),
-            effective_h(b.last_h, default_h),
-        ),
+        ("last_h", a.last_h, b.last_h),
         ("friction", a.friction, b.friction),
         ("restitution", a.restitution, b.restitution),
         (

@@ -2,22 +2,43 @@
 
 use super::*;
 
+#[derive(Default)]
+pub(super) struct ShapeRanks(pub baryx_core::binary::ShapeOrderCache);
+impl core::fmt::Debug for ShapeRanks {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ShapeRanks")
+            .field("epoch", &self.0.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    /// Computes canonical 1-based dense attachment-order ranks for live shapes in ascending
-    /// slot order iff at least one slot-recycling inversion exists; returns an empty vector
-    /// without allocating when live shapes already follow ascending slot order.
-    pub(super) fn shape_order_ranks(&self) -> alloc::vec::Vec<u32> {
-        let mut order = alloc::vec::Vec::new();
-        let mut ranks = alloc::vec::Vec::new();
-        baryx_core::binary::compute_dense_shape_order_ranks(
+    pub(super) fn prepare_shape_order(&mut self) {
+        if self.config.enable_determinism_log
+            && self.rank_cache.0.epoch != Some(self.shape_ids.epoch())
+        {
+            self.rank_cache.0.fill(
+                self.shape_ids.epoch(),
+                self.shapes
+                    .iter()
+                    .filter(|s| s.alive)
+                    .map(|s| s.attached_at),
+            );
+        }
+    }
+    pub(super) fn shape_order_ranks(&self) -> alloc::borrow::Cow<'_, [u32]> {
+        if self.rank_cache.0.epoch == Some(self.shape_ids.epoch()) {
+            return alloc::borrow::Cow::Borrowed(&self.rank_cache.0.ranks);
+        }
+        let mut scratch = baryx_core::binary::ShapeOrderCache::default();
+        scratch.fill(
+            self.shape_ids.epoch(),
             self.shapes
                 .iter()
                 .filter(|s| s.alive)
                 .map(|s| s.attached_at),
-            &mut order,
-            &mut ranks,
         );
-        ranks
+        alloc::borrow::Cow::Owned(scratch.ranks)
     }
 
     pub(super) fn hash_pool_state(&self, h: &mut CanonicalHasher) {
@@ -133,6 +154,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 h.push_u32(slot.local_index);
                 h.push_u32(u32::from(slot.locked_axes().0));
                 h.push_u64(self.body_user_data.get(idx).copied().unwrap_or_default());
+                if Pos::DOUBLE {
+                    h.push_dvec2(self.bodies.previous(idx))?;
+                }
                 h.push_vec2(b.prev_transform.p)?;
                 h.push_rot2(b.prev_transform.q)?;
                 h.push_vec2(b.local_center)?;
@@ -229,12 +253,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
         self.hash_policies(h);
-        let default_h_bits = (if self.prev_substep_h == 0.0 {
-            0.0
-        } else {
-            self.prev_substep_h
-        })
-        .to_bits();
         for (contacts, parked) in [(&self.contacts, false), (&self.sleeping_contacts, true)] {
             let live = contacts.iter().filter(|c| !c.retired);
             let count = if self.removals.retired {
@@ -246,11 +264,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 h.push_u64(count as u64);
                 for c in live {
                     hash_contact(h, c)?;
-                    let ch = if c.last_h == 0.0 { 0.0 } else { c.last_h };
-                    if ch > 0.0 && ch.to_bits() != default_h_bits {
-                        h.push_u32(u32::from_le_bytes(*b"LH2C"));
-                        h.push_f32(ch)?;
-                    }
+                    h.push_f32(c.last_h)?;
                 }
             }
         }
@@ -295,15 +309,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     h.push_f32(m)?;
                 }
             }
-            if j.spring.is_some() || (j.desc.hertz > 0. && j.desc.kind.ranged_distance().is_some())
-            {
+            if j.desc.effective_spring(j.spring).is_some() {
                 h.push_f32(j.spring_impulse)?;
             }
-            let jh = if j.last_h == 0.0 { 0.0 } else { j.last_h };
-            if jh > 0.0 && jh.to_bits() != default_h_bits {
-                h.push_u32(u32::from_le_bytes(*b"LH2J"));
-                h.push_f32(jh)?;
-            }
+            h.push_f32(j.last_h)?;
         }
         if self.custom.has_state() {
             h.push_u32(u32::from_le_bytes(*b"CST2"));
