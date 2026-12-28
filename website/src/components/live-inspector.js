@@ -795,6 +795,9 @@ export function applyBaryxDeltaToBodies(prevFrame, nextFrame) {
   if (deltaIsF64 !== Boolean(nextFrame.is_f64)) {
     return { ok: false, error: `BARYXDLT precision (${deltaIsF64}) mismatches frame is_f64 (${Boolean(nextFrame.is_f64)})` };
   }
+  if (prevFrame.is_f64 !== undefined && Boolean(prevFrame.is_f64) !== deltaIsF64) {
+    return { ok: false, error: `BARYXDLT precision (${deltaIsF64}) mismatches previous frame is_f64 (${Boolean(prevFrame.is_f64)})` };
+  }
   const prevTickRaw = prevFrame.tick_exact ?? prevFrame.tick;
   const nextTickRaw = nextFrame.tick_exact ?? nextFrame.tick;
   if (prevTickRaw === undefined || nextTickRaw === undefined) {
@@ -842,11 +845,14 @@ export function applyBaryxDeltaToBodies(prevFrame, nextFrame) {
   for (const u of d.bodies) {
     let body = byId.get(u.id_exact);
     if (!body) {
-      // A relative delta without a known prior body baseline cannot be materialized safely.
-      if (u.position?.relative || nextBodies.length >= MAX_LIVE_BODIES) continue;
-      const pos = u.position
-        ? [u.position.value[0] - nextOrigin[0], u.position.value[1] - nextOrigin[1], u.position.value[2] - nextOrigin[2]]
-        : [0, 0, 0];
+      // An unknown body can only be materialized when the delta carries an explicit Absolute position;
+      // missing or Relative positions lack a valid baseline (e.g. truncated past MAX_LIVE_BODIES).
+      if (!u.position || u.position.relative || nextBodies.length >= MAX_LIVE_BODIES) continue;
+      const pos = [
+        u.position.value[0] - nextOrigin[0],
+        u.position.value[1] - nextOrigin[1],
+        u.position.value[2] - nextOrigin[2],
+      ];
       body = {
         id: u.id,
         id_exact: u.id_exact,

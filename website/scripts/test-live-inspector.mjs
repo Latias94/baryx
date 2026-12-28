@@ -321,19 +321,41 @@ const BIG_TICK = (1n << 54n) + 7n;
   assert.deepEqual(applied.bodies[0].vel, [2, 0, 0]);
   assert.equal(applied.bodies[0].awake, false);
 
-  // Delta before first keyframe, tick continuity gaps, target_tick mismatch, and worldKind/is_f64 mismatch must all fail.
+  // Delta before first keyframe, tick continuity gaps, target_tick mismatch, and prev/next worldKind/is_f64 mismatch must all fail.
   assert.equal(applyBaryxDeltaToBodies(null, { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
   assert.equal(applyBaryxDeltaToBodies({ ...prevFrame, tick: 9, tick_exact: '9' }, { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
   assert.equal(applyBaryxDeltaToBodies(prevFrame, { dim: 3, is_f64: false, tick: 12, tick_exact: '12', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
   assert.equal(applyBaryxDeltaToBodies(prevFrame, { dim: 3, is_f64: true, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
+  assert.equal(applyBaryxDeltaToBodies({ ...prevFrame, is_f64: true }, { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
 
-  // Unknown body receiving a Relative delta must be skipped instead of materialized at delta - origin.
+  // Unknown body receiving a Relative delta or velocity-only delta (no position) must be skipped instead of materialized at origin.
   const appliedUnknown = applyBaryxDeltaToBodies(
     { ...prevFrame, bodies: [prevFrame.bodies[1]] },
     { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [100, 0, 0], delta: deltaBytes },
   );
   assert.equal(appliedUnknown.ok, true);
   assert.equal(appliedUnknown.bodies.length, 0, 'unknown body with relative delta must not materialize');
+
+  const velOnlyPayload = new Writer();
+  velOnlyPayload.u64(99n);
+  velOnlyPayload.u8(1 << 3); // velocity only, no position
+  writeSignedVarint(velOnlyPayload, 16n);
+  writeSignedVarint(velOnlyPayload, 0n);
+  writeSignedVarint(velOnlyPayload, 0n);
+  const velOnlyBodyBytes = velOnlyPayload.finish();
+  const vw = new Writer();
+  vw.bytes(new TextEncoder().encode('BARYXDLT'));
+  vw.u8(1); vw.u8(0); vw.u8(0); vw.u8(0);
+  vw.u8(2); vw.u8(4); vw.u8(4); vw.u8(0); vw.u32(0);
+  vw.u64(10n); vw.u64(11n); vw.u64(1n); vw.u64(0n); vw.u64(BigInt(velOnlyBodyBytes.byteLength));
+  vw.bytes(new Uint8Array(32));
+  vw.bytes(velOnlyBodyBytes);
+  const appliedVelOnly = applyBaryxDeltaToBodies(
+    prevFrame,
+    { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: vw.finish() },
+  );
+  assert.equal(appliedVelOnly.ok, true);
+  assert.equal(appliedVelOnly.bodies.length, 2, 'unknown body with velocity-only delta must not materialize at origin');
 }
 
 // 5. Shared DEBUG_FLAGS bitmask contract: Contacts uses bit 1 (not BVH bit 4)
