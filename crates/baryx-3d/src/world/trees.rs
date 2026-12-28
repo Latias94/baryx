@@ -210,6 +210,8 @@ pub(super) struct Trees<P> {
     shape_owners: Vec<BodyId>,
     entries: Vec<Entry<P>>,
     link_bvh: Arc<Bvh4Tree3d>,
+    // Topology edits publish immediately. Substeps coalesce pose edits until finish_tick.
+    links_dirty: bool,
     // Retain superseded publications until the last ring reader releases them.
     link_buffers: Vec<Arc<Bvh4Tree3d>>,
     link_leaves: Vec<Bvh4Leaf3d>,
@@ -297,6 +299,7 @@ impl<P: WorldPos3> Trees<P> {
         Ok(())
     }
     pub(super) fn rebuild_links(&mut self) -> Res {
+        self.links_dirty = true;
         self.link_leaves.clear();
         self.link_indices.resize(self.shape_owners.len(), (0, 0));
         for (i, e) in self.entries.iter().enumerate() {
@@ -324,7 +327,9 @@ impl<P: WorldPos3> Trees<P> {
                 .push(::core::mem::replace(&mut self.link_bvh, next));
         }
         Arc::make_mut(&mut self.link_bvh)
-            .try_rebuild_sah_with_scratch(&self.link_leaves, &mut self.link_build)
+            .try_rebuild_sah_with_scratch(&self.link_leaves, &mut self.link_build)?;
+        self.links_dirty = false;
+        Ok(())
     }
 
     pub(super) fn link_solids(
@@ -575,6 +580,7 @@ impl<P: WorldPos3> Trees<P> {
             d.entries[i].clone_from(b);
         }
         d.cache.clone_from(&self.cache);
+        d.links_dirty = self.links_dirty;
         d.link_indices.clone_from(&self.link_indices);
         d.link_leaves.clone_from(&self.link_leaves);
         if !Arc::ptr_eq(&d.link_bvh, &self.link_bvh) {

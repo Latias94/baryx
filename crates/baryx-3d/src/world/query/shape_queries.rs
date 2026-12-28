@@ -1112,72 +1112,27 @@ fn visit_bvh4_closest_point<F>(
 ) where
     F: FnMut(&Bvh4Leaf3d, &mut f32),
 {
-    let nodes = tree.nodes();
-    if nodes.is_empty() || !tree.root_filter().matches(filter) {
-        return;
-    }
-    let leaves = tree.leaves();
-    let max_d2 = |r: f32| {
-        let up = f64::from(r).next_up();
-        up * up
+    let point = origin.sub_to_f32(DVec3::ZERO);
+    // Bound point rounding by the L1 residual. Allow for subtraction, squaring
+    // and summation in the visitor, then refine against the original f64 point.
+    let residual = abs_f64(origin.x - f64::from(point.x))
+        + abs_f64(origin.y - f64::from(point.y))
+        + abs_f64(origin.z - f64::from(point.z));
+    let squared_limit = |r: f32| {
+        let padded = (f64::from(r) + residual) * (1. + 8. * f64::from(f32::EPSILON));
+        narrow_up_f32(padded * padded)
     };
-    if aabb_dist_sq_f64(origin, tree.root_bounds()) > max_d2(*limit) {
-        return;
-    }
-    let mut stack = [(0usize, 0.0_f64); 128];
-    let mut sp = 1usize;
-    stack[0] = (0, 0.0);
-
-    while sp > 0 {
-        sp -= 1;
-        let (node_idx, node_d2) = stack[sp];
-        let mut cur_max_d2 = max_d2(*limit);
-        if node_d2 > cur_max_d2 {
-            continue;
-        }
-        let node = &nodes[node_idx];
-        let mut cands = [(0u32, 0.0_f64); 4];
-        let mut count = 0usize;
-        for slot in 0..4 {
-            let cid = node.child_id[slot];
-            if cid == EMPTY_SLOT || (node.memberships[slot] & filter.filters) == 0 {
-                continue;
-            }
-            let aabb = Aabb3::new(
-                Vec3::new(node.min_x[slot], node.min_y[slot], node.min_z[slot]),
-                Vec3::new(node.max_x[slot], node.max_y[slot], node.max_z[slot]),
-            );
-            let d2 = aabb_dist_sq_f64(origin, aabb);
-            if d2 <= cur_max_d2 {
-                cands[count] = (cid, d2);
-                count += 1;
+    tree.visit_closest_point(point, squared_limit(*limit), filter, |leaf, _, current| {
+        let radius = f64::from(*limit).next_up();
+        if aabb_dist_sq_f64(origin, leaf.bounds) <= radius * radius {
+            visit_leaf(leaf, limit);
+            let bound = squared_limit(*limit);
+            if bound < current {
+                return VisitControl::Clip(bound);
             }
         }
-        for i in 1..count {
-            let item = cands[i];
-            let mut j = i;
-            while j > 0 && cands[j - 1].1 > item.1 {
-                cands[j] = cands[j - 1];
-                j -= 1;
-            }
-            cands[j] = item;
-        }
-        for &(cid, d2) in &cands[..count] {
-            if (cid & IS_LEAF_BIT) != 0 && d2 <= cur_max_d2 {
-                let leaf = &leaves[(cid & CHILD_INDEX_MASK) as usize];
-                if leaf.filter.matches(filter) {
-                    visit_leaf(leaf, limit);
-                    cur_max_d2 = max_d2(*limit);
-                }
-            }
-        }
-        for &(cid, d2) in cands[..count].iter().rev() {
-            if (cid & IS_LEAF_BIT) == 0 && d2 <= cur_max_d2 && sp < stack.len() {
-                stack[sp] = ((cid & CHILD_INDEX_MASK) as usize, d2);
-                sp += 1;
-            }
-        }
-    }
+        VisitControl::Continue
+    });
 }
 
 // Minkowski slab interval. Expanding the box in f32 first can lose an

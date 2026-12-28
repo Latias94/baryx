@@ -175,14 +175,16 @@ impl<P: WorldPos3> Context<'_, P> {
         let sims = &awake.sims;
         #[cfg(feature = "articulation")]
         let rigid = trees::RigidBodies {
-            config: cfg,
-            ids: &s.ids,
-            slots: &s.slots,
-            shapes: &s.shapes,
-            sims,
-            sleeping: &sleeping,
-            cold: &s.cold,
-            chunks: &s.chunks,
+            storage: BodyStorageView {
+                config: cfg,
+                ids: &s.ids,
+                slots: &s.slots,
+                shapes: &s.shapes,
+                sims,
+                directory: &sleeping,
+                cold: &s.cold,
+                chunks: &s.chunks,
+            },
             materials: &s.materials,
         };
         let runs = &pack.runs;

@@ -338,6 +338,7 @@ impl<P: WorldPos3> World3dCore<P> {
         hooks.is_some()
             || self.combiners.friction.is_some()
             || self.combiners.restitution.is_some()
+            || (self.s.config.enable_determinism_log && !self.s.custom.is_empty())
             || self.s.custom.requires_step_journal()
             || self.reserved_step_can_fail_late()
             || self
@@ -415,16 +416,20 @@ impl<P: WorldPos3> World3dCore<P> {
         self.refresh_passage()?;
         self.s.pending.finish(&mut self.events);
         self.s.sensors.publish_passes(&mut self.events);
+        // Hash the prospective publication before advancing any public clocks or moves.
+        let next_tick = self.s.tick.wrapping_add(1);
+        let final_digest = if self.s.config.enable_determinism_log {
+            Some(self.final_stage_digest(next_tick)?)
+        } else {
+            None
+        };
         self.epoch = self.epoch.wrapping_add(1);
-        self.s.tick = self.s.tick.wrapping_add(1);
+        self.s.tick = next_tick;
         self.epoch_kind = QueryEpoch3d::Committed;
         self.finish_moves();
-        if self.s.config.enable_determinism_log {
-            self.log.record(
-                self.s.tick,
-                DeterminismStage::PostSleepAndEvents,
-                self.final_stage_digest()?,
-            );
+        if let Some(digest) = final_digest {
+            self.log
+                .record(next_tick, DeterminismStage::PostSleepAndEvents, digest);
         }
         if let Some(h) = hooks {
             self.broad.hook_cache.publish_solved(h);
@@ -518,4 +523,68 @@ fn reserved_free_flight_skips_journal_and_replays() {
     w.restore_snapshot(&snap).unwrap();
     w.step(dt).unwrap();
     assert_eq!(expected, w.state_digest(DigestMode::ExactInternal).unwrap());
+}
+
+#[test]
+fn late_custom_digest_failure_restores_publication_and_motion() {
+    #[derive(Clone)]
+    struct RejectDigest([BodyId; 1]);
+    impl UserConstraint for RejectDigest {
+        fn bodies(&self) -> &[BodyId] {
+            &self.0
+        }
+    }
+    impl UserConstraint3d for RejectDigest {
+        fn quarantine_on_solver_error(&self) -> bool {
+            true
+        }
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+            (Vec3::ZERO, Vec3::ZERO)
+        }
+        fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Res {
+            Err(BAD)
+        }
+    }
+    let mut w = World3d::try_with_config(
+        Vec3::Y,
+        SolverConfig {
+            enable_determinism_log: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let sensor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    for id in [body, sensor] {
+        let mut shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()));
+        shape.is_sensor = id == sensor;
+        w.attach_shape(id, shape).unwrap();
+    }
+    let dt = 1. / 60.;
+    w.step(dt).unwrap();
+    w.register_user_constraint(RejectDigest([body])).unwrap();
+    let clocks = (w.s.tick, w.epoch, w.epoch_kind);
+    let pose = w.body_transform(body);
+    let velocity = w.body_velocity(body);
+    let moves = w.moves.clone();
+    let events = w.events.clone();
+    let log = w.log.clone();
+    assert!(!events.sensors.is_empty() && !log.entries().is_empty());
+    for pull in [false, true] {
+        let result = if pull {
+            w.begin_step(dt).unwrap().finish_step()
+        } else {
+            w.step(dt)
+        };
+        assert_eq!(result, Err(BAD));
+        assert_eq!((w.s.tick, w.epoch, w.epoch_kind), clocks);
+        assert_eq!(w.body_transform(body), pose);
+        assert_eq!(w.body_velocity(body), velocity);
+        assert_eq!(w.moves, moves);
+        assert_eq!(w.events.contacts, events.contacts);
+        assert_eq!(w.events.sensors, events.sensors);
+        assert_eq!(w.events.quarantined, events.quarantined);
+        assert_eq!(w.events.broken_joints, events.broken_joints);
+        assert_eq!(w.log.entries(), log.entries());
+    }
 }

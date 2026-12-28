@@ -536,8 +536,6 @@ pub(in crate::world) fn dir_unit(dir: Vec3) -> Vec3 {
         Vec3::new(dir.x / m, dir.y / m, dir.z / m).normalize_or_zero()
     }
 }
-const BVH_RAY_STACK_CAP: usize = 128;
-const BVH_RAY_SLAB_PAD: f32 = 8.0 * f32::EPSILON;
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::world) fn visit_bvh4_ray_f64<F>(
@@ -552,338 +550,62 @@ pub(in crate::world) fn visit_bvh4_ray_f64<F>(
 ) where
     F: FnMut(&Bvh4Leaf3d, f64, &mut f64, &mut bool),
 {
-    if *stopped || tree.nodes().is_empty() || !tree.root_filter().matches(filter) {
+    if *stopped {
         return;
     }
-    let orig_lo = [
+    let lo = Vec3::new(
         narrow_down_f32(origin.x),
         narrow_down_f32(origin.y),
         narrow_down_f32(origin.z),
-    ];
-    let orig_hi = [
+    );
+    let hi = Vec3::new(
         narrow_up_f32(origin.x),
         narrow_up_f32(origin.y),
         narrow_up_f32(origin.z),
-    ];
-    let rb = tree.root_bounds();
-    let rb_min = [rb.min.x, rb.min.y, rb.min.z];
-    let rb_max = [rb.max.x, rb.max.y, rb.max.z];
-    let d_arr = [dir.x, dir.y, dir.z];
-
-    let can_use_simd = *limit_f64 <= 1.0e30
-        && orig_lo.iter().all(|v| v.is_finite())
-        && orig_hi.iter().all(|v| v.is_finite())
-        && (0..3).all(|k| {
-            let dk = d_arr[k];
-            if dk == 0.0 {
-                true
-            } else {
-                let ad = abs_f32(dk);
-                if ad <= 1.0e-16 || ad > 1.0 / f32::MIN_POSITIVE {
-                    return false;
-                }
-                let inv = 1.0 / dk;
-                let span = max_f32(
-                    abs_f32(rb_min[k] - orig_hi[k]),
-                    abs_f32(rb_max[k] - orig_lo[k]),
-                );
-                inv.is_finite() && span.is_finite() && span * abs_f32(inv) < 1.0e34
-            }
-        });
-
-    if can_use_simd {
-        dispatch_simd4(
-            mode,
-            RaySlabF64Simd {
-                tree,
-                orig_lo,
-                orig_hi,
-                dir: d_arr,
-                filter,
-                limit_f64,
-                stopped,
-                visit_leaf: &mut visit_leaf,
+    );
+    let max_t = narrow_up_f32(*limit_f64);
+    let mut refine = |leaf: &Bvh4Leaf3d, entry: f32, current: f32| {
+        if !*stopped {
+            visit_leaf(leaf, f64::from(entry), limit_f64, stopped);
+        }
+        let bound = narrow_up_f32(*limit_f64);
+        if *stopped {
+            VisitControl::Stop
+        } else if bound < current {
+            VisitControl::Clip(bound)
+        } else {
+            VisitControl::Continue
+        }
+    };
+    if lo == hi {
+        tree.visit_ray(
+            Ray3d {
+                origin: lo,
+                dir,
+                max_t,
             },
+            filter,
+            mode,
+            refine,
         );
     } else {
-        visit_bvh4_ray_f64_exact(
-            tree,
-            origin,
+        // A rounded origin can miss a grazing slab. Sweep the enclosing interval
+        // through the same ordered visitor and keep the exact f64 clip at the leaf.
+        tree.cast_aabb_sweep(
+            Aabb3::new(lo, hi),
             dir,
+            max_t,
             filter,
-            limit_f64,
-            stopped,
-            &mut visit_leaf,
+            mode,
+            |leaf, entry, current| match refine(leaf, entry, current) {
+                VisitControl::Continue => None,
+                VisitControl::Clip(t) => Some(t),
+                VisitControl::Stop => Some(0.),
+            },
         );
     }
 }
 
-struct RaySlabF64Simd<'a, F> {
-    tree: &'a Bvh4Tree3d,
-    orig_lo: [f32; 3],
-    orig_hi: [f32; 3],
-    dir: [f32; 3],
-    filter: CollisionFilter,
-    limit_f64: &'a mut f64,
-    stopped: &'a mut bool,
-    visit_leaf: &'a mut F,
-}
-
-#[derive(Clone, Copy)]
-struct SimdIntervalAxis<S: Simd4> {
-    parallel: bool,
-    positive: bool,
-    o_lo: S::F32s,
-    o_hi: S::F32s,
-    inv: S::F32s,
-}
-
-impl<S: Simd4> SimdIntervalAxis<S> {
-    #[inline(always)]
-    fn new(s: S, lo: f32, hi: f32, d: f32) -> Self {
-        let parallel = d == 0.0;
-        let inv = if parallel { 0.0 } else { 1.0 / d };
-        Self {
-            parallel,
-            positive: d > 0.0,
-            o_lo: s.splat_f32(lo),
-            o_hi: s.splat_f32(hi),
-            inv: s.splat_f32(inv),
-        }
-    }
-
-    #[inline(always)]
-    fn slab(
-        self,
-        s: S,
-        bmin: S::F32s,
-        bmax: S::F32s,
-        t_enter: S::F32s,
-        t_exit: S::F32s,
-        pad: S::F32s,
-    ) -> (S::F32s, S::F32s, S::Mask) {
-        if self.parallel {
-            let inside = s.mask_and(s.cmp_le(bmin, self.o_hi), s.cmp_le(self.o_lo, bmax));
-            return (t_enter, t_exit, inside);
-        }
-        let valid = s.cmp_le(bmin, bmax);
-        let (t0, t1) = if self.positive {
-            (
-                s.mul(s.sub(bmin, self.o_hi), self.inv),
-                s.mul(s.sub(bmax, self.o_lo), self.inv),
-            )
-        } else {
-            (
-                s.mul(s.sub(bmax, self.o_lo), self.inv),
-                s.mul(s.sub(bmin, self.o_hi), self.inv),
-            )
-        };
-        let tmin = s.sub(t0, s.mul(s.abs(t0), pad));
-        let tmax = s.add(t1, s.mul(s.abs(t1), pad));
-        (s.max(t_enter, tmin), s.min(t_exit, tmax), valid)
-    }
-}
-
-#[inline(always)]
-fn limit_to_f32_padded(limit: f64) -> f32 {
-    let f = narrow_up_f32(limit);
-    f + f * BVH_RAY_SLAB_PAD
-}
-
-impl<F> Simd4Dispatch for RaySlabF64Simd<'_, F>
-where
-    F: FnMut(&Bvh4Leaf3d, f64, &mut f64, &mut bool),
-{
-    type Output = ();
-
-    #[inline(always)]
-    fn call<S: Simd4>(self, s: S) {
-        let nodes = self.tree.nodes();
-        let leaves = self.tree.leaves();
-        let ax = SimdIntervalAxis::new(s, self.orig_lo[0], self.orig_hi[0], self.dir[0]);
-        let ay = SimdIntervalAxis::new(s, self.orig_lo[1], self.orig_hi[1], self.dir[1]);
-        let az = SimdIntervalAxis::new(s, self.orig_lo[2], self.orig_hi[2], self.dir[2]);
-        let zero_f = s.splat_f32(0.0);
-        let pad = s.splat_f32(BVH_RAY_SLAB_PAD);
-        let zero_u = s.splat_u32(0);
-        let q_filters = s.splat_u32(self.filter.filters);
-
-        let mut stack = [(0usize, 0.0_f32); BVH_RAY_STACK_CAP];
-        let mut sp = 1usize;
-        stack[0] = (0, 0.0);
-
-        while sp > 0 && !*self.stopped {
-            sp -= 1;
-            let (node_idx, node_t) = stack[sp];
-            let mut cur_limit_f32 = limit_to_f32_padded(*self.limit_f64);
-            if node_t > cur_limit_f32 {
-                continue;
-            }
-            let node = &nodes[node_idx];
-            let v_limit = s.splat_f32(cur_limit_f32);
-            let (t_enter, t_exit, vx) = ax.slab(
-                s,
-                s.load_f32s(&node.min_x),
-                s.load_f32s(&node.max_x),
-                zero_f,
-                v_limit,
-                pad,
-            );
-            let (t_enter, t_exit, vy) = ay.slab(
-                s,
-                s.load_f32s(&node.min_y),
-                s.load_f32s(&node.max_y),
-                t_enter,
-                t_exit,
-                pad,
-            );
-            let (t_enter, t_exit, vz) = az.slab(
-                s,
-                s.load_f32s(&node.min_z),
-                s.load_f32s(&node.max_z),
-                t_enter,
-                t_exit,
-                pad,
-            );
-
-            let mem = s.load_u32s(&node.memberships);
-            let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, q_filters), zero_u));
-            let hit = s.mask_and(
-                s.mask_and(s.mask_and(vx, vy), vz),
-                s.mask_and(s.cmp_le(t_enter, t_exit), mem_ok),
-            );
-            let mut mask = s.bitmask(hit);
-            if mask == 0 {
-                continue;
-            }
-            let mut entries = [0.0_f32; 4];
-            s.store_f32s(t_enter, &mut entries);
-
-            let mut hits = [(0u32, 0.0_f32); 4];
-            let mut count = 0usize;
-            while mask != 0 {
-                let slot = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let cid = node.child_id[slot];
-                if cid == EMPTY_SLOT {
-                    continue;
-                }
-                let t = entries[slot];
-                if t <= cur_limit_f32 {
-                    hits[count] = (cid, t);
-                    count += 1;
-                }
-            }
-            // Insertion sort nearest-first so closer leaves tighten the limit before deeper subtrees.
-            for i in 1..count {
-                let item = hits[i];
-                let mut j = i;
-                while j > 0 && hits[j - 1].1 > item.1 {
-                    hits[j] = hits[j - 1];
-                    j -= 1;
-                }
-                hits[j] = item;
-            }
-            // Evaluate leaves first (nearest-first) to tighten limit immediately.
-            for &(cid, t) in &hits[..count] {
-                if (cid & IS_LEAF_BIT) != 0 {
-                    if *self.stopped {
-                        return;
-                    }
-                    if t > cur_limit_f32 {
-                        continue;
-                    }
-                    let leaf = &leaves[(cid & CHILD_INDEX_MASK) as usize];
-                    if leaf.filter.matches(self.filter) {
-                        (self.visit_leaf)(leaf, f64::from(t), self.limit_f64, self.stopped);
-                        cur_limit_f32 = limit_to_f32_padded(*self.limit_f64);
-                    }
-                }
-            }
-            // Push surviving internal children farthest-first so nearest pops next.
-            for &(cid, t) in hits[..count].iter().rev() {
-                if (cid & IS_LEAF_BIT) == 0 && t <= cur_limit_f32 && sp < stack.len() {
-                    stack[sp] = ((cid & CHILD_INDEX_MASK) as usize, t);
-                    sp += 1;
-                }
-            }
-        }
-    }
-}
-
-fn visit_bvh4_ray_f64_exact<F>(
-    tree: &Bvh4Tree3d,
-    origin: DVec3,
-    dir: Vec3,
-    filter: CollisionFilter,
-    limit_f64: &mut f64,
-    stopped: &mut bool,
-    visit_leaf: &mut F,
-) where
-    F: FnMut(&Bvh4Leaf3d, f64, &mut f64, &mut bool),
-{
-    let nodes = tree.nodes();
-    let leaves = tree.leaves();
-    let mut stack = [(0usize, 0.0_f64); BVH_RAY_STACK_CAP];
-    let mut sp = 1usize;
-    stack[0] = (0, 0.0);
-
-    while sp > 0 && !*stopped {
-        sp -= 1;
-        let (node_idx, node_t) = stack[sp];
-        if node_t > *limit_f64 {
-            continue;
-        }
-        let node = &nodes[node_idx];
-        let mut hits = [(0u32, 0.0_f64); 4];
-        let mut count = 0usize;
-        for slot in 0..4 {
-            let cid = node.child_id[slot];
-            if cid == EMPTY_SLOT || (node.memberships[slot] & filter.filters) == 0 {
-                continue;
-            }
-            let aabb = Aabb3::new(
-                Vec3::new(node.min_x[slot], node.min_y[slot], node.min_z[slot]),
-                Vec3::new(node.max_x[slot], node.max_y[slot], node.max_z[slot]),
-            );
-            if let Some((enter, _, _, _, _)) =
-                slab_interval(origin, dir, *limit_f64, DVec3::ZERO, aabb)
-            {
-                hits[count] = (cid, enter);
-                count += 1;
-            }
-        }
-        for i in 1..count {
-            let item = hits[i];
-            let mut j = i;
-            while j > 0 && hits[j - 1].1 > item.1 {
-                hits[j] = hits[j - 1];
-                j -= 1;
-            }
-            hits[j] = item;
-        }
-        for &(cid, t) in &hits[..count] {
-            if (cid & IS_LEAF_BIT) != 0 {
-                if *stopped {
-                    return;
-                }
-                if t > *limit_f64 {
-                    continue;
-                }
-                let leaf = &leaves[(cid & CHILD_INDEX_MASK) as usize];
-                if leaf.filter.matches(filter) {
-                    visit_leaf(leaf, t, limit_f64, stopped);
-                }
-            }
-        }
-        for &(cid, t) in hits[..count].iter().rev() {
-            if (cid & IS_LEAF_BIT) == 0 && t <= *limit_f64 && sp < stack.len() {
-                stack[sp] = ((cid & CHILD_INDEX_MASK) as usize, t);
-                sp += 1;
-            }
-        }
-    }
-}
 pub(in crate::world) fn instance<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> DVec3 {
     b.position
         .to_dvec3()
@@ -1066,6 +788,61 @@ mod ray_bvh_tests {
         assert!(
             leaves_visited > 0 && leaves_visited < 64,
             "expected O(log N) BVH leaf visits on 10k grid at 100km, got {leaves_visited}"
+        );
+    }
+}
+
+#[test]
+fn rounded_query_origin_keeps_grazing_hits_and_stops_collector() {
+    let mut w = World3d::new();
+    // The exact gap is 4 mm, but rounding to the nearest f32 yields 7.8125 mm.
+    // Identical unpadded leaves exercise the inclusive clip and early termination.
+    let leaves = (0..2)
+        .map(|leaf_id| Bvh4Leaf3d {
+            bounds: Aabb3::new(
+                Vec3::new(99_999.5, 0.5, -0.5),
+                Vec3::new(100_000.5, 1.5, 0.5),
+            ),
+            leaf_id,
+            filter: CollisionFilter::ALL,
+            tie_key: u64::from(leaf_id),
+        })
+        .collect();
+    w.mount_static_chunk(StaticChunkBvh4_3d::prepare(DVec3::ZERO, leaves))
+        .unwrap();
+    w.sync_queries().unwrap();
+    let x = 100_000.504;
+    let mut count = 0;
+    w.cast_ray_f64_with_control(
+        DVec3::new(x, 0., 0.),
+        Vec3::new(-0.003, 1., 0.),
+        1.5,
+        QueryFilter3d::ALL,
+        |_| {
+            count += 1;
+            CastControl3d::Stop
+        },
+    )
+    .unwrap();
+    assert_eq!(count, 1);
+    #[cfg(feature = "f64-world")]
+    {
+        let mut precise = World3dF64::new();
+        let id = precise
+            .create_body(BodyDesc3d::static_at(DVec3::new(100_000., 1., 0.)))
+            .unwrap();
+        precise
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        precise.sync_queries().unwrap();
+        assert!(
+            precise
+                .project_point(DVec3::new(x, 1., 0.), 0.005, QueryFilter3d::ALL)
+                .unwrap()
+                .is_some()
         );
     }
 }

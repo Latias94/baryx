@@ -472,6 +472,100 @@ impl<P: WorldPos3> World3dCore<P> {
         let max_steps = ::core::sync::atomic::AtomicU32::new(cfg.substeps);
         let uniform_steps = ::core::sync::atomic::AtomicBool::new(true);
         let expected_steps = cfg.substeps + cfg.extra_substeps;
+        // Each worker owns its outputs and reduces only the scheduling hints.
+        let prepare_body = |i: usize,
+                            v: &mut BodyState3d,
+                            body_out: &mut SlimBody<P>,
+                            budget_out: &mut Budget,
+                            sample: &mut bool| {
+            let b = &sims[i];
+            let slot = awake_slots[i].1;
+            let bits = slot.locked_axes().0;
+            let kinematic = slot.body_type() == BodyType::Kinematic;
+            let (x, y) = if kinematic {
+                kinematics[i]
+            } else {
+                uniform_budget.unwrap_or_else(|| {
+                    islands
+                        .island_of(b.id.index)
+                        .and_then(|id| islands.state(id))
+                        .map_or(
+                            (cfg.extra_substeps, cfg.extra_solver_iterations),
+                            |(_, _, x, y)| (x, y),
+                        )
+                })
+            };
+            let steps = x + cfg.substeps;
+            let encoded = if kinematic {
+                slot.local_index + 1
+            } else {
+                encode_dynamic_state(slot.local_index)
+            };
+            let rotating = b.rotating_inertia(bits);
+            let inv_mass = mask(Vec3::splat(b.inv_mass), bits);
+            let (local_inv_i, inv_i) = if rotating && bits & 56 == 0 {
+                let local = b.inertia.inverse_or_zero();
+                (
+                    local,
+                    SymMat3::rotate_sym(Mat3::from_quat(b.rotation), local),
+                )
+            } else {
+                (SymMat3::ZERO, b.world_inv_i(bits, b.rotation))
+            };
+            let iso_i = isotropic(inv_i);
+            *body_out = SlimBody {
+                com: b.com(),
+                inv_mass,
+                inv_i,
+                rotation: b.rotation,
+                encoded_state: encoded,
+                iso_inv_i: if iso_i { inv_i.xx } else { -1.0 },
+                isotropic: iso_i && inv_mass.x == inv_mass.y && inv_mass.y == inv_mass.z,
+                is_static: encoded == STATIC_DUMMY_ENCODED
+                    && inv_mass == Vec3::ZERO
+                    && inv_i == SymMat3::ZERO,
+            };
+            let h = dt / steps as f32;
+            let angular = inv_i.mul_vec3(b.torque);
+            *budget_out = Budget {
+                h,
+                steps,
+                iters: y + 1,
+                linear: gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
+                    + product(b.force, inv_mass),
+                angular,
+                inv_i,
+                local_inv_i,
+                inertia: b.inertia,
+                torque: b.torque,
+                rotation: b.rotation,
+                inv_mass: b.inv_mass,
+                linear_damping: b.linear_damping,
+                angular_damping: b.angular_damping,
+                rot_epoch: 0,
+                bits,
+                motion: b.motion,
+                kinematic,
+                bullet: slot.flags() & body_flags::IS_BULLET != 0,
+                rotating,
+            };
+            if let Some((p, q)) = b.target
+                && kinematic
+            {
+                (v.lin_vel, v.ang_vel) = target_velocity(b, p, q, dt);
+            }
+            if !*sample && steps > 1 && bits & 56 != 56 {
+                let angle = (v.ang_vel.length() + angular.length() * dt) * dt;
+                if angle >= ::core::f32::consts::FRAC_PI_2
+                    || b.head.is_some_and(|id| {
+                        let sh = shapes.get(id.index as usize).expect("live proxy");
+                        sample_rotation(sh, b.center, angle, cfg)
+                    })
+                {
+                    *sample = true;
+                }
+            }
+        };
         if awake_len >= cfg.min_parallel_color_constraints.max(256) && scheduler.worker_count() > 1
         {
             for_each_dense_indexed(
@@ -489,98 +583,10 @@ impl<P: WorldPos3> World3dCore<P> {
                         states.iter_mut().zip(bodies).zip(budgets).enumerate()
                     {
                         let i = base + j;
-                        let b = &sims[i];
-                        let slot = awake_slots[i].1;
-                        let bits = slot.locked_axes().0;
-                        let kinematic = slot.body_type() == BodyType::Kinematic;
-                        let (x, y) = if kinematic {
-                            kinematics[i]
-                        } else {
-                            uniform_budget.unwrap_or_else(|| {
-                                islands
-                                    .island_of(b.id.index)
-                                    .and_then(|id| islands.state(id))
-                                    .map_or(
-                                        (cfg.extra_substeps, cfg.extra_solver_iterations),
-                                        |(_, _, x, y)| (x, y),
-                                    )
-                            })
-                        };
-                        let steps = x + cfg.substeps;
-                        local_max = local_max.max(steps);
-                        local_uniform &= steps == expected_steps;
-                        let encoded = if kinematic {
-                            slot.local_index + 1
-                        } else {
-                            encode_dynamic_state(slot.local_index)
-                        };
-                        let rotating = b.rotating_inertia(bits);
-                        local_rot |= rotating;
-                        let inv_mass = mask(Vec3::splat(b.inv_mass), bits);
-                        let (local_inv_i, inv_i) = if rotating && bits & 56 == 0 {
-                            let local = b.inertia.inverse_or_zero();
-                            (
-                                local,
-                                SymMat3::rotate_sym(Mat3::from_quat(b.rotation), local),
-                            )
-                        } else {
-                            (SymMat3::ZERO, b.world_inv_i(bits, b.rotation))
-                        };
-                        let iso_i = isotropic(inv_i);
-                        *body_out = SlimBody {
-                            com: b.com(),
-                            inv_mass,
-                            inv_i,
-                            rotation: b.rotation,
-                            encoded_state: encoded,
-                            iso_inv_i: if iso_i { inv_i.xx } else { -1.0 },
-                            isotropic: iso_i
-                                && inv_mass.x == inv_mass.y
-                                && inv_mass.y == inv_mass.z,
-                            is_static: encoded == STATIC_DUMMY_ENCODED
-                                && inv_mass == Vec3::ZERO
-                                && inv_i == SymMat3::ZERO,
-                        };
-                        let h = dt / steps as f32;
-                        let angular = inv_i.mul_vec3(b.torque);
-                        *budget_out = Budget {
-                            h,
-                            steps,
-                            iters: y + 1,
-                            linear: gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
-                                + product(b.force, inv_mass),
-                            angular,
-                            inv_i,
-                            local_inv_i,
-                            inertia: b.inertia,
-                            torque: b.torque,
-                            rotation: b.rotation,
-                            inv_mass: b.inv_mass,
-                            linear_damping: b.linear_damping,
-                            angular_damping: b.angular_damping,
-                            rot_epoch: 0,
-                            bits,
-                            motion: b.motion,
-                            kinematic,
-                            bullet: slot.flags() & body_flags::IS_BULLET != 0,
-                            rotating,
-                        };
-                        if let Some((p, q)) = b.target
-                            && kinematic
-                        {
-                            (v.lin_vel, v.ang_vel) = target_velocity(b, p, q, dt);
-                        }
-                        if !local_sample && steps > 1 && bits & 56 != 56 {
-                            let angle = (v.ang_vel.length() + angular.length() * dt) * dt;
-                            if angle >= ::core::f32::consts::FRAC_PI_2
-                                || b.head.is_some_and(|id| {
-                                    let sh = shapes.get(id.index as usize).expect("live proxy");
-                                    sample_rotation(sh, b.center, angle, cfg)
-                                })
-                            {
-                                local_sample = true;
-                            }
-                        }
+                        prepare_body(i, v, body_out, budget_out, &mut local_sample);
+                        local_max = local_max.max(budget_out.steps);
+                        local_uniform &= budget_out.steps == expected_steps;
+                        local_rot |= budget_out.rotating;
                     }
                     if local_rot {
                         any_rot.store(true, ::core::sync::atomic::Ordering::Relaxed);
@@ -614,99 +620,15 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         } else {
             let mut local_sample = false;
-            for (i, b) in sims.iter().enumerate() {
-                let slot = awake_slots[i].1;
-                let bits = slot.locked_axes().0;
-                let kinematic = slot.body_type() == BodyType::Kinematic;
-                let (x, y) = if kinematic {
-                    kinematics[i]
-                } else {
-                    uniform_budget.unwrap_or_else(|| {
-                        islands
-                            .island_of(b.id.index)
-                            .and_then(|id| islands.state(id))
-                            .map_or(
-                                (cfg.extra_substeps, cfg.extra_solver_iterations),
-                                |(_, _, x, y)| (x, y),
-                            )
-                    })
-                };
-                let steps = x + cfg.substeps;
-                let encoded = if kinematic {
-                    slot.local_index + 1
-                } else {
-                    encode_dynamic_state(slot.local_index)
-                };
-                let rotating = b.rotating_inertia(bits);
-                prep.has_rotating |= rotating;
-                let inv_mass = mask(Vec3::splat(b.inv_mass), bits);
-                let (local_inv_i, inv_i) = if rotating && bits & 56 == 0 {
-                    let local = b.inertia.inverse_or_zero();
-                    (
-                        local,
-                        SymMat3::rotate_sym(Mat3::from_quat(b.rotation), local),
-                    )
-                } else {
-                    (SymMat3::ZERO, b.world_inv_i(bits, b.rotation))
-                };
-                let iso_i = isotropic(inv_i);
-                prep.bodies[i] = SlimBody {
-                    com: b.com(),
-                    inv_mass,
-                    inv_i,
-                    rotation: b.rotation,
-                    encoded_state: encoded,
-                    iso_inv_i: if iso_i { inv_i.xx } else { -1.0 },
-                    isotropic: iso_i && inv_mass.x == inv_mass.y && inv_mass.y == inv_mass.z,
-                    is_static: encoded == STATIC_DUMMY_ENCODED
-                        && inv_mass == Vec3::ZERO
-                        && inv_i == SymMat3::ZERO,
-                };
-                let h = dt / steps as f32;
-                if prep.soft.len() <= steps as usize {
-                    prep.soft.resize(steps as usize + 1, None);
+            for (i, v) in s.sets.awake_set.states.iter_mut().enumerate() {
+                let budget = &mut self.solver.budget[i];
+                prepare_body(i, v, &mut prep.bodies[i], budget, &mut local_sample);
+                prep.has_rotating |= budget.rotating;
+                let index = budget.steps as usize;
+                if prep.soft.len() <= index {
+                    prep.soft.resize(index + 1, None);
                 }
-                prep.soft[steps as usize].get_or_insert_with(|| contact_softness(cfg, h));
-                let angular = inv_i.mul_vec3(b.torque);
-                self.solver.budget[i] = Budget {
-                    h,
-                    steps,
-                    iters: y + 1,
-                    linear: gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
-                        + product(b.force, inv_mass),
-                    angular,
-                    inv_i,
-                    local_inv_i,
-                    inertia: b.inertia,
-                    torque: b.torque,
-                    rotation: b.rotation,
-                    inv_mass: b.inv_mass,
-                    linear_damping: b.linear_damping,
-                    angular_damping: b.angular_damping,
-                    rot_epoch: 0,
-                    bits,
-                    motion: b.motion,
-                    kinematic,
-                    bullet: slot.flags() & body_flags::IS_BULLET != 0,
-                    rotating,
-                };
-                let v = &mut s.sets.awake_set.states[i];
-                if let Some((p, q)) = b.target
-                    && kinematic
-                {
-                    (v.lin_vel, v.ang_vel) = target_velocity(b, p, q, dt);
-                }
-                if !local_sample && steps > 1 && bits & 56 != 56 {
-                    let angle = (v.ang_vel.length() + angular.length() * dt) * dt;
-                    if angle >= ::core::f32::consts::FRAC_PI_2
-                        || b.head.is_some_and(|id| {
-                            let sh = shapes.get(id.index as usize).expect("live proxy");
-                            sample_rotation(sh, b.center, angle, cfg)
-                        })
-                    {
-                        local_sample = true;
-                    }
-                }
+                prep.soft[index].get_or_insert_with(|| contact_softness(cfg, budget.h));
             }
             if local_sample {
                 any_sample.store(true, ::core::sync::atomic::Ordering::Relaxed);

@@ -602,9 +602,7 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
         // Continuous fields must not reset an awake body's quiet timer.
         for &(id, force, torque) in &self.loads {
             let slot = world.s.slot(id)?;
-            let b = world.s.sim_mut(slot);
-            b.force = (b.force + force).flush_subnormal();
-            b.torque = (b.torque + torque).flush_subnormal();
+            world.s.sim_mut(slot).add_continuous_load(force, torque);
         }
         let count = self.loads.len();
         #[cfg(feature = "articulation")]
@@ -630,12 +628,7 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
     ) -> Res<usize> {
         self.evaluate(query, world_gravity, dt)?;
         for &(id, force, torque) in &self.loads {
-            if force != Vec3::ZERO {
-                commands.push(id, BodyWrite3d::Force(force));
-            }
-            if torque != Vec3::ZERO {
-                commands.push(id, BodyWrite3d::Torque(torque));
-            }
+            commands.push(id, BodyWrite3d::ContinuousLoad { force, torque });
         }
         Ok(self.loads.len())
     }
@@ -1018,4 +1011,69 @@ fn water_load<P: WorldPos3>(
         drag.add(j, arm.cross(j) + t);
     }
     Ok((lift, moment))
+}
+
+#[test]
+fn continuous_commands_preserve_awake_drift_and_wake_sleepers() {
+    let dt = 1. / 60.;
+    let mut direct = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let mut sphere = |p| {
+        let id = direct.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+        direct
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        id
+    };
+    let awake = sphere(Vec3::X);
+    let asleep = sphere(-Vec3::X);
+    direct.set_body_sleeping(asleep, true).unwrap();
+    direct.step(dt).unwrap();
+    assert_eq!(direct.is_body_awake(asleep), Some(false));
+    let slot = direct.s.slot(awake).unwrap();
+    let sim = direct.s.sim_mut(slot);
+    assert!(sim.sleep > 0.);
+    sim.sleep_drift[0] = Vec3::Z * 0.0001;
+    sim.force = Vec3::Z * 1e-25;
+    sim.torque = Vec3::Y * 1e-25;
+    let quiet = (sim.sleep, sim.sleep_drift);
+    let mut snapshot = World3dSnapshot::default();
+    direct.capture_snapshot(&mut snapshot);
+    let mut replay = World3d::new();
+    replay.restore_snapshot(&snapshot).unwrap();
+    let mut fields = PhysicsAreaSystem3d::new();
+    fields
+        .add_area(PhysicsAreaDesc3d {
+            shape: PhysicsAreaShape3d::Cylinder {
+                half_height: 3.,
+                radius: 3.,
+            },
+            gravity: AreaGravityMode3d::Additive(Vec3::X * 10.),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut commands = [CommandBuffer3d::default()];
+    assert_eq!(fields.apply(&mut direct, dt).unwrap(), 2);
+    assert_eq!(
+        fields
+            .evaluate_to_commands(
+                &replay.query_view().unwrap(),
+                replay.gravity(),
+                dt,
+                &mut commands[0]
+            )
+            .unwrap(),
+        2
+    );
+    replay.apply_batch_ordered(&mut commands).unwrap();
+    assert_eq!(replay.is_body_awake(asleep), Some(true));
+    let sim = replay.s.sim(replay.s.slot(awake).unwrap());
+    assert_eq!((sim.sleep, sim.sleep_drift), quiet);
+    assert_eq!((sim.force.z.to_bits(), sim.torque.y.to_bits()), (0, 0));
+    assert_eq!(
+        direct.state_digest(DigestMode::ExactInternal).unwrap(),
+        replay.state_digest(DigestMode::ExactInternal).unwrap()
+    );
 }

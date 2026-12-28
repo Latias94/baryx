@@ -797,7 +797,7 @@ mod tests {
         assert!(!w.moved_bodies().is_empty());
         assert_eq!(
             w.last_determinism_log().entries().last().unwrap().digest,
-            w.final_stage_digest().unwrap()
+            w.final_stage_digest(w.s.tick).unwrap()
         );
     }
     #[test]

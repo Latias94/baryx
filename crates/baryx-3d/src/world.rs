@@ -277,7 +277,62 @@ struct State<P> {
     pending: PendingEvents,
     sensors: sensors::SensorTable,
 }
+// Shared read path for live state, frozen queries and the articulation solver.
+// Only the latter two need to borrow these fields independently of mutable state.
+struct BodyStorageView<'a, P> {
+    config: SolverConfig,
+    chunks: &'a Chunks,
+    ids: &'a Ids,
+    slots: &'a PagedCowVec<BodySlot, 256>,
+    shapes: &'a PagedCowVec<ShapeSlot3d, 256>,
+    cold: &'a ColdSets<P>,
+    directory: &'a SleepDirectory<P>,
+    sims: &'a [BodySim3d<P>],
+}
+impl<'a, P: WorldPos3> BodyStorageView<'a, P> {
+    fn slot(&self, id: BodyId) -> Res<BodySlot> {
+        if !self.ids.body.is_valid(id.index, id.generation) {
+            return Err(BAD);
+        }
+        self.slots.get(id.index as usize).copied().ok_or(BAD)
+    }
+    fn shape(&self, id: ShapeId) -> Res<&'a ShapeSlot3d> {
+        self.shapes
+            .get(id.index as usize)
+            .filter(|s| s.id == id && !id.is_null())
+            .ok_or(BAD)
+    }
+    fn by_index(&self, i: u32) -> &'a ShapeSlot3d {
+        self.shapes.get(i as usize).expect("live proxy")
+    }
+    fn sim(&self, s: BodySlot) -> &'a BodySim3d<P> {
+        let i = s.local_index as usize;
+        match s.set_index {
+            SET_AWAKE => &self.sims[i],
+            SET_DISABLED => &self.cold.disabled_set.sims[i],
+            SET_STATIC => &self.cold.static_set.sims[i],
+            k => {
+                &self.directory[(k - FIRST_SLEEPING_SET) as usize]
+                    .as_ref()
+                    .expect("live island")
+                    .bodies[i]
+            }
+        }
+    }
+}
 impl<P: WorldPos3> State<P> {
+    fn body_storage(&self) -> BodyStorageView<'_, P> {
+        BodyStorageView {
+            config: self.config,
+            chunks: &self.chunks,
+            ids: &self.ids,
+            slots: &self.slots,
+            shapes: &self.shapes,
+            cold: &self.cold,
+            directory: self.sets.sleeping_directory(),
+            sims: &self.sets.awake_set.sims,
+        }
+    }
     fn editable(&self, id: BodyId) -> Res<BodySlot> {
         let s = self.slot(id)?;
         if s.flags() & MOUNTED != 0 {
@@ -286,33 +341,16 @@ impl<P: WorldPos3> State<P> {
         Ok(s)
     }
     fn slot(&self, id: BodyId) -> Res<BodySlot> {
-        if !self.ids.body.is_valid(id.index, id.generation) {
-            return Err(BAD);
-        }
-        self.slots.get(id.index as usize).copied().ok_or(BAD)
+        self.body_storage().slot(id)
     }
     fn shape(&self, id: ShapeId) -> Res<&ShapeSlot3d> {
-        self.shapes
-            .get(id.index as usize)
-            .filter(|s| s.id == id && !id.is_null())
-            .ok_or(BAD)
+        self.body_storage().shape(id)
     }
     fn by_index(&self, i: u32) -> &ShapeSlot3d {
-        self.shapes.get(i as usize).expect("live proxy")
+        self.body_storage().by_index(i)
     }
-    fn sim(&self, s: BodySlot) -> &BodySim3d<P> {
-        let i = s.local_index as usize;
-        match s.set_index {
-            SET_AWAKE => &self.sets.awake_set.sims[i],
-            SET_DISABLED => &self.cold.disabled_set.sims[i],
-            SET_STATIC => &self.cold.static_set.sims[i],
-            k => {
-                &self.sets.sleeping_directory()[(k - FIRST_SLEEPING_SET) as usize]
-                    .as_ref()
-                    .expect("live island")
-                    .bodies[i]
-            }
-        }
+    fn sim(&self, slot: BodySlot) -> &BodySim3d<P> {
+        self.body_storage().sim(slot)
     }
     fn sim_mut(&mut self, s: BodySlot) -> &mut BodySim3d<P> {
         let i = s.local_index as usize;
@@ -330,13 +368,7 @@ impl<P: WorldPos3> State<P> {
         }
     }
     fn bounds(&self, sh: &ShapeSlot3d) -> Aabb3 {
-        let sim = self.sim(
-            *self
-                .slots
-                .get(sh.owner.index as usize)
-                .expect("shape owner"),
-        );
-        proxy_bounds(sim, sh.data(), self.config.speculative_distance)
+        self.body_storage().bounds(sh)
     }
 }
 fn proxy_bounds<P: WorldPos3>(sim: &BodySim3d<P>, d: &ShapeDesc3d, distance: f32) -> Aabb3 {

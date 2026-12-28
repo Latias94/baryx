@@ -252,7 +252,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.broad.sleep.clear();
         let awake_before_sweeps = awake.sims.len();
-        let mut staged = self.stage_sweeps(filter, scheduler, hooks)?;
+        let mut staged = self.time_ccd(|world| world.stage_sweeps(filter, scheduler, hooks))?;
         // A force or constraint may accelerate a bullet after the initial wake sweep.
         // Rebuild from pending moves only if CCD actually migrated an island.
         if self.s.sets.awake_set.sims.len() != awake_before_sweeps {
@@ -263,7 +263,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let sleeping = c.enable_sleeping && self.has_sleep_eligible_awake();
         if !staged && in_place && self.s.continuous.is_empty() {
             if sweep {
-                self.stage_static_sweeps(filter, scheduler, dt)?;
+                self.time_ccd(|world| world.stage_static_sweeps(filter, scheduler, dt))?;
             }
             // No remaining moving targets or untested static sweeps.
             staged = true;
@@ -399,7 +399,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let mut v = self.s.sets.awake_set.states[i];
                     let slot = self.s.slot(b.id)?;
                     if !staged && slot.body_type() == BodyType::Dynamic {
-                        self.sweep(&b, &mut v, filter, hooks)?;
+                        self.time_ccd(|world| world.sweep(&b, &mut v, filter, hooks))?;
                     }
                     let (mut sim, mut state, mut movement, mut quarantined) = finish_body(
                         b,
@@ -581,7 +581,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let mut v = self.s.sets.awake_set.states[i];
                 let slot = self.s.slot(b.id)?;
                 if !staged && slot.body_type() == BodyType::Dynamic {
-                    self.sweep(&b, &mut v, filter, hooks)?;
+                    self.time_ccd(|world| world.sweep(&b, &mut v, filter, hooks))?;
                 }
                 let (mut sim, mut state, mut movement, mut quarantined) = finish_body(
                     b,
@@ -622,7 +622,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     quarantined,
                 });
             }
-            self.sensor_sweeps(filter, staged)?;
+            self.time_ccd(|world| world.sensor_sweeps(filter, staged))?;
             // Relax has accumulated the predicted substep motion. Apply only
             // the residual from that prediction to the final CCD pose, once per
             // endpoint, before replacing the tick-start sims.

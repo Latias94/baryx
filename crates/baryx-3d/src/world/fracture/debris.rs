@@ -60,6 +60,7 @@ impl Slot {
 /// Debris activation order, generations and ages for a matching world snapshot.
 #[derive(Clone, Debug, Default)]
 pub struct DebrisPoolState3d {
+    identity: [u8; 32],
     slots: Vec<Slot>,
     free: Vec<usize>,
     sequence: u64,
@@ -68,6 +69,7 @@ pub struct DebrisPoolState3d {
 
 /// Fixed-capacity pool of precreated one-fixture rigid bodies.
 pub struct DebrisPool3d {
+    identity: [u8; 32],
     slots: Vec<Slot>,
     free: Vec<usize>,
     sequence: u64,
@@ -97,7 +99,11 @@ impl DebrisPool3d {
         };
         let mut handles = Vec::new();
         world.create_bodies_batch(&alloc::vec![item;capacity], &mut handles)?;
+        // A retired body can be recreated. Keep the original ordered generations
+        // as the pool identity even when a live slot changes its handle.
+        let mut identity = CanonicalHasher::new("baryx.debris-pool3d.v1");
         for body in handles {
+            identity.push_u64(body.raw());
             let shape = world.s.sim(world.s.slot(body)?).head.ok_or(BAD)?;
             slots.push(Slot {
                 body,
@@ -110,6 +116,7 @@ impl DebrisPool3d {
             });
         }
         Ok(Self {
+            identity: identity.finalize(),
             slots,
             sequence: 0,
             staged: Vec::with_capacity(capacity),
@@ -120,6 +127,7 @@ impl DebrisPool3d {
 
     /// Capture alongside the world at the same tick. Reuse the output across ticks.
     pub fn capture_snapshot(&self, out: &mut DebrisPoolState3d) {
+        out.identity = self.identity;
         out.slots.clone_from(&self.slots);
         out.free.clone_from(&self.free);
         out.sequence = self.sequence;
@@ -129,6 +137,9 @@ impl DebrisPool3d {
     /// Restore after restoring the corresponding world snapshot.
     pub fn restore_snapshot(&mut self, state: &DebrisPoolState3d) -> Res {
         check(state.slots.len() == self.slots.len() && state.filter == Some(self.debris_filter))?;
+        if state.identity != self.identity {
+            return Err(PhysicsError::InvalidHandle);
+        }
         self.slots.clone_from(&state.slots);
         self.free.clone_from(&state.free);
         self.sequence = state.sequence;
@@ -441,4 +452,19 @@ impl<P: WorldPos3> World3dCore<P> {
         )? = d.user_data;
         self.proxy(slot.shape, true)
     }
+}
+
+#[test]
+fn snapshot_rejects_another_pool_with_the_same_capacity_and_filter() {
+    let mut w = World3d::new();
+    let fixture = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+    let mut pool =
+        || DebrisPool3d::prewarm(&mut w, 2, Vec3::ZERO, &fixture, CollisionFilter::ALL).unwrap();
+    let a = pool();
+    let mut b = pool();
+    let original = b.slots[0].body;
+    let mut state = DebrisPoolState3d::default();
+    a.capture_snapshot(&mut state);
+    assert_eq!(b.restore_snapshot(&state), Err(PhysicsError::InvalidHandle));
+    assert_eq!(b.slots[0].body, original);
 }

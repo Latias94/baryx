@@ -311,6 +311,13 @@ impl ArticulationTree {
         }
     }
 
+    pub(crate) fn poses_changed_since_checkpoint(&self) -> bool {
+        self.states
+            .iter()
+            .zip(&self.checkpoint)
+            .any(|(now, before)| now.world != before.world)
+    }
+
     pub(crate) fn checkpoint_step(&mut self) {
         self.checkpoint.copy_from_slice(&self.states);
         self.checkpoint_soft_twist_branch

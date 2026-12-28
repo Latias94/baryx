@@ -11,6 +11,14 @@ pub enum BodyWrite3d<P = Vec3> {
     Velocity(Vec3, Vec3),
     /// Add a force for one tick.
     Force(Vec3),
+    /// Accumulate a continuous field load for one tick. Wake sleeping bodies while
+    /// preserving the quiet time and drift of bodies already awake.
+    ContinuousLoad {
+        /// World-space force at the centre of mass.
+        force: Vec3,
+        /// World-space torque.
+        torque: Vec3,
+    },
     /// Apply a centre impulse.
     Impulse(Vec3),
     /// Apply a world-space impulse at a world-space point, inducing linear and angular velocity change.
@@ -116,6 +124,12 @@ impl<P: WorldPos3> CommandBuffer3d<P> {
         self.creates.clear();
         self.writes.clear();
         self.resolved.clear();
+    }
+}
+impl<P> BodySim3d<P> {
+    pub(super) fn add_continuous_load(&mut self, force: Vec3, torque: Vec3) {
+        self.force = (self.force + force).flush_subnormal();
+        self.torque = (self.torque + torque).flush_subnormal();
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
@@ -262,6 +276,12 @@ impl<P: WorldPos3> World3dCore<P> {
                         state.lin_vel = mask(*v, bits);
                         state.ang_vel = mask(*w, bits >> 3);
                     }
+                    ContinuousLoad { force, torque } => {
+                        check(ty == BodyType::Dynamic)?;
+                        finite(force.is_finite() && torque.is_finite())?;
+                        sim.add_continuous_load(*force, *torque);
+                        finite(sim.force.is_finite() && sim.torque.is_finite())?;
+                    }
                     Force(v) | Torque(v) | Impulse(v) | AngularImpulse(v) => {
                         finite(v.is_finite())?;
                         check(ty == BodyType::Dynamic)?;
@@ -371,6 +391,13 @@ impl<P: WorldPos3> World3dCore<P> {
                         Velocity(v, w) => {
                             world.set_body_linear_velocity(id, *v)?;
                             world.set_body_angular_velocity(id, *w)?;
+                        }
+                        ContinuousLoad { force, torque } => {
+                            if world.s.slot(id)?.set_index >= FIRST_SLEEPING_SET {
+                                world.wake_body(id)?;
+                            }
+                            let slot = world.s.slot(id)?;
+                            world.s.sim_mut(slot).add_continuous_load(*force, *torque);
                         }
                         Force(v) => world.apply_force(id, *v)?,
                         Torque(v) => world.apply_torque(id, *v)?,

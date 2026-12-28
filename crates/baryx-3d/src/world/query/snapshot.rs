@@ -29,7 +29,7 @@ pub struct ReadOnlyQuerySnapshot3d<P: WorldPos3 = Vec3> {
     links: Arc<trees::LinkSnapshot<P>>,
 }
 pub(in crate::world) struct QueryContext3d<'a, P> {
-    pub(in crate::world) s: QueryState<'a, P>,
+    pub(in crate::world) s: BodyStorageView<'a, P>,
     pub(super) dirty: bool,
     layers: [&'a Bvh4Tree3d; 3],
     pending: &'a [u32],
@@ -37,47 +37,8 @@ pub(in crate::world) struct QueryContext3d<'a, P> {
     #[cfg(feature = "articulation")]
     pub(in crate::world) links: trees::LinkView<'a, P>,
 }
-pub(in crate::world) struct QueryState<'a, P> {
-    pub(in crate::world) config: SolverConfig,
-    pub(super) chunks: &'a Chunks,
-    pub(super) slots: &'a PagedCowVec<BodySlot, 256>,
-    shapes: &'a PagedCowVec<ShapeSlot3d, 256>,
-    pub(super) ids: &'a Ids,
-    cold: &'a ColdSets<P>,
-    directory: &'a SleepDirectory<P>,
-    awake_sims: &'a [BodySim3d<P>],
-}
-impl<P: WorldPos3> QueryState<'_, P> {
-    pub(super) fn slot(&self, id: BodyId) -> Res<BodySlot> {
-        if !self.ids.body.is_valid(id.index, id.generation) {
-            return Err(BAD);
-        }
-        self.slots.get(id.index as usize).copied().ok_or(BAD)
-    }
-    pub(super) fn shape(&self, id: ShapeId) -> Res<&ShapeSlot3d> {
-        self.shapes
-            .get(id.index as usize)
-            .filter(|s| s.id == id && !id.is_null())
-            .ok_or(BAD)
-    }
-    pub(super) fn by_index(&self, i: u32) -> &ShapeSlot3d {
-        self.shapes.get(i as usize).expect("live proxy")
-    }
-    pub(super) fn sim(&self, slot: BodySlot) -> &BodySim3d<P> {
-        let i = slot.local_index as usize;
-        match slot.set_index {
-            SET_AWAKE => &self.awake_sims[i],
-            SET_DISABLED => &self.cold.disabled_set.sims[i],
-            SET_STATIC => &self.cold.static_set.sims[i],
-            k => {
-                &self.directory[(k - FIRST_SLEEPING_SET) as usize]
-                    .as_ref()
-                    .expect("live island")
-                    .bodies[i]
-            }
-        }
-    }
-    pub(super) fn bounds(&self, sh: &ShapeSlot3d) -> Aabb3 {
+impl<P: WorldPos3> BodyStorageView<'_, P> {
+    pub(in crate::world) fn bounds(&self, sh: &ShapeSlot3d) -> Aabb3 {
         #[cfg(test)]
         BOUNDS_READS.set(BOUNDS_READS.get() + 1);
         proxy_bounds(
@@ -157,16 +118,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.layers.sleeping.committed(),
                 self.layers.static_tree.committed(),
             ],
-            s: QueryState {
-                config: s.config,
-                chunks: &s.chunks,
-                slots: &s.slots,
-                shapes: &s.shapes,
-                ids: &s.ids,
-                cold: &s.cold,
-                directory: s.sets.sleeping_directory(),
-                awake_sims: &s.sets.awake_set.sims,
-            },
+            s: s.body_storage(),
             #[cfg(feature = "articulation")]
             links: trees::LinkView::Live(&s.trees),
         }
@@ -248,7 +200,7 @@ impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
             pending: &self.pending,
             live: None,
             layers: [&self.awake, &self.sleeping, &self.static_tree],
-            s: QueryState {
+            s: BodyStorageView {
                 config: self.config,
                 chunks: &self.chunks,
                 slots: &self.slots,
@@ -256,7 +208,7 @@ impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
                 ids: &self.ids,
                 cold: &self.cold,
                 directory: &self.directory,
-                awake_sims: &self.awake_sims,
+                sims: &self.awake_sims,
             },
             #[cfg(feature = "articulation")]
             links: trees::LinkView::Frozen(&self.links),

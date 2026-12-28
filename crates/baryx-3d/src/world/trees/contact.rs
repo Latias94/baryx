@@ -339,54 +339,20 @@ impl Patches<'_> {
     }
 }
 pub(in crate::world) struct RigidBodies<'a, P> {
-    pub config: SolverConfig,
-    pub ids: &'a Ids,
-    pub slots: &'a PagedCowVec<BodySlot, 256>,
-    pub shapes: &'a PagedCowVec<ShapeSlot3d, 256>,
-    pub sims: &'a [BodySim3d<P>],
-    pub sleeping: &'a SleepingDirectory<SleepingIslandSlab3d<P>>,
-    pub cold: &'a ColdSets<P>,
-    pub chunks: &'a Chunks,
+    pub storage: BodyStorageView<'a, P>,
     pub materials: &'a [(u16, PhysicsMaterial3d)],
+}
+impl<'a, P> ::core::ops::Deref for RigidBodies<'a, P> {
+    type Target = BodyStorageView<'a, P>;
+    fn deref(&self) -> &Self::Target {
+        &self.storage
+    }
 }
 impl<'a, P: WorldPos3> RigidBodies<'a, P> {
     fn from_state(s: &'a State<P>) -> Self {
         Self {
-            config: s.config,
-            ids: &s.ids,
-            slots: &s.slots,
-            shapes: &s.shapes,
-            sims: &s.sets.awake_set.sims,
-            sleeping: s.sets.sleeping_directory(),
-            cold: &s.cold,
-            chunks: &s.chunks,
+            storage: s.body_storage(),
             materials: &s.materials,
-        }
-    }
-    fn slot(&self, id: BodyId) -> Res<BodySlot> {
-        if !self.ids.body.is_valid(id.index, id.generation) {
-            return Err(BAD);
-        }
-        self.slots.get(id.index as usize).copied().ok_or(BAD)
-    }
-    fn shape(&self, id: ShapeId) -> Res<&'a ShapeSlot3d> {
-        self.shapes
-            .get(id.index as usize)
-            .filter(|s| s.id == id && !id.is_null())
-            .ok_or(BAD)
-    }
-    fn sim(&self, slot: BodySlot) -> &'a BodySim3d<P> {
-        let i = slot.local_index as usize;
-        match slot.set_index {
-            SET_AWAKE => &self.sims[i],
-            SET_STATIC => &self.cold.static_set.sims[i],
-            SET_DISABLED => &self.cold.disabled_set.sims[i],
-            k => {
-                &self.sleeping[(k - FIRST_SLEEPING_SET) as usize]
-                    .as_ref()
-                    .expect("live island")
-                    .bodies[i]
-            }
         }
     }
 }
@@ -711,14 +677,16 @@ impl<P: WorldPos3> State<P> {
         step_zero: bool,
     ) -> Res {
         let rigid = RigidBodies {
-            config: self.config,
-            ids: &self.ids,
-            slots: &self.slots,
-            shapes: &self.shapes,
-            sims: &self.sets.awake_set.sims,
-            sleeping: self.sets.sleeping_directory(),
-            cold: &self.cold,
-            chunks: &self.chunks,
+            storage: BodyStorageView {
+                config: self.config,
+                ids: &self.ids,
+                slots: &self.slots,
+                shapes: &self.shapes,
+                sims: &self.sets.awake_set.sims,
+                directory: self.sets.sleeping_directory(),
+                cold: &self.cold,
+                chunks: &self.chunks,
+            },
             materials: &self.materials,
         };
         self.trees.tree_rows_with_bvh(

@@ -99,6 +99,7 @@ impl<P: WorldPos3> World3dCore<P> {
 pub struct StepProfile3d {
     pub(super) clock: Option<fn() -> u64>,
     pub(super) last: u64,
+    pub(super) ccd_nanos: u64,
     /// Wall time in nanoseconds indexed by [Self::PHASES].
     pub nanos: [u64; 10],
     /// Tight proxy pairs including the speculative margin before narrow phase.
@@ -148,7 +149,57 @@ impl StepProfile3d {
         "republish",
         "events",
     ];
+    /// Broadphase proxy publication in microseconds.
+    pub fn broadphase_us(&self) -> f64 {
+        self.nanos[0] as f64 / 1000.
+    }
+    /// Narrowphase collision detection in microseconds.
+    pub fn narrowphase_us(&self) -> f64 {
+        self.nanos[1] as f64 / 1000.
+    }
+    /// Contact merge and island maintenance in microseconds.
+    pub fn islands_us(&self) -> f64 {
+        self.nanos[2] as f64 / 1000.
+    }
+    /// Constraint graph and body preparation in microseconds.
+    pub fn graph_us(&self) -> f64 {
+        self.nanos[3] as f64 / 1000.
+    }
+    /// Solver plan preparation and verification in microseconds.
+    pub fn prepare_verify_us(&self) -> f64 {
+        self.nanos[4] as f64 / 1000.
+    }
+    /// Solver execution in microseconds, excluding preparation and storage.
+    pub fn solver_us(&self) -> f64 {
+        self.nanos[5] as f64 / 1000.
+    }
+    /// Ordered solver writeback in microseconds.
+    pub fn store_us(&self) -> f64 {
+        self.nanos[6] as f64 / 1000.
+    }
+    /// Body finalization and sleep in microseconds, including CCD.
+    pub fn finalize_us(&self) -> f64 {
+        self.nanos[7] as f64 / 1000.
+    }
+    /// Updated query publication in microseconds.
+    pub fn republish_us(&self) -> f64 {
+        self.nanos[8] as f64 / 1000.
+    }
+    /// Event and move publication in microseconds.
+    pub fn events_us(&self) -> f64 {
+        self.nanos[9] as f64 / 1000.
+    }
+    /// Time in rigid and sensor sweep passes, already included in [Self::finalize_us].
+    pub fn ccd_us(&self) -> f64 {
+        self.ccd_nanos as f64 / 1000.
+    }
+    /// Sum of non-overlapping wall-clock phases in microseconds.
+    pub fn total_us(&self) -> f64 {
+        self.nanos.iter().map(|&n| n as f64).sum::<f64>() / 1000.
+    }
+
     pub(super) fn begin(&mut self) {
+        self.ccd_nanos = 0;
         self.inactive_touches = 0;
         self.warm_transfers = 0;
         if let Some(clock) = self.clock {
@@ -163,4 +214,42 @@ impl StepProfile3d {
             self.last = t;
         }
     }
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn time_ccd<T>(&mut self, pass: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let Some(clock) = self.profile.clock else {
+            return pass(self);
+        };
+        let start = clock();
+        let result = pass(self);
+        self.profile.ccd_nanos += clock().saturating_sub(start);
+        result
+    }
+}
+
+#[test]
+fn profile_accessors_keep_ccd_within_finalize() {
+    let p = StepProfile3d {
+        nanos: [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000],
+        ccd_nanos: 250,
+        ..Default::default()
+    };
+    assert_eq!(
+        [
+            p.broadphase_us(),
+            p.narrowphase_us(),
+            p.islands_us(),
+            p.graph_us(),
+            p.prepare_verify_us(),
+            p.solver_us(),
+            p.store_us(),
+            p.finalize_us(),
+            p.republish_us(),
+            p.events_us()
+        ],
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.]
+    );
+    assert_eq!(p.ccd_us(), 0.25);
+    assert_eq!(p.total_us(), 5.5);
 }

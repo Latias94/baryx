@@ -831,56 +831,18 @@ impl<P: WorldPos3> World3dCore<P> {
                                 start,
                                 storage: Storage::Inline1(Default::default()),
                             };
-                            if let [m] = ms {
-                                if let Some(Pair {
-                                    storage: Storage::Inline1(o),
-                                    count: 1,
-                                    ..
-                                }) = old
-                                    && m.point_count == 4
-                                    && o.count == 4
-                                    && o.ids == m.points.map(|pt| pt.feature_id.0)
-                                    && enable_warm
-                                    && o.normal.dot(m.normal) > 0.9
-                                {
-                                    let mut warm = *o;
-                                    warm.set_geometry(m);
-                                    p.storage = Storage::Inline1(warm);
-                                } else {
-                                    let mut w = Warm::default();
-                                    if enable_warm
-                                        && let Some(o) = old.and_then(|old_p| {
-                                            old_contacts
-                                                .warm(old_p)
-                                                .iter()
-                                                .filter(|o| o.normal.dot(m.normal) > 0.9)
-                                                .max_by(|a, b| {
-                                                    a.normal
-                                                        .dot(m.normal)
-                                                        .total_cmp(&b.normal.dot(m.normal))
-                                                })
-                                        })
-                                    {
-                                        w.slide = o.slide;
-                                        w.roll = o.roll;
-                                        w.spin = o.spin;
-                                        w.last_h = o.last_h;
-                                        transfer_loads(
-                                            o,
-                                            m,
-                                            &mut w,
-                                            blocks[block_idx].prediction(cursor - count),
-                                        );
-                                        if transferred_seam(o, m, &w)
-                                            || old.is_some_and(|old_p| old_p.count as usize != 1)
-                                                && w.lambda.iter().any(|&l| l > 0.)
-                                        {
-                                            local_transfers += 1;
-                                        }
-                                    }
-                                    w.set_geometry(m);
-                                    p.storage = Storage::Inline1(w);
-                                }
+                            if ms.len() == 1 {
+                                let mut warm = Warm::default();
+                                let previous = old
+                                    .filter(|_| enable_warm)
+                                    .map_or(&[][..], |p| old_contacts.warm(p));
+                                local_transfers += migrate_warm(
+                                    previous,
+                                    ms,
+                                    ::core::slice::from_mut(&mut warm),
+                                    |i| blocks[block_idx].prediction(cursor - count + i),
+                                );
+                                p.storage = Storage::Inline1(warm);
                             }
                             *dst_pair = p;
                         }
@@ -943,45 +905,13 @@ impl<P: WorldPos3> World3dCore<P> {
                                 }
                                 let old = s.contacts.pairs.get(prev).filter(|p| p.key == key);
                                 let warm = b.next.allocate_slab_at(out_i);
-                                let mut used = 0u8;
-                                for (ordinal, (m, w)) in ms.iter().zip(warm).enumerate() {
-                                    if s.config.enable_warm_starting
-                                        && let Some((idx, o)) = old.and_then(|p| {
-                                            s.contacts
-                                                .warm(p)
-                                                .iter()
-                                                .enumerate()
-                                                .filter(|(i, o)| {
-                                                    used & (1 << i) == 0
-                                                        && o.normal.dot(m.normal) > 0.9
-                                                })
-                                                .max_by(|(_, a), (_, b)| {
-                                                    a.normal
-                                                        .dot(m.normal)
-                                                        .total_cmp(&b.normal.dot(m.normal))
-                                                })
-                                        })
-                                    {
-                                        used |= 1 << idx;
-                                        w.slide = o.slide;
-                                        w.roll = o.roll;
-                                        w.spin = o.spin;
-                                        w.last_h = o.last_h;
-                                        transfer_loads(
-                                            o,
-                                            m,
-                                            w,
-                                            block.prediction(cursor - count + ordinal),
-                                        );
-                                        if transferred_seam(o, m, w)
-                                            || old.is_some_and(|p| p.count as usize != ms.len())
-                                                && w.lambda.iter().any(|&l| l > 0.)
-                                        {
-                                            self.profile.warm_transfers += 1;
-                                        }
-                                    }
-                                    w.set_geometry(m);
-                                }
+                                let previous = old
+                                    .filter(|_| s.config.enable_warm_starting)
+                                    .map_or(&[][..], |p| s.contacts.warm(p));
+                                self.profile.warm_transfers +=
+                                    migrate_warm(previous, ms, warm, |i| {
+                                        block.prediction(cursor - count + i)
+                                    });
                             }
                             out_i += 1;
                         }
@@ -1041,60 +971,13 @@ impl<P: WorldPos3> World3dCore<P> {
                             start,
                             storage: Storage::Inline1(Default::default()),
                         };
-                        if let [m] = ms
-                            && let Some(Pair {
-                                storage: Storage::Inline1(o),
-                                count: 1,
-                                ..
-                            }) = old
-                            && m.point_count == 4
-                            && o.count == 4
-                            && o.ids == m.points.map(|p| p.feature_id.0)
-                            && s.config.enable_warm_starting
-                            && o.normal.dot(m.normal) > 0.9
-                        {
-                            let mut w = *o;
-                            w.set_geometry(m);
-                            b.next.pairs.push(Pair {
-                                storage: Storage::Inline1(w),
-                                ..p
+                        let previous = old
+                            .filter(|_| s.config.enable_warm_starting)
+                            .map_or(&[][..], |p| s.contacts.warm(p));
+                        self.profile.warm_transfers +=
+                            migrate_warm(previous, ms, b.next.allocate(p), |i| {
+                                block.prediction(cursor - count + i)
                             });
-                            continue;
-                        }
-                        let warm = b.next.allocate(p);
-                        let mut used = 0u8;
-                        for (ordinal, (m, w)) in ms.iter().zip(warm).enumerate() {
-                            if s.config.enable_warm_starting
-                                && let Some((index, o)) = old.and_then(|p| {
-                                    s.contacts
-                                        .warm(p)
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(i, o)| {
-                                            used & (1 << i) == 0 && o.normal.dot(m.normal) > 0.9
-                                        })
-                                        .max_by(|(_, a), (_, b)| {
-                                            a.normal
-                                                .dot(m.normal)
-                                                .total_cmp(&b.normal.dot(m.normal))
-                                        })
-                                })
-                            {
-                                used |= 1 << index;
-                                w.slide = o.slide;
-                                w.roll = o.roll;
-                                w.spin = o.spin;
-                                w.last_h = o.last_h;
-                                transfer_loads(o, m, w, block.prediction(cursor - count + ordinal));
-                                if transferred_seam(o, m, w)
-                                    || old.is_some_and(|p| p.count as usize != ms.len())
-                                        && w.lambda.iter().any(|&l| l > 0.)
-                                {
-                                    self.profile.warm_transfers += 1;
-                                }
-                            }
-                            w.set_geometry(m);
-                        }
                     }
                 }
             }

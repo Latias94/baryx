@@ -976,7 +976,11 @@ impl<P: WorldPos3> Trees<P> {
                     TreeStep::Coupled(momentum) => e.tree.integrate_poses(e.h, momentum),
                 };
                 match result {
-                    Ok(()) => (),
+                    Ok(()) => {
+                        if !self.links_dirty && !e.shapes.is_empty() {
+                            self.links_dirty = e.tree.poses_changed_since_checkpoint();
+                        }
+                    }
                     Err(error) if numerical_tree_error(error) => {
                         e.quarantine(events);
                         Self::restore_coupled(
@@ -1248,6 +1252,7 @@ impl<P: WorldPos3> Trees<P> {
                             continue;
                         }
                         e.origin = new_origin;
+                        self.links_dirty |= !e.shapes.is_empty();
                     }
                 }
             }
@@ -1302,7 +1307,10 @@ impl<P: WorldPos3> Trees<P> {
                 e.refresh_aabb(pad)?;
             }
         }
-        self.rebuild_links()
+        if self.links_dirty {
+            self.rebuild_links()?;
+        }
+        Ok(())
     }
 }
 
@@ -1329,6 +1337,32 @@ mod coupling_oracles {
         let base = Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::splat(1.)));
         w.create_articulation(ArticulationTree::new(base, Transform3::default()).unwrap())
             .unwrap()
+    }
+
+    #[test]
+    fn unchanged_and_sleeping_links_share_the_published_bvh() {
+        let mut w = world();
+        let id = floating_tree(&mut w);
+        let link = w.articulation_link(id, 0).unwrap();
+        w.attach_articulation_shape(link, ball(0.5)).unwrap();
+        let published = Arc::clone(&w.s.trees.link_bvh);
+        w.step(0.01).unwrap();
+        assert!(Arc::ptr_eq(&published, &w.s.trees.link_bvh));
+        w.s.trees.entries[0].sleeping = true;
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        w.step(0.01).unwrap();
+        assert!(Arc::ptr_eq(&published, &w.s.trees.link_bvh));
+        w.apply_articulation_link_impulse(link, Vec3::ZERO, Vec3::X, Vec3::ZERO)
+            .unwrap();
+        w.step(0.01).unwrap();
+        assert!(!Arc::ptr_eq(&published, &w.s.trees.link_bvh));
+        assert_ne!(published.root_bounds(), w.s.trees.link_bvh.root_bounds());
+        w.s.trees.links_dirty = true;
+        w.restore_snapshot(&snap).unwrap();
+        assert!(!w.s.trees.links_dirty);
+        w.step(0.01).unwrap();
+        assert!(Arc::ptr_eq(&published, &w.s.trees.link_bvh));
     }
 
     #[test]

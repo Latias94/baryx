@@ -104,7 +104,6 @@ impl NarrowBlock {
             p.start = start + cursor;
             cursor += p.count as usize;
             let ms = &self.manifolds[ordinal..cursor];
-            let m = &ms[0];
             let touching = ms
                 .iter()
                 .any(|m| is_touching(m, p.touching && p.sensor.is_none()));
@@ -113,28 +112,13 @@ impl NarrowBlock {
             any_changed |= changed;
             p.touching = touching;
             if let Storage::Inline1(w) = &mut p.storage {
-                let aligned = w.normal.dot(m.normal) > 0.9;
-                if !aligned
-                    || w.count != 4
-                    || m.point_count != 4
-                    || w.ids != m.points.map(|p| p.feature_id.0)
-                {
-                    let mut next = Warm::default();
-                    if aligned {
-                        next.slide = w.slide;
-                        next.roll = w.roll;
-                        next.spin = w.spin;
-                        next.last_h = w.last_h;
-                        transfer_loads(w, m, &mut next, self.prediction(ordinal));
-                        if transferred_seam(w, m, &next) {
-                            *transfers += 1;
-                        }
-                    }
-                    next.set_geometry(m);
-                    *w = next;
-                    continue;
-                }
-                w.set_geometry(m);
+                let old = *w;
+                *transfers += migrate_warm(
+                    ::core::slice::from_ref(&old),
+                    ms,
+                    ::core::slice::from_mut(w),
+                    |_| self.prediction(ordinal),
+                );
             }
         }
         any_changed
@@ -918,6 +902,52 @@ pub(super) fn aligned_faces(
     Some(m)
 }
 
+// Greedily take the last best-aligned unused patch. The single-patch fast path
+// preserves transient reports only when all four witnesses stay in order.
+pub(super) fn migrate_warm(
+    old: &[Warm],
+    manifolds: &[Manifold3d],
+    out: &mut [Warm],
+    prediction: impl Fn(usize) -> [Vec3; 2],
+) -> usize {
+    if let ([previous], [m], [next]) = (old, manifolds, &mut *out)
+        && previous.normal.dot(m.normal) > 0.9
+        && same_quad(previous, m)
+    {
+        *next = *previous;
+        next.set_geometry(m);
+        return 0;
+    }
+    let mut used = 0u8;
+    let mut transfers = 0;
+    for (ordinal, (m, next)) in manifolds.iter().zip(out).enumerate() {
+        *next = Warm::default();
+        if let Some((index, previous)) = old
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| used & (1 << i) == 0 && w.normal.dot(m.normal) > 0.9)
+            .max_by(|(_, a), (_, b)| a.normal.dot(m.normal).total_cmp(&b.normal.dot(m.normal)))
+        {
+            used |= 1 << index;
+            next.slide = previous.slide;
+            next.roll = previous.roll;
+            next.spin = previous.spin;
+            next.last_h = previous.last_h;
+            transfer_loads(previous, m, next, prediction(ordinal));
+            if transferred_seam(previous, m, next)
+                || old.len() != manifolds.len() && next.lambda.iter().any(|&l| l > 0.)
+            {
+                transfers += 1;
+            }
+        }
+        next.set_geometry(m);
+    }
+    transfers
+}
+fn same_quad(old: &Warm, m: &Manifold3d) -> bool {
+    old.count == 4 && m.point_count == 4 && old.ids == m.points.map(|p| p.feature_id.0)
+}
+
 // Match persistent topological feature IDs first (Box2D v3 / Box3D contract so sliding and
 // rolling contacts keep warm-start loads past 5 mm/tick), then fall back to local witness
 // proximity only for unmatched points under an unchanged normal.
@@ -929,7 +959,7 @@ pub(super) fn transferred_seam(old: &Warm, m: &Manifold3d, new: &Warm) -> bool {
     })
 }
 pub(super) fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm, shift: [Vec3; 2]) {
-    if old.count == 4 && m.point_count == 4 && old.ids == m.points.map(|p| p.feature_id.0) {
+    if same_quad(old, m) {
         new.lambda = old.lambda;
         return;
     }

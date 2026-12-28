@@ -578,13 +578,11 @@ impl<P: WorldPos3> World3dCore<P> {
         self.publish()
     }
     // Include persistent host edits even when a changed body remains parked.
-    pub(super) fn final_stage_digest(&self) -> Res<[u8; 32]> {
+    pub(super) fn final_stage_digest(&self, tick: u64) -> Res<[u8; 32]> {
         let mut h = CanonicalHasher::new("baryx.post-sleep.v1");
-        for byte in self
-            .state_digest(DigestMode::ExactInternal)?
-            .as_chunks::<4>()
-            .0
-        {
+        // finish_moves drains the pending edits in the committed state.
+        let state = self.state_digest_at(DigestMode::ExactInternal, tick, &[])?;
+        for byte in state.as_chunks::<4>().0 {
             h.push_u32(u32::from_le_bytes(*byte));
         }
         for e in &self.events.contacts {
@@ -623,13 +621,21 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Compute a canonical, width-independent BLAKE3 state digest.
     pub fn state_digest(&self, mode: DigestMode) -> Res<[u8; 32]> {
+        self.state_digest_at(mode, self.s.tick, &self.s.pending_moves)
+    }
+    fn state_digest_at(
+        &self,
+        mode: DigestMode,
+        tick: u64,
+        pending_moves: &[BodyMoveRecord3d<P>],
+    ) -> Res<[u8; 32]> {
         let exact = mode == DigestMode::ExactInternal;
         let mut h = CanonicalHasher::new("baryx.world3d.v1");
         let s = &self.s;
         s.ignored.encode_canonical(&mut h);
-        if exact && !s.pending_moves.is_empty() {
-            h.push_u64(s.pending_moves.len() as u64);
-            for m in &s.pending_moves {
+        if exact && !pending_moves.is_empty() {
+            h.push_u64(pending_moves.len() as u64);
+            for m in pending_moves {
                 h.push_u64(m.body_id.raw());
                 m.prev_pose.p.encode_canonical(&mut h)?;
                 h.push_quat(m.prev_pose.q)?;
@@ -647,7 +653,7 @@ impl<P: WorldPos3> World3dCore<P> {
             h.push_u64(e.sensor_body.raw());
             h.push_u64(e.visitor_body.raw());
         }
-        h.push_u64(s.tick);
+        h.push_u64(tick);
         h.push_u32(exact as u32);
         if exact {
             for &rank in s.shape_order_ranks().iter() {
@@ -1102,11 +1108,13 @@ impl<P: WorldPos3> World3dCore<P> {
             ::core::mem::swap(&mut j.log, &mut self.log);
         }
         let mut outer = self.pools.cow_undo.replace(CowPoolUndo::default());
+        let combiners = self.combiners;
         let mut result = run(self);
         let undo = self.pools.cow_undo.take().unwrap_or_default();
         let mut restored = false;
         let mut reclaimed_disabled = None;
         if result.is_err() {
+            self.combiners = combiners;
             if preserve_reads
                 && !Arc::ptr_eq(&self.s.cold.disabled_set, &snap.s.cold.disabled_set)
                 && !Arc::ptr_eq(&self.s.cold.disabled_set, &j.empty.cold.disabled_set)
@@ -1152,6 +1160,20 @@ impl<P: WorldPos3> World3dCore<P> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_core_transaction_restores_material_combiners() {
+        let mut w = World3d::new();
+        w.try_set_friction_combiner(Some(|a, _, b, _| a + b))
+            .unwrap();
+        let result = w.try_core_transaction(&mut World3dCoreCheckpoint::default(), |w| {
+            w.try_set_friction_combiner(None)?;
+            w.try_set_restitution_combiner(Some(|a, _, _, _| a))?;
+            Err::<(), _>(BAD)
+        });
+        assert_eq!(result, Err(BAD));
+        assert_eq!(w.friction_combiner().unwrap()(1., 0, 2., 0), 3.);
+        assert!(w.restitution_combiner().is_none());
+    }
     #[test]
     fn static_checkpoint_is_shared_and_atomic() {
         let mut w = World3d::new();
