@@ -113,6 +113,7 @@ impl Builder<'_> {
                 return None;
             }
             if normal.dot(self.interior - self.points[tri[0]]) > 0.0 {
+                opposite?;
                 tri.swap(1, 2);
                 normal = -normal;
             }
@@ -263,9 +264,7 @@ pub fn build_with_support(
                 if visible.contains(&twin) {
                     continue;
                 }
-                // Tolerance decides whether to expand. Once the eye is chosen,
-                // even a barely visible face belongs to the connected cap.
-                if faces[&twin].distance(points[eye]) > 0. {
+                if faces[&twin].distance(points[eye]) > eps {
                     stack.push(twin);
                 } else {
                     horizon.insert((u, v), ());
