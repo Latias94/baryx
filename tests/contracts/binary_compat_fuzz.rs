@@ -2954,3 +2954,140 @@ fn hostile_mutation_fuzzer_3d_extensions() {
         }
     }
 }
+
+#[test]
+fn structure_aware_resigned_semantic_corruption_matrix() {
+    let limits = BinaryLimits::default();
+
+    // 1. BARYXWLD 3D: tamper IdPool live shape count below encoded non-null shapes & re-sign BLAKE3.
+    //    Must fail with BinaryMalformed (zero panic) and preserve target digest atomically.
+    {
+        let mut src = World3d::new();
+        let b = src.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        let sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+        for _ in 0..3 {
+            src.attach_shape(b, sphere.clone()).unwrap();
+        }
+        let encoded = encode_3d(&src);
+        let frame = decode_frame(&encoded, WorldKind::World3d, limits).unwrap();
+        let mut secs = split_sections(frame.payload);
+        // Locate STAT section and flip the 3rd shape's generation from 1 (live) -> 2 (free),
+        // creating an IdPool live_count (2) < encoded non-null shapes (3) cross-section mismatch.
+        let stat_sec = secs
+            .iter_mut()
+            .find(|s| s.tag == u32::from_le_bytes(*b"STAT"))
+            .expect("STAT section present");
+        let mut needle = Vec::new();
+        needle.extend_from_slice(&3u64.to_le_bytes()); // shape pool epoch = 3
+        needle.extend_from_slice(&3u64.to_le_bytes()); // shape pool len = 3
+        needle.extend_from_slice(&1u32.to_le_bytes()); // gen[0] = 1
+        needle.extend_from_slice(&1u32.to_le_bytes()); // gen[1] = 1
+        needle.extend_from_slice(&1u32.to_le_bytes()); // gen[2] = 1
+        let pos = stat_sec
+            .data
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+            .expect("shape IdPool pattern present in STAT");
+        stat_sec.data[pos + 24..pos + 28].copy_from_slice(&2u32.to_le_bytes());
+        let tampered = reframe_sections(WorldKind::World3d, frame.required_capabilities, &secs);
+        let mut target = build_prepopulated_3d();
+        let before = target.state_digest(DigestMode::ExactInternal).unwrap();
+        assert!(
+            target
+                .decode_binary_state_with_limits(&tampered, limits)
+                .is_err(),
+            "re-signed IdPool/shape count mismatch must return Err without panicking"
+        );
+        assert_eq!(
+            target.state_digest(DigestMode::ExactInternal).unwrap(),
+            before
+        );
+    }
+
+    // 2. BARYXMSH canonical v1: reject schema-2 fork, -0.0 vertex bits, and spoofed distant canon.
+    {
+        let mesh = TriMesh3d::try_new(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(100.0, 0.0, 0.0),
+                Vec3::new(101.0, 0.0, 0.0),
+                Vec3::new(100.0, 0.0, 1.0),
+            ],
+            vec![[0, 1, 2], [3, 4, 5]],
+        )
+        .unwrap();
+        let blob = CookedMeshBlob::cook(&mesh);
+        let bytes = blob.to_bytes();
+        assert_eq!(bytes[8], 1);
+        assert_eq!(bytes[14], 1);
+
+        let mut schema2 = bytes.to_vec();
+        schema2[8] = 2;
+        assert_eq!(
+            CookedMeshBlob::load_bytes(&schema2).unwrap_err(),
+            PhysicsError::BinarySchema
+        );
+
+        // Inject -0.0 into VERT section and re-sign BARYXMSH BLAKE3 header digest (bytes 16..48).
+        let mut neg_zero = bytes.to_vec();
+        let vert_dir = neg_zero
+            .windows(4)
+            .position(|w| w == b"VERT")
+            .expect("VERT directory entry");
+        let vert_off =
+            u32::from_le_bytes(neg_zero[vert_dir + 4..vert_dir + 8].try_into().unwrap()) as usize;
+        neg_zero[vert_off..vert_off + 4].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+        let dir_count = u32::from_le_bytes(neg_zero[48..52].try_into().unwrap()) as usize;
+        let payload_start = 52 + dir_count * 16;
+        let mut h = CanonicalHasher::new("BARYXMSH.v1");
+        for chunk in neg_zero[payload_start + 12..].as_chunks::<4>().0 {
+            h.push_u32(u32::from_le_bytes(*chunk));
+        }
+        neg_zero[16..48].copy_from_slice(&h.finalize());
+        assert_eq!(
+            CookedMeshBlob::load_bytes(&neg_zero).unwrap_err(),
+            PhysicsError::BinaryMalformed
+        );
+    }
+
+    // 3. BARYXLI1 live inspector: reject BARYXLI2 legacy magic & enforce write_binary atomicity.
+    {
+        use baryx::foundation::id::BodyId;
+        use baryx::live_inspector::{
+            LIVE_INSPECTOR_BINARY_MAGIC, LiveInspectorCommand, LiveInspectorFrame,
+        };
+        assert_eq!(LIVE_INSPECTOR_BINARY_MAGIC, b"BARYXLI1");
+        let frame = LiveInspectorFrame {
+            v: 1,
+            dim: 3,
+            tick: 5,
+            fixed_dt: DT,
+            label: "contract".into(),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        frame.write_binary(None, &mut bytes).unwrap();
+        let mut legacy = bytes.clone();
+        legacy[7] = b'2';
+        let mut dst = LiveInspectorFrame::default();
+        assert_eq!(
+            dst.decode_binary_into(&legacy),
+            Err(PhysicsError::BinarySchema)
+        );
+
+        let sentinel = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let mut cmd_buf = sentinel.clone();
+        assert_eq!(
+            LiveInspectorCommand::PickDrag {
+                body_id: BodyId::from_raw(1, 1),
+                target: [0.0, f64::NAN, 0.0],
+                active: true,
+            }
+            .write_binary(&mut cmd_buf),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(cmd_buf, sentinel);
+    }
+}

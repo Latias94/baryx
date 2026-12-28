@@ -767,3 +767,166 @@ fn axiom3_large_world_50km_origin_rebase_sleep_reconcile_idempotency() {
     branch(&mut a, &mut make2(), &mut [make2()], &pool, &pool, k);
     branch(&mut b, &mut make3(), &mut [make3()], &pool, &pool, k);
 }
+
+#[test]
+fn axiom4_dirty_slot_cross_history_restore_and_error_atomicity() {
+    use baryx::d2::{QueryFilter2d, World2dSnapshot};
+    use baryx::d3::{QueryFilter3d, Sphere3d, World3d, World3dSnapshot};
+    use baryx::foundation::bvh::{Ray2d, Ray3d};
+    use baryx::foundation::math::Aabb2;
+
+    // 1. 3D dirty-slot cross-history restore: stale kinematic spin in dense slot 0 must
+    //    never alter sleep transitions or ExactInternal digest when restoring a snapshot.
+    let dt = 1.0 / 64.0;
+    let cfg = SolverConfig {
+        substeps: 1,
+        sleep_time_threshold: dt,
+        ..Default::default()
+    };
+    let mut src3 = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    let ball3 = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+    let body3 = src3
+        .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+        .unwrap();
+    src3.attach_shape(body3, ball3.clone()).unwrap();
+    src3.apply_torque(body3, Vec3::Y * (1.0 / 64.0)).unwrap();
+    let mut snap3 = World3dSnapshot::default();
+    src3.capture_snapshot(&mut snap3);
+
+    let mut fresh3 = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    let mut polluted3 = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    let mut kin = BodyDesc3d::kinematic_at(Vec3::ZERO);
+    kin.angular_velocity = Vec3::Y * (1.0 / 4096.0);
+    let k_id = polluted3.create_body(kin).unwrap();
+    polluted3.attach_shape(k_id, ball3.clone()).unwrap();
+    polluted3.step(dt).unwrap();
+    polluted3.set_body_enabled(k_id, false).unwrap();
+    polluted3.step(dt).unwrap();
+    polluted3.destroy_body(k_id).unwrap();
+
+    fresh3.restore_snapshot(&snap3).unwrap();
+    polluted3.restore_snapshot(&snap3).unwrap();
+    assert_eq!(
+        fresh3.state_digest(DigestMode::ExactInternal).unwrap(),
+        polluted3.state_digest(DigestMode::ExactInternal).unwrap(),
+        "3D dirty-slot restore diverged immediately"
+    );
+    let ray3 = Ray3d {
+        origin: Vec3::new(-3.0, 0.0, 0.0),
+        dir: Vec3::X,
+        max_t: 10.0,
+    };
+    for (i, step_dt) in [dt, dt, dt * 0.5, dt, dt, dt].into_iter().enumerate() {
+        fresh3.step(step_dt).unwrap();
+        polluted3.step(step_dt).unwrap();
+        assert_eq!(
+            fresh3.is_body_awake(body3),
+            polluted3.is_body_awake(body3),
+            "3D dirty-slot sleep state diverged at step {i}"
+        );
+        assert_eq!(
+            fresh3.state_digest(DigestMode::ExactInternal).unwrap(),
+            polluted3.state_digest(DigestMode::ExactInternal).unwrap(),
+            "3D dirty-slot ExactInternal digest diverged at step {i}"
+        );
+        assert_eq!(
+            fresh3
+                .cast_ray(ray3, QueryFilter3d::ALL)
+                .unwrap()
+                .map(|h| h.body_id),
+            polluted3
+                .cast_ray(ray3, QueryFilter3d::ALL)
+                .unwrap()
+                .map(|h| h.body_id),
+            "3D dirty-slot raycast diverged at step {i}"
+        );
+    }
+
+    // 2. 3D error-atomicity on failed step: digest, tick, and query epoch remain unchanged.
+    let mut err_world = World3d::new();
+    let a = err_world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+        .unwrap();
+    let b = err_world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.2, 0.0, 0.0)))
+        .unwrap();
+    err_world.attach_shape(a, ball3.clone()).unwrap();
+    err_world.attach_shape(b, ball3).unwrap();
+    err_world.sync_queries().unwrap();
+    err_world.reserve_rollback_capacity(2, 2, 0, 1).unwrap();
+    let before_digest = err_world.state_digest(DigestMode::ExactInternal).unwrap();
+    let before_tick = err_world.step_index();
+    let before_epoch = err_world.query_view().unwrap().epoch;
+    assert!(err_world.step(DT).is_err());
+    assert_eq!(
+        err_world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before_digest
+    );
+    assert_eq!(err_world.step_index(), before_tick);
+    assert_eq!(err_world.query_view().unwrap().epoch, before_epoch);
+
+    // 3. 2D dirty-slot cross-history restore: Disabled -> Awake and recycled shape slot
+    //    with identical AABB must both restore live BVH proxies, PairTable owners, and digests.
+    let mut w2 = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let box2 = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap()));
+    let body_a = w2.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    w2.attach_shape(body_a, box2.clone()).unwrap();
+    let mut snap_awake = World2dSnapshot::default();
+    w2.capture_snapshot(&mut snap_awake);
+
+    // Pollute via Disabled -> Awake transition.
+    w2.set_body_enabled(body_a, false).unwrap();
+    let mut snap_disabled = World2dSnapshot::default();
+    w2.capture_snapshot(&mut snap_disabled);
+    let ray2 = Ray2d {
+        origin: Vec2::new(-3.0, 0.0),
+        dir: Vec2::X,
+        max_t: 10.0,
+    };
+    for _ in 0..8 {
+        w2.restore_snapshot(&snap_awake).unwrap();
+        let hit = w2.cast_ray(ray2, QueryFilter2d::ALL);
+        assert_eq!(hit.map(|h| h.body_id), Some(body_a));
+        let mut found = Vec::new();
+        w2.query_aabb(
+            Aabb2::new(Vec2::splat(-1.0), Vec2::splat(1.0)),
+            QueryFilter2d::ALL,
+            &mut found,
+        );
+        assert_eq!(found.len(), 1);
+        w2.restore_snapshot(&snap_disabled).unwrap();
+        assert!(w2.cast_ray(ray2, QueryFilter2d::ALL).is_none());
+    }
+
+    // Pollute via shape-slot reuse on a different body with identical AABB, then restore.
+    let mut reused2 = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    reused2.restore_snapshot(&snap_awake).unwrap();
+    reused2.destroy_body(body_a).unwrap();
+    let body_c = reused2
+        .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+        .unwrap();
+    reused2.attach_shape(body_c, box2).unwrap();
+    reused2.step_default(DT).unwrap();
+
+    let mut fresh2 = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    fresh2.restore_snapshot(&snap_awake).unwrap();
+    reused2.restore_snapshot(&snap_awake).unwrap();
+    for step_dt in [DT, DT * 0.5, DT] {
+        fresh2.step_default(step_dt).unwrap();
+        reused2.step_default(step_dt).unwrap();
+        assert_eq!(
+            fresh2.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            reused2.canonical_digest(DigestMode::ExactInternal).unwrap()
+        );
+        assert_eq!(
+            fresh2.cast_ray(ray2, QueryFilter2d::ALL).map(|h| h.body_id),
+            Some(body_a)
+        );
+        assert_eq!(
+            reused2
+                .cast_ray(ray2, QueryFilter2d::ALL)
+                .map(|h| h.body_id),
+            Some(body_a)
+        );
+    }
+}

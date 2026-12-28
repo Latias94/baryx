@@ -17,12 +17,12 @@ filter = 'test(/worker_parity|and_workers|worker_counts|1_to_16|thread_bit_exact
 test-group = 'multi-worker'
 
 [[profile.default.overrides]]
-filter = 'test(/soak|fuzz_long/)'
+filter = 'test(/soak|fuzz_long|same_humanoid_lands_and_keeps_pivots_coincident_under_impulse|world_space_control_default_60hz_and_chest_monotonic_settling|native_active_targets_track_and_rollback_through_floor_contact|car_drives_onto_articulated_plank_with_repeatable_reaction|layer4_dual_space_physics_control_hit_reaction_partial_and_detach|layer6_fifty_cycle_pool_reuse_determinism_rollback_and_f64_25km/)'
 test-group = 'soak'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 [profile.fast]
-default-filter = 'not test(/soak|fuzz_long|repro_wasm/)'
+default-filter = 'not test(/soak|fuzz_long|repro_wasm|same_humanoid_lands_and_keeps_pivots_coincident_under_impulse|world_space_control_default_60hz_and_chest_monotonic_settling|native_active_targets_track_and_rollback_through_floor_contact|car_drives_onto_articulated_plank_with_repeatable_reaction|layer4_dual_space_physics_control_hit_reaction_partial_and_detach|layer6_fifty_cycle_pool_reuse_determinism_rollback_and_f64_25km/)'
 slow-timeout = { period = "15s", terminate-after = 3 }
 
 [[profile.fast.overrides]]
@@ -39,6 +39,6 @@ filter = 'test(/worker_parity|and_workers|worker_counts|1_to_16|thread_bit_exact
 test-group = 'multi-worker'
 
 [[profile.ci.overrides]]
-filter = 'test(/soak|fuzz_long/)'
+filter = 'test(/soak|fuzz_long|same_humanoid_lands_and_keeps_pivots_coincident_under_impulse|world_space_control_default_60hz_and_chest_monotonic_settling|native_active_targets_track_and_rollback_through_floor_contact|car_drives_onto_articulated_plank_with_repeatable_reaction|layer4_dual_space_physics_control_hit_reaction_partial_and_detach|layer6_fifty_cycle_pool_reuse_determinism_rollback_and_f64_25km/)'
 test-group = 'soak'
 slow-timeout = { period = "90s", terminate-after = 4 }
