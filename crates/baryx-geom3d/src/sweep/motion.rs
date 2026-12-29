@@ -126,9 +126,8 @@ impl BoxArcPlanes {
                     .get_or_insert_with(|| motion.rotation_at(angle, end));
                 let last = motion.box_span(half, axis, end, pose);
                 let radius = f64::from(motion.radius);
-                let norm_error = f64::from((motion.start.q.dot(motion.start.q) - 1.).abs());
                 let pad = (phi * phi * 0.125 * radius
-                    + 2. * norm_error * radius
+                    + motion.initial_rotation_defect()
                     + 32. * f64::from(f32::EPSILON) * (1. + radius)
                     + f64::from(4. * EPS))
                     * axis.length();
@@ -242,6 +241,16 @@ impl<'a> Motion<'a> {
             options,
         })
     }
+    // The raw quaternion is used only at t=0. The cross-product rotation
+    // formula is I + |q|^2 (R - I), so normalizing can move a point by
+    // up to 2 * abs(1 - |q|^2) * radius, even with an infinitesimal spin.
+    fn initial_rotation_defect(&self) -> f64 {
+        let q = self.start.q;
+        let [x, y, z, w] = [q.x, q.y, q.z, q.w].map(f64::from);
+        let norm_sq = (x * x + y * y) + (z * z + w * w);
+        2. * (1. - norm_sq).abs() * f64::from(self.radius)
+    }
+
     fn rotation_at(&self, angle: f32, t: f64) -> (Quat, Vec3) {
         if angle == 0. || t == 0. {
             return (self.start.q, self.arm);
@@ -554,10 +563,8 @@ impl<'a> Motion<'a> {
         let omega = wide(self.angular);
         let spin_axis = omega * (1. / omega.length());
         let radius = f64::from(self.radius);
-        // rotation_at normalizes all nonzero samples. Account for the
-        // initial quaternion norm defect allowed by the public pose check.
-        let norm_error = f64::from((self.start.q.dot(self.start.q) - 1.).abs());
-        let error = 16. * f64::from(f32::EPSILON) * (radius + 1.) + 2. * norm_error * radius;
+        let defect = self.initial_rotation_defect();
+        let error = 16. * f64::from(f32::EPSILON) * (radius + 1.) + defect;
         let plane = rotate(self.target.q, wide(normal));
         let edges = [tri[1] - tri[0], tri[2] - tri[1], tri[0] - tri[2]];
         const STEPS: u32 = 64;
@@ -576,7 +583,7 @@ impl<'a> Motion<'a> {
             // GJK for uncertain boundaries, non-unit poses and inflated boxes.
             let mut interior = left == 0.
                 && self.options.extra_convex_radius == 0.
-                && norm_error <= f64::from(f32::EPSILON) * 4.;
+                && defect <= f64::from(f32::EPSILON) * 8. * radius;
             let mut clear = |n: DVec3| {
                 let [x, y, z] = tri.map(|v| v.dot(n));
                 let lo = min_f64(x, min_f64(y, z));
@@ -1089,6 +1096,20 @@ impl<'a> Motion<'a> {
                 break;
             }
             let axis = wide(n);
+            // Both the speed bound and the chord assume continuous rotation.
+            // Lower the initial support before either separation proof. If the
+            // jump consumes the gap, sample the normalized right limit first.
+            let lower = if time == 0. && angle > 0. {
+                let safe =
+                    lower - self.initial_rotation_defect() * (1. + axis.length_squared()) * 0.5;
+                if safe <= 0. && end > 0. {
+                    time = f64::MIN_POSITIVE;
+                    continue;
+                }
+                safe
+            } else {
+                lower
+            };
             let mut chord_step = 0.;
             let projected = if target_angle == 0. && angle > 0. {
                 let omega = wide(self.angular);
@@ -1148,6 +1169,41 @@ impl<'a> Motion<'a> {
 mod tests {
     use super::*;
     use crate::{Box3d, Sphere3d};
+
+    #[test]
+    fn initial_norm_defect_cannot_skip_a_finite_triangle() {
+        let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.1, 1., 1.)).unwrap());
+        let mesh = crate::TriMesh3d::try_new(
+            alloc::vec![
+                Vec3::new(-1., 0., -4.),
+                Vec3::new(0., 0., 4.),
+                Vec3::new(1., 0., -4.)
+            ],
+            alloc::vec![[0, 1, 2]],
+        )
+        .unwrap();
+        let pose = Transform3 {
+            p: Vec3::Y * 0.9995,
+            q: Quat::from_xyzw(0., 0., 0.99975, 0.),
+        };
+        let mut cast = Motion::new(
+            &shape,
+            pose,
+            Vec3::X * 12.,
+            Vec3::Z * 0.02,
+            Transform3::IDENTITY,
+            1.,
+            128,
+            SimdMode::Scalar4,
+        )
+        .unwrap();
+        cast.mesh = Some(&mesh);
+        let hit = cast
+            .cast_face(mesh.surface_face(0), BackFaceMode::DoubleSided)
+            .unwrap();
+        assert_eq!(hit.fraction, 0.);
+        assert_ne!(hit.status, ShapeCastStatus::IterationCap);
+    }
 
     #[test]
     fn rotating_box_interior_matches_initial_gjk_witness() {

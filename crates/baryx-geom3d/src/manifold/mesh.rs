@@ -844,32 +844,28 @@ pub(super) fn visit_clustered_with_options(
         if let Some(group) = faces.get(..count) {
             // Welded corner IDs persist while sliding, but a material boundary
             // needs independent friction constraints on each side.
-            if let Some(mut patch) = b
-                .welded_face(
-                    group,
-                    query,
-                    at,
-                    bt,
-                    limit,
-                    one_sided,
-                    cache.as_deref_mut().map(|c| &mut c.plane),
-                )
-                .or_else(|| {
-                    if local_move.is_some()
-                        || group.is_empty()
-                        || group
-                            .iter()
-                            .any(|f| mesh.material(f.id) != mesh.material(group[0].id))
-                    {
-                        return None;
-                    }
-                    b.crease_face(group, at, bt, limit, cache.map(|c| &mut c.plane))
-                })
-                && patch.points().iter().all(|p| {
-                    mesh.material(p.subshape_b) == mesh.material(patch.points[0].subshape_b)
-                })
+            if let Some((first, rest)) = group.split_first()
+                && let material = mesh.material(first.id)
+                && (mesh.triangle_materials().is_empty()
+                    || rest.iter().all(|f| mesh.material(f.id) == material))
+                && let Some(mut patch) = b
+                    .welded_face(
+                        group,
+                        query,
+                        at,
+                        bt,
+                        limit,
+                        one_sided,
+                        cache.as_deref_mut().map(|c| &mut c.plane),
+                    )
+                    .or_else(|| {
+                        if local_move.is_some() {
+                            return None;
+                        }
+                        b.crease_face(group, at, bt, limit, cache.map(|c| &mut c.plane))
+                    })
             {
-                patch.subshape_materials[1] = mesh.material(patch.points[0].subshape_b);
+                patch.subshape_materials[1] = material;
                 // All points already share one normal and material. Apply
                 // canonical deduplication without a second cluster copy.
                 patch.point_count = reduce_cluster_points(&mut patch.points, 4, patch.normal) as u8;
@@ -1143,9 +1139,15 @@ mod tests {
         let mut scratch = MeshContactScratch3d::default();
         let mut cache = MeshCandidateCache3d::default();
         for surface in [&mesh, &split, &mesh] {
-            for x in [0., 0.005, -0.01, 0.005] {
+            for (x, y) in [
+                (0., 0.4),
+                (0., 0.402),
+                (0.005, 0.4),
+                (-0.01, 0.4),
+                (0.005, 0.4),
+            ] {
                 let pose = Transform3 {
-                    p: Vec3::new(x, 0.402, 0.),
+                    p: Vec3::new(x, y, 0.),
                     ..Transform3::IDENTITY
                 };
                 let mut run = |mode, cache: &mut MeshCandidateCache3d| {
@@ -1164,7 +1166,13 @@ mod tests {
                     out
                 };
                 let cold = run(SimdMode::Scalar4, &mut MeshCandidateCache3d::default());
-                if surface.triangle_materials().is_empty() {
+                if y > 0.4 {
+                    // Only the slope penetrates. A vertical reaction would lose
+                    // the closing velocity of a box sliding toward positive X.
+                    assert!(cold.iter().any(|m| m.normal.x > 0.03
+                        && m.normal.y < -0.99
+                        && m.points().iter().any(|p| p.separation < -0.001)));
+                } else if surface.triangle_materials().is_empty() {
                     assert_eq!(cold.len(), 1);
                     assert_eq!(cold[0].point_count, 4);
                     for p in cold[0].points() {
@@ -1185,6 +1193,41 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn coplanar_weld_preserves_interior_material_strip() {
+        // All four corners land on material 3. Only the interior crosses 7.
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for x in [-3., -0.5, 0.5, 3.] {
+            vertices.extend([Vec3::new(x, 0., -2.), Vec3::new(x, 0., 2.)]);
+        }
+        for i in [0, 2, 4] {
+            indices.extend([[i, i + 1, i + 2], [i + 2, i + 1, i + 3]]);
+        }
+        let mesh = TriMesh3d::try_new(vertices, indices)
+            .unwrap()
+            .with_triangle_materials(alloc::vec![3, 3, 7, 7, 3, 3])
+            .unwrap();
+        let shape = Shape3d::Box(crate::Box3d::try_new(Vec3::new(1., 0.4, 0.12)).unwrap());
+        let pose = Transform3 {
+            p: Vec3::Y * 0.4,
+            ..Transform3::IDENTITY
+        };
+        let mut patches = Vec::new();
+        collide_shape_trimesh_3d(
+            &shape,
+            pose,
+            &mesh,
+            Transform3::IDENTITY,
+            0.01,
+            SimdMode::Scalar4,
+            &mut patches,
+        );
+        for material in [3, 7] {
+            assert!(patches.iter().any(|m| m.subshape_materials[1] == material));
         }
     }
 

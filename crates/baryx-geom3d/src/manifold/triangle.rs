@@ -301,7 +301,7 @@ impl MeshBox {
         let dir = -(n + span * min_f32(1., max_f32(0., blend))).normalize_or_zero();
         let depth = min_f32(limit, coords(self.half)[axis] * 0.01);
         let mut patch = Manifold3d::with_normal(dir);
-        let mut sides = 0;
+        let mut bearing_sides = 0;
         for (j, a) in verts.into_iter().enumerate() {
             let x = (p - a).dot(n) / dir.dot(n);
             let y = (q - a).dot(m) / dir.dot(m);
@@ -310,7 +310,10 @@ impl MeshBox {
                 return None;
             }
             let right = y < x;
-            sides |= 1 << usize::from(right);
+            // A speculative point cannot support the blended reaction.
+            if gap <= 1.0e-5 {
+                bearing_sides |= 1 << usize::from(right);
+            }
             let b = a + dir * gap;
             let local = b - tb.p;
             let (_, owner) = faces
@@ -326,7 +329,7 @@ impl MeshBox {
             patch.points[j].subshape_b = owner.id;
         }
         // On a single flank, the plane normal must still drive sliding.
-        (sides == 3).then_some(patch)
+        (bearing_sides == 3).then_some(patch)
     }
     fn collide(
         &self,
