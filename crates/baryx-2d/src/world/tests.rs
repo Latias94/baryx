@@ -1339,3 +1339,89 @@ fn deferred_bvh_publication_batches_sah_and_exposes_unsynced_queries() {
     );
     assert!(hits.is_empty());
 }
+
+#[test]
+fn stationary_box_plan_is_transient_and_tracks_replaced_edges() {
+    let mut w = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let floor = w
+        .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+        .unwrap();
+    let rect = |x| {
+        ShapeDesc2d::new(Shape2d::Box(
+            baryx_geom2d::Box2d::try_new(Vec2::new(x, 0.5)).unwrap(),
+        ))
+    };
+    w.attach_shape(floor, rect(5.)).unwrap();
+    let mut fixtures = Vec::new();
+    for x in [-2., 2.] {
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(x, 0.5)))
+            .unwrap();
+        fixtures.push(w.attach_shape(b, rect(0.5)).unwrap());
+    }
+    w.set_shape_filter(fixtures[1], CollisionFilter::NONE)
+        .unwrap();
+    w.step(1. / 60.).unwrap();
+    assert_eq!(w.contacts.len(), 1);
+    assert!(w.islands.boxes.iter().any(Option::is_some));
+    let mut snapshot = World2dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    assert!(snapshot.islands.boxes.is_empty());
+    w.step(1. / 60.).unwrap();
+    assert!(w.solver_scratch.reuse_joint_graph);
+    let expected = w.state_digest(DigestMode::ExactInternal).unwrap();
+    w.set_shape_filter(fixtures[0], CollisionFilter::NONE)
+        .unwrap();
+    w.set_shape_filter(fixtures[1], CollisionFilter::ALL)
+        .unwrap();
+    w.step(1. / 60.).unwrap();
+    assert_eq!(w.contacts.len(), 1);
+    assert!(!w.solver_scratch.reuse_joint_graph);
+    w.restore_snapshot(&snapshot).unwrap();
+    assert!(w.islands.boxes.is_empty());
+    w.step(1. / 60.).unwrap();
+    assert!(!w.solver_scratch.reuse_joint_graph);
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), expected);
+}
+
+#[test]
+fn quarantine_rebuild_commits_zero_duration_sleep_in_slot_order() {
+    let mut w = World2d::try_with_config(
+        -Vec2::Y,
+        SolverConfig {
+            enable_sleeping: true,
+            sleep_time_threshold: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+    let c = w.create_body(BodyDesc2d::dynamic_at(-Vec2::X)).unwrap();
+    for id in [a, b, c] {
+        w.attach_shape(id, circle()).unwrap();
+    }
+    for id in [c, a] {
+        w.bodies[id.index as usize].force.x = f32::INFINITY;
+    }
+    w.step(1. / 60.).unwrap();
+    assert_eq!(
+        w.events
+            .quarantined
+            .iter()
+            .map(|q| q.body_id)
+            .collect::<Vec<_>>(),
+        [a, c]
+    );
+    assert_eq!(w.moved_bodies.len(), 1);
+    assert_eq!(w.moved_bodies[0].body_id, b);
+    assert!(w.moved_bodies[0].fell_asleep);
+    assert!(!w.bodies[b.index as usize].awake);
+}
