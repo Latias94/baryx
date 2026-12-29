@@ -90,7 +90,7 @@ fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
     )
     .unwrap();
     let mut fresh = w.clone();
-    fresh.solver_scratch = ScratchSolver2d::default();
+    fresh.solver_scratch = ScratchSolver2d::new_boxed();
     for world in [&mut w, &mut fresh] {
         world.step_with_scheduler(dt, &InlineScheduler).unwrap();
         assert_eq!(world.contacts[0].manifold.point_count, 1);

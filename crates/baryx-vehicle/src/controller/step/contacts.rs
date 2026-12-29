@@ -120,13 +120,14 @@ pub(super) fn estimate_bar_loads<P>(desc: &VehicleDesc3d, frame: &mut Frame<P>) 
     }
 }
 
-pub(super) fn contact_samples<P: WorldPos3>(
+pub(super) fn contact_samples_into<P: WorldPos3>(
     desc: &VehicleDesc3d,
     frame: &Frame<P>,
     previous: &Frame<P>,
-) -> [WheelState3d<P>; MAX_WHEELS] {
-    let mut samples = frame.wheels;
-    for (i, (&d, w)) in desc.wheels.iter().zip(&mut samples).enumerate() {
+    out: &mut [WheelState3d<P>],
+) {
+    out.copy_from_slice(&frame.wheels);
+    for (i, (&d, w)) in desc.wheels.iter().zip(out.iter_mut()).enumerate() {
         if w.grounded {
             (w.longitudinal_slip, w.lateral_slip) = pre_solve_slip(
                 d,
@@ -135,7 +136,6 @@ pub(super) fn contact_samples<P: WorldPos3>(
             );
         }
     }
-    samples
 }
 
 fn pre_solve_slip(desc: crate::WheelDesc3d, angular_velocity: f32, patch_vel: Vec2) -> (f32, f32) {

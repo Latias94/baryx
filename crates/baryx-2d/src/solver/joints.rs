@@ -183,10 +183,10 @@ impl JointStage<'_> {
         // Pull-step ranges borrow the same proofs without rebuilding verifier stamps.
         let dynamic = scratch.awake_states.len();
         let readonly = scratch.readonly_states.len();
-        let mut ranges = scratch
-            .joint_colors
-            .each_ref()
-            .map(|color| (color.pins.start, color.pins.end, true));
+        let mut ranges = core::array::from_fn::<_, OVERFLOW_COLOR_INDEX, _>(|i| {
+            let color = &scratch.joint_colors[i];
+            (color.pins.start, color.pins.end, true)
+        });
         pairs
             .pins
             .verify_stages(dynamic, readonly, &ranges, &mut scratch.verifier)?;

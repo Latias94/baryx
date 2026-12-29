@@ -12,6 +12,7 @@
 //!
 //! Out-of-domain owners return a capacity error without inserting a constraint.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use baryx_foundation::error::PhysicsError;
 
@@ -123,6 +124,14 @@ impl ColorBucket {
     }
 }
 
+static EMPTY_COLORS: [ColorBucket; OVERFLOW_COLOR_INDEX] = [const {
+    ColorBucket {
+        contacts: Vec::new(),
+        mesh_contacts: Vec::new(),
+        joints: Vec::new(),
+    }
+}; OVERFLOW_COLOR_INDEX];
+
 /// Flat 32-color `ConstraintGraph` with O(1) transposed `u32` per-body masks.
 #[derive(Clone, Debug)]
 pub struct ConstraintGraph {
@@ -132,8 +141,9 @@ pub struct ConstraintGraph {
     dynamic_overflow: ColorBucket,
     static_overflow: ColorBucket,
     mesh_scratch: Vec<(u32, u8)>,
-    /// 31 parallel colors (`0..=30`) only. Tag `31` selects one of the two serial spills.
-    colors: [ColorBucket; OVERFLOW_COLOR_INDEX],
+    /// 31 parallel colors (`0..=30`) only, lazily heap-allocated on first insert. Tag `31` selects
+    /// one of the two serial spills.
+    colors: Option<Box<[ColorBucket]>>,
 }
 
 impl Default for ConstraintGraph {
@@ -143,7 +153,7 @@ impl Default for ConstraintGraph {
 }
 
 impl ConstraintGraph {
-    /// Creates an empty 32-color constraint graph.
+    /// Creates an empty 32-color constraint graph without heap allocation.
     pub fn new() -> Self {
         Self {
             body_color_masks: Vec::new(),
@@ -151,8 +161,17 @@ impl ConstraintGraph {
             dynamic_overflow: ColorBucket::default(),
             static_overflow: ColorBucket::default(),
             mesh_scratch: Vec::new(),
-            colors: core::array::from_fn(|_| ColorBucket::default()),
+            colors: None,
         }
+    }
+
+    #[inline]
+    fn colors_mut(&mut self) -> &mut [ColorBucket] {
+        self.colors.get_or_insert_with(|| {
+            let mut buckets = Vec::with_capacity(OVERFLOW_COLOR_INDEX);
+            buckets.resize_with(OVERFLOW_COLOR_INDEX, ColorBucket::default);
+            buckets.into_boxed_slice()
+        })
     }
 
     /// Extends the mask array or reports an unsupported dense capacity.
@@ -177,8 +196,10 @@ impl ConstraintGraph {
         self.articulation_masks.fill(0);
         self.dynamic_overflow.clear_preserving_capacity();
         self.static_overflow.clear_preserving_capacity();
-        for bucket in &mut self.colors {
-            bucket.clear_preserving_capacity();
+        if let Some(colors) = &mut self.colors {
+            for bucket in colors.iter_mut() {
+                bucket.clear_preserving_capacity();
+            }
         }
     }
 
@@ -190,8 +211,14 @@ impl ConstraintGraph {
         dst.articulation_masks.clone_from(&self.articulation_masks);
         self.dynamic_overflow.copy_into(&mut dst.dynamic_overflow);
         self.static_overflow.copy_into(&mut dst.static_overflow);
-        for (src, target) in self.colors.iter().zip(&mut dst.colors) {
-            src.copy_into(target);
+        if let Some(src_colors) = &self.colors {
+            for (src, target) in src_colors.iter().zip(dst.colors_mut().iter_mut()) {
+                src.copy_into(target);
+            }
+        } else if let Some(dst_colors) = &mut dst.colors {
+            for target in dst_colors.iter_mut() {
+                target.clear_preserving_capacity();
+            }
         }
     }
 
@@ -276,13 +303,14 @@ impl ConstraintGraph {
         Ok(color as usize)
     }
     fn insert(&mut self, color: usize, ground: bool, add: impl FnOnce(&mut ColorBucket)) {
-        add(if color != OVERFLOW_COLOR_INDEX {
-            &mut self.colors[color]
+        let bucket = if color != OVERFLOW_COLOR_INDEX {
+            &mut self.colors_mut()[color]
         } else if ground {
             &mut self.static_overflow
         } else {
             &mut self.dynamic_overflow
-        });
+        };
+        add(bucket);
     }
 
     /// Adds a contact only if all body indices fit the dense domain.
@@ -334,13 +362,15 @@ impl ConstraintGraph {
     }
     /// Groups mesh pairs after coloring while retaining insertion order within each count.
     pub fn sort_mesh_contacts(&mut self) {
-        for b in self
-            .colors
-            .iter_mut()
-            .chain([&mut self.dynamic_overflow, &mut self.static_overflow])
-        {
-            b.sort_mesh_contacts(&mut self.mesh_scratch);
+        if let Some(colors) = &mut self.colors {
+            for b in colors.iter_mut() {
+                b.sort_mesh_contacts(&mut self.mesh_scratch);
+            }
         }
+        self.dynamic_overflow
+            .sort_mesh_contacts(&mut self.mesh_scratch);
+        self.static_overflow
+            .sort_mesh_contacts(&mut self.mesh_scratch);
     }
     /// Serial dynamic constraints.
     pub fn dynamic_overflow(&self) -> &ColorBucket {
@@ -352,12 +382,13 @@ impl ConstraintGraph {
     }
     /// Visits each physical bucket once, including empty passes.
     pub fn ordered_color_stages(&self) -> impl Iterator<Item = (ColorStage, &ColorBucket)> {
+        let colors = self.colors();
         (0..DYNAMIC_COLOR_COUNT)
-            .map(|i| (ColorStage::Dynamic(i), &self.colors[i]))
+            .map(move |i| (ColorStage::Dynamic(i), &colors[i]))
             .chain([(ColorStage::DynamicOverflow, &self.dynamic_overflow)])
             .chain(
                 (DYNAMIC_COLOR_COUNT..OVERFLOW_COLOR_INDEX)
-                    .map(|i| (ColorStage::Static(i), &self.colors[i])),
+                    .map(move |i| (ColorStage::Static(i), &colors[i])),
             )
             .chain([(ColorStage::StaticOverflow, &self.static_overflow)])
     }
@@ -375,12 +406,16 @@ impl ConstraintGraph {
 
     /// Returns a parallel bucket for indices 0 through 30 only.
     pub fn get_color(&self, color_index: usize) -> Option<&ColorBucket> {
-        self.colors.get(color_index)
+        self.colors().get(color_index)
     }
 
     /// All parallel buckets in ascending color order, excluding serial spills.
     pub fn colors(&self) -> &[ColorBucket; OVERFLOW_COLOR_INDEX] {
-        &self.colors
+        self.colors.as_deref().map_or(&EMPTY_COLORS, |buckets| {
+            buckets
+                .try_into()
+                .expect("ConstraintGraph parallel color slice has fixed length")
+        })
     }
 
     /// Returns the transposed per-body occupancy masks (for deterministic digesting & inspection).

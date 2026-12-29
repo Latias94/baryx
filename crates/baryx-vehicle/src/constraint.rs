@@ -79,7 +79,7 @@ impl Binding {
 
     pub(crate) fn block<P: WorldPos3>(
         &self,
-        frame: Frame<P>,
+        frame: Box<Frame<P>>,
         drive: Drivetrain,
     ) -> VehicleConstraint<P> {
         VehicleConstraint {
@@ -93,34 +93,44 @@ impl Binding {
                 Vec::with_capacity(n * (n - 1) / 2)
             },
             frame,
-            work: Box::new(Work {
-                drive,
-                patches: [Patch::default(); MAX_WHEELS],
-                velocity: [0.; MAX_VEHICLE_ROWS],
-                support: [0; MAX_WHEELS],
-                coupled: [false; MAX_WHEELS],
-                active: false,
-            }),
+            work: Work::new_boxed(drive),
         }
     }
 }
 struct Work {
     drive: Drivetrain,
-    patches: [Patch; MAX_WHEELS],
+    patches: Box<[Patch]>,
     velocity: [f32; MAX_VEHICLE_ROWS],
     support: [usize; MAX_WHEELS],
     coupled: [bool; MAX_WHEELS],
     active: bool,
 }
+impl Work {
+    #[inline(never)]
+    fn new_boxed(drive: Drivetrain) -> Box<Self> {
+        let mut patches = Vec::with_capacity(MAX_WHEELS);
+        patches.resize_with(MAX_WHEELS, Patch::default);
+        Box::new(Self {
+            drive,
+            patches: patches.into_boxed_slice(),
+            velocity: [0.; MAX_VEHICLE_ROWS],
+            support: [0; MAX_WHEELS],
+            coupled: [false; MAX_WHEELS],
+            active: false,
+        })
+    }
+}
 pub(crate) struct VehicleConstraint<P> {
     pub binding: Binding,
     pub(crate) pairs: Vec<LinkPair>,
-    pub(crate) frame: Frame<P>,
+    pub(crate) frame: Box<Frame<P>>,
     work: Box<Work>,
 }
 impl<P: WorldPos3 + 'static> Clone for VehicleConstraint<P> {
     fn clone(&self) -> Self {
-        let mut block = self.binding.block(self.frame.clone(), self.work.drive);
+        let mut block = self
+            .binding
+            .block(self.frame.clone_boxed(), self.work.drive);
         block.pairs.clone_from(&self.pairs);
         block
     }

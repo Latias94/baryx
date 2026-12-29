@@ -1,5 +1,5 @@
 use crate::mobility::{LinkSupport, Mobility};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use baryx_3d::ShapeId;
 use core::marker::PhantomData;
 
@@ -247,6 +247,45 @@ impl<P: WorldPos3> Frame<P> {
             prepared_tick: self.prepared_tick,
         }
     }
+    pub fn copy_from_checkpoint(&mut self, c: &Checkpoint<P>) {
+        self.drive = c.drive;
+        self.history = c.history;
+        self.excluded.clone_from(&c.excluded);
+        self.controls = c.controls;
+        self.wheels = c.wheels;
+        self.drivetrain = c.drivetrain;
+        self.shift_time = c.shift_time;
+        self.prepared_tick = c.prepared_tick;
+        self.setup = Default::default();
+        self.corners.fill(Corner::default());
+        self.ext_corners.fill(CornerExt::default());
+        self.links.fill(None);
+    }
+    #[inline(never)]
+    pub fn clone_boxed(&self) -> Box<Self> {
+        Box::new(self.clone())
+    }
+    #[inline(never)]
+    pub fn new_boxed(idle_rpm: f32) -> Box<Self> {
+        Box::new(Self {
+            setup: Default::default(),
+            drive: Default::default(),
+            history: [WheelHistory::default(); MAX_WHEELS],
+            corners: [Corner::default(); MAX_WHEELS],
+            ext_corners: [CornerExt::default(); MAX_WHEELS],
+            links: [None; MAX_WHEELS],
+            excluded: Arc::default(),
+            controls: Controls::Car,
+            wheels: [WheelState3d::default(); MAX_WHEELS],
+            drivetrain: DrivetrainState {
+                gear: Gear::Forward(1),
+                engine_rpm: idle_rpm,
+            },
+            shift_time: 0.0,
+            prepared_tick: None,
+        })
+    }
+    #[cfg(test)]
     pub fn from_checkpoint(c: &Checkpoint<P>) -> Self {
         Self {
             drive: c.drive,
@@ -264,9 +303,13 @@ impl<P: WorldPos3> Frame<P> {
         }
     }
     pub fn new(idle_rpm: f32) -> Self {
-        Self::from_checkpoint(&Checkpoint {
+        Self {
+            setup: Default::default(),
             drive: Default::default(),
             history: [WheelHistory::default(); MAX_WHEELS],
+            corners: [Corner::default(); MAX_WHEELS],
+            ext_corners: [CornerExt::default(); MAX_WHEELS],
+            links: [None; MAX_WHEELS],
             excluded: Arc::default(),
             controls: Controls::Car,
             wheels: [WheelState3d::default(); MAX_WHEELS],
@@ -276,7 +319,7 @@ impl<P: WorldPos3> Frame<P> {
             },
             shift_time: 0.0,
             prepared_tick: None,
-        })
+        }
     }
 }
 

@@ -148,6 +148,10 @@ impl Default for SpatialLayers3d {
     }
 }
 impl SpatialLayers3d {
+    #[inline(never)]
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self::default())
+    }
     fn tree(&self, owner: ProxyOwner) -> &DynamicBvh4_3d {
         match owner {
             ProxyOwner::Sleeping => &self.sleeping,
@@ -325,6 +329,16 @@ impl<'a, P: WorldPos3> BodyStorageView<'a, P> {
     }
 }
 impl<P: WorldPos3> State<P> {
+    #[inline(never)]
+    fn new_default_boxed() -> Box<Self> {
+        Box::new(Self::default())
+    }
+    #[inline(never)]
+    fn new_world_boxed() -> Box<Self> {
+        let mut s = Box::new(Self::default());
+        s.gravity = Vec3::new(0.0, -9.81, 0.0);
+        s
+    }
     fn body_storage(&self) -> BodyStorageView<'_, P> {
         BodyStorageView {
             config: self.config,
@@ -437,6 +451,10 @@ struct Pools<P> {
     reserved_slots: usize,
 }
 impl<P: WorldPos3> Pools<P> {
+    #[inline(never)]
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self::default())
+    }
     pub(super) fn disabled_set_mut<'a>(
         &mut self,
         cold: &'a mut ColdSets<P>,
@@ -512,24 +530,29 @@ struct CowPools {
 struct CowPoolUndo {
     original: Option<CowPools>,
 }
+#[inline(never)]
+fn new_boxed_islands() -> Box<PersistentIslandGraph> {
+    Box::new(PersistentIslandGraph::default())
+}
+
 /// Shared implementation for the two supported position types.
 pub struct World3dCore<P: WorldPos3> {
-    s: State<P>,
+    s: Box<State<P>>,
     moves: Vec<BodyMoveRecord3d<P>>,
     staging: Vec<BodyMoveRecord3d<P>>,
-    pools: Pools<P>,
+    pools: Box<Pools<P>>,
     journal: Option<Box<CoreCheckpoint3d<P>>>,
     proxies_by_shape: Vec<Option<DynamicProxyId>>,
-    layers: SpatialLayers3d,
-    broad: Broad,
+    layers: Box<SpatialLayers3d>,
+    broad: Box<Broad>,
     // Derived from awake slots. A decoded world starts with an unbuilt count.
     awake_sleep_eligible_count: Option<usize>,
     finalized: Vec<Option<Finalized<P>>>,
-    islands: PersistentIslandGraph,
+    islands: Box<PersistentIslandGraph>,
     events: StepEvents,
     log: DeterminismLog,
     session: StepSession,
-    solver: solver::Scratch,
+    solver: Box<solver::Scratch>,
     combiners: hooks::MaterialCombiners,
     profile: StepProfile3d,
     spare_passage: hooks::Passage,
@@ -556,22 +579,19 @@ impl<P: WorldPos3> Default for World3dCore<P> {
         Self {
             moves: Vec::new(),
             staging: Vec::new(),
-            s: State {
-                gravity: Vec3::new(0.0, -9.81, 0.0),
-                ..Default::default()
-            },
-            pools: Default::default(),
+            s: State::new_world_boxed(),
+            pools: Pools::new_boxed(),
             journal: None,
             proxies_by_shape: Vec::new(),
-            layers: Default::default(),
-            broad: Default::default(),
+            layers: SpatialLayers3d::new_boxed(),
+            broad: Broad::new_boxed(),
             awake_sleep_eligible_count: None,
             finalized: Vec::new(),
-            islands: Default::default(),
+            islands: new_boxed_islands(),
             events: Default::default(),
             log: Default::default(),
             session: StepSession::default(),
-            solver: Default::default(),
+            solver: solver::Scratch::new_boxed(),
             combiners: Default::default(),
             profile: Default::default(),
             spare_passage: Default::default(),

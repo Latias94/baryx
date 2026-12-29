@@ -5,8 +5,26 @@ use crate::error::PhysicsError::CapacityExceeded;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-type Page<T, const N: usize> = Arc<[T; N]>;
-type Directory<T, const N: usize> = Arc<Vec<Page<T, N>>>;
+type Page<T> = Arc<[T]>;
+type Directory<T> = Arc<Vec<Page<T>>>;
+
+#[inline]
+fn alloc_default_page<T: Default>(len: usize) -> Page<T> {
+    Arc::from_iter((0..len).map(|_| T::default()))
+}
+
+#[inline]
+fn clone_page_on_heap<T: Clone>(page: &[T]) -> Page<T> {
+    Arc::from_iter(page.iter().cloned())
+}
+
+#[inline]
+fn page_mut<T: Clone>(page: &mut Page<T>) -> &mut [T] {
+    if Arc::get_mut(page).is_none() {
+        *page = clone_page_on_heap(page);
+    }
+    Arc::get_mut(page).expect("unique page")
+}
 
 const MAX_AUTO_RECYCLE_PAGES: usize = 1024;
 const MAX_AUTO_RECYCLE_ROOTS: usize = 64;
@@ -20,8 +38,8 @@ const MAX_AUTO_RECYCLE_ROOTS: usize = 64;
 /// fallback allocations so repeated restore/write cycles reach steady-state zero allocations.
 #[derive(Debug, Default)]
 pub struct CowPagePool<T: Clone + Default, const N: usize> {
-    pages: Vec<Page<T, N>>,
-    roots: Vec<Directory<T, N>>,
+    pages: Vec<Page<T>>,
+    roots: Vec<Directory<T>>,
     page_limit: Option<usize>,
     root_limit: Option<usize>,
     root_width: usize,
@@ -60,8 +78,7 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
             self.pages.truncate(limit);
         }
         while self.pages.len() < count {
-            self.pages
-                .push(Arc::new(core::array::from_fn(|_| T::default())));
+            self.pages.push(alloc_default_page(N));
         }
         self.page_limit = Some(limit);
         Ok(())
@@ -96,7 +113,7 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
             .max(1)
             .checked_mul(width)
             .ok_or(CapacityExceeded)?;
-        core::alloc::Layout::array::<Page<T, N>>(slots).map_err(|_| CapacityExceeded)?;
+        core::alloc::Layout::array::<Page<T>>(slots).map_err(|_| CapacityExceeded)?;
         self.roots
             .try_reserve(count.saturating_sub(self.roots.len()))
             .map_err(|_| CapacityExceeded)?;
@@ -127,7 +144,7 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         self.root_limit.unwrap_or(self.auto_root_cap)
     }
 
-    fn take_or_alloc_root(&mut self, min_width: usize) -> Directory<T, N> {
+    fn take_or_alloc_root(&mut self, min_width: usize) -> Directory<T> {
         if let Some(pos) = self.roots.iter().rposition(|r| r.capacity() >= min_width) {
             return self.roots.swap_remove(pos);
         }
@@ -144,16 +161,17 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
 
     /// Accepts only uniquely owned pages, up to the reserved limit (or observed high-water mark
     /// in unbounded default mode) without allocating.
-    pub fn recycle(&mut self, mut page: Page<T, N>) {
+    pub fn recycle(&mut self, mut page: Page<T>) {
         if self.pages.len() < self.effective_page_limit()
             && self.pages.len() < self.pages.capacity()
+            && page.len() == N
             && Arc::get_mut(&mut page).is_some()
         {
             self.pages.push(page);
         }
     }
     /// Takes unique scratch storage. Recycled contents must be overwritten before use.
-    pub fn take_or_alloc(&mut self) -> Page<T, N> {
+    pub fn take_or_alloc(&mut self) -> Page<T> {
         if let Some(page) = self.pages.pop() {
             return page;
         }
@@ -162,14 +180,14 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
             let need = self.auto_page_cap.saturating_sub(self.pages.len());
             let _ = self.pages.try_reserve(need);
         }
-        Arc::new(core::array::from_fn(|_| T::default()))
+        alloc_default_page(N)
     }
 }
 
-/// Copy-on-write vector partitioned into fixed-capacity `Arc<[T; PAGE_SIZE]>` pages.
+/// Copy-on-write vector partitioned into fixed-capacity heap-allocated `Arc<[T]>` pages.
 #[derive(Clone, Debug)]
 pub struct PagedCowVec<T: Clone + Default, const PAGE_SIZE: usize> {
-    pages: Directory<T, PAGE_SIZE>,
+    pages: Directory<T>,
     len: usize,
     epoch: u64,
 }
@@ -236,7 +254,7 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
         let page = index / PAGE_SIZE;
         let slot = index % PAGE_SIZE;
         self.epoch = self.epoch.wrapping_add(1);
-        Some(&mut Arc::make_mut(&mut Arc::make_mut(&mut self.pages)[page])[slot])
+        Some(&mut page_mut(&mut Arc::make_mut(&mut self.pages)[page])[slot])
     }
 
     /// Appends `value`, allocating a new page only when crossing a `PAGE_SIZE` boundary.
@@ -245,11 +263,11 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
         let page = index / PAGE_SIZE;
         let slot = index % PAGE_SIZE;
         if page == self.pages.len() {
-            let mut block = core::array::from_fn(|_| T::default());
-            block[0] = value;
-            Arc::make_mut(&mut self.pages).push(Arc::new(block));
+            let mut block = alloc_default_page(PAGE_SIZE);
+            Arc::get_mut(&mut block).expect("fresh page")[0] = value;
+            Arc::make_mut(&mut self.pages).push(block);
         } else {
-            Arc::make_mut(&mut Arc::make_mut(&mut self.pages)[page])[slot] = value;
+            page_mut(&mut Arc::make_mut(&mut self.pages)[page])[slot] = value;
         }
         self.len += 1;
         self.epoch = self.epoch.wrapping_add(1);
@@ -274,7 +292,7 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
             pages
                 .try_reserve(count - pages.len())
                 .map_err(|_| CapacityExceeded)?;
-            pages.resize_with(count, || Arc::new(core::array::from_fn(|_| T::default())));
+            pages.resize_with(count, || alloc_default_page(PAGE_SIZE));
         }
         self.len = new_len;
         self.epoch = self.epoch.wrapping_add(1);
@@ -363,7 +381,7 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
         let page = &mut Arc::get_mut(&mut self.pages)?[index / PAGE_SIZE];
         if Arc::get_mut(page).is_none() {
             let mut spare = pool.take_or_alloc();
-            Arc::get_mut(&mut spare)?.clone_from_slice(page.as_slice());
+            Arc::get_mut(&mut spare)?.clone_from_slice(page);
             *page = spare;
         }
         self.epoch = self.epoch.wrapping_add(1);
@@ -614,7 +632,10 @@ mod tests {
             assert_eq!(live.pages.as_ptr(), entries_ptr);
             let cur_a = Arc::as_ptr(&live.pages[0]);
             let cur_b = Arc::as_ptr(&live.pages[2]);
-            assert!((cur_a == p0_ptr && cur_b == p2_ptr) || (cur_a == p2_ptr && cur_b == p0_ptr));
+            assert!(
+                (core::ptr::eq(cur_a, p0_ptr) && core::ptr::eq(cur_b, p2_ptr))
+                    || (core::ptr::eq(cur_a, p2_ptr) && core::ptr::eq(cur_b, p0_ptr))
+            );
             assert!(pool.pages.is_empty() && pool.roots.is_empty());
             live.restore_from_pooled(&snapshot, &mut pool);
             assert_eq!((pool.pages.len(), pool.roots.len()), (2, 1));

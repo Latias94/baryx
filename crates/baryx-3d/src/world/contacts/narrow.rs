@@ -277,7 +277,7 @@ impl NarrowBlock {
                     let (query, surface) = if flip { (tc, ta) } else { (ta, tc) };
                     let opts = options(flip);
                     if opts.active_edge_movement_direction.is_some() {
-                        geom::manifold::collide_surface_3d_with_options(
+                        geom::manifold::collide_surface_3d_with_options_and_scratch(
                             other,
                             query,
                             if flip { left } else { right },
@@ -285,6 +285,7 @@ impl NarrowBlock {
                             limit,
                             opts,
                             mode,
+                            &mut self.mesh_scratch,
                             &mut self.mesh,
                         );
                         self.manifolds.extend(
@@ -319,12 +320,20 @@ impl NarrowBlock {
                 }
                 (m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_)), other) => {
                     self.has_mesh = true;
-                    if let Some(patch) =
-                        flat_grid(da, ta, other, tc, limit, true, mode, &mut self.mesh)
-                    {
+                    if let Some(patch) = flat_grid(
+                        da,
+                        ta,
+                        other,
+                        tc,
+                        limit,
+                        true,
+                        mode,
+                        &mut self.mesh_scratch,
+                        &mut self.mesh,
+                    ) {
                         self.manifolds.push(patch);
                     } else {
-                        geom::manifold::collide_surface_3d_with_options(
+                        geom::manifold::collide_surface_3d_with_options_and_scratch(
                             other,
                             tc,
                             m,
@@ -332,6 +341,7 @@ impl NarrowBlock {
                             limit,
                             options(true),
                             mode,
+                            &mut self.mesh_scratch,
                             &mut self.mesh,
                         );
                         self.manifolds
@@ -340,12 +350,20 @@ impl NarrowBlock {
                 }
                 (other, m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_))) => {
                     self.has_mesh = true;
-                    if let Some(patch) =
-                        flat_grid(dc, tc, other, ta, limit, false, mode, &mut self.mesh)
-                    {
+                    if let Some(patch) = flat_grid(
+                        dc,
+                        tc,
+                        other,
+                        ta,
+                        limit,
+                        false,
+                        mode,
+                        &mut self.mesh_scratch,
+                        &mut self.mesh,
+                    ) {
                         self.manifolds.push(patch);
                     } else {
-                        geom::manifold::collide_surface_3d_with_options(
+                        geom::manifold::collide_surface_3d_with_options_and_scratch(
                             other,
                             ta,
                             m,
@@ -353,6 +371,7 @@ impl NarrowBlock {
                             limit,
                             options(false),
                             mode,
+                            &mut self.mesh_scratch,
                             &mut self.mesh,
                         );
                         self.manifolds.extend_from_slice(&self.mesh);
@@ -694,6 +713,7 @@ pub(super) fn flat_grid(
     limit: f32,
     first: bool,
     mode: SimdMode,
+    mesh_scratch: &mut geom::manifold::MeshContactScratch3d,
     scratch: &mut Vec<Manifold3d>,
 ) -> Option<Manifold3d> {
     if tf.q != Quat::IDENTITY || t.q != Quat::IDENTITY {
@@ -768,7 +788,17 @@ pub(super) fn flat_grid(
     if [near.x, near.z, far.x, far.z].contains(&0.) {
         // A flush rim requires the full surface SAT. Preserve the four stable
         // support corners only after the general path confirms the plane.
-        geom::collide_surface_3d(other, t, surface, tf, limit, mode, scratch);
+        geom::manifold::collide_surface_3d_with_options_and_scratch(
+            other,
+            t,
+            surface,
+            tf,
+            limit,
+            geom::ShapeQueryOptions3d::default(),
+            mode,
+            mesh_scratch,
+            scratch,
+        );
         if scratch.is_empty()
             || scratch
                 .iter()

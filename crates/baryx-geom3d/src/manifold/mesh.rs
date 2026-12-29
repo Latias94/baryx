@@ -8,6 +8,7 @@ use crate::{
     trimesh::{MeshCandidateCache3d, SurfaceTriangle},
     valid_tf,
 };
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use baryx_foundation::{
     math::{Aabb3, Transform3, Vec3},
@@ -77,6 +78,33 @@ pub fn collide_surface_3d_with_options(
     mode: SimdMode,
     out: &mut Vec<Manifold3d>,
 ) {
+    collide_surface_3d_with_options_and_scratch(
+        a,
+        ta,
+        b,
+        tb,
+        limit,
+        options,
+        mode,
+        &mut MeshContactScratch3d::default(),
+        out,
+    );
+}
+
+/// Collect up to eight clustered surface patches honoring `options` using caller-owned scratch
+/// buffers (zero steady-state heap allocations once `scratch` is warmed).
+#[allow(clippy::too_many_arguments)]
+pub fn collide_surface_3d_with_options_and_scratch(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    options: ShapeQueryOptions3d,
+    mode: SimdMode,
+    scratch: &mut MeshContactScratch3d,
+    out: &mut Vec<Manifold3d>,
+) {
     out.clear();
     visit_clustered_with_options(
         a.baked(),
@@ -87,7 +115,7 @@ pub fn collide_surface_3d_with_options(
         mode,
         options,
         None,
-        &mut MeshContactScratch3d::default(),
+        scratch,
         |m| out.push(m),
     );
 }
@@ -148,11 +176,46 @@ pub(super) fn deepest_patch(
     result
 }
 
+struct MeshScratchBuf {
+    clusters: Box<[ContactCluster]>,
+    faces: Box<[SurfaceTriangle]>,
+}
+
+impl MeshScratchBuf {
+    #[inline(never)]
+    fn new_boxed() -> Box<Self> {
+        let mut clusters = Vec::with_capacity(8);
+        clusters.resize_with(8, ContactCluster::default);
+        let mut faces = Vec::with_capacity(12);
+        faces.resize_with(12, SurfaceTriangle::default);
+        Box::new(Self {
+            clusters: clusters.into_boxed_slice(),
+            faces: faces.into_boxed_slice(),
+        })
+    }
+}
+
 /// Reusable contact reduction buffers. Only the current visit's prefixes are live.
+///
+/// Backing storage is allocated lazily on the heap on first use (or eagerly via [`Self::warm`])
+/// so embedding or default-constructing this type costs zero stack space and zero heap allocations
+/// for worlds without mesh surfaces.
 #[derive(Default)]
 pub struct MeshContactScratch3d {
-    clusters: [ContactCluster; 8],
-    faces: [SurfaceTriangle; 12],
+    buf: Option<Box<MeshScratchBuf>>,
+}
+
+impl MeshContactScratch3d {
+    /// Pre-allocates the internal heap reduction buffers so subsequent surface queries perform
+    /// zero heap allocations.
+    pub fn warm(&mut self) {
+        let _ = self.ensure_buf();
+    }
+
+    #[inline]
+    fn ensure_buf(&mut self) -> &mut MeshScratchBuf {
+        self.buf.get_or_insert_with(MeshScratchBuf::new_boxed)
+    }
 }
 
 /// Visit cached mesh patches using caller-owned reduction and welding buffers.
@@ -571,7 +634,7 @@ pub(super) fn visit_clustered_with_options(
         q: tb.q.conjugate() * ta.q,
     };
     let bounds = a.compute_aabb(relative);
-    let MeshContactScratch3d { clusters, faces } = scratch;
+    let MeshScratchBuf { clusters, faces } = scratch.ensure_buf();
     let mut len = 0usize;
     let query = padded(bounds, limit, extra);
     let triangles = mesh.mesh();
@@ -978,23 +1041,30 @@ mod tests {
             let expected = visit(&mut MeshContactScratch3d::default(), &mut cache);
             assert!(!expected.is_empty());
             let poison = Vec3::splat(f32::NAN);
-            for c in &mut scratch.clusters {
-                c.count = 32;
-                c.normal = poison;
-                c.min_sep = f32::NEG_INFINITY;
-                for p in &mut c.points {
-                    p.point = poison;
-                    p.normal_impulse = 42.;
-                    p.separation = f32::NAN;
+            {
+                let buf = scratch.ensure_buf();
+                for c in buf.clusters.iter_mut() {
+                    c.count = 32;
+                    c.normal = poison;
+                    c.min_sep = f32::NEG_INFINITY;
+                    for p in &mut c.points {
+                        p.point = poison;
+                        p.normal_impulse = 42.;
+                        p.separation = f32::NAN;
+                    }
+                }
+                for f in buf.faces.iter_mut() {
+                    f.vertices = [poison; 3];
+                    f.normal = poison;
+                    f.id = u32::MAX;
                 }
             }
-            for f in &mut scratch.faces {
-                f.vertices = [poison; 3];
-                f.normal = poison;
-                f.id = u32::MAX;
-            }
             assert_eq!(visit(&mut scratch, &mut cache), expected);
-            assert!(scratch.clusters[0].points[31].separation.is_nan());
+            assert!(
+                scratch.ensure_buf().clusters[0].points[31]
+                    .separation
+                    .is_nan()
+            );
         }
     }
     #[test]

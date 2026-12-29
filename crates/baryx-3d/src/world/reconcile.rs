@@ -340,16 +340,16 @@ impl<P: WorldPos3> Snapshot<P> {
         if !self.valid {
             return None;
         }
-        self.s.slot(id).ok()
+        self.state().slot(id).ok()
     }
     /// Pose of the exact generation at capture, including parked bodies.
     pub fn body_transform(&self, id: BodyId) -> Option<BodyPose3d<P>> {
-        let sim = self.s.sim(self.live_slot(id)?);
+        let sim = self.state().sim(self.live_slot(id)?);
         Some(BodyPose3d::new(sim.position, sim.rotation))
     }
     /// Captured linear and angular velocity. Parked bodies are at rest.
     pub fn body_velocity(&self, id: BodyId) -> Option<(Vec3, Vec3)> {
-        let v = self.s.state(self.live_slot(id)?);
+        let v = self.state().state(self.live_slot(id)?);
         Some((v.lin_vel, v.ang_vel))
     }
     /// Captured awake membership.
@@ -377,13 +377,13 @@ impl<P: WorldPos3> World3dCore<P> {
             return;
         }
         snap.valid = false;
+        let d = snap.state_mut();
         let journal = self.journal.get_or_insert_with(Default::default);
-        let d = &mut snap.s;
         let empty = &journal.empty;
         d.tick = 0;
         d.queue.clear();
         #[cfg(feature = "articulation")]
-        d.trees.release_checkpoint_roots(&journal.empty_topology);
+        d.trees.release_checkpoint_roots(&empty.topology);
         d.release_cold_roots(empty);
         recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
         let disabled =

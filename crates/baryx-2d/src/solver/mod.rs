@@ -1,6 +1,7 @@
 //! Wide-SIMD (`Avx2 W8 == Sse2 W4 == Neon W4 == Wasm128 W4 == Scalar4`) 2D TGS Soft solver
 //! running over Miri-clean `DisjointBodyStates` with zero `unsafe` code in `baryx-2d` (ADR-0007).
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use baryx_core::disjoint::{
@@ -247,6 +248,13 @@ pub(crate) struct ColorPairs {
     joints: JointPairs,
 }
 
+impl ColorPairs {
+    #[inline(never)]
+    pub(crate) fn new_boxed() -> Box<Self> {
+        Box::new(Self::default())
+    }
+}
+
 /// Maximum deterministic linear speed for dynamic 2D bodies (Box2D v3 `B2_MAX_LINEAR_SPEED`).
 pub(crate) const MAX_LINEAR_SPEED_2D: f32 = 400.0;
 /// Maximum per-step angular rotation for ordinary non-bullet dynamic 2D bodies (Box2D v3 `B2_MAX_ROTATION`).
@@ -270,15 +278,26 @@ pub(crate) struct ScratchSolver2d {
     pub body_to_encoded: Vec<u32>,
     pub need_sweep: bool,
     pub reuse_joint_graph: bool,
-    pub batches_by_color: [Vec<SimdContactBatch2d>; STAGES],
+    pub batches_by_color: Box<[Vec<SimdContactBatch2d>]>,
     pins: joints::PinStorage,
-    joint_colors: [JointColor; OVERFLOW_COLOR_INDEX],
+    joint_colors: Box<[JointColor]>,
     overflow_joints: Vec<PreparedJoint2d>,
     pub verifier: DisjointVerifier,
 }
 
+impl ScratchSolver2d {
+    #[inline(never)]
+    pub(crate) fn new_boxed() -> Box<Self> {
+        Box::new(Self::default())
+    }
+}
+
 impl Default for ScratchSolver2d {
     fn default() -> Self {
+        let mut batches_by_color = Vec::with_capacity(STAGES);
+        batches_by_color.resize_with(STAGES, Vec::new);
+        let mut joint_colors = Vec::with_capacity(OVERFLOW_COLOR_INDEX);
+        joint_colors.resize_with(OVERFLOW_COLOR_INDEX, JointColor::default);
         Self {
             dynamic_awake_bodies: Vec::new(),
             awake_states: Vec::new(),
@@ -291,9 +310,9 @@ impl Default for ScratchSolver2d {
             body_to_encoded: Vec::new(),
             need_sweep: false,
             reuse_joint_graph: false,
-            batches_by_color: core::array::from_fn(|_| Vec::new()),
+            batches_by_color: batches_by_color.into_boxed_slice(),
             pins: Default::default(),
-            joint_colors: Default::default(),
+            joint_colors: joint_colors.into_boxed_slice(),
             overflow_joints: Vec::new(),
             verifier: DisjointVerifier::default(),
         }

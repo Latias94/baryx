@@ -13,7 +13,7 @@ use crate::{
     view::FrameView,
     wind::DEFAULT_MAX_WIND_ZONES,
 };
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use baryx_3d::{
     Aabb3, BodyId, BodyPose3d, BuoyancySurface3d, CollisionFilter, CoreCheckpoint3d, DVec3,
     ExplosionDesc3d, InlineScheduler, PhysicsAreaSystem3d, Quat, QueryView3d, SensorMode, Shape3d,
@@ -314,7 +314,7 @@ pub struct SoftBodyController3d<P: WorldPos3 = Vec3> {
     pub(crate) frame: Frame<P>,
     positions: Vec<P>,
     velocities: Vec<Vec3>,
-    solver: Solver<P>,
+    solver: Box<Solver<P>>,
     checkpoint: CoreCheckpoint3d<P>,
 }
 
@@ -333,7 +333,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let hash = config.fingerprint::<P>(&asset)?;
 
         let frame = Frame::new(&asset, initial_pose, config)?;
-        let solver = Solver::new(&asset, config)?;
+        let solver = Box::new(Solver::new(&asset, config)?);
         let max_n = asset.particle_count() + split_cap;
         let positions = vec![P::default(); max_n];
         let velocities = vec![Vec3::ZERO; max_n];

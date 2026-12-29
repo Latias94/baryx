@@ -18,8 +18,9 @@ mod tests;
 pub(crate) use capsule::segment_point;
 pub use mesh::{
     MeshContactScratch3d, collide_shape_trimesh_3d, collide_surface_3d,
-    collide_surface_3d_with_options, visit_cached_trimesh_3d, visit_cached_trimesh_3d_with_scratch,
-    visit_contact_patches_3d, visit_oriented_patches_3d, visit_oriented_patches_3d_with_options,
+    collide_surface_3d_with_options, collide_surface_3d_with_options_and_scratch,
+    visit_cached_trimesh_3d, visit_cached_trimesh_3d_with_scratch, visit_contact_patches_3d,
+    visit_oriented_patches_3d, visit_oriented_patches_3d_with_options,
 };
 pub(crate) use triangle::triangle_patch_with_options;
 pub use types::{FeatureId3d, Manifold3d, ManifoldPoint3d, box_corner_from_a};

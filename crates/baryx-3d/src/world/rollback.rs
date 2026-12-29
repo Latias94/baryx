@@ -5,12 +5,24 @@ pub type World3dSnapshot = Snapshot<Vec3>;
 #[cfg(feature = "f64-world")]
 pub type World3dF64Snapshot = Snapshot<DVec3>;
 /// Reusable two-tier checkpoint. Spatial acceleration scratch is reconstructed locally.
-#[derive(Default)]
+///
+/// Backing state lives on the heap so rollback ring slots and extension controllers keep a
+/// compact inline footprint while preserving zero-allocation first capture on warmed worlds.
 pub struct Snapshot<P: WorldPos3> {
-    s: State<P>,
+    s: Box<State<P>>,
     valid: bool,
     limits: Option<(usize, usize, usize)>,
     pages: usize,
+}
+impl<P: WorldPos3> Default for Snapshot<P> {
+    fn default() -> Self {
+        Self {
+            s: State::new_default_boxed(),
+            valid: false,
+            limits: None,
+            pages: 0,
+        }
+    }
 }
 impl<P: WorldPos3> RollbackSnapshot for Snapshot<P> {
     fn step_index(&self) -> u64 {
@@ -18,9 +30,17 @@ impl<P: WorldPos3> RollbackSnapshot for Snapshot<P> {
     }
 }
 impl<P: WorldPos3> Snapshot<P> {
+    #[inline]
+    pub(super) fn state(&self) -> &State<P> {
+        &self.s
+    }
+    #[inline]
+    pub(super) fn state_mut(&mut self) -> &mut State<P> {
+        &mut self.s
+    }
     /// Whether both captures share every cold root, without walking individual pages.
     pub fn shares_cold_roots(&self, other: &Self) -> bool {
-        let (a, b) = (&self.s, &other.s);
+        let (a, b) = (&*self.s, &*other.s);
         self.valid
             && other.valid
             && a.ignored.shares_root(&b.ignored)
@@ -215,6 +235,7 @@ impl<P: WorldPos3> World3dCore<P> {
         #[cfg(feature = "articulation")]
         reserve(&mut b.wakes.trees, self.s.trees.len())?;
         b.partition(pairs)?;
+        b.warm_mesh_scratches();
         b.next.reserve(pairs)?;
         self.s.contacts.reserve(pairs)?;
         self.s.pending.try_reserve(pairs)?;
@@ -302,7 +323,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Reuse an existing ring slot, returning obsolete unique pages to the pools.
     pub fn capture_snapshot(&mut self, out: &mut Snapshot<P>) {
-        self.s.copy_to(&mut out.s, &mut self.pools);
+        self.s.copy_to(out.state_mut(), &mut self.pools);
         self.finish_capture(out);
     }
     /// Capture into a vacant slot without borrowing the world's recycling pools.
@@ -311,11 +332,12 @@ impl<P: WorldPos3> World3dCore<P> {
         if out.valid {
             return Err(PhysicsError::InvalidParameter);
         }
-        out.s.slots.restore_from(&self.s.slots);
-        out.s.users.restore_from(&self.s.users);
-        out.s.shapes.restore_from(&self.s.shapes);
-        self.s.sets.copy_sleeping_into(&mut out.s.sets);
-        self.s.copy_active_to(&mut out.s);
+        let dst = out.state_mut();
+        dst.slots.restore_from(&self.s.slots);
+        dst.users.restore_from(&self.s.users);
+        dst.shapes.restore_from(&self.s.shapes);
+        self.s.sets.copy_sleeping_into(&mut dst.sets);
+        self.s.copy_active_to(dst);
         self.finish_capture(out);
         Ok(())
     }
@@ -381,6 +403,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     fn prepare_restore_pools(&mut self, snap: &Snapshot<P>) -> Res<Option<CowPools>> {
+        let snap_s = snap.state();
         let mut next = None;
         if snap.limits.is_some() && (self.limits.is_none() || self.pages != snap.pages) {
             // Retain one idle physical pool. Each pool owns its own hard
@@ -394,21 +417,21 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.pools.spare_cow.take().ok_or(BAD)?
             } else {
                 let mut p = CowPools::default();
-                p.reserve(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
+                p.reserve(snap_s.slots.len(), snap_s.shapes.len(), snap.pages)?;
                 p
             };
             let (b, s, u) = pools.widths;
-            if snap.s.slots.page_count() > b
-                || snap.s.shapes.page_count() > s
-                || snap.s.users.page_count() > u
+            if snap_s.slots.page_count() > b
+                || snap_s.shapes.page_count() > s
+                || snap_s.users.page_count() > u
             {
-                pools.reserve(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
+                pools.reserve(snap_s.slots.len(), snap_s.shapes.len(), snap.pages)?;
             }
             let dirs = dir_budget(snap.pages);
             self.pools.publications.reserve(dirs)?;
             let body_cap = snap
                 .limits
-                .map_or(snap.s.slots.len(), |(bodies, _, _)| bodies);
+                .map_or(snap_s.slots.len(), |(bodies, _, _)| bodies);
             if self.pools.roots.capacity() < dirs.saturating_add(2) {
                 reserve(&mut self.pools.roots, dirs.saturating_add(2))?;
                 while self.pools.roots.len() < dirs {
@@ -428,9 +451,9 @@ impl<P: WorldPos3> World3dCore<P> {
             let cow = &mut self.pools.cow;
             let (b, s, u) = cow.widths;
             let widths = (
-                snap.s.slots.page_count(),
-                snap.s.shapes.page_count(),
-                snap.s.users.page_count(),
+                snap_s.slots.page_count(),
+                snap_s.shapes.page_count(),
+                snap_s.users.page_count(),
             );
             if widths.0 > b || widths.1 > s || widths.2 > u {
                 let dirs = dir_budget(snap.pages);
@@ -443,13 +466,14 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(next)
     }
     pub(super) fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<CowPools>) -> Res {
+        let snap_s = snap.state();
         // Packed lane indices belong to the old dense directory, even on a
         // journal rollback that restores the same tick and handle generations.
         self.broad.link_order = Default::default();
         self.solver.invalidate_colors();
         self.dirty = true;
-        let same = self.s.shapes.shares_directory_with(&snap.s.shapes)
-            && Arc::ptr_eq(&self.s.chunks, &snap.s.chunks);
+        let same = self.s.shapes.shares_directory_with(&snap_s.shapes)
+            && Arc::ptr_eq(&self.s.chunks, &snap_s.chunks);
         for &i in &self.s.sets.awake_set.body_indices {
             self.islands.remove_body(i);
         }
@@ -458,15 +482,15 @@ impl<P: WorldPos3> World3dCore<P> {
         // Publication dirtiness belongs to the runtime trees. The snapshot's
         // pending writes may have been published long ago. Requeue only diffs.
         self.broad.planes_changed |= (!self.s.ids.planes.is_empty()
-            || !snap.s.ids.planes.is_empty())
-            && (!self.s.cold.ptr_eq(&snap.s.cold) || !same);
-        self.broad.chunks_changed |= !Arc::ptr_eq(&self.s.chunks, &snap.s.chunks);
+            || !snap_s.ids.planes.is_empty())
+            && (!self.s.cold.ptr_eq(&snap_s.cold) || !same);
+        self.broad.chunks_changed |= !Arc::ptr_eq(&self.s.chunks, &snap_s.chunks);
         self.broad.moved.clear();
         self.broad.candidates.clear();
         if !same {
             self.cold_scans += 1;
-            let current = &self.s;
-            let target = &snap.s;
+            let current = &*self.s;
+            let target = snap_s;
             for page in 0..current.shapes.page_count().max(target.shapes.page_count()) {
                 if current.shapes.shares_page_with(&target.shapes, page) {
                     continue;
@@ -512,7 +536,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let reindex = !Arc::ptr_eq(
             self.s.sets.sleeping_directory(),
-            snap.s.sets.sleeping_directory(),
+            snap_s.sets.sleeping_directory(),
         );
         if let Some(pools) = next {
             self.pools.install_cow(pools);
@@ -520,7 +544,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // Recycle detached directories for repeated restore/edit cycles while
         // preserving disjointness so a restored Arc never self-aliases a spare slot.
         for slot in &mut self.spare_ids {
-            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &snap.s.ids)) {
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &snap_s.ids)) {
                 *slot = None;
             }
         }
@@ -532,7 +556,7 @@ impl<P: WorldPos3> World3dCore<P> {
             .sensors
             .spare_order
             .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(s, &snap.s.sensors.attached_at))
+            .is_some_and(|s| Arc::ptr_eq(s, &snap_s.sensors.attached_at))
         {
             self.s.sensors.spare_order = None;
         }
@@ -542,8 +566,8 @@ impl<P: WorldPos3> World3dCore<P> {
         // A restored publication becomes live again and must leave its writer pool.
         self.pools
             .disabled
-            .retain(|b| !Arc::ptr_eq(b, &snap.s.cold.disabled_set));
-        snap.s.copy_to(&mut self.s, &mut self.pools);
+            .retain(|b| !Arc::ptr_eq(b, &snap_s.cold.disabled_set));
+        snap_s.copy_to(&mut self.s, &mut self.pools);
         self.s.custom.adopt_handles();
         self.resolve_custom_supports();
         self.awake_sleep_eligible_count = None;
@@ -553,7 +577,7 @@ impl<P: WorldPos3> World3dCore<P> {
             for list in &mut self.broad.supports {
                 list.clear();
             }
-            for slab in snap.s.sets.sleeping_directory().iter().flatten() {
+            for slab in snap_s.sets.sleeping_directory().iter().flatten() {
                 self.index_slab(slab, true);
             }
         }
@@ -981,11 +1005,28 @@ pub type World3dCoreCheckpoint = CoreCheckpoint3d<Vec3>;
 #[cfg(feature = "f64-world")]
 pub type World3dF64CoreCheckpoint = CoreCheckpoint3d<DVec3>;
 
+// Minimal empty shared handles so released checkpoints detach cold roots without
+// embedding a second full `State<P>` or allocating new `Arc`s during release.
+#[derive(Default)]
+pub(super) struct EmptyRoots3d<P: WorldPos3> {
+    pub(super) ids: Arc<Ids>,
+    pub(super) slots: PagedCowVec<BodySlot, 256>,
+    pub(super) shapes: PagedCowVec<ShapeSlot3d, 256>,
+    pub(super) users: PagedCowVec<u64, 512>,
+    pub(super) sets: Sets<P>,
+    pub(super) cold: ColdSets<P>,
+    pub(super) ignored: baryx_core::IgnoredPairs,
+    pub(super) attached_at: Arc<Vec<u64>>,
+    pub(super) chunks: Arc<Chunks>,
+    pub(super) paths: Arc<crate::path::PathRegistry>,
+    pub(super) materials: Arc<Vec<(u16, PhysicsMaterial3d)>>,
+    #[cfg(feature = "articulation")]
+    pub(super) topology: trees::EmptyTopology,
+}
+
 impl<P: WorldPos3> State<P> {
-    fn release_cold_roots(&mut self, empty: &Self) {
-        self.sensors
-            .attached_at
-            .clone_from(&empty.sensors.attached_at);
+    pub(super) fn release_cold_roots(&mut self, empty: &EmptyRoots3d<P>) {
+        self.sensors.attached_at.clone_from(&empty.attached_at);
         self.ignored.clone_from(&empty.ignored);
         self.chunks.clone_from(&empty.chunks);
         self.paths.clone_from(&empty.paths);
@@ -998,9 +1039,7 @@ impl<P: WorldPos3> State<P> {
 #[derive(Default)]
 pub struct CoreCheckpoint3d<P: WorldPos3> {
     pub(super) before: Snapshot<P>,
-    empty: State<P>,
-    #[cfg(feature = "articulation")]
-    empty_topology: trees::EmptyTopology,
+    pub(super) empty: EmptyRoots3d<P>,
     pub(super) events: StepEvents,
     pub(super) log: DeterminismLog,
     pub(super) candidates: Vec<PairKey>,
@@ -1008,7 +1047,7 @@ pub struct CoreCheckpoint3d<P: WorldPos3> {
 }
 impl<P: WorldPos3> CoreCheckpoint3d<P> {
     fn reserve(&mut self, bodies: usize, shapes: usize, pairs: usize) -> Res {
-        let s = &mut self.before.s;
+        let s = self.before.state_mut();
         let a = &mut s.sets.awake_set;
         reserve(&mut a.sims, bodies)?;
         reserve(&mut a.states, bodies)?;
@@ -1060,7 +1099,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn capture_step_checkpoint(&mut self, j: &mut CoreCheckpoint3d<P>) {
         self.prepare_query_write();
         let snap = &mut j.before;
-        self.s.copy_to(&mut snap.s, &mut self.pools);
+        self.s.copy_to(snap.state_mut(), &mut self.pools);
         snap.limits = self.limits;
         snap.pages = self.pages;
         j.moves.clone_from(&self.moves);
@@ -1070,11 +1109,11 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     pub(super) fn release_checkpoint(&mut self, j: &mut CoreCheckpoint3d<P>) {
-        let d = &mut j.before.s;
+        let d = j.before.state_mut();
         let empty = &j.empty;
         d.queue.clear();
         #[cfg(feature = "articulation")]
-        d.trees.release_checkpoint_roots(&j.empty_topology);
+        d.trees.release_checkpoint_roots(&empty.topology);
         d.release_cold_roots(empty);
         recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
         d.cold.static_set.clone_from(&empty.cold.static_set);
@@ -1110,7 +1149,7 @@ impl<P: WorldPos3> World3dCore<P> {
         preserve_reads: bool,
     ) -> Res<T> {
         let snap = &mut j.before;
-        self.s.copy_to(&mut snap.s, &mut self.pools);
+        self.s.copy_to(snap.state_mut(), &mut self.pools);
         snap.limits = self.limits;
         snap.pages = self.pages;
         let (epoch, kind, dirty, profile) = (
@@ -1168,7 +1207,7 @@ impl<P: WorldPos3> World3dCore<P> {
             parent.original = undo.original;
         }
         self.pools.cow_undo = outer;
-        if restored || (result.is_ok() && !preserve_reads && self.s.tick == snap.s.tick) {
+        if restored || (result.is_ok() && !preserve_reads && self.s.tick == snap.step_index()) {
             ::core::mem::swap(&mut j.events, &mut self.events);
             ::core::mem::swap(&mut j.log, &mut self.log);
         }

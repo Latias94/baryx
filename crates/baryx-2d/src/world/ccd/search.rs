@@ -401,7 +401,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         for leaf in &self.sweep_leaves {
             for (tree, active) in [
-                (&self.sweep_bvh, true),
+                (&*self.sweep_bvh, true),
                 (self.sleeping_bvh.committed(), false),
                 (self.static_bvh.committed(), false),
             ] {

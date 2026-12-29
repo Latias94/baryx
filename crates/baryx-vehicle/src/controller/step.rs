@@ -40,13 +40,13 @@ where
 impl<P: WorldPos3 + 'static> VehicleCore<P> {
     // A current-tick checkpoint has already advanced the drivetrain and submitted
     // host loads. Only rebuild solver data from the durable contact witnesses.
-    pub(super) fn prepare_checkpoint(
+    pub(super) fn prepare_working_checkpoint(
         &mut self,
         world: &mut World3dCore<P>,
-        mut frame: Frame<P>,
         wake: bool,
     ) -> Result {
         let _fp = DeterministicFpGuard::enter();
+        let frame = &mut *self.contacts.working_frame;
         let pairs = &mut self.contacts.pairs;
         pairs.clear();
         if frame.prepared_tick == Some(world.step_index()) {
@@ -55,7 +55,7 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 .body_transform(self.chassis)
                 .ok_or(PhysicsError::InvalidHandle)?;
             let (mass, com) = check_mobility(world, self.chassis, pose.p)?;
-            setup_chassis(world, self.chassis, pose, &self.desc, mass, &mut frame)?;
+            setup_chassis(world, self.chassis, pose, &self.desc, mass, frame)?;
             if let Kind::Motorcycle(bike) = &Self::binding(world, self.constraint_id)?.kind
                 && let Controls::Motorcycle(_, lean) = frame.controls
             {
@@ -100,26 +100,32 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 frame.corners[i] =
                     patch::contact_corner(d, pose, mass, com, w, frame.history[i].travel)?.0;
             }
-            sample_links(world, &mut frame, &ids, pairs)?;
+            sample_links(world, frame, &ids, pairs)?;
             let stage = HookStage {
                 chassis: self.chassis,
                 desc: &self.desc,
                 dt,
                 pre_drive_omega: frame.history.map(|h| h.initial_spin),
             };
-            stage.refresh_contacts(world, pose, &mut frame, false)?;
-            apply_tire_callback(
-                self.tire_force_callback.as_deref(),
-                &self.desc,
-                &mut frame,
-                dt,
-            )?;
-            validate_frame_finiteness(&frame, self.desc.wheels.len(), dt)?;
+            stage.refresh_contacts(world, pose, frame, false)?;
+            apply_tire_callback(self.tire_force_callback.as_deref(), &self.desc, frame, dt)?;
+            validate_frame_finiteness(frame, self.desc.wheels.len(), dt)?;
         }
         let block = VehicleConstraint::<P>::edit_state(world, self.constraint_id, wake)?;
-        block.frame = frame;
+        (*block.frame).clone_from(frame);
         block.pairs.clone_from(pairs);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare_checkpoint(
+        &mut self,
+        world: &mut World3dCore<P>,
+        frame: Frame<P>,
+        wake: bool,
+    ) -> Result {
+        (*self.contacts.working_frame).clone_from(&frame);
+        self.prepare_working_checkpoint(world, wake)
     }
 
     pub(super) fn advance_tick(
@@ -133,14 +139,26 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
         let _fp = DeterministicFpGuard::enter();
         finite(dt.is_finite())?;
         require((1.0e-8..=1.0e3).contains(&dt))?;
-        let previous = self.live_frame(world)?;
-        let mut frame = previous.clone();
+        let live_src = load_constraint_frame(world, self.constraint_id)?;
+        (*self.contacts.previous_frame).clone_from(live_src);
+        self.contacts
+            .previous_frame
+            .retain_supports(&self.desc, |id| patch::live_link_pose(world, id).is_some());
+        self.contacts
+            .working_frame
+            .clone_from(&self.contacts.previous_frame);
         let mut drivetrain = load_constraint_drive(world, self.constraint_id)?;
         let tick = world.step_index();
-        if frame.prepared_tick == Some(tick) {
-            require(scheduler.is_none() && !frame.setup.ready && frame.drive.dt == dt)?;
-            return self.prepare_checkpoint(world, frame, false);
+        if self.contacts.working_frame.prepared_tick == Some(tick) {
+            require(
+                scheduler.is_none()
+                    && !self.contacts.working_frame.setup.ready
+                    && self.contacts.working_frame.drive.dt == dt,
+            )?;
+            return self.prepare_working_checkpoint(world, false);
         }
+        let previous = &*self.contacts.previous_frame;
+        let frame = &mut *self.contacts.working_frame;
         let pose = world
             .body_transform(self.chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
@@ -175,11 +193,14 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
         }
         let drive = drive.validated(&self.desc, input)?;
         let desc = &self.desc;
-        let vertical = setup_chassis(world, self.chassis, pose, &self.desc, mass, &mut frame)?;
+        let vertical = setup_chassis(world, self.chassis, pose, &self.desc, mass, frame)?;
         frame.drive.dt = dt;
-        let (car_input, grip, active) = drive.begin(desc, &mut drivetrain, &mut frame)?;
+        let (car_input, grip, active) = drive.begin(desc, &mut drivetrain, frame)?;
 
-        let contacts = &mut self.contacts;
+        let probes = &self.contacts.probes;
+        let sweep = &mut self.contacts.sweep;
+        let pairs = &mut self.contacts.pairs;
+        let hook_wheels = &mut self.contacts.hook_wheels;
         let friction_combiner = self.friction_combiner.as_deref();
         world.try_core_transaction(&mut self.checkpoint, |world| {
             pre_wrenches.apply(world, self.chassis)?;
@@ -225,16 +246,11 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
             if let Drive::Motorcycle(bike, _) = drive {
                 for (i, hit) in bike_hits.iter_mut().enumerate() {
                     context.predict = predict(i);
-                    *hit = contacts.probes[i].locate(
-                        &context,
-                        desc.wheels[i],
-                        &frame.wheels[i],
-                        &mut contacts.sweep,
-                    )?;
+                    *hit = probes[i].locate(&context, desc.wheels[i], &frame.wheels[i], sweep)?;
                 }
-                bike.balance(&context, &mut frame, bike_hits)?;
+                bike.balance(&context, frame, bike_hits)?;
             }
-            for (i, (&d, probe)) in desc.wheels.iter().zip(&contacts.probes).enumerate() {
+            for (i, (&d, probe)) in desc.wheels.iter().zip(probes).enumerate() {
                 context.wheel_index = i;
                 context.predict = predict(i);
                 let w = &mut frame.wheels[i];
@@ -245,7 +261,7 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 {
                     bike_hits[i]
                 } else {
-                    probe.locate(&context, d, w, &mut contacts.sweep)?
+                    probe.locate(&context, d, w, sweep)?
                 };
 
                 frame.history[i] = crate::state::WheelHistory {
@@ -275,19 +291,19 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 w.suspension_force = max_zero_f32(c.load);
             }
             if let Some(input) = car_input {
-                advance_after_probes(desc, &mut frame, &previous, input, &mut drivetrain, None)?;
+                advance_after_probes(desc, frame, previous, input, &mut drivetrain, None)?;
                 wake |= frame.drive.drive_active > 0.;
             }
-            estimate_bar_loads(desc, &mut frame);
+            estimate_bar_loads(desc, frame);
             if let Drive::Motorcycle(bike, _) = drive {
-                let supported = has_damped_support(&query, self.chassis, pose, desc, &frame)?;
-                bike.filter(&mut frame, dt, supported);
+                let supported = has_damped_support(&query, self.chassis, pose, desc, frame)?;
+                bike.filter(frame, dt, supported);
             }
 
-            sample_links(world, &mut frame, &link_ids, &mut contacts.pairs)?;
+            sample_links(world, frame, &link_ids, pairs)?;
             let mut collide_wrenches = Wrenches::default();
             if let Some(hook) = hooks.as_deref_mut() {
-                let hook_wheels = contact_samples(desc, &frame, &previous);
+                contact_samples_into(desc, frame, previous, hook_wheels);
                 (_, collide_wrenches) = hook_stage.call(
                     world,
                     pose,
@@ -320,8 +336,8 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 if modulated {
                     advance_after_probes(
                         desc,
-                        &mut frame,
-                        &previous,
+                        frame,
+                        previous,
                         car_input,
                         &mut drivetrain,
                         Some(DrivetrainModulation {
@@ -338,10 +354,10 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
             let chassis_impulsed = collide_wrenches.impulse != Vec3::ZERO
                 || collide_wrenches.angular_impulse != Vec3::ZERO;
             if chassis_impulsed {
-                hook_stage.refresh_contacts(world, pose, &mut frame, true)?;
+                hook_stage.refresh_contacts(world, pose, frame, true)?;
             }
 
-            apply_tire_callback(self.tire_force_callback.as_deref(), desc, &mut frame, dt)?;
+            apply_tire_callback(self.tire_force_callback.as_deref(), desc, frame, dt)?;
             // In split stepping the final hook can still change this solve. Compute
             // drag and other assists once, after its velocity edits are visible.
             if scheduler.is_none()
@@ -359,29 +375,22 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 wake |= loads.is_nonzero();
                 loads.apply(world, self.chassis)?;
                 if loads.impulse != Vec3::ZERO || loads.angular_impulse != Vec3::ZERO {
-                    hook_stage.refresh_contacts(world, pose, &mut frame, true)?;
-                    apply_tire_callback(self.tire_force_callback.as_deref(), desc, &mut frame, dt)?;
+                    hook_stage.refresh_contacts(world, pose, frame, true)?;
+                    apply_tire_callback(self.tire_force_callback.as_deref(), desc, frame, dt)?;
                 }
             }
-            wake |= contact_controls_changed(&frame, &previous, n);
-            let (assists, assist_wake) = compute_chassis_assists(
-                world,
-                self.chassis,
-                pose,
-                vertical,
-                desc,
-                &mut frame,
-                input,
-            )?;
+            wake |= contact_controls_changed(frame, previous, n);
+            let (assists, assist_wake) =
+                compute_chassis_assists(world, self.chassis, pose, vertical, desc, frame, input)?;
             assists.apply(world, self.chassis)?;
             frame.prepared_tick = Some(tick);
             hook_stage.commit_prepared(
                 world,
                 self.constraint_id,
                 pose,
-                &mut frame,
+                frame,
                 wake || assist_wake,
-                &contacts.pairs,
+                pairs,
             )?;
 
             let Some(scheduler) = scheduler else {
@@ -398,7 +407,7 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                     .body_transform(self.chassis)
                     .ok_or(PhysicsError::InvalidHandle)?
             } else {
-                refresh_meshes(world, self.constraint_id, self.chassis, desc, &mut frame)?
+                refresh_meshes(world, self.constraint_id, self.chassis, desc, frame)?
             };
             if let Some(hook) = hooks {
                 let (_, loads) = hook_stage.call(
@@ -411,8 +420,8 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                     |ctx| hook.post_step(ctx),
                 )?;
                 if loads.is_nonzero() && world.is_body_awake(self.chassis) == Some(false) {
-                    wake_supports(world, &frame, n)?;
-                    store_constraint_frame(world, self.constraint_id, &frame)?;
+                    wake_supports(world, frame, n)?;
+                    store_constraint_frame(world, self.constraint_id, frame)?;
                     world.wake_body(self.chassis)?;
                 }
                 loads.apply(world, self.chassis)?;
@@ -485,7 +494,7 @@ impl HookStage<'_> {
         }
         validate_frame_finiteness(frame, n, self.dt)?;
         let block = VehicleConstraint::<P>::edit_state(world, id, activate)?;
-        block.frame.clone_from(frame);
+        (*block.frame).clone_from(frame);
         block.pairs.clear();
         block.pairs.extend_from_slice(pairs);
         Ok(())
@@ -530,9 +539,7 @@ fn refresh_meshes<P: WorldPos3 + 'static>(
     for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
         w.world_wheel_transform = patch::mesh_pose(pose, d, w)?;
     }
-    VehicleConstraint::<P>::edit_state(world, id, false)?
-        .frame
-        .clone_from(frame);
+    (*VehicleConstraint::<P>::edit_state(world, id, false)?.frame).clone_from(frame);
     Ok(pose)
 }
 
@@ -542,7 +549,7 @@ pub(super) fn load_constraint_frame<P: WorldPos3 + 'static>(
 ) -> Result<&Frame<P>> {
     world
         .user_constraint::<VehicleConstraint<P>>(id)
-        .map(|c| &c.frame)
+        .map(|c| &*c.frame)
         .ok_or(PhysicsError::InvalidHandle)
 }
 pub(super) fn store_constraint_frame<P: WorldPos3 + 'static>(
@@ -554,7 +561,7 @@ pub(super) fn store_constraint_frame<P: WorldPos3 + 'static>(
     if frame.links.iter().all(Option::is_none) {
         block.pairs.clear();
     }
-    block.frame.clone_from(frame);
+    (*block.frame).clone_from(frame);
     Ok(())
 }
 fn load_constraint_drive<P: WorldPos3 + 'static>(

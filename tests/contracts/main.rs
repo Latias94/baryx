@@ -28,6 +28,7 @@ mod binary_compat_fuzz;
 mod ccd_dynamics;
 mod command_buffer;
 mod contact_mechanics;
+mod debug_stack_budget;
 mod hostile_input;
 mod joint_stability;
 mod lifecycle_matrix;

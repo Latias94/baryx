@@ -476,7 +476,7 @@ impl<P: WorldPos3> World3dCore<P> {
             read,
             w4,
             w8,
-        } = &mut self.solver;
+        } = &mut *self.solver;
         let ctx = Context {
             #[cfg(feature = "articulation")]
             policy,

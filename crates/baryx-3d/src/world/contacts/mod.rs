@@ -538,7 +538,6 @@ pub(super) struct WakeQueue {
     pub trees: Vec<usize>,
 }
 
-#[derive(Default)]
 pub(super) struct Broad {
     pub link_order: LinkOrder,
     pub contact_index: ContactIndex,
@@ -551,7 +550,7 @@ pub(super) struct Broad {
     pub candidates: Vec<PairKey>,
     candidate_mask: Vec<u8>,
     pub found: Vec<(u32, u32)>,
-    pub query_chunks: [Vec<(u32, u32)>; 32],
+    pub query_chunks: Box<[Vec<(u32, u32)>]>,
     pub moved: Vec<u32>,
     blocks: Vec<NarrowBlock>,
     has_mesh_cache: bool,
@@ -587,6 +586,75 @@ pub(super) struct Broad {
     pub tlas_rebuilds: u64,
     pub persistent_contacts: bool,
     contacts_mutated: bool,
+}
+
+impl Default for Broad {
+    fn default() -> Self {
+        let mut query_chunks = Vec::with_capacity(32);
+        query_chunks.resize_with(32, Vec::new);
+        Self {
+            link_order: Default::default(),
+            contact_index: Default::default(),
+            retiring: Vec::new(),
+            ccd: Default::default(),
+            seam_entries: Vec::new(),
+            seams: Vec::new(),
+            table: Default::default(),
+            keys: Vec::new(),
+            candidates: Vec::new(),
+            candidate_mask: Vec::new(),
+            found: Vec::new(),
+            query_chunks: query_chunks.into_boxed_slice(),
+            moved: Vec::new(),
+            blocks: Vec::new(),
+            has_mesh_cache: false,
+            mesh_cache_keys: Vec::new(),
+            mesh_cache_scratch: Vec::new(),
+            offsets: Vec::new(),
+            merge_pair_offsets: Vec::new(),
+            end_flags: Vec::new(),
+            finalize_proxy: Vec::new(),
+            deferred_stage_moves: false,
+            next: Default::default(),
+            transitions: Vec::new(),
+            wakes: Default::default(),
+            preview: Default::default(),
+            supports: Vec::new(),
+            members: Vec::new(),
+            sleep: Vec::new(),
+            suppressed: Vec::new(),
+            dirty_keys: false,
+            relink: false,
+            sleeping_changed: false,
+            static_changed: false,
+            parked_sensors: Vec::new(),
+            planes_changed: false,
+            hook_cache: Default::default(),
+            modified_contacts: false,
+            overrides: Vec::new(),
+            chunks_changed: false,
+            chunk_awake_queries: 0,
+            chunk_dirty_bounds: Vec::new(),
+            halo_ids: Vec::new(),
+            tlas_rebuilds: 0,
+            persistent_contacts: false,
+            contacts_mutated: false,
+        }
+    }
+}
+
+impl Broad {
+    #[inline(never)]
+    pub(super) fn new_boxed() -> Box<Self> {
+        Box::new(Self::default())
+    }
+
+    pub(super) fn warm_mesh_scratches(&mut self) {
+        self.preview.mesh_scratch.warm();
+        for block in &mut self.blocks {
+            block.mesh_scratch.warm();
+        }
+    }
 }
 pub(super) fn sorted(a: BodyId, b: BodyId) -> (BodyId, BodyId) {
     (a.min(b), a.max(b))

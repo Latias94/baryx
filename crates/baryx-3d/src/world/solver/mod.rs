@@ -279,6 +279,10 @@ impl Kind {
 }
 
 impl Scratch {
+    #[inline(never)]
+    pub(super) fn new_boxed() -> Box<Self> {
+        Box::new(Self::default())
+    }
     pub(super) fn reserve(&mut self, bodies: usize, pairs: usize, mode: SimdMode) -> Res {
         self.invalidate_colors();
         self.colors.reserve(pairs)?;

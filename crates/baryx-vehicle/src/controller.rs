@@ -115,19 +115,23 @@ pub(crate) struct VehicleCore<P: WorldPos3> {
     pub(crate) desc: Arc<VehicleDesc3d>,
     config: [u8; 32],
     constraint_id: baryx_3d::UserConstraintId,
-    contacts: ContactScratch,
+    contacts: ContactScratch<P>,
     excluded_scratch: Vec<BodyId>,
     checkpoint: CoreCheckpoint3d<P>,
     friction_combiner: Option<Arc<dyn FrictionCombiner>>,
     tire_force_callback: Option<Arc<dyn TireForceCallback>>,
 }
 
-struct ContactScratch {
+struct ContactScratch<P: WorldPos3> {
     probes: Vec<Probe>,
     sweep: ShapeCastScratch3d,
     pairs: Vec<LinkPair>,
+    previous_frame: Box<Frame<P>>,
+    working_frame: Box<Frame<P>>,
+    hook_wheels: Box<[WheelState3d<P>]>,
 }
-impl ContactScratch {
+impl<P: WorldPos3> ContactScratch<P> {
+    #[inline(never)]
     fn new(desc: &VehicleDesc3d) -> Result<Self> {
         let probes = desc
             .wheels
@@ -135,10 +139,15 @@ impl ContactScratch {
             .copied()
             .map(Probe::new)
             .collect::<Result<Vec<_>>>()?;
+        let mut hook_wheels = Vec::with_capacity(MAX_WHEELS);
+        hook_wheels.resize_with(MAX_WHEELS, WheelState3d::default);
         Ok(Self {
             probes,
             sweep: ShapeCastScratch3d::default(),
             pairs: Vec::new(),
+            previous_frame: Frame::new_boxed(desc.engine.idle_rpm),
+            working_frame: Frame::new_boxed(desc.engine.idle_rpm),
+            hook_wheels: hook_wheels.into_boxed_slice(),
         })
     }
 }
@@ -213,7 +222,7 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
         let (binding, drivetrain) = Binding::new(block_order, chassis, kind, desc)?;
         let model = D::from_binding(&binding)?;
         let desc = binding.desc.clone();
-        let mut frame = Frame::new(desc.engine.idle_rpm);
+        let mut frame = Frame::new_boxed(desc.engine.idle_rpm);
         frame.controls = controls;
         for (state, &wheel) in frame.wheels.iter_mut().zip(&desc.wheels) {
             state.suspension_length = wheel.suspension.max_length;
@@ -440,7 +449,7 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
         if result == ReconcileOutcome::Teleported {
             block.pairs.clear();
         }
-        block.frame = frame;
+        (*block.frame).clone_from(&frame);
         Ok(if changed && result == ReconcileOutcome::Skipped {
             ReconcileOutcome::SoftReconciled
         } else {
@@ -478,7 +487,8 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
                 P::from_dvec3(baryx_3d::DVec3::new(p.x - d.x, p.y - d.y, p.z - d.z));
             finite(wheel.world_wheel_transform.p.to_dvec3().is_finite())?;
         }
-        VehicleConstraint::<P>::edit_state(world, self.core.constraint_id, false)?.frame = frame;
+        (*VehicleConstraint::<P>::edit_state(world, self.core.constraint_id, false)?.frame)
+            .clone_from(&frame);
         Ok(())
     }
 
@@ -505,7 +515,10 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
             return Ok(());
         }
         self.core
-            .prepare_checkpoint(world, Frame::from_checkpoint(&state.frame), !unchanged)
+            .contacts
+            .working_frame
+            .copy_from_checkpoint(&state.frame);
+        self.core.prepare_working_checkpoint(world, !unchanged)
     }
 
     fn advance(

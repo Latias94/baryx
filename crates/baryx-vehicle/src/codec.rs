@@ -5,7 +5,7 @@ use crate::{
     state::FrameCodec,
     *,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use baryx_3d::{
     BackFaceMode, BodyId, CollisionFilter, DecodedConstraint3d, Quat, UserConstraintCodec3d, Vec3,
     WorldPos3,
@@ -39,8 +39,10 @@ impl<P: WorldPos3 + 'static> VehicleCodec3d<P> {
             _ => return Err(PhysicsError::InvalidParameter),
         };
         let (binding, drive) = Binding::new(block_order, chassis, kind, desc)?;
-        let frame = FrameCodec::<P>::new(binding.config, &binding.desc, controls)
-            .decode(r.bytes(r.remaining())?)?;
+        let frame = Box::new(
+            FrameCodec::<P>::new(binding.config, &binding.desc, controls)
+                .decode(r.bytes(r.remaining())?)?,
+        );
         // The chassis has its own filter slot and is never an additional exclusion.
         require(frame.excluded.binary_search(&chassis).is_err())?;
         Ok(binding.block(frame, drive))
@@ -440,7 +442,7 @@ fn precision_tags_and_legacy_world_context_are_checked_independently() {
         let body = BodyId::from_raw(0, 1);
         let desc = VehicleDesc3d::new(alloc::vec![WheelDesc3d::new(Vec3::ZERO)]);
         let (binding, drive) = Binding::new(1, body, Kind::Car, desc).unwrap();
-        let frame = crate::state::Frame::<P>::new(binding.desc.engine.idle_rpm);
+        let frame = crate::state::Frame::<P>::new_boxed(binding.desc.engine.idle_rpm);
         let block = binding.block(frame, drive);
         let codec = VehicleCodec3d::<P>::default();
         let other = VehicleCodec3d::<Q>::default();
@@ -508,7 +510,7 @@ fn veh3_rejects_nonphysical_and_noncanonical_frame_words() {
     let body = BodyId::from_raw(0, 1);
     let desc = VehicleDesc3d::new(alloc::vec![WheelDesc3d::new(Vec3::ZERO)]);
     let (binding, drive) = Binding::new(1, body, Kind::Car, desc).unwrap();
-    let mut frame = crate::state::Frame::<Vec3>::new(binding.desc.engine.idle_rpm);
+    let mut frame = crate::state::Frame::<Vec3>::new_boxed(binding.desc.engine.idle_rpm);
     frame.wheels[0].grounded = true;
     frame.wheels[0].contact_body = Some(BodyId::from_raw(1, 1));
     frame.wheels[0].shape_id = Some(baryx_3d::ShapeId::from_raw(0, 1));

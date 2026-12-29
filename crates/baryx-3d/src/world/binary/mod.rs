@@ -302,7 +302,7 @@ fn decode_state3<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
     budget: &mut BinaryBudget,
     table: &[Shape3d],
-) -> Result<State<P>, PhysicsError> {
+) -> Result<Box<State<P>>, PhysicsError> {
     let l = budget.limits();
     let tick = r.u64()?;
     let gravity = v3r(r)?;
@@ -444,7 +444,7 @@ fn decode_state3<P: WorldPos3>(
         shape: shape_ids,
         joint: joint_ids,
     });
-    Ok(State {
+    Ok(Box::new(State {
         tick,
         gravity,
         config,
@@ -475,7 +475,7 @@ fn decode_state3<P: WorldPos3>(
         sensors,
         #[cfg(feature = "articulation")]
         trees: Default::default(),
-    })
+    }))
 }
 const MATERIALS: u32 = u32::from_le_bytes(*b"MATL");
 const SLEEP_DRIFT: u32 = u32::from_le_bytes(*b"SLP3");
