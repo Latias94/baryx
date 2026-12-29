@@ -464,11 +464,11 @@ impl<'a> Motion<'a> {
     // Walk the dyadic intervals from left to right without recursion or a pose
     // stack. None means every interval had a separating plane. Otherwise the
     // returned time is a safe lower bound, never an assumed contact.
-    fn box_arc_prefix(&self, half: Vec3, tri: &[DVec3; 3], normal: Vec3) -> Option<f64> {
+    fn box_arc_prefix(&self, half: Vec3, tri: &[DVec3; 3], normal: Vec3) -> Option<(f64, bool)> {
         let angle = self.angular.length();
         let end = f64::from(self.end);
         if angle == 0. || end == 0. {
-            return Some(0.);
+            return Some((0., false));
         }
         let omega = wide(self.angular);
         let spin_axis = omega * (1. / omega.length());
@@ -490,12 +490,21 @@ impl<'a> Motion<'a> {
             let phi = f64::from(angle) * (right - left);
             let curvature = phi * phi * 0.125 * radius;
             let mut prefix = left;
+            // If all thirteen axes overlap strictly at the original pose,
+            // the common contact patch can classify the start directly. Keep
+            // GJK for uncertain boundaries, non-unit poses and inflated boxes.
+            let mut interior = left == 0.
+                && self.options.extra_convex_radius == 0.
+                && norm_error <= f64::from(f32::EPSILON) * 4.;
             let mut clear = |n: DVec3| {
                 let [x, y, z] = tri.map(|v| v.dot(n));
                 let lo = min_f64(x, min_f64(y, z));
                 let hi = max_f64(x, max_f64(y, z));
                 let (a, b) = self.box_span(half, n, left, first);
                 let gap = max_f64(a - hi, lo - b);
+                if interior && n != DVec3::ZERO && gap >= -error * n.length() {
+                    interior = false;
+                }
                 if gap <= 0. {
                     return false;
                 }
@@ -543,7 +552,16 @@ impl<'a> Motion<'a> {
             } else if width > 1 && prefix > left && curvature > f64::from(EPS) {
                 width /= 2;
             } else {
-                return Some(prefix);
+                // The stored normal is rounded. Verify the true triangle
+                // plane as well before eliding the distance query.
+                if interior {
+                    let n = edges[0].cross(edges[1]);
+                    let (lo, hi) = self.box_span(half, n, 0., first);
+                    let d = tri[0].dot(n);
+                    let pad = error * n.length();
+                    interior = lo + pad < d && d < hi - pad;
+                }
+                return Some((prefix, interior));
             }
         }
     }
@@ -569,9 +587,13 @@ impl<'a> Motion<'a> {
             let offset = self.target_position - wide(self.start.p);
             let tri = f.vertices.map(|v| offset + rotate(self.target.q, wide(v)));
             if self.angular == Vec3::ZERO && self.options.extra_convex_radius == 0. {
-                initial_time = Some(self.linear_box_time(cube.half_extents, tri)?);
+                initial_time = Some((self.linear_box_time(cube.half_extents, tri)?, true));
             } else if self.angular != Vec3::ZERO {
-                initial_time = Some(self.box_arc_prefix(cube.half_extents, &tri, f.normal)?);
+                let (t, interior) = self.box_arc_prefix(cube.half_extents, &tri, f.normal)?;
+                initial_time = Some((
+                    t,
+                    interior && back_face_mode != BackFaceMode::IgnoreBackFaces,
+                ));
             }
         }
         self.advance(
@@ -589,7 +611,7 @@ impl<'a> Motion<'a> {
         solid: Option<&Shape3d>,
         face: Option<SurfaceTriangle>,
         back_face_mode: BackFaceMode,
-        initial_time: Option<f64>,
+        initial_time: Option<(f64, bool)>,
     ) -> Option<ShapeCastHit3d> {
         let a = InflatedSupport {
             inner: convex(self.shape, self.mode)?,
@@ -615,7 +637,7 @@ impl<'a> Motion<'a> {
         let offset = self.target_position - start;
         let end = self.end as f64;
         let linear_toi = initial_time.is_some() && self.angular == Vec3::ZERO;
-        let mut time = initial_time.unwrap_or(0.);
+        let (mut time, direct_patch) = initial_time.unwrap_or((0., false));
         let mut last = None;
         // Preserve the last-safe-pose contract of axial box-on-box casts.
         // A spin about the translation axis can change the tied face witnesses
@@ -660,11 +682,12 @@ impl<'a> Motion<'a> {
             let plane = |n| support_plane(n, qa.q, relative);
             // SAT already found the first common instant. Go straight to the
             // shared contact patch for feature IDs, seam filtering and witnesses.
-            let (delta, core_a, core_b) = if linear_toi {
-                (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
-            } else {
-                cache.project(a.inner, qa, *b, tb)?
-            };
+            let (delta, core_a, core_b) =
+                if linear_toi || (direct_patch && time == 0. && !passing_back) {
+                    (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
+                } else {
+                    cache.project(a.inner, qa, *b, tb)?
+                };
             let mut gap = delta.length() - a.radius() - b.radius();
             if !gap.is_finite() {
                 return None;
@@ -1044,7 +1067,7 @@ mod tests {
                 {
                     overlaps += 1;
                     assert!(
-                        prefix.is_some_and(|p| p <= t),
+                        prefix.is_some_and(|(p, _)| p <= t),
                         "prefix {prefix:?}, overlap at {t}"
                     );
                     break;

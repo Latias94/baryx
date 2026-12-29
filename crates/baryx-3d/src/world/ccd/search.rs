@@ -406,6 +406,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     }
                     Some((t1, pose, other))
                 });
+                // Retain the ordered packet neighborhood across substeps.
+                let mut mesh_context = None;
                 while t0 < 1. && t0 <= fraction {
                     let Some(sample @ (t1, pose, other_pose)) = grid.next() else {
                         break;
@@ -806,7 +808,25 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         if let Shape3d::TriMesh(mesh) = frame.shape(dc).baked()
                             && s.body_type() == BodyType::Static
                         {
-                            let mut context = geom::sweep::MeshSweepContext::default();
+                            // On the final arc the remaining motion of every box
+                            // point bounds any possible closing distance. Below
+                            // the existing slop budget even a hit at u=0 cannot
+                            // clamp this path. Keep the initial interval intact.
+                            if !bullet
+                                && t0 > 0.
+                                && t1 == 1.
+                                && let Shape3d::Box(cube) = da.shape.baked()
+                            {
+                                let radius = cube.half_extents.length() + arm0.length();
+                                let angle = angular.length();
+                                let travel = relative.length() + radius * angle;
+                                let roundoff = 64. * f32::EPSILON * (1. + radius + travel);
+                                if angle < 0.25 && travel + roundoff < budget {
+                                    break;
+                                }
+                            }
+                            let context = mesh_context
+                                .get_or_insert_with(geom::sweep::MeshSweepContext::default);
                             let options = ShapeQueryOptions3d {
                                 active_edge_movement_direction: (enhanced
                                     && (angular == Vec3::ZERO || arm0 == Vec3::ZERO))
