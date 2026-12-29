@@ -1,7 +1,8 @@
 //! Validated 2D collision shapes, AABB bounds, and exact mass properties (ADR-0006).
 
+use crate::precision::wide;
 use baryx_foundation::error::PhysicsError;
-use baryx_foundation::math::{Aabb2, Transform2, Vec2, abs_f32, max_f32, min_f32, sqrt_f32};
+use baryx_foundation::math::{Aabb2, Transform2, Vec2, max_f32, max_f64, min_f64, sqrt_f64};
 
 /// Absolute minimum thickness (`2 * linear_slop`, 0.005 m) used for thin-shape validation (ADR-0006).
 pub const MIN_SHAPE_THICKNESS_2D: f32 = 0.005;
@@ -277,6 +278,15 @@ pub struct ConvexPolygon2d {
     pub radius: f32,
 }
 
+fn edge_normal(a: Vec2, b: Vec2) -> Vec2 {
+    let e = wide(b) - wide(a);
+    let len = sqrt_f64(e.length_squared());
+    if len == 0. {
+        Vec2::ZERO
+    } else {
+        Vec2::new((e.y / len) as f32, (-e.x / len) as f32)
+    }
+}
 impl ConvexPolygon2d {
     /// Computes the CCW 2D convex hull of `points` (any slice length, up to 8 hull vertices,
     /// zero heap allocation) with optional skin `radius >= 0.0`.
@@ -310,6 +320,11 @@ impl ConvexPolygon2d {
         let mut k = 0usize;
         let mut cur_idx = start_idx;
         let start_pt = points[start_idx];
+        let span2 = points
+            .iter()
+            .map(|&p| (wide(p) - wide(start_pt)).length_squared())
+            .fold(0., max_f64);
+        let weld2 = span2 * f64::from(f32::EPSILON) * f64::from(f32::EPSILON);
 
         loop {
             if k >= MAX_POLYGON_VERTICES_2D {
@@ -322,19 +337,24 @@ impl ConvexPolygon2d {
 
             let mut next_idx: Option<usize> = None;
             for (i, &cand) in points.iter().enumerate() {
-                let e_cand = cand - cur;
+                let e_cand = wide(cand) - wide(cur);
                 let cand_len_sq = e_cand.length_squared();
-                if cand_len_sq <= 1.0e-12 {
+                if cand_len_sq <= weld2 {
                     continue;
                 }
                 match next_idx {
                     None => next_idx = Some(i),
                     Some(best_i) => {
-                        let e_best = points[best_i] - cur;
+                        let e_best = wide(points[best_i]) - wide(cur);
                         let best_len_sq = e_best.length_squared();
                         let cross = e_best.perp_dot(e_cand);
-                        let tol = 1.0e-6 * sqrt_f32(best_len_sq * cand_len_sq);
-                        if cross < -tol || (abs_f32(cross) <= tol && cand_len_sq > best_len_sq) {
+                        let tol =
+                            8. * f64::from(f32::EPSILON) * sqrt_f64(best_len_sq * cand_len_sq);
+                        if cross < -tol
+                            || (cross.abs() <= tol
+                                && e_best.dot(e_cand) > 0.
+                                && cand_len_sq > best_len_sq)
+                        {
                             next_idx = Some(i);
                         }
                     }
@@ -344,7 +364,7 @@ impl ConvexPolygon2d {
             let Some(ni) = next_idx else {
                 return Err(PhysicsError::DegenerateShape);
             };
-            if ni == start_idx || (points[ni] - start_pt).length_squared() <= 1.0e-12 {
+            if ni == start_idx || (wide(points[ni]) - wide(start_pt)).length_squared() <= weld2 {
                 break;
             }
             cur_idx = ni;
@@ -359,9 +379,7 @@ impl ConvexPolygon2d {
         for i in 0..k {
             vertices[i] = hull[i];
             let next = hull[(i + 1) % k];
-            let edge = next - hull[i];
-            // Right-hand perpendicular of CCW edge points outward.
-            let nrm = Vec2::new(edge.y, -edge.x).normalize_or_zero();
+            let nrm = edge_normal(hull[i], next);
             if nrm.length_squared() < 0.5 {
                 return Err(PhysicsError::DegenerateShape);
             }
@@ -396,45 +414,45 @@ impl ConvexPolygon2d {
             }
         }
         // Translation-invariant signed area relative to `vertices[0]`.
-        let ref_p = self.vertices[0];
-        let mut area2 = 0.0f32;
-        for i in 1..(k - 1) {
-            area2 += (self.vertices[i] - ref_p).perp_dot(self.vertices[i + 1] - ref_p);
+        let ref_p = wide(self.vertices[0]);
+        let mut area2 = 0.;
+        let mut span2 = 0.;
+        for i in 1..k {
+            let e = wide(self.vertices[i]) - ref_p;
+            span2 = max_f64(span2, e.length_squared());
+            area2 += e.perp_dot(wide(self.vertices[(i + 1) % k]) - ref_p);
         }
-        if area2 <= 2.0e-7 {
+        let rel = 8. * f64::from(f32::EPSILON);
+        if area2 <= rel * span2 {
             return Err(PhysicsError::DegenerateShape);
         }
-
-        // Validate outward normals, convexity, and minimum projected thickness along each face.
-        let mut min_thickness = f32::INFINITY;
+        // Preserve the shallow-notch allowance for hand-authored polygons,
+        // scaling it down with small cores.
+        let face_tol = 1e-4 * min_f64(sqrt_f64(span2), 1.);
         for i in 0..k {
             let v0 = self.vertices[i];
             let v1 = self.vertices[(i + 1) % k];
-            let edge = v1 - v0;
-            if edge.length_squared() < 1.0e-10 {
-                return Err(PhysicsError::DegenerateShape);
-            }
-            let expected_n = Vec2::new(edge.y, -edge.x).normalize_or_zero();
+            let expected_n = edge_normal(v0, v1);
             let n = self.normals[i];
             let n_len_sq = n.length_squared();
             if !(0.98..=1.02).contains(&n_len_sq) || n.dot(expected_n) < 0.999 {
                 return Err(PhysicsError::DegenerateShape);
             }
-            let mut max_depth = 0.0f32;
-            for &v in self.vertices.iter().take(k) {
-                let d = n.dot(v - v0);
-                if d > 1.0e-4 {
+            let mut max_depth = 0.;
+            for &v in self.vertices() {
+                let delta = wide(v) - wide(v0);
+                let depth = wide(n).dot(delta);
+                if depth > max_f64(face_tol, rel * sqrt_f64(delta.length_squared())) {
                     return Err(PhysicsError::DegenerateShape);
                 }
-                max_depth = max_f32(max_depth, -d);
+                max_depth = max_f64(max_depth, -depth);
             }
-            if max_depth <= 1.0e-5 {
+            // The physical minimum applies to the rounded shape, including skin.
+            if max_depth <= 0.
+                || max_depth + 2. * f64::from(self.radius) < f64::from(MIN_SHAPE_THICKNESS_2D)
+            {
                 return Err(PhysicsError::DegenerateShape);
             }
-            min_thickness = min_f32(min_thickness, max_depth + (2.0 * self.radius));
-        }
-        if min_thickness < MIN_SHAPE_THICKNESS_2D {
-            return Err(PhysicsError::DegenerateShape);
         }
         Ok(())
     }
@@ -785,8 +803,8 @@ mod tests {
         assert_eq!(poly.count, 4);
         let mb = Shape2d::Box(b).compute_mass_properties(2.0);
         let mp = Shape2d::Polygon(poly).compute_mass_properties(2.0);
-        assert!(abs_f32(mb.mass - mp.mass) < 1.0e-4);
-        assert!(abs_f32(mb.inertia - mp.inertia) < 1.0e-4);
+        assert!((mb.mass - mp.mass).abs() < 1.0e-4);
+        assert!((mb.inertia - mp.inertia).abs() < 1.0e-4);
     }
 
     #[test]
@@ -831,5 +849,27 @@ mod tests {
             Err(PhysicsError::DegenerateShape)
         );
         assert_eq!(corrupted.vertices().len(), MAX_POLYGON_VERTICES_2D);
+    }
+
+    #[test]
+    fn tiny_rounded_rings_keep_corners_and_reject_collinear_cores() {
+        for size in [1e-12, 1e-7, 1.] {
+            let mut ring = [
+                Vec2::ZERO,
+                Vec2::new(0.5, -1e-8),
+                Vec2::X,
+                Vec2::X + Vec2::Y,
+                Vec2::Y,
+            ]
+            .map(|v| v * size);
+            let a = ConvexPolygon2d::try_from_points(&ring, 0.01).unwrap();
+            assert_eq!(a.count, 4);
+            ring.reverse();
+            assert_eq!(ConvexPolygon2d::try_from_points(&ring, 0.01), Ok(a));
+            assert_eq!(
+                ConvexPolygon2d::try_from_points(&ring[2..], 0.01),
+                Err(PhysicsError::DegenerateShape)
+            );
+        }
     }
 }

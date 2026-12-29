@@ -153,17 +153,17 @@ impl<'a> Poly<'a> {
             },
         )
     }
-    pub(super) fn face_edge_id(self, face: usize, j: usize) -> u8 {
+    pub(super) fn face_edge_id(self, face: usize, j: usize) -> u16 {
         match self.core {
             Core::Box(_) => {
                 let u = BOX_FACES[face][j];
                 let v = BOX_FACES[face][(j + 1) % 4];
-                box_edge_id(u, v)
+                u16::from(box_edge_id(u, v))
             }
-            Core::Hull(h) => h.undirected_edge_id(h.faces()[face].first_edge as usize + j) & 0x7f,
+            Core::Hull(h) => h.undirected_edge_id(h.faces()[face].first_edge as usize + j),
             Core::Triangle(..) => {
                 if face == 0 {
-                    j as u8
+                    j as u16
                 } else {
                     [1, 0, 2][j]
                 }

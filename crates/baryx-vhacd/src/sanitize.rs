@@ -9,7 +9,7 @@ use alloc::{
 };
 use baryx_foundation::{
     error::PhysicsError::{self, CapacityExceeded, InvalidParameter, NonFinite},
-    math::{DVec3, Vec3, canonicalize_zero_f32, clamp_f64, max_f64},
+    math::{DVec3, Vec3, canonicalize_zero_f32},
 };
 
 const MAX_INPUT_VERTICES: usize = 1 << 20;
@@ -18,7 +18,7 @@ const MAX_INPUT_TRIANGLES: usize = 1 << 20;
 /// Configuration for [`sanitize_mesh`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SanitizeParams {
-    /// Maximum Euclidean distance for deterministic spatial-grid vertex welding (`>= 0.0`).
+    /// Maximum Euclidean distance for deterministic vertex welding (`>= 0.0`).
     /// Defaults to `1.0e-5`.
     pub weld_tolerance: f32,
     /// Minimum triangle area; triangles with area `<= min_triangle_area` are removed (`>= 0.0`).
@@ -105,26 +105,16 @@ fn canonical_vec3(v: Vec3) -> Vec3 {
     )
 }
 
-#[inline]
-fn floor_to_i64(x: f64) -> i64 {
-    const MAX_SAFE_INT_COORD: f64 = 4.5e15;
-    if !x.is_finite() {
-        return 0;
-    }
-    let clamped = clamp_f64(x, -MAX_SAFE_INT_COORD, MAX_SAFE_INT_COORD);
-    let i = clamped as i64;
-    if (i as f64) > clamped { i - 1 } else { i }
-}
-
-/// Deterministic `O(N log N)` spatial-grid vertex welding without `HashMap`.
-///
-/// Inside a cubic cell of side `h = tol`, sphere packing guarantees at most 8 mutually
-/// separated (`dist > tol`) cluster representatives can coexist per cell, preventing
-/// quadratic blowups even for large `weld_tolerance`.
-fn weld_vertices(vertices: &[Vec3], tol: f32) -> (Vec<Vec3>, Vec<u32>, usize) {
+// Visit representatives in canonical order. Each newly selected root offers
+// itself to nearby unprocessed vertices, so duplicate vertices never cause
+// another search. Ties favor the earliest representative.
+fn weld_vertices(
+    vertices: &[Vec3],
+    tol: f32,
+) -> Result<(Vec<Vec3>, Vec<u32>, usize), PhysicsError> {
     let n = vertices.len();
     if n == 0 {
-        return (Vec::new(), Vec::new(), 0);
+        return Ok((Vec::new(), Vec::new(), 0));
     }
 
     let clean: Vec<Vec3> = vertices.iter().copied().map(canonical_vec3).collect();
@@ -146,90 +136,40 @@ fn weld_vertices(vertices: &[Vec3], tol: f32) -> (Vec<Vec3>, Vec<u32>, usize) {
             }
         }
         let welded = n.saturating_sub(out_verts.len());
-        return (out_verts, remap, welded);
+        return Ok((out_verts, remap, welded));
     }
 
     let tol_f64 = tol as f64;
     let tol_sq = tol_f64 * tol_f64;
 
-    let mut min_p = DVec3::splat(f64::MAX);
-    let mut max_p = DVec3::splat(f64::MIN);
-    for &p in &clean {
-        let dp = DVec3::from(p);
-        min_p = min_p.min(dp);
-        max_p = max_p.max(dp);
-    }
-    let span = max_p - min_p;
-    let max_span = max_f64(span.x, max_f64(span.y, span.z));
-    const MAX_GRID_CELLS: f64 = 4.0e15;
-    let mut cell_size = max_f64(tol_f64, 1.0e-12);
-    if !max_span.is_finite() {
-        cell_size = max_f64(cell_size, 1.0e30);
-    } else if max_span / cell_size > MAX_GRID_CELLS {
-        cell_size = max_span / MAX_GRID_CELLS;
-    }
-    let inv_cell = 1.0 / cell_size;
-
-    let cell_of = |p: DVec3| -> [i64; 3] {
-        let d = (p - min_p) * inv_cell;
-        [floor_to_i64(d.x), floor_to_i64(d.y), floor_to_i64(d.z)]
-    };
-
-    let mut grid: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
-    let mut reps: Vec<DVec3> = Vec::new();
-    let mut sums: Vec<DVec3> = Vec::new();
-    let mut counts: Vec<u32> = Vec::new();
-    let mut raw_cluster = vec![0usize; n];
-
+    let tree = baryx_geom3d::trimesh::VertexBvh::new(&clean, &vec![tol_f64; n])?;
+    let mut sums = Vec::new();
+    let mut counts = Vec::new();
+    let mut raw_cluster = vec![usize::MAX; n];
+    let mut best = vec![f64::INFINITY; n];
     for idx in order {
         let p = DVec3::from(clean[idx]);
-        let c = cell_of(p);
-        let mut best_rep: Option<(f64, usize)> = None;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let key = [c[0] + dx, c[1] + dy, c[2] + dz];
-                    if let Some(bucket) = grid.get(&key) {
-                        // `order` visits points in non-decreasing `x`, so every bucket's
-                        // representatives are sorted by `x` ascending. Walking in reverse
-                        // lets us stop as soon as `p.x - rep.x > tol`, preventing O(N^2)
-                        // bucket scans even when extreme outliers enlarge `cell_size`.
-                        for &rep_id in bucket.iter().rev() {
-                            let dx_coord = p.x - reps[rep_id].x;
-                            if dx_coord * dx_coord > tol_sq {
-                                break;
-                            }
-                            let d2 = (p - reps[rep_id]).length_squared();
-                            if d2 <= tol_sq {
-                                let replace = match best_rep {
-                                    None => true,
-                                    Some((bd2, bid)) => d2 < bd2 || (d2 == bd2 && rep_id < bid),
-                                };
-                                if replace {
-                                    best_rep = Some((d2, rep_id));
-                                }
-                            }
-                        }
-                    }
+        if raw_cluster[idx] == usize::MAX {
+            let id = sums.len();
+            sums.push(DVec3::ZERO);
+            counts.push(0u32);
+            raw_cluster[idx] = id;
+            for other in tree.nearby(clean[idx]) {
+                let j = other as usize;
+                let d2 = (p - DVec3::from(clean[j])).length_squared();
+                if d2 <= tol_sq && d2 < best[j] {
+                    raw_cluster[j] = id;
+                    best[j] = d2;
                 }
             }
         }
-        let cluster_id = if let Some((_, rep_id)) = best_rep {
-            sums[rep_id] += p;
-            counts[rep_id] += 1;
-            rep_id
-        } else {
-            let rep_id = reps.len();
-            reps.push(p);
-            sums.push(p);
-            counts.push(1);
-            grid.entry(c).or_default().push(rep_id);
-            rep_id
-        };
-        raw_cluster[idx] = cluster_id;
+        // Freeze assignments after accumulation, including non-transitive ties.
+        best[idx] = 0.;
+        let id = raw_cluster[idx];
+        sums[id] += p;
+        counts[id] += 1;
     }
-
-    let cluster_count = reps.len();
+    let cluster_count = sums.len();
     let mut cluster_pos: Vec<(Vec3, usize)> = (0..cluster_count)
         .map(|cid| {
             let avg = sums[cid] / f64::from(counts[cid]);
@@ -251,7 +191,7 @@ fn weld_vertices(vertices: &[Vec3], tol: f32) -> (Vec<Vec3>, Vec<u32>, usize) {
         remap[i] = cluster_to_out[raw_cluster[i]];
     }
     let welded = n.saturating_sub(out_verts.len());
-    (out_verts, remap, welded)
+    Ok((out_verts, remap, welded))
 }
 
 /// Sanitized mesh vertices, compacted triangle indices, and topology diagnostics.
@@ -294,7 +234,7 @@ pub fn sanitize_mesh(
         return Ok((Vec::new(), Vec::new(), diag));
     }
 
-    let (welded_verts, remap, welded_count) = weld_vertices(vertices, params.weld_tolerance);
+    let (welded_verts, remap, welded_count) = weld_vertices(vertices, params.weld_tolerance)?;
     diag.welded_vertices = welded_count;
 
     if indices.is_empty() {
@@ -387,4 +327,17 @@ pub fn sanitize_mesh(
     diag.output_triangles = surviving_tris.len();
 
     Ok((out_verts, surviving_tris, diag))
+}
+
+#[test]
+fn vertical_wall_welding_ignores_remote_outliers() {
+    let mut points: Vec<_> = (0..10000)
+        .map(|i| Vec3::new(0., (i / 100) as f32, (i % 100) as f32))
+        .collect();
+    points.extend([Vec3::X * 1e30, Vec3::ZERO, Vec3::Y * 1e-6]);
+    let (vertices, map, count) = weld_vertices(&points, 1e-5).unwrap();
+    assert_eq!(vertices.len(), 10001);
+    assert_eq!(count, 2);
+    assert_eq!(map[0], map[10001]);
+    assert_eq!(map[0], map[10002]);
 }

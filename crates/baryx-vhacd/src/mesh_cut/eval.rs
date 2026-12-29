@@ -2,16 +2,12 @@ use super::{
     mesh::{IndexedMesh, canonical_dvec3, cbrt_f64},
     planes::MeshPart,
 };
-use crate::{
-    bvh::TriBvh,
-    hull::compare_dvec3,
-    quickhull::{self, HullPolicy},
-};
+use crate::{bvh::TriBvh, hull::compare_dvec3, quickhull};
 use alloc::{vec, vec::Vec};
 use baryx_foundation::math::{DVec3, abs_f64, clamp_f64, max_f64, min_f64, sqrt_f64};
 use core::f64::consts::PI;
 
-// --- Fast Deterministic f64 Quickhull with Conflict Lists ---
+// --- Deterministic f64 Quickhull ---
 
 pub(super) struct F64Hull {
     pub(super) verts: Vec<DVec3>,
@@ -34,10 +30,9 @@ impl F64Hull {
         if scale <= 0.0 || !scale.is_finite() {
             return None;
         }
-        let hull = quickhull::build(pts, max_verts, 1.0e-7 * scale, HullPolicy::MeshCut)?;
+        let hull = quickhull::build(pts, max_verts, 1.0e-7 * scale)?;
         let verts = hull.vertices(pts);
         let quickhull::Hull { faces, interior } = hull;
-
         let mut planes = Vec::with_capacity(faces.len());
         let mut hull_faces = Vec::with_capacity(faces.len());
         let mut vol6 = 0.0;

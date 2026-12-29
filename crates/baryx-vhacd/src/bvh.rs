@@ -349,14 +349,14 @@ mod tests {
 
     #[test]
     fn noisy_cube_caps_are_outward_and_form_a_closed_sphere() {
-        use crate::quickhull::{HullPolicy, build_with_support};
+        use crate::quickhull::build_with_support;
         use alloc::collections::BTreeMap;
         let mut seed = 913u32;
         let mut random = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             f64::from(seed) / f64::from(u32::MAX)
         };
-        for (policy, trials) in [(HullPolicy::Voxel, 200), (HullPolicy::MeshCut, 300)] {
+        for (accelerated, trials) in [(true, 200), (false, 300)] {
             for trial in 0..trials {
                 let mut points = Vec::new();
                 for i in 0..60 {
@@ -367,11 +367,16 @@ mod tests {
                 let bvh = PointBvh::from_points(&points, points[0]);
                 let mut stack = Vec::new();
                 let eps = 1e-5;
-                let hull =
-                    build_with_support(&points, points.len(), eps, policy, |n, h, best, used| {
-                        bvh.farthest_above_plane(n, h, eps, best, used, &mut stack)
-                    })
-                    .unwrap();
+                let mut query = |n, h, used: &[bool]| {
+                    bvh.farthest_above_plane(n, h, eps, None, used, &mut stack)
+                };
+                let hull = build_with_support(
+                    &points,
+                    points.len(),
+                    eps,
+                    if accelerated { Some(&mut query) } else { None },
+                )
+                .unwrap();
                 let vertices = hull.vertices(&points);
                 let mut edges = BTreeMap::new();
                 for (id, face) in hull.faces.iter().enumerate() {
@@ -429,9 +434,7 @@ mod tests {
         let pts: Vec<_> = (0..27)
             .map(|i| DVec3::new((i % 3) as f64, ((i / 3) % 3) as f64, (i / 9) as f64))
             .collect();
-        let hull =
-            crate::quickhull::build(&pts, pts.len(), 1e-10, crate::quickhull::HullPolicy::Voxel)
-                .unwrap();
+        let hull = crate::quickhull::build(&pts, pts.len(), 1e-10).unwrap();
         assert!(
             hull.faces
                 .iter()

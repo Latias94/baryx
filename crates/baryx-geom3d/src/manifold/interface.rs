@@ -145,9 +145,14 @@ pub fn convex_interface_3d(
         // still round away from contact, but a representable gap must survive.
         let pa = origin.dot(n);
         let pb = wide(tb.p).dot(n);
-        if excess > 0.
-            && (pa == pb
-                || ((pa + excess) as f32 != pa as f32 && (pb - excess) as f32 != pb as f32))
+        let spacing = max_f64(
+            f64::from((pa as f32).next_up()) - pa,
+            pb - f64::from((pb as f32).next_down()),
+        );
+        if excess > min_f64(0.01 * scale, 0.5 * spacing)
+            || excess > 0.
+                && (pa == pb
+                    || ((pa + excess) as f32 != pa as f32 && (pb - excess) as f32 != pb as f32))
         {
             return None;
         }

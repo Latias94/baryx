@@ -55,7 +55,7 @@ pub struct ConvexHull3d {
     planes: Vec<Plane3>,
     faces: Vec<HullFace>,
     half_edges: Vec<HullHalfEdge>,
-    edge_ids: Vec<u8>,
+    edge_ids: Vec<u16>,
     vertex_edge: Vec<u16>,
     centroid: Vec3,
     inscribed_radius: f32,
@@ -210,7 +210,8 @@ impl ConvexHull3d {
                 let e2 = next - curr;
                 let corner = e1.cross(e2).dot(face_n);
                 let edge_scale = crate::precision::sqrt(e1.length_squared() * e2.length_squared());
-                if !corner.is_finite() || corner < -f64::from(plane_tol) * edge_scale {
+                // Both the signed turn and edge product have units of area.
+                if !corner.is_finite() || corner < -16. * f64::from(f32::EPSILON) * edge_scale {
                     return Err(DegenerateShape);
                 }
             }
@@ -357,12 +358,12 @@ impl ConvexHull3d {
         for (&(a, b), &i) in &directed {
             half_edges[i].twin = *directed.get(&(b, a)).ok_or(DegenerateShape)? as u16
         }
-        let mut edge_ids = vec![0u8; half_edges.len()];
+        let mut edge_ids = vec![0u16; half_edges.len()];
         let mut next_edge_id = 0usize;
         for i in 0..half_edges.len() {
             let twin = half_edges[i].twin as usize;
             if i < twin {
-                let id = next_edge_id.min(u8::MAX as usize) as u8;
+                let id = next_edge_id as u16;
                 edge_ids[i] = id;
                 edge_ids[twin] = id;
                 next_edge_id += 1;
@@ -442,7 +443,7 @@ impl ConvexHull3d {
         &self.half_edges
     }
     /// Dense undirected edge index per half-edge (`0..128` for `FastSimdSat` hulls).
-    pub fn edge_ids(&self) -> &[u8] {
+    pub fn edge_ids(&self) -> &[u16] {
         &self.edge_ids
     }
     /// Iterates the ordered CCW vertex indices of `face_index` without allocation.
@@ -496,7 +497,7 @@ impl ConvexHull3d {
     }
     /// Dense undirected edge index for a half-edge (`0..128` for `FastSimdSat` hulls).
     #[inline]
-    pub(crate) fn undirected_edge_id(&self, half_edge: usize) -> u8 {
+    pub(crate) fn undirected_edge_id(&self, half_edge: usize) -> u16 {
         self.edge_ids[half_edge]
     }
     /// Box3D-style vertex-rooted incident face lookup: finds the deepest support vertex along
@@ -732,9 +733,13 @@ fn quick_hull(v: &[Vec3], tolerance: Option<f32>) -> Result<Vec<Vec<usize>>, Phy
     // tolerance in the same local frame, keeping the original vertex bits.
     let extent = (wide(vmax) - wide(vmin)) * 0.5;
     let max_extent = (extent.x + extent.y + extent.z) as f32;
-    let eps = max_f32(
-        tolerance.unwrap_or_default(),
-        4.0 * f32::EPSILON * max_extent,
+    // Never let a long tangential axis hide a valid minimum-width ridge.
+    let eps = min_f32(
+        MIN_SHAPE_THICKNESS_3D / 64.,
+        max_f32(
+            tolerance.unwrap_or_default(),
+            4.0 * f32::EPSILON * max_extent,
+        ),
     );
     let points: Vec<_> = v.iter().copied().map(wide).collect();
     let hull = crate::quickhull::build(
@@ -743,9 +748,8 @@ fn quick_hull(v: &[Vec3], tolerance: Option<f32>) -> Result<Vec<Vec<usize>>, Phy
         if tolerance.is_some() {
             f64::from(eps)
         } else {
-            64. * f64::EPSILON * f64::from(max_extent)
+            0.
         },
-        crate::quickhull::HullPolicy::Ordered,
     )
     .ok_or(DegenerateShape)?;
     if hull.faces.len() > u16::MAX as usize {
@@ -968,6 +972,45 @@ mod tests {
                 "trial {trial}"
             );
         }
+    }
+    #[test]
+    fn large_prism_edges_are_dense_and_unique_across_twins() {
+        let h = prism(100);
+        let mut counts = vec![0; h.half_edges.len() / 2];
+        assert!(counts.len() > 255);
+        for (i, e) in h.half_edges.iter().enumerate() {
+            let id = h.edge_ids()[i];
+            assert_eq!(id, h.edge_ids()[e.twin as usize]);
+            counts[id as usize] += 1;
+        }
+        assert!(counts.iter().all(|&n| n == 2));
+        let (indices, counts) = h.face_loops_flat();
+        let copy =
+            ConvexHull3d::from_verified_topology(h.vertices(), &indices, &counts, 0.).unwrap();
+        assert_eq!(copy.edge_ids(), h.edge_ids());
+    }
+    #[test]
+    fn long_boxes_retain_thin_faces_and_reject_reflex_loops() {
+        let h = Vec3::new(524288., 1., 0.01);
+        let cloud = core::array::from_fn::<_, 8, _>(|i| box_vertex(h, i));
+        let solid = ConvexHull3d::try_from_points(&cloud, 0.).unwrap();
+        assert_eq!(solid.vertices().len(), 8);
+        let (indices, counts) = solid.face_loops_flat();
+        ConvexHull3d::from_verified_topology(solid.vertices(), &indices, &counts, 0.).unwrap();
+        // Partition the same planar end cap into a concave pentagon and a
+        // pair of triangles. Every vertex still has degree at least three.
+        let mut vertices = cloud.to_vec();
+        vertices.push(Vec3::new(-h.x, 0., 0.));
+        vertices.push(Vec3::new(-h.x, 0., h.z));
+        let mut loops = vec![0, 4, 8, 6, 2, 4, 9, 8, 9, 6, 8];
+        for face in &BOX_FACES[1..] {
+            loops.extend(face.iter().map(|&i| i as u16));
+        }
+        loops.push(9);
+        assert!(
+            ConvexHull3d::from_verified_topology(&vertices, &loops, &[5, 3, 3, 4, 4, 4, 4, 5], 0.)
+                .is_err()
+        );
     }
     fn prism(n: usize) -> ConvexHull3d {
         let mut points = Vec::new();

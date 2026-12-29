@@ -524,19 +524,30 @@ struct Face {
     n: Vec3,
     d: f32,
     removed: bool,
+    closest_point_interior: bool,
 }
 impl Face {
     fn build(v: &[Vertex], mut ids: [usize; 3], inside: Vec3) -> Option<Self> {
         let [a, b, c] = ids.map(|i| v[i].p);
-        let mut n = unit((wide(b) - wide(a)).cross(wide(c) - wide(a)));
+        let [x, y, z] = [a, b, c].map(wide);
+        let area = (y - x).cross(z - x);
+        // Projecting the origin along the normal leaves these three edge
+        // tests unchanged. Equality allows the nearest point on a shared edge.
+        let closest_point_interior = [x.cross(y), y.cross(z), z.cross(x)]
+            .iter()
+            .all(|edge| edge.dot(area) >= 0.);
+        let mut n = unit(area);
         if n == Vec3::ZERO {
             return None;
         }
-        if wide(n).dot(wide(inside) - wide(a)) > 0.0 {
+        let mut signed_area = area;
+        if area.dot(wide(inside) - x) > 0. {
+            signed_area = -area;
             n = -n;
             ids.swap(0, 1);
         }
-        let d = wide(n).dot(wide(a)) as f32;
+        // Test enclosure before narrowing the normal to f32.
+        let d = (signed_area.dot(x) / crate::precision::sqrt(area.length_squared())) as f32;
         if !d.is_finite() {
             return None;
         }
@@ -547,6 +558,7 @@ impl Face {
             n,
             d,
             removed: false,
+            closest_point_interior,
         })
     }
     fn witness(self, v: &[Vertex]) -> Vertex {
@@ -765,6 +777,9 @@ impl FaceHeap {
         (f[a as usize].d, a) < (f[b as usize].d, b)
     }
     fn push(&mut self, f: &[Face], id: usize) {
+        if !f[id].closest_point_interior || f[id].removed || f[id].d <= 0. {
+            return;
+        }
         let mut i = self.len;
         self.len += 1;
         while i > 0 {
@@ -802,6 +817,30 @@ impl FaceHeap {
         None
     }
 }
+type RimEdge = (u8, u8, u16, u8);
+
+// Consuming each successor once rejects islands, repeated origins and
+// pinches. The final edge must close the same directed loop.
+fn order_horizon(raw: &[RimEdge], ordered: &mut [RimEdge]) -> bool {
+    if raw.len() < 3 || raw.len() > ordered.len() {
+        return false;
+    }
+    let mut outgoing = [None; MAX_POINTS];
+    for &edge in raw {
+        if outgoing[edge.0 as usize].replace(edge).is_some() {
+            return false;
+        }
+    }
+    let mut at = raw[0].0;
+    for slot in &mut ordered[..raw.len()] {
+        let Some(edge) = outgoing[at as usize].take() else {
+            return false;
+        };
+        *slot = edge;
+        at = edge.1;
+    }
+    at == raw[0].0
+}
 fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
     let Some(initial) = seed(pair, s) else {
         return EpaOutcome::Failed;
@@ -826,7 +865,6 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
             return EpaOutcome::Failed;
         }
         faces[i] = f;
-        heap.push(&faces, i);
     }
     // Wire the 6 twin-edge pairs of the initial tetrahedron by matching directed edges.
     for f1 in 0..4 {
@@ -846,13 +884,31 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
     }
     let mut upper = f32::INFINITY;
     let mut last_good: Option<(Vec3, Vertex)> = None;
+    let mut enclosed = false;
     for i in 4..=MAX_POINTS {
-        let Some(face_idx) = heap.pop(&faces) else {
+        // A boundary seed may require several support queries before all
+        // faces enclose the origin. Charge them against the same vertex cap.
+        let boundary = if enclosed {
+            None
+        } else {
+            (0..count)
+                .filter(|&j| !faces[j].removed && faces[j].d <= 0.)
+                .min_by(|&a, &b| faces[a].d.total_cmp(&faces[b].d))
+        };
+        if !enclosed && boundary.is_none() {
+            enclosed = true;
+            for id in 0..count {
+                heap.push(&faces, id);
+            }
+        }
+        let Some(face_idx) = boundary.or_else(|| heap.pop(&faces)) else {
             return last_good.map_or(EpaOutcome::Failed, |(n, w)| EpaOutcome::Hit(n, w));
         };
         let face = faces[face_idx];
         let current = (face.n, face.witness(&v));
-        last_good = Some(current);
+        if enclosed {
+            last_good = Some(current);
+        }
         let Some(next) = pair.sample(face.n) else {
             return EpaOutcome::Hit(current.0, current.1);
         };
@@ -874,74 +930,47 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
             return EpaOutcome::Hit(current.0, current.1);
         }
 
-        // Connected twin-edge flood-fill starting strictly from `face_idx`.
-        let mut visited = [false; MAX_FACES];
-        let mut queue = [0u16; MAX_FACES];
-        let mut q_head = 0usize;
-        let mut q_tail = 1usize;
-        queue[0] = face_idx as u16;
-        visited[face_idx] = true;
-        let mut raw_horizon = [(0u8, 0u8, 0u16, 0u8); MAX_HORIZON];
-        let mut raw_len = 0usize;
-        let mut valid_flood = true;
-
-        while q_head < q_tail {
-            let cur = queue[q_head] as usize;
-            q_head += 1;
-            let cf = faces[cur];
+        // Classify every live face before extracting the boundary. The
+        // wide local determinant avoids cancellation in rounded offsets.
+        let mut visible = [false; MAX_FACES];
+        for (j, f) in faces[..count].iter().enumerate() {
+            if f.removed {
+                continue;
+            }
+            let [a, b, c] = f.ids.map(|idx| wide(v[idx as usize].p));
+            visible[j] = j == face_idx || (b - a).cross(c - a).dot(wide(next.p) - a) > 0.;
+        }
+        let mut raw = [(0, 0, 0, 0); MAX_HORIZON];
+        let mut raw_len = 0;
+        for (j, f) in faces[..count].iter().enumerate() {
+            if !visible[j] {
+                continue;
+            }
             for e in 0..3 {
-                let nb = cf.adj[e] as usize;
-                if nb >= count || faces[nb].removed {
-                    valid_flood = false;
-                    break;
+                let nb = f.adj[e] as usize;
+                let side = f.adj_edge[e] as usize;
+                let (a, b) = (f.ids[e], f.ids[(e + 1) % 3]);
+                if nb >= count
+                    || faces[nb].removed
+                    || faces[nb].adj[side] as usize != j
+                    || faces[nb].ids[side] != b
+                    || faces[nb].ids[(side + 1) % 3] != a
+                {
+                    return EpaOutcome::Failed;
                 }
-                if visited[nb] {
+                if visible[nb] {
                     continue;
                 }
-                let nf = faces[nb];
-                let nf_dot = wide(nf.n).dot(wide(next.p));
-                let nf_tol = 1.0e-7 * max_f64(1.0, (nf.d as f64).abs());
-                if nf_dot > nf.d as f64 + nf_tol {
-                    visited[nb] = true;
-                    queue[q_tail] = nb as u16;
-                    q_tail += 1;
-                } else {
-                    if raw_len == raw_horizon.len() {
-                        valid_flood = false;
-                        break;
-                    }
-                    let u = cf.ids[e];
-                    let w_idx = cf.ids[(e + 1) % 3];
-                    raw_horizon[raw_len] = (u, w_idx, nb as u16, cf.adj_edge[e]);
-                    raw_len += 1;
+                if raw_len == MAX_HORIZON {
+                    return EpaOutcome::Failed;
                 }
-            }
-            if !valid_flood {
-                break;
-            }
-        }
-        if !valid_flood || raw_len < 3 || count + raw_len > MAX_FACES {
-            return EpaOutcome::Hit(current.0, current.1);
-        }
-
-        // Order horizon edges into a single simple closed loop `a_0 -> a_1 -> ... -> a_0`.
-        let mut ordered = [(0u8, 0u8, 0u16, 0u8); MAX_HORIZON];
-        let mut outgoing = [None; MAX_POINTS];
-        for &edge in &raw_horizon[..raw_len] {
-            if outgoing[edge.0 as usize].replace(edge).is_some() {
-                return EpaOutcome::Hit(current.0, current.1);
+                raw[raw_len] = (a, b, nb as u16, side as u8);
+                raw_len += 1;
             }
         }
-        let mut start = raw_horizon[0].0;
-        for slot in &mut ordered[..raw_len] {
-            let Some(edge) = outgoing[start as usize].take() else {
-                return EpaOutcome::Hit(current.0, current.1);
-            };
-            *slot = edge;
-            start = edge.1;
-        }
-        if start != ordered[0].0 {
-            return EpaOutcome::Hit(current.0, current.1);
+        let mut ordered = [(0, 0, 0, 0); MAX_HORIZON];
+        if count + raw_len > MAX_FACES || !order_horizon(&raw[..raw_len], &mut ordered) {
+            return last_good.map_or(EpaOutcome::Failed, |(n, w)| EpaOutcome::Hit(n, w));
         }
 
         // Stage all new faces before mutating the polytope; abort cleanly on degeneracy or defect.
@@ -956,7 +985,7 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
                 break;
             };
             // Verify orientation matches horizon `(a -> b -> i)` and origin is not in front.
-            if f.ids[0] != a || f.ids[1] != b || f.d < -1.0e-5 {
+            if f.ids[0] != a || f.ids[1] != b || (enclosed && f.d <= 0.) || f.d < -1.0e-5 {
                 has_defect = true;
                 break;
             }
@@ -980,15 +1009,17 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
         }
 
         // Commit: mark removed faces, append new faces, and stitch all base + radial twin edges.
-        for &rm in &queue[..q_tail] {
-            faces[rm as usize].removed = true;
+        for (f, &remove) in faces[..count].iter_mut().zip(&visible) {
+            f.removed |= remove;
         }
         let base_idx = count;
         faces[base_idx..(base_idx + raw_len)].copy_from_slice(&staged[..raw_len]);
         count += raw_len;
         for (k, &(_, _, out_face, out_edge)) in ordered.iter().enumerate().take(raw_len) {
             let cur_f = base_idx + k;
-            heap.push(&faces, cur_f);
+            if enclosed {
+                heap.push(&faces, cur_f);
+            }
             let next_f = base_idx + (k + 1) % raw_len;
             // Edge 0 of cur_f is (a -> b), opposite out_edge of out_face.
             link_faces(&mut faces, cur_f, 0, out_face as usize, out_edge as usize);
@@ -1205,5 +1236,62 @@ mod depth_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn heap_excludes_faces_with_an_exterior_origin_projection() {
+        let v = [
+            Vec3::new(-1., -1., 1.),
+            Vec3::new(1., -1., 1.),
+            Vec3::new(0., 2., 1.),
+            Vec3::new(2., 2., 1.),
+        ]
+        .map(|p| Vertex {
+            p,
+            ..Default::default()
+        });
+        let f = [[0, 1, 2], [1, 3, 2]].map(|ids| Face::build(&v, ids, Vec3::ZERO).unwrap());
+        let mut heap = FaceHeap {
+            ids: [0; MAX_FACES],
+            len: 0,
+        };
+        heap.push(&f, 1);
+        heap.push(&f, 0);
+        assert_eq!(heap.pop(&f), Some(0));
+        assert_eq!(heap.pop(&f), None);
+    }
+    #[test]
+    fn coplanar_horizon_rejects_islands_and_pinched_cycles() {
+        let mut out = [(0, 0, 0, 0); 6];
+        let mut edges = [
+            (0, 1, 0, 0),
+            (2, 0, 0, 0),
+            (1, 2, 0, 0),
+            (3, 4, 0, 0),
+            (4, 5, 0, 0),
+            (5, 3, 0, 0),
+        ];
+        assert!(order_horizon(&edges[..3], &mut out));
+        assert!(!order_horizon(&edges, &mut out));
+        edges[3].0 = 1;
+        edges[5].1 = 1;
+        assert!(!order_horizon(&edges, &mut out));
+    }
+
+    #[test]
+    fn boundary_seed_expands_to_enclose_the_origin_before_depth_search() {
+        let b = Box3d::try_new(Vec3::splat(1.)).unwrap();
+        let pair = Pair {
+            a: ShapeSupport::Box(&b),
+            b: ShapeSupport::Box(&b),
+            ta: Transform3::IDENTITY,
+            tb: Transform3::IDENTITY,
+        };
+        let v = [Vec3::X, -Vec3::X, Vec3::Y, Vec3::Z].map(|n| pair.sample(n).unwrap());
+        let simplex = Simplex { v, n: 4 };
+        let EpaOutcome::Hit(n, w) = epa(&pair, simplex) else {
+            panic!("missing penetration");
+        };
+        assert!((n.dot(w.p) - 2.).abs() < 1e-5);
     }
 }

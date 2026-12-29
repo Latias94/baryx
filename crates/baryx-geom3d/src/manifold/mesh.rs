@@ -418,6 +418,7 @@ struct ContactCluster {
     normal_key: (u32, u32),
     material: u16,
     points: [ManifoldPoint3d; 32],
+    extremal: bool,
     count: u8,
 }
 impl Default for ContactCluster {
@@ -428,12 +429,15 @@ impl Default for ContactCluster {
             normal_key: (u32::MAX, u32::MAX),
             material: 0,
             points: [ManifoldPoint3d::default(); 32],
+            extremal: false,
             count: 0,
         }
     }
 }
 impl ContactCluster {
     fn reset(&mut self, m: Manifold3d) {
+        self.extremal = false;
+        self.normal_key = (u32::MAX, u32::MAX);
         self.min_sep = f32::MAX;
         self.material = m.subshape_materials[1];
         self.count = 0;
@@ -455,13 +459,53 @@ impl ContactCluster {
         }
     }
     fn push_point(&mut self, p: ManifoldPoint3d) {
-        let c = self.count as usize;
-        if c == self.points.len() {
-            let kept = reduce_cluster_points(&mut self.points[..c], c, self.normal);
-            self.count = kept as u8;
+        if !self.extremal && (self.count as usize) < self.points.len() {
+            self.points[self.count as usize] = p;
+            self.count += 1;
+            return;
         }
-        self.points[self.count as usize] = p;
-        self.count += 1;
+        // The deepest normal may change. Use fixed spatial directions (all
+        // 26 neighbors of the center of a cube) so each maximum is associative.
+        // The zero direction independently preserves the deepest witness.
+        if !self.extremal {
+            let original = self.points;
+            self.extremal = true;
+            self.count = 27;
+            self.points[..27].fill(p);
+            for old in original {
+                self.offer(old);
+            }
+        } else {
+            self.offer(p);
+        }
+    }
+    fn offer(&mut self, p: ManifoldPoint3d) {
+        for (i, old) in self.points[..27].iter_mut().enumerate() {
+            let dir = baryx_foundation::math::DVec3::new(
+                (i % 3) as f64 - 1.,
+                (i / 3 % 3) as f64 - 1.,
+                (i / 9) as f64 - 1.,
+            );
+            let score = |q: ManifoldPoint3d| dir.dot(crate::precision::wide(q.point));
+            let key = |q: ManifoldPoint3d| {
+                (
+                    q.feature_id,
+                    q.subshape_b,
+                    q.subshape_a,
+                    q.point.x.to_bits(),
+                    q.point.y.to_bits(),
+                    q.point.z.to_bits(),
+                )
+            };
+            if score(p)
+                .total_cmp(&score(*old))
+                .then_with(|| old.separation.total_cmp(&p.separation))
+                .then_with(|| key(*old).cmp(&key(p)))
+                .is_gt()
+            {
+                *old = p;
+            }
+        }
     }
     fn finalize(&mut self, single_point: bool) -> Manifold3d {
         let c = self.count as usize;
@@ -979,6 +1023,31 @@ mod tests {
                 assert_eq!(c.finalize(true), rest);
                 assert_eq!(c.finalize(false).normal, floor);
             }
+        }
+    }
+
+    #[test]
+    fn dense_cluster_extrema_survive_reversed_and_interleaved_visits() {
+        let collect = |step: usize| {
+            let mut cluster = ContactCluster::default();
+            for i in 0..101 {
+                let id = i * step % 101;
+                let mut m = Manifold3d::with_normal(Vec3::Z);
+                m.point_count = 1;
+                m.points[0].point = Vec3::new((id % 10) as f32, (id / 10) as f32, 0.);
+                m.points[0].subshape_b = id as u32;
+                if id == 44 {
+                    m.points[0].separation = -1.;
+                }
+                cluster.merge(&m);
+            }
+            assert_eq!(cluster.finalize(true).points[0].subshape_b, 44);
+            cluster.finalize(false)
+        };
+        let expected = collect(1);
+        assert_eq!(expected.point_count, 4);
+        for step in [100, 17, 37] {
+            assert_eq!(collect(step), expected);
         }
     }
 }

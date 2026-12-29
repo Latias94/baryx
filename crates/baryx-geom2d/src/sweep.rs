@@ -170,108 +170,29 @@ impl ConstraintPlane2d {
         Self { normal, offset: 0. }
     }
 }
-#[derive(Clone, Copy, Default)]
-struct PlaneRow {
-    normal: DVec2,
-    offset: f64,
-    inv_norm_sq: f64,
-    push: f64,
-}
-impl PlaneRow {
-    fn new(p: ConstraintPlane2d) -> Self {
-        let normal = wide(p.normal);
-        // Fold normalization into the diagonal once. The original coefficients
-        // remain exact in f64 even for very short or nearly parallel normals.
-        let inv_norm_sq = if normal == DVec2::ZERO {
-            0.
-        } else {
-            1. / normal.length_squared()
-        };
-        Self {
-            normal,
-            offset: p.offset.into(),
-            inv_norm_sq,
-            push: 0.,
-        }
-    }
-    fn project(&mut self, v: &mut DVec2) -> f64 {
-        let residual = self.offset - self.normal.dot(*v);
-        let next = max_f64(0., self.push + residual * self.inv_norm_sq);
-        let delta = next - self.push;
-        self.push = next;
-        *v += self.normal * delta;
-        delta
-    }
-}
-
-// A narrow wedge can take arbitrarily many alternating projections. Clip the
-// last pushing wall's tangent against all rows in one pass. Accept the result
-// only if the displacement lies in the cone of the active inward normals.
-fn polish_wall(
-    wall: ConstraintPlane2d,
-    input: DVec2,
-    rows: impl Iterator<Item = ConstraintPlane2d>,
-) -> Option<DVec2> {
-    let n = wide(wall.normal);
-    let h = f64::from(wall.offset);
-    let tangent = DVec2::new(-n.y, n.x);
-    let target = tangent.dot(input);
-    let mut lo = f64::NEG_INFINITY;
-    let mut hi = f64::INFINITY;
-    let mut point = (tangent * target + n * h) * (1. / n.length_squared());
-    let mut blocker = None;
-    for row in rows {
-        let m = wide(row.normal);
-        let k = f64::from(row.offset);
-        let det = n.perp_dot(m);
-        if det == 0. {
-            let (a, b) = if n.x.abs() >= n.y.abs() {
-                (n.x, m.x)
-            } else {
-                (n.y, m.y)
-            };
-            if (b * h - k * a) * a < 0. {
-                return None;
-            }
+// A violated wall fixes one coordinate. Each preceding wall then clips
+// one endpoint of the remaining interval along its tangent.
+fn project(input: DVec2, rows: impl Iterator<Item = (DVec2, f64)> + Clone) -> DVec2 {
+    let mut v = input;
+    for (i, (n, h)) in rows.clone().enumerate() {
+        if n.dot(v) >= h {
             continue;
         }
-        // Compare absolute tangent coordinates. Subtracting a distant foot
-        // first can invert the interval at a shared vertex.
-        let crossing = DVec2::new((h * m.y - k * n.y) / det, (k * n.x - h * m.x) / det);
-        let t = tangent.dot(crossing);
-        if det > 0. {
-            if t <= lo {
+        v = input + n * ((h - n.dot(input)) / n.length_squared());
+        for (m, k) in rows.clone().take(i) {
+            if m.dot(v) >= k {
                 continue;
             }
-            lo = t;
-        } else {
-            if t >= hi {
-                continue;
+            let det = n.perp_dot(m);
+            if det != 0. {
+                v = DVec2::new((h * m.y - k * n.y) / det, (k * n.x - h * m.x) / det);
             }
-            hi = t;
-        }
-        if lo > hi {
-            return None;
-        }
-        if (det > 0. && t >= target) || (det < 0. && t <= target) {
-            point = crossing;
-            blocker = Some((m, det));
         }
     }
-    let displacement = point - input;
-    let optimal = match blocker {
-        Some((m, det)) => {
-            displacement.perp_dot(m) / det >= 0. && n.perp_dot(displacement) / det >= 0.
-        }
-        None => n.dot(displacement) >= 0.,
-    };
-    optimal.then_some(point)
+    v
 }
-
-/// Project onto velocity half-spaces and absolute per-axis speed caps. Bounded
-/// dual projected Gauss-Seidel retains up to 64 wall impulses on the stack.
-/// Larger sets stream primal projections. Invalid inputs, conflicting constraints
-/// or failure to find a feasible rounded velocity stop the body. Use finite caps.
+/// Closest velocity satisfying all walls and absolute per-axis speed caps.
+/// Invalid inputs or absence of a feasible rounded solution stop the body.
 pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocity: Vec2) -> Vec2 {
     if !velocity.is_finite()
         || !max_velocity.is_finite()
@@ -299,7 +220,7 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
             cap_count += 2;
         }
     }
-    let constraints = || planes.iter().chain(&cap_planes[..cap_count]).copied();
+
     let feasible = |v: Vec2| {
         v.is_finite()
             && abs_f32(v.x) <= cap.x
@@ -312,100 +233,61 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
     if feasible(velocity.flush_subnormal()) {
         return velocity.flush_subnormal();
     }
-    const MAX_WALLS: usize = 64;
-    let mut cache = [PlaneRow::default(); MAX_WALLS + 4];
-    let dual = planes.len() <= MAX_WALLS;
-    if dual {
-        for (row, p) in cache.iter_mut().zip(constraints()) {
-            *row = PlaneRow::new(p);
-        }
-    }
-    let mut best = input;
-    let mut solved = false;
-    for iteration in 0..32 {
-        let mut active = None;
-        let mut changed = false;
-        for (i, p) in constraints().enumerate() {
-            let delta = if dual {
-                cache[i].project(&mut best)
-            } else {
-                PlaneRow::new(p).project(&mut best)
-            };
-            changed |= delta != 0.;
-            if delta > 0. {
-                active = Some(p);
-            }
-        }
-        if !changed {
-            solved = feasible(narrow(best));
-            break;
-        }
-        if matches!(iteration, 0 | 3 | 15 | 31)
-            && let Some(wall) = active
-            && let Some(v) = polish_wall(wall, input, constraints())
-        {
-            best = v;
-            solved = true;
-            break;
-        }
-    }
-    // Several redundant rows can keep exchanging impulses for the entire
-    // iteration budget. Certify the minimum on one supporting wall at a time.
-    // There are at most 68 cached rows, independent of the input length.
-    if dual && !solved {
-        // A temporarily slack row can still support the optimum once a
-        // redundant impulse is retracted, so include zero-impulse rows too.
-        if let Some(v) = constraints()
-            .filter(|p| p.normal != Vec2::ZERO)
-            .find_map(|wall| polish_wall(wall, input, constraints()))
-        {
-            best = v;
-        }
-    }
+    let solve = |margin: DVec2| {
+        project(
+            input,
+            planes
+                .iter()
+                .map(|p| {
+                    let n = wide(p.normal);
+                    (
+                        n,
+                        f64::from(p.offset) + n.x.abs() * margin.x + n.y.abs() * margin.y,
+                    )
+                })
+                .chain(
+                    cap_planes[..cap_count]
+                        .iter()
+                        .map(|p| (wide(p.normal), f64::from(p.offset))),
+                ),
+        )
+    };
+    let best = solve(DVec2::ZERO);
     if !best.is_finite() {
         return Vec2::ZERO;
     }
-    // Nearest rounding can put a boundary solution just outside a wall.
-    // Prefer a feasible corner of its f32 rounding cell (or 1-ULP ring) when one exists.
-    let mut rounded = narrow(best).min(cap).max(-cap).flush_subnormal();
-    if !feasible(rounded) {
-        let mut found = false;
+    let rounded = narrow(best).min(cap).max(-cap).flush_subnormal();
+    if feasible(rounded) {
+        return rounded;
+    }
+    for step in [0., 0.25, 0.5, 1., 2., 4., 8.] {
+        let center = if step == 0. {
+            best
+        } else {
+            solve(DVec2::new(best.x.abs(), best.y.abs()) * (step * f64::from(f32::EPSILON)))
+        };
+        let ends = |x| {
+            let lo = narrow_down_f32(x);
+            let hi = narrow_up_f32(x);
+            [lo.next_down(), lo, hi, hi.next_up()]
+        };
+        let mut closest = None;
         let mut error = f64::INFINITY;
-        let lo_x = narrow_down_f32(best.x);
-        let hi_x = narrow_up_f32(best.x);
-        let lo_y = narrow_down_f32(best.y);
-        let hi_y = narrow_up_f32(best.y);
-        for x in [lo_x, hi_x] {
-            for y in [lo_y, hi_y] {
+        for x in ends(center.x) {
+            for y in ends(center.y) {
                 let v = Vec2::new(x, y).flush_subnormal();
-                let diff = (wide(v) - best).length_squared();
-                if diff < error && feasible(v) {
-                    rounded = v;
-                    error = diff;
-                    found = true;
+                let d = (wide(v) - best).length_squared();
+                if d < error && feasible(v) {
+                    closest = Some(v);
+                    error = d;
                 }
             }
         }
-        if !found {
-            let xs = [lo_x.next_down(), lo_x, hi_x, hi_x.next_up()];
-            let ys = [lo_y.next_down(), lo_y, hi_y, hi_y.next_up()];
-            for x in xs {
-                for y in ys {
-                    let v = Vec2::new(x, y).flush_subnormal();
-                    let diff = (wide(v) - best).length_squared();
-                    if diff < error && feasible(v) {
-                        rounded = v;
-                        error = diff;
-                        found = true;
-                    }
-                }
-            }
-            if !found {
-                rounded = Vec2::ZERO;
-            }
+        if let Some(v) = closest {
+            return v;
         }
     }
-    rounded
+    Vec2::ZERO
 }
 /// Moving-query scratch. Retain across all target bodies and flush once. The caller
 /// identifies supporting face hits and candidate edge/vertex hits explicitly.
@@ -1120,6 +1002,36 @@ mod tests {
             .unwrap();
             assert_eq!(hit.status, ShapeCastStatus2d::Separating);
             assert_eq!(hit.fraction, 0.);
+        }
+    }
+
+    #[test]
+    fn acute_offset_intersection_survives_redundant_and_inactive_walls() {
+        let slope = 1. / 4096.;
+        let mut walls = [ConstraintPlane2d {
+            normal: Vec2::X,
+            offset: 1.,
+        }; 130];
+        for (i, p) in walls.iter_mut().enumerate().skip(65) {
+            *p = ConstraintPlane2d {
+                normal: Vec2::Y + Vec2::X * (i as f32),
+                offset: -100.,
+            };
+        }
+        walls[129] = ConstraintPlane2d {
+            normal: Vec2::new(-1., slope),
+            offset: -1. + slope,
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                solve_planes_2d(&walls, -Vec2::Y, Vec2::splat(5.)),
+                Vec2::splat(1.)
+            );
+            assert_eq!(
+                solve_planes_2d(&walls, -Vec2::Y, Vec2::new(10., 0.5)),
+                Vec2::ZERO
+            );
+            walls.reverse();
         }
     }
 }

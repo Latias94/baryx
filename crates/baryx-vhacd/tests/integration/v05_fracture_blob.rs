@@ -409,3 +409,27 @@ fn representable_gap_requires_the_same_proximity_after_translation() {
         assert_eq!(touching.bonds()[0].area, 1.);
     }
 }
+
+#[test]
+fn far_origin_air_gap_excludes_both_interface_and_bond() {
+    let hull = ConvexHull3d::from_box(Vec3::splat(0.55)).unwrap();
+    let chunks = [16_777_216., 16_777_218.].map(|x| CookedFractureChunk {
+        local_transform: Transform3 {
+            p: Vec3::X * x,
+            q: Quat::IDENTITY,
+        },
+        anchored: false,
+    });
+    assert!(
+        baryx_geom3d::manifold::convex_interface_3d(
+            &hull,
+            chunks[0].local_transform,
+            &hull,
+            chunks[1].local_transform,
+            0.
+        )
+        .is_none()
+    );
+    let blob = build_fracture_blob_from_hulls(vec![hull; 2], chunks.to_vec(), 0., 1., 0.).unwrap();
+    assert!(blob.bonds().is_empty());
+}

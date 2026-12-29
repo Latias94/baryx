@@ -1,10 +1,6 @@
 //! Exact integer grid predicates for concavity scoring, plus deterministic `f64`
 //! conservative outer hull simplification enforcing vertex and `FastSimdSat` budgets.
-use crate::{
-    pca,
-    quickhull::{self, HullPolicy},
-    voxelize::Cell,
-};
+use crate::{pca, quickhull, voxelize::Cell};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use baryx_foundation::{
     error::PhysicsError,
@@ -411,8 +407,7 @@ impl Polyhedron {
     }
 
     fn from_outer_tetrahedron(points: &[DVec3], pad: f64) -> Option<Self> {
-        let [a, b, c, d] =
-            quickhull::farthest_simplex(points, 0.0, HullPolicy::Voxel)?.map(|i| points[i]);
+        let [a, b, c, d] = quickhull::farthest_simplex(points, 0.0)?.map(|i| points[i]);
         let mut normals = [DVec3::ZERO; 4];
         for (idx, [i, j, k, opp]) in [[a, b, c, d], [a, d, b, c], [a, c, d, b], [b, d, c, a]]
             .into_iter()
@@ -610,11 +605,10 @@ fn select_farthest_vertices(points: &[DVec3], limit: usize, eps: f64) -> Option<
             points,
             limit,
             eps,
-            HullPolicy::Voxel,
-            |n, h, best, used| {
+            Some(&mut |n, h, used| {
                 bvh.get_or_insert_with(|| crate::bvh::PointBvh::from_points(points, points[0]))
-                    .farthest_above_plane(n, h, eps, best, used, &mut stack)
-            },
+                    .farthest_above_plane(n, h, eps, None, used, &mut stack)
+            }),
         )?
         .vertices(points),
     )

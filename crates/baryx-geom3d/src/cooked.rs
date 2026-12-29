@@ -427,15 +427,14 @@ impl CookedMeshBlob {
             original_count,
             ghosts,
             back_face_mode: BackFaceMode::CollideWithBackFaces,
-            material_ids: decode(
+            material_ids: alloc::sync::Arc::new(decode(
                 materials
                     .as_chunks::<2>()
                     .0
                     .iter()
                     .copied()
                     .map(u16::from_le_bytes),
-            )?
-            .into(),
+            )?),
         })
     }
 }
@@ -791,6 +790,11 @@ mod tests {
                 .unwrap();
             assert_eq!(loaded.back_face_mode(), BackFaceMode::IgnoreBackFaces);
             assert_eq!(loaded.triangle_materials(), mesh.triangle_materials());
+            let copy = loaded.clone();
+            assert!(alloc::sync::Arc::ptr_eq(
+                &loaded.material_ids,
+                &copy.material_ids
+            ));
             assert_eq!(CookedMeshBlob::cook(&loaded), blob);
             assert_eq!(
                 blob.verify_and_load().unwrap().back_face_mode(),

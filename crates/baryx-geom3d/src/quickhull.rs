@@ -1,68 +1,66 @@
 //! Deterministic f64 Quickhull shared by conservative cooking and mesh cutting.
-use alloc::{collections::BTreeMap, vec, vec::Vec};
-use baryx_foundation::math::{DVec3, abs_f64, sqrt_f64};
+use alloc::{vec, vec::Vec};
+use baryx_foundation::math::{DVec3, max_f64, sqrt_f64};
 
-#[derive(Clone, Copy)]
-/// Seed tolerance and tie breaking for ordered point clouds.
-pub enum HullPolicy {
-    /// Preserve every nondegenerate seed and prefer the first tied conflict.
-    Voxel,
-    /// Process faces in creation order with first-index ties for polygon assembly.
-    Ordered,
-    /// Reject thin seeds and prefer the last tied conflict.
-    MeshCut,
+fn magnitude(v: DVec3) -> f64 {
+    max_f64(v.x.abs(), max_f64(v.y.abs(), v.z.abs()))
 }
-
-/// Select an initial tetrahedron with policy-specific distance ties.
-pub fn farthest_simplex(points: &[DVec3], eps: f64, policy: HullPolicy) -> Option<[usize; 4]> {
-    if points.len() < 4 || !eps.is_finite() || eps < 0. || points.iter().any(|p| !p.is_finite()) {
+fn unit(v: DVec3) -> Option<DVec3> {
+    let m = magnitude(v);
+    if m == 0. || !m.is_finite() {
         return None;
     }
-    let a = 0;
-    let origin = points[a];
-    let farthest = |score: &dyn Fn(DVec3) -> f64| {
-        (0..points.len()).max_by_key(|&i| {
-            (
-                score(points[i]).to_bits(),
-                if matches!(policy, HullPolicy::Ordered) {
-                    usize::MAX - i
-                } else {
-                    i
-                },
-            )
-        })
-    };
-    let b = farthest(&|p| (p - origin).length_squared())?;
-    let ab = points[b] - origin;
-    let seed_eps = match policy {
-        HullPolicy::Voxel | HullPolicy::Ordered => 0.0,
-        HullPolicy::MeshCut => eps,
-    };
-    if ab.length_squared() <= seed_eps * seed_eps {
+    let scaled = v / m;
+    Some(scaled / sqrt_f64(scaled.length_squared()))
+}
+// Scale by powers of two to leave room for products and their residuals.
+fn scale_for(points: &[DVec3]) -> Option<f64> {
+    if points.len() < 4 || points.iter().any(|p| !p.is_finite()) {
         return None;
     }
-    let c = farthest(&|p| ab.cross(p - origin).length_squared())?;
-    let normal = ab.cross(points[c] - origin);
-    let normal = match policy {
-        HullPolicy::Voxel | HullPolicy::Ordered => {
-            if normal.length_squared() <= 0.0 {
-                return None;
-            }
-            normal
-        }
-        HullPolicy::MeshCut => {
-            let len = normal.length();
-            if len <= eps * eps {
-                return None;
-            }
-            normal / len
-        }
-    };
-    let height = |p| abs_f64(normal.dot(p - origin));
-    let d = farthest(&height)?;
-    (height(points[d]) > seed_eps).then_some([a, b, c, d])
+    let m = points.iter().copied().map(magnitude).fold(0., max_f64);
+    if m == 0. {
+        return None;
+    }
+    Some(power_scale(m))
 }
-
+fn power_scale(m: f64) -> f64 {
+    let exponent = (m.to_bits() >> 52) as i32 - 1023;
+    if exponent.abs() > 180 {
+        f64::from_bits(((1023 - exponent).clamp(1, 2046) as u64) << 52)
+    } else {
+        1.
+    }
+}
+/// Select a nondegenerate tetrahedron with the given minimum altitude.
+pub fn farthest_simplex(points: &[DVec3], min_height: f64) -> Option<[usize; 4]> {
+    simplex(points, min_height, scale_for(points)?)
+}
+fn simplex(points: &[DVec3], min_height: f64, scale: f64) -> Option<[usize; 4]> {
+    if !min_height.is_finite() || min_height < 0. {
+        return None;
+    }
+    let p = |i: usize| points[i] * scale;
+    let farthest =
+        |score: &dyn Fn(DVec3) -> f64| (1..points.len()).max_by_key(|&i| score(p(i)).to_bits());
+    let a = p(0);
+    let b = farthest(&|x| (x - a).length_squared())?;
+    let c = farthest(&|x| triangle_area(a, p(b), x).length_squared())?;
+    let n = unit(triangle_area(a, p(b), p(c)))?;
+    let height = |x: DVec3| n.dot(x - a).abs();
+    let mut d = farthest(&height)?;
+    // The dot product can round a defining vertex above a very thin cloud.
+    if height(p(d)) <= min_height * scale || orient(a, p(b), p(c), p(d)) == 0. {
+        let volume = |x| orient(a, p(b), p(c), x).abs();
+        d = farthest(&volume)?;
+        if volume(p(d))
+            <= min_height * scale * sqrt_f64(triangle_area(a, p(b), p(c)).length_squared())
+        {
+            return None;
+        }
+    }
+    Some([0, b, c, d])
+}
 /// A triangular supporting plane.
 pub struct Face {
     /// Counterclockwise input indices viewed from outside.
@@ -71,28 +69,19 @@ pub struct Face {
     pub normal: DVec3,
     /// Signed plane offset along the normal.
     pub offset: f64,
-    outside: Vec<usize>,
-    eye: usize,
-    score: f64,
 }
-
-impl Face {
-    fn distance(&self, point: DVec3) -> f64 {
-        self.normal.dot(point) - self.offset
-    }
-
-    fn edges(&self) -> [(usize, usize); 3] {
-        let [a, b, c] = self.tri;
-        [(a, b), (b, c), (c, a)]
-    }
-}
-
 // Skinny triangles can lose most of their normal to cancellation. Recover
 // the low terms of the two products (Dekker split, no fused operations).
 fn product_error(a: f64, b: f64, product: f64) -> f64 {
     let split = |x: f64| {
-        let c = 134_217_729. * x;
-        let hi = c - (c - x);
+        let scale = if x.abs() > 1e150 {
+            1. / 4294967296.
+        } else {
+            1.
+        };
+        let y = x * scale;
+        let c = 134_217_729. * y;
+        let hi = (c - (c - y)) / scale;
         (hi, x - hi)
     };
     let (ah, al) = split(a);
@@ -101,6 +90,15 @@ fn product_error(a: f64, b: f64, product: f64) -> f64 {
 }
 
 fn triangle_area(a: DVec3, b: DVec3, c: DVec3) -> DVec3 {
+    // Callers normally scale the entire cloud once. Also protect isolated
+    // triangles at extreme exponents, where only the area direction fits.
+    let m = max_f64(magnitude(a), max_f64(magnitude(b), magnitude(c)));
+    let scale = power_scale(m);
+    let (a, b, c) = if scale == 1. {
+        (a, b, c)
+    } else {
+        (a * scale, b * scale, c * scale)
+    };
     let u = b - a;
     let v = c - a;
     let det = |x, y, z, w| {
@@ -121,109 +119,169 @@ fn triangle_area(a: DVec3, b: DVec3, c: DVec3) -> DVec3 {
     area + (residual(b, u).cross(v) + u.cross(residual(c, v)))
 }
 
-struct Builder<'a> {
-    points: &'a [DVec3],
-    policy: HullPolicy,
-    eps: f64,
-    interior: DVec3,
-    used: Vec<bool>,
-}
-
-impl Builder<'_> {
-    fn face(
-        &self,
-        mut tri: [usize; 3],
-        opposite: Option<usize>,
-        candidates: impl Iterator<Item = usize>,
-    ) -> Option<Face> {
-        let cross =
-            |[i, j, k]: [usize; 3]| triangle_area(self.points[i], self.points[j], self.points[k]);
-        let mut normal = cross(tri);
-        let mesh_cut = matches!(self.policy, HullPolicy::MeshCut);
-        if mesh_cut {
-            let len2 = normal.length_squared();
-            if len2 <= 0.0 || !len2.is_finite() {
-                return None;
-            }
-            if normal.dot(self.interior - self.points[tri[0]]) > 0.0 {
-                opposite?;
-                tri.swap(1, 2);
-                normal = -normal;
-            }
-            normal *= 1.0 / sqrt_f64(len2);
-        } else {
-            if let Some(opp) = opposite
-                && normal.dot(self.points[opp] - self.points[tri[0]]) > 0.0
-            {
-                tri.swap(0, 1);
-                normal = cross(tri);
-            }
-            normal = normal.normalize_or_zero();
-            if normal.length_squared() == 0.0 {
-                return None;
-            }
+// Near coplanarity, sum the determinant as a non-overlapping expansion.
+// Six terms, eight triples per term and four components per triple.
+#[cold]
+fn exact_orientation(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> f64 {
+    let mut terms = [0.; 192];
+    let mut len = 0;
+    let mut add = |mut x: f64| {
+        if x == 0. {
+            return;
         }
-        if !normal.is_finite()
-            || (opposite.is_none() && normal.dot(self.interior - self.points[tri[0]]) >= 0.0)
-        {
-            return None;
-        }
-        let mut face = Face {
-            tri,
-            normal,
-            offset: normal.dot(self.points[tri[0]]),
-            outside: Vec::new(),
-            eye: tri[0],
-            score: 0.0,
-        };
-        self.conflicts(&mut face, candidates);
-        Some(face)
-    }
-
-    fn conflicts(&self, face: &mut Face, candidates: impl Iterator<Item = usize>) {
-        let mesh_cut = matches!(self.policy, HullPolicy::MeshCut);
-        face.score = 0.;
-        face.outside.clear();
-        for idx in candidates {
-            if self.used[idx] || face.tri.contains(&idx) {
-                continue;
+        let mut out = 0;
+        for i in 0..len {
+            let y = terms[i];
+            let sum = x + y;
+            let t = sum - x;
+            let residual = (x - (sum - t)) + (y - t);
+            if residual != 0. {
+                terms[out] = residual;
+                out += 1;
             }
-            let distance = if matches!(self.policy, HullPolicy::Voxel) {
-                // Match the accelerated support query's evaluation order.
-                face.distance(self.points[idx])
-            } else {
-                face.normal.dot(self.points[idx] - self.points[face.tri[0]])
-            };
-            if distance > self.eps {
-                face.outside.push(idx);
-                if distance > face.score || (mesh_cut && distance == face.score && idx > face.eye) {
-                    face.eye = idx;
-                    face.score = distance;
+            x = sum;
+        }
+        if x != 0. {
+            terms[out] = x;
+            out += 1;
+        }
+        len = out;
+    };
+    // TwoDiff keeps exact edge components. Binary32 inputs usually have
+    // zero residual, so their determinant needs only six triple products.
+    let difference = |x: f64, y: f64| {
+        let delta = x - y;
+        let r = x - delta;
+        [delta, (x - (delta + r)) + (r - y)]
+    };
+    let vals = |v: DVec3| {
+        [
+            difference(v.x, a.x),
+            difference(v.y, a.y),
+            difference(v.z, a.z),
+        ]
+    };
+    let (u, v, w) = (vals(b), vals(c), vals(d));
+    for [i, j, k] in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+        for (l, m, sign) in [(i, j, 1.), (j, i, -1.)] {
+            for x in u[l] {
+                if x == 0. {
+                    continue;
+                }
+                for y in v[m] {
+                    if y == 0. {
+                        continue;
+                    }
+                    let xy = x * y;
+                    for part in [product_error(x, y, xy), xy] {
+                        if part == 0. {
+                            continue;
+                        }
+                        for z in w[k] {
+                            if z == 0. {
+                                continue;
+                            }
+                            let prod = part * z;
+                            add(sign * product_error(part, z, prod));
+                            add(sign * prod);
+                        }
+                    }
                 }
             }
         }
     }
+    terms[..len].iter().sum()
 }
-
-// A unique successor and a traversal covering every edge exactly once prove
-// unit indegree and connectedness. A second loop would pinch the apex.
-fn single_cycle(next: &BTreeMap<usize, usize>) -> bool {
-    let Some(&start) = next.keys().next() else {
-        return false;
-    };
-    let mut at = start;
-    for step in 1..=next.len() {
-        let Some(&to) = next.get(&at) else {
-            return false;
-        };
-        at = to;
-        if at == start {
-            return step >= 3 && step == next.len();
+fn orient(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> f64 {
+    if d == a || d == b || d == c {
+        return 0.;
+    }
+    let (u, v, w) = (b - a, c - a, d - a);
+    let det = u.cross(v).dot(w);
+    let bound = 64. * f64::EPSILON * magnitude(u) * magnitude(v) * magnitude(w);
+    if det.abs() > bound {
+        det
+    } else {
+        exact_orientation(a, b, c, d)
+    }
+}
+// Slots remain stable until the new cap is staged. Each slot owns three
+// consecutive half-edges, addressed by face index and local side.
+#[derive(Clone, Copy, Default)]
+struct Edge {
+    face: usize,
+    side: usize,
+}
+struct Slot {
+    face: Face,
+    twins: [Edge; 3],
+    conflict: Option<(f64, usize)>,
+    visible: bool,
+}
+impl Slot {
+    fn new(points: &[DVec3], tri: [usize; 3]) -> Option<Self> {
+        let [a, b, c] = tri.map(|i| points[i]);
+        let normal = unit(triangle_area(a, b, c))?;
+        Some(Self {
+            face: Face {
+                tri,
+                normal,
+                offset: normal.dot(a),
+            },
+            twins: [Edge::default(); 3],
+            conflict: None,
+            visible: false,
+        })
+    }
+    fn edge(&self, e: usize) -> (usize, usize) {
+        (self.face.tri[e], self.face.tri[(e + 1) % 3])
+    }
+    fn sees(&self, points: &[DVec3], p: DVec3) -> bool {
+        let [a, b, c] = self.face.tri.map(|i| points[i]);
+        orient(a, b, c, p) > 0.
+    }
+    fn scan(&mut self, points: &[DVec3], used: &[bool], eps: f64) {
+        self.conflict = None;
+        let a = points[self.face.tri[0]];
+        let mut best = eps;
+        for (i, &p) in points.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let delta = p - a;
+            let dist = self.face.normal.dot(delta);
+            if dist > best && self.sees(points, p) {
+                best = dist;
+                self.conflict = Some((dist, i));
+            } else if best == 0.
+                && dist <= 0.
+                && dist >= -16. * f64::EPSILON * magnitude(delta)
+                && self.sees(points, p)
+            {
+                // A true positive can round to zero on a coplanar ridge.
+                // Any representably positive conflict still takes precedence.
+                self.conflict = Some((0., i));
+            }
         }
     }
-    false
 }
-
+fn cycle(
+    next: &mut [Option<(usize, Edge)>],
+    start: usize,
+    count: usize,
+    rim: &mut Vec<(usize, usize, Edge)>,
+) -> bool {
+    rim.clear();
+    let mut u = start;
+    for _ in 0..count {
+        let Some((v, twin)) = next[u].take() else {
+            return false;
+        };
+        rim.push((u, v, twin));
+        u = v;
+    }
+    count >= 3 && u == start
+}
 /// Closed triangulation of a possibly vertex-limited hull.
 pub struct Hull {
     /// Surviving faces in creation order.
@@ -244,220 +302,214 @@ impl Hull {
     }
 }
 
-/// Build a hull from an ordered cloud with a vertex cap.
-/// Returns no hull for invalid input, a degenerate seed, or a cap whose
-/// closure or supporting half-spaces cannot be certified.
-pub fn build(points: &[DVec3], limit: usize, eps: f64, policy: HullPolicy) -> Option<Hull> {
-    build_with_support(points, limit, eps, policy, |n, h, prior, used| {
-        let mut best = prior;
-        for (i, &p) in points.iter().enumerate() {
-            let d = n.dot(p - points[0]) - h;
-            if !used[i] && d > eps && best.is_none_or(|(s, j)| d > s || (d == s && i < j)) {
-                best = Some((d, i));
-            }
-        }
-        best
-    })
+/// Build a hull in input coordinates. The conflict tolerance does not apply
+/// to the seed or to the strict visibility predicate.
+pub fn build(points: &[DVec3], limit: usize, eps: f64) -> Option<Hull> {
+    build_with_support(points, limit, eps, None)
 }
-
-/// As [build], with an accelerated farthest-point query for voxel caps.
-/// The callback receives normal, offset, best conflict and consumed flags.
-/// The plane is relative to the seed anchor: score each point as
-/// `normal.dot(point - points[0]) - offset`. Returned faces use input coordinates.
-/// Return the greatest positive distance above tolerance and its unused index.
+/// Return the farthest unused point above a plane relative to points[0].
+pub type Support<'a> = dyn FnMut(DVec3, f64, &[bool]) -> Option<(f64, usize)> + 'a;
+/// Build with an optional accelerated support query for newly formed caps.
 pub fn build_with_support(
-    points: &[DVec3],
+    world: &[DVec3],
     limit: usize,
     eps: f64,
-    policy: HullPolicy,
-    mut support: impl FnMut(DVec3, f64, Option<(f64, usize)>, &[bool]) -> Option<(f64, usize)>,
+    mut support: Option<&mut Support<'_>>,
 ) -> Option<Hull> {
-    if limit < 4 {
+    if limit < 4 || eps < 0. || !eps.is_finite() {
         return None;
     }
-    let [a, b, c, d] = farthest_simplex(points, eps, policy)?;
-    // Keep the original indices and coordinates for export. In particular,
-    // the centroid may not be representable between adjacent world positions.
-    let world = points;
-    let origin = world[a];
-    let local: Vec<_> = world.iter().map(|&p| p - origin).collect();
-    let points = local.as_slice();
-    let interior = (points[a] + points[b] + points[c] + points[d]) * 0.25;
-    if !interior.is_finite() {
-        return None;
-    }
-    let mut builder = Builder {
-        points,
-        policy,
-        eps,
-        interior,
-        used: vec![false; points.len()],
+    let scale = scale_for(world)?;
+    let [a, b, c, d] = simplex(world, 0., scale)?;
+    let scaled: Vec<_>;
+    let points = if scale == 1. {
+        world
+    } else {
+        scaled = world.iter().map(|&p| p * scale).collect();
+        &scaled
     };
-    // Stable face IDs keep twin lookups valid across local changes to the cap.
-    let mut faces = BTreeMap::new();
-    let mut twins = BTreeMap::new();
-    let mut next_id = 0usize;
-    for [i, j, k, opp] in [[a, b, c, d], [a, d, b, c], [a, c, d, b], [b, d, c, a]] {
-        let face = builder.face([i, j, k], Some(opp), 0..points.len())?;
-        for e in face.edges() {
-            twins.insert(e, next_id);
-        }
-        faces.insert(next_id, face);
-        next_id += 1;
-    }
+    let eps = eps * scale;
+    let origin = points[a];
+    let interior = ((points[b] - origin) + (points[c] - origin) + (points[d] - origin)) * 0.25;
+    let mut used = vec![false; points.len()];
     for i in [a, b, c, d] {
-        builder.used[i] = true;
+        used[i] = true;
     }
-
-    let mut orphans = Vec::new();
-    let mut visible = alloc::collections::BTreeSet::new();
-    let mut cap = Vec::new();
-
-    let mut stack = Vec::new();
     let mut accepted = vec![a, b, c, d];
-    // Seed faces saw the entire cloud. A surviving face never gains unused
-    // points, so each later face needs at most one exhaustive check.
-    let mut checked_until = next_id;
+    let mut arena = Vec::new();
+    let mut live = Vec::new();
+    let mut free = Vec::new();
+    let flip = orient(points[a], points[b], points[c], points[d]) > 0.;
+    for mut tri in [[a, b, c], [a, d, b], [a, c, d], [b, d, c]] {
+        if flip {
+            tri.swap(1, 2);
+        }
+        let mut slot = Slot::new(points, tri)?;
+        slot.scan(points, &used, eps);
+        live.push(arena.len());
+        arena.push(slot);
+    }
+    for i in 0..4 {
+        for e in 0..3 {
+            let (u, v) = arena[i].edge(e);
+            let twin = (0..4).find_map(|face| {
+                (0..3)
+                    .find(|&side| arena[face].edge(side) == (v, u))
+                    .map(|side| Edge { face, side })
+            })?;
+            arena[i].twins[e] = twin;
+        }
+    }
+    let mut next = vec![None; points.len()];
+    let mut cavity = Vec::new();
+    let mut rim = Vec::new();
+    let mut cap = Vec::new();
     while accepted.len() < limit.min(points.len()) {
-        // Several faces may name the same eye. Rebuild stale lists even if
-        // the last cap was rejected. Voxel support may have supplied only
-        // the winning point, so its local list alone is insufficient.
-        for face in faces.values_mut() {
-            if face.score > eps && builder.used[face.eye] {
-                builder.conflicts(face, 0..points.len());
+        let mut best = None;
+        for &i in &live {
+            let f = &mut arena[i];
+            if f.conflict.is_some_and(|(_, j)| used[j]) {
+                f.scan(points, &used, eps);
+            }
+            if let Some((score, eye)) = f.conflict {
+                let key = (score.to_bits(), eye, i);
+                if best.is_none_or(|old| key > old) {
+                    best = Some(key);
+                }
             }
         }
-        let mut active = faces.iter().filter(|(_, f)| f.score > eps);
-        let best = if matches!(policy, HullPolicy::Ordered) {
-            active.next()
-        } else {
-            active.max_by_key(|(_, f)| (f.score.to_bits(), f.eye))
+        let Some((_, eye, start)) = best else {
+            break;
         };
-        let Some((&start, best)) = best else {
-            // A grazing cap can expose a point within eps of every old face.
-            // Voxel already runs its support query when each cap is created.
-            if matches!(policy, HullPolicy::Voxel) || checked_until == next_id {
-                break;
-            }
-            for (_, face) in faces.range_mut(checked_until..) {
-                builder.conflicts(face, 0..points.len());
-            }
-            checked_until = next_id;
-            continue;
-        };
-        let eye = best.eye;
-        let mut horizon = BTreeMap::new();
-        let mut simple = true;
-        orphans.clear();
-        visible.clear();
-        stack.push(start);
-        while let Some(id) = stack.pop() {
-            if !visible.insert(id) {
-                continue;
-            }
-            let face = &faces[&id];
-            orphans.extend(face.outside.iter().copied());
-            for (u, v) in face.edges() {
-                let twin = *twins.get(&(v, u))?;
-                if visible.contains(&twin) {
+        let p = points[eye];
+        used[eye] = true;
+        // Close visibility before inspecting the boundary. A collinear or
+        // inverted cap requires crossing the twin even on a coplanar patch.
+        cavity.clear();
+        cavity.push(start);
+        arena[start].visible = true;
+        let mut cursor = 0;
+        while cursor < cavity.len() {
+            let id = cavity[cursor];
+            cursor += 1;
+            for e in 0..3 {
+                let nb = arena[id].twins[e].face;
+                if arena[nb].visible {
                     continue;
                 }
-                // The cap and the neighbor give the same signed tetrahedral
-                // volume. Use the smaller area to avoid amplifying roundoff
-                // at a nearly collinear rim. Only strict visibility matters.
-                let opposite = faces[&twin].tri.into_iter().find(|&i| i != u && i != v)?;
-                let cap_area = triangle_area(points[u], points[v], points[eye]);
-                let twin_area = triangle_area(points[u], points[opposite], points[v]);
-                let sees_eye = if cap_area.length_squared() < twin_area.length_squared() {
-                    cap_area.dot(points[opposite] - points[u]) > 0.
-                } else {
-                    twin_area.dot(points[eye] - points[u]) > 0.
-                };
-                if sees_eye {
-                    stack.push(twin);
-                } else {
-                    simple &= horizon.insert(u, v).is_none();
+                let (u, v) = arena[id].edge(e);
+                let area = triangle_area(points[u], points[v], p);
+                if area == DVec3::ZERO
+                    || area.dot(interior - (points[u] - origin)) >= 0.
+                    || arena[nb].sees(points, p)
+                {
+                    arena[nb].visible = true;
+                    cavity.push(nb);
                 }
             }
         }
-        if !simple || !single_cycle(&horizon) {
+        // Only cross-set twins contribute to the directed boundary.
+        let mut first = usize::MAX;
+        let mut count = 0;
+        for &id in &cavity {
+            for (e, twin) in arena[id].twins.into_iter().enumerate() {
+                if arena[twin.face].visible {
+                    continue;
+                }
+                let (u, v) = arena[id].edge(e);
+                if next[u].replace((v, twin)).is_some() {
+                    return None;
+                }
+                first = first.min(u);
+                count += 1;
+            }
+        }
+        if !cycle(&mut next, first, count, &mut rim) {
             return None;
         }
-        orphans.retain(|&id| !builder.used[id]);
-        orphans.sort_unstable();
-        orphans.dedup();
-
         cap.clear();
-        for (u, v) in horizon {
-            if !twins.get(&(u, v)).is_some_and(|id| visible.contains(id))
-                || twins.contains_key(&(v, eye))
-                || twins.contains_key(&(eye, u))
-            {
-                return None;
-            }
-            let face = builder.face([u, v, eye], None, orphans.iter().copied())?;
-            // A centroid only establishes orientation. Certify support for
-            // every previously inserted vertex before consuming the eye.
-            // Allow only rounding in the local plane evaluation, never eps.
-            for &id in &accepted {
-                let delta = points[id] - points[u];
-                let distance = face.normal.dot(delta);
-                let roundoff = 64. * f64::EPSILON * (delta.x.abs() + delta.y.abs() + delta.z.abs());
-                if !distance.is_finite() || distance > roundoff {
+        for &(u, v, _) in &rim {
+            let mut f = Slot::new(points, [u, v, eye])?;
+            // A cap must support every point already accepted, including
+            // older vertices no longer present on the boundary.
+            for &index in &accepted {
+                let delta = points[index] - points[u];
+                if f.face.normal.dot(delta) > 64. * f64::EPSILON * magnitude(delta) {
                     return None;
                 }
             }
-            cap.push(face);
-        }
-        builder.used[eye] = true;
-        if matches!(policy, HullPolicy::Voxel)
-            && !cap.iter_mut().all(|face| {
-                // A grazing cap can expose points absent from visible lists.
-                let prior = (face.score > eps).then_some((face.score, face.eye));
-                if let Some((score, index)) =
-                    support(face.normal, face.offset, prior, &builder.used)
-                {
-                    if index >= points.len() || builder.used[index] || !score.is_finite() {
-                        return false;
+            // A grazing cap can expose points absent from every old list.
+            if let Some(oracle) = support.as_mut() {
+                let n = f.face.normal;
+                if let Some((score, index)) = oracle(n, n.dot(world[u] - world[a]), &used) {
+                    if index >= points.len() || used[index] || !score.is_finite() {
+                        break;
                     }
-                    if prior != Some((score, index)) {
-                        face.outside.push(index);
+                    if score * scale > eps && f.sees(points, points[index]) {
+                        f.conflict = Some((score * scale, index));
+                    } else {
+                        f.scan(points, &used, eps);
                     }
-                    face.score = score;
-                    face.eye = index;
                 }
-                true
-            })
-        {
-            // An invalid external support result vetoes this candidate only.
+            } else {
+                f.scan(points, &used, eps);
+            }
+            cap.push(f);
+        }
+        if cap.len() != count {
+            for &id in &cavity {
+                arena[id].visible = false;
+            }
             continue;
         }
         accepted.push(eye);
-        for &id in &visible {
-            for e in faces.remove(&id)?.edges() {
-                twins.remove(&e);
+        live.retain(|&id| !arena[id].visible);
+        free.extend_from_slice(&cavity);
+        let base = live.len();
+        for f in cap.drain(..) {
+            if let Some(id) = free.pop() {
+                arena[id] = f;
+                live.push(id);
+            } else {
+                live.push(arena.len());
+                arena.push(f);
             }
         }
-        for face in cap.drain(..) {
-            for e in face.edges() {
-                twins.insert(e, next_id);
-            }
-            faces.insert(next_id, face);
-            next_id += 1;
+        for (i, &(_, _, twin)) in rim.iter().enumerate() {
+            let face = live[base + i];
+            arena[twin.face].twins[twin.side] = Edge { face, side: 0 };
+            arena[face].twins = [
+                twin,
+                Edge {
+                    face: live[base + (i + 1) % count],
+                    side: 2,
+                },
+                Edge {
+                    face: live[base + (i + count - 1) % count],
+                    side: 1,
+                },
+            ];
         }
+        // Keep the original creation order for stratified surface sampling.
+        // Radial twins above follow CCW order independently of export order.
+        live[base..].sort_unstable_by_key(|&id| arena[id].face.tri[0]);
     }
-    if twins.keys().any(|&(u, v)| !twins.contains_key(&(v, u))) {
-        return None;
-    }
-    for face in faces.values_mut() {
-        face.offset = face.normal.dot(world[face.tri[0]]);
-    }
+    let faces = live
+        .into_iter()
+        .map(|id| {
+            let Face { tri, normal, .. } = arena[id].face;
+            Face {
+                tri,
+                normal,
+                offset: normal.dot(world[tri[0]]),
+            }
+        })
+        .collect();
     Some(Hull {
-        faces: faces.into_values().collect(),
-        interior: origin + interior,
+        faces,
+        interior: (origin + interior) / scale,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,13 +525,18 @@ mod tests {
             DVec3::new(0.4, 0.4, 0.4),
         ];
         let mut reject = true;
-        let hull = build_with_support(&points, 5, 1e-8, HullPolicy::Voxel, |_, _, prior, _| {
-            if core::mem::take(&mut reject) {
-                Some((1., usize::MAX))
-            } else {
-                prior
-            }
-        })
+        let hull = build_with_support(
+            &points,
+            5,
+            1e-8,
+            Some(&mut |_, _, _| {
+                if core::mem::take(&mut reject) {
+                    Some((1., usize::MAX))
+                } else {
+                    None
+                }
+            }),
+        )
         .unwrap();
         let vertices = hull.vertices(&points);
         assert_eq!(vertices.len(), 5);
@@ -499,16 +556,14 @@ mod tests {
             DVec3::new(0.5, -2. * eps, 2. * eps),
             DVec3::new(0.5, -0.9 * eps, -0.9 * eps),
         ];
-        for policy in [HullPolicy::Ordered, HullPolicy::Voxel, HullPolicy::MeshCut] {
-            let hull = build(&points, points.len(), eps, policy).unwrap();
-            assert_eq!(hull.vertices(&points), points);
-            for face in &hull.faces {
-                assert!(
-                    points
-                        .iter()
-                        .all(|&p| face.normal.dot(p - points[face.tri[0]]) <= 1e-12)
-                );
-            }
+        let hull = build(&points, points.len(), eps).unwrap();
+        assert_eq!(hull.vertices(&points), points);
+        for face in &hull.faces {
+            assert!(
+                points
+                    .iter()
+                    .all(|&p| face.normal.dot(p - points[face.tri[0]]) <= 1e-12)
+            );
         }
     }
 
@@ -521,19 +576,17 @@ mod tests {
             DVec3::Z,
             DVec3::new(0.5, -2e-6, -5e-7),
         ];
-        for policy in [HullPolicy::Ordered, HullPolicy::Voxel, HullPolicy::MeshCut] {
-            let cook = |shift| {
-                let cloud = points.map(|p| p + shift);
-                let hull = build(&cloud, 5, 1e-6, policy).unwrap();
-                assert_eq!(hull.vertices(&cloud), cloud);
-                for f in &hull.faces {
-                    let a = cloud[f.tri[0]];
-                    assert!(cloud.iter().all(|&p| f.normal.dot(p - a) <= 1e-14));
-                }
-                hull.faces.into_iter().map(|f| f.tri).collect::<Vec<_>>()
-            };
-            assert_eq!(cook(DVec3::ZERO), cook(DVec3::X * 131_072.));
-        }
+        let cook = |shift| {
+            let cloud = points.map(|p| p + shift);
+            let hull = build(&cloud, 5, 1e-6).unwrap();
+            assert_eq!(hull.vertices(&cloud), cloud);
+            for f in &hull.faces {
+                let a = cloud[f.tri[0]];
+                assert!(cloud.iter().all(|&p| f.normal.dot(p - a) <= 1e-14));
+            }
+            hull.faces.into_iter().map(|f| f.tri).collect::<Vec<_>>()
+        };
+        assert_eq!(cook(DVec3::ZERO), cook(DVec3::X * 131_072.));
     }
 
     #[test]
@@ -547,20 +600,146 @@ mod tests {
             DVec3::new(1., 1., -1.),
         ]
         .map(|p| origin + p);
-        let hull = build(&points, 5, 1e-7, HullPolicy::Voxel).unwrap();
+        let hull = build(&points, 5, 1e-7).unwrap();
         assert_eq!(hull.vertices(&points), points);
     }
 
     #[test]
     fn horizon_excludes_disconnected_loops_and_pinches() {
-        assert!(!single_cycle(&BTreeMap::from([
-            (0, 1),
-            (1, 2),
-            (2, 0),
-            (3, 4),
-            (4, 5),
-            (5, 3)
-        ])));
-        assert!(!single_cycle(&BTreeMap::from([(0, 1), (1, 2), (2, 1)])));
+        for edges in [&[1, 2, 0, 4, 5, 3][..], &[1, 2, 1]] {
+            let mut next: Vec<_> = edges.iter().map(|&v| Some((v, Edge::default()))).collect();
+            assert!(!cycle(&mut next, 0, edges.len(), &mut Vec::new()));
+        }
+    }
+
+    #[test]
+    fn grazing_ridge_wins_the_last_vertex_over_a_smaller_existing_conflict() {
+        let e = 1e-5;
+        let points = [
+            DVec3::ZERO,
+            DVec3::X,
+            DVec3::Y,
+            DVec3::Z,
+            DVec3::new(0.5, -2. * e, 2. * e),
+            DVec3::new(0.5, -0.9 * e, -0.9 * e),
+            DVec3::new(-1.1 * e, 0.3, 0.3),
+        ];
+        assert_eq!(build(&points, 6, e).unwrap().vertices(&points), points[..6]);
+    }
+    #[test]
+    fn extreme_coordinate_exponents_preserve_finite_unit_planes() {
+        for scale in [1.4e300, 1e-300] {
+            let cloud =
+                [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z, DVec3::splat(1.)].map(|p| p * scale);
+            let area = triangle_area(cloud[0], cloud[1], cloud[2]);
+            assert_eq!(unit(area), Some(DVec3::Z));
+            let h = build(&cloud, 5, 0.).unwrap();
+            assert_eq!(h.vertices(&cloud), cloud);
+            for f in h.faces {
+                assert!(f.offset.is_finite() && (f.normal.length_squared() - 1.).abs() < 1e-14);
+            }
+        }
+        let x = 1.4e300;
+        let y = 1e-300;
+        assert!(product_error(x, y, x * y).is_finite());
+    }
+    fn rotated_cubes(n: i32, rounded: bool) {
+        let axis = DVec3::splat(1. / sqrt_f64(3.));
+        let (mut sin, mut cos) = (0., 1.);
+        // One-degree rotation in double precision, without platform trig.
+        let (s, c) = (0.01745240643728351, 0.9998476951563913);
+        for degree in 0..=360 {
+            let mut cloud = Vec::new();
+            let (sin32, cos32) = baryx_foundation::math::sin_cos((degree as f32).to_radians());
+            for x in 0..=n {
+                for y in 0..=n {
+                    for z in 0..=n {
+                        if ![x, y, z].iter().any(|&k| k == 0 || k == n) {
+                            continue;
+                        }
+                        let p = DVec3::new(x as f64, y as f64, z as f64) / n as f64;
+                        let r = p * cos + axis.cross(p) * sin + axis * (axis.dot(p) * (1. - cos));
+                        cloud.push(if rounded {
+                            let axis = crate::precision::narrow(axis);
+                            let p = crate::precision::narrow(p);
+                            let (sin, cos) = (sin32, cos32);
+                            crate::precision::wide(
+                                p * cos + axis.cross(p) * sin + axis * (axis.dot(p) * (1. - cos)),
+                            )
+                        } else {
+                            r
+                        });
+                    }
+                }
+            }
+            if rounded {
+                let input: Vec<_> = cloud
+                    .iter()
+                    .copied()
+                    .map(crate::precision::narrow)
+                    .collect();
+                let h = crate::ConvexHull3d::try_from_points(&input, 0.)
+                    .unwrap_or_else(|e| panic!("{degree} {n}: {e:?}"));
+                assert_eq!(
+                    h.vertices().len() + h.faces().len(),
+                    h.half_edges().len() / 2 + 2
+                );
+                assert!(
+                    h.planes()
+                        .iter()
+                        .all(|plane| input.iter().all(|&p| plane.separation(p) < 3e-6))
+                );
+            }
+            for eps in [1e-6, 1e-12, 0.] {
+                let h = build(&cloud, cloud.len(), eps).unwrap_or_else(|| panic!("{degree} {eps}"));
+                let vertices = h.vertices(&cloud);
+                let mut edges = Vec::new();
+                for f in &h.faces {
+                    let [a, b, c] = f.tri;
+                    edges.extend([(a, b), (b, c), (c, a)]);
+                    assert!(f.normal.dot(h.interior - cloud[a]) < 0.);
+                    for &p in &vertices {
+                        assert!(
+                            orient(cloud[a], cloud[b], cloud[c], p) <= 0.
+                                && f.normal.dot(p - cloud[a]) <= 2e-13,
+                            "{degree} {eps} {:?} {:?} n={:?}, p={p:?}, dist={}, det={}",
+                            f.tri,
+                            f.tri.map(|i| cloud[i]),
+                            f.normal,
+                            f.normal.dot(p - cloud[a]),
+                            orient(cloud[a], cloud[b], cloud[c], p)
+                        );
+                    }
+                    assert!(
+                        cloud
+                            .iter()
+                            .all(|&p| f.normal.dot(p - cloud[a]) <= eps + 2e-13
+                                && (eps != 0. || orient(cloud[a], cloud[b], cloud[c], p) <= 0.))
+                    );
+                }
+                edges.sort_unstable();
+                edges.dedup();
+                assert_eq!(edges.len(), 3 * h.faces.len());
+                assert!(
+                    edges
+                        .iter()
+                        .all(|&(a, b)| edges.binary_search(&(b, a)).is_ok())
+                );
+                assert_eq!(vertices.len() + h.faces.len(), 2 + edges.len() / 2);
+            }
+            (sin, cos) = (sin * c + cos * s, cos * c - sin * s);
+        }
+    }
+    #[test]
+    fn rotated_subdivided_cubes_preserve_convexity_in_single_precision() {
+        for n in [4, 6] {
+            rotated_cubes(n, true);
+        }
+    }
+    #[test]
+    fn rotated_subdivided_cubes_preserve_convexity_in_double_precision() {
+        for n in [4, 6] {
+            rotated_cubes(n, false);
+        }
     }
 }

@@ -51,6 +51,11 @@ pub(super) fn clip_faces<const N: usize>(
     face: FaceAxis,
     limit: f32,
 ) -> Manifold3d {
+    // Only FastSimdSat hulls enter Poly. One owner bit and seven edge
+    // bits are sufficient here. Larger hulls use the support-map path.
+    const {
+        assert!(crate::MAX_FAST_HULL_EDGES <= 128);
+    }
     let FaceAxis { index, n, .. } = face;
     let incident = b.find_incident_face(n);
     use super::clip::{ClipVertex, SupportingFace, clip_polygon};
@@ -73,9 +78,9 @@ pub(super) fn clip_faces<const N: usize>(
         &mut dst,
         |r, i| {
             if r {
-                a.face_edge_id(index, i)
+                a.face_edge_id(index, i) as u8
             } else {
-                0x80 | b.face_edge_id(incident, i)
+                0x80 | b.face_edge_id(incident, i) as u8
             }
         },
     ) else {

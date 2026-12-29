@@ -22,7 +22,7 @@ pub struct TriMesh3d {
     pub(crate) back_face_mode: BackFaceMode,
     pub(crate) originals: Vec<u32>,
     pub(crate) ghosts: Vec<[Vec3; 3]>,
-    pub(crate) material_ids: Arc<[u16]>,
+    pub(crate) material_ids: Arc<Vec<u16>>,
     pub(crate) original_count: usize,
 }
 pub(crate) fn reserved<T>(len: usize) -> Result<Vec<T>, PhysicsError> {
@@ -68,53 +68,105 @@ pub(crate) struct WeldGeometry<'a> {
     pub indices: &'a [[u32; 3]],
     pub ghosts: &'a [[Vec3; 3]],
 }
-// A sorted sparse grid keeps the cook's lexicographic representative order
-// independent of the search axis. Halo corners use the same local lookup.
-struct VertexGrid {
-    width: f64,
-    entries: Vec<([i64; 3], u32)>,
+// Preorder layout lets a failed point test skip an entire subtree. Each
+// leaf stores its own weld box, independent of remote coordinates or radii.
+struct Node {
+    lo: DVec3,
+    hi: DVec3,
+    end: usize,
+    id: Option<u32>,
 }
-impl VertexGrid {
-    fn new(mesh: &WeldGeometry<'_>) -> Result<Self, PhysicsError> {
-        // Every match is limited by the real vertex radius, even for a
-        // much larger ghost. Leave half a cell for division roundoff.
-        let width = 2.
-            * mesh
-                .radii
-                .iter()
-                .copied()
-                .filter(|r| r.is_finite())
-                .fold(0., max_f64);
-        let mut grid = Self {
-            width,
-            entries: reserved(mesh.vertices.len())?,
-        };
-        for (i, &r) in mesh.radii.iter().enumerate() {
+/// Median-split vertex boxes shared with the decomposition mesh sanitizer.
+#[doc(hidden)]
+pub struct VertexBvh {
+    nodes: Vec<Node>,
+}
+impl VertexBvh {
+    /// Build one local box per finite radius. Infinite radii mark unused vertices.
+    pub fn new(vertices: &[Vec3], radii: &[f64]) -> Result<Self, PhysicsError> {
+        if vertices.len() != radii.len() {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if vertices.len() > u32::MAX as usize {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let mut ids = reserved(vertices.len())?;
+        for (id, &r) in radii.iter().enumerate() {
+            if !vertices[id].is_finite() || r.is_nan() || r < 0. {
+                return Err(PhysicsError::InvalidParameter);
+            }
             if r.is_finite() {
-                grid.entries.push((grid.cell(mesh.vertices[i]), i as u32));
+                ids.push(id as u32);
             }
         }
-        grid.entries.sort_unstable();
-        Ok(grid)
+        let mut tree = Self {
+            nodes: reserved(ids.len().saturating_mul(2))?,
+        };
+        if !ids.is_empty() {
+            tree.split(vertices, radii, &mut ids);
+        }
+        Ok(tree)
     }
-
-    fn cell(&self, p: Vec3) -> [i64; 3] {
-        [p.x, p.y, p.z].map(|x| (f64::from(x) / self.width) as i64)
+    fn split(&mut self, vertices: &[Vec3], radii: &[f64], ids: &mut [u32]) {
+        let point = |id: u32| wide(vertices[id as usize]);
+        let mut lo = point(ids[0]);
+        let mut hi = lo;
+        for &i in &*ids {
+            lo = lo.min(point(i));
+            hi = hi.max(point(i));
+        }
+        let root = self.nodes.len();
+        let id = ids[0];
+        let r = DVec3::splat(radii[id as usize]);
+        self.nodes.push(Node {
+            lo: lo - r,
+            hi: hi + r,
+            end: root + 1,
+            id: Some(id),
+        });
+        if ids.len() == 1 {
+            return;
+        }
+        let span = hi - lo;
+        let key = |i: u32| {
+            let p = point(i);
+            if span.x >= span.y && span.x >= span.z {
+                p.x
+            } else if span.y >= span.z {
+                p.y
+            } else {
+                p.z
+            }
+        };
+        let mid = ids.len() / 2;
+        ids.select_nth_unstable_by(mid, |&a, &b| key(a).total_cmp(&key(b)).then(a.cmp(&b)));
+        let (left, right) = ids.split_at_mut(mid);
+        self.split(vertices, radii, left);
+        let second = self.nodes.len();
+        self.split(vertices, radii, right);
+        self.nodes[root] = Node {
+            lo: self.nodes[root + 1].lo.min(self.nodes[second].lo),
+            hi: self.nodes[root + 1].hi.max(self.nodes[second].hi),
+            end: self.nodes.len(),
+            id: None,
+        };
     }
-
-    fn nearby(&self, p: Vec3) -> impl Iterator<Item = u32> + '_ {
-        let [x, y, z] = self.cell(p);
-        let neighbors = |i: i64| i.saturating_sub(1)..=i.saturating_add(1);
-        neighbors(x).flat_map(move |a| {
-            neighbors(y).flat_map(move |b| {
-                let lo = [a, b, z.saturating_sub(1)];
-                let hi = [a, b, z.saturating_add(1)];
-                let start = self.entries.partition_point(|&(key, _)| key < lo);
-                self.entries[start..]
-                    .iter()
-                    .take_while(move |&&(key, _)| key <= hi)
-                    .map(|&(_, i)| i)
-            })
+    /// Visit the boxes containing the query point, without allocating scratch.
+    pub fn nearby(&self, p: Vec3) -> impl Iterator<Item = u32> + '_ {
+        let p = wide(p);
+        let mut cursor = 0;
+        core::iter::from_fn(move || {
+            while let Some(node) = self.nodes.get(cursor) {
+                if p.min(node.lo) != node.lo || p.max(node.hi) != node.hi {
+                    cursor = node.end;
+                    continue;
+                }
+                cursor += 1;
+                if let Some(id) = node.id {
+                    return Some(id);
+                }
+            }
+            None
         })
     }
 }
@@ -134,9 +186,9 @@ impl WeldGeometry<'_> {
     // vertex must not steal a corner from an oppositely wound real edge.
     fn ghost_owners(
         &self,
-        grid: &VertexGrid,
+        tree: &VertexBvh,
         canon: &[u32],
-        edges: &[(u32, u32, u32)],
+        edges: &[(u32, u32)],
         points: [Vec3; 3],
     ) -> [Option<u32>; 3] {
         let radii = weld_radii(points);
@@ -144,7 +196,7 @@ impl WeldGeometry<'_> {
         let mut matches = [None; 3];
         for k in 0..3 {
             let prev = (k + 2) % 3;
-            for u in grid.nearby(points[k]) {
+            for u in tree.nearby(points[k]) {
                 let i = u as usize;
                 if !coincident((points[k], radii[k]), (self.vertices[i], self.radii[i])) {
                     continue;
@@ -156,8 +208,8 @@ impl WeldGeometry<'_> {
                 }
                 // Real u -> v reverses ghost prev -> k. Rank the endpoints
                 // together, breaking equal errors by original vertex index.
-                let first = edges.partition_point(|&(a, _, _)| a < u);
-                for &(a, v, _) in &edges[first..] {
+                let first = edges.partition_point(|&(a, _)| a < u);
+                for &(a, v) in &edges[first..] {
                     if a != u {
                         break;
                     }
@@ -210,9 +262,9 @@ impl WeldGeometry<'_> {
             && coincident(self.corner(i, (e + 1) % 3), self.corner(j, k))
     }
 
-    fn weld_vertices(&self, grid: &VertexGrid) -> Result<Vec<u32>, PhysicsError> {
-        let mut order = reserved(grid.entries.len())?;
-        order.extend(grid.entries.iter().map(|&(_, id)| id));
+    fn weld_vertices(&self, tree: &VertexBvh) -> Result<Vec<u32>, PhysicsError> {
+        let mut order = reserved(self.vertices.len())?;
+        order.extend(tree.nodes.iter().filter_map(|n| n.id));
         order.sort_unstable_by(|&a, &b| self.compare_vertices(a, b));
         let mut canon = reserved(self.vertices.len())?;
         canon.resize(self.vertices.len(), u32::MAX);
@@ -223,7 +275,7 @@ impl WeldGeometry<'_> {
             }
             canon[i] = id;
             let p = self.vertices[i];
-            for other in grid.nearby(p) {
+            for other in tree.nearby(p) {
                 let j = other as usize;
                 if canon[j] == u32::MAX
                     && coincident((p, self.radii[i]), (self.vertices[j], self.radii[j]))
@@ -242,12 +294,12 @@ impl WeldGeometry<'_> {
         ghost_normals: Vec<Vec3>,
     ) -> Result<(qbvh::VertexFans, Vec<[i8; 3]>), PhysicsError> {
         // Only the cook's ordered weld resolves non-transitive proximity uniquely.
-        let grid = VertexGrid::new(self)?;
-        if canon != self.weld_vertices(&grid)? {
+        let tree = VertexBvh::new(self.vertices, self.radii)?;
+        if canon != self.weld_vertices(&tree)? {
             return Err(PhysicsError::BinaryMalformed);
         }
-        let halo_grid = (!self.ghosts.is_empty()).then_some(grid);
-        self.topology(canon, halo_grid, normals, ghost_normals)
+        let halo_tree = (!self.ghosts.is_empty()).then_some(tree);
+        self.topology(canon, halo_tree, normals, ghost_normals)
     }
 
     fn collapse_repeated_edges(
@@ -296,7 +348,7 @@ impl WeldGeometry<'_> {
     fn topology(
         &self,
         canon: Vec<u32>,
-        halo_grid: Option<VertexGrid>,
+        halo_tree: Option<VertexBvh>,
         normals: &[Vec3],
         ghost_normals: Vec<Vec3>,
     ) -> Result<(qbvh::VertexFans, Vec<[i8; 3]>), PhysicsError> {
@@ -310,10 +362,19 @@ impl WeldGeometry<'_> {
             }
         }
         let mut ghost_ids = reserved(self.ghosts.len())?;
-        if let Some(grid) = halo_grid {
+        if let Some(tree) = halo_tree {
             edges.sort_unstable();
+            // Compact duplicate destinations once for all halo lookups.
+            let mut last_v = None;
+            let mut unique = reserved(edges.len())?;
+            for &(u, v, _) in &edges {
+                if last_v != Some((u, v)) {
+                    unique.push((u, v));
+                    last_v = Some((u, v));
+                }
+            }
             for &points in self.ghosts {
-                ghost_ids.push(self.ghost_owners(&grid, &canon, &edges, points));
+                ghost_ids.push(self.ghost_owners(&tree, &canon, &unique, points));
             }
         }
         for (u, v, _) in &mut edges {
@@ -340,33 +401,55 @@ impl WeldGeometry<'_> {
         adjacent.resize(indices.len(), [u32::MAX; 3]);
         let mut angles = reserved(indices.len())?;
         angles.resize(indices.len(), [0; 3]);
-        for &(u, v, id) in &edges {
-            let (i, e) = (id as usize / 3, id as usize % 3);
-            if u == v || i >= indices.len() {
+        // Bound pathological non-manifold "book-spine" fans (many distinct-normal
+        // triangles sharing one undirected edge) to O(1) active-edge fallback,
+        // matching Jolt MeshShape / Box3D while keeping small T-junction seams exact.
+        const MAX_NON_MANIFOLD_PAIR_WORK: usize = 64;
+        for fwd in edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (u, v, _) = fwd[0];
+            if u == v {
                 continue;
             }
             let first = edges.partition_point(|&(a, b, _)| (a, b) < (v, u));
-            let mut nearest = -2.;
-            for &(a, b, other) in &edges[first..] {
-                if (a, b) != (v, u) {
-                    break;
-                }
-                let (j, k) = (other as usize / 3, other as usize % 3);
-                if i == j || !self.reversed(i, e, j, k) {
+            let rev_len = edges[first..]
+                .iter()
+                .take_while(|&&(a, b, _)| (a, b) == (v, u))
+                .count();
+            if rev_len == 0 {
+                continue;
+            }
+            let real_fwd = fwd
+                .iter()
+                .filter(|&&(_, _, id)| (id as usize / 3) < indices.len())
+                .count();
+            if real_fwd.saturating_mul(rev_len) > MAX_NON_MANIFOLD_PAIR_WORK {
+                continue;
+            }
+            let rev = &edges[first..first + rev_len];
+            for &(_, _, id) in fwd {
+                let (i, e) = (id as usize / 3, id as usize % 3);
+                if i >= indices.len() {
                     continue;
                 }
-                // Shallowest continuation wins. Sorted corner IDs put real
-                // faces before ghosts and break normal ties by input order.
-                let normal = normal_at(j);
-                let cos = clamp_f32(normals[i].dot(normal), -1., 1.);
-                if cos > nearest {
-                    nearest = cos;
-                    adjacent[i][e] = j as u32;
-                    let ids = indices[i];
-                    let dir = vertices[ids[(e + 1) % 3] as usize] - vertices[ids[e] as usize];
-                    angles[i][e] = dihedral(normals[i], normal, dir);
-                    if cos == 1. {
-                        break;
+                let mut nearest = -2.;
+                for &(_, _, other) in rev {
+                    let (j, k) = (other as usize / 3, other as usize % 3);
+                    if i == j || !self.reversed(i, e, j, k) {
+                        continue;
+                    }
+                    // Shallowest continuation wins. Sorted corner IDs put real
+                    // faces before ghosts and break normal ties by input order.
+                    let normal = normal_at(j);
+                    let cos = clamp_f32(normals[i].dot(normal), -1., 1.);
+                    if cos > nearest {
+                        nearest = cos;
+                        adjacent[i][e] = j as u32;
+                        let ids = indices[i];
+                        let dir = vertices[ids[(e + 1) % 3] as usize] - vertices[ids[e] as usize];
+                        angles[i][e] = dihedral(normals[i], normal, dir);
+                        if cos == 1. {
+                            break;
+                        }
                     }
                 }
             }
@@ -468,10 +551,10 @@ impl TriMesh3d {
             }
             ghost_normals.push(normal);
         }
-        let grid = VertexGrid::new(&weld)?;
-        let canon = weld.weld_vertices(&grid)?;
-        let halo_grid = (!ghosts.is_empty()).then_some(grid);
-        let (fans, edge_angles) = weld.topology(canon, halo_grid, &normals, ghost_normals)?;
+        let tree = VertexBvh::new(weld.vertices, weld.radii)?;
+        let canon = weld.weld_vertices(&tree)?;
+        let halo_tree = (!ghosts.is_empty()).then_some(tree);
+        let (fans, edge_angles) = weld.topology(canon, halo_tree, &normals, ghost_normals)?;
         let accel = Arc::new(qbvh::Accel::build(
             &mut leaves,
             &vertices,
@@ -489,7 +572,7 @@ impl TriMesh3d {
             edge_angles,
             accel,
             back_face_mode: BackFaceMode::CollideWithBackFaces,
-            material_ids: Arc::from([]),
+            material_ids: Arc::default(),
             original_count,
         })
     }
@@ -518,7 +601,7 @@ impl TriMesh3d {
         if materials.len() != self.original_count {
             return Err(PhysicsError::DegenerateShape);
         }
-        self.material_ids = Arc::from(materials);
+        self.material_ids = Arc::new(materials);
         Ok(self)
     }
     /// Returns the material for an original input triangle, or zero when absent.
@@ -664,19 +747,27 @@ impl SurfaceTriangle {
     pub(crate) fn contains_projection(&self, p: Vec3) -> bool {
         self.barycentric(p).iter().all(|&w| w >= -1.0e-6)
     }
-    /// Returns the corner index (`0..3`) if `p` lies within vertex tolerance of a triangle vertex.
+    // Measure distance in the face plane. Cap the physical band on tiny
+    // features so that a short edge still has a distinct interior.
+    fn feature_band_sq(&self) -> f64 {
+        let [a, b, c] = self.vertices.map(wide);
+        let shortest_sq = min_f64(
+            (a - b).length_squared(),
+            min_f64((b - c).length_squared(), (c - a).length_squared()),
+        );
+        let slop = f64::from(crate::MIN_SHAPE_THICKNESS_3D) * 0.02;
+        min_f64(slop * slop, 1e-4 * shortest_sq)
+    }
     pub(crate) fn vertex_corner(&self, p: Vec3) -> Option<usize> {
-        let [u, v, w] = self.barycentric(p);
-        const ONE_MINUS_EPS: f64 = 1.0 - 1.0e-4;
-        if u > ONE_MINUS_EPS {
-            Some(0)
-        } else if v > ONE_MINUS_EPS {
-            Some(1)
-        } else if w > ONE_MINUS_EPS {
-            Some(2)
-        } else {
-            None
-        }
+        self.corner_within(p, self.feature_band_sq())
+    }
+    fn corner_within(&self, p: Vec3, band_sq: f64) -> Option<usize> {
+        self.vertices.iter().position(|&v| {
+            (wide(p) - wide(v))
+                .cross(wide(self.normal))
+                .length_squared()
+                <= band_sq
+        })
     }
     /// Classifies an outward contact normal (triangle-to-body, in triangle local space) against
     /// this triangle's baked edge dihedrals and vertex Voronoi cones.
@@ -686,27 +777,23 @@ impl SurfaceTriangle {
         outward_normal: Vec3,
         backside: bool,
     ) -> EdgeFilterResult {
-        const EPS: f64 = 1.0e-4;
-        const ONE_MINUS_EPS: f64 = 1.0 - EPS;
-        const NEIGHBOR_TOL: f32 = 0.0175; // ~1 degree (Box3D B3_NEIGHBOR_TOLERANCE)
-
-        let [u, v, w] = self.barycentric(p);
-        let (edges, edge_count) = if u > ONE_MINUS_EPS {
-            ([0usize, 2], 2)
-        } else if v > ONE_MINUS_EPS {
-            ([1usize, 0], 2)
-        } else if w > ONE_MINUS_EPS {
-            ([2usize, 1], 2)
-        } else if u < EPS {
-            ([1usize, 0], 1)
-        } else if v < EPS {
-            ([2usize, 0], 1)
-        } else if w < EPS {
-            ([0usize, 0], 1)
+        const NEIGHBOR_TOL: f32 = 0.0175;
+        let band_sq = self.feature_band_sq();
+        let (edges, edge_count) = if let Some(i) = self.corner_within(p, band_sq) {
+            ([i, (i + 2) % 3], 2)
         } else {
-            return EdgeFilterResult::Keep;
+            let Some(i) = (0..3).find(|&i| {
+                let start = wide(self.vertices[i]);
+                let edge = wide(self.vertices[(i + 1) % 3]) - start;
+                let side = edge.cross(wide(p) - start).dot(wide(self.normal));
+                let along = edge.dot(wide(p) - start);
+                (0. ..=edge.length_squared()).contains(&along)
+                    && side * side <= band_sq * edge.length_squared()
+            }) else {
+                return EdgeFilterResult::Keep;
+            };
+            ([i, 0], 1)
         };
-
         let n_face = if backside { -self.normal } else { self.normal };
         let mut any_active = false;
         let mut violated_convex = false;
@@ -781,6 +868,33 @@ mod tests {
     }
 
     #[test]
+    fn non_manifold_book_spine_degrades_to_active_edges_in_linear_time() {
+        const PAGES: usize = 64;
+        let mut vertices = vec![Vec3::ZERO, Vec3::X];
+        let mut indices = Vec::with_capacity(2 * PAGES);
+        for p in 0..PAGES {
+            let angle = (p as f32 + 0.5) * (core::f32::consts::PI / PAGES as f32);
+            let (s, c) = sin_cos(angle);
+            let r_fwd = 1.0 + 0.02 * p as f32;
+            let apex = vertices.len() as u32;
+            vertices.push(Vec3::new(0.5, r_fwd * c, r_fwd * s));
+            indices.push([0, 1, apex]);
+            let r_rev = 1.01 + 0.02 * p as f32;
+            let opp_apex = vertices.len() as u32;
+            vertices.push(Vec3::new(0.5, -r_rev * c, -r_rev * s));
+            indices.push([1, 0, opp_apex]);
+        }
+        REVERSE_COMPARISONS.set(0);
+        let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
+        assert_eq!(
+            REVERSE_COMPARISONS.get(),
+            0,
+            "pathological non-manifold book-spine must bypass quadratic pairwise matching"
+        );
+        assert!(mesh.edge_angles.iter().all(|a| a[0] == 0));
+    }
+
+    #[test]
     fn repeated_edges_prefer_the_shallowest_fold_then_lowest_corner() {
         let vertices = vec![
             Vec3::ZERO,
@@ -823,8 +937,8 @@ mod tests {
             indices: &[],
             ghosts: &[],
         };
-        let grid = VertexGrid::new(&weld).unwrap();
-        let visits: usize = vertices.iter().map(|&p| grid.nearby(p).count()).sum();
+        let tree = VertexBvh::new(weld.vertices, weld.radii).unwrap();
+        let visits: usize = vertices.iter().map(|&p| tree.nearby(p).count()).sum();
         assert_eq!(visits, vertices.len());
     }
 
@@ -947,6 +1061,57 @@ mod tests {
         ] {
             let mesh = TriMesh3d::try_new(v.clone(), faces).unwrap();
             assert_eq!(mesh.edge_angles()[0], [-1, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn weld_boxes_survive_mixed_scales_and_far_coordinates() {
+        let mut vertices: Vec<_> = (0..3600)
+            .map(|i| Vec3::new(0., (i / 60) as f32, (i % 60) as f32))
+            .collect();
+        let mut radii = vec![1e-5; vertices.len()];
+        for tri in [
+            [Vec3::X * 1e30, Vec3::Y * 1e30, Vec3::Z * 1e30],
+            [
+                Vec3::X * 1e15,
+                Vec3::new(1e15, 1e-10, 0.),
+                Vec3::new(1e15, 0., 1e-10),
+            ],
+        ] {
+            vertices.extend(tri);
+            radii.extend(weld_radii(tri));
+        }
+        let tree = VertexBvh::new(&vertices, &radii).unwrap();
+        for (i, &p) in vertices.iter().enumerate() {
+            assert!(tree.nearby(p).eq([i as u32]));
+        }
+    }
+    #[test]
+    fn duplicate_ghosts_share_the_real_destination_index() {
+        let vertices = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+        let m = TriMesh3d::try_new_with_ghost_halo(
+            vertices,
+            vec![[0, 1, 2]; 50000],
+            vec![[Vec3::X, Vec3::ZERO, -Vec3::Y]; 50000],
+        )
+        .unwrap();
+        assert!(m.edge_angles.iter().all(|a| a[0] == -1));
+    }
+    #[test]
+    fn seam_filter_uses_physical_distance_at_both_terrain_and_detail_scale() {
+        for scale in [0.01, 1000.] {
+            let tri = SurfaceTriangle {
+                vertices: [Vec3::ZERO, Vec3::X * scale, Vec3::Y * scale],
+                normal: Vec3::Z,
+                angles: [-1, 0, 0],
+                ..Default::default()
+            };
+            let classify =
+                |d| tri.classify_contact_normal(Vec3::new(scale * 0.5, d, 0.), -Vec3::Y, false);
+            assert_ne!(classify(0.00005), EdgeFilterResult::Keep);
+            assert_eq!(classify(0.001), EdgeFilterResult::Keep);
+            assert_eq!(tri.vertex_corner(Vec3::X * 0.00005), Some(0));
+            assert_eq!(tri.vertex_corner(Vec3::X * 0.001), None);
         }
     }
 }
