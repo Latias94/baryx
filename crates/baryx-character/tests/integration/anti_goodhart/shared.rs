@@ -594,7 +594,9 @@ fn peer_support_and_active_contacts_require_canonical_handles_and_distinct_ident
     let source = standing_on_peer(&w, &peer);
     let mut bytes = Vec::new();
     source.capture_state(&mut bytes);
-    let mut receiver = Player::new(Settings::new(ball(V::ZERO)), V::X).unwrap();
+    let mut receiver = Player::new(Settings::new(ball(V::ZERO)), V::X)
+        .unwrap()
+        .with_peer_id(42);
     receiver.validate_state(&bytes).unwrap();
     let before = receiver.state_digest();
 
@@ -654,7 +656,7 @@ fn round_trip_support(ch: &mut Player) {
 }
 
 #[test]
-fn excluding_evicted_peer_invalidates_incomplete_support_after_rollback() {
+fn overflowing_peer_support_retains_averaged_velocity_after_rollback() {
     let mut w = W::new();
     sync(&mut w);
     let floor = Player::new(Settings::new(ball(V::ZERO)), V::ZERO).unwrap();
@@ -664,26 +666,17 @@ fn excluding_evicted_peer_invalidates_incomplete_support_after_rollback() {
     assert_eq!(ch.active_contacts().len(), 32);
     assert!(!ch.has_collided_with_peer(33));
     assert_eq!(ch.ground_velocity(), V::X);
-    let built = ch.clone().with_peer_id(33);
     round_trip_support(&mut ch);
-    ch.set_peer_id(Some(33));
-    assert_eq!(ch.ground_velocity(), V::ZERO);
-    assert_eq!(ch.linear_velocity(), V::ZERO);
-    assert_eq!(ch.ground_state(), Ground::InAir);
-    assert_eq!(ch.state_digest(), built.state_digest());
-
-    // Filling every slot is still complete. The highest slot must survive the codec.
     peers[31].2 = V::X * 32.;
     let mut full = supported_ball(&w, V::Y * 0.64, &peers[..32]);
     assert_eq!(full.ground_velocity(), V::X);
     round_trip_support(&mut full);
-    full.set_peer_id(Some(32));
     assert_eq!(full.ground_state(), Ground::OnGround);
-    assert_eq!(full.ground_velocity(), V::ZERO);
+    assert_eq!(full.ground_velocity(), V::X);
 }
 
 #[test]
-fn excluding_secondary_peers_preserves_refreshed_platform_velocity() {
+fn shared_ground_preserves_refreshed_platform_velocity() {
     for for_step in [false, true] {
         let mut w = W::new();
         let deck = w.create_body(Body::kinematic_at(-V::Y * 0.09)).unwrap();
@@ -717,11 +710,6 @@ fn excluding_secondary_peers_preserves_refreshed_platform_velocity() {
             refreshed
         );
         round_trip_support(&mut ch);
-        for id in [2, 3] {
-            ch.set_peer_id(Some(id));
-            assert_eq!(ch.ground_body(), Some(deck));
-            assert_eq!(ch.ground_velocity(), refreshed);
-        }
     }
 }
 
@@ -743,7 +731,15 @@ fn excluding_one_groove_face_restores_the_remaining_slope_and_normal() {
             .unwrap()
             .surface_normal;
         round_trip_support(&mut ch);
-        ch.set_peer_id(Some(2));
+        let mut ch = Player::new(Settings::new(ball(V::ZERO)), V::ZERO)
+            .unwrap()
+            .with_peer_id(2);
+        ch.refresh_contacts_with(
+            &w.query_view().unwrap(),
+            &[a.as_peer(1), b.as_peer(2)],
+            &mut baryx_character::DefaultContactListener,
+        )
+        .unwrap();
         assert_eq!(ch.ground_normal(), remaining);
         assert_eq!(
             ch.ground_state(),
@@ -763,7 +759,9 @@ fn excluding_secondary_peer_removes_its_carry_without_detaching_primary() {
     let primary = Player::new(Settings::new(ball(V::ZERO)), V::ZERO).unwrap();
     let mut secondary = primary.clone();
     secondary.set_relative_velocity(V::X * 2.).unwrap();
-    let mut ch = Player::new(Settings::new(ball(V::ZERO)), V::Y * 0.64).unwrap();
+    let mut ch = Player::new(Settings::new(ball(V::ZERO)), V::Y * 0.64)
+        .unwrap()
+        .with_peer_id(2);
     ch.refresh_contacts_with(
         &w.query_view().unwrap(),
         &[primary.as_peer(1), secondary.as_peer(2)],
@@ -771,29 +769,24 @@ fn excluding_secondary_peer_removes_its_carry_without_detaching_primary() {
     )
     .unwrap();
     assert_eq!(ch.ground_contact().unwrap().peer, Some(1));
-    assert!(ch.has_collided_with_peer(2));
-    assert_eq!(ch.ground_velocity(), V::X);
-    assert_eq!(ch.linear_velocity(), V::X);
-
-    let built = ch.clone().with_peer_id(2);
-    ch.set_peer_id(Some(2));
     assert_eq!(ch.ground_state(), Ground::OnGround);
     assert_eq!(ch.ground_contact().unwrap().peer, Some(1));
     assert!(ch.has_collided_with_peer(1));
     assert!(!ch.has_collided_with_peer(2));
     assert_eq!(ch.ground_velocity(), V::ZERO);
     assert_eq!(ch.linear_velocity(), V::ZERO);
-    assert_eq!(ch.state_digest(), built.state_digest());
 }
 
 #[test]
 #[cfg(feature = "f64-world")]
-fn excluding_peers_after_restore_averages_only_remaining_ground_contacts() {
+fn peer_exclusion_preserves_average_at_large_origin() {
     let mut w = W64::new();
     w.sync_queries().unwrap();
     let origin = P64::splat(50_000.);
     let floor = Player::new(Settings::new(ball(V::ZERO)), origin).unwrap();
-    let mut ch = Player::new(Settings::new(ball(V::ZERO)), origin.offset(V::Y * 0.64)).unwrap();
+    let mut ch = Player::new(Settings::new(ball(V::ZERO)), origin.offset(V::Y * 0.64))
+        .unwrap()
+        .with_peer_id(2);
     let mut peers = [
         floor.as_peer(1),
         floor.as_peer(2),
@@ -811,33 +804,25 @@ fn excluding_peers_after_restore_averages_only_remaining_ground_contacts() {
     )
     .unwrap();
     assert!(ch.has_collided_with_peer(4));
-    assert_eq!(ch.ground_velocity(), V::X * 4.);
+    assert_eq!(ch.ground_velocity(), V::X * 5.);
     let mut bytes = Vec::new();
     ch.capture_state(&mut bytes);
     ch.set_position(P64::ZERO).unwrap();
     ch.restore_state(&bytes).unwrap();
-
-    ch.set_peer_id(Some(2));
     assert_eq!(ch.ground_velocity(), V::X * 5.);
-    ch.set_peer_id(Some(3));
-    assert_eq!(ch.ground_velocity(), V::ZERO);
     assert_eq!(ch.ground_contact().unwrap().peer, Some(1));
     assert_eq!(ch.ground_state(), Ground::OnGround);
 }
 
 #[test]
-fn adopting_support_peer_id_drops_cached_contacts_and_prevents_airborne_drift() {
+fn self_exclusion_prevents_airborne_drift() {
     let mut w = W::new();
     sync(&mut w);
     let mut peer = Player::new(Settings::new(ball(V::ZERO)), V::ZERO).unwrap();
-    let mut ch = standing_on_peer(&w, &peer);
-    let start = ch.position();
-    ch.set_peer_id(None);
-    assert_eq!(ch.ground_contact().unwrap().peer, Some(7));
-    assert!(ch.has_collided_with_peer(7));
-    let built = ch.clone().with_peer_id(7);
-    ch.set_peer_id(Some(7));
-    assert_eq!(ch.state_digest(), built.state_digest());
+    let start = V::Y * 0.64;
+    let mut ch = Player::new(Settings::new(ball(V::ZERO)), start)
+        .unwrap()
+        .with_peer_id(7);
     assert_eq!(ch.ground_state(), Ground::InAir);
     assert!(ch.ground_contact().is_none());
     assert!(!ch.has_collided_with_peer(7));

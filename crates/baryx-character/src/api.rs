@@ -225,37 +225,17 @@ macro_rules! controller_accessors {
     ($point:ty, $vec:ty, $shape:ty, $rotation:ty, $contact:ty, $zero_up:expr) => {
         /// Assigns a stable peer identifier for character-vs-character self-exclusion.
         pub fn with_peer_id(mut self, id: u64) -> Self {
-            self.set_peer_id(Some(id));
+            if self.state.peer_id != Some(id) {
+                self.state.peer_id = Some(id);
+                self.state.detach();
+                self.active_contacts.clear();
+            }
             self
         }
 
         /// Returns the configured peer identifier, if any.
         pub fn peer_id(&self) -> Option<u64> {
             self.state.peer_id
-        }
-
-        /// Sets or clears the peer identifier used for character-vs-character self-exclusion.
-        /// Drops contacts and support from the newly excluded peer, including its carry velocity.
-        /// If the support depends on peers and its witnesses overflowed the contact cache,
-        /// changing to a new ID detaches the character until the next contact refresh.
-        pub fn set_peer_id(&mut self, id: Option<u64>) {
-            if self.state.peer_id == id {
-                return;
-            }
-            self.state.peer_id = id;
-            if let Some(id) = id {
-                let cfg = self.state.tuning(self.static_cfg);
-                let shape_mid = super::geometry::mid_up(self.shape(), self.rotation, cfg.up);
-                motion::exclude_peer(
-                    cfg,
-                    &mut self.state,
-                    &mut self.active_contacts,
-                    id,
-                    self.rotation,
-                    shape_mid,
-                    &mut self.scratch,
-                );
-            }
         }
 
         /// The origin of the character in world position precision.
@@ -370,7 +350,7 @@ macro_rules! controller_accessors {
         pub fn set_max_slope_angle(&mut self, angle: f32) -> Result {
             let slope_cos = Tuning::<$vec>::new_slope(angle)?;
             self.state.params.slope_cos = slope_cos;
-            if let Some(contact) = self.state.support
+            if let Some(contact) = self.state.support_contact()
                 && matches!(
                     self.state.ground,
                     GroundState::OnGround | GroundState::OnSteepGround
@@ -521,31 +501,35 @@ macro_rules! controller_accessors {
 
         /// Cached upward support contact, including steep ground if present.
         pub fn ground_contact(&self) -> Option<$contact> {
-            self.state.support
+            self.state.support_contact()
         }
 
         /// Supporting surface normal, or zero without upward support.
         pub fn ground_normal(&self) -> $vec {
             self.state
-                .support
+                .support_contact()
                 .map_or(<$vec>::ZERO, |hit| hit.surface_normal)
         }
 
         /// Supporting target witness, or the character origin without support.
         pub fn ground_position(&self) -> $point {
             let state = self.state;
-            state.support.map_or(state.position, |hit| hit.position)
+            state
+                .support_contact()
+                .map_or(state.position, |hit| hit.position)
         }
 
         /// Cached support velocity at the ground witness.
         pub fn ground_velocity(&self) -> $vec {
-            self.state.support.map_or(<$vec>::ZERO, |hit| hit.velocity)
+            self.state
+                .support_contact()
+                .map_or(<$vec>::ZERO, |hit| hit.velocity)
         }
 
         /// Body under the latest support contact.
         pub fn ground_body(&self) -> Option<BodyId> {
             self.state
-                .support
+                .support_contact()
                 .filter(|hit| hit.peer.is_none())
                 .map(|hit| hit.body)
         }
@@ -553,14 +537,14 @@ macro_rules! controller_accessors {
         /// Fixture or instance under the latest support contact.
         pub fn ground_shape(&self) -> Option<ShapeId> {
             self.state
-                .support
+                .support_contact()
                 .filter(|hit| hit.peer.is_none())
                 .map(|hit| hit.shape)
         }
 
         /// Ground material, zero if there is no support.
         pub fn ground_material(&self) -> u32 {
-            self.state.support.map_or(0, |hit| hit.material)
+            self.state.support_contact().map_or(0, |hit| hit.material)
         }
 
         /// Contacts recorded by the latest update, refresh, or restore.

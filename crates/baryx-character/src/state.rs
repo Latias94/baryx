@@ -30,18 +30,12 @@ pub(crate) const RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL: u32 = 1 << 2;
 pub(crate) const RUNTIME_FLAG_CUSTOM_KNOCKBACK: u32 = 1 << 3;
 pub(crate) const RUNTIME_FLAG_CRUSHED: u32 = 1 << 4;
 pub(crate) const RUNTIME_FLAG_PEER_ID: u32 = 1 << 5;
-const RUNTIME_FLAG_SUPPORT_SAMPLES: u32 = 1 << 6;
-const RUNTIME_FLAG_INCOMPLETE_SUPPORT: u32 = 1 << 7;
-const RUNTIME_FLAG_REFRESHED_SUPPORT: u32 = 1 << 8;
 pub(crate) const RUNTIME_FLAG_ALL: u32 = RUNTIME_FLAG_PEER_ID
     | RUNTIME_FLAG_MAX_HITS_EXCEEDED
     | RUNTIME_FLAG_PROXY_SHAPE_DIRTY
     | RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL
     | RUNTIME_FLAG_CUSTOM_KNOCKBACK
-    | RUNTIME_FLAG_CRUSHED
-    | RUNTIME_FLAG_SUPPORT_SAMPLES
-    | RUNTIME_FLAG_INCOMPLETE_SUPPORT
-    | RUNTIME_FLAG_REFRESHED_SUPPORT;
+    | RUNTIME_FLAG_CRUSHED;
 
 // Resolve all fallible fixture lookups before motion or a profile swap can
 // publish contacts. Emission then needs only the final pose and this plan.
@@ -1338,75 +1332,35 @@ impl<V: Vector> DynamicTuning<V> {
     }
 }
 
-/// Only the final, non-separating witnesses participate in the support solve.
-/// Each canonical active slot uses two bits: absent, dynamic, kinematic or static.
-/// A velocity refresh overrides the average without discarding the groove geometry.
-#[derive(Clone, Copy, Default)]
-pub(crate) enum SupportHistory {
-    #[default]
-    Independent,
-    Incomplete,
-    Complete {
-        samples: u64,
-        refreshed: bool,
-    },
+#[derive(Clone, Copy)]
+pub(crate) struct GroundSupport<V, P> {
+    pub(crate) contact: CharacterContact<V, P>,
+    pub(crate) raw_surface_normal: V,
 }
 
-impl SupportHistory {
-    fn flags(self) -> u32 {
-        match self {
-            Self::Independent => 0,
-            Self::Incomplete => RUNTIME_FLAG_INCOMPLETE_SUPPORT,
-            Self::Complete { refreshed, .. } => {
-                RUNTIME_FLAG_SUPPORT_SAMPLES
-                    | (u32::from(refreshed) * RUNTIME_FLAG_REFRESHED_SUPPORT)
-            }
+impl<V: Vector, P: Position<V>> GroundSupport<V, P> {
+    pub(crate) fn raw(self) -> CharacterContact<V, P> {
+        CharacterContact {
+            surface_normal: self.raw_surface_normal,
+            ..self.contact
         }
     }
-
-    pub(crate) fn read<V: Vector, P: Position<V>>(
-        input: &mut Read<'_>,
-        flags: u32,
-        support: Option<CharacterContact<V, P>>,
-        active: &[CharacterContact<V, P>],
-    ) -> Result<Self> {
-        let refreshed = flags & RUNTIME_FLAG_REFRESHED_SUPPORT != 0;
-        let incomplete = flags & RUNTIME_FLAG_INCOMPLETE_SUPPORT != 0;
-        if flags & RUNTIME_FLAG_SUPPORT_SAMPLES == 0 {
-            check(!refreshed && (!incomplete || support.is_some()))?;
-            return Ok(if incomplete {
-                Self::Incomplete
-            } else {
-                Self::Independent
-            });
-        }
-        let primary = support.ok_or(PhysicsError::InvalidParameter)?;
-        check(!incomplete && (!refreshed || primary.peer.is_none()))?;
-        let samples = input.wide()?;
-        let mut codes = samples;
-        let mut found_primary = false;
-        let mut secondary_peer = false;
-        for contact in active {
-            let code = codes & 3;
-            codes >>= 2;
-            if code == 0 {
-                continue;
-            }
-            check(
-                contact.had_collision
-                    && contact.can_push_character
-                    && !contact.is_sensor
-                    && (contact.peer.is_none() || code == 1),
-            )?;
-            if contact.identity_key() == primary.identity_key() {
-                check(!refreshed || contact.velocity == primary.velocity)?;
-                found_primary = true;
-            } else {
-                secondary_peer |= contact.peer.is_some();
-            }
-        }
-        check(codes == 0 && found_primary && secondary_peer)?;
-        Ok(Self::Complete { samples, refreshed })
+    pub(crate) fn read(input: &mut Read<'_>, peer_id: Option<u64>, cfg: Tuning<V>) -> Result<Self> {
+        let contact = CharacterContact::<V, P>::read(input, peer_id)?;
+        let raw_surface_normal = V::read(input)?;
+        check(
+            !contact.is_sensor
+                && contact.can_push_character
+                && contact.normal.dot(cfg.up) > 1e-3
+                && contact.surface_normal.dot(cfg.up) > 1e-3
+                && cfg.in_support_band(contact.separation)
+                && raw_surface_normal.dot(cfg.up) > 1e-3
+                && (raw_surface_normal.dot(raw_surface_normal) - 1.).abs() <= 1e-4,
+        )?;
+        Ok(Self {
+            contact,
+            raw_surface_normal,
+        })
     }
 }
 
@@ -1416,8 +1370,7 @@ pub(crate) struct Runtime<V, P> {
     pub(crate) position: P,
     pub(crate) velocity: V,
     pub(crate) ground: GroundState,
-    pub(crate) support: Option<CharacterContact<V, P>>,
-    pub(crate) support_history: SupportHistory,
+    pub(crate) support: Option<GroundSupport<V, P>>,
     pub(crate) profile: CharacterShapeId,
     pub(crate) departed: Option<Surface>,
     pub(crate) params: DynamicTuning<V>,
@@ -1434,7 +1387,6 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
             velocity: V::ZERO,
             ground: GroundState::InAir,
             support: None,
-            support_history: SupportHistory::Independent,
             profile: CharacterShapeId(0),
             departed: None,
             params,
@@ -1456,20 +1408,25 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
             | (u32::from(!self.params.knockback.is_default()) * RUNTIME_FLAG_CUSTOM_KNOCKBACK)
             | (u32::from(self.crushed) * RUNTIME_FLAG_CRUSHED)
             | (u32::from(self.peer_id.is_some()) * RUNTIME_FLAG_PEER_ID)
-            | self.support_history.flags()
     }
 
     pub(crate) fn detach(&mut self) {
         self.ground = GroundState::InAir;
         self.support = None;
-        self.support_history = SupportHistory::Independent;
     }
 
+    pub(crate) fn support_contact(&self) -> Option<CharacterContact<V, P>> {
+        self.support.map(|s| s.contact)
+    }
     pub(crate) fn grounded_support(&self) -> Option<CharacterContact<V, P>> {
-        self.support.filter(|contact| {
-            self.ground == GroundState::OnGround
-                && (contact.peer.is_none() || contact.peer != self.peer_id)
-        })
+        self.support_contact()
+            .filter(|_| self.ground == GroundState::OnGround)
+    }
+
+    pub(crate) fn grounded_surface(&self) -> Option<CharacterContact<V, P>> {
+        self.support
+            .filter(|_| self.ground == GroundState::OnGround)
+            .map(GroundSupport::raw)
     }
 
     pub(crate) fn carry(&self) -> V {
@@ -1480,10 +1437,10 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
     pub(crate) fn rebase(&mut self, shift: impl Fn(P) -> P) -> Result {
         let position = shift(self.position);
         let support = self.support.map(|mut contact| {
-            contact.position = shift(contact.position);
+            contact.contact.position = shift(contact.contact.position);
             contact
         });
-        finite(position.finite() && support.is_none_or(|contact| contact.position.finite()))?;
+        finite(position.finite() && support.is_none_or(|s| s.contact.position.finite()))?;
         self.position = position;
         self.support = support;
         Ok(())
@@ -1508,16 +1465,14 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
         out.word(self.ground as u32);
         out.word(self.profile.0);
         out.signature(digest_of(self.profile));
-        if let Some(contact) = self.support {
-            contact.write(out);
+        if let Some(s) = self.support {
+            s.contact.write(out);
+            s.raw_surface_normal.write(out);
         }
         Surface::write_optional(self.departed, out);
         out.word(active.len() as u32);
         for contact in active {
             contact.write(out);
-        }
-        if let SupportHistory::Complete { samples, .. } = self.support_history {
-            out.wide(samples);
         }
     }
 }

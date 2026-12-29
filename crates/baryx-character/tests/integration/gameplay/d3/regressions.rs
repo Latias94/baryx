@@ -439,7 +439,7 @@ fn full_length_corrupt_support_payloads_are_rejected_atomically() {
 fn controller_and_snapshot_reject_noncanonical_null_and_even_handles() {
     let (mut controller, good) = supported_character();
     let support = 208;
-    let departed = support + 104;
+    let departed = support + 104 + 12;
     for generation in [0, 2] {
         let body = BodyId::from_raw(1, generation);
         let shape = ShapeId::from_raw(1, generation);

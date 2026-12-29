@@ -162,11 +162,11 @@ Rigid coupling queries the scene BVH for each padded soft-body AABB. A second
 moving-body query pads by `rigid_sweep_speed * dt` to include incoming colliders.
 The default bound is 5,000 m/s. Increase it if scripted travel or rotating tips can
 move faster. Candidates are refined by swept bounds and sorted by shape handle.
-Face CCD uses oriented convex support points and conservative advancement. Dynamic
-bodies receive position pullback and linear and angular impulses before host integration.
-Free
-particles resolve up to `max_rigid_contacts_per_particle` (1..=5) nonsensor bodies using
-split-impulse reactions; body pins use explicit attachment constraints. Point impulses
+Face CCD uses oriented convex support points and conservative advancement.
+Contact projection updates only the internal sweep cache. Dynamic bodies receive
+linear and angular impulses before host integration. Free particles resolve up to
+`max_rigid_contacts_per_particle` (1..=5) nonsensor bodies using split impulses.
+Body pins use explicit attachment constraints. Point impulses
 include angular response and commit in deterministic body and particle order.
 
 Optional self-collision (`enable_self_collision`) uses a deterministic, preallocated

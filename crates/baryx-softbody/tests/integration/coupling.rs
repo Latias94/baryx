@@ -531,7 +531,9 @@ fn face_impact(blade: bool) -> (f32, f32) {
         desc.local_transform.p = -Vec3::Z * 0.32;
     }
     w.attach_shape(id, desc).unwrap();
-    c.step(&mut w, DT).unwrap();
+    c.prepare_step(&mut w, DT, &InlineScheduler).unwrap();
+    assert_eq!(w.body_transform(id).unwrap().p, p);
+    w.step(DT).unwrap();
     let z = w.body_transform(id).unwrap().p.z - if blade { 0.32 } else { 0. };
     (z, w.body_velocity(id).unwrap().0.z)
 }
@@ -548,7 +550,7 @@ fn valence_six_vertex_stops_sphere_without_repeated_pullback() {
 #[test]
 fn initially_overlapping_offset_blade_separates_on_shape_side() {
     let (z, v) = face_impact(true);
-    assert!(z < -0.025 && v < 2., "z={z}, speed={v}");
+    assert!((-0.021..0.).contains(&z) && v < 2., "z={z}, speed={v}");
 }
 
 #[test]
@@ -1170,4 +1172,116 @@ fn spinning_sphere_transfers_a_shallow_face_impact_between_vertices() {
     assert_eq!(hit.body, id);
     assert!(hit.impulse.y < 0. && hit.penetration > 0., "{hit:?}");
     assert!(cloth.particle_velocities().iter().all(|v| v.y < 0.));
+}
+
+#[test]
+fn rotating_hinge_sweeps_offset_sphere_center_through_face() {
+    for com in [Vec3::ZERO, Vec3::X * 0.75] {
+        let mut w = World3d::new();
+        w.set_gravity(Vec3::ZERO).unwrap();
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let omega = std::f32::consts::FRAC_PI_3 / DT;
+        tree.add_link(
+            0,
+            Transform3::IDENTITY,
+            LinkBody::from_diagonal(1., com, Vec3::ONE),
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: None,
+                drive: None,
+            },
+            JointState {
+                velocity: Vec3::X * omega,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = w.create_articulation(tree).unwrap();
+        let link = w.articulation_link(id, 1).unwrap();
+        w.attach_articulation_shape(
+            link,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d {
+                center: Vec3::X,
+                radius: 0.025,
+            })),
+        )
+        .unwrap();
+        let mut cloth = arc_triangle();
+        cloth.prepare_step(&mut w, DT, &InlineScheduler).unwrap();
+        assert!(
+            cloth
+                .manifold()
+                .particle_contacts()
+                .iter()
+                .any(|c| c.impulse.length() > 0.)
+        );
+        assert!(w.articulation_link_velocity(link).unwrap().angular.z < omega);
+    }
+}
+
+#[test]
+fn hinge_stop_and_post_impact_friction_cannot_add_energy() {
+    for limits in [Some((0., 1.)), None] {
+        let mut w = World3d::new();
+        w.set_gravity(Vec3::ZERO).unwrap();
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        tree.add_link(
+            0,
+            Transform3::IDENTITY,
+            LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE),
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits,
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+        let id = w.create_articulation(tree).unwrap();
+        let link = w.articulation_link(id, 1).unwrap();
+        let mut deck = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.5, 0.1, 0.5)).unwrap(),
+        ));
+        deck.local_transform.p = Vec3::new(1., 0.9, 0.);
+        deck.restitution = 1.;
+        deck.friction = 1.;
+        w.attach_articulation_shape(link, deck).unwrap();
+        let asset = SoftBodyAsset3d::try_new(
+            vec![Vec3::ZERO],
+            vec![1.],
+            vec![0.1],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let mut soft = SoftBodyController3d::new(
+            asset,
+            BodyPose3d::new(Vec3::new(1., 1.1, 0.), Quat::IDENTITY),
+            SoftBodyConfig3d {
+                substeps: 1,
+                damping: 0.,
+                friction: 1.,
+                restitution: 1.,
+                collision_margin: 0.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        soft.apply_particle_impulse(0, Vec3::new(0.2, -1., 0.))
+            .unwrap();
+        soft.prepare_step(&mut w, DT, &InlineScheduler).unwrap();
+        let v = soft.particle_velocity(0).unwrap();
+        let omega = w.articulation_link_velocity(link).unwrap().angular.z;
+        assert!(
+            v.length_squared() + omega * omega <= 1.04001,
+            "{v:?} {omega}"
+        );
+        if limits.is_some() {
+            assert_eq!(omega, 0.);
+            assert!(v.y > 0.99);
+        } else {
+            assert!(v.x > 0.2);
+        }
+    }
 }

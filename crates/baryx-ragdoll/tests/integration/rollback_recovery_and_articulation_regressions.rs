@@ -516,9 +516,9 @@ fn swapped_live_joints_are_rejected_before_either_slot_changes() {
     pool.capture_state(&mut original);
     let ids = [0, 1].map(|s| pool.instance(s).unwrap().live_joint_id(0).unwrap());
     let mut swapped = original.clone();
-    // Slot mode, two targets, two bone modes and two detachment flags.
-    let first = 44 + 4 * (4 + 2 * 8 + 2 * 4 + 2);
-    let second = first + 4 * (4 + 2 * 8 + 2 * 4 + 2 + 2 + 4 + 1);
+    // Slot mode, two targets, two bone modes.
+    let first = 44 + 4 * (4 + 2 * 8 + 2 * 4);
+    let second = first + 4 * (4 + 2 * 8 + 2 * 4 + 2 + 4 + 1);
     for (offset, id) in [(first, ids[0]), (second, ids[1])] {
         assert_eq!(original[offset..offset + 4], id.index.to_le_bytes());
         assert_eq!(
@@ -654,4 +654,24 @@ fn failed_limb_cleanup_rolls_back_earlier_slots_and_collision_exclusions() {
         world.state_digest(DigestMode::ExactInternal).unwrap(),
         digest
     );
+}
+
+#[test]
+fn parked_joint_removal_round_trips_and_respawn_reattaches() {
+    let mut world = World3d::new();
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    let mut bind = vec![pose(0.); asset.bones().len()];
+    asset.write_bind_poses(pose(0.), &mut bind).unwrap();
+    let mut pool = RagdollPool3d::new(&mut world, asset, 1, pose(0.)).unwrap();
+    world
+        .destroy_joint(pool.instance(0).unwrap().live_joint_id(0).unwrap())
+        .unwrap();
+    pool.finish_step(&mut world).unwrap();
+    let mut bytes = Vec::new();
+    pool.capture_state(&mut bytes);
+    pool.restore_with_world(&world, &bytes).unwrap();
+    assert_eq!(pool.is_limb_detached(0, 1), Some(true));
+    pool.spawn(&mut world, RagdollMode::Dynamic, &bind, &bind, DT)
+        .unwrap();
+    assert_eq!(pool.is_limb_detached(0, 1), Some(false));
 }

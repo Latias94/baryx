@@ -5,7 +5,7 @@ use crate::{
     drivetrain::Drivetrain,
     mobility::{LinkPair, Mobility, Motion},
     patch::{Patch, budget, project_tire},
-    state::{Controls, CornerExt, Frame, FrameCodec},
+    state::{Controls, CornerExt, Frame, FrameCodec, SupportKind},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use baryx_3d::{
@@ -140,7 +140,7 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         self.binding.block_order
     }
     fn prevents_sleep(&self) -> bool {
-        self.frame.setup.drive_active > 0.
+        self.frame.drive.drive_active > 0.
             || self.frame.shift_time > 0.
             || self.frame.drivetrain.engine_rpm > self.binding.desc.engine.idle_rpm + 1.
             || self.frame.wheels[..self.binding.desc.wheels.len()]
@@ -152,7 +152,7 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
             .iter()
             .zip(&self.frame.wheels)
         {
-            if c.dynamic > 0.
+            if c.support.requests_wake()
                 && let Some(id) = w.contact_body
                 && !out.contains(&id)
             {
@@ -164,9 +164,7 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         let f = &self.frame;
         for i in 0..self.binding.desc.wheels.len() {
             let c = f.corners[i];
-            if c.dynamic == 0.
-                && f.links[i].is_none()
-                && c.ground != Mobility::default()
+            if matches!(c.support, SupportKind::DynamicDeck { wake: false })
                 && let Some(id) = f.wheels[i].contact_body
                 && !out.contains(&id)
             {
@@ -176,18 +174,12 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
     }
     fn articulation_support_links(&self, out: &mut Vec<ArticulationLinkId>) {
         out.extend(self.frame.links.iter().zip(&self.frame.wheels).filter_map(
-            |(support, wheel)| {
-                support
-                    .filter(|_| wheel.grounded)
-                    .and_then(|support| support.id)
-            },
+            |(support, wheel)| support.filter(|_| wheel.grounded).map(|support| support.id),
         ));
     }
 
     fn sync_live_articulation_supports(&mut self, live: &[ArticulationLinkId]) {
-        // A current-tick import still needs explicit rebind. Leave its unbound
-        // witnesses in place so prepare_step suppresses the entire block.
-        self.retain_supports(|id| id.is_none_or(|id| live.contains(&id)));
+        self.retain_supports(|id| live.contains(&id));
     }
 
     fn link_jacobian(&self, row: usize, link: ArticulationLinkId) -> (Vec3, Vec3) {
@@ -195,7 +187,7 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         if !self.work.active
             || row >= self.base()
             || !self.frame.wheels[i].grounded
-            || self.frame.links[i].and_then(|support| support.id) != Some(link)
+            || self.frame.links[i].map(|support| support.id) != Some(link)
         {
             return (Vec3::ZERO, Vec3::ZERO);
         }
@@ -241,11 +233,8 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
     }
     fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result {
         h.push_u32(self.binding.block_order);
-        FrameCodec::new(self.binding.config, &self.binding.desc, self.frame.controls).visit(
-            &self.frame,
-            &self.pairs,
-            |word| h.push_u32(word),
-        );
+        FrameCodec::new(self.binding.config, &self.binding.desc, self.frame.controls)
+            .visit(&self.frame, |word| h.push_u32(word));
         Ok(())
     }
 }
@@ -256,12 +245,11 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
     fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
         self.work.active = false;
         if self.frame.prepared_tick != Some(ctx.step) {
-            self.retain_supports(|id| id.is_some());
             ctx.rows_mut().fill(Default::default());
             return;
         }
         let f = &self.frame;
-        if f.setup.dt <= 0. || f.links.iter().flatten().any(|support| support.id.is_none()) {
+        if !f.setup.ready {
             ctx.rows_mut().fill(Default::default());
             return;
         }
@@ -279,19 +267,13 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             // uncoupled if the deck is still alive and sleeping, and detach if the
             // deck was destroyed or disabled before the solve.
             let body = self.frame.wheels[i].contact_body;
-            let has_dynamic_deck = self.frame.links[i].is_none()
-                && self.frame.corners[i].ground != Mobility::default();
-            let coupled =
-                self.frame.links[i].is_none() && body.is_some_and(|id| live.contains(&id));
-            let sleeping_passive = has_dynamic_deck
-                && self.frame.corners[i].dynamic == 0.
-                && body.is_some_and(|id| sleeping.contains(&id));
+            let support = self.frame.corners[i].support;
+            let deck = matches!(support, SupportKind::DynamicDeck { .. });
+            let coupled = deck && body.is_some_and(|id| live.contains(&id));
             self.work.coupled[i] = coupled;
-            if (self.frame.corners[i].dynamic > 0. && !coupled)
-                || (has_dynamic_deck
-                    && self.frame.corners[i].dynamic == 0.
-                    && !coupled
-                    && !sleeping_passive)
+            if deck
+                && !coupled
+                && (support.requests_wake() || !body.is_some_and(|id| sleeping.contains(&id)))
             {
                 let axis = self.work.drive.wheel(i);
                 self.frame.detach(
@@ -346,9 +328,8 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
         for i in 0..self.binding.desc.wheels.len() {
             let p = &mut self.work.patches[i];
             let w = self.frame.wheels[i];
-            let c = self.frame.corners[i];
             let row = &mut rows[i * STRIDE..][..STRIDE];
-            if !w.grounded || (step == 0 && (c.warm == 0. || self.work.coupled[i])) {
+            if !w.grounded || (step == 0 && (!self.frame.history[i].warm || self.work.coupled[i])) {
                 row.fill(Default::default());
             }
             // Never replay impact, motor or brake impulses. Only the persistent
@@ -358,7 +339,7 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             let ext = self.frame.ext_corners[i];
             let d = self.binding.desc.wheels[i];
             let warm_budget = if ext.custom_tire_active > 0.0 {
-                custom_substep_budget(ext, row[0].impulse, h, self.frame.setup.dt)
+                custom_substep_budget(ext, row[0].impulse, h, self.frame.drive.dt)
             } else if d.tire.load_sensitivity > 0.0 {
                 let ls = d.tire.load_sensitivity_scale(row[0].impulse / h);
                 budget([w.grip[0] * ls, w.grip[1] * ls], row[0].impulse)
@@ -396,8 +377,8 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
         if !self.work.active {
             return;
         }
-        let dt = self.frame.setup.dt;
-        let final_step = (ctx.substep as f32 + 1.5) * ctx.h > dt;
+        let dt = self.frame.drive.dt;
+        let final_step = ctx.substep + 1 == ctx.substeps;
         for i in 0..self.binding.desc.wheels.len() {
             let p = &mut self.work.patches[i];
             let c = self.frame.corners[i];
@@ -463,6 +444,12 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             }
         }
         if let Controls::Motorcycle(_, ref mut lean) = frame.controls {
+            lean.resultant = Vec3::ZERO;
+            for (w, c) in frame.wheels[..2].iter().zip(&frame.corners) {
+                lean.resultant += w.contact_normal * w.suspension_force
+                    + c.right * w.lateral_force
+                    + c.forward * w.longitudinal_force;
+            }
             lean.active = frame.setup.lean_limit > 0.
                 && self.work.patches[..2].iter().all(|p| p.normal() > 0.);
             lean.torque = ctx.rows()[base].impulse / ctx.h;
@@ -475,15 +462,15 @@ impl Drivetrain {
             let axis = self.wheel_mut(i);
             axis.angular_velocity = if tracks {
                 if i < n / 2 {
-                    f.setup.belt_left
+                    f.drive.belt_left
                 } else {
-                    f.setup.belt_right
+                    f.drive.belt_right
                 }
             } else {
                 f.wheels[i].angular_velocity
             };
-            axis.limit = f.corners[i].brake;
-            axis.impulse = f.corners[i].brake_used;
+            axis.limit = f.history[i].brake;
+            axis.impulse = f.history[i].brake_used;
         }
     }
     fn export_spin<P: WorldPos3>(
@@ -494,8 +481,8 @@ impl Drivetrain {
     ) {
         let n = desc.wheels.len();
         if tracks {
-            frame.setup.belt_left = self.wheel(0).angular_velocity;
-            frame.setup.belt_right = self.wheel(n / 2).angular_velocity;
+            frame.drive.belt_left = self.wheel(0).angular_velocity;
+            frame.drive.belt_right = self.wheel(n / 2).angular_velocity;
         }
         for (i, d) in desc.wheels.iter().enumerate() {
             let axis = self.wheel(i);
@@ -504,13 +491,13 @@ impl Drivetrain {
             } else {
                 axis.angular_velocity
             };
-            frame.corners[i].brake_used = axis.impulse;
+            frame.history[i].brake_used = axis.impulse;
         }
     }
 }
 impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
     // A pair is valid only while both of its wheel witnesses survive.
-    pub(crate) fn retain_supports(&mut self, keep: impl Fn(Option<ArticulationLinkId>) -> bool) {
+    pub(crate) fn retain_supports(&mut self, keep: impl Fn(ArticulationLinkId) -> bool) {
         self.frame.retain_supports(&self.binding.desc, keep);
         self.pairs
             .retain(|pair| pair.wheels.iter().all(|&i| self.frame.links[i].is_some()));
@@ -543,13 +530,12 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         let mass = setup.chassis;
         let push = ctx.use_bias;
         let h = ctx.h;
+        let host_steps = ctx.substeps;
         let rows = ctx.rows_mut();
         let mut chassis = Motion::default();
         let mut supports = [Motion::default(); MAX_WHEELS];
         let mut transfer = [0.; MAX_WHEELS];
         let sweeps = if desc.min_solver_substeps > 0 {
-            let host_steps = ((setup.dt / h) + 0.5) as u32;
-            let host_steps = if host_steps == 0 { 1 } else { host_steps };
             let ratio = desc.min_solver_substeps.div_ceil(host_steps);
             let ratio = if ratio == 0 { 1 } else { ratio };
             (6usize * ratio as usize).min(48)
@@ -558,7 +544,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         };
         let max_normal_substep = desc
             .max_wheel_impulse
-            .map_or(0.0, |limit| limit * (h / setup.dt));
+            .map_or(0.0, |limit| limit * (h / f.drive.dt));
 
         // In-block PGS updates use the current host Jv. Accumulate only this
         // pass's changes locally, then let the host scatter the row deltas.
@@ -725,7 +711,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 let p = &mut work.patches[i];
                 let d = desc.wheels[i];
                 let wheel_budget = if ext.custom_tire_active > 0.0 {
-                    custom_substep_budget(ext, p.normal(), h, setup.dt)
+                    custom_substep_budget(ext, p.normal(), h, f.drive.dt)
                 } else if d.tire.load_sensitivity > 0.0 {
                     let ls = d.tire.load_sensitivity_scale(p.normal() / h);
                     budget([w.grip[0] * ls, w.grip[1] * ls], p.normal())
@@ -747,7 +733,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 }
                 if tracks {
                     work.drive
-                        .sync(n / 2, [setup.shaft_left, setup.shaft_right]);
+                        .sync(n / 2, [f.drive.shaft_left, f.drive.shaft_right]);
                 }
             }
         }
@@ -836,13 +822,13 @@ impl<P: WorldPos3> Frame<P> {
     pub(crate) fn retain_supports(
         &mut self,
         desc: &VehicleDesc3d,
-        keep: impl Fn(Option<ArticulationLinkId>) -> bool,
+        keep: impl Fn(ArticulationLinkId) -> bool,
     ) {
         for (i, desc) in desc.wheels.iter().enumerate() {
             if let Some(link) = self.links[i]
                 && !keep(link.id)
             {
-                let c = self.corners[i];
+                let c = self.history[i];
                 self.detach(i, desc.suspension.max_length, c.brake, c.brake_used);
             }
         }
@@ -888,7 +874,8 @@ impl<P: WorldPos3> Frame<P> {
             ..Default::default()
         };
         // A lost contact leaves its axle (possibly shared by a belt) braking.
-        self.corners[i] = crate::state::Corner {
+        self.corners[i] = Default::default();
+        self.history[i] = crate::state::WheelHistory {
             brake,
             brake_used,
             ..Default::default()
@@ -976,27 +963,6 @@ fn eccentric_hinge_transfers_wheel_impulses_reciprocally_without_adding_energy()
     // Wheel 1 is B. The stored B -> A block has [vy,wz] rows [[0,0],[2,1]].
     assert_eq!(pair.wheels, [1, 0]);
     assert_eq!([pair.cross[1][5], pair.cross[5][1]], [0., 2.]);
-    // The singular diagonal at A makes a transposed wire block fail PSD validation.
-    let codec = FrameCodec::new(
-        block.binding.config,
-        &block.binding.desc,
-        block.frame.controls,
-    );
-    let mut bytes = Vec::new();
-    codec.visit(&block.frame, &block.pairs, |x| {
-        bytes.extend_from_slice(&x.to_le_bytes())
-    });
-    let (decoded, pairs) = codec.decode(&bytes).unwrap();
-    assert_eq!(pairs, block.pairs);
-    let block = w
-        .user_constraint_mut::<VehicleConstraint<Vec3>>(car.constraint_id())
-        .unwrap();
-    block.frame = decoded;
-    block.pairs = pairs;
-    car.restore_prepared_supports(&mut w).unwrap();
-    let block = w
-        .user_constraint::<VehicleConstraint<Vec3>>(car.constraint_id())
-        .unwrap();
     let frame = &block.frame;
     for source in 0..2 {
         let mut supports = [Motion::default(); MAX_WHEELS];

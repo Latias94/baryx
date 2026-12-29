@@ -106,9 +106,9 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                                     surface_normal: -n,
                                     velocity: Vec3::ZERO,
                                     separation: h.separation,
-                                    is_sensor: false,
-                                    can_push_character: true,
-                                    can_receive_impulses: true,
+                                    is_sensor: desc.is_sensor,
+                                    can_push_character: !desc.is_sensor,
+                                    can_receive_impulses: !desc.is_sensor,
                                     had_collision: false,
                                 },
                             });
@@ -203,7 +203,8 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                          body: BodyId,
                          shape: ShapeId,
                          peer: Option<u64>,
-                         padding: f32|
+                         padding: f32,
+                         is_sensor: bool|
          -> Result {
             let emit = |h: baryx_geom3d::ShapeCastHit3d| {
                 if matches!(h.status, Separating | ZeroMotion)
@@ -230,9 +231,9 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                         surface_normal: h.surface_normal,
                         velocity: Vec3::ZERO,
                         separation: h.separation,
-                        is_sensor: false,
-                        can_push_character: true,
-                        can_receive_impulses: peer.is_none(),
+                        is_sensor,
+                        can_push_character: !is_sensor,
+                        can_receive_impulses: !is_sensor && peer.is_none(),
                         had_collision: false,
                     },
                 });
@@ -323,14 +324,22 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                     p: tf.p.difference(position),
                     q: tf.q,
                 } * desc.local_transform;
-                sweep(&desc.shape, pose, h.body, h.shape, None, 0.)?;
+                sweep(&desc.shape, pose, h.body, h.shape, None, 0., desc.is_sensor)?;
             }
         }
         for &(_, shape, pose) in &self.scratch.links {
             let (_, desc) = query
                 .articulation_shape(shape)
                 .ok_or(PhysicsError::InvalidHandle)?;
-            sweep(&desc.shape, pose, link_body(shape), shape, None, 0.)?;
+            sweep(
+                &desc.shape,
+                pose,
+                link_body(shape),
+                shape,
+                None,
+                0.,
+                desc.is_sensor,
+            )?;
         }
         for peer in self.peers {
             if self.self_peer_id == Some(peer.id) {
@@ -353,6 +362,7 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                 ShapeId::NULL,
                 Some(peer.id),
                 peer.padding,
+                false,
             )?;
         }
         self.scratch.padded_hulls.truncate(used);
@@ -937,9 +947,9 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                             surface_normal: h.surface_normal,
                             velocity: Vec3::ZERO,
                             separation: h.separation,
-                            is_sensor: false,
-                            can_push_character: true,
-                            can_receive_impulses: true,
+                            is_sensor: desc.is_sensor,
+                            can_push_character: !desc.is_sensor,
+                            can_receive_impulses: !desc.is_sensor,
                             had_collision: false,
                         },
                     };

@@ -425,3 +425,24 @@ fn rigid_and_articulated_pushes_share_command_buffer_budget_and_knockback() {
         defender.linear_velocity()
     );
 }
+
+#[test]
+fn articulation_sensor_reports_overlap_without_grounding() {
+    let mut world = World3d::new();
+    let mut desc = block(Vec3::new(2., 0.1, 2.));
+    desc.is_sensor = true;
+    link(&mut world, -Vec3::Y * 0.1, desc);
+    let mut cfg = CharacterSettings3d::new(Shape3d::Sphere(Sphere3d::try_new(0.3).unwrap()));
+    cfg.filter.sensor_mode = baryx_3d::SensorMode::Include;
+    let mut actor = CharacterVirtual3d::new(cfg, Vec3::Y * 0.29).unwrap();
+    actor
+        .refresh_contacts(&world.sync_queries().unwrap())
+        .unwrap();
+    assert!(actor.ground_contact().is_none());
+    assert!(
+        actor
+            .active_contacts()
+            .iter()
+            .any(|c| c.is_sensor && !c.can_push_character && !c.can_receive_impulses)
+    );
+}

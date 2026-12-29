@@ -256,29 +256,15 @@ impl<P: WorldPos3> RollbackParticipant<P> for SoftBodyController3d<P> {
     }
     fn encode_deterministic(&self, h: &mut CanonicalHasher) {
         self.frame.hash(&self.asset, &self.fingerprint, h);
-        if self.solver.manual_pins.iter().any(|&w| w != 0) {
-            for &word in &self.solver.manual_pins {
-                h.push_u32(word);
-            }
-        }
     }
     fn capture_state(&self, out: &mut Vec<u8>) {
         self.frame.capture(&self.asset, &self.fingerprint, out);
-        if self.solver.manual_pins.iter().any(|&w| w != 0) {
-            for word in &self.solver.manual_pins {
-                out.extend_from_slice(&word.to_le_bytes());
-            }
-            out.push(1);
-        }
     }
     fn validate_state(&self, bytes: &[u8]) -> Result {
-        self.stage_snapshot(bytes).map(|_| ())
+        self.stage_snapshot(bytes)
     }
     fn restore_state(&mut self, bytes: &[u8]) -> Result {
-        let mask = self.stage_snapshot(bytes)?;
-        for (i, word) in self.solver.manual_pins.iter_mut().enumerate() {
-            *word = mask.get(i).copied().map_or(0, u32::from_le_bytes);
-        }
+        self.stage_snapshot(bytes)?;
         core::mem::swap(&mut self.frame, self.staging.get_mut());
         self.solver.tear_events.clear();
         self.solver.manifold.clear();
@@ -293,34 +279,12 @@ impl<P: WorldPos3> SoftBodyController3d<P> {
         <Self as RollbackParticipant<P>>::capture_state(self, out);
     }
 
-    fn stage_snapshot<'a>(&self, bytes: &'a [u8]) -> Result<&'a [[u8; 4]]> {
-        let (base, mask) = if bytes.len() % 4 == 1 {
-            let size = self.solver.manual_pins.len() * 4 + 1;
-            require(bytes.len() >= size && bytes.last() == Some(&1))?;
-            let (base, tail) = bytes.split_at(bytes.len() - size);
-            let mask = tail.as_chunks::<4>().0;
-            require(mask.iter().any(|w| *w != [0; 4]))?;
-            (base, mask)
-        } else {
-            (bytes, &[][..])
-        };
+    fn stage_snapshot(&self, bytes: &[u8]) -> Result {
         let mut stage = self
             .staging
             .try_borrow_mut()
             .map_err(|_| baryx_3d::PhysicsError::InvalidParameter)?;
-        stage.decode_checked(&self.asset, &self.fingerprint, base)?;
-        for (k, word) in mask.iter().enumerate() {
-            let mut bits = u32::from_le_bytes(*word);
-            while bits != 0 {
-                let i = k * 32 + bits.trailing_zeros() as usize;
-                require(
-                    self.asset.weights.get(i) == Some(&0.)
-                        && matches!(stage.pins.get(i), Some(Pin::Fixed(_))),
-                )?;
-                bits &= bits - 1;
-            }
-        }
-        Ok(mask)
+        stage.decode_checked(&self.asset, &self.fingerprint, bytes)
     }
     pub(crate) fn view(&self) -> FrameView<'_, P> {
         FrameView {
@@ -1223,7 +1187,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             this.frame.wake();
             this.frame.validate()?;
             if this.asset.weights.get(i) == Some(&0.) {
-                this.solver.manual_pins[i / 32] |= 1 << (i % 32);
+                this.frame.manual_pins[i / 32] |= 1 << (i % 32);
             }
             Ok(())
         })
@@ -1252,7 +1216,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     fn pin(&mut self, i: usize, pin: Pin) -> Result {
         require(i < self.frame.active_particles)?;
         if self.asset.weights.get(i) == Some(&0.) {
-            self.solver.manual_pins[i / 32] &= !(1 << (i % 32));
+            self.frame.manual_pins[i / 32] &= !(1 << (i % 32));
         }
         self.frame.pins[i] = pin;
         self.frame.wake();

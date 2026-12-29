@@ -152,6 +152,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             |id| self.profiles.get(id.0 as usize).map(|entry| entry.digest),
             &mut temp,
         )?;
+        check(state.peer_id == self.state.peer_id)?;
         Ok((state, rotation, temp, count))
     }
     fn read_state(&mut self, bytes: &[u8]) -> Result {
@@ -233,14 +234,7 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
     let signature = input.take::<32>()?;
     check(digest_of(profile).is_some_and(|expected| expected == signature))?;
     let support = if matches!(ground, GroundState::OnGround | GroundState::OnSteepGround) {
-        let contact = CharacterContact::<Vec3, P>::read(&mut input, peer_id)?;
-        check(
-            !contact.is_sensor
-                && contact.normal.dot(cfg.up) > 1e-3
-                && contact.surface_normal.dot(cfg.up) > 1e-3
-                && cfg.in_support_band(contact.separation),
-        )?;
-        Some(contact)
+        Some(GroundSupport::read(&mut input, peer_id, cfg)?)
     } else {
         None
     };
@@ -260,8 +254,7 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
         }
         *slot = contact;
     }
-    let support_history = SupportHistory::read(&mut input, flags, support, &active_buf[..count])?;
-    if let Some(contact) = support {
+    if let Some(contact) = support.map(|s| s.contact) {
         if ground == GroundState::OnSteepGround {
             check(cfg.steep(contact.surface_normal))?;
         } else {
@@ -275,7 +268,7 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
         velocity,
         ground,
         support,
-        support_history,
+
         profile,
         departed,
         params,

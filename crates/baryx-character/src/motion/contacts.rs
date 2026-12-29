@@ -5,7 +5,7 @@ use super::{
 };
 use crate::state::{
     ActiveContacts, CharacterContact, CharacterContactListener, GroundState, Position, Result,
-    Runtime, SupportHistory, Tuning, Vector, cmp_active_priority, finite,
+    Runtime, Tuning, Vector, cmp_active_priority, finite,
 };
 use alloc::vec::Vec;
 use baryx_core::solver_sets::BodyType;
@@ -541,41 +541,26 @@ pub(crate) fn refresh_velocity<V: Vector, P: Position<V>>(
 ) -> Result {
     // A world query cannot refresh a peer. Its cached support may be an average.
     let mut next = *state;
-    let Some(primary) = next
-        .support
-        .as_mut()
-        .filter(|contact| contact.peer.is_none())
-    else {
+    let Some(primary) = next.support.as_mut().filter(|s| s.contact.peer.is_none()) else {
         return Ok(());
     };
-    // Always keep `primary`'s current contact position for rotating platforms;
-    // only borrow the un-averaged surface normal from `active` when peer
-    // averaging recorded the exact final primary sample in `Complete` history.
-    let sample = active
-        .entries
-        .iter_mut()
-        .find(|c| c.identity_key() == primary.identity_key());
-    let mut surface = *primary;
-    if matches!(next.support_history, SupportHistory::Complete { .. })
-        && let Some(sample) = sample.as_deref()
-    {
-        surface.surface_normal = sample.surface_normal;
-    }
+    let surface = primary.raw();
     if let Some(velocity) = velocity_at(surface)? {
         finite(velocity.finite())?;
-        primary.velocity = velocity.clean();
+        primary.contact.velocity = velocity.clean();
     } else {
         next.velocity = (state.velocity + state.carry()).clean();
         next.detach();
     }
     finite((next.velocity + next.carry()).finite())?;
-    if let Some(primary) = next.support {
-        if let Some(sample) = sample {
-            sample.velocity = primary.velocity;
-        }
-        if let SupportHistory::Complete { refreshed, .. } = &mut next.support_history {
-            *refreshed = true;
-        }
+    if let Some(primary) = next.support
+        && let Some(sample) = active.entries.iter_mut().find(|c| {
+            c.identity_key() == surface.identity_key()
+                && c.position.difference(surface.position) == V::ZERO
+                && c.surface_normal == surface.surface_normal
+        })
+    {
+        sample.velocity = primary.contact.velocity;
     }
     *state = next;
     Ok(())
@@ -590,7 +575,7 @@ pub(crate) fn refresh_contacts<V: Vector, P: Position<V>, S: Scene<V, P>>(
     listener: &mut impl CharacterContactListener<V, P>,
     scratch: &mut Scratch<V, P>,
 ) -> Result {
-    // Support history indexes the canonical contacts, so publish them together.
+    // Publish support and contacts only after the whole refresh succeeds.
     let mut next = *state;
     scratch.stage_contacts(|pending, scratch| {
         scratch.ignored_contacts.clear();

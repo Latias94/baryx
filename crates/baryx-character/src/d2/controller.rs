@@ -203,7 +203,7 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
     /// Drops through the current one-way support, ignoring it until leaving its contact band.
     /// Returns false if the character has no registered walkable one-way support.
     pub fn request_drop_through(&mut self) -> bool {
-        let Some(contact) = self.state.support.filter(|hit| {
+        let Some(contact) = self.state.support_contact().filter(|hit| {
             hit.peer.is_none()
                 && self.state.ground == GroundState::OnGround
                 && self.surfaces.get(hit.shape).is_some()
@@ -293,6 +293,7 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
             |id| self.profiles.get(id.0 as usize).map(|entry| entry.digest),
             &mut active_buf,
         )?;
+        check(state.peer_id == self.state.peer_id)?;
         Ok((
             state,
             rotation,
@@ -386,14 +387,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
     let signature = input.take::<32>()?;
     check(digest_of(profile).is_some_and(|expected| expected == signature))?;
     let support = if matches!(ground, GroundState::OnGround | GroundState::OnSteepGround) {
-        let contact = CharacterContact::<Vec2, P>::read(&mut input, peer_id)?;
-        check(
-            !contact.is_sensor
-                && contact.normal.dot(cfg.up) > 1e-3
-                && contact.surface_normal.dot(cfg.up) > 1e-3
-                && cfg.in_support_band(contact.separation),
-        )?;
-        Some(contact)
+        Some(GroundSupport::read(&mut input, peer_id, cfg)?)
     } else {
         None
     };
@@ -413,9 +407,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
         }
         *slot = contact;
     }
-    let support_history =
-        SupportHistory::read(&mut input, flags, support, &active_buf[..active_count])?;
-    if let Some(contact) = support {
+    if let Some(contact) = support.map(|s| s.contact) {
         if ground == GroundState::OnSteepGround {
             check(cfg.steep(contact.surface_normal))?;
         } else {
@@ -428,7 +420,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
         velocity,
         ground,
         support,
-        support_history,
+
         profile,
         departed,
         params,
@@ -437,7 +429,9 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
         crushed: flags & RUNTIME_FLAG_CRUSHED != 0,
     };
     let allowed = |shape| {
-        state.support.is_none_or(|contact| contact.shape != shape)
+        state
+            .support_contact()
+            .is_none_or(|contact| contact.shape != shape)
             && state.departed.is_none_or(|surface| surface.shape != shape)
             && has_surface(shape)
     };

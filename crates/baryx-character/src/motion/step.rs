@@ -39,7 +39,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
     active.clear();
 
     let previous_support = state.grounded_support();
-    let mut inherited = if let Some(contact) = previous_support {
+    let mut inherited = if let Some(contact) = state.grounded_surface() {
         let base_vel = scene
             .predicted_contact_velocity(contact, dt)?
             .unwrap_or(contact.velocity);
@@ -124,7 +124,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
 
     let initial = state;
     let grounded = state.ground == GroundState::OnGround;
-    let support = state.grounded_support();
+    let support = state.grounded_surface();
     let surface = support
         .or(previous_support)
         .filter(|c| c.peer.is_none())
@@ -192,6 +192,8 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         }
         None
     };
+    // Slope projection and travel use the aggregate walkable normal.
+    let support = state.grounded_support();
     let carry_velocity = if let Some(carry) = carrier.filter(|_| grounded) {
         carry.total_velocity
     } else if let Some((_, chord)) = virtual_support_carry {
@@ -404,13 +406,13 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
     if state.ground == GroundState::OnGround {
         let carried = if let Some(carry) = carrier
             && state
-                .support
+                .support_contact()
                 .is_some_and(|c| c.peer.is_none() && c.body == carry.surface.body)
         {
             carry.total_velocity
         } else if let Some((v_body, chord)) = virtual_support_carry
             && state
-                .support
+                .support_contact()
                 .is_some_and(|c| c.peer.is_none() && c.body == v_body)
         {
             chord
@@ -418,7 +420,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
             state.carry()
         };
         state.velocity = (state.velocity - carried).lateral(cfg.up);
-    } else if state.support.is_none()
+    } else if state.support_contact().is_none()
         && let Some(carry) = carrier
     {
         let proximity = cfg.margin() + (carry.phys_velocity * dt).length();

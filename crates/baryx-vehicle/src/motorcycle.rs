@@ -252,12 +252,7 @@ impl MotorcycleDesc3d {
         };
         lean.angle = atan2(-right.dot(vertical), up.dot(vertical));
         // Feed back the last solved resultant, including bank and lateral slip.
-        let mut resultant = Vec3::ZERO;
-        for (w, c) in frame.wheels[..2].iter().zip(&frame.corners) {
-            resultant += w.contact_normal * w.suspension_force
-                + c.right * w.lateral_force
-                + c.forward * w.longitudinal_force;
-        }
+        let resultant = lean.resultant;
         if resultant.dot(vertical) > 0. {
             let horizontal = vertical.cross(forward).normalize_or_zero();
             let measured = atan2(resultant.dot(horizontal), resultant.dot(vertical));
@@ -269,6 +264,7 @@ impl MotorcycleDesc3d {
         }
         let filtered =
             lean.filtered + (lean.target - lean.filtered) * (dt / (dt + self.lean_response_time));
+        lean.command = filtered;
         lean.active = false;
         lean.torque = 0.0;
         // As the rider leans in, unwind the transient opposite lock. Limit
@@ -295,16 +291,28 @@ impl MotorcycleDesc3d {
                 && frame.wheels[0].steer_angle.is_finite(),
         )?;
 
-        frame.setup.roll_axis = forward;
-        frame.setup.lean_limit =
-            if g > 1e-10 && abs_f32(lean.angle) < self.crash_angle && up.dot(vertical) > 0. {
-                self.max_lean_torque
-            } else {
-                0.
-            };
-        frame.setup.lean_spring = self.lean_stiffness * (lean.angle - filtered);
-        frame.setup.lean_damping = self.lean_damping;
-        finite(frame.setup.lean_spring.is_finite() && frame.setup.lean_damping.is_finite())
+        self.setup_balance(&mut frame.setup, *lean, pose.q, gravity)
+    }
+
+    pub(crate) fn setup_balance(
+        &self,
+        setup: &mut crate::state::Setup,
+        lean: Lean,
+        rotation: baryx_3d::Quat,
+        gravity: Vec3,
+    ) -> Result {
+        setup.roll_axis = rotation.rotate(Vec3::Z);
+        setup.lean_limit = if gravity.length() > 1e-10
+            && abs_f32(lean.angle) < self.crash_angle
+            && rotation.rotate(Vec3::Y).dot(-gravity) > 0.
+        {
+            self.max_lean_torque
+        } else {
+            0.
+        };
+        setup.lean_spring = self.lean_stiffness * (lean.angle - lean.command);
+        setup.lean_damping = self.lean_damping;
+        finite(setup.lean_spring.is_finite() && setup.lean_damping.is_finite())
     }
     pub(crate) fn filter<P>(&self, frame: &mut Frame<P>, dt: f32, supported: bool) {
         if let Controls::Motorcycle(_, ref mut lean) = frame.controls {
@@ -340,6 +348,8 @@ impl MotorcycleInput3d {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct Lean {
+    pub command: f32,
+    pub resultant: Vec3,
     pub angle: f32,
     pub target: f32,
     pub filtered: f32,
@@ -377,8 +387,7 @@ controller_api!(
     MotorcycleDesc3d,
     MotorcycleInput3d,
     MotorcycleState3d,
-    Motorcycle,
-    2
+    Motorcycle
 );
 
 impl<P: WorldPos3 + 'static> MotorcycleController3d<P> {

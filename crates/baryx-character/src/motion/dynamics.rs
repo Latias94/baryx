@@ -154,7 +154,7 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
 
     // Determine whether we will emit a separate downward gravitational support weight impulse (P0-8).
     let weight_push = if state.ground == GroundState::OnGround
-        && let Some(support) = state.support
+        && let Some(support) = state.support_contact()
         && support.peer.is_none()
         && support.can_receive_impulses
         && gravity_len > 0.
@@ -218,7 +218,7 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
             // The rider follows a chord, not the instantaneous velocity of the foot.
             let other = if state.ground == GroundState::OnGround
                 && state
-                    .support
+                    .support_contact()
                     .is_some_and(|s| s.peer.is_none() && s.body == contact.body)
             {
                 state.carry()

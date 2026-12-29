@@ -608,21 +608,41 @@ fn se3_rotated_heading_and_offset_origin_invariance() {
     }
 }
 
-// Read the v1 corner's warm flag directly. A converged solve can mask a stale
-// seed. Locate each corner by its contiguous stiffness and damping words.
-fn warm_flags(w: &World3d, c: &VehicleController3d) -> Vec<f32> {
+fn warm_flags(w: &World3d, c: &VehicleController3d) -> Vec<u32> {
     let mut registry = CustomConstraintRegistry3d::new();
     c.register_codec(&mut registry).unwrap();
     let mut bytes = Vec::new();
     w.encode_binary_state_with_registry(&mut bytes, &registry)
         .unwrap();
-    let rates = [32000_f32, 3400., 4200.].map(f32::to_le_bytes);
-    bytes
-        .windows(9 * 4)
-        .filter(|part| part.starts_with(rates.as_flattened()))
-        // Model records precede the four runtime corners in the vehicle payload.
-        .skip(c.descriptor().wheels.len())
-        .map(|part| f32::from_le_bytes(part[32..36].try_into().unwrap()))
+    // A converged solve can mask a stale seed. Read the histories preceding the first wheel.
+    let wheel = c.wheel_state(w, 0).unwrap();
+    let body = wheel.contact_body.unwrap();
+    let shape = wheel.shape_id.unwrap();
+    let witness = [
+        body.index,
+        body.generation,
+        shape.index,
+        shape.generation,
+        wheel.subshape_id,
+        wheel.material_id,
+        wheel.effect_id,
+        wheel.was_grounded as u32
+            | (wheel.was_bottomed as u32) << 1
+            | (wheel.was_slipping as u32) << 2,
+        wheel.friction.to_bits(),
+        wheel.grip[0].to_bits(),
+        wheel.grip[1].to_bits(),
+    ]
+    .map(u32::to_le_bytes);
+    let end = bytes
+        .windows(witness.as_flattened().len())
+        .position(|b| b == witness.as_flattened())
+        .unwrap();
+    bytes[end - 20 * c.descriptor().wheels.len()..end]
+        .as_chunks::<20>()
+        .0
+        .iter()
+        .map(|part| u32::from_le_bytes(part[8..12].try_into().unwrap()))
         .collect()
 }
 #[test]
@@ -656,13 +676,13 @@ fn auto_upshift_no_rpm_flare_and_direct_teleport_clears_warm_start() {
         "{before:?} -> {open:?} -> {after:?}"
     );
     c.prepare_step(&mut w, DT, gas).unwrap();
-    assert_eq!(warm_flags(&w, &c), [1.; 4]);
+    assert_eq!(warm_flags(&w, &c), [1; 4]);
     w.step(DT).unwrap();
     let id = c.chassis();
     let p = w.body_transform(id).unwrap();
     w.set_body_transform(id, p.p + Vec3::X * 8., p.q).unwrap();
     c.prepare_step(&mut w, DT, gas).unwrap();
-    assert_eq!(warm_flags(&w, &c), [0.; 4]);
+    assert_eq!(warm_flags(&w, &c), [0; 4]);
 }
 
 fn stopping_distance(dt: f32, pacejka: bool) -> f32 {

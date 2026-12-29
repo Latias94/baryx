@@ -106,6 +106,7 @@ pub(crate) struct Frame<P> {
     pub x: Vec<Vec3>,
     pub velocity: Vec<Vec3>,
     pub pins: Vec<Pin>,
+    pub manual_pins: Vec<u32>,
     pub torn_edges: Vec<u32>,
     pub torn_bends: Vec<u32>,
     pub torn_faces: Vec<u32>,
@@ -227,6 +228,7 @@ impl<P: WorldPos3> Frame<P> {
             x,
             velocity,
             pins,
+            manual_pins,
             torn_edges,
             torn_bends,
             torn_faces,
@@ -415,6 +417,7 @@ impl<P: WorldPos3> Frame<P> {
             x,
             velocity: vec![Vec3::ZERO; max_n],
             pins,
+            manual_pins: vec![0; base_n.div_ceil(32)],
             torn_edges: vec![0; base_edges.div_ceil(32)],
             torn_bends: vec![0; a.bends.len().div_ceil(32)],
             torn_faces: vec![0; a.faces.len().div_ceil(32)],
@@ -490,6 +493,7 @@ impl<P: WorldPos3> Frame<P> {
     /// Resets dynamic topology, tears, plasticity, and optional sparse sections to defaults
     /// before decoding active sections from a Tier-1 snapshot.
     pub fn reset_optional_sections(&mut self, a: &SoftBodyAsset3d) {
+        self.manual_pins.fill(0);
         self.torn_edges.fill(0);
         self.torn_bends.fill(0);
         self.torn_faces.fill(0);

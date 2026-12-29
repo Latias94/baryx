@@ -33,7 +33,6 @@ use baryx_foundation::{
 const AUTO_RECENTER_THRESHOLD_SQ: f32 = 64.0; // 8.0 metres
 
 pub(crate) struct Solver<P: WorldPos3> {
-    pub(crate) manual_pins: Vec<u32>,
     pub(crate) tear_events: Vec<SoftBodyTearEvent>,
     emitted_edges: Vec<u32>,
     lra_queue: Vec<usize>,
@@ -65,8 +64,8 @@ pub(crate) struct Solver<P: WorldPos3> {
 }
 
 impl<P: WorldPos3> Solver<P> {
-    fn follows_skeleton(&self, a: &SoftBodyAsset3d, i: usize) -> bool {
-        a.weights.get(i) == Some(&0.) && self.manual_pins[i / 32] & (1 << (i % 32)) == 0
+    fn follows_skeleton(f: &Frame<P>, a: &SoftBodyAsset3d, i: usize) -> bool {
+        a.weights.get(i) == Some(&0.) && f.manual_pins[i / 32] & (1 << (i % 32)) == 0
     }
 
     pub fn new(a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
@@ -111,7 +110,6 @@ impl<P: WorldPos3> Solver<P> {
             VertexSplitScratch::new(0, 0)
         };
         Ok(Self {
-            manual_pins: vec![0; base_n.div_ceil(32)],
             tear_events: Vec::with_capacity(a.distances.len() + extra_edges),
             emitted_edges: vec![
                 0;
@@ -207,7 +205,7 @@ impl<P: WorldPos3> Solver<P> {
             for i in 0..active_n {
                 let target = f.anim_target_local(a, i);
                 f.x[i] = match f.pins[i] {
-                    Pin::Fixed(p) if !f.skeleton_bound || !self.follows_skeleton(a, i) => p,
+                    Pin::Fixed(p) if !f.skeleton_bound || !Self::follows_skeleton(f, a, i) => p,
                     Pin::Fixed(_) => {
                         f.pins[i] = Pin::Fixed(target);
                         target
@@ -366,7 +364,8 @@ impl<P: WorldPos3> Solver<P> {
             if !f.rod_rotations.is_empty() {
                 self.prev_rod_rot.copy_from_slice(&f.rod_rotations);
             }
-            self.coupling.advance_substep(step, eff_substeps, h);
+            self.coupling
+                .advance_substep(world, step, eff_substeps, h)?;
 
             let sub_alpha = step as f32 / eff_substeps as f32;
             let anim_alpha = if f.anim_targets_has_prev {
@@ -392,7 +391,7 @@ impl<P: WorldPos3> Solver<P> {
             //    ideal-gas pressure, and 3D hair clumping grid.
             for i in 0..active_n {
                 if let Pin::Fixed(p) = f.pins[i] {
-                    let anchor = if f.skeleton_bound && self.follows_skeleton(a, i) {
+                    let anchor = if f.skeleton_bound && Self::follows_skeleton(f, a, i) {
                         f.anim_targets_prev[i]
                             .lerp(f.anim_targets_curr[i], anim_alpha)
                             .flush_subnormal()
@@ -943,7 +942,7 @@ impl<P: WorldPos3> Solver<P> {
         self.tear_events
             .sort_unstable_by_key(|event| event.edge_index);
 
-        // Tick-end: release cloned shape refs before world writes, then flush impulses.
+        // Release cloned shape refs before flushing deferred rigid and sleeping tree loads.
         self.coupling.release_shape_refs();
         self.coupling.flush_impulses(world)?;
 

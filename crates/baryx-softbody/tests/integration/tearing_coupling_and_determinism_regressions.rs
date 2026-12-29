@@ -1797,7 +1797,7 @@ fn oriented_convex_face_sweeps_distinguish_tip_hits_from_near_misses() {
             assert_eq!(!cloth.manifold().is_empty(), hit, "{shape:?}");
             if hit {
                 assert!(
-                    end.z < start.z && velocity.z < 40.,
+                    end == start && velocity.z < 40.,
                     "{shape:?} {end:?} {velocity:?}"
                 );
                 assert!(cloth.particle_velocities().iter().any(|v| v.z > 0.));

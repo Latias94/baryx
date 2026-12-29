@@ -129,11 +129,12 @@ fn prepared_deep_compression_binary_snapshot_and_reconciliation() {
     reg.register(VehicleCodec3d::<Vec3>::default()).unwrap();
     b.decode_binary_state_with_registry(&bytes, &reg).unwrap();
     let id = b.constraint_handle(car.constraint_id().raw()).unwrap();
-    let peer = VehicleController3d::rebind(&b, id, Default::default()).unwrap();
+    let mut peer = VehicleController3d::rebind(&b, id, Default::default()).unwrap();
     let mut again = Vec::new();
     b.encode_binary_state_with_registry(&mut again, &reg)
         .unwrap();
     assert_eq!(bytes, again);
+    peer.prepare_step(&mut b, DT, Default::default()).unwrap();
     b.step(DT).unwrap();
     for _ in 0..2 {
         w.restore_snapshot(&snap).unwrap();
@@ -995,8 +996,10 @@ fn prepared_link_witness_survives_f64_binary_import() {
             .unwrap();
         assert_eq!(bytes, roundtrip);
         let peer_id = peer.constraint_handle(c.constraint_id().raw()).unwrap();
-        let peer_car = VehicleController3d::rebind(&peer, peer_id, Default::default()).unwrap();
-        peer_car.restore_prepared_supports(&mut peer).unwrap();
+        let mut peer_car = VehicleController3d::rebind(&peer, peer_id, Default::default()).unwrap();
+        peer_car
+            .prepare_step(&mut peer, DT, Default::default())
+            .unwrap();
         w.step(DT).unwrap();
         peer.step(DT).unwrap();
         assert!(w.articulation_link_velocity(link).unwrap().linear.y < 0.);

@@ -28,6 +28,7 @@ const SEC_PLASTICITY: u32 = 1 << 6;
 const SEC_VERTEX_SPLIT: u32 = 1 << 7;
 const SEC_ANIM_TARGETS: u32 = 1 << 8;
 const SEC_FRAME_META: u32 = 1 << 9;
+const SEC_MANUAL_PINS: u32 = 1 << 10;
 const ALL_SECTIONS: u32 = SEC_TEARS
     | SEC_LOCAL_SPACE
     | SEC_RODS
@@ -37,7 +38,8 @@ const ALL_SECTIONS: u32 = SEC_TEARS
     | SEC_PLASTICITY
     | SEC_VERTEX_SPLIT
     | SEC_ANIM_TARGETS
-    | SEC_FRAME_META;
+    | SEC_FRAME_META
+    | SEC_MANUAL_PINS;
 
 const LOCAL_SPACE_WORDS: usize = 33;
 const LOD_WORDS: usize = 4;

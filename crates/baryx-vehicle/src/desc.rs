@@ -92,10 +92,11 @@ impl SpringSettings {
                 sprung_mass,
             } => {
                 positive(&[frequency_hz, damping_ratio, sprung_mass])?;
-                let omega = core::f32::consts::TAU * frequency_hz;
-                let damper = 2.0 * damping_ratio * omega * sprung_mass;
+                let omega = core::f64::consts::TAU * f64::from(frequency_hz);
+                let m = f64::from(sprung_mass);
+                let damper = (2.0 * f64::from(damping_ratio) * omega * m) as f32;
                 SpringRates {
-                    stiffness: sprung_mass * omega * omega,
+                    stiffness: (m * omega * omega) as f32,
                     bump: damper,
                     rebound: damper,
                 }
@@ -1152,4 +1153,17 @@ fn axle(mask: &mut u32, left: usize, right: usize, count: usize) -> Result {
     require(*mask & pair == 0)?;
     *mask |= pair;
     Ok(())
+}
+
+#[test]
+fn finite_frequency_damping_survives_large_intermediate_products() {
+    let rates = SpringSettings::Frequency {
+        frequency_hz: 10.,
+        damping_ratio: 1e37,
+        sprung_mass: 0.01,
+    }
+    .rates()
+    .unwrap();
+    assert!(rates.bump > 1e37 && rates.bump < 1.3e37);
+    assert_eq!(rates.bump, rates.rebound);
 }

@@ -1,6 +1,5 @@
-use crate::mobility::{LinkPair, LinkSupport, Mobility, validate_coupled, validate_response};
-use alloc::vec::Vec;
-use baryx_3d::{ShapeId, SymMat3};
+use crate::mobility::{LinkSupport, Mobility};
+use baryx_3d::ShapeId;
 use core::marker::PhantomData;
 
 use baryx_3d::{BodyId, BodyPose3d, DVec3, PhysicsError, Quat, Vec3, WorldPos3};
@@ -121,89 +120,59 @@ pub(crate) enum Controls {
 
 // Shared bound for probe overtravel, reconciliation and detached state.
 pub(crate) const MAX_COMPRESSION: f32 = 1.0e6;
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(crate) struct Setup {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DriveState {
     pub dt: f32,
-    pub push_limit: f32,
     pub drive_active: f32,
     pub shaft_left: f32,
     pub shaft_right: f32,
-    pub cone_error: f32,
-    pub lean_spring: f32,
-    pub lean_damping: f32,
-    pub lean_limit: f32,
     pub clutch: f32,
     pub previous_rpm: f32,
     pub belt_left: f32,
     pub belt_right: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct WheelHistory {
+    pub brake: f32,
+    pub brake_used: f32,
+    pub warm: bool,
+    // Unclamped probe travel includes overrun into the stop.
+    pub travel: f32,
+    pub initial_spin: f32,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Setup {
+    pub ready: bool,
+    pub push_limit: f32,
+    pub cone_error: f32,
+    pub lean_spring: f32,
+    pub lean_damping: f32,
+    pub lean_limit: f32,
     pub roll_axis: Vec3,
     pub cone_axis: Vec3,
     pub gravity_delta: Vec3,
     pub chassis: Mobility,
 }
-impl Setup {
-    fn words(self) -> [u32; 31] {
-        [
-            self.dt,
-            self.push_limit,
-            self.drive_active,
-            self.shaft_left,
-            self.shaft_right,
-            self.cone_error,
-            self.lean_spring,
-            self.lean_damping,
-            self.lean_limit,
-            self.clutch,
-            self.previous_rpm,
-            self.belt_left,
-            self.belt_right,
-            self.roll_axis.x,
-            self.roll_axis.y,
-            self.roll_axis.z,
-            self.cone_axis.x,
-            self.cone_axis.y,
-            self.cone_axis.z,
-            self.gravity_delta.x,
-            self.gravity_delta.y,
-            self.gravity_delta.z,
-            self.chassis.linear.x,
-            self.chassis.linear.y,
-            self.chassis.linear.z,
-            self.chassis.angular.xx,
-            self.chassis.angular.yy,
-            self.chassis.angular.zz,
-            self.chassis.angular.xy,
-            self.chassis.angular.xz,
-            self.chassis.angular.yz,
-        ]
-        .map(bits)
-    }
-    fn read<I: Iterator<Item = u32>>(reader: &mut Reader<I>) -> Result<Self> {
-        Ok(Self {
-            dt: reader.scalar()?,
-            push_limit: reader.scalar()?,
-            drive_active: reader.scalar()?,
-            shaft_left: reader.scalar()?,
-            shaft_right: reader.scalar()?,
-            cone_error: reader.scalar()?,
-            lean_spring: reader.scalar()?,
-            lean_damping: reader.scalar()?,
-            lean_limit: reader.scalar()?,
-            clutch: reader.scalar()?,
-            previous_rpm: reader.scalar()?,
-            belt_left: reader.scalar()?,
-            belt_right: reader.scalar()?,
-            roll_axis: reader.vector()?,
-            cone_axis: reader.vector()?,
-            gravity_delta: reader.vector()?,
-            chassis: reader.mobility()?,
-        })
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum SupportKind {
+    #[default]
+    StaticOrKinematic,
+    DynamicDeck {
+        wake: bool,
+    },
+    ArticulationLink,
+}
+impl SupportKind {
+    pub fn requests_wake(self) -> bool {
+        matches!(self, Self::DynamicDeck { wake: true })
     }
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct Corner {
-    // A wake request, independent of the stored mobility of a passive deck.
-    pub dynamic: f32,
+    pub support: SupportKind,
     pub alignment: f32,
     pub compression: f32,
     pub load: f32,
@@ -211,11 +180,10 @@ pub(crate) struct Corner {
     pub bump: f32,
     pub rebound: f32,
     pub stop: f32,
-    pub brake: f32,
-    pub brake_used: f32,
+
     pub reference_speed: f32,
     pub blend: f32,
-    pub warm: f32,
+
     pub arm: Vec3,
     pub ground_arm: Vec3,
     pub prescribed: Vec3,
@@ -223,73 +191,7 @@ pub(crate) struct Corner {
     pub right: Vec3,
     pub ground: Mobility,
 }
-impl Corner {
-    fn words(self) -> [u32; 37] {
-        [
-            self.dynamic,
-            self.alignment,
-            self.compression,
-            self.load,
-            self.stiffness,
-            self.bump,
-            self.rebound,
-            self.stop,
-            self.brake,
-            self.brake_used,
-            self.reference_speed,
-            self.blend,
-            self.warm,
-            self.arm.x,
-            self.arm.y,
-            self.arm.z,
-            self.ground_arm.x,
-            self.ground_arm.y,
-            self.ground_arm.z,
-            self.prescribed.x,
-            self.prescribed.y,
-            self.prescribed.z,
-            self.forward.x,
-            self.forward.y,
-            self.forward.z,
-            self.right.x,
-            self.right.y,
-            self.right.z,
-            self.ground.linear.x,
-            self.ground.linear.y,
-            self.ground.linear.z,
-            self.ground.angular.xx,
-            self.ground.angular.yy,
-            self.ground.angular.zz,
-            self.ground.angular.xy,
-            self.ground.angular.xz,
-            self.ground.angular.yz,
-        ]
-        .map(bits)
-    }
-    fn read<I: Iterator<Item = u32>>(reader: &mut Reader<I>) -> Result<Self> {
-        Ok(Self {
-            dynamic: reader.scalar()?,
-            alignment: reader.scalar()?,
-            compression: reader.scalar()?,
-            load: reader.scalar()?,
-            stiffness: reader.scalar()?,
-            bump: reader.scalar()?,
-            rebound: reader.scalar()?,
-            stop: reader.scalar()?,
-            brake: reader.scalar()?,
-            brake_used: reader.scalar()?,
-            reference_speed: reader.scalar()?,
-            blend: reader.scalar()?,
-            warm: reader.scalar()?,
-            arm: reader.vector()?,
-            ground_arm: reader.vector()?,
-            prescribed: reader.vector()?,
-            forward: reader.vector()?,
-            right: reader.vector()?,
-            ground: reader.mobility()?,
-        })
-    }
-}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct CornerExt {
     pub rubble_attenuation: f32,
@@ -300,59 +202,24 @@ pub(crate) struct CornerExt {
     pub custom_aligning_torque: f32,
 }
 
-impl CornerExt {
-    fn words(self, aligning_torque: f32) -> [u32; EXT_WHEEL_WORDS] {
-        [
-            self.rubble_attenuation,
-            self.custom_tire_active,
-            self.custom_long_impulse,
-            self.custom_lat_impulse,
-            self.custom_ref_suspension_impulse,
-            self.custom_aligning_torque,
-            aligning_torque,
-        ]
-        .map(bits)
-    }
-
-    fn read<I: Iterator<Item = u32>>(reader: &mut Reader<I>) -> Result<(Self, f32)> {
-        let mut canonical = || -> Result<(u32, f32)> {
-            let raw = reader.word()?;
-            let val = f32::from_bits(raw);
-            finite(val.is_finite())?;
-            require(raw == bits(val))?;
-            Ok((raw, val))
-        };
-        let (_, rubble_attenuation) = canonical()?;
-        let (_, custom_tire_active) = canonical()?;
-        let (long_bits, custom_long_impulse) = canonical()?;
-        let (lat_bits, custom_lat_impulse) = canonical()?;
-        let (ref_bits, custom_ref_suspension_impulse) = canonical()?;
-        let (custom_mz_bits, custom_aligning_torque) = canonical()?;
-        let (_, aligning_torque) = canonical()?;
-        let ext = Self {
-            rubble_attenuation,
-            custom_tire_active,
-            custom_long_impulse,
-            custom_lat_impulse,
-            custom_ref_suspension_impulse,
-            custom_aligning_torque,
-        };
-        require(
-            (0.0..=1.0).contains(&ext.rubble_attenuation)
-                && (ext.custom_tire_active == 0.0 || ext.custom_tire_active == 1.0)
-                && ext.custom_long_impulse >= 0.0
-                && ext.custom_lat_impulse >= 0.0
-                && ext.custom_ref_suspension_impulse >= 0.0
-                && (ext.custom_tire_active == 1.0
-                    || (long_bits == 0 && lat_bits == 0 && ref_bits == 0 && custom_mz_bits == 0)),
-        )?;
-        Ok((ext, aligning_torque))
-    }
+/// Only persistent data crosses controller and binary checkpoint boundaries.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Checkpoint<P> {
+    pub drive: DriveState,
+    pub history: [WheelHistory; MAX_WHEELS],
+    pub excluded: [Option<BodyId>; 4],
+    pub controls: Controls,
+    pub wheels: [WheelState3d<P>; MAX_WHEELS],
+    pub drivetrain: DrivetrainState,
+    pub shift_time: f32,
+    pub prepared_tick: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Frame<P> {
     pub setup: Setup,
+    pub drive: DriveState,
+    pub history: [WheelHistory; MAX_WHEELS],
     pub corners: [Corner; MAX_WHEELS],
     pub ext_corners: [CornerExt; MAX_WHEELS],
     pub links: [Option<LinkSupport>; MAX_WHEELS],
@@ -365,9 +232,36 @@ pub(crate) struct Frame<P> {
 }
 
 impl<P: WorldPos3> Frame<P> {
+    pub fn checkpoint(&self) -> Checkpoint<P> {
+        Checkpoint {
+            drive: self.drive,
+            history: self.history,
+            excluded: self.excluded,
+            controls: self.controls,
+            wheels: self.wheels,
+            drivetrain: self.drivetrain,
+            shift_time: self.shift_time,
+            prepared_tick: self.prepared_tick,
+        }
+    }
+    pub fn from_checkpoint(c: &Checkpoint<P>) -> Self {
+        Self {
+            drive: c.drive,
+            history: c.history,
+            excluded: c.excluded,
+            controls: c.controls,
+            wheels: c.wheels,
+            drivetrain: c.drivetrain,
+            shift_time: c.shift_time,
+            prepared_tick: c.prepared_tick,
+            ..Self::new(c.drivetrain.engine_rpm)
+        }
+    }
     pub fn new(idle_rpm: f32) -> Self {
         Self {
             setup: Default::default(),
+            drive: Default::default(),
+            history: [WheelHistory::default(); MAX_WHEELS],
             corners: [Corner::default(); MAX_WHEELS],
             ext_corners: [CornerExt::default(); MAX_WHEELS],
             links: [None; MAX_WHEELS],
@@ -383,8 +277,6 @@ impl<P: WorldPos3> Frame<P> {
         }
     }
 }
-
-const EXT_WHEEL_WORDS: usize = 7;
 
 /// Versioned vehicle state codec used by the custom-constraint BARYXWLD payload.
 pub(crate) struct FrameCodec<P> {
@@ -410,7 +302,7 @@ impl<P: WorldPos3> FrameCodec<P> {
         }
     }
     // Hash and write the exact same word stream without a temporary byte buffer.
-    pub(crate) fn visit(&self, frame: &Frame<P>, pairs: &[LinkPair], mut emit: impl FnMut(u32)) {
+    pub(crate) fn visit(&self, frame: &Frame<P>, mut emit: impl FnMut(u32)) {
         for word in self.config.as_chunks::<4>().0 {
             emit(u32::from_le_bytes(*word));
         }
@@ -452,17 +344,44 @@ impl<P: WorldPos3> FrameCodec<P> {
                     bits(lean.target),
                     bits(lean.filtered),
                     bits(lean.torque),
+                    bits(lean.command),
+                    bits(lean.resultant.x),
+                    bits(lean.resultant.y),
+                    bits(lean.resultant.z),
                     u32::from(lean.active),
                 ],
             ),
         }
-        push_words(&mut emit, frame.setup.words());
+        let d = frame.drive;
+        push_words(
+            &mut emit,
+            [
+                d.dt,
+                d.drive_active,
+                d.shaft_left,
+                d.shaft_right,
+                d.clutch,
+                d.previous_rpm,
+                d.belt_left,
+                d.belt_right,
+            ]
+            .map(bits),
+        );
         for id in frame.excluded {
             let id = id.unwrap_or(BodyId::NULL);
             push_words(&mut emit, [id.index, id.generation]);
         }
-        for c in frame.corners.iter().take(self.wheel_count) {
-            push_words(&mut emit, c.words());
+        for h in &frame.history[..self.wheel_count] {
+            push_words(
+                &mut emit,
+                [
+                    bits(h.brake),
+                    bits(h.brake_used),
+                    u32::from(h.warm),
+                    bits(h.travel),
+                    bits(h.initial_spin),
+                ],
+            );
         }
         for wheel in frame.wheels.iter().take(self.wheel_count) {
             let shape = wheel.shape_id.unwrap_or(ShapeId::NULL);
@@ -517,40 +436,13 @@ impl<P: WorldPos3> FrameCodec<P> {
                     bits(q.y),
                     bits(q.z),
                     bits(q.w),
+                    bits(wheel.aligning_torque),
                 ],
             );
         }
-        for (ext, wheel) in frame
-            .ext_corners
-            .iter()
-            .take(self.wheel_count)
-            .zip(&frame.wheels)
-        {
-            push_words(&mut emit, ext.words(wheel.aligning_torque));
-        }
-        let links = &frame.links[..self.wheel_count];
-        if links.iter().any(Option::is_some) {
-            let mask = links
-                .iter()
-                .enumerate()
-                .fold(0, |mask, (i, link)| mask | (u32::from(link.is_some()) << i));
-            emit(mask);
-            for link in links.iter().flatten() {
-                for row in link.inverse {
-                    push_words(&mut emit, row.map(bits));
-                }
-            }
-            for pair in pairs {
-                let [i, j] = pair.wheels;
-                emit((i * MAX_WHEELS + j) as u32);
-                for row in pair.cross {
-                    push_words(&mut emit, row.map(bits));
-                }
-            }
-        }
     }
 
-    pub(crate) fn decode(&self, bytes: &[u8]) -> Result<(Frame<P>, Vec<LinkPair>)> {
+    pub(crate) fn decode(&self, bytes: &[u8]) -> Result<Frame<P>> {
         require(
             bytes.len() >= 32 && bytes[..32] == self.config && (bytes.len() - 32).is_multiple_of(4),
         )?;
@@ -592,6 +484,8 @@ impl<P: WorldPos3> FrameCodec<P> {
                     target: reader.scalar()?,
                     filtered: reader.scalar()?,
                     torque: reader.scalar()?,
+                    command: reader.scalar()?,
+                    resultant: Vec3::new(reader.scalar()?, reader.scalar()?, reader.scalar()?),
                     active: match reader.word()? {
                         0 => false,
                         1 => true,
@@ -602,102 +496,56 @@ impl<P: WorldPos3> FrameCodec<P> {
             }
         };
         frame.prepared_tick = prepared_tick;
-        frame.setup = Setup::read(&mut reader)?;
-        let setup = frame.setup;
-        let unit = |axis: Vec3| (axis.length_squared() - 1.).abs() <= 1e-5;
+        frame.drive = DriveState {
+            dt: reader.scalar()?,
+            drive_active: reader.scalar()?,
+            shaft_left: reader.scalar()?,
+            shaft_right: reader.scalar()?,
+            clutch: reader.scalar()?,
+            previous_rpm: reader.scalar()?,
+            belt_left: reader.scalar()?,
+            belt_right: reader.scalar()?,
+        };
+        let d = frame.drive;
         require(
-            (setup.previous_rpm == 0.
-                || (self.idle_rpm..=self.redline_rpm).contains(&setup.previous_rpm))
-                && (setup.roll_axis == Vec3::ZERO || unit(setup.roll_axis))
-                && (setup.cone_axis == Vec3::ZERO || unit(setup.cone_axis)),
-        )?;
-        require(
-            (if prepared_tick.is_some() {
-                (1e-8..=1e3).contains(&setup.dt)
-            } else {
-                setup.dt == 0.
-            }) && (0.0..=1.).contains(&setup.clutch)
-                && setup.push_limit >= 0.
-                && (setup.drive_active == 0. || setup.drive_active == 1.)
-                && setup.lean_limit >= 0.
-                && setup.lean_damping >= 0.
-                && setup.cone_error >= 0.
-                && (-1.0..=1.).contains(&setup.shaft_left)
-                && (-1.0..=1.).contains(&setup.shaft_right),
+            (d.previous_rpm == 0. || (self.idle_rpm..=self.redline_rpm).contains(&d.previous_rpm))
+                && (if prepared_tick.is_some() {
+                    (1e-8..=1e3).contains(&d.dt)
+                } else {
+                    d.dt == 0.
+                })
+                && (0.0..=1.).contains(&d.clutch)
+                && (d.drive_active == 0. || d.drive_active == 1.)
+                && (-1.0..=1.).contains(&d.shaft_left)
+                && (-1.0..=1.).contains(&d.shaft_right),
         )?;
         for item in &mut frame.excluded {
             let id = BodyId::from_raw(reader.word()?, reader.word()?);
             require(!id.is_null() || id.index == 0)?;
             *item = (!id.is_null()).then_some(id);
         }
-        for c in &mut frame.corners[..self.wheel_count] {
-            *c = Corner::read(&mut reader)?;
-            require(
-                c.brake >= 0.
-                    && c.brake_used.abs() <= c.brake
-                    && c.alignment >= 0.
-                    && c.stiffness >= 0.
-                    && c.bump >= 0.
-                    && c.rebound >= 0.
-                    && (0.0..=1.).contains(&c.blend)
-                    && (c.warm == 0. || c.warm == 1.)
-                    && (c.dynamic == 0. || c.dynamic == 1.),
-            )?;
+        for h in &mut frame.history[..self.wheel_count] {
+            h.brake = reader.scalar()?;
+            h.brake_used = reader.scalar()?;
+            h.warm = match reader.word()? {
+                0 => false,
+                1 => true,
+                _ => return Err(PhysicsError::InvalidParameter),
+            };
+            h.travel = reader.scalar()?;
+            h.initial_spin = reader.scalar()?;
+            require(h.brake >= 0. && h.brake_used.abs() <= h.brake)?;
         }
-        for (wheel, c) in frame.wheels[..self.wheel_count]
+        for (wheel, h) in frame.wheels[..self.wheel_count]
             .iter_mut()
-            .zip(&frame.corners)
+            .zip(&frame.history)
         {
             *wheel = reader.wheel()?;
-            require(
-                !wheel.grounded
-                    || (c.alignment >= 0.5
-                        && c.reference_speed > 0.
-                        && unit(c.forward)
-                        && unit(c.right)),
-            )?;
+            wheel.aligning_torque = reader.scalar()?;
+            require(wheel.grounded || (!h.warm && h.travel == 0.))?;
         }
-        for (ext, wheel) in frame.ext_corners[..self.wheel_count]
-            .iter_mut()
-            .zip(&mut frame.wheels[..self.wheel_count])
-        {
-            let (e, torque) = CornerExt::read(&mut reader)?;
-            *ext = e;
-            wheel.aligning_torque = torque;
-        }
-        let mut pairs = Vec::new();
-        if let Some(mask) = reader.0.next() {
-            require(mask != 0 && u64::from(mask) < (1u64 << self.wheel_count))?;
-            for i in 0..self.wheel_count {
-                if mask & (1 << i) == 0 {
-                    continue;
-                }
-                require(frame.wheels[i].grounded && frame.corners[i].dynamic == 0.)?;
-                let inverse = reader.response()?;
-                validate_response(&inverse)?;
-                frame.links[i] = Some(LinkSupport { id: None, inverse });
-            }
-            let mut previous = 0;
-            while let Some(key) = reader.0.next() {
-                let i = key as usize / MAX_WHEELS;
-                let j = key as usize % MAX_WHEELS;
-                require(
-                    key > previous
-                        && i < self.wheel_count
-                        && j < i
-                        && frame.links[i].is_some()
-                        && frame.links[j].is_some()
-                        && frame.wheels[i].contact_body == frame.wheels[j].contact_body,
-                )?;
-                pairs.push(LinkPair {
-                    wheels: [i, j],
-                    cross: reader.response()?,
-                });
-                previous = key;
-            }
-        }
-        validate_coupled(&frame.links, &pairs)?;
-        Ok((frame, pairs))
+        require(reader.0.next().is_none())?;
+        Ok(frame)
     }
 }
 
@@ -722,21 +570,6 @@ fn position<P: WorldPos3>(point: P) -> [u32; 6] {
     [xl, xh, yl, yh, zl, zh]
 }
 
-// Check all principal minors in f64. Allow relative reconstruction error in
-// singular world-space tensors (e.g. locked axes), without a fixed mass floor.
-fn positive_semidefinite(m: SymMat3) -> bool {
-    let [x, y, z, a, b, c] = [m.xx, m.yy, m.zz, m.xy, m.xz, m.yz].map(f64::from);
-    let tol = 16. * f64::from(f32::EPSILON);
-    let product = x * y * z;
-    x >= 0.
-        && y >= 0.
-        && z >= 0.
-        && a * a <= x * y * (1. + tol)
-        && b * b <= x * z * (1. + tol)
-        && c * c <= y * z * (1. + tol)
-        && product + 2. * a * b * c - x * c * c - y * b * b - z * a * a >= -tol * product
-}
-
 struct Reader<I>(I);
 
 impl<I: Iterator<Item = u32>> Reader<I> {
@@ -744,34 +577,6 @@ impl<I: Iterator<Item = u32>> Reader<I> {
         self.0.next().ok_or(PhysicsError::InvalidParameter)
     }
 
-    fn vector(&mut self) -> Result<Vec3> {
-        Ok(Vec3::new(self.scalar()?, self.scalar()?, self.scalar()?))
-    }
-    fn mobility(&mut self) -> Result<Mobility> {
-        let mobility = Mobility {
-            linear: self.vector()?,
-            angular: SymMat3 {
-                xx: self.scalar()?,
-                yy: self.scalar()?,
-                zz: self.scalar()?,
-                xy: self.scalar()?,
-                xz: self.scalar()?,
-                yz: self.scalar()?,
-            },
-        };
-        let v = mobility.linear;
-        require(v.x >= 0. && v.y >= 0. && v.z >= 0. && positive_semidefinite(mobility.angular))?;
-        Ok(mobility)
-    }
-    fn response(&mut self) -> Result<crate::mobility::Response> {
-        let mut matrix = [[0.; 6]; 6];
-        for row in &mut matrix {
-            for x in row {
-                *x = self.scalar()?;
-            }
-        }
-        Ok(matrix)
-    }
     fn double_word(&mut self) -> Result<u64> {
         Ok(u64::from(self.word()?) | (u64::from(self.word()?) << 32))
     }
@@ -923,6 +728,7 @@ impl TrackedVehicleInput3d {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn tiny_wheel_positions_flush_and_noncanonical_nulls_fail() {
@@ -932,17 +738,15 @@ mod tests {
         frame.wheels[0].world_wheel_transform.p = Vec3::new(1e-21, -1e-21, -0.);
         frame.wheels[0].contact_point = Vec3::splat(-1e-21);
         let mut bytes = Vec::new();
-        codec.visit(&frame, &[], |x| bytes.extend_from_slice(&x.to_le_bytes()));
-        let (decoded, pairs) = codec.decode(&bytes).unwrap();
+        codec.visit(&frame, |x| bytes.extend_from_slice(&x.to_le_bytes()));
+        let decoded = codec.decode(&bytes).unwrap();
         assert_eq!(decoded.wheels[0].contact_point, Vec3::ZERO);
         assert_eq!(decoded.wheels[0].world_wheel_transform.p, Vec3::ZERO);
         let mut canonical = Vec::new();
-        codec.visit(&decoded, &pairs, |x| {
-            canonical.extend_from_slice(&x.to_le_bytes())
-        });
+        codec.visit(&decoded, |x| canonical.extend_from_slice(&x.to_le_bytes()));
         assert_eq!(canonical, bytes);
-        let excluded = 8 + 6 + frame.setup.words().len();
-        let wheel = excluded + 8 + frame.corners[0].words().len();
+        let excluded = 8 + 6 + 8;
+        let wheel = excluded + 8 + 5;
         for index in [excluded, wheel, wheel + 2] {
             let mut bad = bytes.clone();
             bad[4 * index..4 * index + 4].copy_from_slice(&7u32.to_le_bytes());
@@ -955,75 +759,22 @@ mod tests {
         let desc = crate::VehicleDesc3d::new(alloc::vec![crate::WheelDesc3d::new(Vec3::ZERO); 2]);
         let ext = FrameCodec::<Vec3>::new([0xA5; 32], &desc, Controls::Car);
         let mut base = Vec::new();
-        ext.visit(&Frame::new(850.), &[], |x| {
+        ext.visit(&Frame::new(850.), |x| {
             base.extend_from_slice(&x.to_le_bytes())
         });
-        let ext_len = EXT_WHEEL_WORDS * 2 * 4;
-        let ext_start = base.len() - ext_len;
-
-        // 1. Canonical flat v2 payload with default all-zero ext_wheels round-trips identically.
-        let (frame, pairs) = ext.decode(&base).unwrap();
-        let mut reencoded = Vec::new();
-        ext.visit(&frame, &pairs, |x| {
-            reencoded.extend_from_slice(&x.to_le_bytes())
-        });
-        assert_eq!(reencoded, base);
-
-        // 2. Truncated payload (omitting ext_wheels) and trailing bytes must be rejected.
-        assert_eq!(
-            ext.decode(&base[..ext_start]),
-            Err(PhysicsError::InvalidParameter)
-        );
-        let mut overlong = base.clone();
-        overlong.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(ext.decode(&overlong), Err(PhysicsError::InvalidParameter));
-
-        // 3. Non-canonical -0.0 or subnormal in aligning_torque word must be rejected.
-        for bad_word in [(-0.0f32).to_bits(), (1.0e-30f32).to_bits()] {
-            let mut payload = base.clone();
-            let off = ext_start + (EXT_WHEEL_WORDS - 1) * 4;
-            payload[off..off + 4].copy_from_slice(&bad_word.to_le_bytes());
-            assert_eq!(ext.decode(&payload), Err(PhysicsError::InvalidParameter));
+        let mut frame = ext.decode(&base).unwrap();
+        frame.wheels[1].aligning_torque = 12.5;
+        base.clear();
+        ext.visit(&frame, |x| base.extend_from_slice(&x.to_le_bytes()));
+        assert_eq!(ext.decode(&base).unwrap(), frame);
+        let last = base.len() - 4;
+        assert!(ext.decode(&base[..last]).is_err());
+        for word in [(-0.0f32).to_bits(), 1, f32::NAN.to_bits()] {
+            base[last..].copy_from_slice(&word.to_le_bytes());
+            assert!(ext.decode(&base).is_err());
         }
-
-        // 4. When custom_tire_active == 0.0, any non-zero, -0.0, or subnormal custom_* field
-        //    must be rejected even when aligning_torque is valid and non-zero.
-        for field_word in 2..=5usize {
-            for bad_word in [
-                1.0f32.to_bits(),
-                (-0.0f32).to_bits(),
-                (1.0e-30f32).to_bits(),
-            ] {
-                let mut payload = base.clone();
-                let off = ext_start + field_word * 4;
-                payload[off..off + 4].copy_from_slice(&bad_word.to_le_bytes());
-                let mz_off = ext_start + (EXT_WHEEL_WORDS - 1) * 4;
-                payload[mz_off..mz_off + 4].copy_from_slice(&12.5f32.to_bits().to_le_bytes());
-                assert_eq!(
-                    ext.decode(&payload),
-                    Err(PhysicsError::InvalidParameter),
-                    "field {field_word} with bits {bad_word:#x} should be rejected"
-                );
-            }
-        }
-
-        // 5. Out-of-range rubble_attenuation and non-boolean custom_tire_active must be rejected.
-        for (field_word, bad_val) in [(0usize, 1.5f32), (0, -0.1), (1, 2.0)] {
-            let mut payload = base.clone();
-            let off = ext_start + field_word * 4;
-            payload[off..off + 4].copy_from_slice(&bad_val.to_bits().to_le_bytes());
-            assert_eq!(ext.decode(&payload), Err(PhysicsError::InvalidParameter));
-        }
-
-        // 6. Canonical non-zero aligning_torque with all custom_* == +0.0 round-trips identically.
-        let mut valid = base;
-        let mz_off = ext_start + (EXT_WHEEL_WORDS - 1) * 4;
-        valid[mz_off..mz_off + 4].copy_from_slice(&12.5f32.to_bits().to_le_bytes());
-        let (frame, pairs) = ext.decode(&valid).unwrap();
-        reencoded.clear();
-        ext.visit(&frame, &pairs, |x| {
-            reencoded.extend_from_slice(&x.to_le_bytes())
-        });
-        assert_eq!(reencoded, valid);
+        base[last..].copy_from_slice(&0u32.to_le_bytes());
+        base.extend_from_slice(&0u32.to_le_bytes());
+        assert!(ext.decode(&base).is_err());
     }
 }

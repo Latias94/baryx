@@ -1,8 +1,8 @@
 use super::{
     ALL_SECTIONS, FLAG_SKINNED_HAS_PREV, FLAG_SKINNED_INIT, FLAG_SLEEPING, FRAME_META_WORDS,
     HEADER_WORDS, LOCAL_SPACE_WORDS, LOD_WORDS, PARTICLE_STRIDE, SEC_ANIM_TARGETS, SEC_FRAME_META,
-    SEC_LOCAL_COLLIDERS, SEC_LOCAL_SPACE, SEC_LOD, SEC_PLASTICITY, SEC_RODS, SEC_TEARS,
-    SEC_VERTEX_SPLIT, SEC_WIND_ZONES, SKINNED_STRIDE, SPARE_PARTICLE_STRIDE, xyz, xyzw,
+    SEC_LOCAL_COLLIDERS, SEC_LOCAL_SPACE, SEC_LOD, SEC_MANUAL_PINS, SEC_PLASTICITY, SEC_RODS,
+    SEC_TEARS, SEC_VERTEX_SPLIT, SEC_WIND_ZONES, SKINNED_STRIDE, SPARE_PARTICLE_STRIDE, xyz, xyzw,
 };
 use crate::{
     LocalSpaceConfig3d, Result, SoftBodyAsset3d, WindZone3d,
@@ -39,6 +39,7 @@ pub(super) fn max_wire_words<P>(a: &SoftBodyAsset3d, f: &Frame<P>) -> usize {
     let sec_anim = 1 + f.base_particles * 6;
     let sec_meta = FRAME_META_WORDS;
     base_words
+        + f.manual_pins.len()
         + mask_word
         + tear_words
         + sec_local
@@ -126,6 +127,9 @@ impl<I: Iterator<Item = u32>> WordReader<I> {
 impl<P: WorldPos3> Frame<P> {
     pub(crate) fn section_mask(&self, a: &SoftBodyAsset3d) -> u32 {
         let mut mask = 0u32;
+        if self.manual_pins.iter().any(|&word| word != 0) {
+            mask |= SEC_MANUAL_PINS;
+        }
         if self.has_any_tears() {
             mask |= SEC_TEARS;
         }
@@ -363,6 +367,11 @@ impl<P: WorldPos3> Frame<P> {
             offsets[8] = out.pos;
             out.push_slice(xyzw(self.initial_rot));
             out.push_slice(xyz(self.recenter_offset));
+        }
+        if section_mask & SEC_MANUAL_PINS != 0 {
+            for &word in &self.manual_pins {
+                out.push(word);
+            }
         }
     }
 
@@ -621,6 +630,21 @@ impl<P: WorldPos3> Frame<P> {
             self.recenter_offset = rd.next_vec3();
         }
 
+        if section_mask & SEC_MANUAL_PINS != 0 {
+            require(rd.remaining == self.manual_pins.len())?;
+            for (k, word) in self.manual_pins.iter_mut().enumerate() {
+                *word = rd.next_u32();
+                let mut bits = *word;
+                while bits != 0 {
+                    let i = k * 32 + bits.trailing_zeros() as usize;
+                    require(
+                        a.weights.get(i) == Some(&0.)
+                            && matches!(self.pins.get(i), Some(Pin::Fixed(_))),
+                    )?;
+                    bits &= bits - 1;
+                }
+            }
+        }
         require(rd.remaining == 0)?;
         Ok(())
     }

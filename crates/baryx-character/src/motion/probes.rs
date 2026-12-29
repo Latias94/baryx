@@ -44,7 +44,7 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             return Ok(None);
         }
         let old_ground = candidate
-            .support
+            .support_contact()
             .filter(|_| candidate.ground == GroundState::OnGround);
         let velocity = candidate.velocity + candidate.carry();
         let was_grounded = old_ground.is_some();
@@ -62,8 +62,11 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             temp_active,
         );
         candidate.max_hits_exceeded = exceeded;
-        if old_ground.is_none_or(|old| candidate.support.is_none_or(|new| old.body != new.body))
-            || candidate.ground != GroundState::OnGround
+        if old_ground.is_none_or(|old| {
+            candidate
+                .support_contact()
+                .is_none_or(|new| old.body != new.body)
+        }) || candidate.ground != GroundState::OnGround
         {
             candidate.velocity = (velocity - candidate.carry()).clean();
         }

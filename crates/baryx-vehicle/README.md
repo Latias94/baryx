@@ -96,10 +96,17 @@ and edits. After a world origin shift, call `shift_origin(&mut world, delta)` on
 each vehicle controller to rebase cached wheel poses and witnesses.
 
 Register `VehicleCodec3d` once per registry. Its `VEH3` version 1 payload includes the
-descriptor, surface table, controls and runtime frame for each vehicle. Send the raw
+descriptor, surface table, controls, drivetrain, wheel history and contact witnesses. Send the raw
 ordinal from `controller.constraint_id().raw()` alongside the application's vehicle
 identity. Resolve it again after import and supply the local tire and hook callbacks.
 The motorcycle and tracked controllers have the same `rebind` API.
+
+When importing a binary checkpoint taken between `prepare_step` and the shared world
+step, call `prepare_step` once on each already prepared controller after rebinding,
+using the original duration. This rebuilds mobility and suspension data from the
+restored world and reevaluates the local tire model. It ignores the new input and
+leaves staged loads, hook effects and drivetrain progress intact. In-memory world
+snapshots already retain the prepared solver data.
 
 ```rust
 use baryx_3d::{CustomConstraintRegistry3d, PhysicsError, Vec3, World3d};

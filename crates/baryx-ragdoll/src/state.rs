@@ -497,7 +497,6 @@ pub(crate) struct SlotState {
     bone_modes: Box<[RagdollMode]>,
     sweep_tick: Option<u64>,
     sweep_velocities: Box<[(Vec3, Vec3)]>,
-    detached: Box<[bool]>,
     live_joints: Box<[Option<JointId>]>,
     hit_reaction: HitReactionBlend3d,
     pub(crate) control: ControlStorage,
@@ -516,7 +515,6 @@ impl SlotState {
             bone_modes: vec![RagdollMode::Parked; n].into_boxed_slice(),
             sweep_tick: None,
             sweep_velocities: vec![(Vec3::ZERO, Vec3::ZERO); n].into_boxed_slice(),
-            detached: vec![false; n].into_boxed_slice(),
             live_joints: joints.iter().copied().map(Some).collect(),
             hit_reaction: HitReactionBlend3d::default(),
             control: ControlStorage::new(initial_world_poses)?,
@@ -585,16 +583,6 @@ impl SlotState {
                 s.bone_modes[i] = m;
             }
         }
-        // Read the same flag slice again in joint order without a temporary vector.
-        let mut flags = *bytes;
-        for i in 0..bones {
-            let flag = take_u32(bytes)?;
-            check(flag <= 1 && (i != 0 || flag == 0))?;
-            if let Some(s) = dst.as_deref_mut() {
-                s.detached[i] = flag != 0;
-            }
-        }
-        take_u32(&mut flags)?;
         for j in 0..joints {
             let index = take_u32(bytes)?;
             let generation = take_u32(bytes)?;
@@ -605,9 +593,6 @@ impl SlotState {
                 check(generation & 1 == 1 && (index as usize) < baryx_core::MAX_DENSE_SLOTS)?;
             }
             check_joint(j, id)?;
-            if j + 1 < bones {
-                check((take_u32(&mut flags)? != 0) == id.is_null())?;
-            }
             if let Some(s) = dst.as_deref_mut() {
                 s.live_joints[j] = (!id.is_null()).then_some(id);
             }
@@ -697,14 +682,10 @@ impl SlotState {
         self.motors_dirty = true;
     }
     pub(crate) fn is_detached(&self, bone: usize) -> bool {
-        self.detached[bone]
+        bone != 0 && self.live_joints[bone - 1].is_none()
     }
     pub(crate) fn any_detached(&self) -> bool {
-        self.detached.contains(&true)
-    }
-    pub(crate) fn set_detached(&mut self, bone: usize, detached: bool) {
-        self.detached[bone] = detached;
-        self.motors_dirty = true;
+        self.live_joints[..self.targets.len() - 1].contains(&None)
     }
     pub(crate) fn live_joint(&self, j: usize) -> Option<JointId> {
         self.live_joints[j]
@@ -730,9 +711,6 @@ impl SlotState {
         }
         for &mode in &self.bone_modes {
             mode.words().into_iter().for_each(&mut write);
-        }
-        for &flag in &self.detached {
-            write(u32::from(flag));
         }
         for &joint in &self.live_joints {
             let id = joint.unwrap_or(JointId::NULL);
@@ -1171,7 +1149,6 @@ mod tier1_validation_tests {
         out: &mut Vec<u8>,
         slot_mode: RagdollMode,
         bone_modes: [RagdollMode; 2],
-        detached: [u32; 2],
         live_joint: JointId,
     ) {
         for w in slot_mode.words() {
@@ -1187,9 +1164,6 @@ mod tier1_validation_tests {
                 write_u32(out, w);
             }
         }
-        for d in detached {
-            write_u32(out, d);
-        }
         write_u32(out, live_joint.index);
         write_u32(out, live_joint.generation);
         for w in encode_hit_reaction(HitReactionBlend3d::default()) {
@@ -1202,7 +1176,6 @@ mod tier1_validation_tests {
         ext: &PoolState<SlotState>,
         slot_mode: RagdollMode,
         bone_modes: [RagdollMode; 2],
-        detached: [u32; 2],
         live_joint: JointId,
     ) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1212,7 +1185,7 @@ mod tier1_validation_tests {
         for w in tick_words(None) {
             write_u32(&mut out, w);
         }
-        push_slot_v1(&mut out, slot_mode, bone_modes, detached, live_joint);
+        push_slot_v1(&mut out, slot_mode, bone_modes, live_joint);
         out
     }
 
@@ -1226,7 +1199,6 @@ mod tier1_validation_tests {
             &ext,
             RagdollMode::Parked,
             [RagdollMode::Parked, RagdollMode::Parked],
-            [0, 0],
             init_j,
         );
         let mut captured = Vec::new();
@@ -1245,7 +1217,6 @@ mod tier1_validation_tests {
             &ext,
             RagdollMode::Parked,
             [RagdollMode::Parked, RagdollMode::Dynamic],
-            [0, 0],
             init_j,
         );
         assert_eq!(
@@ -1258,24 +1229,10 @@ mod tier1_validation_tests {
             &ext,
             RagdollMode::Dynamic,
             [RagdollMode::Dynamic, RagdollMode::Parked],
-            [0, 0],
             init_j,
         );
         assert_eq!(
             ext.restore_tier1(&live_with_parked_bone),
-            Err(PhysicsError::InvalidParameter)
-        );
-
-        // 5. detached[1] == true while live_joints[0].is_some() must be rejected.
-        let detached_with_live_joint = build_v1_payload(
-            &ext,
-            RagdollMode::Dynamic,
-            [RagdollMode::Dynamic, RagdollMode::Dynamic],
-            [0, 1],
-            init_j,
-        );
-        assert_eq!(
-            ext.restore_tier1(&detached_with_live_joint),
             Err(PhysicsError::InvalidParameter)
         );
 
@@ -1284,7 +1241,6 @@ mod tier1_validation_tests {
             &ext,
             RagdollMode::Dynamic,
             [RagdollMode::Dynamic, RagdollMode::Dynamic],
-            [0, 0],
             JointId::from_raw(0, 2),
         );
         assert_eq!(
@@ -1297,7 +1253,6 @@ mod tier1_validation_tests {
             &ext,
             RagdollMode::Dynamic,
             [RagdollMode::Dynamic, RagdollMode::Dynamic],
-            [0, 1],
             JointId::from_raw(5, 0),
         );
         assert_eq!(
@@ -1310,7 +1265,6 @@ mod tier1_validation_tests {
             &ext,
             RagdollMode::Dynamic,
             [RagdollMode::Dynamic, RagdollMode::Dynamic],
-            [0, 1],
             JointId::NULL,
         );
         ext.restore_tier1(&valid_detached).unwrap();
@@ -1357,7 +1311,6 @@ mod tier1_validation_tests {
                 &mut dup,
                 RagdollMode::Dynamic,
                 [RagdollMode::Dynamic, RagdollMode::Dynamic],
-                [0, 0],
                 JointId::from_raw(0, 1),
             );
         }

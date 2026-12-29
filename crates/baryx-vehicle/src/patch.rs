@@ -15,7 +15,7 @@ use crate::{
     finite,
     mobility::Mobility,
     require,
-    state::{Corner, CornerExt, MAX_COMPRESSION},
+    state::{Corner, CornerExt, MAX_COMPRESSION, SupportKind},
 };
 
 // A near-vertical witness is a curb face rather than a support. Rounded edge
@@ -513,6 +513,7 @@ impl Probe {
         desc: WheelDesc3d,
         wheel: &mut WheelState3d<P>,
         hit: Option<Hit<P>>,
+        history: &mut crate::state::WheelHistory,
     ) -> Result<(Corner, CornerExt, Vec2)> {
         let world = context.world;
         let pose = context.pose;
@@ -533,19 +534,7 @@ impl Probe {
         let Some(hit) = hit else {
             return Ok((Corner::default(), CornerExt::default(), Vec2::ZERO));
         };
-        let up = pose.q.rotate(-desc.suspension_direction);
-        let steered = steering_orientation(pose.q, desc, wheel.steer_angle);
         let normal = hit.normal.normalize_or_zero();
-        let heading = steered.rotate(Vec3::Z);
-        let mut forward = steered.rotate(Vec3::X).cross(normal).normalize_or_zero();
-        if forward == Vec3::ZERO {
-            forward = (heading - normal * normal.dot(heading)).normalize_or_zero();
-        }
-        if forward.dot(heading) < 0. {
-            forward = -forward;
-        }
-        let right = normal.cross(forward).normalize_or_zero();
-        require(forward != Vec3::ZERO && right != Vec3::ZERO)?;
         let target = world
             .resolve_query_target(hit.shape_id)
             .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
@@ -566,19 +555,19 @@ impl Probe {
         if length > suspension.max_length {
             return Ok((Corner::default(), CornerExt::default(), Vec2::ZERO));
         }
-        let compression = suspension.rest_length - length;
-        require(compression <= MAX_COMPRESSION)?;
-        let force_point = desc
-            .force_point
-            .map_or(hit.point, |p| pose.p.add_f32(pose.q.rotate(p)));
-        let (rates, load) = suspension_response(
+        wheel.contact_point = hit.point;
+        wheel.contact_normal = normal;
+        let (mut c, force_point) = contact_corner(
             desc,
+            pose,
             context.chassis_mobility,
             context.com,
-            force_point,
-            up,
-            compression,
+            wheel,
+            length,
         )?;
+        wheel.compression = max_zero_f32(c.compression);
+        history.travel = length;
+        let load = c.load;
         let road_friction = world
             .material(material)
             .map_or(shape.friction, |m| m.friction);
@@ -604,7 +593,7 @@ impl Probe {
             ];
             let max_mu = max_f32(max_f32(comb_long, comb_lat), max_f32(g[0], g[1]));
             let nominal_load = f64::from(max_zero_f32(suspension.preload))
-                + f64::from(rates.stiffness) * f64::from(suspension.max_length);
+                + f64::from(c.stiffness) * f64::from(suspension.max_length);
             let load_scale = max_f64(f64::from(max_zero_f32(load)), min_f64(nominal_load, 1.0e6));
             finite(
                 avg.is_finite()
@@ -629,8 +618,7 @@ impl Probe {
         };
         wheel.grounded = true;
         wheel.contact_body = Some(hit.body);
-        wheel.contact_point = hit.point;
-        wheel.contact_normal = normal;
+
         wheel.shape_id = Some(hit.shape_id);
         wheel.subshape_id = hit.subshape_id;
         wheel.friction = wheel_friction;
@@ -642,20 +630,6 @@ impl Probe {
         ];
         finite(wheel.grip.iter().all(|g| g.is_finite()))?;
         wheel.suspension_length = clamp_f32(length, suspension.min_length, suspension.max_length);
-        wheel.compression = max_zero_f32(compression);
-        let mut c = Corner {
-            arm: force_point.sub_to_f32(context.com).flush_subnormal(),
-            forward,
-            right,
-            alignment: max_f32(0.5, normal.dot(up)),
-            compression,
-            load,
-            stiffness: rates.stiffness,
-            bump: rates.bump,
-            rebound: rates.rebound,
-            stop: suspension.min_length - length,
-            ..Default::default()
-        };
         let mut ext = CornerExt::default();
         let ground_v = target_velocity(world, target, hit.point, context.dt)?;
         let v = world.try_velocity_at_point(context.chassis, force_point)? - ground_v;
@@ -666,7 +640,7 @@ impl Probe {
                 wheel,
                 ground_v,
                 v,
-                load,
+                c.load,
                 context.has_gravity_override,
             )?;
             support.apply_to_corner(
@@ -677,17 +651,62 @@ impl Probe {
                 context.rubble_mass_ratio_threshold,
             );
         }
-        let patch_velocity = Vec2::new(v.dot(forward), v.dot(right));
+        let patch_velocity = Vec2::new(v.dot(c.forward), v.dot(c.right));
         if old.shape_id == wheel.shape_id
             && old.subshape_id == wheel.subshape_id
             && old.contact_body == wheel.contact_body
             && old.contact_normal.dot(normal) > 0.99
             && old.contact_point.sub_to_f32(hit.point).length() <= 2. * desc.radius
         {
-            c.warm = 1.;
+            history.warm = true;
         }
         Ok((c, ext, patch_velocity))
     }
+}
+
+pub(crate) fn contact_corner<P: WorldPos3>(
+    desc: WheelDesc3d,
+    pose: BodyPose3d<P>,
+    mass: Mobility,
+    com: P,
+    wheel: &WheelState3d<P>,
+    length: f32,
+) -> Result<(Corner, P)> {
+    let suspension = desc.suspension;
+    require(length <= suspension.max_length)?;
+    let up = pose.q.rotate(-desc.suspension_direction);
+    let steered = steering_orientation(pose.q, desc, wheel.steer_angle);
+    let normal = wheel.contact_normal;
+    let heading = steered.rotate(Vec3::Z);
+    let mut forward = steered.rotate(Vec3::X).cross(normal).normalize_or_zero();
+    if forward == Vec3::ZERO {
+        forward = (heading - normal * normal.dot(heading)).normalize_or_zero();
+    }
+    if forward.dot(heading) < 0. {
+        forward = -forward;
+    }
+    let right = normal.cross(forward).normalize_or_zero();
+    require(forward != Vec3::ZERO && right != Vec3::ZERO)?;
+    let compression = suspension.rest_length - length;
+    require(compression <= MAX_COMPRESSION)?;
+    let force_point = desc
+        .force_point
+        .map_or(wheel.contact_point, |p| pose.p.add_f32(pose.q.rotate(p)));
+    let (rates, load) = suspension_response(desc, mass, com, force_point, up, compression)?;
+    let c = Corner {
+        arm: force_point.sub_to_f32(com).flush_subnormal(),
+        forward,
+        right,
+        alignment: max_f32(0.5, normal.dot(up)),
+        compression,
+        load,
+        stiffness: rates.stiffness,
+        bump: rates.bump,
+        rebound: rates.rebound,
+        stop: suspension.min_length - length,
+        ..Default::default()
+    };
+    Ok((c, force_point))
 }
 
 pub(crate) fn suspension_response<P: WorldPos3>(
@@ -707,11 +726,10 @@ pub(crate) fn suspension_response<P: WorldPos3>(
     Ok((rates, load))
 }
 
-/// The rigid response must be identical during probing and prepared-frame rebind.
+/// Wake policy is independent of mass and axis locks.
 pub(crate) struct RigidSupport {
     pub arm: Vec3,
-    pub dynamic: f32,
-    pub can_be_passive: bool,
+    pub kind: SupportKind,
     pub mobility: Mobility,
     pub prescribed: Vec3,
 }
@@ -741,7 +759,7 @@ impl RigidSupport {
         threshold: f32,
     ) {
         c.ground_arm = self.arm;
-        c.dynamic = self.dynamic;
+        c.support = self.kind;
         c.ground = self.mobility;
         c.prescribed = self.prescribed;
         ext.rubble_attenuation = self.rubble_attenuation(chassis, normal, threshold);
@@ -771,8 +789,11 @@ impl RigidSupport {
         let coupled = kind == BodyType::Dynamic && !unloaded_sleeping;
         Ok(Self {
             arm,
-            dynamic: if coupled { 1. } else { 0. },
-            can_be_passive,
+            kind: if kind == BodyType::Dynamic {
+                SupportKind::DynamicDeck { wake: coupled }
+            } else {
+                SupportKind::StaticOrKinematic
+            },
             // Retain the response even when another constraint must wake this body.
             mobility: if kind == BodyType::Dynamic {
                 mobility

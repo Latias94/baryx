@@ -412,8 +412,10 @@ fn sleeping_prepare_after_horizontal_teleport_round_trips_fresh_wheel_geometry()
     peer.decode_binary_state_with_registry(&bytes, &registry)
         .unwrap();
     let id = peer.constraint_handle(car.constraint_id().raw()).unwrap();
-    let rebound = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
-    rebound.restore_prepared_supports(&mut peer).unwrap();
+    let mut rebound = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
+    rebound
+        .prepare_step(&mut peer, DT, Default::default())
+        .unwrap();
     assert_eq!(peer.is_body_awake(chassis), Some(false));
     let wheel = rebound.wheel_state(&peer, 0).unwrap();
     assert_eq!(wheel.contact_body, Some(floor));
@@ -451,7 +453,6 @@ fn unloaded_wheel_rebinds_when_another_wheel_wakes_the_same_deck() {
     assert_eq!(car.wheel_state(&w, 0).unwrap().suspension_force, 0.);
     assert!(car.wheel_state(&w, 1).unwrap().suspension_force > 0.);
     assert_eq!(w.is_body_awake(deck), Some(true));
-    car.restore_prepared_supports(&mut w).unwrap();
 }
 
 #[test]
@@ -474,7 +475,7 @@ fn zero_load_vehicle_never_wakes_a_sleeping_dynamic_platform() {
     vehicle
         .prepare_step(&mut w, DT, Default::default())
         .unwrap();
-    vehicle.restore_prepared_supports(&mut w).unwrap();
+
     assert_eq!(w.is_body_awake(ground), Some(false));
     w.step(DT).unwrap();
     for _ in 0..5 {
@@ -567,8 +568,10 @@ fn welded_wheel_supports_share_one_normal_impulse_and_replay() {
         peer.decode_binary_state_with_registry(&bytes, &registry)
             .unwrap();
         let id = peer.constraint_handle(car.constraint_id().raw()).unwrap();
-        let rebound = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
-        rebound.restore_prepared_supports(&mut peer).unwrap();
+        let mut rebound = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
+        rebound
+            .prepare_step(&mut peer, DT, Default::default())
+            .unwrap();
         let mut encoded = Vec::new();
         peer.encode_binary_state_with_registry(&mut encoded, &registry)
             .unwrap();
@@ -655,8 +658,10 @@ fn replay_prepared_tick(w: &mut World3d, cars: &[&VehicleController3d]) {
         .unwrap();
     for car in cars {
         let id = peer.constraint_handle(car.constraint_id().raw()).unwrap();
-        let rebound = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
-        rebound.restore_prepared_supports(&mut peer).unwrap();
+        let mut rebound = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
+        rebound
+            .prepare_step(&mut peer, DT, Default::default())
+            .unwrap();
     }
     let mut rebound = Vec::new();
     peer.encode_binary_state_with_registry(&mut rebound, &registry)
@@ -746,6 +751,37 @@ fn unloaded_vehicle_couples_when_a_second_vehicle_wakes_the_deck() {
 }
 
 #[test]
+fn fully_locked_sleeping_deck_detaches_without_phantom_load() {
+    for destroy in [true, false] {
+        let (mut w, deck) = light_deck(false);
+        w.set_body_locked_axes(
+            deck,
+            LockedAxes3d::TRANSLATION_LOCKED | LockedAxes3d::ROTATION_LOCKED,
+        )
+        .unwrap();
+        w.set_body_sleeping(deck, true).unwrap();
+        let mut car = deck_vehicle(&mut w, 1, 0., 0., 0.);
+        car.prepare_step(&mut w, DT, Default::default()).unwrap();
+        assert_eq!(w.is_body_awake(deck), Some(false));
+        assert!(car.wheel_state(&w, 0).unwrap().grounded);
+        if destroy {
+            w.destroy_body(deck).unwrap();
+        } else {
+            w.set_body_enabled(deck, false).unwrap();
+        }
+        w.apply_force(car.chassis(), -Vec3::Y * (TEST_MASS / DT))
+            .unwrap();
+        w.step(DT).unwrap();
+        let after = car.wheel_state(&w, 0).unwrap();
+        assert!(
+            !after.grounded && after.contact_body.is_none() && after.suspension_force == 0.,
+            "destroy={destroy}: expected detached wheel, got {after:?}"
+        );
+        near(w.body_velocity(car.chassis()).unwrap().0.y, -1.0, 1e-4);
+    }
+}
+
+#[test]
 fn destroyed_or_disabled_passive_support_detaches_without_phantom_load() {
     for destroy in [true, false] {
         let (mut w, deck) = light_deck(true);
@@ -779,7 +815,7 @@ fn post_step_lateral_impulse_updates_tire_speed_parameters() {
         }
     }
 
-    let run = |use_post_step: bool| {
+    let run = |use_post_step: bool, custom: bool| {
         let mut w = zero_gravity();
         let _floor = box_body(
             &mut w,
@@ -795,8 +831,19 @@ fn post_step_lateral_impulse_updates_tire_speed_parameters() {
         );
         let mut wheel = WheelDesc3d::new(Vec3::ZERO);
         wheel.suspension.preload = 200.;
-        let desc = VehicleDesc3d::new(vec![wheel]);
+        let mut desc = VehicleDesc3d::new(vec![wheel]);
+        if custom {
+            desc.aero.drag_coefficient = 1.;
+        }
         let mut car = VehicleController3d::register(&mut w, 1, chassis, desc).unwrap();
+        if custom {
+            car.set_tire_force_callback(Some(std::sync::Arc::new(|input: &TireForceInput| {
+                TireForceOutput {
+                    aligning_torque: input.lateral_slip,
+                    ..Default::default()
+                }
+            })));
+        }
         if !use_post_step {
             w.apply_impulse(chassis, Vec3::X * (TEST_MASS * 2.0))
                 .unwrap();
@@ -805,10 +852,51 @@ fn post_step_lateral_impulse_updates_tire_speed_parameters() {
             car.prepare_step_with_hooks(&mut w, DT, Default::default(), &mut LateralImpulse(2.0))
                 .unwrap();
         }
-        replay_prepared_tick(&mut w, &[&car]);
-        w.body_velocity(chassis).unwrap().0
+        if custom {
+            w.step(DT).unwrap();
+        } else {
+            replay_prepared_tick(&mut w, &[&car]);
+        }
+        let torque = car.wheel_state(&w, 0).unwrap().aligning_torque;
+        if custom {
+            assert_ne!(torque, 0.);
+        }
+        (w.body_velocity(chassis).unwrap(), torque)
     };
-    let from_pre_impulse = run(false);
-    let from_post_step = run(true);
-    assert_eq!(from_pre_impulse, from_post_step);
+    for custom in [false, true] {
+        assert_eq!(run(false, custom), run(true, custom));
+    }
+}
+
+#[test]
+fn spin_is_exported_once_at_the_host_final_substep() {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 7,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut car = single_wheel(&mut w, BodyDesc3d::default(), WheelDesc3d::new(Vec3::ZERO));
+    let pose = w.body_transform(car.chassis()).unwrap();
+    let correction = WheelCorrection3d {
+        angular_velocity: 2.,
+        ..Default::default()
+    };
+    car.reconcile_state(
+        &mut w,
+        pose,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        &[correction],
+        Default::default(),
+    )
+    .unwrap();
+    car.prepare_step(&mut w, DT, Default::default()).unwrap();
+    // Deliberately skew the host clock to distinguish the final index from elapsed time.
+    w.step(DT * 0.5).unwrap();
+    let sample = car.wheel_state(&w, 0).unwrap();
+    assert!(sample.angular_velocity > 0.);
+    assert_eq!(sample.spin_angle, sample.angular_velocity * DT);
 }

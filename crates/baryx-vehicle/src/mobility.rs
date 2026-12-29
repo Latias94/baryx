@@ -1,11 +1,8 @@
 //! Point mobility of rigid bodies and articulation links at wheel witnesses.
 use crate::{Result, desc::MAX_WHEELS, finite, require};
-use alloc::vec;
 use baryx_3d::{
-    ArticulationLinkId, BodyId, BuoyancySurface3d, DVec3, PhysicsError, SymMat3, Vec3, World3dCore,
-    WorldPos3,
+    ArticulationLinkId, BodyId, DVec3, PhysicsError, SymMat3, Vec3, World3dCore, WorldPos3,
 };
-use baryx_foundation::math::{flush_subnormal_f32, max_f64, sqrt_f64};
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct Mobility {
     pub linear: Vec3,
@@ -28,7 +25,7 @@ impl Motion {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LinkSupport {
-    pub id: Option<ArticulationLinkId>,
+    pub id: ArticulationLinkId,
     pub inverse: Response,
 }
 
@@ -39,57 +36,18 @@ impl LinkSupport {
         point: P,
     ) -> Result<(Self, Vec3)> {
         let pose = world.articulation_link_pose(id)?;
-        // The host's dry buoyancy sample exposes the COM offset from the inboard frame.
-        let surface = BuoyancySurface3d::try_new(
-            P::from_dvec3(DVec3::new(0., -f64::from(f32::MAX), 0.)),
-            Vec3::Y,
-            0.,
-        )?;
-        let dry = world.query_articulation_buoyancy(id, &surface)?;
-        require(dry.submerged_volume == 0.)?;
-        let offset = dry.relative_center_of_buoyancy;
+        let offset = world.articulation_link_com_offset(id)?;
+        let inverse = world.articulation_link_spatial_response_at_com_offset(id, Vec3::ZERO)?;
+        finite(inverse.iter().flatten().all(|x| x.is_finite()))?;
 
         let arm = (point.sub_to_f32(pose.p) - offset).flush_subnormal();
         finite(arm.is_finite())?;
         // The host scatters link_jacobian at the exact COM. Never round it to a world point.
-        let mut inverse =
-            narrow(world.articulation_link_spatial_response_at_com_offset(id, Vec3::ZERO)?)?;
-        let active = active_axes(&inverse);
-        restrict_axes(&mut inverse, active, active);
-        validate_response(&inverse)?;
-        Ok((
-            Self {
-                id: Some(id),
-                inverse,
-            },
-            arm,
-        ))
+        Ok((Self { id, inverse }, arm))
     }
 
     pub fn response(&self, arm: Vec3, impulse: Vec3) -> Motion {
         apply_response(&self.inverse, false, arm, impulse)
-    }
-}
-
-fn narrow(block: [[f64; 6]; 6]) -> Result<Response> {
-    let m = block.map(|row| row.map(|x| flush_subnormal_f32(x as f32)));
-    finite(m.iter().flatten().all(|x| x.is_finite()))?;
-    Ok(m)
-}
-
-fn active_axes(m: &Response) -> [bool; 6] {
-    core::array::from_fn(|i| m[i][i] != 0.)
-}
-
-// A zero diagonal in a PSD matrix implies a zero row and column across the
-// entire coupled system. Apply this projection only to trusted host samples.
-fn restrict_axes(m: &mut Response, rows: [bool; 6], cols: [bool; 6]) {
-    for (row, active) in m.iter_mut().zip(rows) {
-        for (x, enabled) in row.iter_mut().zip(cols) {
-            if !active || !enabled {
-                *x = 0.;
-            }
-        }
     }
 }
 
@@ -107,7 +65,7 @@ fn apply_response(matrix: &Response, transpose: bool, arm: Vec3, impulse: Vec3) 
                 } else {
                     matrix[r][c]
                 };
-                f64::from(m) * wrench[c]
+                m * wrench[c]
             })
             .sum::<f64>() as f32
     });
@@ -155,122 +113,7 @@ impl Mobility {
     }
 }
 
-pub(crate) type Response = [[f32; 6]; 6];
-
-pub(crate) fn validate_response(response: &Response) -> Result {
-    let mut m = [0.; 36];
-    for (dst, &src) in m.iter_mut().zip(response.iter().flatten()) {
-        *dst = f64::from(src);
-    }
-    validate_psd(&mut m, 6)
-}
-
-// Only first-wheel representatives have cross blocks on the wire. Unpaired
-// wheels are independent diagonal blocks, already checked by the reader.
-pub(crate) fn validate_coupled(
-    links: &[Option<LinkSupport>; MAX_WHEELS],
-    pairs: &[LinkPair],
-) -> Result {
-    if pairs.is_empty() {
-        return Ok(());
-    }
-    let mut base = [None; MAX_WHEELS];
-    let mut n = 0;
-    for pair in pairs {
-        for i in pair.wheels {
-            if base[i].is_none() {
-                base[i] = Some(n);
-                n += 6;
-            }
-        }
-    }
-    // Decode-only scratch, bounded by six coordinates per wheel.
-    let mut m = vec![0.; n * n];
-    for (link, offset) in links.iter().zip(base) {
-        let Some(i) = offset else { continue };
-        let link = link.as_ref().ok_or(PhysicsError::InvalidParameter)?;
-        for r in 0..6 {
-            for c in 0..6 {
-                m[(i + r) * n + i + c] = f64::from(link.inverse[r][c]);
-            }
-        }
-    }
-    for pair in pairs {
-        let [Some(a), Some(b)] = pair.wheels.map(|i| base[i]) else {
-            return Err(PhysicsError::InvalidParameter);
-        };
-        for r in 0..6 {
-            for c in 0..6 {
-                let x = f64::from(pair.cross[r][c]);
-                m[(b + r) * n + a + c] = x;
-                m[(a + c) * n + b + r] = x;
-            }
-        }
-    }
-    validate_psd(&mut m, n)
-}
-
-// Normalize before diagonal-pivoted LDL^T so a large translation or inertia
-// cannot hide an invalid minor in a much smaller coordinate.
-fn validate_psd(m: &mut [f64], n: usize) -> Result {
-    let tol = 64. * f64::from(f32::EPSILON);
-    finite(m.iter().all(|x| x.is_finite()))?;
-    for i in 0..n {
-        let d = m[i * n + i];
-        require(d >= 0.)?;
-        for j in 0..i {
-            let a = m[i * n + j];
-            let b = m[j * n + i];
-            let scale = sqrt_f64(d * m[j * n + j]);
-            if scale == 0. {
-                require(a == 0. && b == 0.)?;
-                continue;
-            }
-            require((a - b).abs() <= tol * max_f64(scale, max_f64(a.abs(), b.abs())))?;
-            let x = 0.5 * (a + b) / scale;
-            require(x.abs() <= 1. + tol)?;
-            m[i * n + j] = x;
-            m[j * n + i] = x;
-        }
-    }
-    for i in 0..n {
-        if m[i * n + i] > 0. {
-            m[i * n + i] = 1.;
-        }
-    }
-    for k in 0..n {
-        let mut pivot = k;
-        for i in k + 1..n {
-            if m[i * n + i] > m[pivot * n + pivot] {
-                pivot = i;
-            }
-        }
-        if m[pivot * n + pivot] <= tol {
-            return require(
-                m.chunks_exact(n)
-                    .skip(k)
-                    .all(|row| row[k..].iter().all(|x| x.abs() <= tol)),
-            );
-        }
-        if pivot != k {
-            for i in 0..n {
-                m.swap(k * n + i, pivot * n + i);
-            }
-            for row in m.chunks_exact_mut(n) {
-                row.swap(k, pivot);
-            }
-        }
-        for i in k + 1..n {
-            let factor = m[i * n + k] / m[k * n + k];
-            for j in k + 1..=i {
-                m[i * n + j] -= factor * m[k * n + j];
-                m[j * n + i] = m[i * n + j];
-            }
-        }
-    }
-    Ok(())
-}
-
+pub(crate) type Response = [[f64; 6]; 6];
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct LinkPair {
     pub wheels: [usize; 2],
@@ -279,14 +122,14 @@ pub(crate) struct LinkPair {
 }
 
 // Each distinct link uses its first wheel as a representative. The same
-// traversal defines the canonical order for capture and binary rebind.
+// traversal determines the order of the live cross responses.
 pub(crate) fn visit_pairs(
     links: &[Option<LinkSupport>; MAX_WHEELS],
     mut visit: impl FnMut([usize; 2], ArticulationLinkId, ArticulationLinkId) -> Result,
 ) -> Result {
     let mut unique = [None; MAX_WHEELS];
     for (i, link) in links.iter().enumerate() {
-        let Some(a) = link.and_then(|l| l.id) else {
+        let Some(a) = link.map(|l| l.id) else {
             continue;
         };
         if unique[..i].contains(&Some(a)) {
@@ -310,22 +153,14 @@ impl LinkPair {
         wheels: [usize; 2],
         a: ArticulationLinkId,
         b: ArticulationLinkId,
-        links: &[Option<LinkSupport>; MAX_WHEELS],
     ) -> Result<Self> {
-        let [Some(src), Some(dst)] = wheels.map(|i| links[i].as_ref()) else {
-            return Err(PhysicsError::InvalidParameter);
-        };
-        let mut cross = narrow(world.articulation_cross_spatial_response_at_com_offset(
+        let cross = world.articulation_cross_spatial_response_at_com_offset(
             a,
             Vec3::ZERO,
             b,
             Vec3::ZERO,
-        )?)?;
-        restrict_axes(
-            &mut cross,
-            active_axes(&dst.inverse),
-            active_axes(&src.inverse),
-        );
+        )?;
+        finite(cross.iter().flatten().all(|x| x.is_finite()))?;
         Ok(Self { wheels, cross })
     }
 

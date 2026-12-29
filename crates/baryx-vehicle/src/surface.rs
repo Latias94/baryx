@@ -112,7 +112,7 @@ pub(crate) fn resistance<P: WorldPos3>(
     };
     let mass = frame.setup.chassis.linear;
     let inv = f64::from(max_f32(mass.x, max_f32(mass.y, mass.z)));
-    let dt = f64::from(frame.setup.dt);
+    let dt = f64::from(frame.drive.dt);
     let mut force = [0.0f64; 3];
     let mut coefficient = 0.;
     let mut resistance = [0.0; crate::desc::MAX_WHEELS];
@@ -125,7 +125,7 @@ pub(crate) fn resistance<P: WorldPos3>(
         let drag = f64::from(s.viscous_drag);
 
         let relative = world.try_velocity_at_point(chassis, w.contact_point)?
-            - crate::patch::support_velocity(world, w, w.contact_point, frame.setup.dt)?;
+            - crate::patch::support_velocity(world, w, w.contact_point, frame.drive.dt)?;
         let tangent = relative - w.contact_normal * relative.dot(w.contact_normal);
         let speed = f64::from(tangent.length());
         finite(speed.is_finite())?;

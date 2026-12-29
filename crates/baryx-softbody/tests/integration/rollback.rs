@@ -353,8 +353,9 @@ fn manual_pin_mask_must_match_the_staged_frame() {
     sheet.clear_particle_pin(0).unwrap();
     let mut forged = Vec::new();
     sheet.capture_state(&mut forged);
+    let mask = forged.len() - 4;
+    forged[mask..].copy_from_slice(&(1u32 << 10).to_le_bytes());
     forged.extend_from_slice(&1u32.to_le_bytes());
-    forged.push(1);
     sheet.set_particle_pin(0, Vec3::Y).unwrap();
     let before = sheet.state_digest();
     assert_eq!(
@@ -368,6 +369,19 @@ fn manual_pin_mask_must_match_the_staged_frame() {
     assert_eq!(sheet.state_digest(), before);
     let mut valid = Vec::new();
     sheet.capture_state(&mut valid);
+    assert_eq!(valid.len() % 4, 0);
+    let tail = valid.len() - 4;
+    for bits in [0u32, 1 << 31] {
+        let mut malformed = valid.clone();
+        malformed[tail..].copy_from_slice(&bits.to_le_bytes());
+        assert_eq!(
+            sheet.restore_state(&malformed),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(sheet.state_digest(), before);
+    }
+    assert!(sheet.restore_state(&valid[..tail]).is_err());
+    assert_eq!(sheet.state_digest(), before);
     sheet.clear_particle_pin(0).unwrap();
     sheet.restore_state(&valid).unwrap();
     assert_eq!(sheet.state_digest(), before);

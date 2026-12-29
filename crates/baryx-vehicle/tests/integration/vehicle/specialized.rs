@@ -866,6 +866,21 @@ fn canonical_inputs_match_stored_commands_and_binary_continuation() {
             .unwrap();
         let mut dst = World3d::new();
         dst.decode_binary_state_with_registry(&bytes, &reg).unwrap();
+        let id = dst.constraint_handle(b.constraint_id().raw()).unwrap();
+        MotorcycleController3d::rebind(&dst, id, Default::default())
+            .unwrap()
+            .prepare_step(&mut dst, DT, Default::default())
+            .unwrap();
+        let id = dst.constraint_handle(t.constraint_id().raw()).unwrap();
+        TrackedVehicleController3d::rebind(&dst, id, Default::default())
+            .unwrap()
+            .prepare_step(&mut dst, DT, Default::default())
+            .unwrap();
+        let id = dst.constraint_handle(c.constraint_id().raw()).unwrap();
+        VehicleController3d::rebind(&dst, id, Default::default())
+            .unwrap()
+            .prepare_step(&mut dst, DT, Default::default())
+            .unwrap();
         assert_eq!(digest(&w), digest(&dst));
         w.step(DT).unwrap();
         dst.step(DT).unwrap();
@@ -916,6 +931,9 @@ fn sleeping_prepare_records_tick_without_wake_and_survives_failed_import() {
     let fresh = peer.constraint_handle(id.raw()).unwrap();
     assert_ne!(fresh, id);
     let mut rebound = VehicleController3d::rebind(&peer, fresh, Default::default()).unwrap();
+    rebound
+        .prepare_step(&mut peer, DT, Default::default())
+        .unwrap();
     assert!(
         rebound
             .prepare_step(&mut peer, DT, Default::default())
@@ -1025,7 +1043,7 @@ macro_rules! check_support_checkpoint {
         controller.restore_state(&mut w, &unprepared).unwrap();
         controller.restore_state(&mut w, &prepared).unwrap();
         assert_eq!(digest, w.state_digest(DigestMode::ExactInternal).unwrap());
-        controller.restore_prepared_supports(&mut w).unwrap();
+
         w.step(DT).unwrap();
         assert_eq!(after, w.state_digest(DigestMode::ExactInternal).unwrap());
     }};
@@ -1039,4 +1057,30 @@ fn motorcycle_checkpoint_restores_coupled_supports_and_replays() {
 #[test]
 fn tracked_checkpoint_restores_coupled_supports_and_replays() {
     check_support_checkpoint!(tracks, TrackedVehicleDesc3d::new(2, 1.8, 1.6));
+}
+
+#[test]
+fn identical_controller_checkpoints_preserve_chassis_sleep() {
+    let mut w = World3d::new();
+    let a = box_body(&mut w, BodyDesc3d::default(), Vec3::splat(0.5), MASS);
+    let b = box_body(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::X * 5.),
+        Vec3::splat(0.5),
+        MASS,
+    );
+    let mut bike = MotorcycleController3d::try_new(&mut w, 10, a, Default::default()).unwrap();
+    let mut tank = TrackedVehicleController3d::try_new(&mut w, 11, b, Default::default()).unwrap();
+    for id in [a, b] {
+        w.set_body_sleeping(id, true).unwrap();
+    }
+    let before = digest(&w);
+    let rider = bike.capture_state(&w).unwrap();
+    let driver = tank.capture_state(&w).unwrap();
+    bike.restore_state(&mut w, &rider).unwrap();
+    tank.restore_state(&mut w, &driver).unwrap();
+    for id in [a, b] {
+        assert_eq!(w.is_body_awake(id), Some(false));
+    }
+    assert_eq!(before, digest(&w));
 }

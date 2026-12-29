@@ -54,49 +54,48 @@ macro_rules! contact_refresh_tests {
                 assert_eq!(actor.active_contacts(), contacts);
             }
 
-            // Only complete history can remove the secondary carry and retain the primary.
-            actor.set_peer_id(Some(2));
             assert_eq!(actor.ground_contact().unwrap().peer, Some(1));
-            assert_eq!(actor.ground_velocity(), V::ZERO);
+            assert_eq!(actor.ground_velocity(), V::X);
         }
 
         #[test]
-        fn conveyor_velocity_uses_its_own_normal_with_a_tilted_peer() {
+        fn conveyor_uses_raw_normal_across_peers_and_independent_bodies() {
             let mut world = World::new();
             let belt = world.create_body(Body::static_at(-V::Y * 0.1)).unwrap();
             let mut fixture = Fixture::new(deck());
             fixture.tangent_speed = 1.;
             world.attach_shape(belt, fixture).unwrap();
-            let query = world.sync_queries().unwrap();
             let position = V::Y * 0.32;
-            let peer = player(position - (V::X * 0.5 + V::Y * 0.866_025_4) * 0.64);
-            for for_step in [false, true] {
-                let mut actor = player(position);
-                // Start with a distinct sample velocity so a missing write-back is observable.
-                actor
-                    .refresh_contacts_with(&query, &[peer.as_peer(2)], &mut SetSpeed(1.))
-                    .unwrap();
-                assert_eq!(actor.ground_body(), Some(belt));
-                assert!(actor.ground_normal().x > 0.2);
-                assert_eq!(actor.ground_velocity(), V::X * 1.5);
-                if for_step {
-                    actor
-                        .update_ground_velocity_for_step(&query, 1. / 60.)
-                        .unwrap();
-                } else {
-                    actor.update_ground_velocity(&query).unwrap();
+            let normal = V::X * 0.5 + V::Y * 0.866_025_4;
+            let peer = player(position - normal * 0.64);
+            for count in [1, 33, 0] {
+                if count == 0 {
+                    let tilted = world.create_body(Body::static_at(position - normal * 0.61)).unwrap();
+                    world.attach_shape(tilted, Fixture::new(ball())).unwrap();
                 }
-                assert_eq!(actor.ground_velocity(), V::X);
-                let sample = actor
-                    .active_contacts()
-                    .iter()
-                    .find(|c| c.peer.is_none())
-                    .unwrap();
-                assert_eq!(sample.velocity, V::X);
-                actor.set_peer_id(Some(2));
-                assert_eq!(actor.ground_body(), Some(belt));
-                assert_eq!(actor.ground_normal(), V::Y);
-                assert_eq!(actor.ground_velocity(), V::X);
+                let query = world.sync_queries().unwrap();
+                let peers: Vec<_> = (1..=count).map(|i| peer.as_peer(i)).collect();
+                for for_step in [false, true] {
+                    let mut actor = player(position);
+                    // Start with a distinct sample velocity so a missing write-back is observable.
+                    actor
+                        .refresh_contacts_with(&query, &peers, &mut SetSpeed(1.))
+                        .unwrap();
+                    assert_eq!(actor.ground_body(), Some(belt));
+                    assert!(actor.ground_normal().x > 0.2, "peers={count}");
+                    let mut bytes = Vec::new();
+                    actor.capture_state(&mut bytes);
+                    actor.set_position(V::X).unwrap();
+                    actor.restore_state(&bytes).unwrap();
+                    if for_step {
+                        actor
+                            .update_ground_velocity_for_step(&query, 1. / 60.)
+                            .unwrap();
+                    } else {
+                        actor.update_ground_velocity(&query).unwrap();
+                    }
+                    assert_eq!(actor.ground_velocity(), V::X);
+                }
             }
         }
 
@@ -133,10 +132,12 @@ macro_rules! contact_refresh_tests {
 
             // Now spin the platform and refresh ground velocity: the refreshed velocity
             // must be sampled at `contact_pos` (x ~ +0.5), NOT at `cached_pos` (x ~ -0.5).
+            let history = actor.active_contacts().to_vec();
             let omega = 2.0;
             set_world_spin(&mut world, platform, omega);
             let query = world.sync_queries().unwrap();
             actor.update_ground_velocity(&query).unwrap();
+            assert_eq!(actor.active_contacts(), history);
             let expected = expected_rotating_velocity(contact_pos, omega);
             let actual = actor.ground_velocity();
             assert!(

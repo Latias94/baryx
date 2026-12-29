@@ -181,16 +181,16 @@ impl TrackedVehicleDesc3d {
         } else {
             [input.left_drive, input.right_drive]
         };
-        [frame.setup.shaft_left, frame.setup.shaft_right] = ratios;
+        [frame.drive.shaft_left, frame.drive.shaft_right] = ratios;
         let n = self.roadwheels_per_side;
         for (start, throttle, brake) in [
             (0, input.left_drive, input.left_brake),
             (n, input.right_drive, input.right_brake),
         ] {
             let speed = if start == 0 {
-                frame.setup.belt_left
+                frame.drive.belt_left
             } else {
-                frame.setup.belt_right
+                frame.drive.belt_right
             };
             let bank = drive.banks[start / n];
             let speed = speed / (1. + dt * bank.drag / bank.inertia);
@@ -206,8 +206,8 @@ impl TrackedVehicleDesc3d {
             )?;
         }
         drive.sync(n, ratios);
-        frame.setup.belt_left = drive.wheel(0).angular_velocity;
-        frame.setup.belt_right = drive.wheel(n).angular_velocity;
+        frame.drive.belt_left = drive.wheel(0).angular_velocity;
+        frame.drive.belt_right = drive.wheel(n).angular_velocity;
         for i in 0..2 * n {
             frame.wheels[i].angular_velocity =
                 drive.wheel(i).angular_velocity / self.wheels[i].unwrap_or(self.roadwheel).radius;
@@ -302,8 +302,7 @@ controller_api!(
     TrackedVehicleDesc3d,
     TrackedVehicleInput3d,
     TrackedVehicleState3d,
-    Tracked,
-    MAX_WHEELS
+    Tracked
 );
 
 impl<P: WorldPos3 + 'static> TrackedVehicleController3d<P> {
@@ -318,9 +317,9 @@ impl<P: WorldPos3 + 'static> TrackedVehicleController3d<P> {
                 front: wheels[0],
                 rear: wheels[n - 1],
                 belt_velocity: if start == 0 {
-                    frame.setup.belt_left
+                    frame.drive.belt_left
                 } else {
-                    frame.setup.belt_right
+                    frame.drive.belt_right
                 },
                 angular_velocity: wheels[0].angular_velocity,
                 grounded_wheels: wheels.iter().filter(|w| w.grounded).count(),

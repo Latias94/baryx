@@ -261,17 +261,15 @@ struct SlotJournal {
     motors_dirty: bool,
     hit_reaction: HitReactionBlend3d,
     sweep_tick: Option<u64>,
-    detached: Vec<bool>,
     live_joints: Vec<Option<JointId>>,
 }
 
 impl SlotJournal {
-    fn new(bone_count: usize, joint_count: usize) -> Self {
+    fn new(joint_count: usize) -> Self {
         Self {
             motors_dirty: true,
             hit_reaction: HitReactionBlend3d::default(),
             sweep_tick: None,
-            detached: vec![false; bone_count],
             live_joints: vec![None; joint_count],
         }
     }
@@ -280,9 +278,6 @@ impl SlotJournal {
         self.motors_dirty = slot.motors_dirty();
         self.sweep_tick = slot.sweep_tick();
         self.hit_reaction = slot.hit_reaction();
-        for (b, dst) in self.detached.iter_mut().enumerate() {
-            *dst = slot.is_detached(b);
-        }
         for (j, dst) in self.live_joints.iter_mut().enumerate() {
             *dst = slot.live_joint(j);
         }
@@ -291,9 +286,6 @@ impl SlotJournal {
     fn restore(&self, slot: &mut SlotState) {
         slot.set_sweep_tick(self.sweep_tick);
         slot.set_hit_reaction(self.hit_reaction);
-        for (b, &det) in self.detached.iter().enumerate() {
-            slot.set_detached(b, det);
-        }
         for (j, &jid) in self.live_joints.iter().enumerate() {
             slot.set_live_joint(j, jid);
         }
@@ -420,7 +412,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             })
         });
         let slot_journals = (0..capacity)
-            .map(|_| SlotJournal::new(bone_count, joint_count))
+            .map(|_| SlotJournal::new(joint_count))
             .collect();
         Ok(Self {
             asset,
@@ -721,9 +713,6 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         state.set_mode(mode);
         state.set_hit_reaction(HitReactionBlend3d::default());
         if needs_reattach {
-            for bone in 0..self.asset.bones().len() {
-                state.set_detached(bone, false);
-            }
             for (idx, &jid) in self.joint_scratch.iter().enumerate() {
                 state.set_live_joint(idx, jid);
             }
@@ -980,7 +969,6 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             })
         })?;
         let state = &mut instance.state;
-        state.set_detached(bone_index, true);
         for (idx, &jid) in self.joint_scratch.iter().enumerate() {
             state.set_live_joint(idx, jid);
         }
@@ -1378,9 +1366,6 @@ impl<P: WorldPos3> RagdollPool3d<P> {
     pub fn finish_step(&mut self, world: &mut World3dCore<P>) -> Res {
         let mut missing = false;
         for instance in &self.state.slots {
-            if instance.mode() == RagdollMode::Parked {
-                continue;
-            }
             // The event list only covers the most recent tick. Also catch joints
             // removed by the host, and validate surviving braces before cutting.
             missing |= instance.check_joint_owners(world)?;
@@ -1392,7 +1377,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             journal.capture(&instance.state);
         }
         let result = world.try_core_transaction(&mut self.checkpoint, |world| {
-            sync_active_joints(world, &self.asset, &mut self.state.slots)
+            sync_pool_joints(world, &self.asset, &mut self.state.slots)
         });
         if result.is_err() {
             for (instance, journal) in self.state.slots.iter_mut().zip(&self.slot_journals) {
@@ -1450,10 +1435,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 }
                 return result;
             }
-            if !world.events().broken_joints.is_empty() {
-                return self.finish_step(world);
-            }
-            return Ok(());
+            return self.finish_step(world);
         }
         for (instance, journal) in self.state.slots.iter().zip(&mut self.slot_journals) {
             journal.capture(&instance.state);
@@ -1470,9 +1452,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 &mut self.grav_moment_scratch,
             )?;
             world.step_with_scheduler(dt, scheduler)?;
-            if !world.events().broken_joints.is_empty() {
-                sync_active_joints(world, &self.asset, &mut self.state.slots)?;
-            }
+            sync_pool_joints(world, &self.asset, &mut self.state.slots)?;
             Ok(())
         });
         if result.is_err() {
@@ -1619,15 +1599,13 @@ fn needs_joint_journal<P: WorldPos3>(
     })
 }
 
-fn sync_active_joints<P: WorldPos3>(
+fn sync_pool_joints<P: WorldPos3>(
     world: &mut World3dCore<P>,
     asset: &RagdollAsset3d,
     instances: &mut [RagdollInstance3d],
 ) -> Res {
     for instance in instances {
-        if instance.mode() != RagdollMode::Parked {
-            sync_broken_joints(world, asset, instance)?;
-        }
+        sync_broken_joints(world, asset, instance)?;
     }
     Ok(())
 }
@@ -1641,13 +1619,9 @@ fn sync_broken_joints<P: WorldPos3>(
     let tree_joints = asset.bones().len() - 1;
     for idx in 0..tree_joints {
         let bone = idx + 1;
-        if slot.is_detached(bone) {
-            continue;
-        }
         if let Some(jid) = slot.live_joint(idx)
             && world.joint_desc(jid).is_none()
         {
-            slot.set_detached(bone, true);
             cleanup_detached_limb_cut(world, asset, &instance.bodies, bone, |j| {
                 let prev = slot.live_joint(j);
                 slot.set_live_joint(j, None);

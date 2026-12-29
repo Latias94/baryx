@@ -16,9 +16,6 @@ use baryx_foundation::{
 use core::{any::Any, marker::PhantomData};
 
 /// Register once before encoding or decoding a world, including an empty receiver.
-/// If the world was saved between vehicle preparation and stepping on articulated
-/// support, reconnect the decoded world's support handles with
-/// [`VehicleController3d::restore_prepared_supports`] before stepping.
 #[derive(Default)]
 pub struct VehicleCodec3d<P = Vec3>(PhantomData<P>);
 
@@ -31,9 +28,6 @@ impl<P: WorldPos3 + 'static> VehicleCodec3d<P> {
         let block_order = r.u32()?;
         let chassis = BodyId::from_raw(r.u32()?, r.u32()?);
         require(!chassis.is_null())?;
-        // Original VEH3 blocks used only the kind (bits 6..7 == 0). Keep f32
-        // wire-identical to v1 (`0x00`), tag f64 payloads with `0x80`, and
-        // check the tag independently of the enclosing world header.
         let tag = r.u8()?;
         let precision = tag & 0xc0;
         require(precision == Self::PRECISION)?;
@@ -58,11 +52,9 @@ impl<P: WorldPos3 + 'static> VehicleCodec3d<P> {
             _ => return Err(PhysicsError::InvalidParameter),
         };
         let (binding, drive) = Binding::new(block_order, chassis, kind, desc)?;
-        let (frame, pairs) = FrameCodec::<P>::new(binding.config, &binding.desc, controls)
+        let frame = FrameCodec::<P>::new(binding.config, &binding.desc, controls)
             .decode(r.bytes(r.remaining())?)?;
-        let mut block = binding.block(frame, drive);
-        block.pairs.extend(pairs);
-        Ok(block)
+        Ok(binding.block(frame, drive))
     }
 }
 impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
@@ -99,9 +91,8 @@ impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
                 d.write(&mut w)?;
             }
         }
-        FrameCodec::new(b.config, &b.desc, c.frame.controls).visit(&c.frame, &c.pairs, |x| {
-            out.extend_from_slice(&x.to_le_bytes())
-        });
+        FrameCodec::new(b.config, &b.desc, c.frame.controls)
+            .visit(&c.frame, |x| out.extend_from_slice(&x.to_le_bytes()));
         Ok(true)
     }
     fn decode_payload(&self, bodies: &[BodyId], bytes: &[u8]) -> Result<DecodedConstraint3d> {
@@ -548,29 +539,21 @@ fn veh3_rejects_nonphysical_and_noncanonical_frame_words() {
     let decoded = VehicleCodec3d::<Vec3>::decode(&valid).unwrap();
     assert_eq!(encode(&decoded), valid);
     let original = block.frame.clone();
-    for i in 0..10 {
+    block.frame.setup.chassis.angular.xx = -1.;
+    block.frame.corners[0].bump = f32::INFINITY;
+    block.frame.corners[0].ground.angular.xy = 1.;
+    block.frame.ext_corners[0].custom_lat_impulse = 1.;
+    assert_eq!(encode(&block), valid);
+    for i in 0..6 {
         block.frame.clone_from(&original);
         let f = &mut block.frame;
         match i {
-            0 => f.setup.chassis.linear.x = -1.,
-            1 => f.setup.chassis.angular.xx = -1.,
-            2 => f.corners[0].ground.angular.xy = 1.,
-            3 => f.wheels[0].contact_normal = Vec3::Y * 2.,
-            4 => f.wheels[0].world_wheel_transform.q.w = 0.,
-            5 => f.drivetrain.engine_rpm = 1e9,
-            6 => f.setup.previous_rpm = 1e9,
-            7 => f.setup.roll_axis = Vec3::X * 2.,
-            8 => f.corners[0].right = Vec3::X * 2.,
-            _ => {
-                f.setup.chassis.angular = baryx_3d::SymMat3 {
-                    xx: 1.,
-                    yy: 1.,
-                    zz: 1.,
-                    xy: -0.9,
-                    xz: -0.9,
-                    yz: -0.9,
-                }
-            }
+            0 => f.drive.clutch = -1.,
+            1 => f.history[0].brake_used = 1.,
+            2 => f.wheels[0].contact_normal = Vec3::Y * 2.,
+            3 => f.wheels[0].world_wheel_transform.q.w = 0.,
+            4 => f.drivetrain.engine_rpm = 1e9,
+            _ => f.drive.previous_rpm = 1e9,
         }
         assert_eq!(
             codec.validate_payload(&encode(&block)),
@@ -580,97 +563,12 @@ fn veh3_rejects_nonphysical_and_noncanonical_frame_words() {
     }
     for raw in [1u32, (-0.0f32).to_bits()] {
         let mut bad = valid.clone();
-        // Skip the extension words and mutate the mesh quaternion's x component.
-        let offset = bad.len() - 4 * (7 + 4);
+        // Skip the aligning torque and mutate the mesh quaternion's x component.
+        let offset = bad.len() - 4 * (1 + 4);
         bad[offset..offset + 4].copy_from_slice(&raw.to_le_bytes());
         assert_eq!(
             codec.validate_payload(&bad),
             Err(PhysicsError::InvalidParameter)
         );
     }
-}
-
-#[cfg(test)]
-fn coupled_supports(n: usize, correlation: f32) -> VehicleConstraint<Vec3> {
-    use crate::mobility::{LinkPair, LinkSupport};
-    let desc = VehicleDesc3d::new(alloc::vec![WheelDesc3d::new(Vec3::ZERO);n]);
-    let (binding, drive) = Binding::new(1, BodyId::from_raw(0, 1), Kind::Car, desc).unwrap();
-    let mut frame = crate::state::Frame::<Vec3>::new(binding.desc.engine.idle_rpm);
-    let identity = core::array::from_fn(|i| core::array::from_fn(|j| if i == j { 1. } else { 0. }));
-    for i in 0..n {
-        frame.wheels[i].grounded = true;
-        frame.wheels[i].contact_body = Some(BodyId::from_raw(1, 2));
-        frame.wheels[i].shape_id = Some(baryx_3d::ShapeId::from_raw(i as u32, 1));
-        frame.wheels[i].contact_normal = Vec3::Y;
-        frame.corners[i].alignment = 1.;
-        frame.corners[i].reference_speed = 1.;
-        frame.corners[i].forward = Vec3::Z;
-        frame.corners[i].right = Vec3::X;
-        frame.links[i] = Some(LinkSupport {
-            id: None,
-            inverse: identity,
-        });
-    }
-    let mut block = binding.block(frame, drive);
-    for i in 0..n {
-        for j in 0..i {
-            block.pairs.push(LinkPair {
-                wheels: [i, j],
-                cross: identity.map(|row| row.map(|x| x * correlation)),
-            });
-        }
-    }
-    block
-}
-
-#[cfg(test)]
-fn validate_encoded(block: &VehicleConstraint<Vec3>) -> Result {
-    let codec = VehicleCodec3d::<Vec3>::default();
-    let mut bytes = Vec::new();
-    codec.encode_payload(block, &mut bytes).unwrap();
-    codec.validate_payload(&bytes)
-}
-
-#[test]
-fn veh3_rejects_indefinite_and_asymmetric_link_responses() {
-    let mut block = coupled_supports(2, 0.);
-    validate_encoded(&block).unwrap();
-    let identity = block.frame.links[0].unwrap().inverse;
-    for entries in [&[(7usize, -1f32)][..], &[(1, 0.1)], &[(1, 2.), (6, 2.)]] {
-        let mut m = identity;
-        for &(index, x) in entries {
-            m[index / 6][index % 6] = x;
-        }
-        block.frame.links[0].as_mut().unwrap().inverse = m;
-        assert!(validate_encoded(&block).is_err());
-    }
-    for symmetric in [false, true] {
-        let mut m = [[0.; 6]; 6];
-        m[0][0] = 1_048_576.;
-        m[1][2] = 1.;
-        if symmetric {
-            m[2][1] = 1.;
-        }
-        block.frame.links[0].as_mut().unwrap().inverse = m;
-        assert!(validate_encoded(&block).is_err());
-        // Exercise normalization also when neither of the small axes is locked.
-        m[1][1] = 0.25;
-        m[2][2] = 0.25;
-        block.frame.links[0].as_mut().unwrap().inverse = m;
-        assert!(validate_encoded(&block).is_err());
-    }
-}
-
-#[test]
-fn veh3_requires_passivity_of_the_entire_link_system() {
-    assert!(validate_encoded(&coupled_supports(2, -2.)).is_err());
-    // Every pair is passive, but the collective eigenvalue 1 + 2*r is negative.
-    validate_encoded(&coupled_supports(2, -0.75)).unwrap();
-    assert!(validate_encoded(&coupled_supports(3, -0.75)).is_err());
-    validate_encoded(&coupled_supports(3, -0.5)).unwrap();
-    let mut block = coupled_supports(2, 0.);
-    block.pairs[0].cross[1][5] = -1.;
-    validate_encoded(&block).unwrap();
-    block.pairs[0].cross[1][5] = -1.01;
-    assert!(validate_encoded(&block).is_err());
 }
