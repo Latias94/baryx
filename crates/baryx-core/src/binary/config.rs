@@ -29,6 +29,9 @@ fn encode_config(
     c: SolverConfig,
     min_parallel: u32,
 ) -> Result<(), PhysicsError> {
+    // Reserve the entire v1 record before the first write, including when appending.
+    out.try_reserve(70)
+        .map_err(|_| PhysicsError::CapacityExceeded)?;
     let mut w = BinaryWriter::new(out);
     for x in [
         c.substeps,
@@ -145,6 +148,21 @@ pub fn decode_solver_config(bytes: &[u8]) -> Result<SolverConfig, PhysicsError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_config_encoders_append_one_complete_record_in_reserved_space() {
+        let mut out = Vec::with_capacity(141);
+        out.push(42);
+        let ptr = out.as_ptr();
+        let config = SolverConfig::default();
+        encode_solver_config(&mut out, config).unwrap();
+        assert_eq!(encode_world_solver_config(&mut out, config), Ok(0));
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out[0], 42);
+        assert_eq!(out.len(), 141);
+        assert_eq!(&out[1..71], &out[71..]);
+        assert_eq!(decode_solver_config(&out[71..]), Ok(config));
+    }
 
     #[cfg(target_pointer_width = "64")]
     #[test]

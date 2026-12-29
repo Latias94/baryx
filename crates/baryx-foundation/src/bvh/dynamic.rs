@@ -1,6 +1,16 @@
 // Shared implementation included by dynamic2d and dynamic3d. Each supplies the
 // concrete tree, geometry and inline/cold filter accessors. Keep the publication
 // protocol, topology and proxy bookkeeping identical across dimensions.
+// Two spare levels for spatial locality beyond ceil(log4(N + 1)).
+const fn insertion_levels(leaves: usize) -> u8 {
+    (usize::BITS - leaves.leading_zeros()).div_ceil(2) as u8 + 2
+}
+
+// At most three pending siblings per level, plus the next node.
+const _: () = assert!(
+    3 * (insertion_levels((CHILD_INDEX_MASK / 2) as usize) as usize) < super::TRAVERSAL_STACK_CAP
+);
+
 /// Persistent fat bounds and user metadata for an active proxy.
 #[derive(Clone, Copy, Debug)]
 pub struct Proxy {
@@ -836,11 +846,10 @@ impl Tree {
         if self.nodes.is_empty() {
             self.push_node(links, Parent::default());
         }
-        // Two spare levels for spatial locality beyond ceil(log4(N + 1)).
         // A full prefix of d levels requires >= 4^d leaves, so the root always
         // has an admissible path, even after skewed SAH builds or mass deletions.
         // At the 28-bit leaf limit this caps new paths at 16 levels (stack <= 49).
-        let mut levels = (usize::BITS - self.leaves.len().leading_zeros()).div_ceil(2) as u8 + 2;
+        let mut levels = insertion_levels(self.leaves.len());
         let mut i = 0;
         let parent = loop {
             debug_assert!(links.room[i] <= levels);
@@ -961,6 +970,36 @@ impl Tree {
 #[cfg(test)]
 mod incremental_tests {
     use super::*;
+
+    #[test]
+    fn incremental_depth_budget_keeps_every_coincident_leaf_queryable() {
+        let mut manager = Manager::new(0.0);
+        manager.reserve(513).unwrap();
+        let bounds = Area::new(Vector::ZERO, Vector::ONE);
+        for id in 0..513 {
+            manager
+                .insert_proxy(
+                    bounds,
+                    Vector::ZERO,
+                    CollisionFilter::ALL,
+                    id,
+                    u64::from(id),
+                )
+                .unwrap();
+            manager.commit_sparse_updates();
+        }
+        validate(&manager);
+        let mut seen = [false; 513];
+        manager.committed().query_aabb_with(
+            bounds,
+            CollisionFilter::ALL,
+            SimdMode::Scalar4,
+            |id| {
+                assert!(!core::mem::replace(&mut seen[id as usize], true));
+            },
+        );
+        assert!(seen.into_iter().all(|hit| hit));
+    }
 
     #[test]
     fn rebuild_reuses_both_buffers_and_replays_after_a_pinned_generation() {

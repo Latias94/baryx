@@ -8,7 +8,12 @@ const EXIT_PADDING: f32 = 4.0 * f32::EPSILON;
 /// allowance both when queuing children and after a closer leaf tightens it.
 #[inline(always)]
 pub(super) fn padded_limit(t: f32) -> f32 {
-    t + crate::math::max_f32(t * EXIT_PADDING, f32::from_bits(1))
+    let padding = crate::math::max_f32(t * EXIT_PADDING, f32::from_bits(1));
+    if t >= f32::MAX - padding {
+        f32::MAX
+    } else {
+        t + padding
+    }
 }
 
 /// Intersect a point or box sweep before narrowing. Only the root interval is
@@ -49,7 +54,7 @@ pub(super) fn ray_interval<const N: usize>(
             return None;
         }
     }
-    Some((enter, exit))
+    Some((crate::math::canonicalize_zero_f64(enter), exit))
 }
 
 /// The original query bound has already been applied in f64.
@@ -61,11 +66,114 @@ pub(super) fn within_clip<const ROUNDED_HITS: bool>(entry: f64, clip: f32) -> bo
     }
 }
 
-/// Keep the local callback range finite even for stationary rays whose
-/// global clip exceeds f32::MAX. The original f64 interval gates each leaf.
+/// A span outside the callback domain requires per-leaf relocation for a moving ray.
 pub(super) fn local_limit(enter: f64, exit: f64, max_t: f64, pad: f64) -> f32 {
     let span = crate::math::min_f64(max_t - enter, (exit - enter) + pad);
-    crate::math::min_f32(narrow_up_f32(span), f32::MAX)
+    narrow_up_f32(span)
+}
+
+/// Evaluate the point and its envelope at exactly the same (already adjusted) time.
+pub(super) fn rebase_axis(origin: f64, dir: f64, start: f64) -> (f32, f32, f32) {
+    use crate::math::{IntervalF64, compensated_sum3_f64, two_prod_f64};
+    if dir == 0. || start == 0. {
+        return (
+            origin as f32,
+            narrow_down_f32(origin),
+            narrow_up_f32(origin),
+        );
+    }
+    let (p, e) = two_prod_f64(dir, start);
+    let center = compensated_sum3_f64(origin, p, e);
+    let (lo, hi) = IntervalF64::exact(origin)
+        .add(IntervalF64::exact(dir).mul(IntervalF64::exact(start)))
+        .to_f32_bounds();
+    (center as f32, lo, hi)
+}
+
+/// Compare global hits before tie keys, retaining distances smaller than one
+/// ULP of a distant base. Only the public result rounds away the residual.
+#[derive(Default)]
+pub(super) struct RebasedBest(Option<(f64, f64, u64, u32)>);
+
+impl RebasedBest {
+    pub(super) fn record(
+        &mut self,
+        base: f64,
+        hit: Option<f32>,
+        limit: f32,
+        max_t: f64,
+        tie_key: u64,
+        leaf_id: u32,
+    ) -> super::VisitControl {
+        if let Some(t) = hit
+            && t >= 0.
+            && t <= limit
+        {
+            let (global, residual) = crate::math::two_sum_f64(base, f64::from(t));
+            let candidate = (global, residual, tie_key, leaf_id);
+            if global <= max_t && self.0.is_none_or(|prev| candidate < prev) {
+                self.0 = Some(candidate);
+                return super::VisitControl::Clip(t);
+            }
+        }
+        super::VisitControl::Continue
+    }
+
+    pub(super) fn finish(self) -> Option<(f64, u64, u32)> {
+        self.0
+            .map(|(t, _, key, id)| (crate::math::canonicalize_zero_f64(t), key, id))
+    }
+}
+
+/// Keep the traversal and clip in global time when one f32 interval cannot
+/// cover the chunk. A candidate's exact entry becomes its own local zero.
+#[cold]
+pub(super) fn visit_wide<const N: usize>(
+    origin: [(f64, f64); N],
+    dir: [f64; N],
+    start: f64,
+    mut clip: f64,
+    child: impl Fn(usize, usize) -> Option<(u32, [(f32, f32); N])>,
+    mut visit: impl FnMut(usize, [f32; N], f32, f64) -> super::VisitControl,
+) -> f64 {
+    use super::{CHILD_INDEX_MASK, IS_LEAF_BIT, TraversalStack, VisitControl};
+    use crate::math::{clamp_f32, min_f32};
+    let root = (0u32, 0., [(0., 0.); N]);
+    let mut stack = TraversalStack::filled(root);
+    stack.push(root);
+    let mut base = start;
+    while let Some((id, entry, bounds)) = stack.pop() {
+        if entry > clip {
+            continue;
+        }
+        let index = (id & CHILD_INDEX_MASK) as usize;
+        if id & IS_LEAF_BIT != 0 {
+            // Division to obtain entry can put the point just outside a face.
+            let point = core::array::from_fn(|i| {
+                let (lo, hi) = bounds[i];
+                clamp_f32(rebase_axis(origin[i].0, dir[i], entry).0, lo, hi)
+            });
+            let limit = min_f32(narrow_up_f32(clip - entry), f32::MAX);
+            match visit(index, point, limit, entry) {
+                VisitControl::Stop => return entry,
+                VisitControl::Clip(t) if t >= 0. && t <= limit && entry + f64::from(t) <= clip => {
+                    base = entry;
+                    clip = entry + f64::from(t);
+                }
+                _ => {}
+            }
+        } else {
+            let first = stack.len;
+            for slot in 0..4 {
+                if let Some((id, bounds)) = child(index, slot)
+                    && let Some((t, _)) = ray_interval(origin, dir, bounds, clip, 0.)
+                {
+                    stack.insert(first, (id, t, bounds), |a, b| a.1 >= b.1);
+                }
+            }
+        }
+    }
+    base
 }
 
 /// Make the remaining interval exactly representable at a distant endpoint.
@@ -104,7 +212,7 @@ impl<S: Simd4> PreparedAxis<S> {
         // Minkowski expansion. Avoid even forming 0 * infinity in SIMD.
         let wide = abs_f32(dir) <= 1.0e-20
             || max_t >= 1.0e20
-            || !inv.is_finite()
+            || !inv.is_normal()
             || !((root.0 - hi) * inv).is_finite()
             || !((root.1 - lo) * inv).is_finite();
         Self {
@@ -200,6 +308,45 @@ impl<S: Simd4> PreparedSweep3d<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebased_comparison_retains_distances_below_a_global_ulp() {
+        let mut best = RebasedBest::default();
+        let base = (1u64 << 54) as f64;
+        best.record(base, Some(1.), 2., base + 4., 1, 3);
+        best.record(base, Some(0.5), 1., base + 4., 999, 2);
+        assert_eq!(best.finish(), Some((base, 999, 2)));
+    }
+
+    #[test]
+    fn padding_saturates_without_infinite_clips() {
+        for t in [f32::MAX, f32::MAX.next_down(), f32::MAX * 0.5] {
+            assert!(padded_limit(t).is_finite() && padded_limit(t) >= t);
+        }
+        assert_eq!(padded_limit(f32::MAX), f32::MAX);
+    }
+
+    #[test]
+    fn subnormal_reciprocals_select_wide_slabs_for_both_signs() {
+        let s = crate::simd::Scalar4Token;
+        for dir in [3e38f32, -3e38] {
+            assert!((1. / dir).is_subnormal());
+            assert!(PreparedAxis::new(s, (0., 0.), dir, (-1., 1.), 1.).wide);
+        }
+        assert!(!PreparedAxis::new(s, (0., 0.), 25., (-1., 1.), 1.).wide);
+    }
+
+    #[test]
+    fn adjusted_start_encloses_the_exact_product_after_cancellation() {
+        let end = 1e8;
+        let t = rebase_start(1e8_f64.next_down(), end);
+        for d in [3., 7.] {
+            let exact = (t - end) * d;
+            let (center, lo, hi) = rebase_axis(-d * end, d, t);
+            assert_eq!(center, exact as f32);
+            assert!(f64::from(lo) <= exact && exact <= f64::from(hi));
+        }
+    }
 
     #[test]
     fn exit_padding_survives_subnormal_parameters() {

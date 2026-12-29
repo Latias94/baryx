@@ -39,6 +39,69 @@ pub enum VisitControl {
 // quarters after 12 levels and incremental insertion also caps descent.
 const TRAVERSAL_STACK_CAP: usize = 128;
 
+// Both builders fit inline. Preserve every pending sibling even for deeper
+// topologies, allocating spill storage only after exhausting the inline slots.
+struct TraversalStack<T> {
+    inline: [T; TRAVERSAL_STACK_CAP],
+    len: usize,
+    spill: alloc::vec::Vec<T>,
+}
+
+impl<T: Copy> TraversalStack<T> {
+    #[inline]
+    fn new() -> Self
+    where
+        T: Default,
+    {
+        Self::filled(T::default())
+    }
+    fn filled(value: T) -> Self {
+        Self {
+            inline: [value; TRAVERSAL_STACK_CAP],
+            len: 0,
+            spill: alloc::vec::Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        if self.len < TRAVERSAL_STACK_CAP {
+            self.inline[self.len] = value;
+        } else {
+            self.spill.push(value);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        self.len = self.len.checked_sub(1)?;
+        if self.len < TRAVERSAL_STACK_CAP {
+            Some(self.inline[self.len])
+        } else {
+            self.spill.pop()
+        }
+    }
+
+    // Insertion-sort at most four siblings. The group may straddle the spill boundary.
+    #[inline]
+    fn insert(&mut self, start: usize, mut value: T, before: impl Fn(T, T) -> bool) {
+        let mut shifting = false;
+        for i in start..self.len {
+            let slot = if i < TRAVERSAL_STACK_CAP {
+                &mut self.inline[i]
+            } else {
+                &mut self.spill[i - TRAVERSAL_STACK_CAP]
+            };
+            if shifting || before(value, *slot) {
+                shifting = true;
+                core::mem::swap(slot, &mut value);
+            }
+        }
+        self.push(value);
+    }
+}
+
 // Round only after accumulating all axes. A single upward-rounded product
 // in f32 can otherwise prune a point just inside the inclusive limit.
 fn distance_lower_bound<const N: usize>(axes: [(f32, f32); N]) -> f32 {
@@ -55,12 +118,10 @@ fn visit_ordered<L>(
     mut children: impl FnMut(usize, f32) -> ([u32; 4], [f32; 4], u32),
     mut visit: impl FnMut(&L, f32, f32) -> VisitControl,
 ) {
-    let mut stack = [(0u32, 0.0f32); TRAVERSAL_STACK_CAP];
-    let mut len = 1;
+    let mut stack = TraversalStack::new();
+    stack.push((0u32, 0.0f32));
     let mut cutoff = bound(limit);
-    while len > 0 {
-        len -= 1;
-        let (child, entry) = stack[len];
+    while let Some((child, entry)) = stack.pop() {
         if entry > cutoff {
             continue;
         }
@@ -77,7 +138,7 @@ fn visit_ordered<L>(
             continue;
         }
         let (ids, entries, mut mask) = children(index, cutoff);
-        let start = len;
+        let start = stack.len;
         while mask != 0 {
             let slot = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -86,13 +147,7 @@ fn visit_ordered<L>(
                 continue;
             }
             // Insertion-sort just these siblings. Equal entries pop in slot order.
-            let mut i = len;
-            while i > start && stack[i - 1].1 <= distance {
-                stack[i] = stack[i - 1];
-                i -= 1;
-            }
-            stack[i] = (ids[slot], distance);
-            len += 1;
+            stack.insert(start, (ids[slot], distance), |a, b| a.1 >= b.1);
         }
     }
 }
@@ -105,6 +160,291 @@ mod tests {
         simd::SimdMode,
     };
     use alloc::vec::Vec;
+
+    #[test]
+    fn sorted_siblings_cross_the_inline_stack_boundary_without_losing_ties() {
+        let mut stack = TraversalStack::new();
+        for i in 0..TRAVERSAL_STACK_CAP - 2 {
+            stack.push((i, 0));
+        }
+        let start = stack.len;
+        for (i, key) in [2, 1, 2, 3].into_iter().enumerate() {
+            stack.insert(start, (i, key), |a, b| a.1 >= b.1);
+            if i < 2 {
+                assert_eq!(stack.spill.capacity(), 0);
+            }
+        }
+        for pair in [(1, 1), (0, 2), (2, 2), (3, 3)] {
+            assert_eq!(stack.pop(), Some(pair));
+        }
+        for i in (0..start).rev() {
+            assert_eq!(stack.pop(), Some((i, 0)));
+        }
+        assert!(stack.pop().is_none());
+    }
+
+    macro_rules! ray_regressions {
+        ($module:ident,$tree:ident,$leaf:ident,$area:ident,$v:ident,$dv:ident,$ray:ident,$chunk:ident) => {
+            mod $module {
+                use super::*;
+                use crate::math::{narrow_down_f32, $dv};
+                const MODES: &[SimdMode] = &[
+                    SimdMode::Scalar4,
+                    SimdMode::Wide4,
+                    SimdMode::Auto,
+                    #[cfg(target_arch = "x86_64")]
+                    SimdMode::Avx2,
+                ];
+                const ALL: CollisionFilter = CollisionFilter::ALL;
+
+                fn point(x: f32, leaf_id: u32, tie_key: u64) -> $leaf {
+                    let p = $v::X * x;
+                    $leaf {
+                        bounds: $area::new(p, p),
+                        leaf_id,
+                        tie_key,
+                        filter: ALL,
+                    }
+                }
+
+                #[test]
+                fn entries_are_directed_and_stable_across_wide_dispatch() {
+                    let tree = $tree::build_sah(alloc::vec![point(1.5, 1, 1)]);
+                    let zero = $tree::build_sah(alloc::vec![point(0., 1, 1)]);
+                    for &mode in MODES {
+                        for max_t in [1., 1e20, f32::MAX] {
+                            let ray = $ray {
+                                origin: $v::ZERO,
+                                dir: $v::X * 10.,
+                                max_t,
+                            };
+                            let hit = tree
+                                .cast_ray(ray, ALL, mode, |_, entry, _| Some(entry))
+                                .unwrap();
+                            assert_eq!(hit.t, narrow_down_f32(0.15));
+                            let ray = $ray { dir: -$v::X, ..ray };
+                            let hit = zero
+                                .cast_ray(ray, ALL, mode, |_, entry, _| Some(entry))
+                                .unwrap();
+                            assert_eq!(hit.t.to_bits(), 0);
+                        }
+                    }
+                }
+
+                #[test]
+                fn bounded_cast_compares_rounded_ties_across_trees() {
+                    let leaf = point(1., 2, 1);
+                    let tree = $tree::build_sah(alloc::vec![leaf]);
+                    let both = $tree::build_sah(alloc::vec![point(0.5, 1, 999), leaf]);
+                    let ray = $ray {
+                        origin: $v::ZERO,
+                        dir: $v::X * 25.,
+                        max_t: 1.,
+                    };
+                    let clip = 1.0_f32 / 25.;
+                    for &mode in MODES {
+                        let hit = tree
+                            .cast_ray_bounded(ray, clip, ALL, mode, |_, _, max| {
+                                assert_eq!(max, 1.);
+                                Some(clip)
+                            })
+                            .unwrap();
+                        assert_eq!(hit.leaf_id, 2);
+                        assert_eq!(
+                            Some(hit),
+                            both.cast_ray(ray, ALL, mode, |_, _, _| Some(clip))
+                        );
+                        assert!(
+                            tree.cast_ray($ray { max_t: clip, ..ray }, ALL, mode, |_, _, _| Some(
+                                clip
+                            ))
+                            .is_none()
+                        );
+                        assert!(
+                            tree.cast_ray_bounded(
+                                ray,
+                                clip.next_down(),
+                                ALL,
+                                mode,
+                                |_, _, _| Some(clip.next_down())
+                            )
+                            .is_none()
+                        );
+                    }
+                }
+
+                #[test]
+                fn subnormal_reciprocal_keeps_a_grazing_endpoint() {
+                    for sign in [1., -1.] {
+                        let dir = ($v::X * 3e38 + $v::Y * 2e38) * sign;
+                        let p = dir * 0.5;
+                        let tree = $tree::build_sah(alloc::vec![$leaf {
+                            bounds: $area::new(p, p),
+                            ..point(0., 1, 1)
+                        }]);
+                        for &mode in MODES {
+                            let ray = $ray {
+                                origin: $v::ZERO,
+                                dir,
+                                max_t: 0.5,
+                            };
+                            assert_eq!(
+                                tree.cast_ray(ray, ALL, mode, |_, t, _| Some(t)).unwrap().t,
+                                0.5
+                            );
+                        }
+                    }
+                }
+
+                #[test]
+                fn distant_diagonal_grazes_a_zero_width_corner() {
+                    let chunk = $chunk::prepare($dv::ZERO, alloc::vec![point(0., 1, 1)]);
+                    let origin = $dv::X * (-3e8) + $dv::Y * (-7e8);
+                    let dir = $v::X * 3. + $v::Y * 7.;
+                    for &mode in MODES {
+                        for end in [1e8, 1e8 + 0.123, 2e8] {
+                            let hit = chunk
+                                .cast_ray_f64_rebased(
+                                    origin,
+                                    dir,
+                                    end,
+                                    ALL,
+                                    mode,
+                                    |_, p, entry, max| {
+                                        let t = -p.x / 3.;
+                                        assert_eq!(t, -p.y / 7.);
+                                        assert!(entry <= t && t <= max);
+                                        Some(t)
+                                    },
+                                )
+                                .unwrap();
+                            assert_eq!(hit.t, 1e8);
+                        }
+                        assert!(
+                            chunk
+                                .cast_ray_f64_rebased(
+                                    origin,
+                                    dir,
+                                    1e8_f64.next_down(),
+                                    ALL,
+                                    mode,
+                                    |_, _, e, _| Some(e)
+                                )
+                                .is_none()
+                        );
+                    }
+                }
+
+                #[test]
+                fn moving_span_beyond_single_precision_orders_global_hits_and_clips() {
+                    let mut ignored = point(2., 1, 0);
+                    ignored.filter = CollisionFilter::new(2, 2);
+                    let chunk = $chunk::prepare(
+                        $dv::ZERO,
+                        alloc::vec![point(200., 3, 1), ignored, point(100., 2, 999)],
+                    );
+                    let filter = CollisionFilter::new(1, 1);
+                    let origin = $dv::X * 2.;
+                    let dir = $v::X * 1e-37;
+                    let expected = 98. / f64::from(dir.x);
+                    assert!(expected > f64::from(f32::MAX));
+                    for &mode in MODES {
+                        for exact in [true, false] {
+                            let hit = chunk
+                                .cast_ray_f64_rebased(
+                                    origin,
+                                    dir,
+                                    1e40,
+                                    filter,
+                                    mode,
+                                    |leaf, p, entry, limit| {
+                                        assert!(
+                                            entry.is_finite()
+                                                && entry < f32::MAX
+                                                && limit.is_finite()
+                                        );
+                                        Some(if exact {
+                                            (leaf.bounds.min.x - p.x) / dir.x
+                                        } else {
+                                            entry
+                                        })
+                                    },
+                                )
+                                .unwrap();
+                            assert_eq!((hit.leaf_id, hit.t), (2, expected));
+                        }
+                        let mut times = Vec::new();
+                        chunk.visit_ray_f64_rebased_with_base(
+                            origin,
+                            dir,
+                            1e40,
+                            filter,
+                            mode,
+                            |_, _, entry, _, base| {
+                                times.push(base + f64::from(entry));
+                                VisitControl::Continue
+                            },
+                        );
+                        assert_eq!(times, [expected, 198. / f64::from(dir.x)]);
+                        let mut ids = Vec::new();
+                        let base = chunk.visit_ray_f64_rebased(
+                            origin,
+                            dir,
+                            1e40,
+                            filter,
+                            mode,
+                            |leaf, p, entry, _| {
+                                ids.push(leaf.leaf_id);
+                                assert_eq!(p, leaf.bounds.min);
+                                assert_eq!(entry.to_bits(), 0);
+                                if leaf.leaf_id == 3 {
+                                    VisitControl::Stop
+                                } else {
+                                    VisitControl::Continue
+                                }
+                            },
+                        );
+                        assert_eq!(ids, [2, 3]);
+                        assert_eq!(base, Some(198. / f64::from(dir.x)));
+                        ids.clear();
+                        let base = chunk.visit_ray_f64_rebased(
+                            origin,
+                            dir,
+                            1e40,
+                            filter,
+                            mode,
+                            |leaf, _, entry, _| {
+                                ids.push(leaf.leaf_id);
+                                VisitControl::Clip(entry)
+                            },
+                        );
+                        assert_eq!(ids, [2]);
+                        assert_eq!(base, Some(expected));
+                    }
+                }
+            }
+        };
+    }
+    ray_regressions!(
+        planar,
+        Bvh4Tree2d,
+        Bvh4Leaf2d,
+        Aabb2,
+        Vec2,
+        DVec2,
+        Ray2d,
+        StaticChunkBvh4_2d
+    );
+    ray_regressions!(
+        spatial,
+        Bvh4Tree3d,
+        Bvh4Leaf3d,
+        Aabb3,
+        Vec3,
+        DVec3,
+        Ray3d,
+        StaticChunkBvh4_3d
+    );
 
     #[test]
     fn nearest_and_ray_bounds_keep_inclusive_endpoints() {

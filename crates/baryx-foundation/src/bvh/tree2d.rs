@@ -9,14 +9,12 @@ use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node2d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
 use super::slab::{PreparedAxis, padded_limit};
-use crate::math::{
-    Aabb2, DVec2, Vec2, canonicalize_zero_f32, canonicalize_zero_f64, max_f64, narrow_down_f32,
-};
+use crate::math::{Aabb2, DVec2, Vec2, canonicalize_zero_f32, max_f64, narrow_down_f32};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
 const MAX_SAH_DEPTH: usize = 12;
-use super::{TRAVERSAL_STACK_CAP, VisitControl, visit_ordered};
+use super::{TraversalStack, VisitControl, visit_ordered};
 
 /// Input leaf descriptor for building a [`Bvh4Tree2d`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -337,8 +335,8 @@ impl Bvh4Tree2d {
         mode: SimdMode,
         mut visit: impl FnMut(&Bvh4Leaf2d, f32, f32) -> VisitControl,
     ) {
-        let strict = f64::from(crate::math::min_f32(ray.max_t, limit));
-        self.visit_candidates(ray, upper, limit, filter, mode, |leaf, estimate, max| {
+        let mut tied_entry = None;
+        self.visit_candidates(ray, upper, limit, filter, mode, |leaf, _, max| {
             let b = leaf.bounds;
             let Some((entry, _)) = super::slab::ray_interval(
                 [
@@ -347,18 +345,30 @@ impl Bvh4Tree2d {
                 ],
                 [f64::from(ray.dir.x), f64::from(ray.dir.y)],
                 [(b.min.x, b.max.x), (b.min.y, b.max.y)],
-                strict,
+                f64::from(ray.max_t),
                 0.,
             ) else {
                 return VisitControl::Continue;
             };
             // Only refined hits compete in f32 rounding bins. A visitor's
             // explicit clip is a closed endpoint in the original interval.
-            if !super::slab::within_clip::<ROUNDED_HITS>(entry, max) {
+            if !super::slab::within_clip::<ROUNDED_HITS>(entry, crate::math::min_f32(max, limit))
+                && tied_entry != Some(entry)
+            {
                 return VisitControl::Continue;
             }
-            // A reciprocal product can overshoot even an exact endpoint.
-            visit(leaf, crate::math::min_f32(estimate, entry as f32), max)
+            // Keep equal exact entries eligible when refinement returns the
+            // directed lower neighbor itself. External clips never get widened.
+            let lower = canonicalize_zero_f32(narrow_down_f32(entry));
+            let control = visit(leaf, lower, max);
+            if ROUNDED_HITS
+                && let VisitControl::Clip(t) = control
+                && t < max
+                && t >= 0.
+            {
+                tied_entry = (t == lower).then_some(entry);
+            }
+            control
         });
     }
 
@@ -650,14 +660,11 @@ impl Bvh4Tree2d {
         swapped: bool,
         out: &mut Vec<(u32, u32)>,
     ) {
-        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
-        let mut sp = 1usize;
-        stack[0] = node_idx;
+        let mut stack = TraversalStack::<usize>::new();
+        stack.push(node_idx);
         let leaf_id = self.leaves[leaf_slot].leaf_id;
 
-        while sp > 0 {
-            sp -= 1;
-            let cur = stack[sp];
+        while let Some(cur) = stack.pop() {
             let node = &other.nodes[cur];
             for (slot, &cid) in node.child_id.iter().enumerate() {
                 if cid == EMPTY_SLOT {
@@ -684,11 +691,7 @@ impl Bvh4Tree2d {
                         out.push((a, b_id));
                     }
                 } else {
-                    debug_assert!(sp < stack.len(), "BVH4 traversal stack overflow");
-                    if sp < stack.len() {
-                        stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
-                        sp += 1;
-                    }
+                    stack.push((cid & CHILD_INDEX_MASK) as usize);
                 }
             }
         }
@@ -788,28 +791,29 @@ impl StaticChunkBvh4_2d {
     where
         F: FnMut(&Bvh4Leaf2d, Vec2, f32, f32) -> Option<f32>,
     {
-        let mut best = None;
-        let t_enter = self.visit_ray_f64_rebased(
+        let mut best = super::slab::RebasedBest::default();
+        self.visit_ray_f64_rebased_with_base(
             world_origin,
             dir,
             max_t,
             filter,
             mode,
-            |leaf, origin, entry, limit| {
-                record_hit(
-                    &mut best,
-                    leaf,
+            |leaf, origin, entry, limit, base| {
+                best.record(
+                    base,
                     leaf_eval(leaf, origin, entry, limit),
                     limit,
+                    max_t,
+                    leaf.tie_key,
+                    leaf.leaf_id,
                 )
             },
         )?;
-        let hit = best?;
-        let t_global = canonicalize_zero_f64(t_enter + (hit.t as f64));
-        (t_global <= max_t).then_some(RayHit2dF64 {
-            t: t_global,
-            leaf_id: hit.leaf_id,
-            tie_key: hit.tie_key,
+        let (t, tie_key, leaf_id) = best.finish()?;
+        Some(RayHit2dF64 {
+            t,
+            tie_key,
+            leaf_id,
         })
     }
 
@@ -817,6 +821,9 @@ impl StaticChunkBvh4_2d {
     /// rebased origin, or None if the ray could not be rebased. Entries, limits
     /// and clips are local to the supplied origin. Add the returned offset to
     /// a refined local parameter in f64 to obtain its global value.
+    /// If the moving span exceeds f32 range, each leaf gets its own origin at
+    /// entry. The returned base then corresponds to Stop or the last accepted
+    /// Clip, falling back to the chunk start when the visitor only continues.
     pub fn visit_ray_f64_rebased(
         &self,
         world_origin: DVec2,
@@ -825,6 +832,28 @@ impl StaticChunkBvh4_2d {
         filter: CollisionFilter,
         mode: SimdMode,
         mut visit: impl FnMut(&Bvh4Leaf2d, Vec2, f32, f32) -> VisitControl,
+    ) -> Option<f64> {
+        self.visit_ray_f64_rebased_with_base(
+            world_origin,
+            dir,
+            max_t,
+            filter,
+            mode,
+            |leaf, origin, entry, limit, _| visit(leaf, origin, entry, limit),
+        )
+    }
+
+    /// Like [Self::visit_ray_f64_rebased], passing the global base time as the
+    /// final argument on each visit. Use this to reconstruct every candidate's
+    /// time even when the chunk spans more than one local parameter range.
+    pub fn visit_ray_f64_rebased_with_base(
+        &self,
+        world_origin: DVec2,
+        dir: Vec2,
+        max_t: f64,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut visit: impl FnMut(&Bvh4Leaf2d, Vec2, f32, f32, f64) -> VisitControl,
     ) -> Option<f64> {
         if !world_origin.is_finite()
             || !self.origin.is_finite()
@@ -853,14 +882,38 @@ impl StaticChunkBvh4_2d {
             pad,
         )?;
         let t_enter = super::slab::rebase_start(t_enter, max_t);
-        let rebased_f64 = DVec2::new(rel.x + (d64.x * t_enter), rel.y + (d64.y * t_enter));
-        let rebased_origin = Vec2::new(rebased_f64.x as f32, rebased_f64.y as f32);
-        let local_max_t = super::slab::local_limit(t_enter, t_exit, max_t, pad);
-        // Enclose the true point with directed rounding on each axis. The
-        // existing sweep slabs then account for both signs of the direction.
-        let query = Aabb2::from_f64_offset(Aabb2::new(Vec2::ZERO, Vec2::ZERO), rebased_f64);
-        if !query.min.is_finite() || !query.max.is_finite() {
-            return None;
+        let mut local_max_t = super::slab::local_limit(t_enter, t_exit, max_t, pad);
+        if dir == Vec2::ZERO {
+            local_max_t = crate::math::min_f32(local_max_t, f32::MAX);
+        }
+        let [x, y] =
+            core::array::from_fn(|i| super::slab::rebase_axis(orig_arr[i].0, dir_arr[i], t_enter));
+        let rebased_origin = Vec2::new(x.0, y.0);
+        let query = Aabb2::new(Vec2::new(x.1, y.1), Vec2::new(x.2, y.2));
+        if !local_max_t.is_finite() || !query.min.is_finite() || !query.max.is_finite() {
+            return Some(super::slab::visit_wide(
+                orig_arr,
+                dir_arr,
+                t_enter,
+                max_t,
+                |index, slot| {
+                    let id = self.tree.nodes[index].child_id[slot];
+                    if id == EMPTY_SLOT || !self.tree.slot_filter(index, slot).matches(filter) {
+                        return None;
+                    }
+                    let b = self.tree.slot_aabb(index, slot);
+                    Some((id, [(b.min.x, b.max.x), (b.min.y, b.max.y)]))
+                },
+                |index, point, limit, base| {
+                    visit(
+                        &self.tree.leaves[index],
+                        Vec2::new(point[0], point[1]),
+                        0.,
+                        limit,
+                        base,
+                    )
+                },
+            ));
         }
         let ray = Ray2d {
             origin: query.min,
@@ -888,7 +941,13 @@ impl StaticChunkBvh4_2d {
                 if local > limit {
                     return VisitControl::Continue;
                 }
-                visit(leaf, rebased_origin, local, limit)
+                visit(
+                    leaf,
+                    rebased_origin,
+                    canonicalize_zero_f32(local),
+                    limit,
+                    t_enter,
+                )
             },
         );
         Some(t_enter)
@@ -929,13 +988,11 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery2d<'_, F> {
         let q_memberships = s.splat_u32(self.filter.memberships);
         let zero_u = s.splat_u32(0);
 
-        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
-        let mut sp = 1usize;
-        stack[0] = 0;
+        let mut stack = TraversalStack::<usize>::new();
+        stack.push(0);
 
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.tree.nodes[stack[sp]];
+        while let Some(node_idx) = stack.pop() {
+            let node = &self.tree.nodes[node_idx];
             let ox = s.mask_and(
                 s.cmp_le(s.load_f32s(&node.min_x), q_max_x),
                 s.cmp_ge(s.load_f32s(&node.max_x), q_min_x),
@@ -964,11 +1021,7 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery2d<'_, F> {
                 if (cid & IS_LEAF_BIT) != 0 {
                     (self.visit)(self.tree.leaves[(cid & CHILD_INDEX_MASK) as usize].leaf_id);
                 } else {
-                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                    if sp < stack.len() {
-                        stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
-                        sp += 1;
-                    }
+                    stack.push((cid & CHILD_INDEX_MASK) as usize);
                 }
             }
         }
@@ -1277,6 +1330,57 @@ fn sah_partition_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_queries_visit_every_sibling_beyond_inline_capacity() {
+        let filter = CollisionFilter::ALL;
+        let mode = SimdMode::Scalar4;
+        let bounds = Aabb2::new(-Vec2::ONE, Vec2::ONE);
+        let leaf = Bvh4Leaf2d {
+            bounds,
+            filter,
+            leaf_id: 7,
+            tie_key: 0,
+        };
+        // Ordered queries descend the first tied slot, overlap queries the last.
+        for spine in [0, 3] {
+            let mut tree = Bvh4Tree2d::build_sah(alloc::vec![leaf;4]);
+            let terminal = tree.nodes[0];
+            let mut parent = 0;
+            let levels = 64;
+            for _ in 0..levels {
+                let next = tree.nodes.len();
+                for slot in 0..4 {
+                    tree.nodes[parent].child_id[slot] =
+                        tree.nodes.len() as u32 | ALL_FILTERS_OPEN_BIT;
+                    tree.nodes.push(terminal);
+                }
+                parent = next + spine;
+            }
+            let expected = (levels * 3 + 1) * 4;
+            let mut count = 0;
+            tree.query_aabb_with(bounds, filter, mode, |_| count += 1);
+            assert_eq!(count, expected);
+            count = 0;
+            tree.visit_ray(
+                Ray2d {
+                    origin: Vec2::ZERO,
+                    dir: Vec2::X,
+                    max_t: 1.,
+                },
+                filter,
+                mode,
+                |_, _, _| {
+                    count += 1;
+                    VisitControl::Continue
+                },
+            );
+            assert_eq!(count, expected);
+            let mut pairs = Vec::new();
+            Bvh4Tree2d::build_sah(alloc::vec![leaf]).query_cross_pairs(&tree, &mut pairs);
+            assert_eq!(pairs.len(), expected);
+        }
+    }
 
     #[test]
     fn chunk_rebase_and_box_sweep_preserve_local_precision() {

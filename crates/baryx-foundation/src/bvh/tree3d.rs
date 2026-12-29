@@ -10,14 +10,14 @@ use super::node::{
 };
 use super::slab::{PreparedSweep3d, padded_limit};
 use crate::math::{
-    Aabb3, DVec3, Vec3, canonicalize_zero_f32, canonicalize_zero_f64, max_f32, max_f64, min_f32,
-    narrow_down_f32, narrow_up_f32,
+    Aabb3, DVec3, Vec3, canonicalize_zero_f32, max_f32, max_f64, min_f32, narrow_down_f32,
+    narrow_up_f32,
 };
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
 const MAX_SAH_DEPTH: usize = 12;
-use super::{TRAVERSAL_STACK_CAP, VisitControl, visit_ordered};
+use super::{TraversalStack, VisitControl, visit_ordered};
 
 /// Input leaf descriptor for [`crate::bvh::Bvh4Tree3d::build_sah`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -359,8 +359,8 @@ impl Bvh4Tree3d {
         mode: SimdMode,
         mut visit: impl FnMut(&Bvh4Leaf3d, f32, f32) -> VisitControl,
     ) {
-        let strict = f64::from(crate::math::min_f32(ray.max_t, limit));
-        self.visit_candidates(ray, upper, limit, filter, mode, |leaf, estimate, max| {
+        let mut tied_entry = None;
+        self.visit_candidates(ray, upper, limit, filter, mode, |leaf, _, max| {
             let b = leaf.bounds;
             let Some((entry, _)) = super::slab::ray_interval(
                 [
@@ -374,18 +374,30 @@ impl Bvh4Tree3d {
                     f64::from(ray.dir.z),
                 ],
                 [(b.min.x, b.max.x), (b.min.y, b.max.y), (b.min.z, b.max.z)],
-                strict,
+                f64::from(ray.max_t),
                 0.,
             ) else {
                 return VisitControl::Continue;
             };
             // Only refined hits compete in f32 rounding bins. A visitor's
             // explicit clip is a closed endpoint in the original interval.
-            if !super::slab::within_clip::<ROUNDED_HITS>(entry, max) {
+            if !super::slab::within_clip::<ROUNDED_HITS>(entry, crate::math::min_f32(max, limit))
+                && tied_entry != Some(entry)
+            {
                 return VisitControl::Continue;
             }
-            // A reciprocal product can overshoot even an exact endpoint.
-            visit(leaf, crate::math::min_f32(estimate, entry as f32), max)
+            // Keep equal exact entries eligible when refinement returns the
+            // directed lower neighbor itself. External clips never get widened.
+            let lower = canonicalize_zero_f32(narrow_down_f32(entry));
+            let control = visit(leaf, lower, max);
+            if ROUNDED_HITS
+                && let VisitControl::Clip(t) = control
+                && t < max
+                && t >= 0.
+            {
+                tied_entry = (t == lower).then_some(entry);
+            }
+            control
         });
     }
 
@@ -726,14 +738,11 @@ impl Bvh4Tree3d {
         swapped: bool,
         out: &mut Vec<(u32, u32)>,
     ) {
-        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
-        let mut sp = 1usize;
-        stack[0] = node_idx;
+        let mut stack = TraversalStack::<usize>::new();
+        stack.push(node_idx);
         let leaf_id = self.leaves[leaf_slot].leaf_id;
 
-        while sp > 0 {
-            sp -= 1;
-            let cur = stack[sp];
+        while let Some(cur) = stack.pop() {
             let node = &other.nodes[cur];
             for (slot, &cid) in node.child_id.iter().enumerate() {
                 if cid == EMPTY_SLOT {
@@ -760,11 +769,7 @@ impl Bvh4Tree3d {
                         out.push((a, b_id));
                     }
                 } else {
-                    debug_assert!(sp < stack.len(), "BVH4 traversal stack overflow");
-                    if sp < stack.len() {
-                        stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
-                        sp += 1;
-                    }
+                    stack.push((cid & CHILD_INDEX_MASK) as usize);
                 }
             }
         }
@@ -887,28 +892,29 @@ impl StaticChunkBvh4_3d {
     where
         F: FnMut(&Bvh4Leaf3d, Vec3, f32, f32) -> Option<f32>,
     {
-        let mut best = None;
-        let t_enter = self.visit_ray_f64_rebased(
+        let mut best = super::slab::RebasedBest::default();
+        self.visit_ray_f64_rebased_with_base(
             world_origin,
             dir,
             max_t,
             filter,
             mode,
-            |leaf, origin, entry, limit| {
-                record_hit(
-                    &mut best,
-                    leaf,
+            |leaf, origin, entry, limit, base| {
+                best.record(
+                    base,
                     leaf_eval(leaf, origin, entry, limit),
                     limit,
+                    max_t,
+                    leaf.tie_key,
+                    leaf.leaf_id,
                 )
             },
         )?;
-        let hit = best?;
-        let t_global = canonicalize_zero_f64(t_enter + (hit.t as f64));
-        (t_global <= max_t).then_some(RayHit3dF64 {
-            t: t_global,
-            leaf_id: hit.leaf_id,
-            tie_key: hit.tie_key,
+        let (t, tie_key, leaf_id) = best.finish()?;
+        Some(RayHit3dF64 {
+            t,
+            tie_key,
+            leaf_id,
         })
     }
 
@@ -916,6 +922,9 @@ impl StaticChunkBvh4_3d {
     /// rebased origin, or None if the ray could not be rebased. Entries, limits
     /// and clips are local to the supplied origin. Add the returned offset to
     /// a refined local parameter in f64 to obtain its global value.
+    /// If the moving span exceeds f32 range, each leaf gets its own origin at
+    /// entry. The returned base then corresponds to Stop or the last accepted
+    /// Clip, falling back to the chunk start when the visitor only continues.
     pub fn visit_ray_f64_rebased(
         &self,
         world_origin: DVec3,
@@ -924,6 +933,28 @@ impl StaticChunkBvh4_3d {
         filter: CollisionFilter,
         mode: SimdMode,
         mut visit: impl FnMut(&Bvh4Leaf3d, Vec3, f32, f32) -> VisitControl,
+    ) -> Option<f64> {
+        self.visit_ray_f64_rebased_with_base(
+            world_origin,
+            dir,
+            max_t,
+            filter,
+            mode,
+            |leaf, origin, entry, limit, _| visit(leaf, origin, entry, limit),
+        )
+    }
+
+    /// Like [Self::visit_ray_f64_rebased], passing the global base time as the
+    /// final argument on each visit. Use this to reconstruct every candidate's
+    /// time even when the chunk spans more than one local parameter range.
+    pub fn visit_ray_f64_rebased_with_base(
+        &self,
+        world_origin: DVec3,
+        dir: Vec3,
+        max_t: f64,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut visit: impl FnMut(&Bvh4Leaf3d, Vec3, f32, f32, f64) -> VisitControl,
     ) -> Option<f64> {
         if !world_origin.is_finite()
             || !self.origin.is_finite()
@@ -957,22 +988,41 @@ impl StaticChunkBvh4_3d {
             pad,
         )?;
         let t_enter = super::slab::rebase_start(t_enter, max_t);
-        let rebased_f64 = DVec3::new(
-            rel.x + (d64.x * t_enter),
-            rel.y + (d64.y * t_enter),
-            rel.z + (d64.z * t_enter),
-        );
-        let rebased_origin = Vec3::new(
-            rebased_f64.x as f32,
-            rebased_f64.y as f32,
-            rebased_f64.z as f32,
-        );
-        let local_max_t = super::slab::local_limit(t_enter, t_exit, max_t, pad);
-        // Enclose the true point with directed rounding on each axis. The
-        // existing sweep slabs then account for both signs of the direction.
-        let query = Aabb3::from_f64_offset(Aabb3::new(Vec3::ZERO, Vec3::ZERO), rebased_f64);
-        if !query.min.is_finite() || !query.max.is_finite() {
-            return None;
+        let mut local_max_t = super::slab::local_limit(t_enter, t_exit, max_t, pad);
+        if dir == Vec3::ZERO {
+            local_max_t = crate::math::min_f32(local_max_t, f32::MAX);
+        }
+        let [x, y, z] =
+            core::array::from_fn(|i| super::slab::rebase_axis(orig_arr[i].0, dir_arr[i], t_enter));
+        let rebased_origin = Vec3::new(x.0, y.0, z.0);
+        let query = Aabb3::new(Vec3::new(x.1, y.1, z.1), Vec3::new(x.2, y.2, z.2));
+        if !local_max_t.is_finite() || !query.min.is_finite() || !query.max.is_finite() {
+            return Some(super::slab::visit_wide(
+                orig_arr,
+                dir_arr,
+                t_enter,
+                max_t,
+                |index, slot| {
+                    let id = self.tree.nodes[index].child_id[slot];
+                    if id == EMPTY_SLOT || !self.tree.slot_filter(index, slot).matches(filter) {
+                        return None;
+                    }
+                    let b = self.tree.slot_aabb(index, slot);
+                    Some((
+                        id,
+                        [(b.min.x, b.max.x), (b.min.y, b.max.y), (b.min.z, b.max.z)],
+                    ))
+                },
+                |index, point, limit, base| {
+                    visit(
+                        &self.tree.leaves[index],
+                        Vec3::new(point[0], point[1], point[2]),
+                        0.,
+                        limit,
+                        base,
+                    )
+                },
+            ));
         }
         let ray = Ray3d {
             origin: query.min,
@@ -1000,7 +1050,13 @@ impl StaticChunkBvh4_3d {
                 if local > limit {
                     return VisitControl::Continue;
                 }
-                visit(leaf, rebased_origin, local, limit)
+                visit(
+                    leaf,
+                    rebased_origin,
+                    canonicalize_zero_f32(local),
+                    limit,
+                    t_enter,
+                )
             },
         );
         Some(t_enter)
@@ -1028,13 +1084,10 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery3d<'_, F> {
         let q_filters = s.splat_u32(self.filter.filters);
         let zero_u = s.splat_u32(0);
 
-        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
-        let mut sp = 1usize;
-        stack[0] = 0;
+        let mut stack = TraversalStack::<usize>::new();
+        stack.push(0);
 
-        while sp > 0 {
-            sp -= 1;
-            let node_idx = stack[sp];
+        while let Some(node_idx) = stack.pop() {
             let node = &self.tree.nodes[node_idx];
 
             let n_min_x = s.load_f32s(&node.min_x);
@@ -1071,11 +1124,7 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery3d<'_, F> {
                 if (cid & IS_LEAF_BIT) != 0 {
                     (self.visit)(self.tree.leaves[(cid & CHILD_INDEX_MASK) as usize].leaf_id);
                 } else {
-                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                    if sp < stack.len() {
-                        stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
-                        sp += 1;
-                    }
+                    stack.push((cid & CHILD_INDEX_MASK) as usize);
                 }
             }
         }
@@ -1156,8 +1205,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
             let q_max_x = s.splat_f32(self.bounds.max.x);
             let q_max_y = s.splat_f32(self.bounds.max.y);
             let q_max_z = s.splat_f32(self.bounds.max.z);
-            let mut stack = [0u32; TRAVERSAL_STACK_CAP];
-            let mut sp = 0usize;
+            let mut stack = TraversalStack::new();
             let mut cur_id = 0u32;
             loop {
                 let i = (cur_id & CHILD_INDEX_MASK) as usize;
@@ -1197,7 +1245,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                                 continue;
                             }
                         } else {
-                            let start = sp;
+                            let start = stack.len;
                             while mask != 0 {
                                 let k = mask.trailing_zeros() as usize;
                                 mask &= mask - 1;
@@ -1209,25 +1257,21 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                                 {
                                     continue;
                                 }
-                                debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                                if sp < stack.len() {
-                                    stack[sp] = child;
-                                    sp += 1;
-                                }
+                                stack.push(child);
                             }
-                            if sp > start {
-                                sp -= 1;
-                                cur_id = stack[sp];
+                            if stack.len > start
+                                && let Some(next) = stack.pop()
+                            {
+                                cur_id = next;
                                 continue;
                             }
                         }
                     }
                 }
-                if sp == 0 {
+                let Some(next) = stack.pop() else {
                     return;
-                }
-                sp -= 1;
-                cur_id = stack[sp];
+                };
+                cur_id = next;
             }
         }
 
@@ -1305,8 +1349,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
             if !root_hit {
                 return;
             }
-            let mut stack = [(0u32, 0.0f32); TRAVERSAL_STACK_CAP];
-            let mut sp = 0usize;
+            let mut stack = TraversalStack::new();
             let mut cur_id = 0u32;
             loop {
                 let i = (cur_id & CHILD_INDEX_MASK) as usize;
@@ -1398,11 +1441,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                                     } else {
                                         (c1, c0, v0)
                                     };
-                                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                                    if sp < stack.len() {
-                                        stack[sp] = (far, far_key);
-                                        sp += 1;
-                                    }
+                                    stack.push((far, far_key));
                                     cur_id = near;
                                     continue;
                                 }
@@ -1425,7 +1464,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                                 (_, true) => &node.min_z,
                                 (_, false) => &node.max_z,
                             };
-                            let start = sp;
+                            let start = stack.len;
                             while mask != 0 {
                                 let k = mask.trailing_zeros() as usize;
                                 mask &= mask - 1;
@@ -1438,38 +1477,23 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                                     continue;
                                 }
                                 let key = keys[k];
-                                debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                                if sp < stack.len() {
-                                    // Push farthest first so nearest sits on top of stack.
-                                    let mut j = sp;
-                                    while j > start
-                                        && if positive {
-                                            stack[j - 1].1 < key
-                                        } else {
-                                            stack[j - 1].1 > key
-                                        }
-                                    {
-                                        stack[j] = stack[j - 1];
-                                        j -= 1;
-                                    }
-                                    stack[j] = (child, key);
-                                    sp += 1;
-                                }
+                                stack.insert(start, (child, key), |a, b| {
+                                    if positive { a.1 > b.1 } else { a.1 < b.1 }
+                                });
                             }
-                            if sp > start {
-                                sp -= 1;
-                                cur_id = stack[sp].0;
+                            if stack.len > start
+                                && let Some(next) = stack.pop()
+                            {
+                                cur_id = next.0;
                                 continue;
                             }
                         }
                     }
                 }
                 loop {
-                    if sp == 0 {
+                    let Some((id, key)) = stack.pop() else {
                         return;
-                    }
-                    sp -= 1;
-                    let (id, key) = stack[sp];
+                    };
                     if if positive {
                         key <= active_hi
                     } else {
@@ -1486,8 +1510,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
         let prepared = PreparedSweep3d::new(s, self.bounds, dir, self.root_bounds, self.max_t);
         let mut limit = padded_limit(self.max_t);
         let mut limit_v = s.splat_f32(limit);
-        let mut stack = [(0u32, 0.0f32); TRAVERSAL_STACK_CAP];
-        let mut sp = 0usize;
+        let mut stack = TraversalStack::new();
         let mut cur_id = 0u32;
         loop {
             let i = (cur_id & CHILD_INDEX_MASK) as usize;
@@ -1523,7 +1546,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                     } else {
                         let mut entries = [0.0; 4];
                         s.store_f32s(t, &mut entries);
-                        let start = sp;
+                        let start = stack.len;
                         while mask != 0 {
                             let k = mask.trailing_zeros() as usize;
                             mask &= mask - 1;
@@ -1535,31 +1558,21 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                             {
                                 continue;
                             }
-                            debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                            if sp < stack.len() {
-                                let mut j = sp;
-                                while j > start && stack[j - 1].1 < entries[k] {
-                                    stack[j] = stack[j - 1];
-                                    j -= 1;
-                                }
-                                stack[j] = (child, entries[k]);
-                                sp += 1;
-                            }
+                            stack.insert(start, (child, entries[k]), |a, b| a.1 > b.1);
                         }
-                        if sp > start {
-                            sp -= 1;
-                            cur_id = stack[sp].0;
+                        if stack.len > start
+                            && let Some(next) = stack.pop()
+                        {
+                            cur_id = next.0;
                             continue;
                         }
                     }
                 }
             }
             loop {
-                if sp == 0 {
+                let Some((id, entry)) = stack.pop() else {
                     return;
-                }
-                sp -= 1;
-                let (id, entry) = stack[sp];
+                };
                 if entry <= limit {
                     cur_id = id;
                     break;
@@ -1871,9 +1884,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deep_queries_visit_every_sibling_beyond_inline_capacity() {
+        let filter = CollisionFilter::ALL;
+        let mode = SimdMode::Scalar4;
+        let bounds = Aabb3::new(-Vec3::ONE, Vec3::ONE);
+        let leaf = Bvh4Leaf3d {
+            bounds,
+            filter,
+            leaf_id: 7,
+            tie_key: 0,
+        };
+        // Ordered queries descend the first tied slot, overlap queries the last.
+        for spine in [0, 3] {
+            let mut tree = Bvh4Tree3d::build_sah(alloc::vec![leaf;4]);
+            let terminal = tree.nodes[0];
+            let mut parent = 0;
+            let levels = 64;
+            for _ in 0..levels {
+                let next = tree.nodes.len();
+                for slot in 0..4 {
+                    tree.nodes[parent].child_id[slot] =
+                        tree.nodes.len() as u32 | ALL_FILTERS_OPEN_BIT;
+                    tree.nodes.push(terminal);
+                    tree.node_filters.push([u32::MAX; 4]);
+                }
+                parent = next + spine;
+            }
+            let expected = (levels * 3 + 1) * 4;
+            let mut count = 0;
+            tree.query_aabb_with(bounds, filter, mode, |_| count += 1);
+            assert_eq!(count, expected);
+            count = 0;
+            tree.visit_ray(
+                Ray3d {
+                    origin: Vec3::ZERO,
+                    dir: Vec3::X,
+                    max_t: 1.,
+                },
+                filter,
+                mode,
+                |_, _, _| {
+                    count += 1;
+                    VisitControl::Continue
+                },
+            );
+            assert_eq!(count, expected);
+            let mut pairs = Vec::new();
+            Bvh4Tree3d::build_sah(alloc::vec![leaf]).query_cross_pairs(&tree, &mut pairs);
+            assert_eq!(pairs.len(), expected);
+            for dir in [Vec3::ZERO, Vec3::X, -Vec3::Y, Vec3::X + Vec3::Y] {
+                count = 0;
+                tree.visit_aabb_sweep_closest(bounds, dir, 1., filter, mode, |_| {
+                    count += 1;
+                    None
+                });
+                assert_eq!(count, expected);
+            }
+        }
+    }
+
+    #[test]
     fn deep_four_way_stack_and_bounded_publications() {
         use crate::bvh::{Bvh4Tree3d as Published, DynamicBvh4_3d};
-        assert_eq!(TRAVERSAL_STACK_CAP, 128);
+        assert_eq!(crate::bvh::TRAVERSAL_STACK_CAP, 128);
         let mode = SimdMode::Scalar4;
         let filter = CollisionFilter::ALL;
         let bounds = Aabb3::new(Vec3::splat(-1.), Vec3::splat(1.));
@@ -2393,7 +2466,7 @@ mod tests {
                 )
                 .expect("expected tied sweep hit");
             assert_eq!(hit.leaf_id, 20);
-            assert_eq!(hit.t, 0.15);
+            assert_eq!(hit.t, narrow_down_f32(1.5 / 10.));
         }
     }
 

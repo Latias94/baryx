@@ -70,6 +70,8 @@ extern crate std;
 pub mod binary;
 mod debug_draw;
 pub use debug_draw::{DebugColorMode, DebugDrawFlags, DebugShapeMode};
+mod diff;
+pub use diff::{DiffValue, SleepTransition};
 pub mod disjoint;
 pub mod events;
 pub mod extension;
