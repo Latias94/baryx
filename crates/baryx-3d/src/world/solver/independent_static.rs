@@ -4,7 +4,8 @@ use super::*;
 // The plan packs at most 128 states. Verify its existing lane ownership
 // before changing loop order, without constructing another graph.
 pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) -> bool {
-    if g.modified
+    if !cfg.enable_warm_starting
+        || g.modified
         || cfg.enable_determinism_log
         || g.contacts.len == 0
         || g.spherical.len != 0
@@ -21,6 +22,8 @@ pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) ->
             || b.bounce
             || b.data.extra_len != 0
             || b.data.first.scaled
+            || b.data.first.has_paired
+            || b.data.first.has_rolling
         {
             return false;
         }
@@ -31,6 +34,14 @@ pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) ->
             }
             let i = decode_state_index(id);
             if i >= g.states.len() || seen & (1u128 << i) != 0 {
+                return false;
+            }
+            let r = &g.budgets[i];
+            if r.bits != 0
+                || r.motion.linear != f32::MAX
+                || r.motion.angular != f32::MAX
+                || step::invalid_state(&g.states[i])
+            {
                 return false;
             }
             seen |= 1u128 << i;
@@ -64,82 +75,192 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
                 indices[lane] = i;
                 lanes[lane] = g.states[i];
             }
-            let live = &indices[..batch.len];
-            let Rate { steps, iters } = batch.rate[0];
-            for step in 0..steps {
-                for (v, &i) in lanes.iter_mut().zip(live) {
-                    g.budgets[i].integrate_velocity(v);
-                    if cfg.enable_sleeping && step + 1 == steps {
-                        g.free[i] = (v.lin_vel, v.ang_vel);
-                    }
-                }
-                macro_rules! pass {
-                    ($phase:ident,$iter:expr) => {{
-                        macro_rules! solve {
-                            ($mass:ty) => {
-                                if batch.static_a {
-                                    batch.run_contact::<S, $mass, StaticSideA, { Pass::$phase as u8 }, _, _>(
-                                        s, &mut DummyIo, &mut lanes, step, $iter, cfg,
-                                    );
-                                } else {
-                                    // Use the regular static read (identity rotation) for B.
-                                    let mut fixed = LocalIo { states: &[], indices: [STATIC_DUMMY_ENCODED; W] };
-                                    batch.run_contact::<S, $mass, DynSideA<S, $mass>, { Pass::$phase as u8 }, _, _>(
-                                        s, &mut lanes, &mut fixed, step, $iter, cfg,
-                                    );
-                                }
-                            };
-                        }
-                        if batch.isotropic {
-                            solve!(IsoMass<S>);
-                        } else {
-                            solve!(FullMass<S>);
-                        }
-                    }};
-                }
-                if cfg.enable_warm_starting {
-                    pass!(Warm, 0);
-                }
-                if step == 0 {
-                    sanitize(&mut lanes[..batch.len]);
-                }
-                for iter in 0..iters {
-                    pass!(Push, iter);
-                }
-                // Scatter the inertia directly while each integrated body is hot.
-                // The ownership check above makes a second endpoint scan redundant.
-                let mut changed = [false; W];
-                let mass = if batch.static_a {
-                    &mut batch.b
-                } else {
-                    &mut batch.a
-                };
-                for (lane, (v, &i)) in lanes.iter_mut().zip(live).enumerate() {
-                    let r = &mut g.budgets[i];
-                    if r.integrate_position(v) && r.rotating && r.refresh_inertia(v, step + 1) {
-                        mass.set_inv_i(lane, r.inv_i);
-                        changed[lane] = true;
-                    }
-                }
-                if changed.contains(&true) {
-                    let m = FullMass::read(s, mass);
-                    let (a, b) = if batch.static_a {
-                        (None, Some(m))
-                    } else {
-                        (Some(m), None)
-                    };
-                    let mask = X::load::<W>(s, |i| u8::from(changed[i]) as f32).gt(X::splat(s, 0.));
-                    batch.data.first.refresh_mass(s, a, b, mask, &changed);
-                }
-                for iter in 0..iters {
-                    pass!(Relax, iter);
-                }
-                pass!(Finish, 1);
+            if batch.isotropic {
+                solve::<S, IsoMass<S>, W>(
+                    s,
+                    cfg,
+                    batch,
+                    &mut lanes,
+                    &indices,
+                    &mut g.budgets,
+                    &mut g.free,
+                );
+            } else {
+                solve::<S, FullMass<S>, W>(
+                    s,
+                    cfg,
+                    batch,
+                    &mut lanes,
+                    &indices,
+                    &mut g.budgets,
+                    &mut g.free,
+                );
             }
-            for (v, &i) in lanes.iter_mut().zip(live) {
+            for (v, &i) in lanes.iter_mut().zip(&indices[..batch.len]) {
                 g.budgets[i].finish_motion(v);
                 g.states[i] = *v;
             }
         }
+    }
+}
+
+// Only the gyro and axis-angle routines need a scalar angular view. The
+// constraint passes operate directly on one wide body, including its pose.
+struct IndependentStaticState<S: Simd, C: ContactMass<S>> {
+    body: ContactBody<S, C>,
+    dv: V<S>,
+    damping: X<S>,
+    basis: StaticBasis<S>,
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
+    s: S,
+    cfg: SolverConfig,
+    batch: &mut Batch<W, Patches<W>>,
+    lanes: &mut [BodyState3d; W],
+    indices: &[usize; W],
+    budgets: &mut [Budget],
+    free: &mut [(Vec3, Vec3)],
+) {
+    let live = &indices[..batch.len];
+    let active = from_fn(|i| i < batch.len);
+    let all = batch.len == W;
+    let h = batch.h.read(s);
+    let one = X::splat(s, 1.);
+    let mass = if batch.static_a { &batch.b } else { &batch.a };
+    let c = &mut batch.data.first;
+    let mut state = IndependentStaticState {
+        body: ContactBody::<S, C>::gather(s, mass, lanes, true),
+        dv: V::load::<W>(s, |i| budgets[indices[i]].linear) * h,
+        damping: one / (one + h * X::load::<W>(s, |i| budgets[indices[i]].linear_damping)),
+        basis: c.static_basis(s, batch.static_a),
+    };
+    let z = X::splat(s, 0.);
+    let zero = V(z, z, z);
+    let mut fixed = ContactBody {
+        v: zero,
+        w: zero,
+        p: zero,
+        q: zero,
+        qw: one,
+        m: C::read(s, &Mass::<W>::default()),
+    };
+    let Rate { steps, iters } = batch.rate[0];
+    for step in 0..steps {
+        let body = &mut state.body;
+        body.v = ((body.v + state.dv) * state.damping).flush();
+        let mut omega = body.w.lanes::<W>();
+        for (k, &i) in live.iter().enumerate() {
+            omega[k] = budgets[i].angular_velocity(omega[k], lanes[k].delta_rot);
+        }
+        body.w = V::load::<W>(s, |k| omega[k]);
+        if cfg.enable_sleeping && step + 1 == steps {
+            let linear = body.v.lanes::<W>();
+            for (k, &i) in live.iter().enumerate() {
+                free[i] = (linear[k], omega[k]);
+            }
+        }
+        // Move the vector value through the existing side policy. The static
+        // endpoint has zero inverse mass and an identity rotation throughout.
+        macro_rules! pass {
+            ($kernel:ident, $($arg:expr),*) => {{
+                if batch.static_a {
+                    $kernel(s,c,&mut StaticSideA,&mut state.body,$($arg),*);
+                } else {
+                    fixed.v = zero;
+                    fixed.w = zero;
+                    let mut a = DynSideA(state.body);
+                    $kernel(s,c,&mut a,&mut fixed,$($arg),*);
+                    state.body = a.0;
+                }
+            }};
+        }
+        pass!(patch_warm, step, h, &active, step != 0);
+        // Preserve the same exceptional-lane quarantine as the shared path.
+        let finite = |v: V<S>| {
+            let d = v * z;
+            s.mask_and(d.0.eq(z), s.mask_and(d.1.eq(z), d.2.eq(z)))
+        };
+        if step == 0
+            && s.any_true(s.mask_not(s.mask_and(finite(state.body.v), finite(state.body.w))))
+        {
+            state.body.scatter(lanes, &active, all);
+            sanitize(&mut lanes[..batch.len]);
+            state.body = ContactBody::gather(s, mass, lanes, true);
+        }
+        for _ in 0..iters {
+            pass!(patch_push, h, cfg, &active, all, step != 0);
+        }
+        let body = &mut state.body;
+        let mut changed = [false; W];
+        // This bound lies strictly inside every default linear and rigid
+        // speed cap. Exceptional lanes use the original guarded integrator.
+        let regular = s.mask_and(
+            X::splat(s, MAX_LINEAR_SPEED_3D * MAX_LINEAR_SPEED_3D * 0.25).gt(body.v.dot(body.v)),
+            X::splat(s, 1.0e28).gt(body.w.dot(body.w)),
+        );
+        if !s.any_true(s.mask_not(regular)) {
+            body.p = body.p + body.v * h;
+            let mut angular = body.w.lanes::<W>();
+            for (k, &i) in live.iter().enumerate() {
+                let r = &mut budgets[i];
+                let v = &mut lanes[k];
+                v.ang_vel = clamp_vec3_speed(angular[k], r.angular_cap());
+                angular[k] = v.ang_vel;
+                if integrate_rotation(v, r.h, false) && r.rotating && r.refresh_inertia(v, step + 1)
+                {
+                    changed[k] = true;
+                }
+            }
+            body.w = V::load::<W>(s, |k| angular[k]);
+            body.q = V::load::<W>(s, |k| {
+                let q = lanes[k].delta_rot;
+                Vec3::new(q.x, q.y, q.z)
+            });
+            body.qw = X::load::<W>(s, |k| lanes[k].delta_rot.w);
+        } else {
+            body.scatter(lanes, &active, all);
+            let positions = body.p.lanes::<W>();
+            for (k, &i) in live.iter().enumerate() {
+                let r = &mut budgets[i];
+                let v = &mut lanes[k];
+                v.delta_pos = positions[k];
+                if r.integrate_position(v) && r.rotating && r.refresh_inertia(v, step + 1) {
+                    changed[k] = true;
+                }
+            }
+            let previous = body.m;
+            *body = ContactBody::gather(s, mass, lanes, true);
+            body.m = previous;
+        }
+        if changed.contains(&true) {
+            // Only the budget and this body own the evolving inertia. The
+            // prepared columns are immutable until the next tick. Load each
+            // symmetric component once, without allocating extra mass columns.
+            let tensors = from_fn::<_, W, _>(|i| budgets[indices[i]].inv_i);
+            let xx = X::load::<W>(s, |i| tensors[i].xx);
+            let xy = X::load::<W>(s, |i| tensors[i].xy);
+            let xz = X::load::<W>(s, |i| tensors[i].xz);
+            let yy = X::load::<W>(s, |i| tensors[i].yy);
+            let yz = X::load::<W>(s, |i| tensors[i].yz);
+            let zz = X::load::<W>(s, |i| tensors[i].zz);
+            let inertia = M(V(xx, xy, xz), V(xy, yy, yz), V(xz, yz, zz));
+            body.m.set_inertia(inertia);
+            let response = FullMass {
+                mass: body.m.linear_vec(),
+                inertia,
+            };
+            let mask = X::load::<W>(s, |i| u8::from(changed[i]) as f32).gt(z);
+            c.refresh_static(s, response, mask, &changed, &state.basis);
+        }
+        for _ in 0..iters {
+            pass!(patch_relax, h, cfg, &active, all, true);
+        }
+        pass!(patch_finish, 1, cfg, &active, true);
+    }
+    state.body.scatter(lanes, &active, all);
+    for (v, p) in lanes.iter_mut().zip(state.body.p.lanes::<W>()) {
+        v.delta_pos = p;
     }
 }

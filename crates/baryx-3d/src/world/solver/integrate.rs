@@ -51,8 +51,15 @@ impl Budget {
                 .flush_subnormal(),
             self.bits,
         );
+        v.ang_vel = self.angular_velocity(v.ang_vel, v.delta_rot);
+        self.motion.clamp(v);
+    }
+
+    #[inline]
+    pub(super) fn angular_velocity(&self, velocity: Vec3, rotation: Quat) -> Vec3 {
+        let h = self.h;
         let mut w = mask(
-            (v.ang_vel + self.angular * h) * (1.0 / (1.0 + h * self.angular_damping)),
+            (velocity + self.angular * h) * (1.0 / (1.0 + h * self.angular_damping)),
             self.bits >> 3,
         );
         let cap = self.angular_cap();
@@ -68,7 +75,7 @@ impl Budget {
             && m.zz > 0.
             && (m.xx != m.yy || m.yy != m.zz || m.xy != 0. || m.xz != 0. || m.yz != 0.)
         {
-            let q = v.delta_rot * self.rotation;
+            let q = rotation * self.rotation;
             if self.bits & 56 == 0 {
                 w = q.rotate(gyro(m, q.inv_rotate(w), h));
             } else {
@@ -80,12 +87,11 @@ impl Budget {
                 );
             }
         }
-        v.ang_vel = w.flush_subnormal();
-        self.motion.clamp(v);
+        w.flush_subnormal()
     }
 
     #[inline]
-    fn angular_cap(&self) -> f32 {
+    pub(super) fn angular_cap(&self) -> f32 {
         if self.motion.angular == f32::MAX {
             ::core::f32::consts::FRAC_PI_2 / self.h
         } else {

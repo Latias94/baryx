@@ -172,21 +172,59 @@ impl<const W: usize> Patch<W> {
     // A static side contributes neither linear nor angular response. Resolve
     // the side once outside the point loop and retain the shared SPD2 policy.
     #[inline(always)]
-    fn refresh_static<S: Simd, const STATIC_A: bool>(
+    pub(super) fn static_basis<S: Simd>(&self, s: S, static_a: bool) -> StaticBasis<S> {
+        let n = self.normal.read(s);
+        let u = self.u.read(s);
+        let arm = if static_a {
+            self.center_rb.read(s)
+        } else {
+            self.center_ra.read(s)
+        };
+        let v = n.cross(u).flush();
+        let mut moments = [arm; 4];
+        for (dst, pt) in moments.iter_mut().zip(&self.points[..self.max_points]) {
+            *dst = if static_a {
+                pt.rb.read(s)
+            } else {
+                pt.ra.read(s)
+            }
+            .cross(n);
+        }
+        StaticBasis {
+            n,
+            u,
+            v,
+            arm,
+            moments,
+            ru: arm.cross(u),
+            rv: arm.cross(v),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn refresh_static<S: Simd>(
         &mut self,
         s: S,
         body: FullMass<S>,
         mask: S::Mask,
         changed: &[bool; W],
+        basis: &StaticBasis<S>,
     ) {
+        let StaticBasis {
+            n,
+            u,
+            v,
+            arm,
+            moments,
+            ru,
+            rv,
+        } = *basis;
         let z = X::splat(s, 0.);
         let one = X::splat(s, 1.);
-        let n = self.normal.read(s);
         let linear = n.dot(n.had(body.mass));
         let count = self.count.read(s);
         for (k, pt) in self.points[..self.max_points].iter_mut().enumerate() {
-            let arm = if STATIC_A { &pt.rb } else { &pt.ra };
-            let r = arm.read(s).cross(n);
+            let r = moments[k];
             let diag = linear + r.dot(body.inertia.mul(r));
             let valid = diag.gt(z);
             let value = (one / diag.when(valid, one)).when(valid, z);
@@ -201,18 +239,11 @@ impl<const W: usize> Patch<W> {
             self.spin_mass
                 .store(s, spin.when(live, self.spin_mass.read(s)));
         }
-        let arm = if STATIC_A {
-            self.center_rb.read(s)
-        } else {
-            self.center_ra.read(s)
-        };
-        let u = self.u.read(s);
-        let v = n.cross(u).flush();
-        let response = |x: V<S>| x.had(body.mass) + body.inertia.mul(arm.cross(x)).cross(arm);
-        let x = response(u);
+        let x = u.had(body.mass) + body.inertia.mul(ru).cross(arm);
+        let y = v.had(body.mass) + body.inertia.mul(rv).cross(arm);
         let xx = u.dot(x).lanes::<W>();
         let xy = v.dot(x).lanes::<W>();
-        let yy = v.dot(response(v)).lanes::<W>();
+        let yy = v.dot(y).lanes::<W>();
         for (i, &update) in changed.iter().enumerate() {
             if update && self.count.0[i] != 0. {
                 let tm = crate::mass::solve_spd2(SymMat2 {
@@ -228,6 +259,7 @@ impl<const W: usize> Patch<W> {
     }
     // Keep the scalar response order (linear, A, B). Only the final SPD2
     // factorization needs the shared double-precision singularity policy.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(super) fn refresh_mass<S: Simd>(
         &mut self,
         s: S,
@@ -241,8 +273,12 @@ impl<const W: usize> Patch<W> {
         }
         if !self.has_paired && !self.has_rolling && !self.scaled {
             match (a, b) {
-                (None, Some(m)) => return self.refresh_static::<S, true>(s, m, mask, changed),
-                (Some(m), None) => return self.refresh_static::<S, false>(s, m, mask, changed),
+                (None, Some(m)) => {
+                    return self.refresh_static(s, m, mask, changed, &self.static_basis(s, true));
+                }
+                (Some(m), None) => {
+                    return self.refresh_static(s, m, mask, changed, &self.static_basis(s, false));
+                }
                 _ => {}
             }
         }
@@ -376,6 +412,7 @@ impl<const W: usize> Patch<W> {
             }
         }
     }
+    #[inline(always)]
     pub(super) fn record_point_speeds<S: Simd>(&mut self, speeds: &[X<S>; 4], active: &[bool; W]) {
         let Some(cold) = self.cold.as_deref_mut() else {
             return;
@@ -494,13 +531,14 @@ impl<const W: usize> Patch<W> {
     // No rolling, restitution, hit sampling, point masking or local frame
     // conversion. Emit normal rows directly and keep only arms for the centroid.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_isotropic(
+    pub(super) fn prepare_direct(
         &mut self,
         i: usize,
         m: &Manifold3d,
         a: &Rigid,
         b: &Rigid,
         static_a: bool,
+        full_b: bool,
         soft: Softness,
         friction: f32,
         paired: bool,
@@ -513,6 +551,7 @@ impl<const W: usize> Patch<W> {
         let n = m.normal;
         let count = m.point_count as usize;
         let (ia, ib) = (a.inv_i.xx, b.inv_i.xx);
+        let apply_b = |x: Vec3| if full_b { b.inv_i.mul_vec3(x) } else { x * ib };
         let linear_mass = if static_a {
             b.inv_mass
         } else {
@@ -549,7 +588,7 @@ impl<const W: usize> Patch<W> {
             let v = y.cross(n);
             let response = |ua: Vec3, vb: Vec3| {
                 if static_a {
-                    linear + vb.dot(v * ib)
+                    linear + vb.dot(apply_b(v))
                 } else {
                     linear + ua.dot(u * ia) + vb.dot(v * ib)
                 }
@@ -605,10 +644,10 @@ impl<const W: usize> Patch<W> {
             if !static_a {
                 t += (ra.cross(x) * ia).cross(ra);
             }
-            t + (rb.cross(x) * ib).cross(rb)
+            t + apply_b(rb.cross(x)).cross(rb)
         });
         let tangent = project_range(slide, tm, n, u, v);
-        let spin_mass = inv(n.dot(n * if static_a { ib } else { ia + ib }));
+        let spin_mass = inv(n.dot(if static_a { apply_b(n) } else { n * (ia + ib) }));
         let spin = if spin_mass == 0. { 0. } else { spin };
         self.spin_mass.0[i] = spin_mass;
         self.spin.0[i] = spin;
@@ -633,7 +672,7 @@ impl<const W: usize> Patch<W> {
             self.paired.0[i] = 1.;
             if linear > 0.
                 && (static_a || ra.cross(n) * ia == Vec3::ZERO)
-                && rb.cross(n) * ib == Vec3::ZERO
+                && apply_b(rb.cross(n)) == Vec3::ZERO
             {
                 self.has_balanced = true;
                 self.cold.get_or_insert_with(Box::default).balanced.0[i] = 1.;
@@ -795,4 +834,15 @@ impl<const W: usize> Patch<W> {
             && w.roll.is_finite()
             && w.spin.is_finite()
     }
+}
+
+// The contact frame is frozen during TGS. Only the world inertia changes.
+pub(super) struct StaticBasis<S: Simd> {
+    n: V<S>,
+    u: V<S>,
+    v: V<S>,
+    arm: V<S>,
+    moments: [V<S>; 4],
+    ru: V<S>,
+    rv: V<S>,
 }

@@ -328,6 +328,7 @@ impl<const W: usize> StateIo<W> for DummyIo {
     }
 }
 pub(super) trait ContactMass<S: Simd>: Copy {
+    fn set_inertia(&mut self, inertia: M<S>);
     fn scaled(self, mass: X<S>, inertia: X<S>) -> Self;
     fn read<const W: usize>(s: S, r: &Mass<W>) -> Self;
     fn had(self, p: V<S>) -> V<S>;
@@ -344,6 +345,11 @@ pub(super) struct FullMass<S: Simd> {
     pub(super) inertia: M<S>,
 }
 impl<S: Simd> ContactMass<S> for FullMass<S> {
+    #[inline(always)]
+    fn set_inertia(&mut self, inertia: M<S>) {
+        self.inertia = inertia;
+    }
+    #[inline(always)]
     fn scaled(self, mass: X<S>, inertia: X<S>) -> Self {
         Self {
             mass: self.mass * mass,
@@ -419,6 +425,11 @@ pub(super) struct IsoMass<S: Simd> {
     pub(super) inv_i: X<S>,
 }
 impl<S: Simd> ContactMass<S> for IsoMass<S> {
+    #[inline(always)]
+    fn set_inertia(&mut self, inertia: M<S>) {
+        self.inv_i = inertia.0.0;
+    }
+    #[inline(always)]
     fn scaled(self, mass: X<S>, inertia: X<S>) -> Self {
         Self {
             inv_m: self.inv_m * mass,
@@ -797,6 +808,7 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
 }
 pub(super) struct DynSideA<S: Simd, C: ContactMass<S>>(pub(super) ContactBody<S, C>);
 impl<S: Simd, C: ContactMass<S>> SideA<S, C> for DynSideA<S, C> {
+    #[inline(always)]
     fn set_mass(&mut self, mass: C) {
         self.0.m = mass;
     }

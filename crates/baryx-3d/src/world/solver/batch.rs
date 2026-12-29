@@ -729,8 +729,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             View::Contact(p) => {
                 p.first.reset(batch.len);
                 p.extra_len = 0;
-                // Every retained extra patch owns its cold columns from birth.
-                // A mesh can promote from one to eight manifolds on any tick.
+                // Reserve cold columns before a mesh promotes to eight manifolds.
                 if p.extra.len() < 7
                     && batch.ids[..batch.len].iter().any(|&k| {
                         let key = &prep.topology.contacts[k];
@@ -989,7 +988,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     && id_a
                     && id_b
                     && pa.iso_inv_i >= 0.
-                    && pb.iso_inv_i >= 0.
+                    && (pb.iso_inv_i >= 0. || pa.is_static)
                     && restitution == 0.
                     && !da.enable_hit_events
                     && !db.enable_hit_events
@@ -1006,12 +1005,13 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     && let View::Contact(data) = batch.data.view()
                 {
                     finite(friction.is_finite())?;
-                    data.first.prepare_isotropic(
+                    data.first.prepare_direct(
                         i,
                         m,
                         &a,
                         &b,
                         pa.is_static,
+                        pb.iso_inv_i < 0.,
                         soft,
                         friction,
                         paired,
