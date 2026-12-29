@@ -21,12 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAX_PROD_FILE_LINES = 1500
 # Shrink these ceilings as modules are split. New production files get no exceptions.
 FILE_SIZE_ALLOWLIST = {
-    "crates/baryx-3d/src/path.rs": 1506,
-    "crates/baryx-3d/src/world/ccd/pipeline.rs": 1649,
     "crates/baryx-3d/src/world/solver/batch.rs": 1911,
-    "crates/baryx-3d/src/world/trees/coupling.rs": 2988,
-    "crates/baryx-foundation/src/binary/delta.rs": 1967,
-    "src/live_inspector/wire.rs": 1784,
 }
 
 

@@ -8,6 +8,7 @@ use super::{
 use ::core::cmp::Reverse;
 use alloc::collections::BinaryHeap;
 
+mod carried;
 mod pipeline;
 mod search;
 #[cfg(test)]
