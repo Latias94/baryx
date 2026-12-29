@@ -824,3 +824,66 @@ fn rounded_box_tangent_preserves_first_contact_time() {
     assert_eq!(hit.status, ShapeCastStatus::Hit);
     assert!((hit.precise_fraction - 0.5).abs() <= f64::EPSILON);
 }
+
+#[test]
+fn mesh_sweep_context_streams_overflow_in_uncached_order() {
+    use alloc::vec::Vec;
+    let mut context = MeshSweepContext::default();
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.1)).unwrap());
+    let start = Transform3 {
+        p: Vec3::Y,
+        ..Transform3::IDENTITY
+    };
+    let d = -Vec3::Y * 2.;
+    for count in [8, 9, 24, 3] {
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..count {
+            let y = 0.03 * i as f32;
+            vertices.extend([
+                Vec3::new(-2., y, -2.),
+                Vec3::new(0., y, 2.),
+                Vec3::new(2., y, -2.),
+            ]);
+            triangles.push([3 * i, 3 * i + 1, 3 * i + 2]);
+        }
+        let mesh = alloc::sync::Arc::new(crate::TriMesh3d::try_new(vertices, triangles).unwrap());
+        let target = Shape3d::TriMesh(mesh.clone());
+        let mut expected = Vec::new();
+        visit_pivot_hits_3d(
+            &shape,
+            start,
+            d,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &target,
+            Transform3::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            1.,
+            SimdMode::Scalar4,
+            |h| expected.push(h),
+        );
+        assert_eq!(expected.len(), count as usize);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let mut actual = Vec::new();
+            context.visit(
+                &shape,
+                start,
+                d,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                &mesh,
+                Transform3::IDENTITY,
+                1.,
+                ShapeQueryOptions3d::default(),
+                mode,
+                |hit, cache| {
+                    assert_eq!(cache.is_some(), count <= 8);
+                    actual.push(hit);
+                },
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+}

@@ -971,6 +971,57 @@ mod tests {
     use crate::{Box3d, Sphere3d};
 
     #[test]
+    fn rotating_box_interior_matches_initial_gjk_witness() {
+        let half = Vec3::new(0.18, 0.65, 0.18);
+        let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
+        let mesh = crate::TriMesh3d::try_new(
+            alloc::vec![
+                Vec3::new(-2., 0., -2.),
+                Vec3::Z * 2.,
+                Vec3::new(2., 0., -2.)
+            ],
+            alloc::vec![[0, 1, 2]],
+        )
+        .unwrap();
+        let face = mesh.surface_face(0);
+        let side = BackFaceMode::DoubleSided;
+        for height in [0.64, -0.64] {
+            let pose = Transform3 {
+                p: Vec3::Y * height,
+                q: Quat::from_axis_angle(Vec3::X, 0.03),
+            };
+            let mut cast = Motion::new(
+                &shape,
+                pose,
+                -Vec3::Y * 0.02,
+                Vec3::Z * 0.04,
+                Transform3::IDENTITY,
+                1.,
+                128,
+                SimdMode::Scalar4,
+            )
+            .unwrap();
+            cast.mesh = Some(&mesh);
+            let tri = face.vertices.map(|v| wide(v) - wide(pose.p));
+            assert_eq!(
+                cast.box_arc_prefix(half, &tri, face.normal),
+                Some((0., true))
+            );
+            let oracle = cast
+                .advance(
+                    &ShapeSupport::Triangle(&face.vertices),
+                    None,
+                    Some(face),
+                    side,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(oracle.status, ShapeCastStatus::InitialOverlap);
+            assert_eq!(cast.cast_face(face, side), Some(oracle));
+        }
+    }
+
+    #[test]
     fn short_arc_separation_is_certified_in_one_iteration() {
         let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap());
         let ground = Shape3d::Box(Box3d::try_new(Vec3::new(2., 0.1, 2.)).unwrap());
