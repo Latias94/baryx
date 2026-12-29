@@ -54,25 +54,45 @@ impl Tree {
         mask_for: impl Fn(&Node) -> u32,
         visit: &mut impl FnMut(u32),
     ) {
-        let mut stack = TraversalStack::<usize>::new();
-        stack.push(0);
-        while let Some(index) = stack.pop() {
+        let mut stack = TraversalStack::<u32>::new();
+        let mut index = 0usize;
+        loop {
             let node = &self.nodes[index];
             let mut mask = mask_for(node);
-            while mask != 0 {
-                let slot = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let cid = node.child_id[slot];
-                if cid == EMPTY_SLOT || !self.accepts_lane(index, slot, filter) {
-                    continue;
-                }
-                let child = (cid & CHILD_INDEX_MASK) as usize;
-                if cid & IS_LEAF_BIT != 0 {
-                    visit(self.leaves[child].leaf_id);
+            if mask != 0 {
+                if mask & (mask - 1) == 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    let cid = node.child_id[slot];
+                    if cid != EMPTY_SLOT && self.accepts_lane(index, slot, filter) {
+                        let child = (cid & CHILD_INDEX_MASK) as usize;
+                        if cid & IS_LEAF_BIT != 0 {
+                            visit(self.leaves[child].leaf_id);
+                        } else {
+                            index = child;
+                            continue;
+                        }
+                    }
                 } else {
-                    stack.push(child);
+                    while mask != 0 {
+                        let slot = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let cid = node.child_id[slot];
+                        if cid == EMPTY_SLOT || !self.accepts_lane(index, slot, filter) {
+                            continue;
+                        }
+                        let child = cid & CHILD_INDEX_MASK;
+                        if cid & IS_LEAF_BIT != 0 {
+                            visit(self.leaves[child as usize].leaf_id);
+                        } else {
+                            stack.push(child);
+                        }
+                    }
                 }
             }
+            let Some(next) = stack.pop() else {
+                return;
+            };
+            index = next as usize;
         }
     }
 
@@ -274,6 +294,19 @@ impl Tree {
         visit: impl FnMut(&Leaf, f32, f32) -> VisitControl,
     ) {
         self.visit_ray_bounded::<false>(ray, ray.origin, ray.max_t, filter, mode, visit);
+    }
+
+    /// Visits conservative SIMD-pruned ray candidates in front-to-back sibling order without
+    /// a redundant per-leaf `f64` AABB slab re-test. Intended for callers that immediately
+    /// perform exact geometric refinement on each leaf's shape.
+    pub fn visit_ray_candidates(
+        &self,
+        ray: Ray,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        visit: impl FnMut(&Leaf, f32, f32) -> VisitControl,
+    ) {
+        self.visit_candidates(ray, ray.origin, ray.max_t, filter, mode, visit);
     }
 
     /// Visits leaves by increasing squared point-to-box distance within each node.
@@ -594,11 +627,12 @@ impl Tree {
         swapped: bool,
         out: &mut Vec<(u32, u32)>,
     ) {
-        let mut stack = TraversalStack::<usize>::new();
-        stack.push(node_idx);
+        let mut stack = TraversalStack::<u32>::new();
+        stack.push(node_idx as u32);
         let leaf_id = self.leaves[leaf_slot].leaf_id;
 
         while let Some(cur) = stack.pop() {
+            let cur = cur as usize;
             let node = &other.nodes[cur];
             for (slot, &cid) in node.child_id.iter().enumerate() {
                 if cid == EMPTY_SLOT {
@@ -625,7 +659,7 @@ impl Tree {
                         out.push((a, b_id));
                     }
                 } else {
-                    stack.push((cid & CHILD_INDEX_MASK) as usize);
+                    stack.push(cid & CHILD_INDEX_MASK);
                 }
             }
         }

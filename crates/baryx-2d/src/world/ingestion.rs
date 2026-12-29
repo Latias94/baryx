@@ -123,9 +123,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             out.push(id);
         }
         self.shapes.truncate(self.shape_ids.high_water_mark());
-        if count > 0 {
-            self.update_shape_order(true);
-        }
         Ok(())
     }
 

@@ -449,6 +449,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !is_dynamic_state(self.solver_scratch.body_to_encoded[index]) {
             let start = self.active.len();
             self.wake_body_internal(index);
+            self.publish_edits();
             let scratch = &mut self.solver_scratch;
             for &i in &self.active[start..] {
                 recasts.counts[i] = 0;

@@ -130,8 +130,10 @@ impl TriMesh3d {
     }
 }
 impl Cast<'_> {
+    #[inline(always)]
     fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
-        crate::precision::TriangleRay::new(self.origin, self.dir, self.limit).triangle(vertices)
+        crate::precision::TriangleRay::with_axis(self.origin, self.dir, self.axis, self.limit)
+            .triangle(vertices)
     }
 
     #[cold]
@@ -163,60 +165,6 @@ impl Cast<'_> {
             }
         }
         (mask, enter)
-    }
-    #[inline]
-    fn children<S: Simd4>(&self, s: S, tree: &Accel, node: &Node) -> (u32, [f64; 4]) {
-        let o = [self.origin.x, self.origin.y, self.origin.z];
-        let d = [self.dir.x, self.dir.y, self.dir.z];
-        if self.accurate {
-            return self.precise_children(s, tree, node);
-        }
-        // A strictly axial ray only needs two point-in-interval tests
-        // and one moving slab. Maintain its entry for nearest-first pruning.
-        if d[(self.axis + 1) % 3] == 0. && d[(self.axis + 2) % 3] == 0. {
-            let axis = self.axis;
-            let parallel = |k: usize| {
-                let (lo, hi) = tree.slab(s, node, k);
-                let origin = s.splat_f32(o[k] as f32);
-                s.mask_and(s.cmp_le(lo, origin), s.cmp_ge(hi, origin))
-            };
-            let inside = s.mask_and(parallel((axis + 1) % 3), parallel((axis + 2) % 3));
-            let (lo, hi) = tree.slab(s, node, axis);
-            let origin = s.splat_f32(o[axis] as f32);
-            let inv = s.splat_f32(self.reciprocal[axis]);
-            let pad = s.splat_f32(self.pad[axis]);
-            let a = s.mul(s.sub(s.sub(lo, origin), pad), inv);
-            let b = s.mul(s.add(s.sub(hi, origin), pad), inv);
-            let (near, far) = if d[axis] < 0. { (b, a) } else { (a, b) };
-            let segment = s.mask_and(
-                s.cmp_ge(far, s.splat_f32(0.)),
-                s.cmp_le(near, s.splat_f32(narrow_up_f32(self.limit))),
-            );
-            let mut times = [0.; 4];
-            s.store_f32s(near, &mut times);
-            return (s.bitmask(s.mask_and(inside, segment)), times.map(f64::from));
-        }
-        let mut near = s.splat_f32(0.);
-        let mut far = s.splat_f32(narrow_up_f32(self.limit));
-        let mut mask = 15;
-        for k in 0..3 {
-            let (lo, hi) = tree.slab(s, node, k);
-            let origin = s.splat_f32(o[k] as f32);
-            if d[k] == 0. {
-                // Rounding is monotone and both bounds are already f32.
-                mask &= s.bitmask(s.mask_and(s.cmp_le(lo, origin), s.cmp_ge(hi, origin)));
-            } else {
-                let inv = s.splat_f32(self.reciprocal[k]);
-                let pad = s.splat_f32(self.pad[k]);
-                let a = s.mul(s.sub(s.sub(lo, origin), pad), inv);
-                let b = s.mul(s.add(s.sub(hi, origin), pad), inv);
-                near = s.max(near, s.min(a, b));
-                far = s.min(far, s.max(a, b));
-            }
-        }
-        let mut times = [0.; 4];
-        s.store_f32s(near, &mut times);
-        (mask & s.bitmask(s.cmp_le(near, far)), times.map(f64::from))
     }
     fn candidates<S: Simd4>(&self, s: S, p: &Packet) -> u32 {
         if self.accurate {
@@ -264,12 +212,35 @@ impl Cast<'_> {
         );
         p.valid & !s.bitmask(mixed)
     }
-}
-impl Simd4Dispatch for Cast<'_> {
-    type Output = Option<(f64, u32)>;
-    fn call<S: Simd4>(mut self, s: S) -> Self::Output {
+
+    #[inline(always)]
+    fn test_packet<S: Simd4>(&mut self, s: S, p: &Packet, best: &mut Option<(f64, u32)>) {
+        let mut mask = self.candidates(s, p);
+        while mask != 0 {
+            let l = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.back_face_mode == BackFaceMode::IgnoreBackFaces
+                && wide(p.normal(l)).dot(self.dir) > 0.0
+            {
+                continue;
+            }
+            let i = p.ids[l];
+            if let Some(t) = self.triangle(p.vertices(l))
+                && best.is_none_or(|(_, old)| {
+                    t < self.limit
+                        || self.mesh.originals[i as usize] < self.mesh.originals[old as usize]
+                })
+            {
+                *best = Some((t, i));
+                self.limit = t;
+            }
+        }
+    }
+
+    #[cold]
+    fn call_accurate<S: Simd4>(mut self, s: S) -> Option<(f64, u32)> {
         let tree = &self.mesh.accel;
-        let mut stack = [(0., 0); STACK];
+        let mut stack = [(0.0_f64, 0u32); STACK];
         stack[0] = (0., (tree.nodes.len() - 1) as u32);
         let mut len = 1;
         let mut best = None;
@@ -281,31 +252,10 @@ impl Simd4Dispatch for Cast<'_> {
             }
             if id & LEAF != 0 {
                 let p = &tree.packets[(id & !LEAF) as usize];
-                let mut mask = self.candidates(s, p);
-                while mask != 0 {
-                    let l = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    if self.back_face_mode == BackFaceMode::IgnoreBackFaces
-                        && wide(p.normal(l)).dot(self.dir) > 0.0
-                    {
-                        continue;
-                    }
-                    let i = p.ids[l];
-                    if let Some(t) = self.triangle(p.vertices(l))
-                        && best.is_none_or(|(_, old)| {
-                            t < self.limit
-                                || self.mesh.originals[i as usize]
-                                    < self.mesh.originals[old as usize]
-                        })
-                    {
-                        best = Some((t, i));
-                        self.limit = t;
-                    }
-                }
+                self.test_packet(s, p, &mut best);
             } else {
                 let node = &tree.nodes[id as usize];
-                let (mut mask, times) = self.children(s, tree, node);
-                // Insertion sort at most four siblings, nearest at the top.
+                let (mut mask, times) = self.precise_children(s, tree, node);
                 let base = len;
                 while mask != 0 {
                     let l = mask.trailing_zeros() as usize;
@@ -319,6 +269,180 @@ impl Simd4Dispatch for Cast<'_> {
                         pos -= 1;
                     }
                     stack[pos] = (times[l], node.child[l]);
+                    len += 1;
+                }
+            }
+        }
+        best
+    }
+}
+impl Simd4Dispatch for Cast<'_> {
+    type Output = Option<(f64, u32)>;
+    fn call<S: Simd4>(mut self, s: S) -> Self::Output {
+        if self.accurate {
+            return self.call_accurate(s);
+        }
+        let tree = &self.mesh.accel;
+        let fast_quant = tree.fast_quant_params().map(|(base, step)| {
+            (
+                [
+                    s.splat_f32(base[0]),
+                    s.splat_f32(base[1]),
+                    s.splat_f32(base[2]),
+                ],
+                [
+                    s.splat_f32(step[0]),
+                    s.splat_f32(step[1]),
+                    s.splat_f32(step[2]),
+                ],
+            )
+        });
+        let d = [self.dir.x, self.dir.y, self.dir.z];
+        let o_v = [
+            s.splat_f32(self.origin.x as f32),
+            s.splat_f32(self.origin.y as f32),
+            s.splat_f32(self.origin.z as f32),
+        ];
+        let inv_v = [
+            s.splat_f32(self.reciprocal[0]),
+            s.splat_f32(self.reciprocal[1]),
+            s.splat_f32(self.reciprocal[2]),
+        ];
+        let pad_v = [
+            s.splat_f32(self.pad[0]),
+            s.splat_f32(self.pad[1]),
+            s.splat_f32(self.pad[2]),
+        ];
+        let zero_v = s.splat_f32(0.);
+        let axial = d[(self.axis + 1) % 3] == 0. && d[(self.axis + 2) % 3] == 0.;
+        let axis = self.axis;
+        let axis_neg = d[axis] < 0.;
+        let a1 = (axis + 1) % 3;
+        let a2 = (axis + 2) % 3;
+
+        // Compact 8-byte (f32, u32) entries with 64 inline slots (512 B vs 1,552 B);
+        // depth > 21 spills lazily into a fallback Vec.
+        const FAST_STACK: usize = 64;
+        let mut stack = [(0.0_f32, 0u32); FAST_STACK];
+        let mut spill = alloc::vec::Vec::new();
+        stack[0] = (0.0_f32, (tree.nodes.len() - 1) as u32);
+        let mut len = 1usize;
+        let mut best = None;
+        let mut limit_f32 = narrow_up_f32(self.limit);
+        let mut limit_v = s.splat_f32(limit_f32);
+
+        while len != 0 {
+            len -= 1;
+            let (entry, id) = if len < FAST_STACK {
+                stack[len]
+            } else {
+                spill.pop().unwrap()
+            };
+            if f64::from(entry) > self.limit {
+                continue;
+            }
+            if id & LEAF != 0 {
+                let p = &tree.packets[(id & !LEAF) as usize];
+                let old_limit = self.limit;
+                self.test_packet(s, p, &mut best);
+                if self.limit < old_limit {
+                    limit_f32 = narrow_up_f32(self.limit);
+                    limit_v = s.splat_f32(limit_f32);
+                }
+            } else {
+                let node = &tree.nodes[id as usize];
+                let decode_slab = |k: usize| -> (S::F32s, S::F32s) {
+                    if let Some((ref base_v, ref step_v)) = fast_quant {
+                        let lo = s.add(
+                            base_v[k],
+                            s.mul(step_v[k], s.load_f32s(&node.lo[k].map(f32::from))),
+                        );
+                        let hi = s.add(
+                            base_v[k],
+                            s.mul(step_v[k], s.load_f32s(&node.hi[k].map(f32::from))),
+                        );
+                        (lo, hi)
+                    } else {
+                        tree.slab(s, node, k)
+                    }
+                };
+                let (mut mask, times) = if axial {
+                    let (lo1, hi1) = decode_slab(a1);
+                    let in1 = s.mask_and(s.cmp_le(lo1, o_v[a1]), s.cmp_ge(hi1, o_v[a1]));
+                    let (lo2, hi2) = decode_slab(a2);
+                    let in2 = s.mask_and(s.cmp_le(lo2, o_v[a2]), s.cmp_ge(hi2, o_v[a2]));
+                    let inside = s.mask_and(in1, in2);
+                    let (lo, hi) = decode_slab(axis);
+                    let a = s.mul(s.sub(s.sub(lo, o_v[axis]), pad_v[axis]), inv_v[axis]);
+                    let b = s.mul(s.add(s.sub(hi, o_v[axis]), pad_v[axis]), inv_v[axis]);
+                    let (near, far) = if axis_neg { (b, a) } else { (a, b) };
+                    let segment = s.mask_and(s.cmp_ge(far, zero_v), s.cmp_le(near, limit_v));
+                    let mut times = [0.0_f32; 4];
+                    s.store_f32s(near, &mut times);
+                    (s.bitmask(s.mask_and(inside, segment)), times)
+                } else {
+                    let mut near = zero_v;
+                    let mut far = limit_v;
+                    let mut mask = 15u32;
+                    for k in 0..3 {
+                        let (lo, hi) = decode_slab(k);
+                        if d[k] == 0. {
+                            mask &=
+                                s.bitmask(s.mask_and(s.cmp_le(lo, o_v[k]), s.cmp_ge(hi, o_v[k])));
+                        } else {
+                            let a = s.mul(s.sub(s.sub(lo, o_v[k]), pad_v[k]), inv_v[k]);
+                            let b = s.mul(s.add(s.sub(hi, o_v[k]), pad_v[k]), inv_v[k]);
+                            near = s.max(near, s.min(a, b));
+                            far = s.min(far, s.max(a, b));
+                        }
+                    }
+                    let mut times = [0.0_f32; 4];
+                    s.store_f32s(near, &mut times);
+                    (mask & s.bitmask(s.cmp_le(near, far)), times)
+                };
+                // Insertion sort at most four siblings, nearest at the top.
+                let base = len;
+                while mask != 0 {
+                    let l = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let child = node.child[l];
+                    if child == EMPTY {
+                        continue;
+                    }
+                    let entry = (times[l], child);
+                    if len < FAST_STACK {
+                        let mut pos = len;
+                        while pos > base && stack[pos - 1].0 <= entry.0 {
+                            stack[pos] = stack[pos - 1];
+                            pos -= 1;
+                        }
+                        stack[pos] = entry;
+                    } else {
+                        spill.push(entry);
+                        let mut pos = len;
+                        while pos > base {
+                            let prev = if pos - 1 < FAST_STACK {
+                                stack[pos - 1]
+                            } else {
+                                spill[pos - 1 - FAST_STACK]
+                            };
+                            if prev.0 <= entry.0 {
+                                if pos < FAST_STACK {
+                                    stack[pos] = prev;
+                                } else {
+                                    spill[pos - FAST_STACK] = prev;
+                                }
+                                pos -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if pos < FAST_STACK {
+                            stack[pos] = entry;
+                        } else {
+                            spill[pos - FAST_STACK] = entry;
+                        }
+                    }
                     len += 1;
                 }
             }

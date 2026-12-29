@@ -383,6 +383,14 @@ impl Accel {
         (f64::from(self.base[k]) + self.step[k] * f64::from(q)) as f32
     }
     #[inline]
+    pub(super) fn fast_quant_params(&self) -> Option<([f32; 3], [f32; 3])> {
+        if self.step[0] <= WIDE_STEP && self.step[1] <= WIDE_STEP && self.step[2] <= WIDE_STEP {
+            Some((self.base, self.step.map(|v| v as f32)))
+        } else {
+            None
+        }
+    }
+    #[inline]
     pub fn slab<S: Simd4>(&self, s: S, node: &Node, k: usize) -> (S::F32s, S::F32s) {
         let decode = |q: [u16; 4]| {
             if self.step[k] > WIDE_STEP {

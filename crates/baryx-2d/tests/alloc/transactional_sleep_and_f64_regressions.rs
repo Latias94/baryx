@@ -393,10 +393,18 @@ fn recycled_shape_order_and_mixed_contact_diff_need_no_warmup() {
     w.detach_shape(first).unwrap();
     let next = w.attach_shape(fixed, extra).unwrap();
     assert_eq!(first.index, next.index);
+    // Un-synced read-only diff and digest match a restored snapshot bit-for-bit.
     let mut snap = World2dSnapshot::default();
     w.capture_snapshot(&mut snap);
     let mut copy = world();
     copy.restore_snapshot(&snap).unwrap();
+    assert_eq!(diff_world_state_2d(&copy, &w), None);
+    assert_eq!(
+        copy.state_digest(DigestMode::ExactInternal).unwrap(),
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+    // Publishing derived caches via sync_queries makes diff + digest 0-alloc with no warmup.
+    w.sync_queries().unwrap();
     let before = crate::ALLOC.counts();
     assert_eq!(diff_world_state_2d(&copy, &w), None);
     assert_eq!(

@@ -24,7 +24,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldRayHit3d<P>>> {
         let mut best: Option<WorldRayHit3d<P>> = None;
-        self.cast_ray_impl::<true>(o, dir, max_t, f.into(), |hit| {
+        self.cast_ray_impl::<true, _>(o, dir, max_t, f.into(), |hit| {
             if best.as_ref().is_none_or(|b| {
                 (hit.t, hit.shape_id, hit.subshape_id) < (b.t, b.shape_id, b.subshape_id)
             }) {
@@ -59,7 +59,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         mut accept: impl FnMut(&WorldRayHit3d<P>) -> bool,
     ) -> Res<Option<WorldRayHit3d<P>>> {
         let mut best: Option<WorldRayHit3d<P>> = None;
-        self.cast_ray_impl::<false>(o, dir, max_t, f.into(), |hit| {
+        self.cast_ray_impl::<false, _>(o, dir, max_t, f.into(), |hit| {
             if accept(hit)
                 && best.as_ref().is_none_or(|b| {
                     (hit.t, hit.shape_id, hit.subshape_id) < (b.t, b.shape_id, b.subshape_id)
@@ -89,16 +89,19 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         f: impl Into<QueryFilter3d<'a>>,
         on_hit: impl FnMut(&WorldRayHit3d<P>) -> CastControl3d,
     ) -> Res {
-        self.cast_ray_impl::<false>(o, dir, max_t, f.into(), on_hit)
+        self.cast_ray_impl::<false, _>(o, dir, max_t, f.into(), on_hit)
     }
-    fn cast_ray_impl<const CLOSEST: bool>(
+    fn cast_ray_impl<const CLOSEST: bool, F>(
         &self,
         o: DVec3,
         dir: Vec3,
         max_t: f64,
         f: QueryFilter3d<'_>,
-        mut on_hit: impl FnMut(&WorldRayHit3d<P>) -> CastControl3d,
-    ) -> Res {
+        mut on_hit: F,
+    ) -> Res
+    where
+        F: FnMut(&WorldRayHit3d<P>) -> CastControl3d,
+    {
         finite(o.is_finite() && dir.is_finite() && max_t.is_finite())?;
         check(dir != Vec3::ZERO && max_t >= 0.0 && max_t <= f32::MAX as f64)?;
         let end_p = end(o, dir, max_t);
@@ -115,7 +118,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         let mut limit_f64 = max_t;
         let mut stopped = false;
 
-        let emit = |on_hit: &mut dyn FnMut(&WorldRayHit3d<P>) -> CastControl3d,
+        let emit = |on_hit: &mut F,
                     sh: &ShapeSlot3d,
                     t: f64,
                     normal: Vec3,
@@ -152,7 +155,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             }
         };
 
-        let refine = |on_hit: &mut dyn FnMut(&WorldRayHit3d<P>) -> CastControl3d,
+        let refine = |on_hit: &mut F,
                       sh: &ShapeSlot3d,
                       b: &BodySim3d<P>,
                       proxy: bool,
@@ -574,7 +577,7 @@ pub(in crate::world) fn visit_bvh4_ray_f64<F>(
         }
     };
     if lo == hi {
-        tree.visit_ray(
+        tree.visit_ray_candidates(
             Ray3d {
                 origin: lo,
                 dir,

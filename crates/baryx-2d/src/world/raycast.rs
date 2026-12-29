@@ -74,26 +74,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 out.push(ShapeId::from_raw(idx, gen_val));
             }
         };
-        {
-            self.static_bvh.committed().query_aabb_with(
-                aabb,
-                filter.collision,
-                self.config.simd_mode,
-                &mut push_if_exact,
-            );
-            self.sleeping_bvh.committed().query_aabb_with(
-                aabb,
-                filter.collision,
-                self.config.simd_mode,
-                &mut push_if_exact,
-            );
-            self.awake_bvh.committed().query_aabb_with(
-                aabb,
-                filter.collision,
-                self.config.simd_mode,
-                &mut push_if_exact,
-            );
-        }
+        self.visit_aabb_layers(
+            contacts::LAYER_ALL,
+            aabb,
+            filter.collision,
+            &mut push_if_exact,
+        );
         out.sort_unstable_by_key(|sid| sid.raw());
         out.dedup();
     }
@@ -280,14 +266,7 @@ impl World2dF64 {
                 out.push(ShapeId::from_raw(i, g));
             }
         };
-        for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
-            tree.committed().query_aabb_with(
-                area,
-                filter.collision,
-                self.config.simd_mode,
-                &mut visit,
-            );
-        }
+        self.visit_aabb_layers(contacts::LAYER_ALL, area, filter.collision, &mut visit);
         out.sort_unstable_by_key(|id| id.index);
     }
     /// Collect fixtures containing a local Vec2 or an absolute DVec2.
@@ -444,27 +423,15 @@ impl World2dF64 {
                     (t * (1. + 8. * f64::from(f32::EPSILON))).next_up(),
                 )
             };
-            for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
-                let mut tree_limit = limit;
-                bvh::visit_hybrid_ray(
-                    tree.committed(),
-                    local_origin,
-                    dir,
-                    limit,
-                    filter.collision,
-                    self.config.simd_mode,
-                    |id, cur_limit| {
-                        let t = clip(test(id, cur_limit)?);
-                        if t < tree_limit {
-                            tree_limit = t;
-                        }
-                        Some(t)
-                    },
-                );
-                if CLOSEST && tree_limit < limit {
-                    limit = tree_limit;
-                }
-            }
+            self.visit_hybrid_ray_layers(
+                local_origin,
+                dir,
+                limit,
+                filter.collision,
+                CLOSEST,
+                clip,
+                test,
+            );
         }
         best
     }
@@ -515,21 +482,9 @@ impl<P: WorldPos2> storage::World2d<P> {
         // Slab entries can lie just above the rounded f32 hit. Widen the BVH
         // clip for direction normalization and the two rounded projections.
         let clip = |t: f32| min_f32(ray.max_t, (t * (1. + 8. * f32::EPSILON)).next_up());
-        for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
-            let max_t = match best {
-                Some(hit) if CLOSEST => clip(hit.t),
-                _ => ray.max_t,
-            };
-            tree.committed().visit_ray(
-                Ray2d { max_t, ..ray },
-                filter.collision,
-                self.config.simd_mode,
-                |leaf, _, bound| match test(leaf.leaf_id, bound, &mut best) {
-                    Some(t) => VisitControl::Clip(clip(t)),
-                    None => VisitControl::Continue,
-                },
-            );
-        }
+        self.visit_ray_layers(ray, filter.collision, CLOSEST, clip, |leaf_id, bound| {
+            test(leaf_id, bound, &mut best)
+        });
         best
     }
 }

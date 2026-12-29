@@ -53,7 +53,7 @@ fn static_churn() {
         max_t: 3.,
     };
     assert_eq!(
-        w.query_view()
+        w.sync_queries()
             .unwrap()
             .cast_ray(ray, QueryFilter2d::ALL)
             .unwrap()

@@ -302,7 +302,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.targets.clone_from(&snapshot.targets);
         if !same_shapes {
             self.shapes.clone_from(&snapshot.shapes);
-            self.update_shape_order(true);
+            self.rank_cache.0.epoch = None;
             self.shape_revision.clone_from(&snapshot.shape_revision);
             self.sensor_count = self
                 .shapes

@@ -6,9 +6,9 @@ const fn insertion_levels(leaves: usize) -> u8 {
     (usize::BITS - leaves.leading_zeros()).div_ceil(2) as u8 + 2
 }
 
-// At most three pending siblings per level, plus the next node.
+// At most three pending siblings per level, plus the next node, must fit inline.
 const _: () =
-    assert!(insertion_levels((CHILD_INDEX_MASK / 2) as usize) as usize <= super::MAX_BVH_DEPTH);
+    assert!(3 * (insertion_levels((CHILD_INDEX_MASK / 2) as usize) as usize) < super::TRAVERSAL_STACK_CAP);
 
 /// Persistent fat bounds and user metadata for an active proxy.
 #[derive(Clone, Copy, Debug)]
@@ -296,6 +296,19 @@ impl Manager {
     pub fn rebuild_count(&self) -> u64 {
         self.rebuilds
     }
+    /// Number of active live proxies (including uncommitted insertions).
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+    /// Whether any insertions, removals, or escaped bounds have not been committed yet.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.topology_dirty || !self.pending.is_empty()
+    }
+    /// Live proxies inserted or requeued since the last commit, without duplicates.
+    pub fn pending_proxies(&self) -> impl Iterator<Item = &Proxy> + '_ {
+        self.pending.iter().filter_map(|&id| self.proxy(id))
+    }
 
     /// Queue a leaf with zero displacement. The returned proxy survives dense slot moves.
     pub fn insert_leaf(&mut self, leaf: Leaf) -> Result<DynamicProxyId, PhysicsError> {
@@ -530,7 +543,15 @@ impl Manager {
             crate::math::clamp_f32(full_rebuild_fraction, 0.0, 1.0) * self.active.len() as f32;
         let edits = self.pending.len() + self.removed.len();
         if edits > 0 {
-            if self.rebuilds == 0 || (!sparse && edits > 1 && edits as f32 > threshold) {
+            let geometric_growth = !sparse
+                && full_rebuild_fraction < 1.0
+                && self.active.len() >= 32
+                && (self.quality_leaves < 16
+                    || self.active.len() >= self.quality_leaves.saturating_mul(2));
+            if self.rebuilds == 0
+                || geometric_growth
+                || (!sparse && edits > 1 && edits as f32 > threshold)
+            {
                 self.rebuild();
                 self.removed.clear();
             } else {
@@ -1216,5 +1237,39 @@ mod incremental_tests {
             }
         }
         assert_eq!(tree.rebuild_count(), 1);
+    }
+
+    #[test]
+    fn interleaved_static_insertions_self_heal_via_geometric_sah_rebuilds() {
+        let mut streamed = Manager::default();
+        let mut bulk = Vec::with_capacity(1024);
+        for i in 0..1024u32 {
+            let x = (i % 32) as f32 * 4.0;
+            let y = (i / 32) as f32 * 4.0;
+            let p = Vector::X * x + Vector::Y * y;
+            let bounds = Area::new(p, p + Vector::ONE);
+            let leaf = Leaf {
+                bounds,
+                filter: CollisionFilter::ALL,
+                leaf_id: i,
+                tie_key: i.into(),
+            };
+            bulk.push(leaf);
+            streamed.insert_leaf(leaf).unwrap();
+            streamed.commit_updates(0.25);
+        }
+        validate(&streamed);
+        let optimal = Tree::build_sah(bulk);
+        let streamed_cost = tree_cost(streamed.committed());
+        let optimal_cost = tree_cost(&optimal);
+        assert!(
+            streamed.rebuild_count() >= 4 && streamed.rebuild_count() <= 16,
+            "expected O(log N) geometric SAH rebuilds, got {}",
+            streamed.rebuild_count()
+        );
+        assert!(
+            streamed_cost <= optimal_cost * 1.5,
+            "streamed tree cost {streamed_cost:.2} degraded vs bulk SAH {optimal_cost:.2}"
+        );
     }
 }

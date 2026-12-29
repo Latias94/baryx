@@ -307,10 +307,7 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
                 f(ShapeId::from_raw(index, generation), s, tf);
             }
         };
-        for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
-            tree.committed()
-                .query_aabb_with(area, filter.collision, w.config.simd_mode, &mut test)
-        }
+        w.visit_aabb_layers(contacts::LAYER_ALL, area, filter.collision, &mut test);
         Ok(())
     }
 }
@@ -1191,35 +1188,13 @@ macro_rules! queries {
                     }
                     None
                 };
-                {
-                    for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
-                        let tree = tree.committed();
-                        if tree.leaf_count() == 0 {
-                            continue;
-                        }
-                        let bound = |distance| {
-                            bvh::projection_limit(
-                                tree,
-                                frame.local,
-                                distance,
-                                <$point as WorldPos2>::DOUBLE,
-                            )
-                        };
-                        tree.visit_closest_point(
-                            frame.local,
-                            bound(limit),
-                            filter.collision,
-                            |leaf, _, _| {
-                                if let Some(distance) = project(leaf.leaf_id) {
-                                    limit = distance;
-                                    VisitControl::Clip(bound(distance))
-                                } else {
-                                    VisitControl::Continue
-                                }
-                            },
-                        );
-                    }
-                }
+                w.visit_closest_point_layers(
+                    frame.local,
+                    &mut limit,
+                    <$point as WorldPos2>::DOUBLE,
+                    filter.collision,
+                    &mut project,
+                );
                 Ok(best)
             }
         }

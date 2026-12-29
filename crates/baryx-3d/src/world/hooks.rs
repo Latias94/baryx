@@ -217,7 +217,67 @@ pub struct SolverContact3d {
     /// Requested contact response.
     pub mode: ContactResponseMode,
 }
+#[derive(Clone, Copy)]
+pub(super) struct PairMaterialCoeffs {
+    pub(super) friction: f32,
+    pub(super) restitution: f32,
+    pub(super) tangent_velocity: f32,
+    pub(super) rolling_resistance: f32,
+    pub(super) twist_resistance: f32,
+}
+
+#[inline]
+pub(super) fn resolve_pair_material_descriptors(
+    [x, y]: [&ShapeDesc3d; 2],
+    roots: [f32; 2],
+    ids: [u16; 2],
+    table: &[(u16, PhysicsMaterial3d)],
+    combiners: MaterialCombiners,
+) -> Res<PairMaterialCoeffs> {
+    let effective = |d: &ShapeDesc3d, i: usize| match materials::lookup(table, ids[i]) {
+        Some(m) => (m, sqrt_f32(m.friction)),
+        None => (PhysicsMaterial3d::shape(d), roots[i]),
+    };
+    let (ma, fa) = effective(x, 0);
+    let (mb, fb) = effective(y, 1);
+    let (friction, restitution) = combine_material_coeffs(ma, fa, mb, fb, combiners)?;
+    Ok(PairMaterialCoeffs {
+        friction,
+        restitution,
+        tangent_velocity: x.tangent_speed - y.tangent_speed,
+        rolling_resistance: max_f32(ma.rolling_resistance, mb.rolling_resistance),
+        twist_resistance: max_f32(ma.twist_resistance, mb.twist_resistance),
+    })
+}
+
+#[inline]
+pub(super) fn resolve_pair_material_slots(
+    a: &ShapeSlot3d,
+    b: &ShapeSlot3d,
+    table: &[(u16, PhysicsMaterial3d)],
+    combiners: MaterialCombiners,
+) -> Res<PairMaterialCoeffs> {
+    let (da, db) = (a.data(), b.data());
+    resolve_pair_material_descriptors(
+        [da, db],
+        [a.sqrt_friction, b.sqrt_friction],
+        [da.material_id, db.material_id],
+        table,
+        combiners,
+    )
+}
+
 impl SolverContact3d {
+    #[inline]
+    pub(super) fn coeffs(&self) -> PairMaterialCoeffs {
+        PairMaterialCoeffs {
+            friction: self.friction,
+            restitution: self.restitution,
+            tangent_velocity: self.tangent_velocity,
+            rolling_resistance: self.rolling_resistance,
+            twist_resistance: self.twist_resistance,
+        }
+    }
     // Subtract the pivot before narrowing to contact space. The caller supplies
     // a local point relative to its own high-precision origin.
     pub(super) fn surface_at(&self, origin: DVec3, point: Vec3) -> Res<(Vec3, f32)> {
@@ -285,13 +345,7 @@ impl SolverContact3d {
         table: &[(u16, PhysicsMaterial3d)],
         combiners: MaterialCombiners,
     ) -> Res<Self> {
-        let effective = |d: &ShapeDesc3d, i: usize| match materials::lookup(table, ids[i]) {
-            Some(m) => (m, sqrt_f32(m.friction)),
-            None => (PhysicsMaterial3d::shape(d), roots[i]),
-        };
-        let (ma, fa) = effective(x, 0);
-        let (mb, fb) = effective(y, 1);
-        let (friction, restitution) = combine_material_coeffs(ma, fa, mb, fb, combiners)?;
+        let coeffs = resolve_pair_material_descriptors([x, y], roots, ids, table, combiners)?;
         Ok(Self {
             latch_state: 0,
             shapes,
@@ -305,12 +359,12 @@ impl SolverContact3d {
             articulation_links: [None; 2],
             normal,
             separation,
-            friction,
-            restitution,
-            tangent_velocity: x.tangent_speed - y.tangent_speed,
+            friction: coeffs.friction,
+            restitution: coeffs.restitution,
+            tangent_velocity: coeffs.tangent_velocity,
             enabled: true,
-            rolling_resistance: max_f32(ma.rolling_resistance, mb.rolling_resistance),
-            twist_resistance: max_f32(ma.twist_resistance, mb.twist_resistance),
+            rolling_resistance: coeffs.rolling_resistance,
+            twist_resistance: coeffs.twist_resistance,
             subshapes: [[0; 2]; 4],
             surface_motion: SurfaceMotion3d::default(),
             reference_offset_f64: None,

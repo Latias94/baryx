@@ -238,7 +238,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             }
             self.shape_ids.free(id.index, id.generation);
-            self.update_shape_order(false);
             if !self.compounds.0.is_empty() {
                 Arc::make_mut(&mut self.compounds).detach(owner, id);
             }
@@ -289,7 +288,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.count_parked();
         self.pending_lifecycle_events.sort_canonical();
         self.stage_shape(id.index);
-        self.publish_edits();
         if kind == BodyType::Static {
             self.static_bvh_dirty = true
         } else if !body.awake && pure_sensor_edit {

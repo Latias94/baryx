@@ -886,12 +886,9 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let defaults = if CUSTOM {
                 None
             } else {
-                Some(SolverContact3d::from_slots(
+                Some(hooks::resolve_pair_material_slots(
                     sha,
                     shb,
-                    Vec3::ZERO,
-                    0.,
-                    [da.material_id, db.material_id],
                     &s.materials,
                     combiners,
                 )?)
@@ -933,14 +930,17 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 let edit = CUSTOM.then(|| broad.modified(p.start + t));
                 let (mut a, mut b) = (a, b);
                 let (mut iso_a, mut iso_b) = (pa.iso_inv_i, pb.iso_inv_i);
-                let response = edit.or(defaults.as_ref()).ok_or(BAD)?;
-                let (friction, restitution, speed) = (
-                    response.friction,
-                    response.restitution,
-                    response.tangent_velocity,
-                );
-                let (rolling, twist) = (response.rolling_resistance, response.twist_resistance);
-                let disabled = response.disabled_points;
+                let hooks::PairMaterialCoeffs {
+                    friction,
+                    restitution,
+                    tangent_velocity: speed,
+                    rolling_resistance: rolling,
+                    twist_resistance: twist,
+                } = match edit {
+                    Some(e) => e.coeffs(),
+                    None => defaults.ok_or(BAD)?,
+                };
+                let disabled = edit.map_or(0, |e| e.disabled_points);
                 if let Some(edit) = edit {
                     let scale = edit.mass_scale;
                     if scale != ContactMassScale3d::default() {

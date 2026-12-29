@@ -26,6 +26,7 @@ impl ConvexSupport3d for Triangle {
 
 pub(super) struct FaceSweep<'a> {
     pub(super) shape: &'a dyn ConvexSupport3d,
+    pub(super) sphere: Option<(Vec3, f32)>,
     pub(super) local: Transform3,
     pub(super) start: Transform3,
     pub(super) end: Transform3,
@@ -71,7 +72,21 @@ impl FaceSweep<'_> {
                 p: p + q.rotate(self.local.p - com),
                 q: q * self.local.q,
             };
-            let (rigid, face) = closest_points(self.shape, tf, &tri, Transform3::IDENTITY)?;
+            let (rigid, face) = if let Some((center, radius)) = self.sphere {
+                let sc = tf.transform_point(center);
+                let bary = closest_triangle_weights(sc, vertices);
+                let face = vertices[0] * bary[0] + vertices[1] * bary[1] + vertices[2] * bary[2];
+                let d = face - sc;
+                let dist = d.length();
+                let rigid = if dist > radius && dist > 1e-20 {
+                    sc + d * (radius / dist)
+                } else {
+                    face
+                };
+                (rigid, face)
+            } else {
+                closest_points(self.shape, tf, &tri, Transform3::IDENTITY)?
+            };
             let diff = face - rigid;
             let distance = diff.length();
             if distance > 1e-6 {
@@ -86,7 +101,8 @@ impl FaceSweep<'_> {
                     if normal == Vec3::ZERO {
                         return None;
                     }
-                    let side = (tf.p - vertices[0]).dot(normal);
+                    let origin = self.sphere.map_or(tf.p, |(c, _)| tf.transform_point(c));
+                    let side = (origin - vertices[0]).dot(normal);
                     let approach =
                         relative[0] * bary[0] + relative[1] * bary[1] + relative[2] * bary[2];
                     if side > 0. || (side == 0. && approach.dot(normal) < 0.) {
@@ -217,35 +233,38 @@ fn closest_triangle_weights(p: Vec3, [a, b, c]: [Vec3; 3]) -> [f32; 3] {
 #[test]
 fn eccentric_sphere_with_loose_orbital_bound_still_reaches_the_face() {
     use baryx_3d::{Quat, Sphere3d};
-    let sphere = Sphere3d::try_new(1.).unwrap();
+    let sphere_shape = Sphere3d::try_new(1.).unwrap();
     let turn = core::f32::consts::FRAC_PI_2;
     // The offset is parallel to the spin axis. The orbital bound vastly
     // exceeds the actual closing speed, exhausting the advancement budget.
-    let mut sweep = FaceSweep {
-        shape: &sphere,
-        local: Transform3 {
-            p: Vec3::Y,
-            q: Quat::IDENTITY,
-        },
-        start: Transform3 {
-            p: Vec3::Y * 0.001,
-            q: Quat::IDENTITY,
-        },
-        end: Transform3 {
-            p: -Vec3::Y * 0.001,
-            q: Quat::from_axis_angle(Vec3::Y, turn),
-        },
-        angular_bound: turn,
-        margin: 0.,
-    };
-    let face = [
-        Vec3::new(-5., 0., -5.),
-        Vec3::new(5., 0., -5.),
-        Vec3::Z * 5.,
-    ];
-    let cast = |s: &FaceSweep<'_>| s.cast(face, [Vec3::ZERO; 3], face, Vec3::ZERO);
-    let hit = cast(&sweep).unwrap();
-    assert!((0.49..0.57).contains(&hit.toi) && hit.depth > 0.);
-    sweep.end.p = Vec3::Y * 0.0001;
-    assert!(cast(&sweep).is_none());
+    for sphere in [None, Some((Vec3::ZERO, 1.))] {
+        let mut sweep = FaceSweep {
+            shape: &sphere_shape,
+            sphere,
+            local: Transform3 {
+                p: Vec3::Y,
+                q: Quat::IDENTITY,
+            },
+            start: Transform3 {
+                p: Vec3::Y * 0.001,
+                q: Quat::IDENTITY,
+            },
+            end: Transform3 {
+                p: -Vec3::Y * 0.001,
+                q: Quat::from_axis_angle(Vec3::Y, turn),
+            },
+            angular_bound: turn,
+            margin: 0.,
+        };
+        let face = [
+            Vec3::new(-5., 0., -5.),
+            Vec3::new(5., 0., -5.),
+            Vec3::Z * 5.,
+        ];
+        let cast = |s: &FaceSweep<'_>| s.cast(face, [Vec3::ZERO; 3], face, Vec3::ZERO);
+        let hit = cast(&sweep).unwrap();
+        assert!((0.49..0.57).contains(&hit.toi) && hit.depth > 0.);
+        sweep.end.p = Vec3::Y * 0.0001;
+        assert!(cast(&sweep).is_none());
+    }
 }

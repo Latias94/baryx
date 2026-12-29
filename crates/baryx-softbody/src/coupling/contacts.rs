@@ -291,13 +291,18 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             let turn = rotation_angle(rb.prev_rot, rb.cur_rot);
             let orbit = (local_pt - local_com).length();
             // A sphere's self-spin never changes its support plane.
-            let angular_radius = if matches!(cs.shape.baked(), Shape3d::Sphere(_)) {
+            let sphere = match cs.shape.baked() {
+                Shape3d::Sphere(sphere) => Some((sphere.center, sphere.radius)),
+                _ => None,
+            };
+            let angular_radius = if sphere.is_some() {
                 orbit
             } else {
                 orbit + shape_radius
             };
             let mut motion = FaceSweep {
                 shape: support,
+                sphere,
                 local: cs_local_tf,
                 start: Transform3 {
                     p: rb.prev_pos,
@@ -310,11 +315,22 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 angular_bound: turn * angular_radius,
                 margin: c.collision_margin,
             };
-            let s0 = rb.prev_pos + rb.prev_rot.rotate(local_pt);
-            let s1 = rb.cur_pos + rb.cur_rot.rotate(local_pt);
-            let pad = Vec3::splat(shape_radius + c.collision_margin + turn * orbit);
-            let sweep_lo = s0.min(s1) - pad;
-            let sweep_hi = s0.max(s1) + pad;
+            // Tight conservative swept OBB AABB: exact `prev_aabb U cur_aabb` when
+            // non-rotating (zero isotropic-sphere bloat on large flat floors/walls),
+            // plus the exact chord-to-arc rotational sagitta bound when rotating.
+            let (prev_lo, prev_hi) = if rb.prev_pos == rb.cur_pos && rb.prev_rot == rb.cur_rot {
+                (cs.sim_aabb_min, cs.sim_aabb_max)
+            } else {
+                transform_aabb(cs.local_aabb, rb.prev_pos, rb.prev_rot)
+            };
+            let rot_slack = if turn > 0.0 {
+                min_f32(turn * 0.5, 1.0) * angular_radius
+            } else {
+                0.0
+            };
+            let pad = Vec3::splat(c.collision_margin + rot_slack);
+            let sweep_lo = prev_lo.min(cs.sim_aabb_min) - pad;
+            let sweep_hi = prev_hi.max(cs.sim_aabb_max) + pad;
 
             if use_mesh_cull {
                 let (mesh_lo, mesh_hi) = *mesh_bounds.get_or_insert_with(|| {

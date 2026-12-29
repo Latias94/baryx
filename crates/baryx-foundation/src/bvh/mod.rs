@@ -38,8 +38,9 @@ pub enum VisitControl {
 // A split can leave at most three siblings pending per level. SAH switches to
 // quarters after 12 levels and incremental insertion also caps descent.
 const MAX_BVH_DEPTH: usize = 32;
-const TRAVERSAL_STACK_CAP: usize = 128;
-const _: () = assert!(3 * MAX_BVH_DEPTH < TRAVERSAL_STACK_CAP);
+// 64 inline slots cover depth <= 21 (> 4^21 leaves) without heap spilling,
+// while keeping per-query stack zero-initialization compact (256-512 B).
+const TRAVERSAL_STACK_CAP: usize = 64;
 
 // Both builders fit inline. Preserve every pending sibling even for deeper
 // topologies, allocating spill storage only after exhausting the inline slots.
@@ -118,6 +119,7 @@ fn distance_lower_bound<const N: usize>(axes: [(f32, f32); N]) -> f32 {
     }))
 }
 
+#[inline(always)]
 fn visit_ordered<L>(
     leaves: &[L],
     mut limit: f32,
@@ -126,36 +128,54 @@ fn visit_ordered<L>(
     mut visit: impl FnMut(&L, f32, f32) -> VisitControl,
 ) {
     let mut stack = TraversalStack::new();
-    stack.push((0u32, 0.0f32));
     let mut cutoff = bound(limit);
-    while let Some((child, entry)) = stack.pop() {
-        if entry > cutoff {
-            continue;
-        }
-        let index = (child & CHILD_INDEX_MASK) as usize;
-        if child & IS_LEAF_BIT != 0 {
-            match visit(&leaves[index], entry, limit) {
-                VisitControl::Stop => return,
-                VisitControl::Clip(next) if next >= 0.0 && next < limit => {
-                    limit = crate::math::canonicalize_zero_f32(next);
-                    cutoff = bound(limit);
+    let (mut child, mut entry) = (0u32, 0.0f32);
+    loop {
+        if entry <= cutoff {
+            let index = (child & CHILD_INDEX_MASK) as usize;
+            if child & IS_LEAF_BIT != 0 {
+                match visit(&leaves[index], entry, limit) {
+                    VisitControl::Stop => return,
+                    VisitControl::Clip(next) if next >= 0.0 && next < limit => {
+                        limit = crate::math::canonicalize_zero_f32(next);
+                        cutoff = bound(limit);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            } else {
+                let (ids, entries, mut mask) = children(index, cutoff);
+                if mask != 0 {
+                    // Single hitting child descends directly without stack push/pop.
+                    if mask & (mask - 1) == 0 {
+                        let slot = mask.trailing_zeros() as usize;
+                        let cid = ids[slot];
+                        let distance = entries[slot];
+                        if cid != EMPTY_SLOT && distance <= cutoff {
+                            child = cid;
+                            entry = distance;
+                            continue;
+                        }
+                    } else {
+                        let start = stack.len;
+                        while mask != 0 {
+                            let slot = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let cid = ids[slot];
+                            let distance = entries[slot];
+                            if cid == EMPTY_SLOT || distance > cutoff {
+                                continue;
+                            }
+                            // Insertion-sort just these siblings. Equal entries pop in slot order.
+                            stack.insert(start, (cid, distance), |a, b| a.1 >= b.1);
+                        }
+                    }
+                }
             }
-            continue;
         }
-        let (ids, entries, mut mask) = children(index, cutoff);
-        let start = stack.len;
-        while mask != 0 {
-            let slot = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let distance = entries[slot];
-            if ids[slot] == EMPTY_SLOT || distance > cutoff {
-                continue;
-            }
-            // Insertion-sort just these siblings. Equal entries pop in slot order.
-            stack.insert(start, (ids[slot], distance), |a, b| a.1 >= b.1);
-        }
+        let Some(next) = stack.pop() else {
+            return;
+        };
+        (child, entry) = next;
     }
 }
 

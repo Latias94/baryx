@@ -69,6 +69,7 @@ pub(crate) struct TriangleRay {
     limit: f64,
 }
 impl TriangleRay {
+    #[inline(always)]
     pub(crate) fn new(origin: DVec3, dir: DVec3, limit: f64) -> Self {
         let d = [dir.x, dir.y, dir.z];
         let mut axis = 0;
@@ -77,6 +78,10 @@ impl TriangleRay {
                 axis = k;
             }
         }
+        Self::with_axis(origin, dir, axis, limit)
+    }
+    #[inline(always)]
+    pub(crate) fn with_axis(origin: DVec3, dir: DVec3, axis: usize, limit: f64) -> Self {
         Self {
             origin,
             dir,
@@ -84,6 +89,7 @@ impl TriangleRay {
             limit,
         }
     }
+    #[inline(always)]
     pub(crate) fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
         let k = self.axis;
         let i = (k + 1) % 3;

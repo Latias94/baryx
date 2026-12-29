@@ -534,7 +534,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .ok_or(PhysicsError::InvalidHandle)?
             .set_body_type(ty);
         self.reset_constraints(id);
-        self.publish_body(i);
+        self.stage_body(i);
         self.static_bvh_dirty = true;
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
@@ -743,7 +743,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
         self.joints_dirty = true;
-        self.publish_edits();
         self.park_contacts();
         Ok(())
     }

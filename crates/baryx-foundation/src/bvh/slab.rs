@@ -87,6 +87,12 @@ pub(super) fn ray_interval<const N: usize>(
     if pad > 0. {
         return None;
     }
+    // Only invoke exact two_diff + directed-division EFT on genuine grazing
+    // misses within f64 rounding noise, never on ordinary separated leaves.
+    let grazing_tol = 32.0 * f64::EPSILON * (enter.abs() + exit.abs() + 1.0);
+    if enter - exit > grazing_tol {
+        return None;
+    }
     // Cold grazing-boundary verification with exact two_diff + directed division.
     let mut exact_enter = 0.;
     let mut exact_exit = max_t;
@@ -351,11 +357,15 @@ impl<S: Simd4> PreparedAxis<S> {
         let inv = if dir == 0.0 { 0.0 } else { 1.0 / dir };
         // The root extrema bound every child displacement, including the
         // Minkowski expansion. Avoid even forming 0 * infinity in SIMD.
-        let wide = abs_f32(dir) <= 1.0e-20
-            || max_t >= 1.0e20
-            || !inv.is_normal()
-            || !((root.0 - hi) * inv).is_finite()
-            || !((root.1 - lo) * inv).is_finite();
+        // A purely parallel axis (`dir == 0.0`) takes the exact overlap branch
+        // and never uses reciprocals, so it must never force other normal axes
+        // onto the cold scalar `wide_slab` path.
+        let wide = dir != 0.0
+            && (abs_f32(dir) <= 1.0e-20
+                || max_t >= 1.0e20
+                || !inv.is_normal()
+                || !((root.0 - hi) * inv).is_finite()
+                || !((root.1 - lo) * inv).is_finite());
         Self {
             query,
             dir,
@@ -485,6 +495,23 @@ mod tests {
             assert!(PreparedAxis::new(s, (0., 0.), dir, (-1., 1.), 1.).wide);
         }
         assert!(!PreparedAxis::new(s, (0., 0.), 25., (-1., 1.), 1.).wide);
+    }
+
+    #[test]
+    fn parallel_zero_axis_never_promotes_normal_axes_to_wide_slab() {
+        let s = crate::simd::Scalar4Token;
+        let q = Aabb3::new(Vec3::ZERO, Vec3::ZERO);
+        let root = Aabb3::new(Vec3::splat(-100.), Vec3::splat(100.));
+        for dir in [-Vec3::Y, Vec3::X, Vec3::Z, Vec3::new(1., 0., -1.)] {
+            let sweep = PreparedSweep3d::new(s, q, dir, root, 10.0);
+            assert!(
+                !sweep.x.is_wide() && !sweep.y.is_wide() && !sweep.z.is_wide(),
+                "parallel axis in {dir:?} must not force normal axes to wide_slab"
+            );
+        }
+        // Genuine mixed normal + subnormal-reciprocal ray still promotes all axes together.
+        let mixed = PreparedSweep3d::new(s, q, Vec3::new(1., 3e38, 0.), root, 10.0);
+        assert!(mixed.x.is_wide() && mixed.y.is_wide());
     }
 
     #[test]

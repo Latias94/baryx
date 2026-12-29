@@ -1,6 +1,11 @@
 //! Incremental proxy publication, persistent overlaps and narrowphase contact updates.
 use super::*;
 
+pub(super) const LAYER_STATIC: u8 = 1;
+pub(super) const LAYER_SLEEPING: u8 = 2;
+pub(super) const LAYER_AWAKE: u8 = 4;
+pub(super) const LAYER_ALL: u8 = LAYER_STATIC | LAYER_SLEEPING | LAYER_AWAKE;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layer {
     Static,
@@ -140,13 +145,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
     pub(super) fn publish_edits(&mut self) {
-        self.static_bvh.commit_sparse_updates();
-        self.sleeping_bvh.commit_sparse_updates();
-        self.awake_bvh.commit_sparse_updates();
-    }
-    pub(super) fn publish_body(&mut self, i: usize) {
-        self.stage_body(i);
-        self.publish_edits();
+        if self.static_bvh.has_pending() {
+            self.static_bvh.commit_updates(0.25);
+        }
+        if self.sleeping_bvh.has_pending() {
+            self.sleeping_bvh.commit_sparse_updates();
+        }
+        if self.awake_bvh.has_pending() {
+            self.awake_bvh.commit_updates(1.0);
+        }
     }
     pub(super) fn refresh_all_proxies(&mut self) {
         for i in 0..self.shape_proxies.len().max(self.shapes.len()) {
@@ -162,6 +169,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.awake_bvh.commit_updates(1.0);
     }
     pub(super) fn commit_query_epoch(&mut self) {
+        self.prepare_shape_order();
+        self.publish_edits();
         self.epoch = self.epoch.wrapping_add(1);
         self.epoch_kind = QueryEpoch2d::Committed;
         if self.awake_bvh_dirty {
@@ -171,6 +180,253 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.static_bvh_dirty = false;
         self.sleeping_bvh_dirty = false;
         self.awake_bvh_dirty = false;
+    }
+
+    #[inline]
+    fn tree_for(&self, layer: Layer) -> &DynamicBvh4_2d {
+        match layer {
+            Layer::Static => &self.static_bvh,
+            Layer::Sleeping => &self.sleeping_bvh,
+            Layer::Awake => &self.awake_bvh,
+        }
+    }
+
+    #[inline]
+    fn committed_leaf_live(&self, layer: Layer, id: u32) -> bool {
+        let Some(p) = self.shape_proxies.get(id as usize).copied().flatten() else {
+            return false;
+        };
+        p.layer == layer
+            && self
+                .tree_for(layer)
+                .proxy(p.handle)
+                .is_some_and(|pr| !pr.moved)
+    }
+
+    pub(super) fn visit_aabb_layers(
+        &self,
+        mask: u8,
+        area: Aabb2,
+        filter: CollisionFilter,
+        mut visit: impl FnMut(u32),
+    ) {
+        for (bit, layer, tree) in [
+            (LAYER_STATIC, Layer::Static, &self.static_bvh),
+            (LAYER_SLEEPING, Layer::Sleeping, &self.sleeping_bvh),
+            (LAYER_AWAKE, Layer::Awake, &self.awake_bvh),
+        ] {
+            if mask & bit == 0 {
+                continue;
+            }
+            if !tree.has_pending() {
+                tree.committed()
+                    .query_aabb_with(area, filter, self.config.simd_mode, &mut visit);
+            } else {
+                tree.committed()
+                    .query_aabb_with(area, filter, self.config.simd_mode, |id| {
+                        if self.committed_leaf_live(layer, id) {
+                            visit(id);
+                        }
+                    });
+                for p in tree.pending_proxies() {
+                    if p.filter.matches(filter) && p.fat_aabb.intersects(area) {
+                        visit(p.leaf_id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn visit_ray_layers(
+        &self,
+        ray: Ray2d,
+        filter: CollisionFilter,
+        closest: bool,
+        clip: impl Fn(f32) -> f32,
+        mut visit: impl FnMut(u32, f32) -> Option<f32>,
+    ) {
+        let mut limit = ray.max_t;
+        for (layer, tree) in [
+            (Layer::Static, &self.static_bvh),
+            (Layer::Sleeping, &self.sleeping_bvh),
+            (Layer::Awake, &self.awake_bvh),
+        ] {
+            let mut max_t = if closest { limit } else { ray.max_t };
+            if !tree.has_pending() {
+                tree.committed().visit_ray_candidates(
+                    Ray2d { max_t, ..ray },
+                    filter,
+                    self.config.simd_mode,
+                    |leaf, _, bound| match visit(leaf.leaf_id, bound) {
+                        Some(t) => {
+                            let next = clip(t);
+                            if closest && next < limit {
+                                limit = next;
+                            }
+                            VisitControl::Clip(next)
+                        }
+                        None => VisitControl::Continue,
+                    },
+                );
+            } else {
+                tree.committed().visit_ray_candidates(
+                    Ray2d { max_t, ..ray },
+                    filter,
+                    self.config.simd_mode,
+                    |leaf, _, bound| {
+                        if !self.committed_leaf_live(layer, leaf.leaf_id) {
+                            return VisitControl::Continue;
+                        }
+                        match visit(leaf.leaf_id, bound) {
+                            Some(t) => {
+                                let next = clip(t);
+                                if closest && next < limit {
+                                    limit = next;
+                                }
+                                VisitControl::Clip(next)
+                            }
+                            None => VisitControl::Continue,
+                        }
+                    },
+                );
+                max_t = if closest { limit } else { ray.max_t };
+                for p in tree.pending_proxies() {
+                    if p.filter.matches(filter)
+                        && let Some(t) = visit(p.leaf_id, max_t)
+                    {
+                        let next = clip(t);
+                        if next < max_t {
+                            max_t = next;
+                        }
+                        if closest && next < limit {
+                            limit = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "f64-world")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn visit_hybrid_ray_layers(
+        &self,
+        local_origin: DVec2,
+        dir: Vec2,
+        mut limit: f64,
+        filter: CollisionFilter,
+        closest: bool,
+        clip: impl Fn(f64) -> f64,
+        mut visit: impl FnMut(u32, f64) -> Option<f64>,
+    ) {
+        for (layer, tree) in [
+            (Layer::Static, &self.static_bvh),
+            (Layer::Sleeping, &self.sleeping_bvh),
+            (Layer::Awake, &self.awake_bvh),
+        ] {
+            let mut tree_limit = limit;
+            if !tree.has_pending() {
+                bvh::visit_hybrid_ray(
+                    tree.committed(),
+                    local_origin,
+                    dir,
+                    limit,
+                    filter,
+                    self.config.simd_mode,
+                    |id, cur_limit| {
+                        let t = clip(visit(id, cur_limit)?);
+                        if t < tree_limit {
+                            tree_limit = t;
+                        }
+                        Some(t)
+                    },
+                );
+            } else {
+                bvh::visit_hybrid_ray(
+                    tree.committed(),
+                    local_origin,
+                    dir,
+                    limit,
+                    filter,
+                    self.config.simd_mode,
+                    |id, cur_limit| {
+                        if !self.committed_leaf_live(layer, id) {
+                            return None;
+                        }
+                        let t = clip(visit(id, cur_limit)?);
+                        if t < tree_limit {
+                            tree_limit = t;
+                        }
+                        Some(t)
+                    },
+                );
+                for p in tree.pending_proxies() {
+                    if p.filter.matches(filter)
+                        && let Some(raw) = visit(p.leaf_id, tree_limit)
+                    {
+                        let t = clip(raw);
+                        if t < tree_limit {
+                            tree_limit = t;
+                        }
+                    }
+                }
+            }
+            if closest && tree_limit < limit {
+                limit = tree_limit;
+            }
+        }
+    }
+
+    pub(super) fn visit_closest_point_layers(
+        &self,
+        local: Vec2,
+        limit: &mut f32,
+        double: bool,
+        filter: CollisionFilter,
+        mut visit: impl FnMut(u32) -> Option<f32>,
+    ) {
+        for (layer, tree) in [
+            (Layer::Static, &self.static_bvh),
+            (Layer::Sleeping, &self.sleeping_bvh),
+            (Layer::Awake, &self.awake_bvh),
+        ] {
+            let committed = tree.committed();
+            let bound = |distance| bvh::projection_limit(committed, local, distance, double);
+            if !tree.has_pending() {
+                if committed.leaf_count() == 0 {
+                    continue;
+                }
+                committed.visit_closest_point(local, bound(*limit), filter, |leaf, _, _| {
+                    if let Some(distance) = visit(leaf.leaf_id) {
+                        *limit = distance;
+                        VisitControl::Clip(bound(distance))
+                    } else {
+                        VisitControl::Continue
+                    }
+                });
+            } else {
+                if committed.leaf_count() != 0 {
+                    committed.visit_closest_point(local, bound(*limit), filter, |leaf, _, _| {
+                        if !self.committed_leaf_live(layer, leaf.leaf_id) {
+                            return VisitControl::Continue;
+                        }
+                        if let Some(distance) = visit(leaf.leaf_id) {
+                            *limit = distance;
+                            VisitControl::Clip(bound(distance))
+                        } else {
+                            VisitControl::Continue
+                        }
+                    });
+                }
+                for p in tree.pending_proxies() {
+                    if p.filter.matches(filter)
+                        && let Some(distance) = visit(p.leaf_id)
+                    {
+                        *limit = distance;
+                    }
+                }
+            }
+        }
     }
 
     // Invalidate incident edges only. Pair order is determined at publication.

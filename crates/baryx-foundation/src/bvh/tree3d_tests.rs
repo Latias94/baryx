@@ -62,7 +62,7 @@ fn deep_queries_visit_every_sibling_beyond_inline_capacity() {
 #[test]
 fn deep_four_way_stack_and_bounded_publications() {
     use crate::bvh::{Bvh4Tree3d as Published, DynamicBvh4_3d};
-    assert_eq!(crate::bvh::TRAVERSAL_STACK_CAP, 128);
+    const { assert!(crate::bvh::TRAVERSAL_STACK_CAP >= 64) };
     let mode = SimdMode::Scalar4;
     let filter = CollisionFilter::ALL;
     let bounds = Aabb3::new(Vec3::splat(-1.), Vec3::splat(1.));

@@ -1253,3 +1253,89 @@ fn awake_islands_survive_root_removal_and_slot_reuse_until_next_solve() {
     w.restore_snapshot(&snapshot).unwrap();
     assert_eq!(w.stats().awake_island_count, 1);
 }
+
+#[test]
+fn deferred_bvh_publication_batches_sah_and_exposes_unsynced_queries() {
+    let mut w = World2d::new();
+    let box_shape = || {
+        ShapeDesc2d::new(Shape2d::Box(
+            baryx_geom2d::Box2d::try_new(Vec2::splat(0.5)).unwrap(),
+        ))
+    };
+    let mut first_body = BodyId::NULL;
+    let mut first_shape = ShapeId::NULL;
+    for i in 0..1024usize {
+        let p = Vec2::new((i % 32) as f32 * 4.0, (i / 32) as f32 * 4.0);
+        let b = w.create_body(BodyDesc2d::static_at(p)).unwrap();
+        let s = w.attach_shape(b, box_shape()).unwrap();
+        if i == 0 {
+            first_body = b;
+            first_shape = s;
+        }
+    }
+    // Deferred staging builds 0 trees before sync_queries, yet read-only queries still see edits.
+    assert_eq!(w.stats().static_bvh_rebuilds, 0);
+    let ray = Ray2d {
+        origin: Vec2::new(-5.0, 0.0),
+        dir: Vec2::X,
+        max_t: 200.0,
+    };
+    assert_eq!(
+        w.cast_ray(ray, QueryFilter2d::ALL).unwrap().shape_id,
+        first_shape
+    );
+    let mut hits = Vec::new();
+    w.query_aabb(
+        Aabb2::new(Vec2::splat(-0.6), Vec2::splat(0.6)),
+        QueryFilter2d::ALL,
+        &mut hits,
+    );
+    assert_eq!(hits, [first_shape]);
+    assert_eq!(
+        w.project_point(Vec2::new(-0.8, 0.0), QueryFilter2d::ALL)
+            .unwrap()
+            .unwrap()
+            .shape,
+        first_shape
+    );
+
+    // One sync_queries builds one SAH tree for all 1,024 static boxes with sublinear visits.
+    w.sync_queries().unwrap();
+    assert_eq!(w.stats().static_bvh_rebuilds, 1);
+    let mut visited = 0usize;
+    let synced_hit = w
+        .cast_ray_with_predicate(ray, QueryFilter2d::ALL, |_, _| {
+            visited += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(synced_hit.shape_id, first_shape);
+    assert!(
+        visited < 32,
+        "expected O(log N) SAH visits on 1,024-box grid, visited {visited}"
+    );
+
+    // Un-synced move and destroy remain immediately visible to read-only queries.
+    w.set_body_transform(
+        first_body,
+        Transform2 {
+            p: Vec2::new(-2.0, 0.0),
+            q: Rot2::IDENTITY,
+        },
+    )
+    .unwrap();
+    let moved_hit = w.cast_ray(ray, QueryFilter2d::ALL).unwrap();
+    assert_eq!(moved_hit.shape_id, first_shape);
+    assert!((moved_hit.t - 2.5).abs() < 1e-4);
+
+    w.destroy_body(first_body).unwrap();
+    let after_destroy = w.cast_ray(ray, QueryFilter2d::ALL).unwrap();
+    assert_ne!(after_destroy.shape_id, first_shape);
+    assert!((after_destroy.t - 8.5).abs() < 1e-4);
+    w.query_aabb(
+        Aabb2::new(Vec2::new(-2.6, -0.6), Vec2::new(-1.4, 0.6)),
+        QueryFilter2d::ALL,
+        &mut hits,
+    );
+    assert!(hits.is_empty());
+}

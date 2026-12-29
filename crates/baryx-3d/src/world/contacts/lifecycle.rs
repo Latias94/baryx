@@ -515,9 +515,9 @@ impl<P: WorldPos3> World3dCore<P> {
             && scheduler.worker_count() > 1
         {
             let mut jobs = [
-                Some(&mut layers.awake),
-                sleeping.then_some(&mut layers.sleeping),
-                statics.then_some(&mut layers.static_tree),
+                (0u8, Some(&mut layers.awake)),
+                (1u8, sleeping.then_some(&mut layers.sleeping)),
+                (2u8, statics.then_some(&mut layers.static_tree)),
             ];
             if !sleeping {
                 jobs.swap(1, 2);
@@ -527,13 +527,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 1,
                 TaskKind::TreeRebuild,
                 scheduler,
-                |base, jobs| {
-                    for (i, job) in jobs.iter_mut().enumerate() {
+                |_, jobs| {
+                    for (kind, job) in jobs.iter_mut() {
                         if let Some(tree) = job {
-                            if base + i == 0 {
-                                tree.commit_updates(1.0);
-                            } else {
-                                tree.commit_sparse_updates();
+                            match *kind {
+                                0 => tree.commit_updates(1.0),
+                                2 => tree.commit_updates(0.25),
+                                _ => tree.commit_sparse_updates(),
                             }
                         }
                     }
@@ -545,7 +545,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 layers.sleeping.commit_sparse_updates();
             }
             if statics {
-                layers.static_tree.commit_sparse_updates();
+                layers.static_tree.commit_updates(0.25);
             }
         }
         self.broad.sleeping_changed = false;

@@ -309,6 +309,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !query_box.min.is_finite() || !query_box.max.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
+        self.publish_edits();
 
         let candidates = &mut scratch.candidates;
         let mut collect = |s_idx: u32| {

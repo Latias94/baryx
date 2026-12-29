@@ -21,23 +21,31 @@ impl core::fmt::Debug for ShapeOrderIndex {
 }
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    // The empty index encodes ascending attachment order. Tail appends and
-    // removals preserve that representation without scanning the live slots.
-    pub(super) fn update_shape_order(&mut self, may_invert: bool) {
-        if !may_invert && self.rank_cache.0.ranks.is_empty() {
-            self.rank_cache.0.epoch = Some(self.shape_ids.epoch());
-            return;
+    pub(super) fn prepare_shape_order(&mut self) {
+        if self.rank_cache.0.epoch != Some(self.shape_ids.epoch()) {
+            let mut cache = core::mem::take(&mut self.rank_cache.0);
+            self.fill_shape_order(&mut cache);
+            self.rank_cache.0 = cache;
         }
-        self.rank_cache.0.fill(
+    }
+    pub(super) fn shape_order_ranks(&self) -> alloc::borrow::Cow<'_, [u32]> {
+        let cache = &self.rank_cache.0;
+        if cache.epoch == Some(self.shape_ids.epoch()) {
+            return alloc::borrow::Cow::Borrowed(&cache.ranks);
+        }
+        let mut scratch = baryx_core::binary::ShapeOrderCache::default();
+        self.fill_shape_order(&mut scratch);
+        alloc::borrow::Cow::Owned(scratch.ranks)
+    }
+    // An empty rank vector implies ascending live slot order, including holes.
+    fn fill_shape_order(&self, cache: &mut baryx_core::binary::ShapeOrderCache) {
+        cache.fill(
             self.shape_ids.epoch(),
             self.shapes
                 .iter()
                 .filter(|s| s.alive)
                 .map(|s| s.attached_at),
         );
-    }
-    pub(super) fn shape_order_ranks(&self) -> &[u32] {
-        &self.rank_cache.0.ranks
     }
 
     pub(super) fn hash_pool_state(&self, h: &mut CanonicalHasher) {

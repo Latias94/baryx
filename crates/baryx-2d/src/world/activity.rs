@@ -203,22 +203,24 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 
     pub(super) fn wake_sleepers_in_aabb(&mut self, area: Aabb2) {
-        if !area.min.is_finite() || !area.max.is_finite() {
+        if !area.min.is_finite() || !area.max.is_finite() || self.sleeping_bvh.active_count() == 0 {
             return;
         }
-        self.sleeping_bvh.committed().query_aabb_with(
+        let mut wakes = core::mem::take(&mut self.wake_queue);
+        self.visit_aabb_layers(
+            contacts::LAYER_SLEEPING,
             area,
             CollisionFilter::ALL,
-            self.config.simd_mode,
             |other| {
                 let other = &self.shapes[other as usize];
                 if !other.is_sensor
                     && contacts::padded_bounds(other.aabb, &self.config).intersects(area)
                 {
-                    self.wake_queue.push(other.body_id.index as usize);
+                    wakes.push(other.body_id.index as usize);
                 }
             },
         );
+        self.wake_queue = wakes;
         self.flush_wakes();
     }
 

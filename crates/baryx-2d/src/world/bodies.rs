@@ -258,10 +258,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             slot.shape_count = 0;
         }
         self.bodies.remove(b_idx);
-        self.update_shape_order(false);
 
         self.body_ids.free(body_id.index, body_id.generation);
-        self.publish_edits();
         if was_static {
             self.static_bvh_dirty = true;
         } else {
@@ -347,7 +345,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.wake_body_internal(idx);
             self.wake_contact_neighbors(body_id);
             self.wake_joint_neighbors(body_id);
-            self.publish_body(idx);
+            self.stage_body(idx);
             if self
                 .body_slots
                 .get(idx)
@@ -573,7 +571,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 
     pub(super) fn has_sleeping_dynamic_shape(&self) -> bool {
-        self.sleeping_bvh.committed().leaf_count() > 0
+        self.sleeping_bvh.active_count() > 0
     }
 
     pub(super) fn wake_sleepers(&mut self, gravity_only: bool) {
@@ -616,7 +614,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         break;
                     }
                 }
-                self.publish_edits();
                 self.sleeping_bvh_dirty = true;
                 self.awake_bvh_dirty = true;
                 self.joints_dirty = true;

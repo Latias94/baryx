@@ -205,7 +205,7 @@ pub(super) fn encode(
     for s in &world.shapes {
         record_write(&mut w, s)?;
     }
-    baryx_core::binary::encode_shape_order(&mut w, world.shape_order_ranks())?;
+    baryx_core::binary::encode_shape_order(&mut w, &world.shape_order_ranks())?;
     Ok(())
 }
 pub(super) fn decode(

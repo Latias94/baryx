@@ -144,7 +144,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.commit_fixture_mass(body, next);
             Arc::make_mut(&mut self.shape_revision);
             self.finish_attach(body, kind, count as u32);
-            self.update_shape_order(true);
         }
         Arc::make_mut(&mut self.compounds).0.insert(
             i,

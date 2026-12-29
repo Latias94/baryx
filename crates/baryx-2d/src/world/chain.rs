@@ -273,7 +273,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.shape_ids = slots;
         Arc::make_mut(&mut self.shape_revision);
         self.finish_attach(body_id, body_type, seg_count as u32);
-        self.update_shape_order(true);
         Ok(ChainHandle2d {
             body: body_id,
             shapes: ids,

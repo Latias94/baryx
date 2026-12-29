@@ -168,7 +168,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
         if moved {
-            self.publish_body(i);
+            self.stage_body(i);
         }
         Ok(ReconcileOutcome::SoftReconciled)
     }
@@ -306,23 +306,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             };
             {
                 let mut hit = false;
-                self.static_bvh.committed().query_aabb_with(
+                self.visit_aabb_layers(
+                    contacts::LAYER_STATIC | contacts::LAYER_SLEEPING,
                     query_aabb,
                     s.filter,
-                    self.config.simd_mode,
-                    |other| {
-                        if !hit && test_other(other) {
-                            hit = true;
-                        }
-                    },
-                );
-                if hit {
-                    return true;
-                }
-                self.sleeping_bvh.committed().query_aabb_with(
-                    query_aabb,
-                    s.filter,
-                    self.config.simd_mode,
                     |other| {
                         if !hit && test_other(other) {
                             hit = true;

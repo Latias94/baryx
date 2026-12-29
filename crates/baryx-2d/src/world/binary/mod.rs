@@ -414,7 +414,7 @@ fn restore_topology(
     let f64_world = origin.is_some();
     let positions = bodies::decode(section(sections, BODIES, budget)?, world, budget, f64_world)?;
     shapes::decode(section(sections, SHAPES, budget)?, world, budget)?;
-    world.update_shape_order(true);
+    world.rank_cache.0.epoch = None;
     constraints::decode(section(sections, CONSTRAINTS, budget)?, world, budget)?;
     islands::decode(section(sections, ISLANDS, budget)?, world)?;
     let hybrid = outputs::decode(
