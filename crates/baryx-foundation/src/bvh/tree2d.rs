@@ -109,6 +109,10 @@ include!("tree.rs");
 
 const DIM: usize = 2;
 #[inline(always)]
+fn node_axes(node: &Node) -> [(&[f32; 4], &[f32; 4]); DIM] {
+    [(&node.min_x, &node.max_x), (&node.min_y, &node.max_y)]
+}
+#[inline(always)]
 fn components(v: Vec2) -> [f32; DIM] {
     [v.x, v.y]
 }
@@ -188,6 +192,31 @@ impl Tree {
         mode: SimdMode,
         mut refine: impl FnMut(u32) -> Option<f32>,
     ) {
+        if (dir.x == 0.) != (dir.y == 0.) {
+            if !self.nodes.is_empty()
+                && self.root_filter.matches(filter)
+                && bounds.min.is_finite()
+                && bounds.max.is_finite()
+                && bounds.min.x <= bounds.max.x
+                && bounds.min.y <= bounds.max.y
+                && dir.is_finite()
+                && max_t.is_finite()
+                && max_t >= 0.
+            {
+                dispatch_simd4(
+                    mode,
+                    Axial {
+                        tree: self,
+                        bounds,
+                        dir,
+                        max_t,
+                        filter,
+                        refine,
+                    },
+                );
+            }
+            return;
+        }
         self.cast_aabb_sweep(bounds, dir, max_t, filter, mode, |leaf, _, _| {
             refine(leaf.leaf_id)
         });
@@ -243,6 +272,9 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery<'_, F> {
                     s.cmp_le(s.load_f32s(&node.min_y), q_max_y),
                     s.cmp_ge(s.load_f32s(&node.max_y), q_min_y),
                 );
+                if self.filter == CollisionFilter::ALL {
+                    return s.bitmask(s.mask_and(ox, oy));
+                }
                 let mem_ok = s.mask_not(s.cmp_eq_u32(
                     s.bit_and_u32(s.load_u32s(&node.memberships), q_filters),
                     zero_u,

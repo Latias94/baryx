@@ -6,6 +6,8 @@ use super::{TraversalStack, VisitControl, visit_ordered};
 use crate::math::{canonicalize_zero_f32, narrow_down_f32};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
+include!("axial.rs");
+
 const SAH_BINS: usize = 8;
 const MAX_SAH_DEPTH: usize = 12;
 // After the SAH budget, quartering removes two index bits per level.
@@ -54,6 +56,15 @@ impl Tree {
         mask_for: impl Fn(&Node) -> u32,
         visit: &mut impl FnMut(u32),
     ) {
+        // ALL still rejects leaves with a zero mask on either side. Checking
+        // those at the leaf avoids touching filter storage on internal nodes.
+        let all = filter == CollisionFilter::ALL;
+        let mut emit = |child: usize| {
+            let leaf = &self.leaves[child];
+            if !all || leaf.filter.matches(filter) {
+                visit(leaf.leaf_id);
+            }
+        };
         let mut stack = TraversalStack::<u32>::new();
         let mut index = 0usize;
         loop {
@@ -63,10 +74,10 @@ impl Tree {
                 if mask & (mask - 1) == 0 {
                     let slot = mask.trailing_zeros() as usize;
                     let cid = node.child_id[slot];
-                    if cid != EMPTY_SLOT && self.accepts_lane(index, slot, filter) {
+                    if cid != EMPTY_SLOT && (all || self.accepts_lane(index, slot, filter)) {
                         let child = (cid & CHILD_INDEX_MASK) as usize;
                         if cid & IS_LEAF_BIT != 0 {
-                            visit(self.leaves[child].leaf_id);
+                            emit(child);
                         } else {
                             index = child;
                             continue;
@@ -77,12 +88,12 @@ impl Tree {
                         let slot = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
                         let cid = node.child_id[slot];
-                        if cid == EMPTY_SLOT || !self.accepts_lane(index, slot, filter) {
+                        if cid == EMPTY_SLOT || (!all && !self.accepts_lane(index, slot, filter)) {
                             continue;
                         }
                         let child = cid & CHILD_INDEX_MASK;
                         if cid & IS_LEAF_BIT != 0 {
-                            visit(self.leaves[child as usize].leaf_id);
+                            emit(child as usize);
                         } else {
                             stack.push(child);
                         }
