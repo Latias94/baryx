@@ -39,6 +39,42 @@ macro_rules! filter_contract {
                 Err(PhysicsError::InvalidHandle)
             ));
         }
+        // Equal-length slices differing at first, middle, or last slot, plus >4 exclusions.
+        for list in [
+            vec![
+                BodyId::from_raw(1, 1),
+                BodyId::from_raw(2, 1),
+                BodyId::from_raw(3, 1),
+            ],
+            vec![
+                BodyId::from_raw(9, 1),
+                BodyId::from_raw(2, 1),
+                BodyId::from_raw(3, 1),
+            ],
+            vec![
+                BodyId::from_raw(1, 1),
+                BodyId::from_raw(9, 1),
+                BodyId::from_raw(3, 1),
+            ],
+            vec![
+                BodyId::from_raw(1, 1),
+                BodyId::from_raw(2, 1),
+                BodyId::from_raw(9, 1),
+            ],
+            (1..=6).map(|i| BodyId::from_raw(i, 1)).collect(),
+            [1, 2, 3, 4, 5, 9]
+                .into_iter()
+                .map(|i| BodyId::from_raw(i, 1))
+                .collect(),
+        ] {
+            let mut settings = <$settings>::default();
+            settings.excluded_bodies = list;
+            let mut other = <$controller>::new(settings, $origin).unwrap();
+            let d = digest(&other);
+            assert!(!seen.contains(&d));
+            seen.push(d);
+            assert!(other.restore_state(&bytes).is_err());
+        }
     }};
 }
 

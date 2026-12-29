@@ -292,7 +292,6 @@ pub(crate) struct Link {
     // Active rows of Sᵀ. Generalized vectors use the first n lanes.
     pub(crate) st: SpatialMat6,
     pub(crate) n: usize,
-    pub(crate) wrench: SpatialVec6,
     pub(crate) armature: f32,
     pub(crate) damping: f32,
     pub(crate) friction: f32,

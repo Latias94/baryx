@@ -130,9 +130,17 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
                 .create_body(BodyDesc3d::static_at(Vec3::X * (50. + i as f32)))
                 .unwrap()
         });
+        let mut unsorted_excluded = Vec::with_capacity(excluded.len() + 2);
+        unsorted_excluded.extend(excluded.iter().rev().copied());
+        unsorted_excluded.push(excluded[0]);
+        unsorted_excluded.push(id);
         vehicle.set_excluded_bodies(&mut world, &excluded).unwrap();
         let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(4).unwrap();
         let mut advance = || {
+            vehicle.set_excluded_bodies(&mut world, &excluded).unwrap();
+            vehicle
+                .set_excluded_bodies(&mut world, &unsorted_excluded)
+                .unwrap();
             vehicle
                 .step(
                     &mut world,

@@ -413,13 +413,14 @@ impl Work {
     }
     pub(super) fn motor(
         link: &Link,
+        drive: Option<Drive>,
         index: usize,
         q: JointState,
         h: f32,
         soft_twist_branch: Option<f32>,
     ) -> Checked<Option<LimitRow>> {
         let joint = link.joint;
-        let Some(d) = joint.drive() else {
+        let Some(d) = drive else {
             return Ok(None);
         };
         let damp = d.damping as f64 + h as f64 * d.stiffness as f64;
@@ -572,7 +573,9 @@ impl ArticulationTree {
             let rows = &mut self.limit_rows;
             let soft = self.soft_limits[i];
             if h > 0. {
-                if let Some(row) = Work::motor(link, i, q, h, self.soft_twist_branch[i])? {
+                if let Some(row) =
+                    Work::motor(link, self.drives[i], i, q, h, self.soft_twist_branch[i])?
+                {
                     rows.push(row);
                 }
                 if link.friction > 0. {

@@ -54,7 +54,7 @@ fn write_tree(w: &mut BinaryWriter<'_>, t: &ArticulationTree) -> Res {
                 encode_limit(w, twist_limit)?;
             }
         }
-        let drive = l.joint.drive();
+        let drive = t.drives[i];
         w.u8(drive.is_some() as u8)?;
         if let Some(d) = drive {
             v3w(w, d.target_pos)?;
@@ -77,8 +77,8 @@ fn write_tree(w: &mut BinaryWriter<'_>, t: &ArticulationTree) -> Res {
         }
         for v in [
             l.com,
-            l.wrench.linear,
-            l.wrench.angular,
+            t.wrenches[i].linear,
+            t.wrenches[i].angular,
             s.v.linear,
             s.v.angular,
         ] {
@@ -122,6 +122,8 @@ fn read_tree(r: &mut BinaryReader<'_>, budget: &mut BinaryBudget) -> Res<Articul
         disabled_pairs.push((a, b));
     }
     t.disabled_pairs = disabled_pairs;
+    t.drives = alloc::vec![None; count];
+    t.wrenches = alloc::vec![SpatialVec6::default(); count];
     t.soft_limits = alloc::vec![ArticulationSoftLimit::HARD; count];
     t.feedforward_tau = alloc::vec![Vec3::ZERO; count];
     t.soft_twist_branch = alloc::vec![None; count];
@@ -240,15 +242,20 @@ fn read_tree(r: &mut BinaryReader<'_>, budget: &mut BinaryBudget) -> Res<Articul
                 t.soft_twist_branch[i] = Some(ang);
             }
         }
+        t.drives[i] = drive;
+        t.wrenches[i] = wrench;
+        let mut stored_joint = joint;
+        if let Some(slot) = stored_joint.drive_mut() {
+            *slot = None;
+        }
         links.push(art::Link {
             parent,
             n,
             rest,
-            joint,
+            joint: stored_joint,
             inertia,
             st,
             com,
-            wrench,
             armature: dynamics.armature,
             damping: dynamics.damping,
             friction: dynamics.friction,
@@ -267,10 +274,14 @@ fn read_tree(r: &mut BinaryReader<'_>, budget: &mut BinaryBudget) -> Res<Articul
         // Stored axes are checked for unit length without renormalizing.
         // verify_state below reconstructs the exact motion subspace from
         // those same bits, including after runtime limit changes.
-        let mut validated = links[i].joint;
+        let mut joint_with_drive = links[i].joint;
+        if let Some(slot) = joint_with_drive.drive_mut() {
+            *slot = t.drives[i];
+        }
+        let mut validated = joint_with_drive;
         let mut initial = t.states[i].joint;
         validated.validate_stored(&mut initial, t.soft_limits[i].is_soft())?;
-        check(validated == links[i].joint && initial == t.states[i].joint)?;
+        check(validated == joint_with_drive && initial == t.states[i].joint)?;
         let expected_branch = art::init_soft_twist_branch(
             links[i].joint,
             t.states[i].joint.orientation,

@@ -204,10 +204,7 @@ fn bad_wrench_and_singular_inverse_are_isolated_to_their_trees() {
     w.apply_articulation_link_impulse(link, Vec3::ZERO, Vec3::X, Vec3::ZERO)
         .unwrap();
     // Bypass the public validation boundary to simulate corrupted in-step data.
-    Arc::make_mut(&mut w.s.trees.get_mut(bad).unwrap().tree.links)[0]
-        .wrench
-        .linear
-        .x = f32::NAN;
+    w.s.trees.get_mut(bad).unwrap().tree.wrenches[0].linear.x = f32::NAN;
     Arc::make_mut(&mut w.s.trees.get_mut(singular).unwrap().tree.links)[0].inertia =
         Default::default();
     w.step(0.01).unwrap();
@@ -905,10 +902,7 @@ fn disabled_chassis_support_clears_on_tree_quarantine() {
     let mut w = world();
     let (body, link, handle) = supported_chassis(&mut w);
     w.set_body_enabled(body, false).unwrap();
-    Arc::make_mut(&mut w.s.trees.entries[0].tree.links)[0]
-        .wrench
-        .linear
-        .x = f32::NAN;
+    w.s.trees.entries[0].tree.wrenches[0].linear.x = f32::NAN;
     w.step(1. / 64.).unwrap();
     assert_eq!(w.events.quarantined[0].body_id, link.0.body());
     assert_eq!(w.user_constraint::<ChassisSupport>(handle).unwrap().1, None);

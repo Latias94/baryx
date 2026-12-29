@@ -513,16 +513,26 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.passage.detach(sh, id);
             *self.shape_mut(sh)? = Default::default();
         }
-        for i in (0..self.s.links.len()).rev() {
-            let j = self.s.links[i];
+        let mut write = 0;
+        let orig_links = self.s.links.len();
+        for read in 0..orig_links {
+            let j = self.s.links[read];
             if j.desc.body_a == id || j.desc.body_b == id {
-                self.s.links.swap_remove(i);
                 self.unlink(j.desc.body_a, j.desc.body_b);
                 Arc::get_mut(&mut self.s.ids)
                     .ok_or(BAD)?
                     .joint
                     .free(j.id.index, j.id.generation);
+            } else {
+                if write != read {
+                    self.s.links[write] = j;
+                }
+                write += 1;
             }
+        }
+        if write != orig_links {
+            self.s.links.truncate(write);
+            self.broad.link_order = Default::default();
         }
         if let Ok(i) = self
             .s

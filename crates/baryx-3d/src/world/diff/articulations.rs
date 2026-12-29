@@ -114,8 +114,16 @@ pub(super) fn diff_articulations_3d<P: WorldPos3>(
             for (field, x, y) in [
                 ("com", l.com, r.com),
                 ("rest.p", l.rest.p, r.rest.p),
-                ("wrench.linear", l.wrench.linear, r.wrench.linear),
-                ("wrench.angular", l.wrench.angular, r.wrench.angular),
+                (
+                    "wrench.linear",
+                    tree_a.wrenches[li].linear,
+                    tree_b.wrenches[li].linear,
+                ),
+                (
+                    "wrench.angular",
+                    tree_a.wrenches[li].angular,
+                    tree_b.wrenches[li].angular,
+                ),
                 (
                     "feedforward_tau",
                     tree_a.feedforward_tau[li],
@@ -139,7 +147,14 @@ pub(super) fn diff_articulations_3d<P: WorldPos3>(
                     return Some(d);
                 }
             }
-            if let Some(d) = diff_joint_config(ida, li, l.joint, r.joint) {
+            if let Some(d) = diff_joint_config(
+                ida,
+                li,
+                l.joint,
+                tree_a.drives[li],
+                r.joint,
+                tree_b.drives[li],
+            ) {
                 return Some(d);
             }
             let sa = &tree_a.states[li];
@@ -351,10 +366,12 @@ fn diff_joint_config<P: WorldPos3>(
     id: ArticulationId,
     link: usize,
     a: crate::ArticulationJoint,
+    drive_a: Option<crate::Drive>,
     b: crate::ArticulationJoint,
+    drive_b: Option<crate::Drive>,
 ) -> Option<WorldStateDiff3d<P>> {
     use crate::ArticulationJoint::*;
-    if a == b {
+    if a == b && drive_a == drive_b {
         return None;
     }
     let params = |joint| match joint {
@@ -386,17 +403,13 @@ fn diff_joint_config<P: WorldPos3>(
             optional(lb.map(|v| v.1)),
         ),
         ("joint.swing_limit", optional(sa), optional(sb)),
-        (
-            "drive",
-            a.drive().is_some().into(),
-            b.drive().is_some().into(),
-        ),
+        ("drive", drive_a.is_some().into(), drive_b.is_some().into()),
     ] {
         if let Some(d) = check_art(id, link, field, l, r) {
             return Some(d);
         }
     }
-    let (a, b) = (a.drive()?, b.drive()?);
+    let (a, b) = (drive_a?, drive_b?);
     for (field, l, r) in [
         ("drive.stiffness", a.stiffness, b.stiffness),
         ("drive.damping", a.damping, b.damping),

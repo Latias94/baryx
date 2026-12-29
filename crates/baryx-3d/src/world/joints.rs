@@ -120,14 +120,18 @@ impl<P: WorldPos3> World3dCore<P> {
         let id = JointId::from_raw(i, g);
         self.broad.relink = true;
         self.broad.link_order = Default::default();
-        self.s.links.push(Link {
-            id,
-            desc: d,
-            cache: Cache {
-                phase: initial_phase,
-                ..Default::default()
+        let pos = self.s.links.partition_point(|j| j.id < id);
+        self.s.links.insert(
+            pos,
+            Link {
+                id,
+                desc: d,
+                cache: Cache {
+                    phase: initial_phase,
+                    ..Default::default()
+                },
             },
-        });
+        );
         Ok(id)
     }
     pub(super) fn joint_index(&mut self, id: JointId) -> Res<usize> {
@@ -150,7 +154,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn destroy_joint(&mut self, id: JointId) -> Res {
         let i = self.joint_index(id)?;
         self.broad.link_order = Default::default();
-        let j = self.s.links.swap_remove(i);
+        let j = self.s.links.remove(i);
         self.unlink(j.desc.body_a, j.desc.body_b);
         Arc::make_mut(&mut self.s.ids)
             .joint

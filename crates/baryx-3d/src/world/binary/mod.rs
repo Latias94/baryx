@@ -1348,38 +1348,149 @@ mod flat_v1_binary_tests {
     fn ccd_impact_contacts_remain_sorted_for_immediate_binary_roundtrip() {
         let mut w = World3d::new();
         let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
-        w.attach_shape(
-            floor,
-            ShapeDesc3d::new(Shape3d::HalfSpace(
-                HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
-            )),
-        )
-        .unwrap();
+        let floor_shape = w
+            .attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::HalfSpace(
+                    HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
+                )),
+            )
+            .unwrap();
         // Existing resting pair has higher shape index than the fast bullet pair below.
         let mut bullet_desc = BodyDesc3d::dynamic_at(Vec3::new(0., 3.0, 0.));
         bullet_desc.is_bullet = true;
         bullet_desc.linear_velocity = Vec3::new(0., -300.0, 0.);
         let bullet = w.create_body(bullet_desc).unwrap();
-        w.attach_shape(
-            bullet,
-            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap())),
-        )
-        .unwrap();
+        let bullet_shape = w
+            .attach_shape(
+                bullet,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap())),
+            )
+            .unwrap();
         let resting = w
             .create_body(BodyDesc3d::dynamic_at(Vec3::new(10., 0.5, 0.)))
             .unwrap();
-        w.attach_shape(
-            resting,
-            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
-        )
-        .unwrap();
+        let resting_shape = w
+            .attach_shape(
+                resting,
+                ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+            )
+            .unwrap();
         w.step(1. / 60.).unwrap();
+        let bullet_pair = PairKey::new(floor_shape.index, bullet_shape.index);
+        let resting_pair = PairKey::new(floor_shape.index, resting_shape.index);
+        assert!(bullet_pair < resting_pair);
+        let live: Vec<_> = w.s.contacts.live_pairs().collect();
+        assert!(live.windows(2).all(|pair| pair[0].key < pair[1].key));
+        assert!(
+            live.iter().any(|p| p.key == bullet_pair && p.touching),
+            "expected touching CCD bullet-floor pair in live contacts"
+        );
+        assert!(
+            live.iter().any(|p| p.key == resting_pair),
+            "expected resting box-floor pair in live contacts"
+        );
         let mut bytes = Vec::new();
         w.encode_binary_state(&mut bytes).unwrap();
         let mut restored = World3d::new();
         restored.decode_binary_state(&bytes).unwrap();
         assert_eq!(
             w.state_digest(DigestMode::ExactInternal).unwrap(),
+            restored.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+
+    #[test]
+    fn joint_creation_destruction_and_body_teardown_preserve_canonical_link_order() {
+        let make = || {
+            let mut w = World3d::new();
+            let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+            w.attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::HalfSpace(
+                    HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
+                )),
+            )
+            .unwrap();
+            let mut pairs = [(BodyId::NULL, BodyId::NULL); 3];
+            let mut joints = [JointId::NULL; 3];
+            for (idx, x) in [-12.0f32, 0.0, 12.0].into_iter().enumerate() {
+                let a = w
+                    .create_body(BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, 0.)))
+                    .unwrap();
+                let b = w
+                    .create_body(BodyDesc3d::dynamic_at(Vec3::new(x + 1.1, 0.5, 0.)))
+                    .unwrap();
+                for body in [a, b] {
+                    w.attach_shape(
+                        body,
+                        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+                    )
+                    .unwrap();
+                }
+                joints[idx] = w
+                    .create_joint(JointDesc3d::distance(
+                        a,
+                        b,
+                        JointFrame3d::default(),
+                        0.9,
+                        1.3,
+                    ))
+                    .unwrap();
+                pairs[idx] = (a, b);
+            }
+            for _ in 0..90 {
+                w.step(1. / 60.).unwrap();
+            }
+            (w, pairs, joints)
+        };
+
+        // Comparing (wake C -> destroy A) against (destroy A -> wake C) after waking A and B.
+        let (mut w1, p1, j1) = make();
+        w1.wake_body(p1[0].0).unwrap();
+        w1.wake_body(p1[1].0).unwrap();
+        w1.wake_body(p1[2].0).unwrap();
+        w1.destroy_joint(j1[0]).unwrap();
+
+        let (mut w2, p2, j2) = make();
+        w2.wake_body(p2[0].0).unwrap();
+        w2.wake_body(p2[1].0).unwrap();
+        w2.destroy_joint(j2[0]).unwrap();
+        w2.wake_body(p2[2].0).unwrap();
+
+        let links1: Vec<_> = w1.s.links.iter().map(|l| l.id).collect();
+        let links2: Vec<_> = w2.s.links.iter().map(|l| l.id).collect();
+        assert_eq!(links1, links2);
+        assert!(links1.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(
+            w1.state_digest(DigestMode::ExactInternal).unwrap(),
+            w2.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+        let (mut b1, mut b2) = (Vec::new(), Vec::new());
+        w1.encode_binary_state(&mut b1).unwrap();
+        w2.encode_binary_state(&mut b2).unwrap();
+        assert_eq!(b1, b2);
+
+        // Slot-reusing create_joint and destroy_body teardown also preserve ascending JointId order.
+        let reused = w1
+            .create_joint(JointDesc3d::distance(
+                p1[0].0,
+                p1[0].1,
+                JointFrame3d::default(),
+                0.9,
+                1.3,
+            ))
+            .unwrap();
+        assert_eq!(reused.index, j1[0].index);
+        assert!(w1.s.links.windows(2).all(|w| w[0].id < w[1].id));
+        w1.destroy_body(p1[1].0).unwrap();
+        assert!(w1.s.links.windows(2).all(|w| w[0].id < w[1].id));
+        let mut bytes = Vec::new();
+        w1.encode_binary_state(&mut bytes).unwrap();
+        let mut restored = World3d::new();
+        restored.decode_binary_state(&bytes).unwrap();
+        assert_eq!(
+            w1.state_digest(DigestMode::ExactInternal).unwrap(),
             restored.state_digest(DigestMode::ExactInternal).unwrap()
         );
     }

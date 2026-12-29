@@ -2,8 +2,8 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use baryx_3d::{
     ArticulationId, ArticulationJoint, ArticulationJointDynamics, ArticulationLinkId,
     ArticulationPredictScratch, ArticulationSoftLimit, ArticulationTree, Base, BodyPose3d,
-    CoreCheckpoint3d, Drive, IkResult3d, IkSettings3d, IkTarget3d, JointState, LinkBody,
-    PhysicsError, Transform3, Vec3, World3dCore, WorldPos3,
+    CoreCheckpoint3d, IkResult3d, IkSettings3d, IkTarget3d, JointState, LinkBody, PhysicsError,
+    Transform3, Vec3, World3dCore, WorldPos3,
 };
 use baryx_core::RollbackParticipant;
 use baryx_foundation::hash::CanonicalHasher;
@@ -32,7 +32,6 @@ pub struct ArticulatedRagdoll3d<P: WorldPos3 = Vec3> {
     ik_scratch: ArticulationPredictScratch,
     pose_scratch: Vec<Transform3>,
     tau_scratch: Vec<f32>,
-    drives: DriveJournal,
     support: Vec<Vec3>,
     state: ArticulatedControlState,
 }
@@ -204,7 +203,6 @@ impl<P: WorldPos3> ArticulatedRagdoll3d<P> {
             checkpoint,
             ik_scratch: ArticulationPredictScratch::default(),
             pose_scratch,
-            drives: DriveJournal::new(child_count),
             tau_scratch: vec![0.; dof_count],
             state,
         })
@@ -440,28 +438,20 @@ impl<P: WorldPos3> ArticulatedRagdoll3d<P> {
         let hit_active = hit.is_active();
         let hit_stiff = hit.stiffness_scale();
 
-        let bones = self.asset.bones();
-        let targets = bones.iter().enumerate().skip(1).map(|(i, bone)| {
-            let joint = bone.joint.ok_or(PhysicsError::InvalidParameter)?;
-            let target = joint.sample(None, transform(local_targets[i])?.q, dt);
-            let gains =
-                controlled_gains(base_gains, &self.asset, i, control, hit).limited_by(joint.drive);
-            Ok(if gains.stiffness > 0. || gains.damping > 0. {
-                articulation_drive(joint, gains, target)
-            } else {
-                None
-            })
-        });
-        let changes = self
-            .drives
-            .stage(world, self.id, &self.links[1..], targets)?;
-        if changes == DriveUpdate::Journaled {
-            self.drives.publish(world, self.id)?;
-        }
         let result = world.try_core_transaction(&mut self.checkpoint, |world| {
-            if changes == DriveUpdate::Checkpointed {
-                self.drives.publish(world, self.id)?;
-            }
+            let bones = self.asset.bones();
+            let targets = bones.iter().enumerate().skip(1).map(|(i, bone)| {
+                let joint = bone.joint.ok_or(PhysicsError::InvalidParameter)?;
+                let target = joint.sample(None, transform(local_targets[i])?.q, dt);
+                let gains = controlled_gains(base_gains, &self.asset, i, control, hit)
+                    .limited_by(joint.drive);
+                Ok(if gains.stiffness > 0. || gains.damping > 0. {
+                    articulation_drive(joint, gains, target)
+                } else {
+                    None
+                })
+            });
+            world.set_articulation_targets(self.id, targets)?;
             let gravity = world.gravity();
             let native_gc = world.articulation_gravity_compensation(self.id)?;
             let residual = |asset: &RagdollAsset3d, i: usize, bone_scale: f32| {
@@ -597,11 +587,7 @@ impl<P: WorldPos3> ArticulatedRagdoll3d<P> {
             finish(world)?;
             Ok(hit)
         });
-        if result.is_err() && changes == DriveUpdate::Journaled {
-            self.drives.restore(world, self.id)?;
-        }
         self.state.set_hit_reaction(result?);
-        self.drives.commit();
         self.state.prepared_tick = Some(tick);
         Ok(())
     }
@@ -796,85 +782,6 @@ fn attach_colliders<P: WorldPos3>(
         links.push(link);
     }
     Ok(links.into_boxed_slice())
-}
-
-// The world checkpoint shares the tree's immutable link array. Publishing
-// motors into shared links detaches the entire array, even for identical
-// targets. Journal only the motor inputs when waking is already a no-op.
-#[derive(PartialEq, Eq)]
-enum DriveUpdate {
-    Unchanged,
-    Journaled,
-    Checkpointed,
-}
-
-struct DriveJournal {
-    previous: Vec<Option<Drive>>,
-    next: Vec<Option<Drive>>,
-}
-
-impl DriveJournal {
-    fn new(n: usize) -> Self {
-        Self {
-            previous: vec![None; n],
-            next: vec![None; n],
-        }
-    }
-
-    // Match the world's normalization before comparing. Keep the original
-    // inputs for rollback as normalizing a unit quaternion twice can change bits.
-    fn normalized(mut d: Drive) -> Drive {
-        d.target_orientation = d
-            .target_orientation
-            .map(|q| q.normalize().canonical_hemisphere());
-        d.target_pos = d.target_pos.flush_subnormal();
-        d.target_vel = d.target_vel.flush_subnormal();
-        d
-    }
-
-    fn stage<P: WorldPos3>(
-        &mut self,
-        world: &World3dCore<P>,
-        id: ArticulationId,
-        links: &[ArticulationLinkId],
-        targets: impl Iterator<Item = Res<Option<Drive>>>,
-    ) -> Res<DriveUpdate> {
-        let mut changed = false;
-        let mut reversible = true;
-        let mut loaded = false;
-        for (i, (&link, target)) in links.iter().zip(targets).enumerate() {
-            let live = world.articulation_joint_drive(link)?;
-            self.next[i] = target?;
-            changed |= self.next[i].map(Self::normalized) != live;
-            if self.previous[i].map(Self::normalized) != live {
-                self.previous[i] = live;
-                reversible &= live.map(Self::normalized) == live;
-            }
-            // Setting nonzero feedforward wakes the tree and can_sleep rejects
-            // it on every tick. Otherwise the hidden sleep timer may be nonzero
-            // even on an awake tree and must be protected by the checkpoint.
-            if !loaded {
-                loaded = world.articulation_joint_feedforward_torque(link)? != Vec3::ZERO;
-            }
-        }
-        Ok(if !changed {
-            DriveUpdate::Unchanged
-        } else if loaded && reversible && world.is_articulation_sleeping(id) == Some(false) {
-            DriveUpdate::Journaled
-        } else {
-            DriveUpdate::Checkpointed
-        })
-    }
-
-    fn publish<P: WorldPos3>(&self, world: &mut World3dCore<P>, id: ArticulationId) -> Res {
-        world.set_articulation_targets(id, self.next.iter().copied().map(Ok))
-    }
-    fn restore<P: WorldPos3>(&self, world: &mut World3dCore<P>, id: ArticulationId) -> Res {
-        world.set_articulation_targets(id, self.previous.iter().copied().map(Ok))
-    }
-    fn commit(&mut self) {
-        core::mem::swap(&mut self.previous, &mut self.next);
-    }
 }
 
 #[cfg(test)]

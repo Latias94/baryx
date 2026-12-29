@@ -175,9 +175,28 @@ impl<P: WorldPos3> World3dCore<P> {
         self.flush_wakes(true)
     }
     fn flush_wakes(&mut self, invalidated: bool) -> Res {
+        let mut woke_contacts = false;
+        let mut woke_joints = false;
+        let mut res = Ok(());
         for i in 0..self.broad.wakes.bodies.len() {
-            self.wake_body_inner(self.broad.wakes.bodies[i], invalidated)?;
+            match self.wake_body_inner(self.broad.wakes.bodies[i], invalidated, false) {
+                Ok((c, j)) => {
+                    woke_contacts |= c;
+                    woke_joints |= j;
+                }
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
         }
+        if woke_contacts && self.s.contacts.sort_by_key() {
+            self.broad.contact_index.reset();
+        }
+        if woke_joints && !self.s.links.is_sorted_by_key(|j| j.id) {
+            self.s.links.sort_unstable_by_key(|j| j.id);
+        }
+        res?;
         #[cfg(feature = "articulation")]
         self.s.trees.commit_wakes(&self.broad.wakes.trees);
         self.broad.wakes.clear();
@@ -224,15 +243,21 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Restore every member and cached constraint in the sleeping component.
     pub fn wake_body(&mut self, id: BodyId) -> Res {
-        self.wake_body_inner(id, false)
+        self.wake_body_inner(id, false, true)?;
+        Ok(())
     }
-    fn wake_body_inner(&mut self, id: BodyId, invalidated: bool) -> Res {
+    fn wake_body_inner(
+        &mut self,
+        id: BodyId,
+        invalidated: bool,
+        sort_now: bool,
+    ) -> Res<(bool, bool)> {
         let slot = self.s.slot(id)?;
         if slot.set_index < FIRST_SLEEPING_SET {
             if slot.set_index == SET_AWAKE {
                 self.sim_mut(slot).reset_sleep();
             }
-            return Ok(());
+            return Ok((false, false));
         }
         self.preflight_wake(id)?;
         if !invalidated {
@@ -261,26 +286,28 @@ impl<P: WorldPos3> World3dCore<P> {
             )?;
             self.proxies(self.s.slot(b.id)?, true)?;
         }
+        let woke_contacts = !slab.contacts.pairs.is_empty();
         for &p in &slab.contacts.pairs {
             self.s
                 .contacts
                 .add(Pair { start: 0, ..p }, slab.contacts.warm(&p));
         }
-        if !slab.contacts.pairs.is_empty() && self.s.contacts.sort_by_key() {
+        if sort_now && woke_contacts && self.s.contacts.sort_by_key() {
             self.broad.contact_index.reset();
         }
         self.s.contacts.mutated = true;
-        if !slab.joints.is_empty() {
+        let woke_joints = !slab.joints.is_empty();
+        if woke_joints {
             self.broad.link_order = Default::default();
             self.s.links.extend_from_slice(&slab.joints);
-            if !self.s.links.is_sorted_by_key(|j| j.id) {
+            if sort_now && !self.s.links.is_sorted_by_key(|j| j.id) {
                 self.s.links.sort_unstable_by_key(|j| j.id);
             }
         }
         if Arc::strong_count(&slab) == 1 && self.pools.sleep.len() < self.pools.sleep.capacity() {
             self.pools.sleep.push(slab);
         }
-        Ok(())
+        Ok((woke_contacts, woke_joints))
     }
     pub(in crate::world) fn unlink(&mut self, a: BodyId, b: BodyId) {
         if let Some(i) = self.islands.island_of(a.index)

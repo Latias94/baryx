@@ -22,6 +22,8 @@ fn warmed_pool_operations_reuse_storage() {
     rnea_and_ik_steady_state_zero_alloc();
     #[cfg(feature = "articulation")]
     articulated_step_control_steady_state_zero_alloc();
+    #[cfg(feature = "articulation")]
+    articulated_default_spawn_step_control_with_snapshot_zero_alloc();
 }
 
 fn one_page_transitions() {
@@ -543,5 +545,42 @@ fn articulated_step_control_steady_state_zero_alloc() {
         COUNTER.counts(),
         before,
         "ArticulatedRagdoll3d::step_control allocated in steady state"
+    );
+}
+
+#[cfg(feature = "articulation")]
+fn articulated_default_spawn_step_control_with_snapshot_zero_alloc() {
+    use baryx_3d::World3dSnapshot;
+    use baryx_ragdoll::{ArticulatedRagdoll3d, RagdollDrive3d};
+
+    let dt = 1.0 / 120.0;
+    let mut world = World3d::new();
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    let origin = BodyPose3d::new(Vec3::Y * 2.0, Quat::IDENTITY);
+    let mut local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    let mut art = ArticulatedRagdoll3d::spawn(&mut world, asset, origin).unwrap();
+    let gains = RagdollDrive3d {
+        stiffness: 400.0,
+        damping: 30.0,
+        max_torque: 120.0,
+    };
+    let mut snapshot = World3dSnapshot::default();
+    for tick in 0..4 {
+        local_bind[5].q = Quat::from_axis_angle(Vec3::X, 0.01 * tick as f32);
+        world.capture_snapshot(&mut snapshot);
+        art.step_control(&mut world, &local_bind, gains, dt)
+            .unwrap();
+    }
+    let before = COUNTER.counts();
+    for tick in 0..32 {
+        local_bind[5].q = Quat::from_axis_angle(Vec3::X, 0.05 + 0.01 * tick as f32);
+        world.capture_snapshot(&mut snapshot);
+        art.step_control(&mut world, &local_bind, gains, dt)
+            .unwrap();
+    }
+    assert_eq!(
+        COUNTER.counts(),
+        before,
+        "default-spawn ArticulatedRagdoll3d::step_control allocated while World3dSnapshot was live"
     );
 }

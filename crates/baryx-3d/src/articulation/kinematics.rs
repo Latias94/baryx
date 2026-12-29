@@ -135,7 +135,7 @@ pub(super) fn bounds(range: &mut Option<(f32, f32)>) -> Checked<()> {
     Ok(())
 }
 impl ArticulationJoint {
-    pub(super) fn drive_mut(&mut self) -> Option<&mut Option<Drive>> {
+    pub(crate) fn drive_mut(&mut self) -> Option<&mut Option<Drive>> {
         match self {
             Fixed => None,
             Revolute { drive, .. } | Prismatic { drive, .. } | Spherical { drive, .. } => {

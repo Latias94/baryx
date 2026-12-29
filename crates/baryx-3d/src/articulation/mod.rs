@@ -44,6 +44,8 @@ pub struct ArticulationTree {
     pub(crate) saved_world_state: Option<(DVec3, bool)>,
     pub(crate) links: Arc<Vec<Link>>,
     pub(crate) states: Vec<State>,
+    pub(crate) drives: Vec<Option<Drive>>,
+    pub(crate) wrenches: Vec<SpatialVec6>,
     next: Vec<State>,
     work: Vec<Work>,
     ab_cache: Vec<CachedAbLink>,
@@ -83,6 +85,12 @@ impl ArticulationTree {
         self.limit_rows.reserve(n.saturating_sub(1) * 5);
         self.limit_scratch.reserve_for(&self.links);
         self.targets.resize(n.saturating_sub(1), None);
+        if self.drives.len() != n {
+            self.drives.resize(n, None);
+        }
+        if self.wrenches.len() != n {
+            self.wrenches.resize(n, SpatialVec6::default());
+        }
         if self.soft_limits.len() != n {
             self.soft_limits.resize(n, ArticulationSoftLimit::HARD);
         }
@@ -131,6 +139,8 @@ impl ArticulationTree {
             saved_world_state: None,
             links: Arc::new(vec![root]),
             states: vec![state],
+            drives: vec![None],
+            wrenches: vec![SpatialVec6::default()],
             next: vec![state],
             work: vec![Work::default()],
             ab_cache: vec![CachedAbLink::default()],
@@ -196,6 +206,10 @@ impl ArticulationTree {
             *axis = vector(*axis)?.normalize_or_zero().flush_subnormal();
         }
         joint.validate(&mut initial)?;
+        let initial_drive = joint.drive();
+        if let Some(slot) = joint.drive_mut() {
+            *slot = None;
+        }
         let (inertia, min_i) = body.matrix_and_min_inertia()?;
         let mut link = Link {
             parent,
@@ -218,6 +232,8 @@ impl ArticulationTree {
         let added_dofs = link.n;
         Arc::make_mut(&mut self.links).push(link);
         self.states.push(state);
+        self.drives.push(initial_drive);
+        self.wrenches.push(SpatialVec6::default());
         self.next.push(state);
         self.work.push(Work::default());
         self.ab_cache.push(CachedAbLink::default());
@@ -367,11 +383,11 @@ impl ArticulationTree {
     }
     /// Sets a persistent world-space force and moment about the moving link origin.
     pub fn set_external_wrench(&mut self, link: usize, wrench: SpatialVec6) -> Checked<()> {
-        let cur = self.links.get(link).ok_or(PhysicsError::InvalidHandle)?;
-        let checked = wrench.checked()?;
-        if cur.wrench != checked {
-            Arc::make_mut(&mut self.links)[link].wrench = checked;
-        }
+        let cur = self
+            .wrenches
+            .get_mut(link)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        *cur = wrench.checked()?;
         Ok(())
     }
 }

@@ -106,3 +106,63 @@ fn ik_tracks_the_moving_root_without_publishing_a_pose() {
         before
     );
 }
+
+#[test]
+fn failed_step_control_preserves_awake_sleep_timer_and_feedforward() {
+    let dt = 1. / 60.;
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    let local: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    let mut changed = local.clone();
+    changed[1].q = (changed[1].q * Quat::from_axis_angle(Vec3::X, 0.25)).normalize();
+    let mut art = ArticulatedRagdoll3d::spawn(
+        &mut world,
+        asset,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+    )
+    .unwrap();
+    let id = art.id();
+    let link = art.link_ids()[1];
+    let gains = RagdollDrive3d {
+        stiffness: 120.,
+        damping: 6.,
+        max_torque: 90.,
+    };
+    art.set_active_target(&mut world, &local, gains).unwrap();
+    world
+        .set_articulation_joint_feedforward_torque(link, Vec3::X * 3.0)
+        .unwrap();
+    let mut scratch = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    world.save_articulation_state(id, &mut scratch).unwrap();
+    world
+        .restore_articulation_state(id, &scratch, false, 0.25)
+        .unwrap();
+    assert_eq!(
+        world.save_articulation_state(id, &mut scratch).unwrap(),
+        (false, 0.25)
+    );
+    let before = world.state_digest(DigestMode::ExactInternal).unwrap();
+    let mut before_bytes = Vec::new();
+    world.encode_binary_state(&mut before_bytes).unwrap();
+    let err = art.control_transaction(&mut world, &changed, gains, dt, |w| {
+        w.step(dt)?;
+        Err(PhysicsError::CapacityExceeded)
+    });
+    assert_eq!(err, Err(PhysicsError::CapacityExceeded));
+    assert_eq!(
+        world.save_articulation_state(id, &mut scratch).unwrap(),
+        (false, 0.25)
+    );
+    assert_eq!(
+        world.articulation_joint_feedforward_torque(link).unwrap(),
+        Vec3::X * 3.0
+    );
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+    let mut after_bytes = Vec::new();
+    world.encode_binary_state(&mut after_bytes).unwrap();
+    assert_eq!(after_bytes, before_bytes);
+}

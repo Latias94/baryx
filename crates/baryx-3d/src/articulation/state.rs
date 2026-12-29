@@ -10,6 +10,8 @@ impl Clone for ArticulationTree {
             saved_world_state: self.saved_world_state,
             links: self.links.clone(),
             states: self.states.clone(),
+            drives: self.drives.clone(),
+            wrenches: self.wrenches.clone(),
             next: vec![State::default(); n],
             checkpoint: vec![State::default(); n],
             work: vec![Work::default(); n],
@@ -43,6 +45,8 @@ impl Clone for ArticulationTree {
         self.links.clone_from(&src.links);
         self.saved_world_state = src.saved_world_state;
         self.states.clone_from(&src.states);
+        self.drives.clone_from(&src.drives);
+        self.wrenches.clone_from(&src.wrenches);
         let n = self.states.len();
         self.next.resize(n, State::default());
         self.checkpoint.resize(n, State::default());
@@ -79,11 +83,7 @@ impl ArticulationTree {
         Ok(())
     }
     pub(crate) fn clear_wrenches(&mut self) {
-        if self.has_external_wrench() {
-            for link in Arc::make_mut(&mut self.links) {
-                link.wrench = SpatialVec6::default();
-            }
-        }
+        self.wrenches.fill(SpatialVec6::default());
         self.feedforward_tau.fill(Vec3::ZERO);
     }
     pub(crate) fn zero_velocities(&mut self) {
@@ -97,8 +97,8 @@ impl ArticulationTree {
             if s.v.linear.length_squared() > lin_sq || s.v.angular.length_squared() > ang_sq {
                 return false;
             }
-            if l.wrench.linear != Vec3::ZERO
-                || l.wrench.angular != Vec3::ZERO
+            if self.wrenches[i].linear != Vec3::ZERO
+                || self.wrenches[i].angular != Vec3::ZERO
                 || self.feedforward_tau[i] != Vec3::ZERO
             {
                 return false;
@@ -150,7 +150,7 @@ impl ArticulationTree {
                     _ => (),
                 }
             }
-            if let Some(d) = l.joint.drive()
+            if let Some(d) = self.drives[i]
                 && d.max_force > 0.
             {
                 if d.target_vel != Vec3::ZERO {
@@ -192,9 +192,9 @@ impl ArticulationTree {
             })
     }
     pub(crate) fn has_external_wrench(&self) -> bool {
-        self.links
+        self.wrenches
             .iter()
-            .any(|l| l.wrench.linear != Vec3::ZERO || l.wrench.angular != Vec3::ZERO)
+            .any(|w| w.linear != Vec3::ZERO || w.angular != Vec3::ZERO)
     }
     pub(crate) fn is_floating(&self) -> bool {
         self.links[0].n == 6
@@ -210,6 +210,8 @@ impl ArticulationTree {
         }
         self.saved_world_state = src.saved_world_state;
         self.states.clone_from(&src.states);
+        self.drives.clone_from(&src.drives);
+        self.wrenches.clone_from(&src.wrenches);
         let n = self.states.len();
         self.next.resize(n, State::default());
         self.checkpoint.resize(n, State::default());
@@ -239,6 +241,8 @@ impl ArticulationTree {
     pub(crate) fn state_bytes(&self) -> usize {
         self.states.len()
             * (size_of::<State>()
+                + size_of::<Option<Drive>>()
+                + size_of::<SpatialVec6>()
                 + size_of::<ArticulationSoftLimit>()
                 + size_of::<Vec3>()
                 + size_of::<Option<f32>>())
@@ -265,16 +269,9 @@ impl ArticulationTree {
         if targets.next().is_some() {
             return Err(INVALID);
         }
-        // Motors affect the next factorization only. Poses and velocities remain valid,
-        // so detach shared topology once without refreshing any descendants.
-        for (link, &target) in Arc::make_mut(&mut self.links)[1..]
-            .iter_mut()
-            .zip(&self.targets)
-        {
-            if let Some(drive) = link.joint.drive_mut() {
-                *drive = target;
-            }
-        }
+        // Motors live outside the shared topology array, so updating targets
+        // never triggers Arc::make_mut even while rollback snapshots exist.
+        self.drives[1..].copy_from_slice(&self.targets);
         Ok(())
     }
 
@@ -285,10 +282,7 @@ impl ArticulationTree {
         if matches!(self.links[i].joint, Fixed) {
             return Err(INVALID);
         }
-        let validated = value.map(Drive::validated).transpose()?;
-        if let Some(drive) = Arc::make_mut(&mut self.links)[i].joint.drive_mut() {
-            *drive = validated;
-        }
+        self.drives[i] = value.map(Drive::validated).transpose()?;
         Ok(())
     }
 
@@ -328,7 +322,7 @@ impl ArticulationTree {
         exact: bool,
     ) -> Checked<()> {
         h.push_u64(self.states.len() as u64);
-        for (s, l) in self.states.iter().zip(self.links.iter()) {
+        for (i, (s, l)) in self.states.iter().zip(self.links.iter()).enumerate() {
             h.push_vec3(s.world.p)?;
             h.push_quat(s.world.q)?;
             h.push_vec3(s.v.linear)?;
@@ -347,8 +341,8 @@ impl ArticulationTree {
                 h.push_f64(x)?;
             }
             h.push_vec3(l.com)?;
-            h.push_vec3(l.wrench.linear)?;
-            h.push_vec3(l.wrench.angular)?;
+            h.push_vec3(self.wrenches[i].linear)?;
+            h.push_vec3(self.wrenches[i].angular)?;
             h.push_f32(l.armature)?;
             h.push_f32(l.damping)?;
             h.push_f32(l.friction)?;
@@ -382,7 +376,7 @@ impl ArticulationTree {
                 h.push_f32(lo)?;
                 h.push_f32(hi)?;
             }
-            let drive = l.joint.drive();
+            let drive = self.drives[i];
             h.push_u32(drive.is_some() as u32);
             if let Some(d) = drive {
                 h.push_vec3(d.target_pos)?;

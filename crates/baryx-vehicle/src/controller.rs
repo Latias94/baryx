@@ -116,6 +116,7 @@ pub(crate) struct VehicleCore<P: WorldPos3> {
     config: [u8; 32],
     constraint_id: baryx_3d::UserConstraintId,
     contacts: ContactScratch,
+    excluded_scratch: Vec<BodyId>,
     checkpoint: CoreCheckpoint3d<P>,
     friction_combiner: Option<Arc<dyn FrictionCombiner>>,
     tire_force_callback: Option<Arc<dyn TireForceCallback>>,
@@ -187,6 +188,7 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
                 config: binding.config,
                 constraint_id: id,
                 contacts: ContactScratch::new(&binding.desc)?,
+                excluded_scratch: Vec::new(),
                 checkpoint: CoreCheckpoint3d::default(),
                 friction_combiner: callbacks.friction_combiner,
                 tire_force_callback: callbacks.tire_force_callback,
@@ -231,6 +233,7 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
                 config: binding.config,
                 constraint_id,
                 contacts,
+                excluded_scratch: Vec::new(),
                 checkpoint,
                 friction_combiner: None,
                 tire_force_callback: None,
@@ -268,13 +271,27 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
         if ids.iter().any(|id| id.is_null()) {
             return Err(PhysicsError::InvalidHandle);
         }
+        let current = &self.core.frame(world)?.excluded;
+        if current.as_slice() == ids {
+            return Ok(());
+        }
+        let chassis = self.chassis();
+        let scratch = &mut self.core.excluded_scratch;
+        scratch.clear();
+        scratch
+            .try_reserve(ids.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        scratch.extend(ids.iter().copied().filter(|&id| id != chassis));
+        scratch.sort_unstable();
+        scratch.dedup();
+        if current.as_slice() == scratch.as_slice() {
+            return Ok(());
+        }
         let mut excluded = Vec::new();
         excluded
-            .try_reserve_exact(ids.len())
+            .try_reserve_exact(scratch.len())
             .map_err(|_| PhysicsError::CapacityExceeded)?;
-        excluded.extend(ids.iter().copied().filter(|&id| id != self.chassis()));
-        excluded.sort_unstable();
-        excluded.dedup();
+        excluded.extend_from_slice(scratch);
         self.store_excluded_bodies(world, excluded)
     }
 

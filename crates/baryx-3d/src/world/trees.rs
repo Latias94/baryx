@@ -1002,13 +1002,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let e = &mut trees.entries[index];
         let previous = &mut trees.previous_drives;
         previous.clear();
-        previous.extend(e.tree.links[1..].iter().map(|link| link.joint.drive()));
+        previous.extend_from_slice(&e.tree.drives[1..]);
         e.tree.set_targets(targets)?;
-        if previous
-            .iter()
-            .copied()
-            .ne(e.tree.links[1..].iter().map(|link| link.joint.drive()))
-        {
+        if previous.as_slice() != &e.tree.drives[1..] {
             e.wake();
         }
         Ok(())
@@ -1017,8 +1013,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Read the active joint motor drive on a child link, if any.
     pub fn articulation_joint_drive(&self, id: ArticulationLinkId) -> Res<Option<Drive>> {
         let e = self.s.trees.get(id.0)?;
-        let link = e.tree.links.get(id.1).ok_or(BAD)?;
-        Ok(link.joint.drive())
+        e.tree.drives.get(id.1).copied().ok_or(BAD)
     }
 
     /// Configure a joint motor, or disable it with None.

@@ -569,9 +569,9 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         let i = self.s.trees.live_link(link)?;
         let e = &mut self.s.trees.entries[i];
-        let prev = e.tree.links[link.1].wrench;
+        let prev = e.tree.wrenches[link.1];
         e.tree.set_external_wrench(link.1, wrench)?;
-        let next = e.tree.links[link.1].wrench;
+        let next = e.tree.wrenches[link.1];
         if next != prev || next.linear != Vec3::ZERO || next.angular != Vec3::ZERO {
             e.wake();
         }

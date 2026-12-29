@@ -173,7 +173,7 @@ impl ArticulationTree {
                 linear: inv.rotate(gravity),
             };
             let mut load = link.inertia.mul(g.wide());
-            add_scaled(&mut load, link.wrench.rotate(inv).wide(), 1.);
+            add_scaled(&mut load, self.wrenches[i].rotate(inv).wide(), 1.);
             let mut mv = link.inertia.mul(s.v.wide());
             w.p = cross_force_6(s.v.wide(), mv);
             add_scaled(&mut w.p, load, -1.);
@@ -249,7 +249,7 @@ impl ArticulationTree {
         gravity == Vec3::ZERO
             && !self.has_external_wrench()
             && self.links.iter().enumerate().all(|(i, l)| {
-                l.joint.drive().is_none_or(|d| d.max_force == 0.)
+                self.drives[i].is_none_or(|d| d.max_force == 0.)
                     && self.feedforward_tau[i] == Vec3::ZERO
                     && !self.soft_limits[i].is_soft()
                     && l.damping == 0.
