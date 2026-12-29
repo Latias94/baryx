@@ -307,7 +307,7 @@ impl Hull {
 pub fn build(points: &[DVec3], limit: usize, eps: f64) -> Option<Hull> {
     build_with_support(points, limit, eps, None)
 }
-/// Return the farthest unused point above a plane relative to points[0].
+/// Return the farthest unused point above a plane relative to `points[0]`.
 pub type Support<'a> = dyn FnMut(DVec3, f64, &[bool]) -> Option<(f64, usize)> + 'a;
 /// Build with an optional accelerated support query for newly formed caps.
 pub fn build_with_support(
