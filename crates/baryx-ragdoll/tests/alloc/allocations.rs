@@ -482,7 +482,7 @@ fn articulated_step_control_steady_state_zero_alloc() {
     let origin = BodyPose3d::new(Vec3::Y * 2.0, Quat::IDENTITY);
     let mut poses = vec![origin; asset.bones().len()];
     asset.write_bind_poses(origin, &mut poses).unwrap();
-    let local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    let mut local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
     let mut bone_controls = vec![BoneControl3d::default(); asset.bones().len()];
     bone_controls[5].gravity_compensation_scale = 0.0;
     let mut art = ArticulatedRagdoll3d::spawn_with_control(
@@ -506,7 +506,14 @@ fn articulated_step_control_steady_state_zero_alloc() {
         damping: 40.0,
         max_torque: 160.0,
     };
+    let mut output = local_bind.clone();
+    let target = baryx_3d::IkTarget3d::position(5, Vec3::ZERO, poses[5].p);
+    let mut tau = vec![0.; art.dof_count()];
     for _ in 0..4 {
+        art.solve_ik(&world, target, Default::default(), &mut output)
+            .unwrap();
+        art.compute_gravity_torques(&world, &mut tau).unwrap();
+        art.compute_coriolis_torques(&world, &mut tau).unwrap();
         art.apply_hit_reaction(&mut world, 2, Vec3::new(0.0, 0.0, 5.0), 0.7, 0.2)
             .unwrap();
         art.step_control(&mut world, &local_bind, gains, dt)
@@ -516,12 +523,17 @@ fn articulated_step_control_steady_state_zero_alloc() {
     let mut payload = Vec::new();
     art.capture_state(&mut payload);
     let before = COUNTER.counts();
-    for _ in 0..32 {
+    for tick in 0..32 {
+        local_bind[5].q = Quat::from_axis_angle(Vec3::X, 0.002 * tick as f32);
         payload.clear();
         art.capture_state(&mut payload);
         art.validate_state(&payload).unwrap();
         art.restore_state(&payload).unwrap();
         art.set_world_control_poses(&poses).unwrap();
+        art.solve_ik(&world, target, Default::default(), &mut output)
+            .unwrap();
+        art.compute_gravity_torques(&world, &mut tau).unwrap();
+        art.compute_coriolis_torques(&world, &mut tau).unwrap();
         art.apply_hit_reaction(&mut world, 2, Vec3::new(0.0, 0.0, 2.0), 0.5, 0.1)
             .unwrap();
         art.step_control(&mut world, &local_bind, gains, dt)

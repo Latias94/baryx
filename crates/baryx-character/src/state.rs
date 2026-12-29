@@ -72,6 +72,13 @@ pub struct UpdateSettings {
     pub stick_to_floor: bool,
 }
 
+impl UpdateSettings {
+    pub(crate) const UNASSISTED: Self = Self {
+        walk_stairs: false,
+        stick_to_floor: false,
+    };
+}
+
 impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
@@ -628,9 +635,17 @@ impl<V, P> CharacterContact<V, P> {
 }
 
 /// Bounded, deterministically sorted decision-affecting contact cache included in rollback snapshots.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ActiveContacts<V, P> {
     pub(crate) entries: Vec<CharacterContact<V, P>>,
+}
+
+impl<V: Clone, P: Clone> Clone for ActiveContacts<V, P> {
+    fn clone(&self) -> Self {
+        let mut active = Self::new();
+        active.entries.clone_from(&self.entries);
+        active
+    }
 }
 
 impl<V, P> Default for ActiveContacts<V, P> {
@@ -764,573 +779,26 @@ impl Surface {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CharacterShapeId(pub(crate) u32);
 
+#[derive(Clone)]
 pub(crate) struct Profile<S> {
     pub(crate) shape: S,
     pub(crate) digest: [u8; 32],
 }
 
-impl<S: Clone> Clone for Profile<S> {
-    fn clone(&self) -> Self {
-        Self {
-            shape: self.shape.clone(),
-            digest: self.digest,
-        }
+impl CharacterShapeId {
+    pub(crate) fn resolve<S>(self, profiles: &[Profile<S>]) -> Result<&S> {
+        profiles
+            .get(self.0 as usize)
+            .map(|profile| &profile.shape)
+            .ok_or(PhysicsError::InvalidHandle)
     }
 }
 
-pub(crate) trait Write {
-    fn word(&mut self, value: u32);
-    fn wide(&mut self, value: u64);
+mod coordinates;
+pub(crate) use coordinates::{Position, Read, Vector, Write};
 
-    fn float(&mut self, value: f32) {
-        self.word(flush_subnormal_f32(value).to_bits());
-    }
-
-    fn signature(&mut self, digest: [u8; 32]) {
-        for &word in digest.as_chunks::<4>().0 {
-            self.word(u32::from_le_bytes(word));
-        }
-    }
-}
-
-impl Write for Vec<u8> {
-    fn word(&mut self, value: u32) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn wide(&mut self, value: u64) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
-}
-
-impl Write for CanonicalHasher {
-    fn word(&mut self, value: u32) {
-        self.push_u32(value);
-    }
-
-    fn wide(&mut self, value: u64) {
-        self.push_u64(value);
-    }
-}
-
-pub(crate) struct Read<'a>(pub(crate) &'a [u8]);
-
-impl Read<'_> {
-    pub(crate) fn read_header(&mut self, signature: [u8; 32]) -> Result {
-        check(self.word()? == STATE_VERSION)?;
-        check(self.take::<32>()? == signature)?;
-        Ok(())
-    }
-
-    pub(crate) fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let (head, tail) = self
-            .0
-            .split_first_chunk::<N>()
-            .ok_or(PhysicsError::InvalidParameter)?;
-        self.0 = tail;
-        Ok(*head)
-    }
-
-    pub(crate) fn word(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take()?))
-    }
-
-    pub(crate) fn wide(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take()?))
-    }
-
-    pub(crate) fn float(&mut self) -> Result<f32> {
-        let value = f32::from_bits(self.word()?);
-        finite(value.is_finite())?;
-        check(value.to_bits() == flush_subnormal_f32(value).to_bits())?;
-        Ok(value)
-    }
-
-    #[cfg(any(feature = "3d", feature = "f64-world"))]
-    fn coordinate(&mut self, wide: bool) -> Result<f64> {
-        let value = f64::from_bits(self.wide()?);
-        finite(value.is_finite())?;
-        check(value.to_bits() == canonical_coordinate(value, wide).to_bits())?;
-        Ok(value)
-    }
-}
-
-#[cfg(any(feature = "3d", feature = "f64-world"))]
-fn canonical_coordinate(value: f64, wide: bool) -> f64 {
-    if !wide {
-        f64::from(flush_subnormal_f32(value as f32))
-    } else if value == 0. || value.is_subnormal() {
-        0.
-    } else {
-        value
-    }
-}
-
-pub(crate) trait Vector:
-    CharacterAngular
-    + Copy
-    + Default
-    + PartialEq
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Neg<Output = Self>
-    + Mul<f32, Output = Self>
-{
-    const LINKS: bool = false;
-    type Plane: Copy;
-    const ZERO: Self;
-    fn dot(self, rhs: Self) -> f32;
-    fn length(self) -> f32;
-    fn length_squared(self) -> f32 {
-        self.dot(self)
-    }
-    fn unit(self) -> Self;
-    fn clean(self) -> Self;
-    fn finite(self) -> bool;
-    fn plane(normal: Self, offset: f32) -> Self::Plane;
-    fn solve(planes: &[Self::Plane], velocity: Self) -> Self;
-    fn write(self, out: &mut impl Write);
-    fn read(input: &mut Read<'_>) -> Result<Self>;
-    fn angular_is_zero(ang: Self::Angular) -> bool;
-    fn angular_is_finite(ang: Self::Angular) -> bool;
-    fn angular_sub(a: Self::Angular, b: Self::Angular) -> Self::Angular;
-    fn ortho_basis(up: Self) -> (Self, Self);
-    fn total_cmp_coords(self, other: Self) -> CmpOrdering;
-
-    fn lateral(self, up: Self) -> Self {
-        (self - up * self.dot(up)).clean()
-    }
-}
-
-#[cfg(feature = "2d")]
-mod vec2 {
-    use super::*;
-    use baryx_2d::{ConstraintPlane2d, solve_planes_2d};
-    use baryx_foundation::math::{Vec2, abs_f32};
-
-    impl CharacterAngular for Vec2 {
-        type Angular = f32;
-    }
-
-    impl Vector for Vec2 {
-        type Plane = ConstraintPlane2d;
-        const ZERO: Self = Self::ZERO;
-        fn dot(self, rhs: Self) -> f32 {
-            self.dot(rhs)
-        }
-        fn length(self) -> f32 {
-            self.length()
-        }
-        fn unit(self) -> Self {
-            self.normalize_or_zero()
-        }
-        fn clean(self) -> Self {
-            self.flush_subnormal()
-        }
-        fn finite(self) -> bool {
-            self.is_finite()
-        }
-        fn plane(normal: Self, offset: f32) -> Self::Plane {
-            ConstraintPlane2d { normal, offset }
-        }
-        fn solve(planes: &[Self::Plane], velocity: Self) -> Self {
-            solve_planes_2d(planes, velocity, Self::splat(f32::MAX))
-        }
-        fn write(self, out: &mut impl Write) {
-            out.float(self.x);
-            out.float(self.y);
-        }
-        fn read(input: &mut Read<'_>) -> Result<Self> {
-            Ok(Self {
-                x: input.float()?,
-                y: input.float()?,
-            })
-        }
-        fn angular_is_zero(ang: f32) -> bool {
-            abs_f32(ang) <= 1e-12
-        }
-        fn angular_is_finite(ang: f32) -> bool {
-            ang.is_finite()
-        }
-        fn angular_sub(a: f32, b: f32) -> f32 {
-            a - b
-        }
-        fn ortho_basis(up: Self) -> (Self, Self) {
-            if up == Self::ZERO {
-                (Self::X, Self::Y)
-            } else {
-                (Self::new(up.y, -up.x).normalize_or_zero(), Self::ZERO)
-            }
-        }
-        fn total_cmp_coords(self, other: Self) -> CmpOrdering {
-            self.x
-                .total_cmp(&other.x)
-                .then_with(|| self.y.total_cmp(&other.y))
-        }
-    }
-}
-
-#[cfg(feature = "3d")]
-mod vec3 {
-    use super::*;
-    use baryx_3d::{ConstraintPlane3d, solve_planes_3d};
-    use baryx_foundation::math::{Vec3, build_orthonormal_basis};
-
-    impl CharacterAngular for Vec3 {
-        type Angular = Vec3;
-    }
-
-    impl Vector for Vec3 {
-        const LINKS: bool = true;
-        type Plane = ConstraintPlane3d;
-        const ZERO: Self = Self::ZERO;
-        fn dot(self, rhs: Self) -> f32 {
-            self.dot(rhs)
-        }
-        fn length(self) -> f32 {
-            self.length()
-        }
-        fn unit(self) -> Self {
-            self.normalize_or_zero()
-        }
-        fn clean(self) -> Self {
-            self.flush_subnormal()
-        }
-        fn finite(self) -> bool {
-            self.is_finite()
-        }
-        fn plane(normal: Self, offset: f32) -> Self::Plane {
-            ConstraintPlane3d { normal, offset }
-        }
-        fn solve(planes: &[Self::Plane], velocity: Self) -> Self {
-            solve_planes_3d(planes, velocity, Self::splat(f32::MAX))
-        }
-        fn write(self, out: &mut impl Write) {
-            out.float(self.x);
-            out.float(self.y);
-            out.float(self.z);
-        }
-        fn read(input: &mut Read<'_>) -> Result<Self> {
-            Ok(Self {
-                x: input.float()?,
-                y: input.float()?,
-                z: input.float()?,
-            })
-        }
-        fn angular_is_zero(ang: Vec3) -> bool {
-            ang.length_squared() <= 1e-12
-        }
-        fn angular_is_finite(ang: Vec3) -> bool {
-            ang.is_finite()
-        }
-        fn angular_sub(a: Vec3, b: Vec3) -> Vec3 {
-            (a - b).flush_subnormal()
-        }
-        fn ortho_basis(up: Self) -> (Self, Self) {
-            let n = if up == Self::ZERO { Self::Y } else { up.unit() };
-            build_orthonormal_basis(n)
-        }
-        fn total_cmp_coords(self, other: Self) -> CmpOrdering {
-            self.x
-                .total_cmp(&other.x)
-                .then_with(|| self.y.total_cmp(&other.y))
-                .then_with(|| self.z.total_cmp(&other.z))
-        }
-    }
-}
-
-pub(crate) trait Position<V: Vector>: Copy + Default {
-    fn shifted(self, delta: V) -> Self;
-    fn difference(self, origin: Self) -> V;
-    fn distance_squared(self, origin: Self) -> f64;
-    fn finite(self) -> bool;
-    fn write(self, out: &mut impl Write);
-    fn read(input: &mut Read<'_>) -> Result<Self>;
-    fn total_cmp_coords(self, other: Self) -> CmpOrdering;
-}
-
-#[cfg(feature = "2d")]
-impl Position<baryx_foundation::math::Vec2> for baryx_foundation::math::Vec2 {
-    fn shifted(self, delta: Self) -> Self {
-        (self + delta).clean()
-    }
-    fn difference(self, origin: Self) -> Self {
-        self - origin
-    }
-    fn distance_squared(self, origin: Self) -> f64 {
-        let x = f64::from(self.x) - f64::from(origin.x);
-        let y = f64::from(self.y) - f64::from(origin.y);
-        x * x + y * y
-    }
-    fn finite(self) -> bool {
-        self.is_finite()
-    }
-    fn write(self, out: &mut impl Write) {
-        Vector::write(self, out);
-    }
-    fn read(input: &mut Read<'_>) -> Result<Self> {
-        Vector::read(input)
-    }
-    fn total_cmp_coords(self, other: Self) -> CmpOrdering {
-        Vector::total_cmp_coords(self, other)
-    }
-}
-
-#[cfg(all(feature = "2d", feature = "f64-world"))]
-impl Position<baryx_foundation::math::Vec2> for baryx_foundation::math::DVec2 {
-    fn shifted(self, delta: baryx_foundation::math::Vec2) -> Self {
-        self.offset(delta)
-    }
-    fn difference(self, origin: Self) -> baryx_foundation::math::Vec2 {
-        self.sub_to_f32(origin)
-    }
-    fn distance_squared(self, origin: Self) -> f64 {
-        let d = self - origin;
-        d.x * d.x + d.y * d.y
-    }
-    fn finite(self) -> bool {
-        self.is_finite()
-    }
-    fn write(self, out: &mut impl Write) {
-        for value in [self.x, self.y] {
-            out.wide(canonical_coordinate(value, true).to_bits());
-        }
-    }
-    fn read(input: &mut Read<'_>) -> Result<Self> {
-        let point = Self::new(input.coordinate(true)?, input.coordinate(true)?);
-        finite(point.is_finite())?;
-        Ok(point)
-    }
-    fn total_cmp_coords(self, other: Self) -> CmpOrdering {
-        self.x
-            .total_cmp(&other.x)
-            .then_with(|| self.y.total_cmp(&other.y))
-    }
-}
-
-#[cfg(feature = "3d")]
-impl<P: baryx_3d::WorldPos3> Position<baryx_3d::Vec3> for P {
-    fn shifted(self, delta: baryx_3d::Vec3) -> Self {
-        self.add_f32(delta)
-    }
-    fn difference(self, origin: Self) -> baryx_3d::Vec3 {
-        self.sub_to_f32(origin)
-    }
-    fn distance_squared(self, origin: Self) -> f64 {
-        let d = self.to_dvec3() - origin.to_dvec3();
-        d.x * d.x + d.y * d.y + d.z * d.z
-    }
-    fn finite(self) -> bool {
-        self.to_dvec3()
-            .sub_to_f32(baryx_3d::DVec3::ZERO)
-            .is_finite()
-    }
-    fn write(self, out: &mut impl Write) {
-        let point = self.to_dvec3();
-        for value in [point.x, point.y, point.z] {
-            out.wide(canonical_coordinate(value, P::IS_F64).to_bits());
-        }
-    }
-    fn read(input: &mut Read<'_>) -> Result<Self> {
-        let point = baryx_3d::DVec3::new(
-            input.coordinate(P::IS_F64)?,
-            input.coordinate(P::IS_F64)?,
-            input.coordinate(P::IS_F64)?,
-        );
-        finite(point.sub_to_f32(baryx_3d::DVec3::ZERO).is_finite())?;
-        Ok(Self::from_dvec3(point))
-    }
-    fn total_cmp_coords(self, other: Self) -> CmpOrdering {
-        let a = self.to_dvec3();
-        let b = other.to_dvec3();
-        a.x.total_cmp(&b.x)
-            .then_with(|| a.y.total_cmp(&b.y))
-            .then_with(|| a.z.total_cmp(&b.z))
-    }
-}
-
-/// Immutable structural parameters hashed into `config_digest`.
-#[derive(Clone, Copy)]
-pub(crate) struct StaticConfig {
-    pub(crate) predictive: f32,
-    pub(crate) recovery: f32,
-    pub(crate) sweeps: u32,
-    pub(crate) constraints: usize,
-    pub(crate) min_time: f32,
-    pub(crate) tolerance: f32,
-    pub(crate) padding: f32,
-    pub(crate) max_hits: usize,
-    pub(crate) reduction_cos: f32,
-    pub(crate) step_test: f32,
-    pub(crate) min_step_forward: f32,
-    pub(crate) cos_angle_forward_contact: f32,
-}
-
-impl StaticConfig {
-    pub(crate) fn validate(self) -> Result<Self> {
-        finite(
-            [
-                self.predictive,
-                self.recovery,
-                self.min_time,
-                self.tolerance,
-                self.padding,
-                self.reduction_cos,
-                self.step_test,
-                self.min_step_forward,
-                self.cos_angle_forward_contact,
-                self.padding + self.tolerance + self.predictive,
-            ]
-            .into_iter()
-            .all(f32::is_finite),
-        )?;
-        check(
-            self.predictive >= 0.
-                && (0.0..=1.0).contains(&self.recovery)
-                && (1..=64).contains(&self.sweeps)
-                && (1..=16).contains(&self.constraints)
-                && self.min_time >= 0.
-                && self.tolerance > 0.
-                && self.padding >= 0.
-                && (1..=256).contains(&self.max_hits)
-                && (0.0..=1.0).contains(&self.reduction_cos)
-                && self.step_test >= 0.
-                && self.min_step_forward >= 0.
-                && (-1.0..=1.0).contains(&self.cos_angle_forward_contact),
-        )?;
-        Ok(self)
-    }
-
-    pub(crate) fn write(self, out: &mut impl Write) {
-        for value in [
-            self.predictive,
-            self.recovery,
-            self.min_time,
-            self.tolerance,
-            self.padding,
-            self.reduction_cos,
-            self.step_test,
-            self.min_step_forward,
-            self.cos_angle_forward_contact,
-        ] {
-            out.float(value);
-        }
-        for value in [self.sweeps, self.constraints as u32, self.max_hits as u32] {
-            out.word(value);
-        }
-    }
-}
-
-/// Mutable locomotion parameters snapshotted inside [`Runtime`].
-#[derive(Clone, Copy)]
-pub(crate) struct DynamicTuning<V> {
-    pub(crate) up: V,
-    pub(crate) slope_cos: f32,
-    pub(crate) mass: f32,
-    pub(crate) max_strength: f32,
-    pub(crate) shape_offset: V,
-    pub(crate) supporting_volume: Option<SupportingPlane<V>>,
-    pub(crate) step_up: V,
-    pub(crate) step_extra: V,
-    pub(crate) snap: V,
-    pub(crate) enhanced_internal_edge_removal: bool,
-    pub(crate) knockback: KnockbackSettings,
-}
-
-impl<V: Vector> DynamicTuning<V> {
-    pub(crate) fn validate(self, allow_zero_up: bool) -> Result<Self> {
-        finite(
-            [self.slope_cos, self.mass, self.max_strength]
-                .into_iter()
-                .all(f32::is_finite)
-                && (1.0 / self.mass).is_finite()
-                && [
-                    self.up,
-                    self.shape_offset,
-                    self.step_up,
-                    self.step_extra,
-                    self.snap,
-                ]
-                .into_iter()
-                .all(|value| value.finite() && value.dot(value).is_finite()),
-        )?;
-        check(
-            (allow_zero_up && self.up == V::ZERO || (self.up.dot(self.up) - 1.).abs() <= 1e-4)
-                && self.slope_cos > 0.
-                && self.slope_cos <= 1.
-                && self.mass > 0.
-                && self.max_strength >= 0.,
-        )?;
-        let supporting_volume = self
-            .supporting_volume
-            .map(SupportingPlane::validate)
-            .transpose()?;
-        let knockback = self.knockback.validate()?;
-        let mut checked = self;
-        checked.up = checked.up.unit();
-        checked.shape_offset = checked.shape_offset.clean();
-        checked.supporting_volume = supporting_volume;
-        checked.knockback = knockback;
-        if checked.up != V::ZERO {
-            for directed in [self.step_up, -self.step_extra, -self.snap] {
-                check(
-                    directed.dot(checked.up) >= 0.
-                        && directed.lateral(checked.up).length() <= 1e-4 * directed.length(),
-                )?;
-            }
-        }
-        Ok(checked)
-    }
-
-    pub(crate) fn write(self, out: &mut impl Write) {
-        self.up.write(out);
-        out.float(self.slope_cos);
-        out.float(self.mass);
-        out.float(self.max_strength);
-        self.shape_offset.write(out);
-        if let Some(plane) = self.supporting_volume {
-            out.word(1);
-            plane.write(out);
-        } else {
-            out.word(0);
-        }
-        self.step_up.write(out);
-        self.step_extra.write(out);
-        self.snap.write(out);
-    }
-
-    pub(crate) fn read(input: &mut Read<'_>, allow_zero_up: bool) -> Result<Self> {
-        let up = V::read(input)?;
-        let slope_cos = input.float()?;
-        let mass = input.float()?;
-        let max_strength = input.float()?;
-        let shape_offset = V::read(input)?;
-        let has_plane = input.word()?;
-        check(has_plane <= 1)?;
-        let supporting_volume = if has_plane != 0 {
-            Some(SupportingPlane::read(input)?)
-        } else {
-            None
-        };
-        let step_up = V::read(input)?;
-        let step_extra = V::read(input)?;
-        let snap = V::read(input)?;
-        Self {
-            up,
-            slope_cos,
-            mass,
-            max_strength,
-            shape_offset,
-            supporting_volume,
-            step_up,
-            step_extra,
-            snap,
-            enhanced_internal_edge_removal: false,
-            knockback: KnockbackSettings::default(),
-        }
-        .validate(allow_zero_up)
-    }
-}
+mod tuning;
+pub(crate) use tuning::{DynamicTuning, StaticConfig, Tuning};
 
 #[derive(Clone, Copy)]
 pub(crate) struct GroundSupport<V, P> {
@@ -1410,6 +878,13 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
             | (u32::from(self.peer_id.is_some()) * RUNTIME_FLAG_PEER_ID)
     }
 
+    pub(crate) fn reset_support(&mut self) {
+        self.detach();
+        self.departed = None;
+        self.crushed = false;
+        self.max_hits_exceeded = false;
+    }
+
     pub(crate) fn detach(&mut self) {
         self.ground = GroundState::InAir;
         self.support = None;
@@ -1485,88 +960,5 @@ pub(crate) fn read_shape(raw: u64) -> ShapeId {
     ShapeId::from_raw((raw >> 32) as u32, raw as u32)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Tuning<V> {
-    pub(crate) up: V,
-    pub(crate) slope_cos: f32,
-    pub(crate) inverse_mass: f32,
-    pub(crate) max_strength: f32,
-    pub(crate) shape_offset: V,
-    pub(crate) supporting_volume: Option<SupportingPlane<V>>,
-    pub(crate) predictive: f32,
-    pub(crate) recovery: f32,
-    pub(crate) sweeps: u32,
-    pub(crate) constraints: usize,
-    pub(crate) min_time: f32,
-    pub(crate) tolerance: f32,
-    pub(crate) padding: f32,
-    pub(crate) max_hits: usize,
-    pub(crate) reduction_cos: f32,
-    pub(crate) step_up: V,
-    pub(crate) step_test: f32,
-    pub(crate) min_step_forward: f32,
-    pub(crate) cos_angle_forward_contact: f32,
-    pub(crate) step_extra: V,
-    pub(crate) snap: V,
-    pub(crate) enhanced_internal_edge_removal: bool,
-    pub(crate) knockback: KnockbackSettings,
-}
-
-impl<V: Vector> Tuning<V> {
-    pub(crate) fn from_parts(s: StaticConfig, d: DynamicTuning<V>) -> Self {
-        Self {
-            up: d.up,
-            slope_cos: d.slope_cos,
-            inverse_mass: 1.0 / d.mass,
-            max_strength: d.max_strength,
-            shape_offset: d.shape_offset,
-            supporting_volume: d.supporting_volume,
-            predictive: s.predictive,
-            recovery: s.recovery,
-            sweeps: s.sweeps,
-            constraints: s.constraints,
-            min_time: s.min_time,
-            tolerance: s.tolerance,
-            padding: s.padding,
-            max_hits: s.max_hits,
-            reduction_cos: s.reduction_cos,
-            step_up: d.step_up,
-            step_test: s.step_test,
-            min_step_forward: s.min_step_forward,
-            cos_angle_forward_contact: s.cos_angle_forward_contact,
-            step_extra: d.step_extra,
-            snap: d.snap,
-            enhanced_internal_edge_removal: d.enhanced_internal_edge_removal,
-            knockback: d.knockback,
-        }
-    }
-
-    pub(crate) fn new_slope(angle: f32) -> Result<f32> {
-        finite(angle.is_finite())?;
-        check((0.0..core::f32::consts::FRAC_PI_2).contains(&angle))?;
-        Ok(sin_cos(angle).1)
-    }
-
-    pub(crate) fn band(self) -> f32 {
-        self.padding + self.tolerance
-    }
-
-    /// One-sided support distance bound (`P0-1`): deep floor penetration remains grounded
-    /// while constraint pushout resolves negative depth.
-    pub(crate) fn in_support_band(self, separation: f32) -> bool {
-        separation <= self.band()
-    }
-
-    pub(crate) fn margin(self) -> f32 {
-        self.band() + self.predictive
-    }
-
-    pub(crate) fn recovery_budget(self, shape_radius: f32) -> f32 {
-        max_f32(self.margin(), max_f32(shape_radius, 0.25)) * self.recovery
-    }
-
-    pub(crate) fn steep(self, normal: V) -> bool {
-        let alignment = normal.dot(self.up);
-        self.up != V::ZERO && (alignment <= 1e-3 || alignment < self.slope_cos)
-    }
-}
+mod decode;
+pub(crate) use decode::Decoded;

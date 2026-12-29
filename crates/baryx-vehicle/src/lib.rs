@@ -144,7 +144,10 @@ pub use callbacks::{
     TireForceInput, TireForceOutput, VehicleHookContext, VehicleStepHooks, WheelSurfaceContact,
     evaluate_pacejka_magic_formula,
 };
-pub use controller::{VehicleCallbacks3d, VehicleController3d, WheelCorrection3d};
+pub use controller::{
+    Controller as VehicleController, ControllerState as VehicleControllerState, VehicleCallbacks3d,
+    VehicleController3d, VehicleState3d, WheelCorrection3d,
+};
 /// Wheeled vehicle controller with double-precision world positions.
 #[cfg(feature = "f64-world")]
 pub type VehicleController3dF64 = VehicleController3d<baryx_3d::DVec3>;

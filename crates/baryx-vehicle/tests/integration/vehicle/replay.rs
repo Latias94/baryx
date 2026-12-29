@@ -288,3 +288,87 @@ fn rebase_keeps_sub_float_wheel_offsets() {
         wheel.world_wheel_transform.p.x - origin.x
     );
 }
+
+#[test]
+fn stacked_deck_exclusions_survive_checkpoints_world_rollback_and_binary_replay() {
+    for mode in MODES {
+        let mut w = world();
+        let road = floor(&mut w);
+        let decks: [BodyId; 12] = std::array::from_fn(|i| {
+            box_body(
+                &mut w,
+                BodyDesc3d::static_at(Vec3::Y * (0.01 + i as f32 * 0.02)),
+                Vec3::new(3., 0.005, 4.),
+                0.,
+            )
+        });
+        let mut vehicle = car(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
+            settings(mode),
+        );
+        let mut registry = CustomConstraintRegistry3d::new();
+        vehicle.register_codec(&mut registry).unwrap();
+        let encode = |world: &World3d| {
+            let mut bytes = Vec::new();
+            world
+                .encode_binary_state_with_registry(&mut bytes, &registry)
+                .unwrap();
+            bytes
+        };
+        vehicle.set_excluded_bodies(&mut w, &decks).unwrap();
+        let state: VehicleState3d = vehicle.capture_state(&w).unwrap();
+        let bytes = encode(&w);
+        let mut reordered = decks.to_vec();
+        reordered.reverse();
+        reordered.extend([vehicle.chassis(), decks[4]]);
+        vehicle.set_excluded_bodies(&mut w, &reordered).unwrap();
+        assert_eq!(encode(&w), bytes);
+        for invalid in [BodyId::NULL, BodyId::from_raw(decks[0].index, 0)] {
+            assert_eq!(
+                vehicle.set_excluded_bodies(&mut w, &[road, invalid]),
+                Err(PhysicsError::InvalidHandle)
+            );
+            assert_eq!(vehicle.capture_state(&w).unwrap(), state);
+        }
+        let mut snapshot = World3dSnapshot::default();
+        w.capture_snapshot(&mut snapshot);
+        vehicle.set_excluded_bodies(&mut w, &[]).unwrap();
+        vehicle
+            .prepare_step(&mut w, DT, Default::default())
+            .unwrap();
+        assert_eq!(
+            vehicle.wheel_state(&w, 0).unwrap().contact_body,
+            Some(decks[11]),
+            "{mode:?}"
+        );
+        w.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(vehicle.capture_state(&w).unwrap(), state);
+        let run = |w: &mut World3d, car: &mut VehicleController3d| {
+            car.step(w, DT, Default::default()).unwrap();
+            for i in 0..4 {
+                assert_eq!(
+                    car.wheel_state(w, i).unwrap().contact_body,
+                    Some(road),
+                    "{mode:?}"
+                );
+            }
+            digest(w)
+        };
+        let expected = run(&mut w, &mut vehicle);
+        w.restore_snapshot(&snapshot).unwrap();
+        vehicle.set_excluded_bodies(&mut w, &[road]).unwrap();
+        vehicle.restore_state(&mut w, &state).unwrap();
+        assert_eq!(run(&mut w, &mut vehicle), expected);
+        let mut peer = world();
+        peer.decode_binary_state_with_registry(&bytes, &registry)
+            .unwrap();
+        assert_eq!(encode(&peer), bytes);
+        let id = peer
+            .constraint_handle(vehicle.constraint_id().raw())
+            .unwrap();
+        let mut joined = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
+        assert_eq!(joined.capture_state(&peer).unwrap(), state);
+        assert_eq!(run(&mut peer, &mut joined), expected);
+    }
+}

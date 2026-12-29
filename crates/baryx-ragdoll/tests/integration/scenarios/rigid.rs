@@ -71,7 +71,7 @@ fn humanoid_falls_and_settles_on_floor_and_heightfield() {
 }
 
 #[test]
-fn multiple_pools_filter_only_their_own_disabled_pairs() {
+fn composed_pool_filters_suppress_only_their_own_disabled_pairs() {
     let mut world = World3d::new();
     world.set_gravity(Vec3::ZERO).unwrap();
     let asset = RagdollAsset3d::humanoid_preset().unwrap();
@@ -131,9 +131,19 @@ fn multiple_pools_filter_only_their_own_disabled_pairs() {
         }
         assert!(filter(first_bodies[parent], third_bodies[child]));
     }
+    let policies = [&filters[1] as &dyn PureParallelContactFilter];
+    let combined =
+        baryx_core::FilterAnd(first.collision_filter(), baryx_core::AllFilters(&policies));
     world
-        .step_with_filter(DT, &InlineScheduler, &filters[0])
+        .step_with_filter(DT, &InlineScheduler, &combined)
         .unwrap();
+    assert!(
+        world
+            .events()
+            .contacts
+            .iter()
+            .all(|event| filter(event.body_a, event.body_b))
+    );
     assert!(world.events().contacts.iter().any(|event| {
         first_bodies.contains(&event.body_a) && third_bodies.contains(&event.body_b)
     }));

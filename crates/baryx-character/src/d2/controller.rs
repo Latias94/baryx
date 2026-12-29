@@ -85,11 +85,7 @@ impl<P: Copy> Clone for CharacterVirtual2d<P> {
     fn clone(&self) -> Self {
         let capacity = self.surfaces.entries.len();
         let mut passages = Vec::with_capacity(capacity);
-        let mut active_contacts = ActiveContacts::new();
         passages.clone_from(&self.passages);
-        active_contacts
-            .entries
-            .clone_from(&self.active_contacts.entries);
         Self {
             static_cfg: self.static_cfg,
             filter: self.filter,
@@ -101,7 +97,7 @@ impl<P: Copy> Clone for CharacterVirtual2d<P> {
             config_digest: self.config_digest,
             state: self.state,
             rotation: self.rotation,
-            active_contacts,
+            active_contacts: self.active_contacts.clone(),
             profiles: self.profiles.clone(),
             surfaces: self.surfaces.clone(),
             surface_digest: self.surface_digest,
@@ -166,24 +162,16 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
         })
     }
 
-    controller_accessors!(P, Vec2, Shape2d, Rot2, CharacterContact2d<P>, true);
-
-    /// Builds a read-only peer snapshot for character-vs-character collision with other 2D controllers.
-    pub fn as_peer(&self, id: u64) -> CharacterPeer2d<'_, P> {
-        let (state, rotation) = (self.state, self.rotation);
-        let shape_pos = state
-            .position
-            .shifted(rotation.rotate(state.params.shape_offset));
-        CharacterPeer2d {
-            id,
-            shape: &self.profiles[state.profile.0 as usize].shape,
-            position: shape_pos,
-            rotation,
-            linear_velocity: (state.velocity + state.carry()).flush_subnormal(),
-            padding: self.static_cfg.padding,
-            mass: state.params.mass,
-        }
-    }
+    controller_accessors!(
+        P,
+        Vec2,
+        Shape2d,
+        Rot2,
+        CharacterContact2d<P>,
+        true,
+        /// Builds a read-only peer snapshot for character-vs-character collision with other 2D controllers.
+        CharacterPeer2d
+    );
 
     /// Installs one-way rules, reserving both passage buffers for allocation-free restores.
     pub fn try_with_one_way_surfaces(mut self, surfaces: OneWaySurfaces2d) -> Result<Self> {
@@ -237,10 +225,7 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
     }
 
     pub(super) fn reset_support(&mut self) {
-        self.state.detach();
-        self.state.departed = None;
-        self.state.crushed = false;
-        self.state.max_hits_exceeded = false;
+        self.state.reset_support();
         self.ignored_surface = None;
         self.passages.clear();
         self.active_contacts.clear();
@@ -263,59 +248,59 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    fn decode<'a>(
-        &self,
-        bytes: &'a [u8],
-    ) -> Result<(
-        Runtime<Vec2, P>,
-        Rot2,
-        Option<Surface>,
-        [CharacterContact2d<P>; MAX_ACTIVE_CONTACTS],
-        usize,
-        usize,
-        &'a [u8],
-    )> {
-        let mut active_buf = [CharacterContact {
-            body: BodyId::NULL,
-            shape: ShapeId::NULL,
-            peer: None,
-            subshape: 0,
-            material: 0,
-            position: <P>::default(),
-            normal: Vec2::ZERO,
-            surface_normal: Vec2::ZERO,
-            velocity: Vec2::ZERO,
-            separation: 0.,
-            is_sensor: false,
-            can_push_character: false,
-            can_receive_impulses: false,
-            had_collision: false,
-        }; MAX_ACTIVE_CONTACTS];
-        let (state, rotation, ignored, active_count, count, passages_bytes) = parse_state_2d_array(
-            bytes,
-            self.config_digest,
-            self.surface_digest,
-            self.static_cfg,
-            self.surfaces.entries.len(),
-            |shape| self.surfaces.get(shape).is_some(),
-            |id| self.profiles.get(id.0 as usize).map(|entry| entry.digest),
-            &mut active_buf,
-        )?;
+    fn decode<'a>(&self, bytes: &'a [u8]) -> Result<Snapshot<'a, P>> {
+        let mut input = Read(bytes);
+        input.read_header(self.config_digest)?;
+        check(input.take::<32>()? == self.surface_digest)?;
+        let rotation = Rot2 {
+            cos: input.float()?,
+            sin: input.float()?,
+        };
+        check(rotation_valid(rotation))?;
+        let ignored = Surface::read_optional::<Vec2>(&mut input)?;
+        let decoded = Decoded::<Vec2, P>::read(&mut input, self.static_cfg, &self.profiles, true)?;
+        let state = &decoded.state;
+        let allowed = |shape| {
+            state
+                .support_contact()
+                .is_none_or(|contact| contact.shape != shape)
+                && state.departed.is_none_or(|surface| surface.shape != shape)
+                && self.surfaces.get(shape).is_some()
+        };
+        check(ignored.is_none_or(|ignored| allowed(ignored.shape)))?;
+        let count = usize::try_from(input.wide()?).map_err(|_| PhysicsError::InvalidParameter)?;
+        check(count <= self.surfaces.entries.len() && count <= input.0.len() / 16)?;
+        let passages_bytes = input.0;
+        let mut last_shape: Option<ShapeId> = None;
+        for _ in 0..count {
+            let surface =
+                Surface::read_optional::<Vec2>(&mut input)?.ok_or(PhysicsError::InvalidHandle)?;
+            check(
+                allowed(surface.shape)
+                    && ignored.is_none_or(|ignored| ignored.shape != surface.shape)
+                    && last_shape.is_none_or(|last| last < surface.shape),
+            )?;
+            last_shape = Some(surface.shape);
+        }
+        finite((state.velocity + state.carry()).is_finite())?;
+        check(input.0.is_empty())?;
         check(state.peer_id == self.state.peer_id)?;
-        Ok((
-            state,
+        Ok(Snapshot {
+            decoded,
             rotation,
             ignored,
-            active_buf,
-            active_count,
             count,
             passages_bytes,
-        ))
+        })
     }
     fn read_state(&mut self, bytes: &[u8]) -> Result {
-        let (state, rotation, ignored, active_buf, active_count, count, passages_bytes) =
-            self.decode(bytes)?;
+        let Snapshot {
+            decoded,
+            rotation,
+            ignored,
+            count,
+            passages_bytes,
+        } = self.decode(bytes)?;
         self.next_passages.clear();
         let mut cursor = Read(passages_bytes);
         for _ in 0..count {
@@ -323,11 +308,7 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
                 Surface::read_optional::<Vec2>(&mut cursor)?.ok_or(PhysicsError::InvalidHandle)?;
             self.next_passages.push(surface);
         }
-        self.active_contacts.entries.clear();
-        self.active_contacts
-            .entries
-            .extend_from_slice(&active_buf[..active_count]);
-        self.state = state;
+        self.state = decoded.install(&mut self.active_contacts);
         self.rotation = rotation;
         self.ignored_surface = ignored;
         core::mem::swap(&mut self.passages, &mut self.next_passages);
@@ -340,133 +321,11 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> baryx_core::Rol
 {
     rollback_payload!(P);
 }
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-fn parse_state_2d_array<'a, P: Position<Vec2>>(
-    bytes: &'a [u8],
-    config_digest: [u8; 32],
-    surface_digest: [u8; 32],
-    static_cfg: StaticConfig,
-    surface_count: usize,
-    has_surface: impl Fn(ShapeId) -> bool,
-    digest_of: impl Fn(CharacterShapeId) -> Option<[u8; 32]>,
-    active_buf: &mut [CharacterContact<Vec2, P>; MAX_ACTIVE_CONTACTS],
-) -> Result<(
-    Runtime<Vec2, P>,
-    Rot2,
-    Option<Surface>,
-    usize,
-    usize,
-    &'a [u8],
-)> {
-    let mut input = Read(bytes);
-    input.read_header(config_digest)?;
-    check(input.take::<32>()? == surface_digest)?;
-    let rotation = Rot2 {
-        cos: input.float()?,
-        sin: input.float()?,
-    };
-    check(rotation_valid(rotation))?;
-    let ignored = Surface::read_optional::<Vec2>(&mut input)?;
-    let mut params = DynamicTuning::<Vec2>::read(&mut input, true)?;
-    let flags = input.word()?;
-    check(flags & !RUNTIME_FLAG_ALL == 0)?;
-    let peer_id = (flags & RUNTIME_FLAG_PEER_ID != 0)
-        .then(|| input.wide())
-        .transpose()?;
-    let max_hits_exceeded = flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0;
-    let proxy_shape_dirty = flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0;
-    params.enhanced_internal_edge_removal =
-        flags & RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL != 0;
-    if flags & RUNTIME_FLAG_CUSTOM_KNOCKBACK != 0 {
-        let kb = KnockbackSettings::read(&mut input)?;
-        check(!kb.is_default())?;
-        params.knockback = kb;
-    }
-    let cfg = Tuning::from_parts(static_cfg, params);
-    let position = P::read(&mut input)?;
-    let velocity = <Vec2 as Vector>::read(&mut input)?;
-    let ground = match input.word()? {
-        0 => GroundState::OnGround,
-        1 => GroundState::OnSteepGround,
-        2 => GroundState::NotSupported,
-        3 => GroundState::InAir,
-        _ => return Err(PhysicsError::InvalidParameter),
-    };
-    let profile = CharacterShapeId(input.word()?);
-    let signature = input.take::<32>()?;
-    check(digest_of(profile).is_some_and(|expected| expected == signature))?;
-    let support = if matches!(ground, GroundState::OnGround | GroundState::OnSteepGround) {
-        Some(GroundSupport::read(&mut input, peer_id, cfg)?)
-    } else {
-        None
-    };
-    let departed = Surface::read_optional::<Vec2>(&mut input)?;
-    check(departed.is_none() || support.is_none())?;
-    let active_count = input.word()? as usize;
-    check(active_count <= MAX_ACTIVE_CONTACTS)?;
-    let mut last_key = None;
-    let mut solid_active = 0usize;
-    for slot in active_buf[..active_count].iter_mut() {
-        let contact = CharacterContact::<Vec2, P>::read(&mut input, peer_id)?;
-        let key = contact.identity_key();
-        check(last_key.is_none_or(|prev| prev < key))?;
-        last_key = Some(key);
-        if !contact.is_sensor {
-            solid_active += 1;
-        }
-        *slot = contact;
-    }
-    if let Some(contact) = support.map(|s| s.contact) {
-        if ground == GroundState::OnSteepGround {
-            check(cfg.steep(contact.surface_normal))?;
-        } else {
-            check(!cfg.steep(contact.surface_normal) || solid_active >= 2)?;
-        }
-    }
-    let state = Runtime {
-        peer_id,
-        position,
-        velocity,
-        ground,
-        support,
 
-        profile,
-        departed,
-        params,
-        max_hits_exceeded,
-        proxy_shape_dirty,
-        crushed: flags & RUNTIME_FLAG_CRUSHED != 0,
-    };
-    let allowed = |shape| {
-        state
-            .support_contact()
-            .is_none_or(|contact| contact.shape != shape)
-            && state.departed.is_none_or(|surface| surface.shape != shape)
-            && has_surface(shape)
-    };
-    check(ignored.is_none_or(|ignored| allowed(ignored.shape)))?;
-    let count = usize::try_from(input.wide()?).map_err(|_| PhysicsError::InvalidParameter)?;
-    check(count <= surface_count && count <= input.0.len() / 16)?;
-    let passages_bytes = input.0;
-    let mut last_shape: Option<ShapeId> = None;
-    for _ in 0..count {
-        let surface =
-            Surface::read_optional::<Vec2>(&mut input)?.ok_or(PhysicsError::InvalidHandle)?;
-        check(
-            allowed(surface.shape)
-                && ignored.is_none_or(|ignored| ignored.shape != surface.shape)
-                && last_shape.is_none_or(|last| last < surface.shape),
-        )?;
-        last_shape = Some(surface.shape);
-    }
-    finite((state.velocity + state.carry()).is_finite())?;
-    check(input.0.is_empty())?;
-    Ok((
-        state,
-        rotation,
-        ignored,
-        active_count,
-        count,
-        passages_bytes,
-    ))
+struct Snapshot<'a, P> {
+    decoded: Decoded<Vec2, P>,
+    rotation: Rot2,
+    ignored: Option<Surface>,
+    count: usize,
+    passages_bytes: &'a [u8],
 }

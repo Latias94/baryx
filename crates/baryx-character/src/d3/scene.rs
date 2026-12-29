@@ -13,7 +13,68 @@ use baryx_3d::{
     Quat, QueryFilter3d, QueryView3d, ResolvedQueryTarget3d, Shape3d, ShapeCastHit3d, ShapeId,
     ShapeQueryOptions3d, Sphere3d, Transform3, Vec3, WorldPos3,
 };
-use baryx_foundation::math::abs_f32;
+
+// Raw geometry casts and manifold samples share fixture identity and policy.
+fn fixture_hit<P: WorldPos3>(
+    query: &QueryView3d<'_, P>,
+    body: BodyId,
+    shape: ShapeId,
+    is_sensor: bool,
+    position: P,
+    h: &ShapeCastHit3d,
+) -> Hit<Vec3, P> {
+    Hit {
+        fraction: h.fraction,
+        status: h.status.into(),
+        contact: CharacterContact {
+            body,
+            shape,
+            peer: None,
+            subshape: h.subshape,
+            material: u32::from(
+                query
+                    .shape_sub_material_id(shape, h.subshape)
+                    .unwrap_or_default(),
+            ),
+            position,
+            normal: h.contact_normal,
+            surface_normal: h.surface_normal,
+            velocity: Vec3::ZERO,
+            separation: h.separation,
+            is_sensor,
+            can_push_character: !is_sensor,
+            can_receive_impulses: !is_sensor,
+            had_collision: false,
+        },
+    }
+}
+
+fn peer_hit<P: WorldPos3>(
+    peer: &CharacterPeer3d<'_, P>,
+    position: P,
+    h: &ShapeCastHit3d,
+) -> Hit<Vec3, P> {
+    Hit {
+        fraction: h.fraction,
+        status: h.status.into(),
+        contact: CharacterContact {
+            body: BodyId::NULL,
+            shape: ShapeId::NULL,
+            peer: Some(peer.id),
+            subshape: h.subshape,
+            material: 0,
+            position,
+            normal: h.contact_normal,
+            surface_normal: h.surface_normal,
+            velocity: peer.linear_velocity,
+            separation: h.separation,
+            is_sensor: false,
+            can_push_character: true,
+            can_receive_impulses: false,
+            had_collision: false,
+        },
+    }
+}
 
 pub(super) struct Scene3d<'a, P: WorldPos3> {
     pub(super) query: &'a QueryView3d<'a, P>,
@@ -50,14 +111,31 @@ impl<P: WorldPos3> QueryScratch3d<P> {
 }
 
 impl<P: WorldPos3> Scene3d<'_, P> {
-    fn link_contacts(
+    fn world_contacts(
         &mut self,
         pose: BodyPose3d<P>,
         margin: f32,
         filter: QueryFilter3d<'_>,
-        options: ShapeQueryOptions3d,
+        hint: Option<Vec3>,
         out: &mut Vec<Hit<Vec3, P>>,
     ) -> Result {
+        let options = ShapeQueryOptions3d {
+            back_face_mode: Some(self.back_face_mode),
+            extra_convex_radius: 0.,
+            active_edge_movement_direction: hint.filter(|v| *v != Vec3::ZERO),
+        };
+        self.query.collide_shape_with_options(
+            self.shape,
+            pose,
+            margin,
+            filter,
+            options,
+            &mut self.scratch.collector,
+            &mut self.scratch.hits,
+        )?;
+        out.clear();
+        out.extend(self.scratch.hits.iter().map(|&hit| lift(self.query, hit)));
+
         let ta = Transform3 {
             p: Vec3::ZERO,
             q: pose.q,
@@ -87,30 +165,17 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                 |sub, m, n, _| {
                     for i in 0..m.point_count as usize {
                         if let Some(h) = ShapeCastHit3d::from_manifold(&m, i, ta, tb, sub) {
-                            out.push(Hit {
-                                fraction: 0.,
-                                status: h.status.into(),
-                                contact: CharacterContact {
-                                    body: link_body(shape),
-                                    shape,
-                                    peer: None,
-                                    subshape: sub,
-                                    material: u32::from(
-                                        self.query
-                                            .shape_sub_material_id(shape, sub)
-                                            .unwrap_or_default(),
-                                    ),
-                                    position: pose.p.shifted(h.witness_target),
-                                    normal: h.contact_normal,
-                                    surface_normal: -n,
-                                    velocity: Vec3::ZERO,
-                                    separation: h.separation,
-                                    is_sensor: desc.is_sensor,
-                                    can_push_character: !desc.is_sensor,
-                                    can_receive_impulses: !desc.is_sensor,
-                                    had_collision: false,
-                                },
-                            });
+                            let mut hit = fixture_hit(
+                                self.query,
+                                link_body(shape),
+                                shape,
+                                desc.is_sensor,
+                                pose.p.shifted(h.witness_target),
+                                &h,
+                            );
+                            hit.fraction = 0.;
+                            hit.contact.surface_normal = -n;
+                            out.push(hit);
                         }
                     }
                 },
@@ -120,11 +185,7 @@ impl<P: WorldPos3> Scene3d<'_, P> {
     }
 
     fn shape_pos(&self, position: P, rotation: Quat) -> P {
-        if self.shape_offset == Vec3::ZERO {
-            position
-        } else {
-            position.shifted(rotation.rotate(self.shape_offset))
-        }
+        motion::shape_position(position, rotation, self.shape_offset)
     }
 
     /// Use pivot-local coordinates so the rotated arm traces an arc even in wide worlds.
@@ -210,30 +271,17 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                 {
                     return;
                 }
-                consider(Hit {
-                    fraction: h.fraction,
-                    status: h.status.into(),
-                    contact: CharacterContact {
-                        body,
-                        shape,
-                        peer,
-                        subshape: h.subshape,
-                        material: u32::from(
-                            query
-                                .shape_sub_material_id(shape, h.subshape)
-                                .unwrap_or_default(),
-                        ),
-                        position: position.shifted(h.witness_target),
-                        normal: h.contact_normal,
-                        surface_normal: h.surface_normal,
-                        velocity: Vec3::ZERO,
-                        separation: h.separation,
-                        is_sensor,
-                        can_push_character: !is_sensor,
-                        can_receive_impulses: !is_sensor && peer.is_none(),
-                        had_collision: false,
-                    },
-                });
+                let mut hit = fixture_hit(
+                    query,
+                    body,
+                    shape,
+                    is_sensor,
+                    position.shifted(h.witness_target),
+                    &h,
+                );
+                hit.contact.peer = peer;
+                hit.contact.can_receive_impulses &= peer.is_none();
+                consider(hit);
             };
             let mode = query.config().simd_mode;
             if arm == Vec3::ZERO {
@@ -363,218 +411,18 @@ impl<P: WorldPos3> Scene3d<'_, P> {
         self.scratch.padded_hulls.truncate(used);
         error.map_or(Ok(fraction), Err)
     }
+}
 
-    fn vel_view(&self) -> VelView3d<'_, P> {
+mod velocity;
+pub(super) use velocity::VelView3d;
+impl<'a, P: WorldPos3> Scene<Vec3, P> for Scene3d<'a, P> {
+    type Velocity = VelView3d<'a, P>;
+    fn vel_view(&self) -> Self::Velocity {
         VelView3d {
             query: self.query,
             peers: self.peers,
         }
     }
-}
-
-pub(super) struct VelView3d<'a, P: WorldPos3> {
-    pub(super) query: &'a QueryView3d<'a, P>,
-    pub(super) peers: &'a [CharacterPeer3d<'a, P>],
-}
-
-impl<P: WorldPos3> Clone for VelView3d<'_, P> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<P: WorldPos3> Copy for VelView3d<'_, P> {}
-
-impl<P: WorldPos3> VelView3d<'_, P> {
-    pub(super) fn dynamic_motion(
-        &self,
-        body: BodyId,
-        dt: f32,
-    ) -> Option<StepMotion<Vec3, P, Quat>> {
-        let (origin, lin, ang) = self.body_motion_state(body, None)?;
-        if ang == Vec3::ZERO {
-            return None;
-        }
-        Some(Scene3d::<P>::step_motion_from_velocities(
-            origin, lin, ang, dt,
-        ))
-    }
-    fn peer_by_id(&self, id: u64) -> Option<&CharacterPeer3d<'_, P>> {
-        let idx = self.peers.binary_search_by_key(&id, |p| p.id).ok()?;
-        self.peers.get(idx)
-    }
-}
-
-impl<P: WorldPos3> SceneVelocity<Vec3, P> for VelView3d<'_, P> {
-    fn predicted_contact_velocity(
-        &self,
-        contact: CharacterContact<Vec3, P>,
-        dt: f32,
-    ) -> Result<Option<Vec3>> {
-        if let Some(peer_id) = contact.peer {
-            return Ok(self.peer_by_id(peer_id).map(|p| p.linear_velocity));
-        }
-        if link_id(self.query, contact.body).is_some() {
-            return Ok(self.contact_velocity(contact));
-        }
-        if self.query.is_body_enabled(contact.body) != Some(true) {
-            return Ok(None);
-        }
-        let conv = conveyor_velocity_3d(self.query, contact);
-        match self.query.body_type(contact.body) {
-            Some(BodyType::Static) => Ok(Some(conv)),
-            Some(BodyType::Kinematic) => {
-                let base = self.query.try_predicted_velocity_at_point(
-                    contact.body,
-                    contact.position,
-                    dt,
-                )?;
-                Ok(Some((base + conv).flush_subnormal()))
-            }
-            Some(BodyType::Dynamic) => {
-                // Instantaneous velocity for Dynamic supports (P0-3): no unconstrained gravity fall!
-                let base = self
-                    .query
-                    .try_velocity_at_point(contact.body, contact.position)?;
-                Ok(Some((base + conv).flush_subnormal()))
-            }
-            None => Ok(None),
-        }
-    }
-
-    fn contact_velocity(&self, contact: CharacterContact<Vec3, P>) -> Option<Vec3> {
-        if let Some(peer_id) = contact.peer {
-            return self.peer_by_id(peer_id).map(|p| p.linear_velocity);
-        }
-        let base = if let Some(link) = link_id(self.query, contact.body) {
-            let pose = self.query.articulation_link_pose(link).ok()?;
-            let v = self.query.articulation_link_velocity(link).ok()?;
-            Self::point_velocity_from_body(pose.p, contact.position, v.linear, v.angular)
-        } else {
-            self.query
-                .velocity_at_point(contact.body, contact.position)?
-        };
-        let conv = conveyor_velocity_3d(self.query, contact);
-        Some((base + conv).flush_subnormal())
-    }
-
-    fn conveyor_velocity(&self, contact: CharacterContact<Vec3, P>) -> Vec3 {
-        conveyor_velocity_3d(self.query, contact)
-    }
-
-    fn body_motion_state(&self, body: BodyId, dt: Option<f32>) -> Option<(P, Vec3, Vec3)> {
-        if let Some(link) = link_id(self.query, body) {
-            let pose = self.query.articulation_link_pose(link).ok()?;
-            let v = self.query.articulation_link_velocity(link).ok()?;
-            return Some((pose.p, v.linear, v.angular));
-        }
-        let tf = self.query.body_transform(body)?;
-        let (lin, ang) = match self.query.body_type(body)? {
-            BodyType::Static => (Vec3::ZERO, Vec3::ZERO),
-            BodyType::Kinematic => {
-                if let Some(dt) = dt {
-                    self.query
-                        .try_predicted_step_velocity(body, dt)
-                        .ok()
-                        .or_else(|| self.query.body_velocity(body))?
-                } else {
-                    self.query.body_velocity(body)?
-                }
-            }
-            BodyType::Dynamic => self.query.body_velocity(body)?,
-        };
-        let mut origin = tf.p;
-        if self.query.body_type(body) == Some(BodyType::Dynamic) && ang.length_squared() > 1e-16 {
-            // At the body origin v - v_com = omega x (origin - com). The component
-            // parallel to omega cancels in both the chord and the point velocity.
-            let dv = self.query.velocity_at_point(body, tf.p)? - lin;
-            origin = tf.p.shifted(ang.cross(dv) * (1. / ang.length_squared()));
-        }
-        Some((origin, lin, ang))
-    }
-
-    fn adjusted_origin(&self, body: BodyId, origin: P) -> P {
-        // A listener can supply a different rotation axis, including on a stationary
-        // body. The public query view exposes inverse effective mass, whose sum over
-        // orthogonal directions is a quadratic centered on the world COM. Recover
-        // its minimum from symmetric samples only when the angular hook changes it.
-        if self.query.body_type(body) != Some(BodyType::Dynamic) {
-            return origin;
-        }
-        let estimate = (|| {
-            let mass = |delta: Vec3| -> Option<f32> {
-                let p = origin.shifted(delta);
-                Some(
-                    self.query.inverse_mass_at_point(body, p, Vec3::X)?
-                        + self.query.inverse_mass_at_point(body, p, Vec3::Y)?
-                        + self.query.inverse_mass_at_point(body, p, Vec3::Z)?,
-                )
-            };
-            let base = mass(Vec3::ZERO)?;
-            let plus = [mass(Vec3::X)?, mass(Vec3::Y)?, mass(Vec3::Z)?];
-            let minus = [mass(-Vec3::X)?, mass(-Vec3::Y)?, mass(-Vec3::Z)?];
-            let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-            let diagonal = |i: usize| plus[i] + minus[i] - 2. * base;
-            let mixed = |i: usize, j: usize| -> Option<f32> {
-                Some(mass(axes[i] + axes[j])? - plus[i] - plus[j] + base)
-            };
-            let xy = mixed(0, 1)?;
-            let xz = mixed(0, 2)?;
-            let yz = mixed(1, 2)?;
-            let a = Vec3::new(diagonal(0), xy, xz);
-            let b = Vec3::new(xy, diagonal(1), yz);
-            let c = Vec3::new(xz, yz, diagonal(2));
-            let det = a.dot(b.cross(c));
-            if det <= 0. {
-                return None;
-            }
-            Some(
-                (b.cross(c) * (minus[0] - plus[0])
-                    + c.cross(a) * (minus[1] - plus[1])
-                    + a.cross(b) * (minus[2] - plus[2]))
-                    * (0.5 / det),
-            )
-        })();
-        estimate
-            .filter(|delta| delta.is_finite())
-            .map_or(origin, |delta| origin.shifted(delta))
-    }
-    fn point_velocity_from_body(origin: P, point: P, linear: Vec3, angular: Vec3) -> Vec3 {
-        let arm = point.difference(origin);
-        (linear + angular.cross(arm)).flush_subnormal()
-    }
-}
-
-impl<P: WorldPos3> SceneVelocity<Vec3, P> for Scene3d<'_, P> {
-    fn predicted_contact_velocity(
-        &self,
-        contact: CharacterContact<Vec3, P>,
-        dt: f32,
-    ) -> Result<Option<Vec3>> {
-        self.vel_view().predicted_contact_velocity(contact, dt)
-    }
-
-    fn contact_velocity(&self, contact: CharacterContact<Vec3, P>) -> Option<Vec3> {
-        self.vel_view().contact_velocity(contact)
-    }
-
-    fn conveyor_velocity(&self, contact: CharacterContact<Vec3, P>) -> Vec3 {
-        self.vel_view().conveyor_velocity(contact)
-    }
-
-    fn body_motion_state(&self, body: BodyId, dt: Option<f32>) -> Option<(P, Vec3, Vec3)> {
-        self.vel_view().body_motion_state(body, dt)
-    }
-
-    fn adjusted_origin(&self, body: BodyId, origin: P) -> P {
-        self.vel_view().adjusted_origin(body, origin)
-    }
-    fn point_velocity_from_body(origin: P, point: P, linear: Vec3, angular: Vec3) -> Vec3 {
-        VelView3d::<P>::point_velocity_from_body(origin, point, linear, angular)
-    }
-}
-
-impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
     type Rotation = Quat;
 
     fn rotation(&self) -> Quat {
@@ -627,35 +475,8 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
             ..self.solid_filter
         };
         let shape_pos = self.shape_pos(position, self.rotation);
-        let options = ShapeQueryOptions3d {
-            back_face_mode: Some(self.back_face_mode),
-            extra_convex_radius: 0.0,
-            active_edge_movement_direction: None,
-        };
-        self.query.collide_shape_with_options(
-            self.shape,
-            BodyPose3d::new(shape_pos, self.rotation),
-            margin,
-            dyn_filter,
-            options,
-            &mut self.scratch.collector,
-            &mut self.scratch.hits,
-        )?;
-        let query = self.query;
-        out.extend(
-            self.scratch
-                .hits
-                .iter()
-                .copied()
-                .map(|hit| lift(query, hit)),
-        );
-        self.link_contacts(
-            BodyPose3d::new(shape_pos, self.rotation),
-            margin,
-            dyn_filter,
-            options,
-            out,
-        )
+        let pose = BodyPose3d::new(shape_pos, self.rotation);
+        self.world_contacts(pose, margin, dyn_filter, None, out)
     }
 
     fn contacts_at(
@@ -667,37 +488,8 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         out: &mut Vec<Hit<Vec3, P>>,
     ) -> Result {
         let shape_pos = self.shape_pos(position, rotation);
-        let options = ShapeQueryOptions3d {
-            back_face_mode: Some(self.back_face_mode),
-            extra_convex_radius: 0.0,
-            active_edge_movement_direction: movement_hint.filter(|v| *v != Vec3::ZERO),
-        };
-        self.query.collide_shape_with_options(
-            self.shape,
-            BodyPose3d::new(shape_pos, rotation),
-            margin,
-            self.filter,
-            options,
-            &mut self.scratch.collector,
-            &mut self.scratch.hits,
-        )?;
-        out.clear();
-        let query = self.query;
-        out.extend(
-            self.scratch
-                .hits
-                .iter()
-                .copied()
-                .map(|hit| lift(query, hit)),
-        );
-
-        self.link_contacts(
-            BodyPose3d::new(shape_pos, rotation),
-            margin,
-            self.filter,
-            options,
-            out,
-        )?;
+        let pose = BodyPose3d::new(shape_pos, rotation);
+        self.world_contacts(pose, margin, self.filter, movement_hint, out)?;
         // Pure read-only peer character-vs-character contacts with combined padding (P0-7).
         if self.peers.is_empty() {
             return Ok(());
@@ -740,26 +532,11 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                 |sub, m, n, _back| {
                     for i in 0..m.point_count as usize {
                         if let Some(h) = ShapeCastHit3d::from_manifold(&m, i, ta, tb, sub) {
-                            out.push(Hit {
-                                fraction: 0.,
-                                status: h.status.into(),
-                                contact: CharacterContact {
-                                    body: BodyId::NULL,
-                                    shape: ShapeId::NULL,
-                                    peer: Some(peer.id),
-                                    subshape: sub,
-                                    material: 0,
-                                    position: shape_pos.shifted(h.witness_target),
-                                    normal: h.contact_normal,
-                                    surface_normal: -n,
-                                    velocity: peer.linear_velocity,
-                                    separation: h.separation - peer.padding,
-                                    is_sensor: false,
-                                    can_push_character: true,
-                                    can_receive_impulses: false,
-                                    had_collision: false,
-                                },
-                            });
+                            let mut hit = peer_hit(peer, shape_pos.shifted(h.witness_target), &h);
+                            hit.fraction = 0.;
+                            hit.contact.surface_normal = -n;
+                            hit.contact.separation -= peer.padding;
+                            out.push(hit);
                         }
                     }
                 },
@@ -781,10 +558,7 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
     ) -> Result<Option<Hit<Vec3, P>>> {
         let shape_pos = self.shape_pos(position, rotation);
         let query = self.query;
-        let vel_view = VelView3d {
-            query: self.query,
-            peers: self.peers,
-        };
+        let vel_view = self.vel_view();
         let enhanced = self.enhanced_internal_edge_removal;
         let mut callback_err = None;
         // All linear sweeps, including rounded shapes, need the movement hint for mesh edges.
@@ -917,59 +691,10 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                     if callback_err.is_some() {
                         return;
                     }
-                    let mut hit = Hit {
-                        fraction: h.fraction,
-                        status: h.status.into(),
-                        contact: CharacterContact {
-                            body,
-                            shape,
-                            peer: None,
-                            subshape: h.subshape,
-                            material: u32::from(
-                                query
-                                    .shape_sub_material_id(shape, h.subshape)
-                                    .unwrap_or_default(),
-                            ),
-                            position: P::from_dvec3(origin + h.precise_witnesses[1]),
-                            normal: h.contact_normal,
-                            surface_normal: h.surface_normal,
-                            velocity: Vec3::ZERO,
-                            separation: h.separation,
-                            is_sensor: desc.is_sensor,
-                            can_push_character: !desc.is_sensor,
-                            can_receive_impulses: !desc.is_sensor,
-                            had_collision: false,
-                        },
-                    };
+                    let point = P::from_dvec3(origin + h.precise_witnesses[1]);
+                    let mut hit = fixture_hit(query, body, shape, desc.is_sensor, point, &h);
                     match eligible(&mut hit) {
-                        Ok(true)
-                            if found.is_none_or(|old| {
-                                (hit.fraction + 0.)
-                                    .total_cmp(&(old.fraction + 0.))
-                                    .then(
-                                        (hit.contact.separation + 0.)
-                                            .total_cmp(&(old.contact.separation + 0.)),
-                                    )
-                                    .then_with(|| {
-                                        hit.contact
-                                            .target_3d(query)
-                                            .cmp(&old.contact.target_3d(query))
-                                    })
-                                    .then(hit.contact.shape.cmp(&old.contact.shape))
-                                    .then(
-                                        (old.contact.surface_normal.dot(old.contact.normal) + 0.)
-                                            .total_cmp(
-                                                &(hit
-                                                    .contact
-                                                    .surface_normal
-                                                    .dot(hit.contact.normal)
-                                                    + 0.),
-                                            ),
-                                    )
-                                    .then(hit.key().cmp(&old.key()))
-                                    .is_lt()
-                            }) =>
-                        {
+                        Ok(true) if found.is_none_or(|old| earlier(query, hit, old)) => {
                             found = Some(hit)
                         }
                         Err(e) => callback_err = Some(e),
@@ -1028,44 +753,17 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                         if peer_err.is_some() {
                             return;
                         }
-                        let mut candidate = Hit {
-                            fraction: h.fraction,
-                            status: h.status.into(),
-                            contact: CharacterContact {
-                                body: BodyId::NULL,
-                                shape: ShapeId::NULL,
-                                peer: Some(peer.id),
-                                subshape: h.subshape,
-                                material: 0,
-                                position: shape_pos.shifted(h.witness_target + travel * h.fraction),
-                                normal: h.contact_normal,
-                                surface_normal: h.surface_normal,
-                                velocity: peer.linear_velocity,
-                                separation: h.separation,
-                                is_sensor: false,
-                                can_push_character: true,
-                                can_receive_impulses: false,
-                                had_collision: false,
-                            },
-                        };
-                        if !accept(candidate) {
-                            return;
-                        }
-                        match motion::evaluate_sweep_hit(&vel_view, listener, &mut candidate, dt) {
-                            Ok(true) => {
-                                if best.is_none_or(|old| {
-                                    candidate
-                                        .fraction
-                                        .total_cmp(&old.fraction)
-                                        .then(candidate.contact.peer.cmp(&old.contact.peer))
-                                        .is_lt()
-                                }) {
-                                    best = Some(candidate);
-                                }
-                            }
-                            Ok(false) => {}
-                            Err(e) => peer_err = Some(e),
-                        }
+                        let point = shape_pos.shifted(h.witness_target + travel * h.fraction);
+                        let candidate = peer_hit(peer, point, &h);
+                        peer_err = motion::consider_peer(
+                            &vel_view,
+                            listener,
+                            dt,
+                            candidate,
+                            &mut accept,
+                            &mut best,
+                        )
+                        .err();
                     },
                 );
             }
@@ -1074,27 +772,6 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
             }
         }
         Ok(best)
-    }
-
-    fn step_motion(&self, body: BodyId, dt: f32) -> Result<Option<StepMotion<Vec3, P, Quat>>> {
-        if link_id(self.query, body).is_some() {
-            return Ok(self.vel_view().dynamic_motion(body, dt));
-        }
-        if self.query.is_body_enabled(body) != Some(true) {
-            return Ok(None);
-        }
-        match self.query.body_type(body) {
-            Some(BodyType::Dynamic) => return Ok(self.vel_view().dynamic_motion(body, dt)),
-            Some(BodyType::Kinematic) => {}
-            _ => return Ok(None),
-        }
-
-        let start = self
-            .query
-            .body_transform(body)
-            .ok_or(PhysicsError::InvalidHandle)?;
-        let end = self.query.predicted_step_pose(body, dt)?;
-        Ok(Some(StepMotion::new(start.p, end.p, start.q, end.q)))
     }
 
     fn follow_rotation(
@@ -1154,7 +831,10 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
     fn impact_target_velocity(&self, contact: CharacterContact<Vec3, P>) -> Vec3 {
         match self.query.resolve_query_target(contact.shape) {
             Some(ResolvedQueryTarget3d::ArticulationLink { .. }) => contact.velocity,
-            _ => self.contact_velocity(contact).unwrap_or(Vec3::ZERO),
+            _ => self
+                .vel_view()
+                .contact_velocity(contact)
+                .unwrap_or(Vec3::ZERO),
         }
     }
 
@@ -1248,6 +928,22 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
     }
 }
 
+// Canonicalize signed zero for geometric ties before comparing stable target IDs.
+fn earlier<P: WorldPos3>(query: &QueryView3d<'_, P>, a: Hit<Vec3, P>, b: Hit<Vec3, P>) -> bool {
+    let (x, y) = (a.contact, b.contact);
+    let cmp = |a: f32, b: f32| (a + 0.).total_cmp(&(b + 0.));
+    cmp(a.fraction, b.fraction)
+        .then(cmp(x.separation, y.separation))
+        .then_with(|| x.target_3d(query).cmp(&y.target_3d(query)))
+        .then(x.shape.cmp(&y.shape))
+        .then(cmp(
+            y.surface_normal.dot(y.normal),
+            x.surface_normal.dot(x.normal),
+        ))
+        .then(a.key().cmp(&b.key()))
+        .is_lt()
+}
+
 fn grazes_support<P: WorldPos3>(
     query: &QueryView3d<'_, P>,
     hit: Hit<Vec3, P>,
@@ -1256,41 +952,20 @@ fn grazes_support<P: WorldPos3>(
     enhanced: bool,
 ) -> bool {
     let contact = hit.contact;
-    if contact.peer.is_some() || support.peer.is_some() {
-        return false;
-    }
-    let stationary =
-        || VelView3d { query, peers: &[] }.contact_velocity(contact) == Some(Vec3::ZERO);
-    let normal = support.surface_normal;
-    if enhanced {
-        let cos_normal = normal.dot(contact.normal);
-        if normal.dot(contact.surface_normal) >= 0.999
-            && cos_normal > 0.7
-            && cos_normal < 0.99999
-            && abs_f32(contact.position.difference(support.position).dot(normal)) <= 2.0e-3
-            && displacement.dot(normal) >= -1.0e-4 * displacement.length()
-            && (contact.body == support.body || (support.velocity == Vec3::ZERO && stationary()))
-        {
-            return true;
-        }
-    }
-    contact.material == support.material
-        && normal.dot(contact.surface_normal) >= 0.99999
-        && normal.dot(support.normal) >= 0.99999
-        && (0.999..0.99999).contains(&normal.dot(contact.normal))
-        && contact
-            .position
-            .difference(support.position)
-            .dot(normal)
-            .abs()
-            <= 1e-4
-        && displacement.dot(normal) >= -1e-5 * displacement.length()
-        && (contact.body == support.body || support.velocity == Vec3::ZERO && stationary())
-        && descriptor(query, contact.shape).is_some_and(|target| {
-            target.shape.is_concave()
-                && descriptor(query, support.shape)
-                    .is_some_and(|floor| floor.filter.memberships == target.filter.memberships)
-        })
+    motion::grazes_support(
+        contact,
+        support,
+        displacement,
+        enhanced,
+        || VelView3d { query, peers: &[] }.contact_velocity(contact) == Some(Vec3::ZERO),
+        || {
+            descriptor(query, contact.shape).is_some_and(|target| {
+                target.shape.is_concave()
+                    && descriptor(query, support.shape)
+                        .is_some_and(|floor| floor.filter.memberships == target.filter.memberships)
+            })
+        },
+    )
 }
 
 #[test]
@@ -1313,18 +988,13 @@ fn rotation_uses_elapsed_peer_position_for_hits_and_misses() {
             })
             .unwrap();
         let peers = [player.as_peer(5)];
-        let mut scratch = QueryScratch3d::default();
-        let mut scene = scratch.bind(
-            &query,
-            &shape,
-            Quat::IDENTITY,
-            Vec3::X * 2.,
-            QueryFilter3d::ALL,
-            BackFaceMode::CollideWithBackFaces,
-            false,
-            &peers,
-            None,
-        );
+        let settings = super::CharacterSettings3d {
+            shape_offset: Vec3::X * 2.,
+            filter: QueryFilter3d::ALL,
+            ..super::CharacterSettings3d::new(shape.clone())
+        };
+        let mut actor = super::CharacterVirtual3d::new(settings, Vec3::ZERO).unwrap();
+        let mut scene = actor.current_motion(&query, &peers).unwrap().scene;
         scene.set_peer_interval(0.5, 0.);
         let fraction = scene
             .rotation_fraction(

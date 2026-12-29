@@ -8,10 +8,16 @@ use crate::state::{
     finite,
 };
 use alloc::vec::Vec;
-use baryx_foundation::{
-    id::BodyId,
-    math::{max_f32, min_f32},
-};
+use baryx_foundation::math::{max_f32, min_f32};
+
+fn limited_carry<V: Vector>(carry: V, normal: V, limit: f32) -> V {
+    let speed = normal.dot(carry);
+    if limit < speed {
+        (carry + normal * (limit - speed)).clean()
+    } else {
+        carry
+    }
+}
 
 /// Unified iterative space-time `MoveShape` solver (P0-2, P0-4, P1-1, P1-2).
 pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
@@ -30,13 +36,13 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
     let mut last_blocker: Option<(Hit<V, P>, V, u8)> = None;
     let mut last_velocity = wish;
 
-    let carrier_for = |body: BodyId, is_peer: bool| {
-        if is_peer {
-            None
-        } else {
-            travel.carrier.filter(|carry| carry.surface.body == body)
-        }
+    let carrier_for = |contact: CharacterContact<V, P>| {
+        travel
+            .carrier
+            .filter(|carry| contact.peer.is_none() && carry.surface.body == contact.body)
     };
+    let carry_velocity =
+        |c: CharacterContact<V, P>| carrier_for(c).map_or(c.velocity, |carry| carry.total_velocity);
 
     for outer in 0..cfg.sweeps {
         if remaining <= cfg.min_time {
@@ -78,27 +84,23 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                     continue;
                 }
                 let hit = ledge_normal(cfg, raw_hit, travel.support);
-                let is_peer = hit.contact.peer.is_some();
-                let carry = match carrier_for(hit.contact.body, is_peer) {
-                    Some(c) => c.total_velocity,
-                    None => hit.contact.velocity,
-                };
+                let carry = carry_velocity(hit.contact);
                 let prio = contact_priority(scene, hit.contact);
+                let normal = hit.normal();
+                let plane_offset = dynamic_constraint_offset(
+                    cfg,
+                    scene,
+                    hit,
+                    carry,
+                    wish,
+                    &scratch.knocked_bodies,
+                );
                 if !is_touching {
                     // Space-time predictive plane for obstacles moving along `normal` (regardless of
                     // sign of minimum! P1-1) so approaching moving walls never penetrate after world.step().
-                    let normal = hit.normal();
-                    let normal_carry = dynamic_constraint_offset(
-                        cfg,
-                        scene,
-                        hit,
-                        carry,
-                        wish,
-                        &scratch.knocked_bodies,
-                    );
-                    let minimum = normal_carry - (hit.contact.separation - cfg.padding) / remaining;
-                    let moving_along_normal = normal_carry.abs() > 1e-6;
-                    if carrier_for(hit.contact.body, is_peer).is_none()
+                    let minimum = plane_offset - (hit.contact.separation - cfg.padding) / remaining;
+                    let moving_along_normal = plane_offset.abs() > 1e-6;
+                    if carrier_for(hit.contact).is_none()
                         && (minimum > 0. || (moving_along_normal && wish.dot(normal) < minimum))
                     {
                         if wish.dot(normal) < minimum {
@@ -110,21 +112,7 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                     }
                     continue;
                 }
-                let normal = hit.normal();
-                let plane_offset = dynamic_constraint_offset(
-                    cfg,
-                    scene,
-                    hit,
-                    carry,
-                    wish,
-                    &scratch.knocked_bodies,
-                );
-                let raw_offset = normal.dot(carry);
-                let effective_carry = if plane_offset < raw_offset {
-                    (carry + normal * (plane_offset - raw_offset)).clean()
-                } else {
-                    carry
-                };
+                let effective_carry = limited_carry(carry, normal, plane_offset);
                 let relative = wish - effective_carry;
                 if travel
                     .support
@@ -174,12 +162,7 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 wish,
                 &scratch.knocked_bodies,
             );
-            let raw_offset = normal.dot(carry);
-            let effective_carry = if plane_offset < raw_offset {
-                (carry + normal * (plane_offset - raw_offset)).clean()
-            } else {
-                carry
-            };
+            let effective_carry = limited_carry(carry, normal, plane_offset);
             record_steep_constraint(
                 cfg,
                 &mut scratch.steep_constraints,
@@ -216,11 +199,7 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 {
                     continue;
                 }
-                let is_peer = hit.contact.peer.is_some();
-                let carry = match carrier_for(hit.contact.body, is_peer) {
-                    Some(c) => c.total_velocity,
-                    None => hit.contact.velocity,
-                };
+                let carry = carry_velocity(hit.contact);
                 let steep_active = cfg.steep(hit.contact.surface_normal)
                     && (pre_solve - carry).dot(hit.contact.surface_normal) <= 1e-4;
                 if (pre_solve - carry).dot(hit.normal()) <= 1e-4 || steep_active {
@@ -260,10 +239,7 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 if let Some(sup) = travel.support
                     && cfg.up != V::ZERO
                 {
-                    let sup_carry = match carrier_for(sup.body, sup.peer.is_some()) {
-                        Some(c) => c.total_velocity,
-                        None => sup.velocity,
-                    };
+                    let sup_carry = carry_velocity(sup);
                     let wish_rel_up = (wish - sup_carry).dot(cfg.up);
                     let rel = (v - sup_carry).clean();
                     if wish_rel_up > 1e-4
@@ -374,13 +350,9 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 support = support.map(|contact| carry.motion.advance_contact(contact, at_hit));
             }
             let mut hit = ledge_normal(cfg, hit, support);
-            let is_peer = hit.contact.peer.is_some();
             // Non-carrier sweep hits already ran velocity adjustment, validate, and contact_settings
             // inside `blocking()`; carrier hits use the combined carrier arc velocity.
-            let carry = match carrier_for(hit.contact.body, is_peer) {
-                Some(c) => c.total_velocity,
-                None => hit.contact.velocity,
-            };
+            let carry = carry_velocity(hit.contact);
             hit.contact.velocity = carry;
             hit.contact.had_collision = true;
             active.record(hit.contact);
@@ -404,12 +376,7 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             }
             let plane_offset =
                 dynamic_constraint_offset(cfg, scene, hit, carry, wish, &scratch.knocked_bodies);
-            let raw_offset = normal.dot(carry);
-            let effective_carry = if plane_offset < raw_offset {
-                (carry + normal * (plane_offset - raw_offset)).clean()
-            } else {
-                carry
-            };
+            let effective_carry = limited_carry(carry, normal, plane_offset);
             if !landed && landing(cfg, hit, velocity - effective_carry) {
                 wish = on_slope(wish - effective_carry, cfg.up, hit.contact.surface_normal)
                     + effective_carry;
@@ -579,7 +546,7 @@ pub(super) fn safe_fraction<V: Vector, P: Copy>(
 /// Refines glancing pullbacks (`< 14.5 deg`) with an inflated sweep so grazing curved pillars
 /// reaches within `padding` instead of halting early on a plane-approximation force-field (P1-6).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn safe_fraction_refined<V: Vector, P: Position<V>, S: Scene<V, P>>(
+fn safe_fraction_refined<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
     hit: Hit<V, P>,
     displacement: V,
@@ -624,4 +591,29 @@ pub(super) fn safe_fraction_refined<V: Vector, P: Position<V>, S: Scene<V, P>>(
         return Ok(min_f32(inflated.fraction, hit.fraction));
     }
     Ok(t_linear)
+}
+
+/// Limit a recovery or knockback correction before moving the controller.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn correct_position<V: Vector, P: Position<V>, S: Scene<V, P>>(
+    cfg: Tuning<V>,
+    position: P,
+    delta: V,
+    dt: Option<f32>,
+    scene: &mut S,
+    listener: &mut impl CharacterContactListener<V, P>,
+    ignored: &[ContactKey],
+    include: impl FnMut(Hit<V, P>) -> bool,
+) -> Result<P> {
+    let rotation = scene.rotation();
+    let hit = blocking(
+        scene, listener, ignored, position, rotation, delta, 0., None, dt, include,
+    )?;
+    let Some(blocker) = hit else {
+        return Ok(position.shifted(delta));
+    };
+    let safe = safe_fraction_refined(
+        cfg, blocker, delta, position, rotation, dt, scene, listener, ignored,
+    )?;
+    Ok(position.shifted((delta * safe).clean()))
 }

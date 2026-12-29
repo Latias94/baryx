@@ -2,10 +2,13 @@ mod constraints;
 #[cfg(test)]
 mod contact_refresh;
 mod contacts;
+mod driver;
 mod dynamics;
+mod fluid;
 mod ground;
 pub(crate) mod impulse;
 mod probes;
+mod root;
 mod slide;
 mod stairs;
 mod step;
@@ -27,11 +30,14 @@ use baryx_foundation::id::BodyId;
 #[cfg(all(test, feature = "2d"))]
 use baryx_foundation::math::abs_f32;
 
-pub(crate) use self::contacts::{evaluate_sweep_hit, refresh_contacts, refresh_velocity};
+pub(crate) use self::contacts::{consider_peer, evaluate_sweep_hit};
+pub(crate) use self::driver::{CharacterSpace, Motion, Solved};
+pub(crate) use self::fluid::Immersion;
 pub(crate) use self::ground::{install_ground, stick_to_floor};
 pub(crate) use self::probes::{
-    can_reach_offset, can_reach_shape_switch, generate_clearance_offsets, probe_ledge, swap_shape,
+    can_reach_offset, can_reach_shape_switch, generate_clearance_offsets, probe_ledge,
 };
+pub(crate) use self::root::RootMotion;
 pub(crate) use self::stairs::{can_step, stair_preconditions, stairs};
 pub(crate) use self::step::step;
 
@@ -124,6 +130,53 @@ impl<V: Vector, P: Copy> Hit<V, P> {
     }
 }
 
+/// Adjacent coplanar fixtures can report a diagonal contact normal at the seam.
+/// Only merge stationary neighbors or shapes on the same body.
+pub(crate) fn grazes_support<V: Vector, P: Position<V>>(
+    contact: CharacterContact<V, P>,
+    support: CharacterContact<V, P>,
+    displacement: V,
+    enhanced: bool,
+    stationary: impl FnOnce() -> bool,
+    same_surface: impl FnOnce() -> bool,
+) -> bool {
+    if contact.peer.is_some() || support.peer.is_some() {
+        return false;
+    }
+    let n = support.surface_normal;
+    let cos = n.dot(contact.normal);
+    let height = contact.position.difference(support.position).dot(n).abs();
+    let aligned = n.dot(contact.surface_normal);
+    let tangent = displacement.dot(n);
+    let length = displacement.length();
+    let edge = enhanced
+        && aligned >= 0.999
+        && cos > 0.7
+        && cos < 0.99999
+        && height <= 2e-3
+        && tangent >= -1e-4 * length;
+    let seam = contact.material == support.material
+        && aligned >= 0.99999
+        && n.dot(support.normal) >= 0.99999
+        && (0.999..0.99999).contains(&cos)
+        && height <= 1e-4
+        && tangent >= -1e-5 * length;
+    (edge || seam && same_surface())
+        && (contact.body == support.body || support.velocity == V::ZERO && stationary())
+}
+
+pub(crate) fn shape_position<V: Vector, P: Position<V>>(
+    position: P,
+    rotation: impl Rotation<V>,
+    offset: V,
+) -> P {
+    if offset == V::ZERO {
+        position
+    } else {
+        position.shifted(rotation.apply(offset))
+    }
+}
+
 pub(crate) trait Rotation<V>: Copy + PartialEq {
     const IDENTITY: Self;
     fn compose(self, rhs: Self) -> Self;
@@ -203,12 +256,6 @@ impl<V: Vector, P: Position<V>, R: Rotation<V>> StepMotion<V, P, R> {
 }
 
 pub(crate) trait SceneVelocity<V: Vector, P: Position<V>> {
-    fn predicted_contact_velocity(
-        &self,
-        contact: CharacterContact<V, P>,
-        dt: f32,
-    ) -> Result<Option<V>>;
-    fn contact_velocity(&self, contact: CharacterContact<V, P>) -> Option<V>;
     fn conveyor_velocity(&self, contact: CharacterContact<V, P>) -> V;
     fn body_motion_state(&self, _body: BodyId, _dt: Option<f32>) -> Option<(P, V, V::Angular)> {
         None
@@ -219,9 +266,96 @@ pub(crate) trait SceneVelocity<V: Vector, P: Position<V>> {
     fn point_velocity_from_body(_origin: P, _point: P, linear: V, _angular: V::Angular) -> V {
         linear
     }
+    type Rotation: Rotation<V>;
+    fn is_link(&self, _body: BodyId) -> bool {
+        false
+    }
+    fn kind(&self, body: BodyId) -> Option<BodyType>;
+    fn velocity(&self, body: BodyId, position: P) -> Result<V>;
+    fn step_motion(
+        &self,
+        body: BodyId,
+        dt: f32,
+    ) -> Result<Option<StepMotion<V, P, Self::Rotation>>>;
+
+    fn peer_velocity(&self, id: u64) -> Option<V>;
+    fn kinematic_velocity(&self, body: BodyId, point: P, dt: f32) -> Result<V>;
+
+    fn predicted_contact_velocity(
+        &self,
+        contact: CharacterContact<V, P>,
+        dt: f32,
+    ) -> Result<Option<V>> {
+        if let Some(id) = contact.peer {
+            return Ok(self.peer_velocity(id));
+        }
+        let body = contact.body;
+        if self.is_link(body) {
+            return Ok(self.contact_velocity(contact));
+        }
+        let Some(kind) = self.kind(body) else {
+            return Ok(None);
+        };
+        let belt = self.conveyor_velocity(contact);
+        let base = match kind {
+            BodyType::Static => return Ok(Some(belt)),
+            BodyType::Kinematic => self.kinematic_velocity(body, contact.position, dt)?,
+            // Dynamic supports use instantaneous velocity, without free-fall gravity.
+            BodyType::Dynamic => self.velocity(body, contact.position)?,
+        };
+        Ok(Some((base + belt).clean()))
+    }
+
+    fn contact_velocity(&self, contact: CharacterContact<V, P>) -> Option<V> {
+        if let Some(id) = contact.peer {
+            return self.peer_velocity(id);
+        }
+        let base = if self.is_link(contact.body) {
+            let (origin, linear, angular) = self.body_motion_state(contact.body, None)?;
+            Self::point_velocity_from_body(origin, contact.position, linear, angular)
+        } else {
+            self.velocity(contact.body, contact.position).ok()?
+        };
+        Some((base + self.conveyor_velocity(contact)).clean())
+    }
+
+    fn refresh(
+        &self,
+        state: &mut crate::state::Runtime<V, P>,
+        active: &mut ActiveContacts<V, P>,
+        dt: Option<f32>,
+    ) -> Result {
+        let origin = state.position;
+        contacts::refresh_velocity(state, active, |contact| {
+            let body = contact.body;
+            if let Some(dt) = dt
+                && let Some(step) = self.step_motion(body, dt)?
+            {
+                let chord = step.displacement(origin, 1.) * (1. / dt);
+                return Ok(Some((chord + self.conveyor_velocity(contact)).clean()));
+            }
+            if self.is_link(body) {
+                return Ok(self.contact_velocity(contact));
+            }
+            let Some(kind) = self.kind(body) else {
+                return Ok(None);
+            };
+            let base = match (dt, kind) {
+                (None, _) => self.velocity(body, contact.position)?,
+                (Some(_), BodyType::Dynamic) => self.velocity(body, origin)?,
+                (Some(_), BodyType::Static) => {
+                    return Ok(Some(self.conveyor_velocity(contact).clean()));
+                }
+                (Some(_), BodyType::Kinematic) => return Ok(None),
+            };
+            Ok(Some((base + self.conveyor_velocity(contact)).clean()))
+        })
+    }
 }
 
-pub(crate) trait Scene<V: Vector, P: Position<V>>: SceneVelocity<V, P> {
+pub(crate) trait Scene<V: Vector, P: Position<V>> {
+    type Velocity: SceneVelocity<V, P, Rotation = Self::Rotation>;
+    fn vel_view(&self) -> Self::Velocity;
     type Rotation: Rotation<V>;
 
     fn rotation(&self) -> Self::Rotation;
@@ -281,7 +415,9 @@ pub(crate) trait Scene<V: Vector, P: Position<V>>: SceneVelocity<V, P> {
         &self,
         body: BodyId,
         dt: f32,
-    ) -> Result<Option<StepMotion<V, P, Self::Rotation>>>;
+    ) -> Result<Option<StepMotion<V, P, Self::Rotation>>> {
+        self.vel_view().step_motion(body, dt)
+    }
     fn follow_rotation(
         &mut self,
         cfg: Tuning<V>,
@@ -294,7 +430,7 @@ pub(crate) trait Scene<V: Vector, P: Position<V>>: SceneVelocity<V, P> {
     fn is_body_awake(&self, body: BodyId) -> Option<bool>;
     fn inverse_mass(&mut self, body: BodyId, point: P, direction: V) -> Option<f32>;
     fn impact_target_velocity(&self, contact: CharacterContact<V, P>) -> V {
-        self.contact_velocity(contact).unwrap_or(V::ZERO)
+        self.vel_view().contact_velocity(contact).unwrap_or(V::ZERO)
     }
     /// Canonical grouping key for merging multiple collider hits on one push target
     /// (rigid body or multi-shape articulation link) before selecting its strongest reaction.
@@ -381,14 +517,6 @@ impl<V: Vector, P> Scratch<V, P> {
         let result = solve(&mut pending, self);
         self.temp_active = pending;
         result
-    }
-
-    // A single moving link can contribute both a predictive and a blocking
-    // impact per pass as its speed changes across frames.
-    #[cfg(feature = "3d")]
-    pub(crate) fn reserve_impacts(&mut self, sweeps: u32) {
-        self.impacts.clear();
-        self.impacts.reserve(2 * sweeps as usize);
     }
 
     pub(crate) fn commit_contacts(&mut self, active: &mut ActiveContacts<V, P>) {

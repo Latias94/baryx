@@ -78,13 +78,20 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         origin: P,
         sink: &mut dyn DebugDraw3d,
     ) {
+        self.draw_wheels(world, origin, sink);
+    }
+}
+impl<P: WorldPos3 + 'static, D: crate::controller::DriveTrainModel>
+    crate::controller::Controller<P, D>
+{
+    fn draw_wheels(&self, world: &World3dCore<P>, origin: P, sink: &mut dyn DebugDraw3d) {
         let Some(chassis) = world.body_transform(self.chassis()) else {
             return;
         };
         let chassis_p = chassis.p.sub_to_f32(origin);
         draw_triad(chassis_p, chassis.q, 0.5, sink);
 
-        for (i, wheel) in self.descriptor().wheels.iter().enumerate() {
+        for (i, wheel) in self.core.desc.wheels.iter().enumerate() {
             let Ok(state) = self.wheel_state(world, i) else {
                 continue;
             };
@@ -140,7 +147,7 @@ impl<P: WorldPos3 + 'static> MotorcycleController3d<P> {
         origin: P,
         sink: &mut dyn DebugDraw3d,
     ) {
-        self.vehicle.debug_draw_relative_to(world, origin, sink);
+        self.draw_wheels(world, origin, sink);
         let Some(chassis) = world.body_transform(self.chassis()) else {
             return;
         };
@@ -170,13 +177,13 @@ impl<P: WorldPos3 + 'static> TrackedVehicleController3d<P> {
         origin: P,
         sink: &mut dyn DebugDraw3d,
     ) {
-        self.vehicle.debug_draw_relative_to(world, origin, sink);
+        self.draw_wheels(world, origin, sink);
         let Some(chassis) = world.body_transform(self.chassis()) else {
             return;
         };
         let up = chassis.q.rotate(Vec3::Y);
-        let n = self.desc.roadwheels_per_side;
-        let wheels = &self.vehicle.descriptor().wheels;
+        let n = self.descriptor().roadwheels_per_side;
+        let wheels = &self.core.desc.wheels;
         for bank_start in [0usize, n] {
             let mut prev_top: Option<Vec3> = None;
             let mut prev_bot: Option<Vec3> = None;

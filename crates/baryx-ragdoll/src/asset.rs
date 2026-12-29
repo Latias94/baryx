@@ -262,6 +262,7 @@ struct Asset {
     stabilized: bool,
     additional: Vec<AdditionalJointDesc3d>,
     disabled: Vec<(usize, usize)>,
+    table: baryx_core::GroupFilterTable,
 }
 
 /// Immutable, cheaply clonable skeleton and collider definition.
@@ -271,6 +272,7 @@ pub struct RagdollAsset3d(Arc<Asset>);
 impl RagdollAsset3d {
     /// Validates one parent-first tree and additional unordered pairs to ignore.
     ///
+    /// The symmetric collision table supports up to u16::MAX bones.
     /// Pivot origins must coincide within `10⁻⁴ m` at bind, and bind rotations must lie within
     /// the specified joint limits. Parent-child pairs are always suppressed, with no layer bits.
     pub fn new(
@@ -278,6 +280,7 @@ impl RagdollAsset3d {
         extra_disabled_pairs: &[(usize, usize)],
     ) -> Res<Self> {
         check(!bones.is_empty())?;
+        let count = u16::try_from(bones.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
         let mut bind_poses = Vec::with_capacity(bones.len());
         let mut masses = Vec::with_capacity(bones.len());
         let mut disabled = Vec::new();
@@ -352,6 +355,10 @@ impl RagdollAsset3d {
         }
         disabled.sort_unstable();
         disabled.dedup();
+        let mut table = baryx_core::GroupFilterTable::new(count);
+        for &(a, b) in &disabled {
+            table.disable_collision(a as u32, b as u32);
+        }
         let depths = compute_bone_depths(&bones);
         let priorities = compute_constraint_priorities(&bones, 0)?;
         let creation_order = (1..bones.len()).collect();
@@ -366,6 +373,7 @@ impl RagdollAsset3d {
             prioritized: false,
             stabilized: false,
             additional: Vec::new(),
+            table,
             disabled,
         })))
     }
@@ -450,6 +458,10 @@ impl RagdollAsset3d {
         &self.0.disabled
     }
 
+    pub(crate) fn collision_table(&self) -> &baryx_core::GroupFilterTable {
+        &self.0.table
+    }
+
     /// Writes world-space bind poses, preserving the world's position precision.
     /// The output must have exactly one element per bone.
     pub fn write_bind_poses<P: WorldPos3>(
@@ -507,34 +519,19 @@ impl RagdollAsset3d {
             .zip(ref_poses)
             .map(|(b, &p)| transform(transform(p)? * b.shape_local_pose))
             .collect::<Res<_>>()?;
-        for (i, bone) in bones.iter().enumerate() {
-            if let Some(parent) = bone.parent {
-                asset.disabled.push((parent.min(i), parent.max(i)));
-            }
-        }
-        asset.disabled.sort_unstable();
-        asset.disabled.dedup();
         for (i, a) in bones.iter().enumerate() {
             for (j, b) in bones.iter().enumerate().skip(i + 1) {
-                if asset.disabled.binary_search(&(i, j)).is_ok() {
+                if !asset.table.can_collide(1, i as u32, 1, j as u32) {
                     continue;
                 }
-                let hit = if min_separation == 0. {
-                    overlap_shape_3d(
-                        &a.shape,
-                        collider_poses[i],
-                        &b.shape,
-                        collider_poses[j],
-                        Scalar4,
-                    )
-                } else {
-                    overlap_shape_3d(
-                        &a.shape,
-                        collider_poses[i],
-                        &b.shape,
-                        collider_poses[j],
-                        Scalar4,
-                    ) || collide_shape_3d(
+                let hit = overlap_shape_3d(
+                    &a.shape,
+                    collider_poses[i],
+                    &b.shape,
+                    collider_poses[j],
+                    Scalar4,
+                ) || (min_separation > 0.
+                    && collide_shape_3d(
                         &a.shape,
                         collider_poses[i],
                         &b.shape,
@@ -543,15 +540,14 @@ impl RagdollAsset3d {
                         Scalar4,
                     )
                     .point_count
-                        != 0
-                };
+                        != 0);
                 if hit {
                     asset.disabled.push((i, j));
-                    asset.disabled.sort_unstable();
+                    asset.table.disable_collision(i as u32, j as u32);
                 }
             }
         }
-        asset.disabled.dedup();
+        asset.disabled.sort_unstable();
         Ok(Self(Arc::new(asset)))
     }
 

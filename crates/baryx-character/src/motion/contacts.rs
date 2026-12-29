@@ -1,11 +1,10 @@
-use super::ground::classify_ground;
 use super::{
-    Carrier, ContactKey, DEPART_DEADBAND, Hit, PRIO_DYNAMIC, PRIO_KINEMATIC, PRIO_STATIC, Rotation,
-    Scene, SceneVelocity, Scratch,
+    Carrier, ContactKey, Hit, PRIO_DYNAMIC, PRIO_KINEMATIC, PRIO_STATIC, Rotation, Scene,
+    SceneVelocity, Scratch,
 };
 use crate::state::{
-    ActiveContacts, CharacterContact, CharacterContactListener, GroundState, Position, Result,
-    Runtime, Tuning, Vector, cmp_active_priority, finite,
+    ActiveContacts, CharacterContact, CharacterContactListener, Position, Result, Runtime, Tuning,
+    Vector, cmp_active_priority, finite,
 };
 use alloc::vec::Vec;
 use baryx_core::solver_sets::BodyType;
@@ -30,14 +29,11 @@ pub(super) fn contact_priority<V: Vector, P: Position<V>>(
 
 pub(super) struct AdjustedVelocity<V: Vector, P> {
     pub(super) point_velocity: V,
-    pub(super) adjusted_linear: V,
-    pub(super) adjusted_angular: V::Angular,
     pub(super) delta_linear: V,
-    pub(super) angular_adjusted: bool,
-    pub(super) body_origin: Option<P>,
+    pub(super) rotation_override: Option<(P, V, V::Angular)>,
 }
 
-fn adjusted_contact_velocity_view<V: Vector, P: Position<V>, S: SceneVelocity<V, P>>(
+pub(super) fn adjusted_contact_velocity<V: Vector, P: Position<V>, S: SceneVelocity<V, P>>(
     scene: &S,
     listener: &mut impl CharacterContactListener<V, P>,
     mut contact: CharacterContact<V, P>,
@@ -77,25 +73,14 @@ fn adjusted_contact_velocity_view<V: Vector, P: Position<V>, S: SceneVelocity<V,
     finite(point_velocity.finite())?;
     Ok(AdjustedVelocity {
         point_velocity,
-        adjusted_linear: lin.clean(),
-        adjusted_angular: ang,
         delta_linear: delta_lin,
-        angular_adjusted,
-        body_origin,
+        rotation_override: body_origin
+            .filter(|_| angular_adjusted)
+            .map(|p| (p, lin.clean(), ang)),
     })
 }
 
-pub(super) fn adjusted_contact_velocity<V: Vector, P: Position<V>, S: Scene<V, P>>(
-    scene: &S,
-    listener: &mut impl CharacterContactListener<V, P>,
-    contact: CharacterContact<V, P>,
-    base_vel: V,
-    dt: Option<f32>,
-) -> Result<AdjustedVelocity<V, P>> {
-    adjusted_contact_velocity_view(scene, listener, contact, base_vel, dt)
-}
-
-pub(super) fn evaluate_contact<V: Vector, P: Position<V>, S: Scene<V, P>>(
+pub(super) fn evaluate_contact<V: Vector, P: Position<V>, S: SceneVelocity<V, P>>(
     scene: &S,
     listener: &mut impl CharacterContactListener<V, P>,
     mut hit: Hit<V, P>,
@@ -131,16 +116,35 @@ pub(crate) fn evaluate_sweep_hit<V: Vector, P: Position<V>, S: SceneVelocity<V, 
         hit.contact.can_receive_impulses = false;
         return Ok(false);
     }
-    let base_vel = point_velocity_view(scene, hit.contact, dt)?;
-    let adjusted = adjusted_contact_velocity_view(scene, listener, hit.contact, base_vel, dt)?;
-    hit.contact.velocity = adjusted.point_velocity;
-    if !listener.validate(&hit.contact) {
+    let Some(evaluated) = evaluate_contact(scene, listener, *hit, dt)? else {
         return Ok(false);
+    };
+    *hit = evaluated;
+    Ok(hit.contact.can_push_character)
+}
+
+/// A peer may replace a world hit only at an earlier fraction. Peers tie by ID.
+pub(crate) fn consider_peer<V: Vector, P: Position<V>>(
+    view: &impl SceneVelocity<V, P>,
+    listener: &mut impl CharacterContactListener<V, P>,
+    dt: Option<f32>,
+    mut candidate: Hit<V, P>,
+    accept: &mut impl FnMut(Hit<V, P>) -> bool,
+    best: &mut Option<Hit<V, P>>,
+) -> Result {
+    if accept(candidate)
+        && evaluate_sweep_hit(view, listener, &mut candidate, dt)?
+        && best.is_none_or(|old| {
+            candidate
+                .fraction
+                .total_cmp(&old.fraction)
+                .then(candidate.contact.peer.cmp(&old.contact.peer))
+                .is_lt()
+        })
+    {
+        *best = Some(candidate);
     }
-    let settings = listener.contact_settings(&hit.contact);
-    hit.contact.can_push_character = settings.can_push_character;
-    hit.contact.can_receive_impulses = settings.can_receive_impulses;
-    Ok(settings.can_push_character)
+    Ok(())
 }
 
 pub(super) fn sort_hits_canonical<V: Vector, P: Position<V>>(hits: &mut [Hit<V, P>]) {
@@ -488,29 +492,17 @@ pub(super) fn gather_contacts<V: Vector, P: Position<V>, S: Scene<V, P>>(
             continue;
         }
         // For carrier hits, rewind witness to query frame before point_velocity lookup.
-        let mut query_contact = hit.contact;
+        let position = hit.contact.position;
         if let Some(carry) = carrier
-            && query_contact.peer.is_none()
-            && query_contact.body == carry.surface.body
+            && hit.contact.peer.is_none()
+            && hit.contact.body == carry.surface.body
         {
-            query_contact.position = carry.motion.rewind(query_contact.position, elapsed);
+            hit.contact.position = carry.motion.rewind(position, elapsed);
         }
-        let mut evaluated = match evaluate_contact(
-            scene,
-            listener,
-            Hit {
-                contact: query_contact,
-                ..hit
-            },
-            dt,
-        )? {
-            Some(h) => h,
-            None => continue,
+        let Some(mut hit) = evaluate_contact(&scene.vel_view(), listener, hit, dt)? else {
+            continue;
         };
-        evaluated.contact.position = hit.contact.position;
-        evaluated.contact.normal = hit.contact.normal;
-        evaluated.contact.surface_normal = hit.contact.surface_normal;
-        hit = evaluated;
+        hit.contact.position = position;
         scratch.hits[write] = hit;
         write += 1;
     }
@@ -566,52 +558,7 @@ pub(crate) fn refresh_velocity<V: Vector, P: Position<V>>(
     Ok(())
 }
 
-/// Refreshes active contacts and ground support without moving the character.
-pub(crate) fn refresh_contacts<V: Vector, P: Position<V>, S: Scene<V, P>>(
-    cfg: Tuning<V>,
-    state: &mut Runtime<V, P>,
-    active: &mut ActiveContacts<V, P>,
-    scene: &mut S,
-    listener: &mut impl CharacterContactListener<V, P>,
-    scratch: &mut Scratch<V, P>,
-) -> Result {
-    // Publish support and contacts only after the whole refresh succeeds.
-    let mut next = *state;
-    scratch.stage_contacts(|pending, scratch| {
-        scratch.ignored_contacts.clear();
-        pending.clear();
-        next.max_hits_exceeded = gather_contacts(
-            cfg,
-            state.position,
-            0.,
-            None,
-            None,
-            None,
-            scene,
-            listener,
-            scratch,
-            pending,
-        )?;
-        classify_ground(
-            cfg,
-            &mut next,
-            (state.velocity + state.carry()).clean(),
-            state.ground == GroundState::OnGround,
-            state.velocity.dot(cfg.up) > DEPART_DEADBAND,
-            scene,
-            scratch,
-            None,
-            pending,
-        );
-        pending.canonicalize();
-        finite((next.velocity + next.carry()).finite())
-    })?;
-    scratch.commit_contacts(active);
-    *state = next;
-    Ok(())
-}
-
-fn point_velocity_view<V: Vector, P: Position<V>>(
+pub(super) fn point_velocity<V: Vector, P: Position<V>>(
     scene: &impl SceneVelocity<V, P>,
     contact: CharacterContact<V, P>,
     dt: Option<f32>,
@@ -627,12 +574,4 @@ fn point_velocity_view<V: Vector, P: Position<V>>(
     };
     finite(velocity.finite())?;
     Ok(velocity.clean())
-}
-
-pub(super) fn point_velocity<V: Vector, P: Position<V>>(
-    scene: &impl Scene<V, P>,
-    contact: CharacterContact<V, P>,
-    dt: Option<f32>,
-) -> Result<V> {
-    point_velocity_view(scene, contact, dt)
 }

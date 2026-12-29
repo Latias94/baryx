@@ -36,9 +36,8 @@ impl<'a> RagdollCollisionFilter<'a> {
         s != t
             || self
                 .asset
-                .disabled_pairs()
-                .binary_search(&(a.min(b), a.max(b)))
-                .is_err()
+                .collision_table()
+                .can_collide(1, a as u32, 1, b as u32)
             || self.slots[s]
                 .state
                 .is_separated_by_detachment(self.asset.bones(), a, b)

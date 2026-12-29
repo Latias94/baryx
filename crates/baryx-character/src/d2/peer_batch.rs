@@ -1,7 +1,7 @@
 use super::{CharacterPeer2d, CharacterVirtual2d};
 use crate::{
-    motion::impulse::normal_impulse,
-    state::{Position, Result, check, finite},
+    peer_sweep::{self, Body, PeerSweep},
+    state::{Result, check, finite},
 };
 use alloc::vec::Vec;
 use baryx_2d::{PhysicsError, SimdMode, Transform2, Vec2};
@@ -37,22 +37,14 @@ pub struct CharacterPairImpulse2d<P = Vec2> {
     pub impulse: f32,
 }
 
-struct Body {
-    id: u64,
-    index: usize,
-    inv_mass: f32,
-    velocity: Vec2,
-    delta: Vec2,
-}
-
 /// Reusable contact and velocity storage. Resolve before individual sliding
 /// updates, while the incoming velocities still contain the closing speed.
 #[derive(Default)]
 pub struct CharacterPeerBatch2d<P = Vec2> {
     #[cfg(test)]
     narrow_pairs: usize,
-    sweep: crate::peer_sweep::PeerSweep<2>,
-    bodies: Vec<Body>,
+    sweep: PeerSweep<2>,
+    bodies: Vec<Body<Vec2>>,
     indices: Vec<(usize, usize)>,
     impulses: Vec<CharacterPairImpulse2d<P>>,
 }
@@ -61,8 +53,7 @@ pub struct CharacterPeerBatch2d<P = Vec2> {
 #[cfg(feature = "f64-world")]
 pub type CharacterPeerBatch2dF64 = CharacterPeerBatch2d<baryx_2d::DVec2>;
 
-// The two 2D controllers are distinct concrete types. Keep the solver generic
-// over their common snapshot and velocity operations.
+// Preserve the public controller parameter and its associated point type.
 pub trait PushController {
     type Point: Copy;
     fn coordinates(p: Self::Point) -> [f64; 2];
@@ -73,39 +64,32 @@ pub trait PushController {
     fn validate_delta(&self, delta: Vec2) -> Result;
     fn apply_delta(&mut self, delta: Vec2) -> Result;
 }
-macro_rules! push_controller {
-    ($controller:ty, $point:ty) => {
-        impl PushController for $controller {
-            type Point = $point;
-            fn coordinates(p: $point) -> [f64; 2] {
-                [f64::from(p.x), f64::from(p.y)]
-            }
-            fn difference(a: $point, b: $point) -> Vec2 {
-                Position::difference(a, b)
-            }
-            fn shifted(point: $point, delta: Vec2) -> $point {
-                Position::shifted(point, delta)
-            }
-            fn point_finite(point: $point) -> bool {
-                Position::finite(point)
-            }
-            fn snapshot(&self) -> Result<CharacterPeer2d<'_, Self::Point>> {
-                Ok(self.as_peer(self.peer_id().ok_or(PhysicsError::InvalidParameter)?))
-            }
-            fn validate_delta(&self, delta: Vec2) -> Result {
-                let state = self.state;
-                let v = state.velocity + delta;
-                finite(v.is_finite() && (v + state.carry()).is_finite())
-            }
-            fn apply_delta(&mut self, delta: Vec2) -> Result {
-                self.set_relative_velocity(self.relative_velocity() + delta)
-            }
-        }
-    };
+impl<P: super::precision::Precision> PushController for CharacterVirtual2d<P> {
+    type Point = P;
+    fn coordinates(p: P) -> [f64; 2] {
+        let p = p.to_dvec2();
+        [p.x, p.y]
+    }
+    fn difference(a: P, b: P) -> Vec2 {
+        a.difference(b)
+    }
+    fn shifted(point: P, delta: Vec2) -> P {
+        point.shifted(delta)
+    }
+    fn point_finite(point: P) -> bool {
+        point.finite()
+    }
+    fn snapshot(&self) -> Result<CharacterPeer2d<'_, P>> {
+        Ok(self.as_peer(self.peer_id().ok_or(PhysicsError::InvalidParameter)?))
+    }
+    fn validate_delta(&self, delta: Vec2) -> Result {
+        let v = self.relative_velocity() + delta;
+        finite(v.is_finite() && (v + self.state.carry()).is_finite())
+    }
+    fn apply_delta(&mut self, delta: Vec2) -> Result {
+        self.set_relative_velocity(self.relative_velocity() + delta)
+    }
 }
-push_controller!(CharacterVirtual2d, Vec2);
-#[cfg(feature = "f64-world")]
-push_controller!(super::CharacterVirtual2dF64, baryx_2d::DVec2);
 
 impl<P> CharacterPeerBatch2d<P> {
     /// Alternate projected passes over canonical ID order. Input order is preserved.
@@ -128,15 +112,13 @@ impl<P> CharacterPeerBatch2d<P> {
             let snapshot = p.controller.snapshot()?;
             let id = snapshot.id;
             let mass = snapshot.mass * p.resistance;
-            finite(mass.is_finite())?;
-            check(mass > 0. && (1. / mass).is_finite())?;
-            self.bodies.push(Body {
+            self.bodies.push(Body::new(
                 id,
                 index,
-                inv_mass: if p.locked { 0. } else { 1. / mass },
-                velocity: snapshot.linear_velocity,
-                delta: Vec2::ZERO,
-            });
+                mass,
+                p.locked,
+                snapshot.linear_velocity,
+            )?);
         }
         self.bodies.sort_unstable_by_key(|b| b.id);
         check(self.bodies.windows(2).all(|w| w[0].id != w[1].id))?;
@@ -201,31 +183,12 @@ impl<P> CharacterPeerBatch2d<P> {
                 self.impulses.push(pair);
             }
         }
-        let count = self.indices.len();
-        for pass in 0..8 {
-            for step in 0..count {
-                let k = if pass % 2 == 0 {
-                    step
-                } else {
-                    count - 1 - step
-                };
-                let (i, j) = self.indices[k];
-                let pair = &mut self.impulses[k];
-                let (left, right) = self.bodies.split_at_mut(j);
-                let (a, b) = (&mut left[i], &mut right[0]);
-                let next = normal_impulse(
-                    ((a.velocity + a.delta) - (b.velocity + b.delta)).flush_subnormal(),
-                    pair.normal,
-                    0.,
-                    [a.inv_mass, b.inv_mass],
-                    pair.impulse,
-                )?;
-                let impulse = (pair.normal * (next - pair.impulse)).flush_subnormal();
-                a.delta = (a.delta - impulse * a.inv_mass).flush_subnormal();
-                b.delta = (b.delta + impulse * b.inv_mass).flush_subnormal();
-                pair.impulse = next;
-            }
-        }
+        peer_sweep::solve(
+            &mut self.bodies,
+            &self.indices,
+            &mut self.impulses,
+            |pair| (pair.normal, &mut pair.impulse),
+        )?;
         for b in &self.bodies {
             peers[b.index].controller.validate_delta(b.delta)?;
         }
@@ -240,47 +203,32 @@ impl<P> CharacterPeerBatch2d<P> {
 
 #[test]
 fn sparse_peer_batch_culls_and_preserves_pair_order_2d() {
-    let run = |reverse: bool| {
-        let mut players: Vec<_> = (0..64)
-            .map(|id| {
-                let x = match id {
-                    0 => 1.,
-                    1 => 0.,
-                    2 => 0.5,
-                    _ => id as f32 * 5.,
-                };
-                let mut player = CharacterVirtual2d::new(
-                    crate::CharacterSettings2d::new(baryx_geom2d::Shape2d::Circle(
-                        baryx_geom2d::Circle2d::try_new(0.24).unwrap(),
-                    )),
-                    Vec2::X * x,
-                )
-                .unwrap()
-                .with_peer_id(id);
-                player.set_relative_velocity(Vec2::X * (0.5 - x)).unwrap();
-                player
-            })
-            .collect();
-        let mut peers: Vec<_> = players
-            .iter_mut()
-            .map(|controller| CharacterPushPeer2d {
-                controller,
-                resistance: 1.,
-                locked: false,
-            })
-            .collect();
-        if reverse {
-            peers.reverse();
-        }
-        let mut batch = CharacterPeerBatch2d::default();
-        let hits = batch.resolve(&mut peers).unwrap().to_vec();
-        assert_eq!(
-            hits.iter().map(|p| (p.a, p.b)).collect::<Vec<_>>(),
-            [(0, 2), (1, 2)]
-        );
-        assert!(hits.iter().all(|p| p.impulse > 0.));
-        assert_eq!(batch.narrow_pairs, 2);
-        hits
-    };
-    assert_eq!(run(false), run(true));
+    peer_sweep::assert_sparse_pairs(
+        |id, x| {
+            let mut player = CharacterVirtual2d::new(
+                crate::CharacterSettings2d::new(baryx_geom2d::Shape2d::Circle(
+                    baryx_geom2d::Circle2d::try_new(0.24).unwrap(),
+                )),
+                Vec2::X * x,
+            )
+            .unwrap()
+            .with_peer_id(id);
+            player.set_relative_velocity(Vec2::X * (0.5 - x)).unwrap();
+            player
+        },
+        |players| {
+            let mut peers: Vec<_> = players
+                .iter_mut()
+                .map(|controller| CharacterPushPeer2d {
+                    controller,
+                    resistance: 1.,
+                    locked: false,
+                })
+                .collect();
+            let mut batch = CharacterPeerBatch2d::default();
+            let hits = batch.resolve(&mut peers).unwrap().to_vec();
+            (hits, batch.narrow_pairs)
+        },
+        |p| (p.a, p.b, p.impulse),
+    );
 }

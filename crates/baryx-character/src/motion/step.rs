@@ -1,11 +1,10 @@
+use super::SceneVelocity;
 use super::contacts::{
     adjusted_contact_velocity, contact_priority, gather_contacts, point_velocity,
 };
 use super::dynamics::{apply_dynamic_knockback, prepare_pushes};
 use super::ground::{classify_ground, floor, on_slope, set_ground};
-use super::slide::{
-    blocking, constrained_overlap, move_shape, recovery_fraction, safe_fraction_refined,
-};
+use super::slide::{constrained_overlap, correct_position, move_shape, recovery_fraction};
 use super::stairs::{stair_preconditions, stairs_impl, steer_stair_forward};
 use super::{Carrier, DEPART_DEADBAND, Hit, REFERENCE_HZ, Rotation, Scene, Scratch, Travel};
 use crate::state::{
@@ -33,35 +32,33 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
     check((1e-8..=1e3).contains(&dt))?;
     scratch.crushed = false;
     scratch.impacts.clear();
+    if V::LINKS {
+        // A moving link can contribute a predictive and a blocking impact per pass.
+        scratch.impacts.reserve(2 * cfg.sweeps as usize);
+    }
     scratch.pushes.clear();
     scratch.ignored_contacts.clear();
     scratch.knocked_bodies.clear();
     active.clear();
 
+    let velocities = scene.vel_view();
     let previous_support = state.grounded_support();
     let mut inherited = if let Some(contact) = state.grounded_surface() {
-        let base_vel = scene
+        let base_vel = velocities
             .predicted_contact_velocity(contact, dt)?
             .unwrap_or(contact.velocity);
-        let adj = adjusted_contact_velocity(scene, listener, contact, base_vel, Some(dt))?;
+        let adj = adjusted_contact_velocity(&velocities, listener, contact, base_vel, Some(dt))?;
         if contact.peer.is_none()
             && let Some(motion) = scene.step_motion(contact.body, dt)?
         {
-            let chord = if adj.angular_adjusted
-                && let Some(origin) = adj.body_origin
-            {
-                S::step_motion_from_velocities(
-                    origin,
-                    adj.adjusted_linear,
-                    adj.adjusted_angular,
-                    dt,
-                )
-                .displacement(state.position, 1.)
+            let chord = if let Some((origin, linear, angular)) = adj.rotation_override {
+                S::step_motion_from_velocities(origin, linear, angular, dt)
+                    .displacement(state.position, 1.)
                     * (1. / dt)
             } else {
                 motion.displacement(state.position, 1.) * (1. / dt) + adj.delta_linear
             };
-            (chord + scene.conveyor_velocity(contact)).clean()
+            (chord + velocities.conveyor_velocity(contact)).clean()
         } else {
             adj.point_velocity
         }
@@ -130,30 +127,25 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         .filter(|c| c.peer.is_none())
         .map(|contact| contact.surface())
         .or(state.departed);
+    let mut adjusted_support = |contact| {
+        let base = velocities
+            .predicted_contact_velocity(contact, dt)?
+            .unwrap_or(V::ZERO);
+        adjusted_contact_velocity(&velocities, listener, contact, base, Some(dt))
+    };
     let mut virtual_support_carry: Option<(BodyId, V)> = None;
     let carrier = if let Some(surface) = surface
         && let Some(motion) = scene.step_motion(surface.body, dt)?
     {
         let phys_vel = (motion.displacement(state.position, 1.) * (1. / dt)).clean();
-        let shape_conv = support
-            .filter(|c| c.peer.is_none() && c.body == surface.body)
-            .map_or(V::ZERO, |c| scene.conveyor_velocity(c));
+        let riding = support.filter(|c| c.peer.is_none() && c.body == surface.body);
+        let shape_conv = riding.map_or(V::ZERO, |c| velocities.conveyor_velocity(c));
         let mut total_velocity = (phys_vel + shape_conv).clean();
         let mut follow_rotation = motion.rotation;
-        if let Some(contact) = support.filter(|c| c.peer.is_none() && c.body == surface.body) {
-            let base_vel = scene
-                .predicted_contact_velocity(contact, dt)?
-                .unwrap_or(V::ZERO);
-            let adj = adjusted_contact_velocity(scene, listener, contact, base_vel, Some(dt))?;
-            if adj.angular_adjusted
-                && let Some(origin) = adj.body_origin
-            {
-                let combined = S::step_motion_from_velocities(
-                    origin,
-                    adj.adjusted_linear,
-                    adj.adjusted_angular,
-                    dt,
-                );
+        if let Some(contact) = riding {
+            let adj = adjusted_support(contact)?;
+            if let Some((origin, linear, angular)) = adj.rotation_override {
+                let combined = S::step_motion_from_velocities(origin, linear, angular, dt);
                 let combined_vel = (combined.displacement(state.position, 1.) * (1. / dt)).clean();
                 total_velocity = (combined_vel + shape_conv).clean();
                 follow_rotation = combined.rotation;
@@ -170,21 +162,12 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         })
     } else {
         if let Some(contact) = support.filter(|c| c.peer.is_none()) {
-            let base_vel = scene
-                .predicted_contact_velocity(contact, dt)?
-                .unwrap_or(V::ZERO);
-            let adj = adjusted_contact_velocity(scene, listener, contact, base_vel, Some(dt))?;
-            if adj.angular_adjusted
-                && !V::angular_is_zero(adj.adjusted_angular)
-                && let Some(origin) = adj.body_origin
+            let adj = adjusted_support(contact)?;
+            if let Some((origin, linear, angular)) = adj.rotation_override
+                && !V::angular_is_zero(angular)
             {
-                let shape_conv = scene.conveyor_velocity(contact);
-                let combined = S::step_motion_from_velocities(
-                    origin,
-                    adj.adjusted_linear,
-                    adj.adjusted_angular,
-                    dt,
-                );
+                let shape_conv = velocities.conveyor_velocity(contact);
+                let combined = S::step_motion_from_velocities(origin, linear, angular, dt);
                 let chord =
                     (combined.displacement(state.position, 1.) * (1. / dt) + shape_conv).clean();
                 virtual_support_carry = Some((contact.body, chord));
@@ -385,10 +368,15 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
                         && blocks_heading(impact.hit)
                         && normal.dot(raised.difference(pre_stair)) < -cfg.tolerance * 0.5)
                 });
-                let base_vel = point_velocity(scene, hit.contact, Some(dt))?;
-                let vel =
-                    adjusted_contact_velocity(scene, listener, hit.contact, base_vel, Some(dt))?
-                        .point_velocity;
+                let base_vel = point_velocity(&velocities, hit.contact, Some(dt))?;
+                let vel = adjusted_contact_velocity(
+                    &velocities,
+                    listener,
+                    hit.contact,
+                    base_vel,
+                    Some(dt),
+                )?
+                .point_velocity;
                 hit.contact.velocity = carrier
                     .filter(|carry| {
                         hit.contact.peer.is_none() && carry.surface.body == hit.contact.body
@@ -500,35 +488,16 @@ fn recover<V: Vector, P: Position<V>, S: Scene<V, P>>(
         let length = min_f32(distance, budget);
         let delta = (correction * (length / distance)).clean();
         // Sweep-validate recovery displacement so deep depenetration never tunnels through a second thin wall (P1-2).
-        let rotation = scene.rotation();
-        let validated_delta = if let Some(blocker) = blocking(
+        let corrected = correct_position(
+            cfg,
+            position,
+            delta,
+            None,
             scene,
             listener,
             &scratch.ignored_contacts,
-            position,
-            rotation,
-            delta,
-            0.,
-            None,
-            None,
             |h| !constrained_overlap(h, &scratch.reduced, cfg.tolerance),
-        )? {
-            let safe = safe_fraction_refined(
-                cfg,
-                blocker,
-                delta,
-                position,
-                rotation,
-                None,
-                scene,
-                listener,
-                &scratch.ignored_contacts,
-            )?;
-            (delta * safe).clean()
-        } else {
-            delta
-        };
-        let corrected = position.shifted(validated_delta);
+        )?;
         let actual = corrected.difference(position).length();
         if actual == 0. {
             break;

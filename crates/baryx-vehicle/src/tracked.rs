@@ -1,13 +1,13 @@
 use crate::{
-    Result, VehicleController3d, VehicleDesc3d, WheelDesc3d, WheelState3d,
-    controller::{Drive, controller_api},
+    Result, VehicleDesc3d, WheelDesc3d, WheelState3d,
+    controller::{Controller, ControllerState},
     desc::{MAX_WHEELS, nonnegative, positive},
     drivetrain::Drivetrain,
     finite, require,
     state::{Controls, Frame},
 };
 use alloc::vec::Vec;
-use baryx_3d::{BodyId, BodyPose3d, CollisionFilter, PhysicsError, Vec3, World3dCore, WorldPos3};
+use baryx_3d::{BodyId, CollisionFilter, Vec3, World3dCore, WorldPos3};
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
     math::{abs_f32, max_f32},
@@ -293,24 +293,16 @@ pub struct TrackedVehicleTelemetry3d<P = Vec3> {
 
 /// Skid-steered vehicle with a shared spin and brake budget per track.
 /// Roadwheel indices run front to rear, first on the left and then on the right.
-pub struct TrackedVehicleController3d<P: WorldPos3 = Vec3> {
-    pub(crate) vehicle: VehicleController3d<P>,
-    pub(crate) desc: TrackedVehicleDesc3d,
-}
-controller_api!(
-    TrackedVehicleController3d,
-    TrackedVehicleDesc3d,
-    TrackedVehicleInput3d,
-    TrackedVehicleState3d,
-    Tracked
-);
+pub type TrackedVehicleController3d<P = Vec3> = Controller<P, TrackedVehicleDesc3d>;
+/// Durable checkpoint for this controller model.
+pub type TrackedVehicleState3d<P = Vec3> = ControllerState<P, TrackedVehicleDesc3d>;
 
 impl<P: WorldPos3 + 'static> TrackedVehicleController3d<P> {
     /// Reads both track banks including changes from rollback and origin shifts.
     pub fn telemetry(&self, world: &World3dCore<P>) -> Result<TrackedVehicleTelemetry3d<P>> {
         let _fp = DeterministicFpGuard::enter();
-        let frame = self.vehicle.live_frame(world)?;
-        let n = self.desc.roadwheels_per_side;
+        let frame = self.core.live_frame(world)?;
+        let n = self.descriptor().roadwheels_per_side;
         let bank = |start: usize| {
             let wheels = &frame.wheels[start..start + n];
             TrackTelemetry3d {

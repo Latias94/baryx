@@ -1,11 +1,12 @@
 use crate::{
-    Result, SoftBodyAsset3d, SoftBodyLod3d, finite,
+    Result, SoftBodyAsset3d, SoftBodyLod3d, SoftBodyRayHit3d, finite,
     hair::RenderStrandBinding3d,
     require,
     skinning::ClothProxySkinning3d,
     state::{Frame, count_bits, is_bit_set},
 };
-use baryx_3d::{BodyPose3d, DVec3, Quat, Vec3, WorldPos3};
+use baryx_3d::{Aabb3, BodyPose3d, DVec3, Quat, Vec3, WorldPos3};
+use baryx_foundation::math::{abs_f64, clamp_f64, flush_subnormal_f32, min_f64, sqrt_f64};
 
 /// All readback paths borrow the same simulation frame, including split topology.
 pub(crate) struct FrameView<'a, P> {
@@ -46,7 +47,7 @@ impl<P: WorldPos3> FrameView<'_, P> {
         self.local_frame_active
             .then_some(BodyPose3d::new(self.origin, self.ref_rot))
     }
-    pub(super) fn load_blended_local_x(&self, index: usize) -> Vec3 {
+    pub(crate) fn load_blended_local_x(&self, index: usize) -> Vec3 {
         let sim_x = self.x[index];
         let blend = self.lod_blend;
         if blend >= 1.0 {
@@ -60,10 +61,10 @@ impl<P: WorldPos3> FrameView<'_, P> {
         }
     }
 
-    pub(super) fn load_anim_target(&self, i: usize) -> Vec3 {
+    pub(crate) fn load_anim_target(&self, i: usize) -> Vec3 {
         self.anim_target_local(self.asset, i)
     }
-    pub(super) fn load_oriented_x(&self, index: usize) -> Vec3 {
+    pub(crate) fn load_oriented_x(&self, index: usize) -> Vec3 {
         let local = self.load_blended_local_x(index);
         if self.local_frame_active {
             self.ref_rot.rotate(local).flush_subnormal()
@@ -72,21 +73,21 @@ impl<P: WorldPos3> FrameView<'_, P> {
         }
     }
 
-    pub(super) fn load_face(&self, i: usize) -> [usize; 3] {
+    pub(crate) fn load_face(&self, i: usize) -> [usize; 3] {
         if self.split_dirty {
             self.dyn_faces[i].map(|v| v as usize)
         } else {
             self.asset.faces[i]
         }
     }
-    pub(super) fn load_edge(&self, i: usize) -> [usize; 2] {
+    pub(crate) fn load_edge(&self, i: usize) -> [usize; 2] {
         if self.split_dirty {
             self.dyn_edges[i].map(|v| v as usize)
         } else {
             self.asset.distances[i].vertices
         }
     }
-    pub(super) fn load_bend(&self, i: usize) -> [usize; 4] {
+    pub(crate) fn load_bend(&self, i: usize) -> [usize; 4] {
         if self.split_dirty {
             self.dyn_bends[i].map(|v| v as usize)
         } else {
@@ -108,40 +109,25 @@ impl<P: WorldPos3> FrameView<'_, P> {
         }
     }
 
-    pub fn read_positions(&self, out: &mut [P]) -> Result<usize> {
+    fn read_particles<T>(&self, out: &mut [T], value: impl Fn(usize) -> T) -> Result<usize> {
         let count = self.active_particles;
         require(out.len() >= count)?;
-        let origin = self.origin;
         for (i, dst) in out[..count].iter_mut().enumerate() {
-            let x = self.load_oriented_x(i);
-            *dst = origin.add_f32(x);
+            *dst = value(i);
         }
         Ok(count)
+    }
+
+    pub fn read_positions(&self, out: &mut [P]) -> Result<usize> {
+        self.read_particles(out, |i| self.particle_position(i))
     }
 
     pub fn read_local_positions(&self, out: &mut [Vec3]) -> Result<usize> {
-        let count = self.active_particles;
-        require(out.len() >= count)?;
-        for (i, dst) in out[..count].iter_mut().enumerate() {
-            *dst = self.load_blended_local_x(i);
-        }
-        Ok(count)
+        self.read_particles(out, |i| self.load_blended_local_x(i))
     }
 
     pub fn read_velocities(&self, out: &mut [Vec3]) -> Result<usize> {
-        let count = self.active_particles;
-        require(out.len() >= count)?;
-        let local_active = self.local_frame_active;
-        let q = self.ref_rot;
-        for (i, dst) in out[..count].iter_mut().enumerate() {
-            let v = self.velocity[i];
-            *dst = if local_active {
-                q.rotate(v).flush_subnormal()
-            } else {
-                v
-            };
-        }
-        Ok(count)
+        self.read_particles(out, |i| self.particle_velocity(i))
     }
 
     pub fn read_positions_relative_to(&self, origin: P, out: &mut [Vec3]) -> Result<usize> {
@@ -170,29 +156,12 @@ impl<P: WorldPos3> FrameView<'_, P> {
     fn relative(&self, origin: P, out: &mut [Vec3]) -> Result<usize> {
         let count = self.active_particles;
         require(out.len() >= count)?;
-        let frame_origin = self.origin;
-        let shift = frame_origin.to_dvec3() - origin.to_dvec3();
+        let shift = self.origin.to_dvec3() - origin.to_dvec3();
         finite(shift.is_finite())?;
-        for i in 0..count {
-            let x = self.load_oriented_x(i);
-            let rel = DVec3::new(
-                shift.x + f64::from(x.x),
-                shift.y + f64::from(x.y),
-                shift.z + f64::from(x.z),
-            )
-            .sub_to_f32(DVec3::ZERO);
-            finite(rel.is_finite())?;
-        }
-        for (i, dst) in out[..count].iter_mut().enumerate() {
-            let x = self.load_oriented_x(i);
-            *dst = DVec3::new(
-                shift.x + f64::from(x.x),
-                shift.y + f64::from(x.y),
-                shift.z + f64::from(x.z),
-            )
-            .sub_to_f32(DVec3::ZERO);
-        }
-        Ok(count)
+        let relative = |i| (shift + DVec3::from(self.load_oriented_x(i))).sub_to_f32(DVec3::ZERO);
+        // Preserve the caller's output on narrowing overflow.
+        finite((0..count).all(|i| relative(i).is_finite()))?;
+        self.read_particles(out, relative)
     }
 
     fn blended_rod(&self, i: usize, local: bool) -> Quat {
@@ -371,4 +340,163 @@ impl<P: WorldPos3> FrameView<'_, P> {
         }
         Some(min_det)
     }
+
+    pub fn world_aabb(&self, radii: &[f32], margin: f32) -> Aabb3 {
+        let origin = self.origin;
+        let count = self.active_particles;
+        let first_x = self.load_oriented_x(0);
+        let mut lo = first_x;
+        let mut hi = first_x;
+        for i in 0..count {
+            let x = self.load_oriented_x(i);
+            let r = if let Some(&rad) = radii.get(i) {
+                rad
+            } else {
+                self.dyn_radii[i]
+            };
+            let pad = Vec3::splat(r + margin);
+            lo = lo.min(x - pad);
+            hi = hi.max(x + pad);
+        }
+        origin.conservative_world_aabb(Aabb3::new(lo, hi))
+    }
+
+    /// Zero-allocation double-precision Moller-Trumbore raycast against surface triangles.
+    pub fn cast_ray(
+        &self,
+        faces: &[[usize; 3]],
+        ray_origin: P,
+        dir: Vec3,
+        max_t: f32,
+    ) -> Result<Option<SoftBodyRayHit3d<P>>> {
+        finite(ray_origin.to_dvec3().is_finite() && dir.is_finite() && max_t.is_finite())?;
+        require(dir != Vec3::ZERO && max_t >= 0.0)?;
+        if faces.is_empty() {
+            return Ok(None);
+        }
+        let count = self.active_particles;
+        if count == 0 {
+            return Ok(None);
+        }
+        let frame_origin = self.origin;
+        let o = ray_origin.to_dvec3() - frame_origin.to_dvec3();
+        let d = DVec3::from(dir);
+        let mut best_t = f64::from(max_t);
+
+        // Coarse local AABB slab reject before scanning triangles.
+        let mut lo = self.load_oriented_x(0);
+        let mut hi = lo;
+        for i in 1..count {
+            let p = self.load_oriented_x(i);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        if !ray_aabb_intersects(o, d, best_t, lo, hi) {
+            return Ok(None);
+        }
+
+        let mut best: Option<(f64, usize, [f32; 3], Vec3, bool)> = None;
+        for face_index in 0..faces.len() {
+            if self.is_face_torn(face_index) {
+                continue;
+            }
+            let [a, b, c] = self
+                .load_face(face_index)
+                .map(|i| DVec3::from(self.load_oriented_x(i)));
+            let e1 = b - a;
+            let e2 = c - a;
+            let pvec = d.cross(e2);
+            let det = e1.dot(pvec);
+            if abs_f64(det) < 1e-18 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let tvec = o - a;
+            let u = tvec.dot(pvec) * inv_det;
+            if !(-1e-9..=1.0 + 1e-9).contains(&u) {
+                continue;
+            }
+            let qvec = tvec.cross(e1);
+            let v = d.dot(qvec) * inv_det;
+            if v < -1e-9 || u + v > 1.0 + 1e-9 {
+                continue;
+            }
+            let t = e2.dot(qvec) * inv_det;
+            if t < 0.0 || t > best_t || !t.is_finite() {
+                continue;
+            }
+            if best.is_some_and(|(bt, bi, _, _, _)| t > bt || (t == bt && face_index >= bi)) {
+                continue;
+            }
+            let raw_n = e1.cross(e2);
+            let n_len = sqrt_f64(raw_n.dot(raw_n));
+            if n_len < 1e-18 {
+                continue;
+            }
+            let inv_n = 1.0 / n_len;
+            let back_face = det < 0.0;
+            let sign = if back_face { -1.0 } else { 1.0 };
+            let normal = Vec3::new(
+                (raw_n.x * inv_n * sign) as f32,
+                (raw_n.y * inv_n * sign) as f32,
+                (raw_n.z * inv_n * sign) as f32,
+            )
+            .flush_subnormal();
+            let bu = clamp_f64(u, 0.0, 1.0);
+            let bv = clamp_f64(v, 0.0, 1.0 - bu);
+            let bw = 1.0 - bu - bv;
+            best_t = t;
+            best = Some((
+                t,
+                face_index,
+                [bw as f32, bu as f32, bv as f32],
+                normal,
+                back_face,
+            ));
+        }
+
+        Ok(best.map(|(t, face_index, barycentric, normal, back_face)| {
+            let local_hit = DVec3::new(o.x + d.x * t, o.y + d.y * t, o.z + d.z * t);
+            let world_hit = P::from_dvec3(frame_origin.to_dvec3() + local_hit);
+            SoftBodyRayHit3d {
+                t: flush_subnormal_f32(t as f32),
+                point: world_hit,
+                normal,
+                face_index,
+                barycentric,
+                back_face,
+            }
+        }))
+    }
+}
+
+fn ray_aabb_intersects(o: DVec3, d: DVec3, max_t: f64, lo: Vec3, hi: Vec3) -> bool {
+    let mut tmin = 0.0_f64;
+    let mut tmax = max_t;
+    for (oc, dc, minc, maxc) in [
+        (o.x, d.x, f64::from(lo.x) - 1e-5, f64::from(hi.x) + 1e-5),
+        (o.y, d.y, f64::from(lo.y) - 1e-5, f64::from(hi.y) + 1e-5),
+        (o.z, d.z, f64::from(lo.z) - 1e-5, f64::from(hi.z) + 1e-5),
+    ] {
+        if dc == 0.0 {
+            if oc < minc || oc > maxc {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dc;
+            let (t0, t1) = if inv >= 0.0 {
+                ((minc - oc) * inv, (maxc - oc) * inv)
+            } else {
+                ((maxc - oc) * inv, (minc - oc) * inv)
+            };
+            if t0 > tmin {
+                tmin = t0;
+            }
+            tmax = min_f64(tmax, t1);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
 }

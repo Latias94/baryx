@@ -2152,7 +2152,7 @@ fn audit_fix7_abs_tcs_esc_nan_steer_passthrough_and_auto_reverse_tcs() {
 }
 
 #[test]
-fn audit_fix8_road_train_merges_exclusions_and_preflights_capacity_atomically() {
+fn road_train_merges_long_exclusion_lists_and_rejects_invalid_hitches_atomically() {
     let mut w = world();
     large_floor(&mut w, Vec3::ZERO);
 
@@ -2205,9 +2205,8 @@ fn audit_fix8_road_train_merges_exclusions_and_preflights_capacity_atomically() 
         );
     }
 
-    // Capacity preflight: if a controller already excludes 4 other bodies, coupling must fail
-    // with CapacityExceeded BEFORE creating an orphan hitch joint in the world.
-    let dummies: [BodyId; 4] = std::array::from_fn(|k| {
+    // The next hitch must preserve a long filter on the rear trailer.
+    let dummies: [BodyId; 12] = std::array::from_fn(|k| {
         box_body(
             &mut w,
             BodyDesc3d::static_at(Vec3::new(20.0 + k as f32 * 2.0, 5.0, 0.0)),
@@ -2218,16 +2217,24 @@ fn audit_fix8_road_train_merges_exclusions_and_preflights_capacity_atomically() 
     let mut extra = spawn_unit(&mut w, 123, -10.2, 1.5);
     trailer2.set_excluded_bodies(&mut w, &dummies).unwrap();
     let before = digest(&w);
-    let err = couple_trailer_controllers(
-        &mut w,
-        &mut trailer2,
-        &mut extra,
-        TrailerHitchDesc3d::new(Vec3::new(0.0, 0.0, -1.7), Vec3::new(0.0, 0.0, 1.7)),
+    let hitch = TrailerHitchDesc3d::new(Vec3::new(0.0, 0.0, -1.7), Vec3::new(0.0, 0.0, 1.7));
+    let invalid = TrailerHitchDesc3d {
+        max_yaw_angle: -1.,
+        ..hitch
+    };
+    assert_eq!(
+        couple_trailer_controllers(&mut w, &mut trailer2, &mut extra, invalid),
+        Err(PhysicsError::InvalidParameter)
     );
-    assert_eq!(err, Err(PhysicsError::CapacityExceeded));
     assert_eq!(
         digest(&w),
         before,
         "failed couple_trailer_controllers leaked a hitch joint into the world"
     );
+    couple_trailer_controllers(&mut w, &mut trailer2, &mut extra, hitch).unwrap();
+    let coupled = trailer2.capture_state(&w).unwrap();
+    let mut expected = dummies.to_vec();
+    expected.push(extra.chassis());
+    trailer2.set_excluded_bodies(&mut w, &expected).unwrap();
+    assert_eq!(coupled, trailer2.capture_state(&w).unwrap());
 }

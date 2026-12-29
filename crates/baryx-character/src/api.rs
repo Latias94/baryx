@@ -161,7 +161,7 @@ macro_rules! character_settings {
                 digest.wide(filter.exclude_shape.unwrap_or(ShapeId::NULL).raw());
             }
 
-            fn split_tuning(&self) -> Result<(StaticConfig, DynamicTuning<$vec>)> {
+            pub(crate) fn split_tuning(&self) -> Result<(StaticConfig, DynamicTuning<$vec>)> {
                 finite(self.mass.is_finite())?;
                 check(self.mass > 0. && self.filter.body_types & !7 == 0)?;
                 if self.enable_inner_body.is_some_and(|body| !live_body(body))
@@ -225,7 +225,22 @@ macro_rules! character_settings {
 }
 
 macro_rules! controller_accessors {
-    ($point:ty, $vec:ty, $shape:ty, $rotation:ty, $contact:ty, $zero_up:expr) => {
+    ($point:ty, $vec:ty, $shape:ty, $rotation:ty, $contact:ty, $zero_up:expr,
+        $(#[$as_peer:meta])* $peer:ident) => {
+        $(#[$as_peer])*
+        pub fn as_peer(&self, id: u64) -> $peer<'_, P> {
+            let offset = self.rotation.rotate(self.state.params.shape_offset);
+            $peer {
+                id,
+                shape: self.shape(),
+                position: self.state.position.shifted(offset),
+                rotation: self.rotation,
+                linear_velocity: self.linear_velocity(),
+                padding: self.static_cfg.padding,
+                mass: self.mass(),
+            }
+        }
+
         /// Assigns a stable peer identifier for character-vs-character self-exclusion.
         pub fn with_peer_id(mut self, id: u64) -> Self {
             if self.state.peer_id != Some(id) {
@@ -636,6 +651,288 @@ macro_rules! controller_accessors {
         /// Whether the last committed motion tick encountered an unresolved pinch.
         pub fn is_crushed(&self) -> bool {
             self.state.crushed
+        }
+    };
+    // The forwarding arms retain each dimension's documentation. Neither depends on precision.
+    (@update $vector:ty, $view:ty, $peer:ident, $commands:ident, $validate:ident,
+        $settings:ident, $velocity:ident, $input:ty, $output:ty;
+        $(#[$instant:meta])* update_ground_velocity;
+        $(#[$predicted:meta])* update_ground_velocity_for_step;
+        $(#[$animation:meta])* update_with_root_motion;
+        $(#[$sync_inner_body:meta])* sync_inner_body;
+        $(#[$refresh_contacts:meta])* refresh_contacts;
+        $(#[$refresh_contacts_with:meta])* refresh_contacts_with;
+        $(#[$update:meta])* update;
+        $(#[$extended_update:meta])* extended_update;
+        $(#[$walk_stairs:meta])* walk_stairs;
+        $(#[$stick_to_floor:meta])* stick_to_floor;
+    ) => {
+        $(#[$instant])*
+        pub fn update_ground_velocity(&mut self, query: &$view) -> Result {
+            $velocity { query, peers: &[] }.refresh(&mut self.state, &mut self.active_contacts, None)
+        }
+
+        $(#[$predicted])*
+        pub fn update_ground_velocity_for_step(&mut self, query: &$view, dt: f32) -> Result {
+            finite(dt.is_finite())?;
+            check((1e-8..=1e3).contains(&dt))?;
+            $velocity { query, peers: &[] }.refresh(&mut self.state, &mut self.active_contacts, Some(dt))
+        }
+
+        $(#[$animation])*
+        pub fn update_with_root_motion(
+            &mut self,
+            dt: f32,
+            gravity: $vector,
+            input: $input,
+            query: &$view,
+            commands: &mut $commands<P>,
+        ) -> Result<$output> {
+            self.update_with_root_motion_with(
+                dt, gravity, input, query, &[], &mut DefaultContactListener, commands,
+            )
+        }
+
+        $(#[$sync_inner_body])*
+        pub fn sync_inner_body(
+            &mut self,
+            query: &$view,
+            commands: &mut $commands<P>,
+        ) -> Result {
+            self.validate_proxy(query)?;
+            let proxy = self.prepare_proxy_sync(query, self.state.profile)?;
+            self.emit_proxy_sync(proxy, commands, false);
+            Ok(())
+        }
+
+        $(#[$refresh_contacts])*
+        pub fn refresh_contacts(&mut self, query: &$view) -> Result {
+            self.refresh_contacts_with(query, &[], &mut DefaultContactListener)
+        }
+
+        $(#[$refresh_contacts_with])*
+        pub fn refresh_contacts_with(
+            &mut self,
+            query: &$view,
+            peers: &[$peer<'_, P>],
+            listener: &mut impl CharacterContactListener<$vector, P>,
+        ) -> Result {
+            self.validate_proxy(query)?;
+            $validate(peers)?;
+            self.current_motion(query, peers)?.refresh(listener)
+        }
+
+        $(#[$update])*
+        pub fn update(
+            &mut self,
+            dt: f32,
+            gravity: $vector,
+            query: &$view,
+            commands: &mut $commands<P>,
+        ) -> Result {
+            self.extended_update(dt, gravity, UpdateSettings::UNASSISTED, query, commands)
+        }
+
+        /// Runs recovery, sliding and pushing with optional peer characters and a contact listener.
+        #[allow(clippy::too_many_arguments)]
+        pub fn update_with(
+            &mut self,
+            dt: f32,
+            gravity: $vector,
+            query: &$view,
+            peers: &[$peer<'_, P>],
+            listener: &mut impl CharacterContactListener<$vector, P>,
+            commands: &mut $commands<P>,
+        ) -> Result {
+            self.extended_update_with(
+                dt,
+                gravity,
+                UpdateSettings::UNASSISTED,
+                query,
+                peers,
+                listener,
+                commands,
+            )
+        }
+
+        $(#[$extended_update])*
+        pub fn extended_update(
+            &mut self,
+            dt: f32,
+            gravity: $vector,
+            settings: $settings,
+            query: &$view,
+            commands: &mut $commands<P>,
+        ) -> Result {
+            self.extended_update_with(
+                dt,
+                gravity,
+                settings,
+                query,
+                &[],
+                &mut DefaultContactListener,
+                commands,
+            )
+        }
+
+        $(#[$walk_stairs])*
+        pub fn walk_stairs(&mut self, displacement: $vector, query: &$view) -> Result<bool> {
+            self.walk_stairs_with(displacement, query, &[], &mut DefaultContactListener)
+        }
+
+        /// Applies the same peer filtering and contact listener as an extended update.
+        pub fn walk_stairs_with(
+            &mut self,
+            displacement: $vector,
+            query: &$view,
+            peers: &[$peer<'_, P>],
+            listener: &mut impl CharacterContactListener<$vector, P>,
+        ) -> Result<bool> {
+            self.validate_proxy(query)?;
+            $validate(peers)?;
+            self.current_motion(query, peers)?
+                .stairs(displacement, listener)
+        }
+
+        $(#[$stick_to_floor])*
+        pub fn stick_to_floor(&mut self, query: &$view) -> Result<bool> {
+            self.stick_to_floor_with(query, &[], &mut DefaultContactListener)
+        }
+
+        /// Applies the same peer filtering and contact listener as an extended update.
+        pub fn stick_to_floor_with(
+            &mut self,
+            query: &$view,
+            peers: &[$peer<'_, P>],
+            listener: &mut impl CharacterContactListener<$vector, P>,
+        ) -> Result<bool> {
+            self.validate_proxy(query)?;
+            $validate(peers)?;
+            self.current_motion(query, peers)?.snap(listener)
+        }
+    };
+
+    (@actions $vector:ty, $view:ty, $peer:ident, $commands:ident, $validate:ident,
+        $ledge:ident, $surface:ident, $swimming:ty;
+        $(#[$sample:meta])* sample_swimming_state;
+        $(#[$buoyancy:meta])* apply_buoyancy;
+        $(#[$set_shape:meta])* set_shape;
+        $(#[$set_shape_with_tolerance:meta])* set_shape_with_tolerance;
+        $(#[$try_switch_shape_with_offset:meta])* try_switch_shape_with_offset;
+        $(#[$probe_ledge:meta])* probe_ledge;
+    ) => {
+        $(#[$sample])*
+        pub fn sample_swimming_state(
+            &self, surface: &$surface<P>, settings: SwimmingSettings,
+        ) -> Result<$swimming> {
+            Ok(self.immersion(surface, settings)?.swimming)
+        }
+
+        $(#[$buoyancy])*
+        pub fn apply_buoyancy(
+            &mut self, dt: f32, gravity: $vector, surface: &$surface<P>, settings: SwimmingSettings,
+        ) -> Result<$swimming> {
+            finite(dt.is_finite() && gravity.is_finite())?;
+            check((1e-8..=1e3).contains(&dt))?;
+            self.immersion(surface, settings)?.apply(&mut self.state, dt, gravity)
+        }
+
+        $(#[$set_shape])*
+        pub fn set_shape(&mut self, id: CharacterShapeId, query: &$view) -> Result<bool> {
+            self.set_shape_with_tolerance(id, self.static_cfg.tolerance, None, query)
+        }
+
+        $(#[$set_shape_with_tolerance])*
+        pub fn set_shape_with_tolerance(
+            &mut self,
+            id: CharacterShapeId,
+            max_penetration_depth: f32,
+            dt: Option<f32>,
+            query: &$view,
+        ) -> Result<bool> {
+            self.set_shape_with_listener(
+                id,
+                max_penetration_depth,
+                dt,
+                query,
+                &[],
+                &mut DefaultContactListener,
+            )
+        }
+
+        /// Applies the same peer filtering and contact listener as an extended update.
+        pub fn set_shape_with_listener(
+            &mut self,
+            id: CharacterShapeId,
+            max_penetration_depth: f32,
+            dt: Option<f32>,
+            query: &$view,
+            peers: &[$peer<'_, P>],
+            listener: &mut impl CharacterContactListener<$vector, P>,
+        ) -> Result<bool> {
+            self.validate_proxy(query)?;
+            $validate(peers)?;
+            if let Some(dt) = dt {
+                finite(dt.is_finite())?;
+                check((1e-8..=1e3).contains(&dt))?;
+            }
+            let Some(state) = self.current_motion(query, peers)?.stage_shape(
+                id,
+                max_penetration_depth,
+                dt,
+                listener,
+            )?
+            else {
+                return Ok(false);
+            };
+            self.scratch.commit_contacts(&mut self.active_contacts);
+            self.state = state;
+            Ok(true)
+        }
+
+        /// Queues the new proxy shape on success. With a time step, any change in
+        /// foot height uses a kinematic target. Otherwise it uses an immediate pose.
+        pub fn set_shape_with_commands(
+            &mut self,
+            id: CharacterShapeId,
+            max_penetration_depth: f32,
+            dt: Option<f32>,
+            query: &$view,
+            commands: &mut $commands<P>,
+        ) -> Result<bool> {
+            self.validate_proxy(query)?;
+            let proxy = self.prepare_proxy_sync(query, id)?;
+            let swapped = self.set_shape_with_tolerance(id, max_penetration_depth, dt, query)?;
+            if swapped {
+                self.emit_proxy_sync(proxy, commands, dt.is_some());
+            }
+            Ok(swapped)
+        }
+
+        $(#[$try_switch_shape_with_offset])*
+        pub fn try_switch_shape_with_offset(
+            &mut self,
+            id: CharacterShapeId,
+            max_offset: f32,
+            max_penetration_depth: f32,
+            query: &$view,
+        ) -> Result<Option<$vector>> {
+            finite(max_offset.is_finite() && max_penetration_depth.is_finite())?;
+            check(max_offset >= 0.0 && max_penetration_depth >= 0.0)?;
+            self.validate_proxy(query)?;
+            self.current_motion(query, &[])?
+                .switch(id, max_offset, max_penetration_depth)
+        }
+
+        $(#[$probe_ledge])*
+        pub fn probe_ledge(
+            &mut self,
+            forward: $vector,
+            settings: LedgeProbeSettings,
+            query: &$view,
+        ) -> Result<Option<$ledge<P>>> {
+            self.validate_proxy(query)?;
+            self.current_motion(query, &[])?.ledge(forward, settings)
         }
     };
 }

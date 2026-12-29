@@ -28,116 +28,92 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Callbacks may query this controller through the same immutable borrow.
     pub fn debug_draw_relative_to(&self, origin: P, sink: &mut dyn DebugDraw3d) {
         let asset = self.asset();
-        let active_n = self.view().active_particles;
-        let active_edges = self.view().active_edges;
-        self.view().debug_batches(
-            origin,
-            asset.faces.len(),
-            |r, i| (!r.face_torn(i)).then(|| r.face(i).map(|v| r.x(v))),
-            |[a, b, c]| sink.triangle(a, b, c, SURFACE),
-        );
-        self.view().debug_batches(
-            origin,
-            active_edges,
-            |r, i| (i < r.active_edges && !r.edge_disabled(i)).then(|| r.edge(i).map(|v| r.x(v))),
-            |[a, b]| sink.line(a, b, EDGE_STRUCTURAL),
-        );
-        self.view().debug_batches(
-            origin,
-            asset.bends.len(),
-            |r, i| {
-                (!r.bend_torn(i)).then(|| {
-                    let [_, _, a, b] = r.bend(i);
-                    (r.x(a), r.x(b))
-                })
-            },
-            |(a, b)| sink.line(a, b, EDGE_BEND),
-        );
-
-        self.view().debug_batches(
-            origin,
-            asset.rods.len(),
-            |r, i| Some(asset.rods[i].vertices.map(|v| r.x(v))),
-            |[a, b]| sink.line(a, b, EDGE_STRUCTURAL),
-        );
-
+        use crate::state::{Pin, is_bit_set};
+        let view = self.view();
+        let shift = view.origin.to_dvec3() - origin.to_dvec3();
+        let relative =
+            |v: Vec3| (shift + baryx_3d::DVec3::from(v)).sub_to_f32(baryx_3d::DVec3::ZERO);
+        let point = |i| relative(view.load_oriented_x(i));
+        let orient = |v| {
+            if view.local_frame_active {
+                view.ref_rot.rotate(v)
+            } else {
+                v
+            }
+        };
+        for i in 0..asset.faces.len() {
+            if !view.is_face_torn(i) {
+                let [a, b, c] = view.load_face(i).map(point);
+                sink.triangle(a, b, c, SURFACE);
+            }
+        }
+        for i in 0..view.active_edges {
+            if !view.is_edge_torn(i) {
+                let [a, b] = view.load_edge(i).map(point);
+                sink.line(a, b, EDGE_STRUCTURAL);
+            }
+        }
+        for i in 0..asset.bends.len() {
+            if !is_bit_set(&view.torn_bends, i) {
+                let [_, _, a, b] = view.load_bend(i);
+                sink.line(point(a), point(b), EDGE_BEND);
+            }
+        }
+        for rod in &asset.rods {
+            let [a, b] = rod.vertices.map(point);
+            sink.line(a, b, EDGE_STRUCTURAL);
+        }
         const TET_EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
-        self.view().debug_batches(
-            origin,
-            asset.neo_hookean_tets.len() * TET_EDGES.len(),
-            |r, edge| {
-                let t = &asset.neo_hookean_tets[edge / TET_EDGES.len()];
-                let (i, j) = TET_EDGES[edge % TET_EDGES.len()];
-                Some((r.x(t.vertices[i]), r.x(t.vertices[j])))
-            },
-            |(a, b)| sink.line(a, b, EDGE_TET),
-        );
-        self.view().debug_batches(
-            origin,
-            asset.volumes.len() * TET_EDGES.len(),
-            |r, edge| {
-                let t = &asset.volumes[edge / TET_EDGES.len()];
-                let (i, j) = TET_EDGES[edge % TET_EDGES.len()];
-                let (u, v) = (t.vertices[i], t.vertices[j]);
+        for tet in &asset.neo_hookean_tets {
+            for (i, j) in TET_EDGES {
+                sink.line(point(tet.vertices[i]), point(tet.vertices[j]), EDGE_TET);
+            }
+        }
+        for tet in &asset.volumes {
+            for (i, j) in TET_EDGES {
+                let (u, v) = (tet.vertices[i], tet.vertices[j]);
                 let torn = asset.vert_edges.row(u).iter().any(|&id| {
-                    r.edge_disabled(id as usize)
+                    view.is_edge_torn(id as usize)
                         && asset.distances[id as usize].vertices.contains(&v)
                 });
-                (!torn).then(|| (r.x(u), r.x(v)))
-            },
-            |(a, b)| sink.line(a, b, EDGE_TET),
-        );
-
-        self.view().debug_batches(
-            origin,
-            active_n,
-            |r, i| {
-                if i >= r.active_particles {
-                    return None;
+                if !torn {
+                    sink.line(point(u), point(v), EDGE_TET);
                 }
-                let tag = r.pin_tag(i);
-                Some((r.x(i), tag, (tag == 1).then(|| r.pin_anchor(i)), r.sleeping))
-            },
-            |(p, tag, anchor, sleeping)| {
-                let color = match tag {
-                    1 => PARTICLE_PIN_FIXED,
-                    2 => PARTICLE_PIN_BODY,
-                    _ => {
-                        sink.point(
-                            p,
-                            3.0,
-                            if sleeping {
-                                PARTICLE_SLEEPING
-                            } else {
-                                PARTICLE_FREE
-                            },
-                        );
-                        return;
-                    }
-                };
-                sink.point(p, 5.0, color);
-                for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
-                    sink.line(p - axis * 0.05, p + axis * 0.05, color);
+            }
+        }
+        for i in 0..view.active_particles {
+            let p = point(i);
+            let (color, anchor) = match view.pins[i] {
+                Pin::Fixed(x) => (PARTICLE_PIN_FIXED, Some(relative(orient(x)))),
+                Pin::Body(..) => (PARTICLE_PIN_BODY, None),
+                Pin::Free => {
+                    sink.point(
+                        p,
+                        3.,
+                        if view.sleeping {
+                            PARTICLE_SLEEPING
+                        } else {
+                            PARTICLE_FREE
+                        },
+                    );
+                    continue;
                 }
-                if let Some(anchor) = anchor
-                    && (anchor - p).length_squared() > 1e-10
-                {
-                    sink.line(anchor, p, color);
-                }
-            },
-        );
-
-        self.view().debug_batches(
-            origin,
-            asset.skinned.len(),
-            |r, k| {
-                r.skinned_initialized.then(|| {
-                    let sk = &asset.skinned[k];
-                    (k, r.x(sk.vertex), r.skinned_target(k), r.skinned_normal(k))
-                })
-            },
-            |(k, p, target, normal)| {
-                let sk = &asset.skinned[k];
+            };
+            sink.point(p, 5.0, color);
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                sink.line(p - axis * 0.05, p + axis * 0.05, color);
+            }
+            if let Some(anchor) = anchor
+                && (anchor - p).length_squared() > 1e-10
+            {
+                sink.line(anchor, p, color);
+            }
+        }
+        if view.skinned_initialized {
+            for (k, sk) in asset.skinned.iter().enumerate() {
+                let p = point(sk.vertex);
+                let target = relative(orient(view.skinned_curr[k]));
+                let normal = orient(view.skinned_normals[k]);
                 sink.point(target, 4.0, SKINNED_TARGET);
                 sink.line(target, p, SKINNED_TETHER);
                 if sk.backstop_radius > 0.0
@@ -148,7 +124,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                     sink.line(target, surface, SKINNED_BACKSTOP);
                     sink.point(surface, 3.5, SKINNED_BACKSTOP);
                 }
-            },
-        );
+            }
+        }
     }
 }

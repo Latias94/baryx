@@ -35,29 +35,6 @@ pub struct CharacterMotionResult3d {
 }
 
 impl<P: WorldPos3> CharacterVirtual3d<P> {
-    /// Sweeps animation and wish motion together. A dry solve from the same initial
-    /// state isolates the animation contribution when a wall clips platform carry
-    /// or wish motion. Only the combined solve publishes pushes. A blocked stance
-    /// request leaves the current shape in place.
-    pub fn update_with_root_motion(
-        &mut self,
-        dt: f32,
-        gravity: Vec3,
-        input: CharacterMotionInput3d,
-        query: &QueryView3d<'_, P>,
-        commands: &mut CommandBuffer3d<P>,
-    ) -> Result<CharacterMotionResult3d> {
-        self.update_with_root_motion_with(
-            dt,
-            gravity,
-            input,
-            query,
-            &[],
-            &mut DefaultContactListener,
-            commands,
-        )
-    }
-
     /// Include virtual peers and listener filtering in stance, rotation and both
     /// translation solves. Listener callbacks may run during the dry solve too.
     #[allow(clippy::too_many_arguments)]
@@ -71,115 +48,66 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         listener: &mut impl CharacterContactListener<Vec3, P>,
         commands: &mut CommandBuffer3d<P>,
     ) -> Result<CharacterMotionResult3d> {
-        finite(
-            dt.is_finite()
-                && gravity.is_finite()
-                && input.wish_velocity.is_finite()
-                && input.root_delta.p.is_finite(),
-        )?;
-        check((1e-8..=1e3).contains(&dt))?;
-        let delta = validate_rotation(input.root_delta.q)?;
-        let combined = (input.wish_velocity + input.root_delta.p * (1. / dt)).flush_subnormal();
-        finite(
-            (combined * dt).length_squared().is_finite()
-                && (input.wish_velocity * dt).length_squared().is_finite()
-                && (gravity * dt).is_finite(),
+        let (root, delta) = crate::motion::RootMotion::new(
+            dt,
+            gravity,
+            input.wish_velocity,
+            input.root_delta.p,
+            input.root_delta.q,
+            validate_rotation,
         )?;
         self.validate_proxy(query)?;
         validate_peers_3d(peers)?;
-        let before = (self.state, self.rotation);
-        self.query_scratch
-            .saved_contacts
-            .entries
-            .clone_from(&self.active_contacts.entries);
-        let result = (|| {
-            if let Some(id) = input.stance
-                && id != self.shape_id()
-            {
-                self.set_shape_with_listener(
-                    id,
-                    self.static_cfg.tolerance,
-                    Some(dt),
-                    query,
-                    peers,
-                    listener,
-                )?;
-            }
-            let mut initial = self.state;
-            let q = self.rotation;
-            let mut applied = Transform3::IDENTITY;
-            if delta != Quat::IDENTITY {
-                let cfg = initial.tuning(self.static_cfg);
-                let shape = &self.profiles[initial.profile.0 as usize].shape;
-                let mut scene = self.query_scratch.bind(
-                    query,
-                    shape,
-                    q,
-                    cfg.shape_offset,
-                    self.filter.exclude_bodies(&self.excluded_bodies),
-                    self.back_face_mode,
-                    cfg.enhanced_internal_edge_removal,
-                    peers,
-                    self.state.peer_id,
-                );
-                let axis = Vec3::new(delta.x, delta.y, delta.z);
-                let angular =
-                    q.rotate(axis.normalize_or_zero()) * (2. * atan2(axis.length(), delta.w));
-                let fraction =
-                    scene.rotation_fraction(initial.position, angular, None, listener)?;
-                applied.q = Quat::IDENTITY.slerp(delta, fraction);
-            }
-            let mut solve = |velocity, rotation| {
-                initial.velocity = velocity;
-                self.solve_motion(
-                    (initial, rotation),
+        let mut initial = self.state;
+        if let Some(id) = input.stance.filter(|id| *id != initial.profile) {
+            let depth = self.static_cfg.tolerance;
+            initial = self
+                .current_motion(query, peers)?
+                .stage_shape(id, depth, Some(dt), listener)?
+                .unwrap_or(initial);
+        }
+        let q = self.rotation;
+        let mut applied = Transform3::IDENTITY;
+        if delta != Quat::IDENTITY {
+            let mut motion = self.motion(query, peers, initial.profile, q)?;
+            let axis = Vec3::new(delta.x, delta.y, delta.z);
+            let angular = q.rotate(axis.normalize_or_zero()) * (2. * atan2(axis.length(), delta.w));
+            let fraction =
+                motion
+                    .scene
+                    .rotation_fraction(initial.position, angular, None, listener)?;
+            applied.q = Quat::IDENTITY.slerp(delta, fraction);
+        }
+        let (solved, translation, residual_translation) =
+            root.solve(initial, |state, combined| {
+                let rotation = if combined && applied.q != Quat::IDENTITY {
+                    validate_rotation(q * applied.q)?
+                } else {
+                    q
+                };
+                self.motion(query, peers, state.profile, rotation)?.solve(
+                    state,
                     dt,
                     gravity,
                     UpdateSettings::default(),
-                    query,
-                    peers,
                     listener,
                 )
-            };
-            let baseline = if input.root_delta.p != Vec3::ZERO {
-                Some(solve(input.wish_velocity, q)?.0.position)
-            } else {
-                None
-            };
-            let (state, rotation) = solve(
-                combined,
-                if applied.q == Quat::IDENTITY {
-                    q
-                } else {
-                    validate_rotation(q * applied.q)?
-                },
-            )?;
-            if let Some(start) = baseline {
-                applied.p = state.position.difference(start).flush_subnormal();
-            }
-            let residual = Transform3 {
-                p: (input.root_delta.p - applied.p).flush_subnormal(),
-                q: validate_rotation(applied.q.inv_mul(delta))?,
-            };
-            finite(applied.p.is_finite() && residual.p.is_finite())?;
-            self.commit_motion(state, rotation, query, commands)?;
-            if self.state.crushed {
-                listener.on_crushed();
-            }
-            Ok(CharacterMotionResult3d {
-                applied_delta: applied,
-                residual_delta: residual,
-                ground_material: self.ground_material(),
-                flags: input.flags,
-            })
-        })();
-        if result.is_err() {
-            (self.state, self.rotation) = before;
-            core::mem::swap(
-                &mut self.active_contacts,
-                &mut self.query_scratch.saved_contacts,
-            );
+            })?;
+        applied.p = translation;
+        let residual = Transform3 {
+            p: residual_translation,
+            q: validate_rotation(applied.q.inv_mul(delta))?,
+        };
+        finite(applied.p.is_finite() && residual.p.is_finite())?;
+        self.commit_motion(solved, query, commands)?;
+        if self.state.crushed {
+            listener.on_crushed();
         }
-        result
+        Ok(CharacterMotionResult3d {
+            applied_delta: applied,
+            residual_delta: residual,
+            ground_material: self.ground_material(),
+            flags: input.flags,
+        })
     }
 }

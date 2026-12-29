@@ -51,8 +51,6 @@ pub enum WindZone3d {
 }
 
 impl WindZone3d {
-    pub(crate) const WORDS_PER_ENTRY: usize = 10;
-
     /// Validates all fields and normalizes directional axes.
     pub(crate) fn validated(self) -> Result<Self> {
         match self {
@@ -300,106 +298,6 @@ impl WindZone3d {
                 v.flush_subnormal()
             }
         }
-    }
-
-    pub(crate) fn encode(&self, mut emit: impl FnMut(u32)) {
-        match *self {
-            Self::Directional { velocity } => {
-                emit(0);
-                for v in [velocity.x, velocity.y, velocity.z, 0.0, 0.0, 0.0, 0.0, 0.0] {
-                    emit(flush_subnormal_f32(v).to_bits());
-                }
-                emit(0);
-            }
-            Self::Radial {
-                center,
-                strength,
-                falloff,
-            } => {
-                emit(1);
-                for v in [
-                    center.x, center.y, center.z, strength, falloff, 0.0, 0.0, 0.0,
-                ] {
-                    emit(flush_subnormal_f32(v).to_bits());
-                }
-                emit(0);
-            }
-            Self::Vortex {
-                center,
-                axis,
-                tangential_speed,
-                inward_pull,
-                radius,
-            } => {
-                emit(2);
-                for v in [
-                    center.x,
-                    center.y,
-                    center.z,
-                    axis.x,
-                    axis.y,
-                    axis.z,
-                    tangential_speed,
-                    inward_pull,
-                ] {
-                    emit(flush_subnormal_f32(v).to_bits());
-                }
-                emit(flush_subnormal_f32(radius).to_bits());
-            }
-            Self::Turbulence {
-                strength,
-                frequency,
-                speed,
-                seed,
-            } => {
-                emit(3);
-                for v in [strength, frequency, speed, 0.0, 0.0, 0.0, 0.0, 0.0] {
-                    emit(flush_subnormal_f32(v).to_bits());
-                }
-                emit(seed);
-            }
-        }
-    }
-
-    pub(crate) fn decode(next: &mut impl FnMut() -> u32) -> Result<Self> {
-        let tag = next();
-        let f = [
-            f32::from_bits(next()),
-            f32::from_bits(next()),
-            f32::from_bits(next()),
-            f32::from_bits(next()),
-            f32::from_bits(next()),
-            f32::from_bits(next()),
-            f32::from_bits(next()),
-            f32::from_bits(next()),
-        ];
-        let extra = next();
-        let raw = match tag {
-            0 => Self::Directional {
-                velocity: Vec3::new(f[0], f[1], f[2]),
-            },
-            1 => Self::Radial {
-                center: Vec3::new(f[0], f[1], f[2]),
-                strength: f[3],
-                falloff: f[4],
-            },
-            2 => Self::Vortex {
-                center: Vec3::new(f[0], f[1], f[2]),
-                axis: Vec3::new(f[3], f[4], f[5]),
-                tangential_speed: f[6],
-                inward_pull: f[7],
-                radius: f32::from_bits(extra),
-            },
-            3 => Self::Turbulence {
-                strength: f[0],
-                frequency: f[1],
-                speed: f[2],
-                seed: extra,
-            },
-            _ => return Err(baryx_3d::PhysicsError::InvalidParameter),
-        };
-        raw.validate_decoded()?;
-        Ok(raw)
     }
 }
 

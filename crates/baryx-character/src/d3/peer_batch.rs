@@ -1,6 +1,6 @@
 use super::CharacterVirtual3d;
 use crate::{
-    motion::impulse::normal_impulse,
+    peer_sweep::{self, Body, PeerSweep},
     state::{Position, Result, check, finite},
 };
 use alloc::vec::Vec;
@@ -36,22 +36,14 @@ pub struct CharacterPairImpulse3d<P = Vec3> {
     pub impulse: f32,
 }
 
-struct Body {
-    id: u64,
-    index: usize,
-    inv_mass: f32,
-    velocity: Vec3,
-    delta: Vec3,
-}
-
 /// Reusable contact and velocity storage. Resolve before individual sliding
 /// updates, while the incoming velocities still contain the closing speed.
 #[derive(Default)]
 pub struct CharacterPeerBatch3d<P = Vec3> {
     #[cfg(test)]
     narrow_pairs: usize,
-    sweep: crate::peer_sweep::PeerSweep<3>,
-    bodies: Vec<Body>,
+    sweep: PeerSweep<3>,
+    bodies: Vec<Body<Vec3>>,
     indices: Vec<(usize, usize)>,
     impulses: Vec<CharacterPairImpulse3d<P>>,
 }
@@ -75,15 +67,13 @@ impl<P: WorldPos3> CharacterPeerBatch3d<P> {
                 .peer_id()
                 .ok_or(baryx_3d::PhysicsError::InvalidParameter)?;
             let mass = p.controller.mass() * p.resistance;
-            finite(mass.is_finite())?;
-            check(mass > 0. && (1. / mass).is_finite())?;
-            self.bodies.push(Body {
+            self.bodies.push(Body::new(
                 id,
                 index,
-                inv_mass: if p.locked { 0. } else { 1. / mass },
-                velocity: p.controller.linear_velocity(),
-                delta: Vec3::ZERO,
-            });
+                mass,
+                p.locked,
+                p.controller.linear_velocity(),
+            )?);
         }
         self.bodies.sort_unstable_by_key(|b| b.id);
         check(self.bodies.windows(2).all(|w| w[0].id != w[1].id))?;
@@ -160,31 +150,12 @@ impl<P: WorldPos3> CharacterPeerBatch3d<P> {
                 self.impulses.push(pair);
             }
         }
-        let count = self.indices.len();
-        for pass in 0..8 {
-            for step in 0..count {
-                let k = if pass % 2 == 0 {
-                    step
-                } else {
-                    count - 1 - step
-                };
-                let (i, j) = self.indices[k];
-                let pair = &mut self.impulses[k];
-                let (left, right) = self.bodies.split_at_mut(j);
-                let (a, b) = (&mut left[i], &mut right[0]);
-                let next = normal_impulse(
-                    ((a.velocity + a.delta) - (b.velocity + b.delta)).flush_subnormal(),
-                    pair.normal,
-                    0.,
-                    [a.inv_mass, b.inv_mass],
-                    pair.impulse,
-                )?;
-                let impulse = (pair.normal * (next - pair.impulse)).flush_subnormal();
-                a.delta = (a.delta - impulse * a.inv_mass).flush_subnormal();
-                b.delta = (b.delta + impulse * b.inv_mass).flush_subnormal();
-                pair.impulse = next;
-            }
-        }
+        peer_sweep::solve(
+            &mut self.bodies,
+            &self.indices,
+            &mut self.impulses,
+            |pair| (pair.normal, &mut pair.impulse),
+        )?;
         for b in &self.bodies {
             let p = &peers[b.index].controller;
             let v = p.relative_velocity() + b.delta;
@@ -202,47 +173,32 @@ impl<P: WorldPos3> CharacterPeerBatch3d<P> {
 
 #[test]
 fn sparse_peer_batch_culls_and_preserves_pair_order_3d() {
-    let run = |reverse: bool| {
-        let mut players: Vec<_> = (0..64)
-            .map(|id| {
-                let x = match id {
-                    0 => 1.,
-                    1 => 0.,
-                    2 => 0.5,
-                    _ => id as f32 * 5.,
-                };
-                let mut player = CharacterVirtual3d::new(
-                    crate::CharacterSettings3d::new(baryx_3d::Shape3d::Sphere(
-                        baryx_3d::Sphere3d::try_new(0.24).unwrap(),
-                    )),
-                    Vec3::X * x,
-                )
-                .unwrap()
-                .with_peer_id(id);
-                player.set_relative_velocity(Vec3::X * (0.5 - x)).unwrap();
-                player
-            })
-            .collect();
-        let mut peers: Vec<_> = players
-            .iter_mut()
-            .map(|controller| CharacterPushPeer3d {
-                controller,
-                resistance: 1.,
-                locked: false,
-            })
-            .collect();
-        if reverse {
-            peers.reverse();
-        }
-        let mut batch = CharacterPeerBatch3d::default();
-        let hits = batch.resolve(&mut peers).unwrap().to_vec();
-        assert_eq!(
-            hits.iter().map(|p| (p.a, p.b)).collect::<Vec<_>>(),
-            [(0, 2), (1, 2)]
-        );
-        assert!(hits.iter().all(|p| p.impulse > 0.));
-        assert_eq!(batch.narrow_pairs, 2);
-        hits
-    };
-    assert_eq!(run(false), run(true));
+    peer_sweep::assert_sparse_pairs(
+        |id, x| {
+            let mut player = CharacterVirtual3d::new(
+                crate::CharacterSettings3d::new(baryx_3d::Shape3d::Sphere(
+                    baryx_3d::Sphere3d::try_new(0.24).unwrap(),
+                )),
+                Vec3::X * x,
+            )
+            .unwrap()
+            .with_peer_id(id);
+            player.set_relative_velocity(Vec3::X * (0.5 - x)).unwrap();
+            player
+        },
+        |players| {
+            let mut peers: Vec<_> = players
+                .iter_mut()
+                .map(|controller| CharacterPushPeer3d {
+                    controller,
+                    resistance: 1.,
+                    locked: false,
+                })
+                .collect();
+            let mut batch = CharacterPeerBatch3d::default();
+            let hits = batch.resolve(&mut peers).unwrap().to_vec();
+            (hits, batch.narrow_pairs)
+        },
+        |p| (p.a, p.b, p.impulse),
+    );
 }

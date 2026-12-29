@@ -1,5 +1,5 @@
 use super::contacts::{evaluate_contact, sort_hits_canonical};
-use super::slide::{blocking, record_impact, safe_fraction_refined};
+use super::slide::{blocking, correct_position, record_impact};
 use super::{DEPART_DEADBAND, Hit, Impact, PENETRATION_PUSH_RATE, Push, Scene, Scratch};
 use crate::state::{
     CharacterContact, CharacterContactListener, GroundState, Position, Result, Runtime, Tuning,
@@ -11,6 +11,7 @@ use baryx_foundation::{
     math::{max_f32, min_f32, min_f64},
 };
 
+#[derive(Clone, Copy)]
 pub(super) struct KnockbackCandidate<V> {
     pub(super) unit_normal: V,
     pub(super) inv_m_body: f32,
@@ -315,6 +316,17 @@ pub(super) fn apply_dynamic_knockback<V: Vector, P: Position<V>, S: Scene<V, P>>
     let mut total_sep = V::ZERO;
     let mut any_knocked = false;
 
+    let mut apply_recoil = |cand: KnockbackCandidate<V>| {
+        let target_along = min_f32(
+            current_world_vel.dot(cand.unit_normal) + cand.recoil_speed,
+            kb.max_knockback_speed,
+        );
+        let delta = max_f32(target_along - next_world_vel.dot(cand.unit_normal), 0.0);
+        if delta > 0.0 && delta.is_finite() {
+            next_world_vel = (next_world_vel + cand.unit_normal * delta).clean();
+            any_knocked = true;
+        }
+    };
     // Pass 1: Touching / penetrating dynamic bodies already gathered in `scratch.reduced`.
     for i in 0..scratch.reduced.len() {
         let hit = scratch.reduced[i];
@@ -327,15 +339,7 @@ pub(super) fn apply_dynamic_knockback<V: Vector, P: Position<V>, S: Scene<V, P>>
         else {
             continue;
         };
-        let target_along = min_f32(
-            current_world_vel.dot(cand.unit_normal) + cand.recoil_speed,
-            kb.max_knockback_speed,
-        );
-        let delta = max_f32(target_along - next_world_vel.dot(cand.unit_normal), 0.0);
-        if delta > 0.0 && delta.is_finite() {
-            next_world_vel = (next_world_vel + cand.unit_normal * delta).clean();
-            any_knocked = true;
-        }
+        apply_recoil(cand);
         let pen = max_f32(-contact.separation + cfg.padding, 0.0);
         if pen > cfg.tolerance {
             let existing_sep = total_sep.dot(cand.unit_normal);
@@ -373,7 +377,7 @@ pub(super) fn apply_dynamic_knockback<V: Vector, P: Position<V>, S: Scene<V, P>>
         {
             continue;
         }
-        let Some(evaluated) = evaluate_contact(scene, listener, raw, Some(dt))? else {
+        let Some(evaluated) = evaluate_contact(&scene.vel_view(), listener, raw, Some(dt))? else {
             continue;
         };
         if !evaluated.contact.can_push_character {
@@ -414,15 +418,7 @@ pub(super) fn apply_dynamic_knockback<V: Vector, P: Position<V>, S: Scene<V, P>>
         ) else {
             continue;
         };
-        let target_along = min_f32(
-            current_world_vel.dot(cand.unit_normal) + cand.recoil_speed,
-            kb.max_knockback_speed,
-        );
-        let delta = max_f32(target_along - next_world_vel.dot(cand.unit_normal), 0.0);
-        if delta > 0.0 && delta.is_finite() {
-            next_world_vel = (next_world_vel + cand.unit_normal * delta).clean();
-            any_knocked = true;
-        }
+        apply_recoil(cand);
         scratch.knocked_bodies.push(body);
         record_impact(&mut scratch.impacts, sweep_hit, current_world_vel);
     }
@@ -442,34 +438,16 @@ pub(super) fn apply_dynamic_knockback<V: Vector, P: Position<V>, S: Scene<V, P>>
         } else {
             total_sep
         };
-        let safe_delta = if let Some(blocker) = blocking(
+        state.position = correct_position(
+            cfg,
+            state.position,
+            clamped_sep,
+            Some(dt),
             scene,
             listener,
             &scratch.ignored_contacts,
-            state.position,
-            rotation,
-            clamped_sep,
-            0.0,
-            None,
-            Some(dt),
             |_| true,
-        )? {
-            let safe = safe_fraction_refined(
-                cfg,
-                blocker,
-                clamped_sep,
-                state.position,
-                rotation,
-                Some(dt),
-                scene,
-                listener,
-                &scratch.ignored_contacts,
-            )?;
-            (clamped_sep * safe).clean()
-        } else {
-            clamped_sep
-        };
-        state.position = state.position.shifted(safe_delta);
+        )?;
     }
 
     if !any_knocked && total_dv == V::ZERO {

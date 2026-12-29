@@ -95,8 +95,15 @@ The world assigns each instance a local handle. Use the same world for all state
 and edits. After a world origin shift, call `shift_origin(&mut world, delta)` once on
 each vehicle controller to rebase cached wheel poses and witnesses.
 
+Use `set_excluded_bodies` to replace the wheel probe filter's additional body list.
+The controller drops duplicates and the chassis, and rejects null handles. The filter
+matches full handles, so reusing a body slot does not exclude its next generation.
+Snapshots share the sorted list until it is replaced.
+
 Register `VehicleCodec3d` once per registry. Its `VEH3` version 1 payload includes the
-descriptor, surface table, controls, drivetrain, wheel history and contact witnesses. Send the raw
+descriptor, surface table, controls, drivetrain, exclusions, wheel history and contact witnesses.
+The exclusion list starts with a little-endian `u32` count followed by that many sorted
+`(index, generation)` pairs of little-endian `u32` values. Send the raw
 ordinal from `controller.constraint_id().raw()` alongside the application's vehicle
 identity. Resolve it again after import and supply the local tire and hook callbacks.
 The motorcycle and tracked controllers have the same `rebind` API.

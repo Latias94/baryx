@@ -1,83 +1,13 @@
-use super::contacts::gather_contacts;
-use super::ground::classify_ground;
 use super::slide::blocking;
-use super::{CastStatus, DEPART_DEADBAND, Hit, Rotation, Scene, Scratch};
+use super::{CastStatus, Hit, Rotation, Scene, Scratch};
 use crate::state::{
-    ActiveContacts, CharacterContactListener, GroundState, LedgeHit, LedgeProbeSettings, Position,
-    Result, Runtime, Tuning, Vector, check, finite,
+    LedgeHit, LedgeProbeSettings, Position, Result, Runtime, Tuning, Vector, finite,
 };
 use baryx_foundation::math::{abs_f32, max_f32, min_f32, sqrt_f32};
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
-    cfg: Tuning<V>,
-    mut candidate: Runtime<V, P>,
-    active: Option<&mut ActiveContacts<V, P>>,
-    max_penetration_depth: f32,
-    dt: Option<f32>,
-    scene: &mut S,
-    listener: &mut impl CharacterContactListener<V, P>,
-    scratch: &mut Scratch<V, P>,
-) -> Result<Option<Runtime<V, P>>> {
-    finite(max_penetration_depth.is_finite())?;
-    check(max_penetration_depth >= 0.)?;
-    scratch.ignored_contacts.clear();
-    scratch.stage_contacts(|temp_active, scratch| {
-        temp_active.clear();
-        let exceeded = gather_contacts(
-            cfg,
-            candidate.position,
-            0.,
-            None,
-            None,
-            dt,
-            scene,
-            listener,
-            scratch,
-            temp_active,
-        )?;
-        if scratch.reduced.iter().any(|hit| {
-            !hit.contact.is_sensor
-                && hit.contact.can_push_character
-                && hit.contact.separation < -max_penetration_depth
-        }) {
-            return Ok(None);
-        }
-        let old_ground = candidate
-            .support_contact()
-            .filter(|_| candidate.ground == GroundState::OnGround);
-        let velocity = candidate.velocity + candidate.carry();
-        let was_grounded = old_ground.is_some();
-        candidate.detach();
-        let initial_jumping = candidate.velocity.dot(cfg.up) > DEPART_DEADBAND;
-        classify_ground(
-            cfg,
-            &mut candidate,
-            velocity,
-            was_grounded,
-            initial_jumping,
-            scene,
-            scratch,
-            None,
-            temp_active,
-        );
-        candidate.max_hits_exceeded = exceeded;
-        if old_ground.is_none_or(|old| {
-            candidate
-                .support_contact()
-                .is_none_or(|new| old.body != new.body)
-        }) || candidate.ground != GroundState::OnGround
-        {
-            candidate.velocity = (velocity - candidate.carry()).clean();
-        }
-        finite(candidate.velocity.finite() && (candidate.velocity + candidate.carry()).finite())?;
-        temp_active.canonicalize();
-        // A caller composing a larger transaction can leave the contacts staged.
-        if let Some(active) = active {
-            core::mem::swap(active, temp_active);
-        }
-
-        Ok(Some(candidate))
+pub(super) fn too_deep<V, P>(hits: &[Hit<V, P>], depth: f32) -> bool {
+    hits.iter().any(|hit| {
+        !hit.contact.is_sensor && hit.contact.can_push_character && hit.contact.separation < -depth
     })
 }
 
@@ -206,6 +136,25 @@ pub(crate) fn generate_clearance_offsets<V: Vector, P: Copy>(
     len
 }
 
+fn probe_cast<V: Vector, P: Position<V>, S: Scene<V, P>>(
+    scene: &mut S,
+    start: P,
+    delta: V,
+) -> Result<Option<Hit<V, P>>> {
+    blocking(
+        scene,
+        &mut crate::state::DefaultContactListener,
+        &[],
+        start,
+        scene.rotation(),
+        delta,
+        0.,
+        None,
+        None,
+        |_| true,
+    )
+}
+
 fn sweep_reached<V: Vector, P: Copy>(cfg: Tuning<V>, dist: f32, hit: Option<Hit<V, P>>) -> bool {
     let Some(h) = hit else {
         return true;
@@ -230,20 +179,7 @@ pub(crate) fn can_reach_offset<V: Vector, P: Position<V>, S: Scene<V, P>>(
     if dist <= cfg.tolerance * 1.0e-3 {
         return Ok(true);
     }
-    let mut listener = crate::state::DefaultContactListener;
-    let rotation = scene.rotation();
-    let hit = blocking(
-        scene,
-        &mut listener,
-        &[],
-        start,
-        rotation,
-        offset,
-        0.0,
-        None,
-        None,
-        |_| true,
-    )?;
+    let hit = probe_cast(scene, start, offset)?;
     Ok(sweep_reached(cfg, dist, hit))
 }
 
@@ -317,23 +253,9 @@ pub(crate) fn probe_ledge<V: Vector, P: Position<V>, S: Scene<V, P>>(
     }
     let up = cfg.up;
     let start = state.position;
-    let rotation = scene.rotation();
-    let mut listener = crate::state::DefaultContactListener;
 
     // 1. Forward wall sweep.
-    let Some(wall_hit) = blocking(
-        scene,
-        &mut listener,
-        &[],
-        start,
-        rotation,
-        dir * settings.forward_reach,
-        0.0,
-        None,
-        None,
-        |_| true,
-    )?
-    else {
+    let Some(wall_hit) = probe_cast(scene, start, dir * settings.forward_reach)? else {
         return Ok(None);
     };
     if !wall_hit.confirmed() || !cfg.steep(wall_hit.contact.surface_normal) {
@@ -507,73 +429,22 @@ pub(crate) fn probe_ledge<V: Vector, P: Position<V>, S: Scene<V, P>>(
     let stand_position = start.shifted(stand_horiz + up * stand_lift);
 
     // 4. Overhead ceiling sweep + horizontal mantle sweep + settle + standing shape fit test.
-    let mut clearance_ok = true;
-    if clearance_ok {
-        let lift_delta = up * sweep_lift;
-        let up_blocked = blocking(
-            scene,
-            &mut listener,
-            &[],
-            start,
-            rotation,
-            lift_delta,
-            0.0,
-            None,
-            None,
-            |_| true,
-        )?;
-        if !sweep_reached(cfg, sweep_lift, up_blocked) {
-            clearance_ok = false;
-        }
-    }
-    if clearance_ok {
-        let lifted = start.shifted(up * sweep_lift);
-        let horiz_dist = stand_horiz.length();
-        let horiz_blocked = blocking(
-            scene,
-            &mut listener,
-            &[],
-            lifted,
-            rotation,
-            stand_horiz,
-            0.0,
-            None,
-            None,
-            |_| true,
-        )?;
-        if !sweep_reached(cfg, horiz_dist, horiz_blocked) {
-            clearance_ok = false;
-        }
-    }
+    let lift = up * sweep_lift;
+    let mut clearance_ok = sweep_reached(cfg, sweep_lift, probe_cast(scene, start, lift)?)
+        && sweep_reached(
+            cfg,
+            stand_horiz.length(),
+            probe_cast(scene, start.shifted(lift), stand_horiz)?,
+        );
     if clearance_ok && sweep_lift > stand_lift + cfg.tolerance {
-        let drop_dist = sweep_lift - stand_lift;
-        let above_stand = start.shifted(stand_horiz + up * sweep_lift);
-        let drop_blocked = blocking(
-            scene,
-            &mut listener,
-            &[],
-            above_stand,
-            rotation,
-            -up * drop_dist,
-            0.0,
-            None,
-            None,
-            |_| true,
-        )?;
-        if !sweep_reached(cfg, drop_dist, drop_blocked) {
-            clearance_ok = false;
-        }
+        let drop = sweep_lift - stand_lift;
+        let above = start.shifted(stand_horiz + lift);
+        clearance_ok = sweep_reached(cfg, drop, probe_cast(scene, above, -up * drop)?);
     }
     if clearance_ok {
         scratch.hits.clear();
         scene.contacts(stand_position, cfg.tolerance, None, &mut scratch.hits)?;
-        if scratch.hits.iter().any(|h| {
-            !h.contact.is_sensor
-                && h.contact.can_push_character
-                && h.contact.separation < -settings.max_penetration_depth
-        }) {
-            clearance_ok = false;
-        }
+        clearance_ok = !too_deep(&scratch.hits, settings.max_penetration_depth);
     }
 
     if !clearance_ok && settings.require_clearance {

@@ -1,19 +1,20 @@
+//! Canonical v1 snapshots. The version and reserved flags frame the payload,
+//! while the configuration fingerprint and state fields form the simulation digest.
 mod codec;
-mod debug_reader;
-mod view;
-use crate::{
-    Result, SoftBodyAsset3d, finite, require,
-    state::{Frame, Pin, is_bit_set},
-};
-use alloc::vec::Vec;
-use baryx_3d::{DVec3, Quat, Vec3, WorldPos3};
-use baryx_foundation::{hash::CanonicalHasher, math::flush_subnormal_f32};
-use codec::max_wire_words;
-pub(crate) use view::FrameView;
-const HEADER_WORDS: usize = 18;
-const PARTICLE_STRIDE: usize = 12;
-const SKINNED_STRIDE: usize = 9;
+#[cfg(test)]
+mod tests;
 
+use crate::{Result, SoftBodyAsset3d, finite, require, state::Frame};
+use alloc::vec::Vec;
+use baryx_3d::{DVec3, PhysicsError, WorldPos3};
+use baryx_foundation::{
+    binary::{BinaryReader, BinaryWriter},
+    hash::CanonicalHasher,
+};
+
+// Fixed-width v1 records, including the shape/zone discriminator and padding.
+const COLLIDER_BYTES: usize = 80;
+const WIND_ZONE_BYTES: usize = 40;
 const FLAG_SLEEPING: u32 = 1 << 0;
 const FLAG_SKINNED_INIT: u32 = 1 << 1;
 const FLAG_SKINNED_HAS_PREV: u32 = 1 << 2;
@@ -41,11 +42,6 @@ const ALL_SECTIONS: u32 = SEC_TEARS
     | SEC_FRAME_META
     | SEC_MANUAL_PINS;
 
-const LOCAL_SPACE_WORDS: usize = 33;
-const LOD_WORDS: usize = 4;
-const FRAME_META_WORDS: usize = 7; // initial_rot(4) + recenter_offset(3)
-const SPARE_PARTICLE_STRIDE: usize = 15; // tag, body.idx, body.gen, x(3), vel(3), anchor(3), inv_mass, radius, parent
-
 impl<P: WorldPos3> Frame<P> {
     pub(crate) fn rebase(&mut self, delta: DVec3) -> Result {
         finite(delta.is_finite())?;
@@ -64,45 +60,84 @@ impl<P: WorldPos3> Frame<P> {
         }
         f.validate()
     }
+
     pub(crate) fn capture(&self, asset: &SoftBodyAsset3d, config: &[u8; 32], out: &mut Vec<u8>) {
-        // Include the optional manual-pin mask and its trailing presence byte.
-        out.reserve(33 + 4 * (max_wire_words(asset, self) + asset.particle_count().div_ceil(32)));
-        out.extend_from_slice(config);
-        self.encode_canonical(asset, self.section_mask(asset), &mut [0; 9], |w| {
-            out.extend_from_slice(&w.to_le_bytes())
-        });
-    }
-    pub(crate) fn hash(&self, asset: &SoftBodyAsset3d, config: &[u8; 32], h: &mut CanonicalHasher) {
-        for w in config.as_chunks::<4>().0 {
-            h.push_u32(u32::from_le_bytes(*w));
+        // Warm the buffer for a change of topology or newly active sections.
+        // Respect an existing caller-provided buffer even when it is smaller
+        // than the theoretical maximum but fits the current frame.
+        if out.capacity() == 0 {
+            let split = if self.split_capacity > 0 {
+                8 + 60 * self.split_capacity
+                    + 4 * self.base_particles
+                    + 12 * self.dyn_faces.len()
+                    + 8 * self.dyn_edges.len()
+                    + 8 * self.extra_edge_capacity
+                    + 4 * self.dyn_extra_torn_edges.len()
+                    + 16 * self.dyn_bends.len()
+                    + 4 * self.split_edge_marks.len()
+            } else {
+                0
+            };
+            let masks = self.manual_pins.len()
+                + self.torn_edges.len()
+                + self.torn_faces.len()
+                + self.torn_bends.len();
+            // Header, local frame, LOD, section counts, flags and frame metadata.
+            const FIXED_BYTES: usize = 36 + 72 + 4 + 132 + 16 + 4 + 8 + 8 + 4 + 28;
+            let max_bytes = FIXED_BYTES
+                + (48 + 24) * self.base_particles
+                + 36 * self.skinned_curr.len()
+                + 4 * masks
+                + 28 * self.rod_rotations.len()
+                + COLLIDER_BYTES * self.max_local_colliders
+                + WIND_ZONE_BYTES * self.max_wind_zones
+                + 4 * (self.plastic_edge_rest.len() + self.plastic_bend_rest.len())
+                + split;
+            if out.try_reserve(max_bytes).is_err() {
+                return;
+            }
         }
-        self.encode_canonical(asset, self.section_mask(asset), &mut [0; 9], |w| {
-            h.push_u32(w)
-        });
+        let start = out.len();
+        let mut w = BinaryWriter::new(out);
+        let result = (|| {
+            w.u16(1)?;
+            w.u16(0)?;
+            w.bytes(config)?;
+            self.encode(asset, &mut w)
+        })();
+        // The participant API is infallible. Never append a partial record.
+        if result.is_err() {
+            out.truncate(start);
+        }
     }
+
+    pub(crate) fn hash(&self, asset: &SoftBodyAsset3d, config: &[u8; 32], h: &mut CanonicalHasher) {
+        for bytes in config.as_chunks::<4>().0 {
+            h.push_u32(u32::from_le_bytes(*bytes));
+        }
+        // Hashing a validated frame has no fallible output operations.
+        let _ = self.encode(asset, h);
+    }
+
     pub(crate) fn decode_checked(
         &mut self,
         asset: &SoftBodyAsset3d,
         config: &[u8; 32],
         bytes: &[u8],
     ) -> Result {
-        if bytes.len() < 32 || !(bytes.len() - 32).is_multiple_of(4) {
-            return Err(baryx_3d::PhysicsError::InvalidParameter);
-        }
-        require(bytes.starts_with(config))?;
-        let word_count = (bytes.len() - 32) / 4;
-        require(word_count > 0 && word_count <= max_wire_words(asset, self))?;
+        self.decode_v1(asset, config, bytes).map_err(|e| match e {
+            PhysicsError::BinaryMalformed => PhysicsError::InvalidParameter,
+            other => other,
+        })
+    }
 
-        let mut words = bytes[32..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes);
-
-        self.decode_canonical(asset, word_count, words.clone())?;
+    fn decode_v1(&mut self, asset: &SoftBodyAsset3d, config: &[u8; 32], bytes: &[u8]) -> Result {
+        let mut r = BinaryReader::new(bytes);
+        require((r.u16()?, r.u16()?) == (1, 0) && r.bytes(config.len())? == config)?;
+        let mut canonical = BinaryReader::new(&bytes[r.position()..]);
+        self.decode(asset, &mut r)?;
+        require(r.remaining() == 0)?;
         self.validate()?;
-
         if !self.split_dirty {
             // When vertex-split has not rewritten faces/bends, tear dependencies remain exact;
             // unconditionally rebuild from torn_edges to reject forged torn faces/bends even when
@@ -122,21 +157,9 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        // Reject noncanonical tags, unused payload bits, forged masks, and narrowing overflow.
-        let mask = self.section_mask(asset);
-        let mut dummy_offsets = [0u32; 9];
-        let mut valid = true;
-        self.encode_canonical(asset, mask, &mut dummy_offsets, |w| {
-            valid &= words.next() == Some(w);
-        });
-        require(valid && words.next().is_none())?;
-        Ok(())
+        // Compare the unique encoding directly against the input, including
+        // inactive fields, narrowing, optional sections and rebuilt tear masks.
+        self.encode(asset, &mut canonical)?;
+        require(canonical.remaining() == 0)
     }
-}
-fn xyz(p: Vec3) -> [u32; 3] {
-    [p.x, p.y, p.z].map(|v| flush_subnormal_f32(v).to_bits())
-}
-
-fn xyzw(q: Quat) -> [u32; 4] {
-    [q.x, q.y, q.z, q.w].map(|v| flush_subnormal_f32(v).to_bits())
 }

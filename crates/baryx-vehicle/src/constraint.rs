@@ -26,7 +26,7 @@ pub(crate) const MAX_VEHICLE_ROWS: usize = MAX_WHEELS * STRIDE + BODY_ROWS;
 const _: () = assert!(MAX_VEHICLE_ROWS <= MAX_USER_CONSTRAINT_ROWS_3D);
 
 #[derive(Clone)]
-pub(crate) struct Binding {
+pub struct Binding {
     pub block_order: u32,
     pub config: [u8; 32],
     pub kind: Kind,
@@ -36,7 +36,7 @@ pub(crate) struct Binding {
     pub lean_stiffness: f32,
 }
 #[derive(Clone)]
-pub(crate) enum Kind {
+pub enum Kind {
     Car,
     Motorcycle(Arc<crate::MotorcycleDesc3d>),
     Tracked(Arc<crate::TrackedVehicleDesc3d>),
@@ -77,7 +77,11 @@ impl Binding {
         ))
     }
 
-    pub fn block<P: WorldPos3>(&self, frame: Frame<P>, drive: Drivetrain) -> VehicleConstraint<P> {
+    pub(crate) fn block<P: WorldPos3>(
+        &self,
+        frame: Frame<P>,
+        drive: Drivetrain,
+    ) -> VehicleConstraint<P> {
         VehicleConstraint {
             binding: self.clone(),
             // Specialized controllers can restore an inline checkpoint into

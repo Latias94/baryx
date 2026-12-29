@@ -1,4 +1,8 @@
 //! Conservative padded bounds in world precision, indexed by canonical peer rank.
+use crate::{
+    motion::impulse::normal_impulse,
+    state::{Result, Vector, check, finite},
+};
 use alloc::vec::Vec;
 
 struct Entry<const D: usize> {
@@ -46,4 +50,97 @@ impl<const D: usize> PeerSweep<D> {
         self.pairs.sort_unstable();
         &self.pairs
     }
+}
+
+pub(crate) struct Body<V> {
+    pub id: u64,
+    pub index: usize,
+    inv_mass: f32,
+    velocity: V,
+    pub delta: V,
+}
+
+impl<V: Vector> Body<V> {
+    pub fn new(id: u64, index: usize, mass: f32, locked: bool, velocity: V) -> Result<Self> {
+        finite(mass.is_finite())?;
+        check(mass > 0. && (1. / mass).is_finite())?;
+        Ok(Self {
+            id,
+            index,
+            inv_mass: if locked { 0. } else { 1. / mass },
+            velocity,
+            delta: V::ZERO,
+        })
+    }
+}
+
+/// Alternate projected passes in canonical ID order. Keep the dimension-specific
+/// impulse records in place so the result needs no conversion or extra buffer.
+pub(crate) fn solve<V: Vector, I>(
+    bodies: &mut [Body<V>],
+    indices: &[(usize, usize)],
+    impulses: &mut [I],
+    parts: impl Fn(&mut I) -> (V, &mut f32),
+) -> Result {
+    let count = indices.len();
+    for pass in 0..8 {
+        for step in 0..count {
+            let k = if pass % 2 == 0 {
+                step
+            } else {
+                count - 1 - step
+            };
+            let (i, j) = indices[k];
+            let (normal, accumulated) = parts(&mut impulses[k]);
+            let (left, right) = bodies.split_at_mut(j);
+            let (a, b) = (&mut left[i], &mut right[0]);
+            let next = normal_impulse(
+                ((a.velocity + a.delta) - (b.velocity + b.delta)).clean(),
+                normal,
+                0.,
+                [a.inv_mass, b.inv_mass],
+                *accumulated,
+            )?;
+            let impulse = (normal * (next - *accumulated)).clean();
+            a.delta = (a.delta - impulse * a.inv_mass).clean();
+            b.delta = (b.delta + impulse * b.inv_mass).clean();
+            *accumulated = next;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn assert_sparse_pairs<C, I: PartialEq + core::fmt::Debug>(
+    player: impl Fn(u64, f32) -> C,
+    resolve: impl Fn(&mut [C]) -> (Vec<I>, usize),
+    pair: impl Fn(&I) -> (u64, u64, f32),
+) {
+    let run = |reverse: bool| {
+        let mut players: Vec<_> = (0..64)
+            .map(|id| {
+                let x = match id {
+                    0 => 1.,
+                    1 => 0.,
+                    2 => 0.5,
+                    _ => id as f32 * 5.,
+                };
+                player(id, x)
+            })
+            .collect();
+        if reverse {
+            players.reverse();
+        }
+        let (hits, count) = resolve(&mut players);
+        let ids = hits
+            .iter()
+            .map(&pair)
+            .map(|(a, b, _)| (a, b))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [(0, 2), (1, 2)]);
+        assert!(hits.iter().all(|p| pair(p).2 > 0.));
+        assert_eq!(count, 2);
+        hits
+    };
+    assert_eq!(run(false), run(true));
 }

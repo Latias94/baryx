@@ -67,20 +67,14 @@ pub(super) fn align_up(up: Vec2) -> Rot2 {
     }
 }
 
+fn up_bounds(shape: &Shape2d, rotation: Rot2, frame: Rot2) -> baryx_foundation::math::Aabb2 {
+    shape.compute_aabb(Transform2 {
+        p: Vec2::ZERO,
+        q: frame.inverse().compose(rotation),
+    })
+}
 pub(super) fn bottom(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
-    let up_frame = align_up(up);
-    let local_rotation = (Rot2 {
-        cos: up_frame.cos,
-        sin: -up_frame.sin,
-    } * rotation)
-        .normalize();
-    shape
-        .compute_aabb(Transform2 {
-            p: Vec2::ZERO,
-            q: local_rotation,
-        })
-        .min
-        .y
+    up_bounds(shape, rotation, align_up(up)).min.y
 }
 
 pub(super) fn shape_center_local_2d(shape: &Shape2d) -> Vec2 {
@@ -103,15 +97,7 @@ pub(super) fn head_submerged_2d<P: Into<DVec2> + Copy>(
         surface.surface_normal
     };
     let up_frame = align_up(axis);
-    let local_q = (Rot2 {
-        cos: up_frame.cos,
-        sin: -up_frame.sin,
-    } * rotation)
-        .normalize();
-    let aabb = shape.compute_aabb(Transform2 {
-        p: Vec2::ZERO,
-        q: local_q,
-    });
+    let aabb = up_bounds(shape, rotation, up_frame);
     let local_head = Vec2::new(
         (aabb.min.x + aabb.max.x) * 0.5,
         aabb.min.y + (aabb.max.y - aabb.min.y) * head_height_fraction,
@@ -129,30 +115,12 @@ pub(super) fn head_submerged_2d<P: Into<DVec2> + Copy>(
 }
 
 pub(super) fn horiz_extent_2d(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
-    let up_frame = align_up(up);
-    let local_rotation = (Rot2 {
-        cos: up_frame.cos,
-        sin: -up_frame.sin,
-    } * rotation)
-        .normalize();
-    let aabb = shape.compute_aabb(Transform2 {
-        p: Vec2::ZERO,
-        q: local_rotation,
-    });
+    let aabb = up_bounds(shape, rotation, align_up(up));
     (aabb.max.x - aabb.min.x) * 0.5
 }
 
 pub(super) fn mid_up(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
-    let up_frame = align_up(up);
-    let local_rotation = (Rot2 {
-        cos: up_frame.cos,
-        sin: -up_frame.sin,
-    } * rotation)
-        .normalize();
-    let aabb = shape.compute_aabb(Transform2 {
-        p: Vec2::ZERO,
-        q: local_rotation,
-    });
+    let aabb = up_bounds(shape, rotation, align_up(up));
     (aabb.min.y + aabb.max.y) * 0.5
 }
 

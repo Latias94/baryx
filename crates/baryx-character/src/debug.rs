@@ -97,41 +97,7 @@ mod draw2d {
 
         /// Emit character debug geometry relative to `origin` without heap allocations.
         pub fn debug_draw_relative_to(&self, origin: Vec2, sink: &mut dyn DebugDraw2d) {
-            let pos = self.position() - origin;
-            let rot = self.rotation();
-            let color = state_color(self.ground_state());
-            let shape_tf = Transform2 {
-                p: pos + rot.rotate(self.shape_offset()),
-                q: rot,
-            };
-            wire_2d(self.shape(), shape_tf, color, sink);
-            sink.point(pos, 4.0, color);
-
-            let up = self.up();
-            if up.length_squared() > 1e-12 {
-                draw_arrow_2d(pos, pos + up * 0.5, UP_AXIS, sink);
-            }
-            let vel = self.linear_velocity();
-            if vel.length_squared() > 1e-12 {
-                draw_arrow_2d(pos, pos + vel * 0.25, VELOCITY, sink);
-            }
-            if let Some(support) = self.ground_contact() {
-                let sp = support.position - origin;
-                sink.point(sp, 5.0, SUPPORT_NORMAL);
-                draw_arrow_2d(sp, sp + support.surface_normal * 0.4, SUPPORT_NORMAL, sink);
-            }
-            for i in 0..self.active_contact_count() {
-                if let Some(c) = self.active_contact(i) {
-                    let cp = c.position - origin;
-                    let cc = if c.is_sensor {
-                        CONTACT_SENSOR
-                    } else {
-                        CONTACT_SOLID
-                    };
-                    sink.point(cp, 4.0, cc);
-                    sink.line(cp, cp + c.normal * 0.25, cc);
-                }
-            }
+            self.draw_relative(origin, sink);
         }
     }
 
@@ -145,7 +111,16 @@ mod draw2d {
         /// Emit character debug geometry relative to `origin`, subtracting in `f64` before
         /// narrowing to `f32`, without heap allocations.
         pub fn debug_draw_relative_to(&self, origin: DVec2, sink: &mut dyn DebugDraw2d) {
-            let pos = self.position().sub_to_f32(origin);
+            self.draw_relative(origin, sink);
+        }
+    }
+
+    #[allow(private_bounds)]
+    impl<P: crate::state::Position<Vec2> + PartialEq + core::ops::Sub<Output = P>>
+        CharacterVirtual2d<P>
+    {
+        fn draw_relative(&self, origin: P, sink: &mut dyn DebugDraw2d) {
+            let pos = self.position().difference(origin);
             let rot = self.rotation();
             let color = state_color(self.ground_state());
             let shape_tf = Transform2 {
@@ -164,21 +139,19 @@ mod draw2d {
                 draw_arrow_2d(pos, pos + vel * 0.25, VELOCITY, sink);
             }
             if let Some(support) = self.ground_contact() {
-                let sp = support.position.sub_to_f32(origin);
+                let sp = support.position.difference(origin);
                 sink.point(sp, 5.0, SUPPORT_NORMAL);
                 draw_arrow_2d(sp, sp + support.surface_normal * 0.4, SUPPORT_NORMAL, sink);
             }
-            for i in 0..self.active_contact_count() {
-                if let Some(c) = self.active_contact(i) {
-                    let cp = c.position.sub_to_f32(origin);
-                    let cc = if c.is_sensor {
-                        CONTACT_SENSOR
-                    } else {
-                        CONTACT_SOLID
-                    };
-                    sink.point(cp, 4.0, cc);
-                    sink.line(cp, cp + c.normal * 0.25, cc);
-                }
+            for c in self.active_contacts() {
+                let cp = c.position.difference(origin);
+                let cc = if c.is_sensor {
+                    CONTACT_SENSOR
+                } else {
+                    CONTACT_SOLID
+                };
+                sink.point(cp, 4.0, cc);
+                sink.line(cp, cp + c.normal * 0.25, cc);
             }
         }
     }
@@ -400,17 +373,15 @@ mod draw3d {
                 sink.point(sp, 5.0, SUPPORT_NORMAL);
                 draw_arrow_3d(sp, sp + support.surface_normal * 0.4, SUPPORT_NORMAL, sink);
             }
-            for i in 0..self.active_contact_count() {
-                if let Some(c) = self.active_contact(i) {
-                    let cp = c.position.sub_to_f32(origin);
-                    let cc = if c.is_sensor {
-                        CONTACT_SENSOR
-                    } else {
-                        CONTACT_SOLID
-                    };
-                    sink.point(cp, 4.0, cc);
-                    sink.line(cp, cp + c.normal * 0.25, cc);
-                }
+            for c in self.active_contacts() {
+                let cp = c.position.sub_to_f32(origin);
+                let cc = if c.is_sensor {
+                    CONTACT_SENSOR
+                } else {
+                    CONTACT_SOLID
+                };
+                sink.point(cp, 4.0, cc);
+                sink.line(cp, cp + c.normal * 0.25, cc);
             }
         }
     }

@@ -1,13 +1,13 @@
 use crate::{
-    Result, VehicleController3d, VehicleDesc3d, WheelDesc3d, WheelState3d,
-    controller::{Drive, controller_api},
+    Result, VehicleDesc3d, WheelDesc3d, WheelState3d,
+    controller::{Controller, ControllerState},
     desc::{nonnegative, positive},
     drivetrain::Drivetrain,
     finite, require,
     state::{Controls, Frame},
 };
 use alloc::vec;
-use baryx_3d::{BodyId, BodyPose3d, CollisionFilter, PhysicsError, Vec3, World3dCore, WorldPos3};
+use baryx_3d::{BodyId, CollisionFilter, PhysicsError, Vec3, World3dCore, WorldPos3};
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
     math::{abs_f32, atan2, clamp_f32, sin_cos},
@@ -347,7 +347,7 @@ impl MotorcycleInput3d {
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(crate) struct Lean {
+pub struct Lean {
     pub command: f32,
     pub resultant: Vec3,
     pub angle: f32,
@@ -378,22 +378,14 @@ pub struct MotorcycleTelemetry3d<P = Vec3> {
 
 /// Rear-driven motorcycle with a bounded roll spring and transient counter-steering.
 /// Positive steer requests a right turn and a right lean (negative rotation about +Z).
-pub struct MotorcycleController3d<P: WorldPos3 = Vec3> {
-    pub(crate) vehicle: VehicleController3d<P>,
-    pub(crate) desc: MotorcycleDesc3d,
-}
-controller_api!(
-    MotorcycleController3d,
-    MotorcycleDesc3d,
-    MotorcycleInput3d,
-    MotorcycleState3d,
-    Motorcycle
-);
+pub type MotorcycleController3d<P = Vec3> = Controller<P, MotorcycleDesc3d>;
+/// Durable checkpoint for this controller model.
+pub type MotorcycleState3d<P = Vec3> = ControllerState<P, MotorcycleDesc3d>;
 
 impl<P: WorldPos3 + 'static> MotorcycleController3d<P> {
     /// Reads a coherent sample including any rollback or origin shift.
     pub fn telemetry(&self, world: &World3dCore<P>) -> Result<MotorcycleTelemetry3d<P>> {
-        let frame = self.vehicle.live_frame(world)?;
+        let frame = self.core.live_frame(world)?;
         let Controls::Motorcycle(_, lean) = frame.controls else {
             return Err(PhysicsError::InvalidParameter);
         };

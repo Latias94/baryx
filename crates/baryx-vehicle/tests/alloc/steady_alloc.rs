@@ -91,7 +91,7 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
         WheelProbeMode::CylinderCast,
     ] {
         let mut world = World3d::new();
-        world.reserve_rollback_capacity(8, 8, 16, 12).unwrap();
+        world.reserve_rollback_capacity(16, 8, 16, 12).unwrap();
         let ground = world
             .create_body(BodyDesc3d::static_at(Vec3::new(-8.0, 0.0, -8.0)))
             .unwrap();
@@ -125,6 +125,12 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
             torque_share: 1.0,
         });
         let mut vehicle = VehicleController3d::register(&mut world, 1, id, desc).unwrap();
+        let excluded: [BodyId; 12] = std::array::from_fn(|i| {
+            world
+                .create_body(BodyDesc3d::static_at(Vec3::X * (50. + i as f32)))
+                .unwrap()
+        });
+        vehicle.set_excluded_bodies(&mut world, &excluded).unwrap();
         let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(4).unwrap();
         let mut advance = || {
             vehicle
@@ -138,6 +144,8 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
                     },
                 )
                 .unwrap();
+            let state = vehicle.capture_state(&world).unwrap();
+            vehicle.restore_state(&mut world, &state).unwrap();
             let tick = world.step_index();
             world.capture_snapshot(ring.capture_slot_for_step(tick));
             world

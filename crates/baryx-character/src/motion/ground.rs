@@ -256,9 +256,10 @@ pub(crate) fn install_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
     listener: &mut impl CharacterContactListener<V, P>,
 ) -> Result {
     let mut contact = hit.contact;
-    let base_vel = point_velocity(scene, contact, None)?;
+    let base_vel = point_velocity(&scene.vel_view(), contact, None)?;
     contact.velocity =
-        adjusted_contact_velocity(scene, listener, contact, base_vel, None)?.point_velocity;
+        adjusted_contact_velocity(&scene.vel_view(), listener, contact, base_vel, None)?
+            .point_velocity;
     contact.had_collision = true;
     land(cfg, state, state.position, contact)?;
     active.record(contact);
@@ -308,6 +309,70 @@ pub(super) fn landing<V: Vector, P: Copy>(cfg: Tuning<V>, hit: Hit<V, P>, relati
     walkable(cfg, hit) && relative.dot(cfg.up) < 0. && relative.dot(hit.normal()) < 0.
 }
 
+type AssistHit<V, P> = (Hit<V, P>, V, bool);
+
+/// Sweep ordinary fixtures in the final frame, then the moving support in its
+/// published frame. Lift keeps the ordinary hit on ties. Forward and downward
+/// sweeps use the canonical fixture key. Return the displacement in the hit frame.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assist_sweep<V: Vector, P: Position<V>, S: Scene<V, P>>(
+    scene: &mut S,
+    listener: &mut impl CharacterContactListener<V, P>,
+    carrier: Option<Carrier<V, P, S::Rotation>>,
+    dt: Option<f32>,
+    start: P,
+    delta: V,
+    extra: f32,
+    lift: bool,
+) -> Result<Option<AssistHit<V, P>>> {
+    let rotation = scene.rotation();
+    let ordinary = blocking(
+        scene,
+        listener,
+        &[],
+        start,
+        rotation,
+        delta,
+        extra,
+        None,
+        dt,
+        |hit| {
+            hit.contact.peer.is_some() || carrier.is_none_or(|c| c.surface.body != hit.contact.body)
+        },
+    )?;
+    if let Some(carry) = carrier {
+        let inv = carry.motion.rotation.inverse();
+        let relative = inv.apply(delta);
+        let hit = blocking(
+            scene,
+            listener,
+            &[],
+            carry.motion.rewind(start, 1.),
+            inv.compose(rotation),
+            relative,
+            extra,
+            None,
+            dt,
+            |hit| hit.contact.peer.is_none() && hit.contact.body == carry.surface.body,
+        )?;
+        if let Some(hit) = hit
+            && ordinary.is_none_or(|old| {
+                if lift {
+                    hit.fraction < old.fraction
+                } else {
+                    hit.fraction
+                        .total_cmp(&old.fraction)
+                        .then(hit.contact.shape.raw().cmp(&old.contact.shape.raw()))
+                        .is_lt()
+                }
+            })
+        {
+            return Ok(Some((hit, relative, true)));
+        }
+    }
+    Ok(ordinary.map(|hit| (hit, delta, false)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sweep_down<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
@@ -319,49 +384,8 @@ pub(super) fn sweep_down<V: Vector, P: Position<V>, S: Scene<V, P>>(
     listener: &mut impl CharacterContactListener<V, P>,
     stair: bool,
 ) -> Result<Option<(P, Hit<V, P>)>> {
-    let rotation = scene.rotation();
-    let mut cast_pair = |extra: f32| -> Result<Option<(Hit<V, P>, bool)>> {
-        let ordinary = blocking(
-            scene,
-            listener,
-            &[],
-            start,
-            rotation,
-            down,
-            extra,
-            None,
-            dt,
-            |hit| {
-                hit.contact.peer.is_some()
-                    || carrier.is_none_or(|carry| carry.surface.body != hit.contact.body)
-            },
-        )?;
-        let mut best = ordinary.map(|hit| (hit, false));
-        if let Some(carry) = carrier {
-            let inv = carry.motion.rotation.inverse();
-            if let Some(rel_hit) = blocking(
-                scene,
-                listener,
-                &[],
-                carry.motion.rewind(start, 1.),
-                inv.compose(rotation),
-                inv.apply(down),
-                extra,
-                None,
-                dt,
-                |hit| hit.contact.peer.is_none() && hit.contact.body == carry.surface.body,
-            )? && best.is_none_or(|(old, _)| {
-                rel_hit
-                    .fraction
-                    .total_cmp(&old.fraction)
-                    .then(rel_hit.contact.shape.raw().cmp(&old.contact.shape.raw()))
-                    .is_lt()
-            }) {
-                best = Some((rel_hit, true));
-            }
-        }
-        Ok(best)
-    };
+    let mut cast_pair =
+        |extra| assist_sweep(scene, listener, carrier, dt, start, down, extra, false);
     // Stair trials keep the inflated lip hit for the subsequent tread probe.
     // At short time steps the bare shape may still miss the lip entirely.
     // Prefer inflated down-sweep (`extra_convex_radius = padding`, P1-6) on genuine walkable
@@ -369,7 +393,7 @@ pub(super) fn sweep_down<V: Vector, P: Position<V>, S: Scene<V, P>>(
     // uninflated + lowered when already within padding or when lateral padding inflation grazes
     // a steep riser/ledge corner (`[padding * sin(max_slope), padding]` dead zone).
     if cfg.padding > 0.
-        && let Some((mut hit, carried)) = cast_pair(cfg.padding)?
+        && let Some((mut hit, _, carried)) = cast_pair(cfg.padding)?
         && hit.confirmed()
         && hit.status == CastStatus::Hit
         && hit.fraction > 0.
@@ -382,7 +406,7 @@ pub(super) fn sweep_down<V: Vector, P: Position<V>, S: Scene<V, P>>(
         hit.contact.separation = cfg.padding;
         return Ok(Some((start.shifted(down * hit.fraction), hit)));
     }
-    let Some((mut hit, carried)) = cast_pair(0.)? else {
+    let Some((mut hit, _, carried)) = cast_pair(0.)? else {
         return Ok(None);
     };
     if !hit.confirmed() {
@@ -484,9 +508,10 @@ pub(super) fn floor<V: Vector, P: Position<V>, S: Scene<V, P>>(
     {
         vel_contact.position = carry.motion.rewind(vel_contact.position, 1.);
     }
-    let base_vel = point_velocity(scene, vel_contact, dt)?;
+    let base_vel = point_velocity(&scene.vel_view(), vel_contact, dt)?;
     hit.contact.velocity =
-        adjusted_contact_velocity(scene, listener, hit.contact, base_vel, dt)?.point_velocity;
+        adjusted_contact_velocity(&scene.vel_view(), listener, hit.contact, base_vel, dt)?
+            .point_velocity;
     hit.contact.had_collision = true;
     if let Some(carry) =
         carrier.filter(|c| hit.contact.peer.is_none() && hit.contact.body == c.surface.body)

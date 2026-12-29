@@ -1,7 +1,8 @@
 //! One stateless codec per position precision, shared by every vehicle in a world.
 use crate::{
     constraint::{Binding, Kind, VehicleConstraint},
-    state::{Controls, FrameCodec},
+    controller::DriveTrainModel,
+    state::FrameCodec,
     *,
 };
 use alloc::{sync::Arc, vec::Vec};
@@ -32,28 +33,16 @@ impl<P: WorldPos3 + 'static> VehicleCodec3d<P> {
         let precision = tag & 0xc0;
         require(precision == Self::PRECISION)?;
         let (kind, desc, controls) = match tag & 0x3f {
-            0 => (Kind::Car, VehicleDesc3d::read(&mut r)?, Controls::Car),
-            1 => {
-                let d = MotorcycleDesc3d::read(&mut r)?;
-                (
-                    Kind::Motorcycle(Arc::new(d)),
-                    d.vehicle()?,
-                    Controls::Motorcycle(Default::default(), Default::default()),
-                )
-            }
-            2 => {
-                let d = TrackedVehicleDesc3d::read(&mut r)?;
-                (
-                    Kind::Tracked(Arc::new(d)),
-                    d.vehicle()?,
-                    Controls::Tracked(Default::default()),
-                )
-            }
+            0 => VehicleDesc3d::read(&mut r)?.into_parts()?,
+            1 => MotorcycleDesc3d::read(&mut r)?.into_parts()?,
+            2 => TrackedVehicleDesc3d::read(&mut r)?.into_parts()?,
             _ => return Err(PhysicsError::InvalidParameter),
         };
         let (binding, drive) = Binding::new(block_order, chassis, kind, desc)?;
         let frame = FrameCodec::<P>::new(binding.config, &binding.desc, controls)
             .decode(r.bytes(r.remaining())?)?;
+        // The chassis has its own filter slot and is never an additional exclusion.
+        require(frame.excluded.binary_search(&chassis).is_err())?;
         Ok(binding.block(frame, drive))
     }
 }

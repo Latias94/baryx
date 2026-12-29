@@ -25,14 +25,7 @@ FILE_SIZE_ALLOWLIST = {
     "crates/baryx-3d/src/world/ccd/pipeline.rs": 1649,
     "crates/baryx-3d/src/world/solver/batch.rs": 1911,
     "crates/baryx-3d/src/world/trees/coupling.rs": 2988,
-    "crates/baryx-character/src/state.rs": 1572,
     "crates/baryx-foundation/src/binary/delta.rs": 1967,
-    "crates/baryx-ragdoll/src/pool.rs": 2052,
-    "crates/baryx-softbody/src/controller.rs": 1814,
-    "crates/baryx-softbody/src/coupling.rs": 2114,
-    "crates/baryx-softbody/src/hair.rs": 1637,
-    "crates/baryx-softbody/src/solver.rs": 1814,
-    "crates/baryx-vehicle/src/controller.rs": 2390,
     "src/live_inspector/wire.rs": 1784,
 }
 

@@ -2,12 +2,12 @@
 
 mod geometry;
 
-#[macro_use]
-mod scene;
 mod actions;
 mod controller;
 mod peer_batch;
+mod precision;
 mod root_motion;
+mod scene;
 mod update;
 pub use root_motion::{CharacterMotionInput2d, CharacterMotionResult2d};
 

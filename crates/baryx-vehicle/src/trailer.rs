@@ -1,5 +1,6 @@
 //! Ergonomic articulated tractor-trailer coupling helpers built on native `baryx-3d` joints.
 
+use alloc::vec::Vec;
 use baryx_3d::{
     BodyId, JointDesc3d, JointFrame3d, JointId, PhysicsError, SwingTwistJoint3d, Vec3, World3dCore,
     WorldPos3,
@@ -159,6 +160,24 @@ pub fn attach_trailer_hitch<P: WorldPos3 + 'static>(
     world.create_joint(joint)
 }
 
+// Plan both updates before creating a joint so a failed lookup or allocation
+// cannot leave the hitch attached with only one filter updated.
+fn with_partner<P: WorldPos3 + 'static>(
+    world: &World3dCore<P>,
+    vehicle: &VehicleController3d<P>,
+    partner: BodyId,
+) -> Result<Vec<BodyId>> {
+    let current = &vehicle.core.frame(world)?.excluded;
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(current.len() + 1)
+        .map_err(|_| PhysicsError::CapacityExceeded)?;
+    ids.extend_from_slice(current);
+    if let Err(pos) = ids.binary_search(&partner) {
+        ids.insert(pos, partner);
+    }
+    Ok(ids)
+}
+
 /// Couples a tractor [`VehicleController3d`] and a towed trailer [`VehicleController3d`] via
 /// [`attach_trailer_hitch`] and appends each chassis to the other controller's excluded wheel-probe
 /// body list (preserving and deduplicating existing exclusions, and preflighting capacity before
@@ -172,8 +191,8 @@ pub fn couple_trailer_controllers<P: WorldPos3 + 'static>(
     let _fp = DeterministicFpGuard::enter();
     require(tractor.chassis() != trailer.chassis())?;
     desc.validate()?;
-    let tractor_excluded = tractor.plan_excluded_with(world, trailer.chassis())?;
-    let trailer_excluded = trailer.plan_excluded_with(world, tractor.chassis())?;
+    let tractor_excluded = with_partner(world, tractor, trailer.chassis())?;
+    let trailer_excluded = with_partner(world, trailer, tractor.chassis())?;
     let joint = attach_trailer_hitch(world, tractor.chassis(), trailer.chassis(), desc)?;
     tractor.store_excluded_bodies(world, tractor_excluded)?;
     trailer.store_excluded_bodies(world, trailer_excluded)?;

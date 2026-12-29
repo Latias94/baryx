@@ -1,7 +1,7 @@
 use super::contacts::contact_priority;
-use super::ground::{same_ledge, sweep_down, walkable};
-use super::slide::{blocking, safe_fraction};
-use super::{Carrier, DEPART_DEADBAND, Hit, Impact, Rotation, Scene, Scratch};
+use super::ground::{assist_sweep, same_ledge, sweep_down, walkable};
+use super::slide::safe_fraction;
+use super::{Carrier, DEPART_DEADBAND, Hit, Impact, Scene, Scratch};
 use crate::state::{
     CharacterContact, CharacterContactListener, GroundState, Position, Result, Runtime, Tuning,
     Vector,
@@ -43,11 +43,7 @@ pub(crate) fn can_step<V: Vector, P: Position<V>>(
         if !c.had_collision && c.separation > cfg.band() {
             return false;
         }
-        let n = if c.normal.dot(c.surface_normal) >= 0.99999 {
-            c.surface_normal
-        } else {
-            c.normal
-        };
+        let n = c.response_normal();
         let is_riser_or_steep =
             cfg.steep(c.surface_normal) || c.normal.dot(c.surface_normal) < 0.99999;
         is_riser_or_steep && n.dot(desired) < -1e-4 * desired_len
@@ -104,7 +100,6 @@ fn stairs_slide_forward<V: Vector, P: Position<V>, S: Scene<V, P>>(
     listener: &mut impl CharacterContactListener<V, P>,
     scratch: &mut Scratch<V, P>,
 ) -> Result<P> {
-    let rotation = scene.rotation();
     let mut remaining = 1.0_f32;
     scratch.constraints.clear();
     let mut wish = forward;
@@ -114,47 +109,9 @@ fn stairs_slide_forward<V: Vector, P: Position<V>, S: Scene<V, P>>(
         if disp.length() <= cfg.tolerance * 0.1 {
             break;
         }
-        let ordinary = blocking(
-            scene,
-            listener,
-            &[],
-            position,
-            rotation,
-            disp,
-            0.,
-            None,
-            dt,
-            |hit| {
-                hit.contact.peer.is_some()
-                    || carrier.is_none_or(|carry| carry.surface.body != hit.contact.body)
-            },
-        )?;
-        let mut first = ordinary.map(|hit| (hit, disp, false));
-        if let Some(carry) = carrier {
-            let inv = carry.motion.rotation.inverse();
-            let rel_disp = inv.apply(disp);
-            if let Some(rel_hit) = blocking(
-                scene,
-                listener,
-                &[],
-                carry.motion.rewind(position, 1.),
-                inv.compose(rotation),
-                rel_disp,
-                0.,
-                None,
-                dt,
-                |hit| hit.contact.peer.is_none() && hit.contact.body == carry.surface.body,
-            )? && first.is_none_or(|(old, _, _)| {
-                rel_hit
-                    .fraction
-                    .total_cmp(&old.fraction)
-                    .then(rel_hit.contact.shape.raw().cmp(&old.contact.shape.raw()))
-                    .is_lt()
-            }) {
-                first = Some((rel_hit, rel_disp, true));
-            }
-        }
-        let Some((mut hit, rel_disp, carried)) = first else {
+        let Some((mut hit, rel_disp, carried)) =
+            assist_sweep(scene, listener, carrier, dt, position, disp, 0., false)?
+        else {
             return Ok(position.shifted(disp));
         };
         let safe = safe_fraction(cfg, hit, rel_disp);
@@ -209,48 +166,10 @@ pub(super) fn stairs_impl<V: Vector, P: Position<V>, S: Scene<V, P>>(
     if forward.length() <= cfg.tolerance {
         return Ok(None);
     }
-    let rotation = scene.rotation();
 
     // 1. Lift straight up (respecting carrier frame & ceiling headroom).
-    let up_hit = {
-        let ordinary = blocking(
-            scene,
-            listener,
-            &[],
-            start,
-            rotation,
-            cfg.step_up,
-            0.,
-            None,
-            dt,
-            |hit| {
-                hit.contact.peer.is_some()
-                    || carrier.is_none_or(|carry| carry.surface.body != hit.contact.body)
-            },
-        )?;
-        let mut best = ordinary.map(|h| (h, cfg.step_up));
-        if let Some(carry) = carrier {
-            let inv = carry.motion.rotation.inverse();
-            let rel_up = inv.apply(cfg.step_up);
-            if let Some(rel_hit) = blocking(
-                scene,
-                listener,
-                &[],
-                carry.motion.rewind(start, 1.),
-                inv.compose(rotation),
-                rel_up,
-                0.,
-                None,
-                dt,
-                |hit| hit.contact.peer.is_none() && hit.contact.body == carry.surface.body,
-            )? && best.is_none_or(|(old, _)| rel_hit.fraction < old.fraction)
-            {
-                best = Some((rel_hit, rel_up));
-            }
-        }
-        best
-    };
-    let lift = up_hit.map_or(cfg.step_up, |(hit, rel_up)| {
+    let up_hit = assist_sweep(scene, listener, carrier, dt, start, cfg.step_up, 0., true)?;
+    let lift = up_hit.map_or(cfg.step_up, |(hit, rel_up, _)| {
         cfg.step_up * safe_fraction(cfg, hit, rel_up)
     });
     if lift.dot(cfg.up) <= cfg.tolerance {

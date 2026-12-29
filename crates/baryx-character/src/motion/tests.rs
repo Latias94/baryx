@@ -11,18 +11,23 @@ use baryx_foundation::{
 struct SweepSample(ShapeCastStatus2d);
 
 impl SceneVelocity<Vec2, Vec2> for SweepSample {
-    fn predicted_contact_velocity(
-        &self,
-        _: CharacterContact<Vec2, Vec2>,
-        _: f32,
-    ) -> Result<Option<Vec2>> {
-        Ok(Some(Vec2::ZERO))
+    fn step_motion(&self, _: BodyId, _: f32) -> Result<Option<StepMotion<Vec2, Vec2, Rot2>>> {
+        Ok(None)
     }
 
-    fn contact_velocity(&self, _: CharacterContact<Vec2, Vec2>) -> Option<Vec2> {
+    type Rotation = Rot2;
+    fn peer_velocity(&self, _: u64) -> Option<Vec2> {
         Some(Vec2::ZERO)
     }
-
+    fn kind(&self, _: BodyId) -> Option<BodyType> {
+        Some(BodyType::Dynamic)
+    }
+    fn velocity(&self, _: BodyId, _: Vec2) -> Result<Vec2> {
+        Ok(Vec2::ZERO)
+    }
+    fn kinematic_velocity(&self, _: BodyId, _: Vec2, _: f32) -> Result<Vec2> {
+        Ok(Vec2::ZERO)
+    }
     fn conveyor_velocity(&self, _: CharacterContact<Vec2, Vec2>) -> Vec2 {
         Vec2::ZERO
     }
@@ -30,6 +35,10 @@ impl SceneVelocity<Vec2, Vec2> for SweepSample {
 
 impl Scene<Vec2, Vec2> for SweepSample {
     type Rotation = Rot2;
+    type Velocity = Self;
+    fn vel_view(&self) -> Self {
+        *self
+    }
 
     fn rotation(&self) -> Rot2 {
         Rot2::IDENTITY
@@ -70,36 +79,16 @@ impl Scene<Vec2, Vec2> for SweepSample {
         listener: &mut impl CharacterContactListener<Vec2, Vec2>,
         mut accept: impl FnMut(Hit<Vec2, Vec2>) -> bool,
     ) -> Result<Option<Hit<Vec2, Vec2>>> {
-        let mut hit = Hit {
-            fraction: 0.5,
-            status: self.0.into(),
-            contact: CharacterContact {
-                body: BodyId::from_raw(0, 1),
-                shape: ShapeId::from_raw(0, 1),
-                peer: None,
-                subshape: 0,
-                material: 0,
-                position: Vec2::ZERO,
-                normal: Vec2::Y,
-                surface_normal: Vec2::Y,
-                velocity: Vec2::ZERO,
-                separation: if self.0 == ShapeCastStatus2d::Hit {
-                    0.
-                } else {
-                    0.001
-                },
-                is_sensor: false,
-                can_push_character: true,
-                can_receive_impulses: true,
-                had_collision: false,
-            },
+        let separation = if self.0 == ShapeCastStatus2d::Hit {
+            0.
+        } else {
+            0.001
         };
+        let mut hit = make_hit_2d(0, 0, Vec2::ZERO, Vec2::Y, Vec2::Y, separation);
+        hit.fraction = 0.5;
+        hit.status = self.0.into();
         let view = *self;
         Ok((accept(hit) && evaluate_sweep_hit(&view, listener, &mut hit, dt)?).then_some(hit))
-    }
-
-    fn step_motion(&self, _: BodyId, _: f32) -> Result<Option<StepMotion<Vec2, Vec2, Rot2>>> {
-        Ok(None)
     }
 
     fn follow_rotation(
@@ -128,33 +117,10 @@ impl Scene<Vec2, Vec2> for SweepSample {
 
 #[test]
 fn iteration_cap_limits_travel_without_support_stairs_or_dynamic_push() {
-    let static_cfg = StaticConfig {
-        predictive: 0.1,
-        recovery: 1.,
-        sweeps: 8,
-        constraints: 8,
-        min_time: 1e-5,
-        tolerance: 0.001,
-        padding: 0.02,
-        max_hits: 32,
-        reduction_cos: 0.999,
-        step_test: 0.15,
-        min_step_forward: 0.02,
-        cos_angle_forward_contact: 0.258_819_04,
-    };
-    let dynamic_cfg = DynamicTuning {
-        up: Vec2::Y,
-        slope_cos: 0.6,
-        mass: 1.,
-        max_strength: 100.,
-        shape_offset: Vec2::ZERO,
-        supporting_volume: None,
-        step_up: Vec2::Y * 0.4,
-        step_extra: -Vec2::Y * 0.05,
-        snap: -Vec2::Y * 0.5,
-        enhanced_internal_edge_removal: false,
-        knockback: crate::state::KnockbackSettings::default(),
-    };
+    let (static_cfg, mut dynamic_cfg) = test_settings_2d();
+    dynamic_cfg.slope_cos = 0.6;
+    dynamic_cfg.mass = 1.;
+    dynamic_cfg.enhanced_internal_edge_removal = false;
     let cfg = Tuning::from_parts(static_cfg, dynamic_cfg);
     for (status, confirmed) in [
         (ShapeCastStatus2d::Hit, true),
@@ -203,34 +169,16 @@ fn iteration_cap_limits_travel_without_support_stairs_or_dynamic_push() {
 }
 
 fn test_tuning_2d() -> Tuning<Vec2> {
-    let static_cfg = StaticConfig {
-        predictive: 0.1,
-        recovery: 1.,
-        sweeps: 8,
-        constraints: 8,
-        min_time: 1e-5,
-        tolerance: 0.001,
-        padding: 0.02,
-        max_hits: 32,
-        reduction_cos: 0.999,
-        step_test: 0.15,
-        min_step_forward: 0.02,
-        cos_angle_forward_contact: 0.258_819_04,
-    };
-    let dynamic_cfg = DynamicTuning {
-        up: Vec2::Y,
-        slope_cos: 0.642_787_6, // cos(50 deg)
-        mass: 70.,
-        max_strength: 100.,
-        shape_offset: Vec2::ZERO,
-        supporting_volume: None,
-        step_up: Vec2::Y * 0.4,
-        step_extra: -Vec2::Y * 0.05,
-        snap: -Vec2::Y * 0.5,
-        enhanced_internal_edge_removal: true,
-        knockback: crate::state::KnockbackSettings::default(),
-    };
-    Tuning::from_parts(static_cfg, dynamic_cfg)
+    let (fixed, dynamic) = test_settings_2d();
+    Tuning::from_parts(fixed, dynamic)
+}
+fn test_settings_2d() -> (StaticConfig, DynamicTuning<Vec2>) {
+    let (static_cfg, mut dynamic_cfg) = crate::CharacterSettings2d::default()
+        .split_tuning()
+        .unwrap();
+    dynamic_cfg.slope_cos = 0.642_787_6; // cos(50 deg)
+    dynamic_cfg.enhanced_internal_edge_removal = true;
+    (static_cfg, dynamic_cfg)
 }
 
 fn make_hit_2d(
@@ -270,39 +218,14 @@ fn filter_enhanced_internal_edges_preserves_walls_curbs_gaps_and_handles_over_25
 
     // 1. Floor face + vertical wall/curb corner + 70-deg steep barrier + separated platform gap
     //    + genuine adjacent coplanar seam + >256 raw hits.
-    let floor_face = make_hit_2d(1, 0, Vec2::new(0.0, 0.0), Vec2::Y, Vec2::Y, 0.01);
-    let wall_edge = make_hit_2d(
-        2,
-        0,
-        Vec2::new(0.05, 0.0),
-        Vec2::new(-0.6, 0.8),
-        Vec2::new(-1.0, 0.0),
-        0.01,
-    );
-    let steep_barrier = make_hit_2d(
-        3,
-        0,
-        Vec2::new(0.05, 0.0),
-        Vec2::new(-0.5, 0.866),
-        Vec2::new(-0.94, 0.342), // ~70 deg steep barrier facing into character
-        0.01,
-    );
-    let separated_gap_edge = make_hit_2d(
-        4,
-        0,
-        Vec2::new(0.30, 0.0), // 30 cm real gap away from floor face
-        Vec2::new(-0.6, 0.8),
-        Vec2::Y,
-        0.01,
-    );
-    let true_seam_edge = make_hit_2d(
-        5,
-        0,
-        Vec2::new(0.04, 0.0), // 4 cm adjacent coplanar seam
-        Vec2::new(-0.3, 0.954),
-        Vec2::Y,
-        0.01,
-    );
+    let sample =
+        |id, x, normal, surface| make_hit_2d(id, 0, Vec2::new(x, 0.), normal, surface, 0.01);
+    let floor_face = sample(1, 0., Vec2::Y, Vec2::Y);
+    let edge = Vec2::new(-0.6, 0.8);
+    let wall_edge = sample(2, 0.05, edge, Vec2::new(-1., 0.));
+    let steep_barrier = sample(3, 0.05, Vec2::new(-0.5, 0.866), Vec2::new(-0.94, 0.342));
+    let separated_gap_edge = sample(4, 0.30, edge, Vec2::Y);
+    let true_seam_edge = sample(5, 0.04, Vec2::new(-0.3, 0.954), Vec2::Y);
 
     let mut base_hits = Vec::with_capacity(280);
     // Add 270 unrelated non-coplanar background hits so total > 256!
@@ -336,7 +259,7 @@ fn filter_enhanced_internal_edges_preserves_walls_curbs_gaps_and_handles_over_25
     };
 
     let fwd = run(base_hits.clone());
-    let mut rev_in = base_hits.clone();
+    let mut rev_in = base_hits;
     rev_in.reverse();
     let rev = run(rev_in);
 
@@ -344,15 +267,11 @@ fn filter_enhanced_internal_edges_preserves_walls_curbs_gaps_and_handles_over_25
     assert_eq!(fwd.len(), rev.len());
     for (a, b) in fwd.iter().zip(rev.iter()) {
         assert_eq!(a.contact.identity_key(), b.contact.identity_key());
-        assert_eq!(a.contact.normal.x.to_bits(), b.contact.normal.x.to_bits());
-        assert_eq!(a.contact.normal.y.to_bits(), b.contact.normal.y.to_bits());
+        let bits = |n: Vec2| [n.x.to_bits(), n.y.to_bits()];
+        assert_eq!(bits(a.contact.normal), bits(b.contact.normal));
         assert_eq!(
-            a.contact.surface_normal.x.to_bits(),
-            b.contact.surface_normal.x.to_bits()
-        );
-        assert_eq!(
-            a.contact.surface_normal.y.to_bits(),
-            b.contact.surface_normal.y.to_bits()
+            bits(a.contact.surface_normal),
+            bits(b.contact.surface_normal)
         );
     }
 
@@ -376,28 +295,15 @@ fn filter_enhanced_internal_edges_preserves_walls_curbs_gaps_and_handles_over_25
     // 2. Best-face deterministic selection: two competing valid faces, pick max `face_sn.dot(edge_n)`.
     // Both faces are coplanar-enough / valid buried-edge candidates with different normals;
     // verify order independence regardless of face insertion order.
-    let face_a = make_hit_2d(
-        10,
-        0,
-        Vec2::new(0.0, 0.0),
-        Vec2::new(0.0, 1.0),
-        Vec2::new(0.0, 1.0),
-        0.01,
-    );
-    let face_b = make_hit_2d(
-        11,
-        0,
-        Vec2::new(0.0, 0.0),
-        Vec2::new(0.15, 0.988_686),
-        Vec2::new(0.15, 0.988_686),
-        0.01,
-    );
+    let face_a = sample(10, 0., Vec2::Y, Vec2::Y);
+    let tilted = Vec2::new(0.15, 0.988_686);
+    let face_b = sample(11, 0., tilted, tilted);
     let edge_ab = make_hit_2d(
         12,
         0,
         Vec2::new(0.005, -0.0005), // lies within plane_tol of BOTH face_a (y=0) and face_b!
         Vec2::new(0.25, 0.968_246),
-        Vec2::new(0.15, 0.988_686),
+        tilted,
         0.01,
     );
     let r1 = run(vec![face_a, face_b, edge_ab]);

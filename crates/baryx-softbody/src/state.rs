@@ -39,6 +39,10 @@ pub(crate) enum Pin {
     Body(BodyId, Vec3),
 }
 
+pub(crate) fn valid_pin_body(id: BodyId) -> bool {
+    id.index != u32::MAX && id.generation & 1 != 0
+}
+
 /// Flushes subnormals on all four quaternion components for canonical bit storage.
 #[inline]
 pub(crate) fn flush_quat(q: Quat) -> Quat {

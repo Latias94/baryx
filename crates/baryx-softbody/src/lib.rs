@@ -31,6 +31,7 @@ mod skinning;
 mod solver;
 mod state;
 mod tearing;
+mod view;
 mod volume;
 mod wind;
 

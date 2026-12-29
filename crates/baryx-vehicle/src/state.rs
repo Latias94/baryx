@@ -1,4 +1,5 @@
 use crate::mobility::{LinkSupport, Mobility};
+use alloc::{sync::Arc, vec::Vec};
 use baryx_3d::ShapeId;
 use core::marker::PhantomData;
 
@@ -112,7 +113,7 @@ pub struct DrivetrainState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Controls {
+pub enum Controls {
     Car,
     Motorcycle(MotorcycleInput3d, Lean),
     Tracked(TrackedVehicleInput3d),
@@ -207,7 +208,7 @@ pub(crate) struct CornerExt {
 pub(crate) struct Checkpoint<P> {
     pub drive: DriveState,
     pub history: [WheelHistory; MAX_WHEELS],
-    pub excluded: [Option<BodyId>; 4],
+    pub excluded: Arc<Vec<BodyId>>,
     pub controls: Controls,
     pub wheels: [WheelState3d<P>; MAX_WHEELS],
     pub drivetrain: DrivetrainState,
@@ -223,7 +224,7 @@ pub(crate) struct Frame<P> {
     pub corners: [Corner; MAX_WHEELS],
     pub ext_corners: [CornerExt; MAX_WHEELS],
     pub links: [Option<LinkSupport>; MAX_WHEELS],
-    pub excluded: [Option<BodyId>; 4],
+    pub excluded: Arc<Vec<BodyId>>,
     pub controls: Controls,
     pub wheels: [WheelState3d<P>; MAX_WHEELS],
     pub drivetrain: DrivetrainState,
@@ -236,7 +237,7 @@ impl<P: WorldPos3> Frame<P> {
         Checkpoint {
             drive: self.drive,
             history: self.history,
-            excluded: self.excluded,
+            excluded: self.excluded.clone(),
             controls: self.controls,
             wheels: self.wheels,
             drivetrain: self.drivetrain,
@@ -248,24 +249,23 @@ impl<P: WorldPos3> Frame<P> {
         Self {
             drive: c.drive,
             history: c.history,
-            excluded: c.excluded,
+            excluded: c.excluded.clone(),
             controls: c.controls,
             wheels: c.wheels,
             drivetrain: c.drivetrain,
             shift_time: c.shift_time,
             prepared_tick: c.prepared_tick,
-            ..Self::new(c.drivetrain.engine_rpm)
-        }
-    }
-    pub fn new(idle_rpm: f32) -> Self {
-        Self {
             setup: Default::default(),
-            drive: Default::default(),
-            history: [WheelHistory::default(); MAX_WHEELS],
             corners: [Corner::default(); MAX_WHEELS],
             ext_corners: [CornerExt::default(); MAX_WHEELS],
             links: [None; MAX_WHEELS],
-            excluded: [None; 4],
+        }
+    }
+    pub fn new(idle_rpm: f32) -> Self {
+        Self::from_checkpoint(&Checkpoint {
+            drive: Default::default(),
+            history: [WheelHistory::default(); MAX_WHEELS],
+            excluded: Arc::default(),
             controls: Controls::Car,
             wheels: [WheelState3d::default(); MAX_WHEELS],
             drivetrain: DrivetrainState {
@@ -274,7 +274,7 @@ impl<P: WorldPos3> Frame<P> {
             },
             shift_time: 0.0,
             prepared_tick: None,
-        }
+        })
     }
 }
 
@@ -367,8 +367,9 @@ impl<P: WorldPos3> FrameCodec<P> {
             ]
             .map(bits),
         );
-        for id in frame.excluded {
-            let id = id.unwrap_or(BodyId::NULL);
+        // Sorted unique handles, shared by live frames and rollback checkpoints.
+        emit(frame.excluded.len() as u32);
+        for id in frame.excluded.iter() {
             push_words(&mut emit, [id.index, id.generation]);
         }
         for h in &frame.history[..self.wheel_count] {
@@ -519,10 +520,27 @@ impl<P: WorldPos3> FrameCodec<P> {
                 && (-1.0..=1.).contains(&d.shaft_left)
                 && (-1.0..=1.).contains(&d.shaft_right),
         )?;
-        for item in &mut frame.excluded {
-            let id = BodyId::from_raw(reader.word()?, reader.word()?);
-            require(!id.is_null() || id.index == 0)?;
-            *item = (!id.is_null()).then_some(id);
+        // Check the entire variable-length region before reserving, even on wasm32.
+        const HISTORY_WORDS: usize = 5;
+        const WHEEL_WORDS: usize = 42;
+        let count = reader.word()? as usize;
+        let tail = self.wheel_count * (HISTORY_WORDS + WHEEL_WORDS);
+        let handles = reader
+            .0
+            .len()
+            .checked_sub(tail)
+            .ok_or(PhysicsError::InvalidParameter)?;
+        require(count.checked_mul(2) == Some(handles))?;
+        if count != 0 {
+            let mut ids = Vec::new();
+            ids.try_reserve_exact(count)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            for _ in 0..count {
+                let id = BodyId::from_raw(reader.word()?, reader.word()?);
+                require(!id.is_null() && ids.last().is_none_or(|&last| last < id))?;
+                ids.push(id);
+            }
+            frame.excluded = Arc::new(ids);
         }
         for h in &mut frame.history[..self.wheel_count] {
             h.brake = reader.scalar()?;
@@ -728,7 +746,23 @@ impl TrackedVehicleInput3d {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
+
+    #[test]
+    fn exclusions_reject_invalid_counts_nulls_duplicates_and_unsorted_handles() {
+        let desc = crate::VehicleDesc3d::new(alloc::vec![crate::WheelDesc3d::new(Vec3::ZERO)]);
+        let codec = FrameCodec::<Vec3>::new([0; 32], &desc, Controls::Car);
+        let mut frame = Frame::new(850.);
+        frame.excluded = Arc::new(alloc::vec![BodyId::from_raw(3, 1), BodyId::from_raw(7, 1)]);
+        let mut bytes = Vec::new();
+        codec.visit(&frame, |word| bytes.extend_from_slice(&word.to_le_bytes()));
+        assert_eq!(codec.decode(&bytes).unwrap(), frame);
+        for (word, value) in [(0, u32::MAX), (0, 1), (0, 3), (2, 0), (3, 3), (3, 2)] {
+            let offset = (8 + 6 + 8 + word) * 4;
+            let mut bad = bytes.clone();
+            bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(codec.decode(&bad), Err(PhysicsError::InvalidParameter));
+        }
+    }
 
     #[test]
     fn tiny_wheel_positions_flush_and_noncanonical_nulls_fail() {
@@ -746,7 +780,7 @@ mod tests {
         codec.visit(&decoded, |x| canonical.extend_from_slice(&x.to_le_bytes()));
         assert_eq!(canonical, bytes);
         let excluded = 8 + 6 + 8;
-        let wheel = excluded + 8 + 5;
+        let wheel = excluded + 1 + 5;
         for index in [excluded, wheel, wheel + 2] {
             let mut bad = bytes.clone();
             bad[4 * index..4 * index + 4].copy_from_slice(&7u32.to_le_bytes());

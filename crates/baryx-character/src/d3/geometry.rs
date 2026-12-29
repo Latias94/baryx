@@ -1,16 +1,14 @@
 use super::CharacterPeer3d;
-use super::scene::Scene3d;
 use crate::{
     motion::{Hit, Rotation},
     state::*,
 };
 use alloc::vec::Vec;
 use baryx_3d::{
-    BackFaceMode, BodyId, BuoyancySurface3d, Capsule3d, ContactCollector3d, DVec3, PhysicsError,
-    Quat, QueryFilter3d, QueryView3d, Shape3d, ShapeCastScratch3d, ShapeId, Sphere3d,
-    TaperedCapsule3d, Transform3, Vec3, WorldPos3, WorldShapeCastHit3d,
+    BodyId, BuoyancySurface3d, Capsule3d, ContactCollector3d, DVec3, PhysicsError, Quat,
+    QueryView3d, Shape3d, ShapeCastScratch3d, ShapeId, Sphere3d, TaperedCapsule3d, Transform3,
+    Vec3, WorldPos3, WorldShapeCastHit3d,
 };
-use baryx_core::SensorMode;
 use baryx_foundation::{
     hash::CanonicalHasher,
     math::{atan2, build_orthonormal_basis, max_f32},
@@ -70,14 +68,14 @@ pub(super) fn align_up(up: Vec3) -> Quat {
     }
 }
 
+fn up_bounds(shape: &Shape3d, rotation: Quat, frame: Quat) -> baryx_foundation::math::Aabb3 {
+    shape.compute_aabb(Transform3 {
+        p: Vec3::ZERO,
+        q: frame.inv_mul(rotation).normalize(),
+    })
+}
 pub(super) fn bottom(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
-    shape
-        .compute_aabb(Transform3 {
-            p: Vec3::ZERO,
-            q: align_up(up).inv_mul(rotation).normalize(),
-        })
-        .min
-        .y
+    up_bounds(shape, rotation, align_up(up)).min.y
 }
 
 pub(super) fn shape_center_local_3d(shape: &Shape3d) -> Vec3 {
@@ -95,11 +93,7 @@ pub(super) fn head_submerged_3d<P: WorldPos3>(
     head_height_fraction: f32,
 ) -> bool {
     let up_frame = align_up(up);
-    let local_q = up_frame.inv_mul(rotation).normalize();
-    let aabb = shape.compute_aabb(Transform3 {
-        p: Vec3::ZERO,
-        q: local_q,
-    });
+    let aabb = up_bounds(shape, rotation, up_frame);
     let local_head = Vec3::new(
         (aabb.min.x + aabb.max.x) * 0.5,
         aabb.min.y + (aabb.max.y - aabb.min.y) * head_height_fraction,
@@ -119,18 +113,12 @@ pub(super) fn head_submerged_3d<P: WorldPos3>(
 }
 
 pub(super) fn horiz_extent_3d(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
-    let aabb = shape.compute_aabb(Transform3 {
-        p: Vec3::ZERO,
-        q: align_up(up).inv_mul(rotation).normalize(),
-    });
+    let aabb = up_bounds(shape, rotation, align_up(up));
     max_f32(aabb.max.x - aabb.min.x, aabb.max.z - aabb.min.z) * 0.5
 }
 
 pub(super) fn mid_up(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
-    let aabb = shape.compute_aabb(Transform3 {
-        p: Vec3::ZERO,
-        q: align_up(up).inv_mul(rotation).normalize(),
-    });
+    let aabb = up_bounds(shape, rotation, align_up(up));
     (aabb.min.y + aabb.max.y) * 0.5
 }
 
@@ -331,6 +319,7 @@ pub(super) fn profile(shape: Shape3d) -> Result<Profile<Shape3d>> {
     })
 }
 
+#[derive(Default)]
 pub(super) struct QueryScratch3d<P> {
     pub(super) collector: ContactCollector3d,
     pub(super) casts: ShapeCastScratch3d,
@@ -339,59 +328,6 @@ pub(super) struct QueryScratch3d<P> {
     pub(super) links: Vec<(baryx_3d::ArticulationLinkId, ShapeId, Transform3)>,
     pub(super) articulation_response: baryx_3d::ArticulationResponseScratch,
     pub(super) padded_hulls: Vec<(Shape3d, f32, Shape3d)>,
-    pub(super) saved_contacts: ActiveContacts<Vec3, P>,
-}
-
-impl<P> Default for QueryScratch3d<P> {
-    fn default() -> Self {
-        Self {
-            collector: ContactCollector3d::default(),
-            casts: ShapeCastScratch3d::default(),
-            hits: Vec::new(),
-            excluded: Vec::new(),
-            links: Vec::new(),
-            articulation_response: baryx_3d::ArticulationResponseScratch::default(),
-            padded_hulls: Vec::new(),
-            saved_contacts: ActiveContacts::new(),
-        }
-    }
-}
-
-impl<P: WorldPos3> QueryScratch3d<P> {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn bind<'a>(
-        &'a mut self,
-        query: &'a QueryView3d<'_, P>,
-        shape: &'a Shape3d,
-        rotation: Quat,
-        shape_offset: Vec3,
-        mut filter: QueryFilter3d<'a>,
-        back_face_mode: BackFaceMode,
-        enhanced_internal_edge_removal: bool,
-        peers: &'a [CharacterPeer3d<'a, P>],
-        self_peer_id: Option<u64>,
-    ) -> Scene3d<'a, P> {
-        filter.back_face_mode = back_face_mode;
-        let solid_filter = QueryFilter3d {
-            sensor_mode: SensorMode::Exclude,
-            ..filter
-        };
-        Scene3d {
-            query,
-            shape,
-            rotation,
-            shape_offset,
-            filter,
-            solid_filter,
-            back_face_mode,
-            enhanced_internal_edge_removal,
-            peers,
-            self_peer_id,
-            peer_elapsed: 0.,
-            peer_duration: 0.,
-            scratch: self,
-        }
-    }
 }
 
 impl Rotation<Vec3> for Quat {
