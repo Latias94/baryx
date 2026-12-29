@@ -335,35 +335,53 @@ impl ConvexPolygon2d {
             hull[k] = cur;
             k += 1;
 
-            let mut next_idx: Option<usize> = None;
+            // Pass 1: strictly transitive zero-tolerance f64 extremality finds a
+            // point-order-independent clockwise ray direction.
+            let mut dir_idx: Option<usize> = None;
             for (i, &cand) in points.iter().enumerate() {
                 let e_cand = wide(cand) - wide(cur);
                 let cand_len_sq = e_cand.length_squared();
                 if cand_len_sq <= weld2 {
                     continue;
                 }
-                match next_idx {
-                    None => next_idx = Some(i),
+                match dir_idx {
+                    None => dir_idx = Some(i),
                     Some(best_i) => {
                         let e_best = wide(points[best_i]) - wide(cur);
                         let best_len_sq = e_best.length_squared();
                         let cross = e_best.perp_dot(e_cand);
-                        let tol =
-                            8. * f64::from(f32::EPSILON) * sqrt_f64(best_len_sq * cand_len_sq);
-                        if cross < -tol
-                            || (cross.abs() <= tol
-                                && e_best.dot(e_cand) > 0.
-                                && cand_len_sq > best_len_sq)
+                        if cross < 0.
+                            || (cross == 0. && e_best.dot(e_cand) > 0. && cand_len_sq > best_len_sq)
                         {
-                            next_idx = Some(i);
+                            dir_idx = Some(i);
                         }
                     }
                 }
             }
 
-            let Some(ni) = next_idx else {
+            // Pass 2: within the collinear angle band of that fixed ray, advance
+            // to the farthest point so near-collinear chains never escape the hull.
+            let Some(di) = dir_idx else {
                 return Err(PhysicsError::DegenerateShape);
             };
+            let e_ref = wide(points[di]) - wide(cur);
+            let ref_len_sq = e_ref.length_squared();
+            let mut ni = di;
+            let mut best_len_sq = ref_len_sq;
+            for (i, &cand) in points.iter().enumerate() {
+                let e_cand = wide(cand) - wide(cur);
+                let cand_len_sq = e_cand.length_squared();
+                if cand_len_sq <= best_len_sq {
+                    continue;
+                }
+                if e_ref.dot(e_cand) > 0. {
+                    let tol = 8. * f64::from(f32::EPSILON) * sqrt_f64(ref_len_sq * cand_len_sq);
+                    if e_ref.perp_dot(e_cand).abs() <= tol {
+                        ni = i;
+                        best_len_sq = cand_len_sq;
+                    }
+                }
+            }
             if ni == start_idx || (wide(points[ni]) - wide(start_pt)).length_squared() <= weld2 {
                 break;
             }
@@ -870,6 +888,50 @@ mod tests {
                 ConvexPolygon2d::try_from_points(&ring[2..], 0.01),
                 Err(PhysicsError::DegenerateShape)
             );
+        }
+    }
+
+    #[test]
+    fn polygon_hull_is_order_independent_and_prevents_micro_tilt_escape() {
+        // Exact P1-7 6-point non-transitivity repro: forward & reversed must match identically.
+        let mut pts6 = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.5, -4e-7),
+            Vec2::new(0.25, -3.5e-7),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        let fwd = ConvexPolygon2d::try_from_points(&pts6, 0.0).unwrap();
+        pts6.reverse();
+        let rev = ConvexPolygon2d::try_from_points(&pts6, 0.0).unwrap();
+        assert_eq!(fwd, rev);
+        // Every input point must lie inside or within 1e-6 of the hull.
+        for &p in &pts6 {
+            for i in 0..fwd.count as usize {
+                let d = fwd.normals[i].dot(p - fwd.vertices[i]);
+                assert!(d <= 1e-6, "vertex {p:?} escaped edge {i} by {d}");
+            }
+        }
+
+        // Progressive 1,500-point micro-tilt chain must keep every point enclosed (no drift).
+        let mut chain = alloc::vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        for i in 1..=1500 {
+            let x = (i as f32) / 1501.0;
+            let y = -(i as f32) * 3.5e-7;
+            chain.push(Vec2::new(x, y));
+        }
+        let hull = ConvexPolygon2d::try_from_points(&chain, 0.0).unwrap();
+        for &p in &chain {
+            for i in 0..hull.count as usize {
+                let d = hull.normals[i].dot(p - hull.vertices[i]);
+                assert!(d <= 1e-5, "chain point {p:?} escaped hull edge {i} by {d}");
+            }
         }
     }
 }

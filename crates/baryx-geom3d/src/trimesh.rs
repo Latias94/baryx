@@ -68,18 +68,22 @@ pub(crate) struct WeldGeometry<'a> {
     pub indices: &'a [[u32; 3]],
     pub ghosts: &'a [[Vec3; 3]],
 }
-// Preorder layout lets a failed point test skip an entire subtree. Each
-// leaf stores its own weld box, independent of remote coordinates or radii.
+// Preorder layout lets a failed symmetric point/radius test skip an entire subtree.
+// Identical (position, radius) vertices share one leaf range to collapse coincident clouds.
 struct Node {
+    p_lo: DVec3,
+    p_hi: DVec3,
     lo: DVec3,
     hi: DVec3,
     end: usize,
-    id: Option<u32>,
+    start: u32,
+    count: u32,
 }
 /// Median-split vertex boxes shared with the decomposition mesh sanitizer.
 #[doc(hidden)]
 pub struct VertexBvh {
     nodes: Vec<Node>,
+    ids: Vec<u32>,
 }
 impl VertexBvh {
     /// Build one local box per finite radius. Infinite radii mark unused vertices.
@@ -99,37 +103,69 @@ impl VertexBvh {
                 ids.push(id as u32);
             }
         }
-        let mut tree = Self {
-            nodes: reserved(ids.len().saturating_mul(2))?,
+        let key = |id: u32| {
+            let p = vertices[id as usize];
+            (
+                [
+                    (p.x + 0.).to_bits(),
+                    (p.y + 0.).to_bits(),
+                    (p.z + 0.).to_bits(),
+                ],
+                radii[id as usize].to_bits(),
+            )
         };
-        if !ids.is_empty() {
-            tree.split(vertices, radii, &mut ids);
+        ids.sort_unstable_by(|&a, &b| key(a).cmp(&key(b)).then(a.cmp(&b)));
+        let mut groups: Vec<(u32, u32)> = Vec::new();
+        let mut start = 0usize;
+        while start < ids.len() {
+            let k = key(ids[start]);
+            let mut end = start + 1;
+            while end < ids.len() && key(ids[end]) == k {
+                end += 1;
+            }
+            groups
+                .try_reserve(1)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            groups.push((start as u32, (end - start) as u32));
+            start = end;
+        }
+        let mut tree = Self {
+            nodes: reserved(groups.len().saturating_mul(2))?,
+            ids,
+        };
+        if !groups.is_empty() {
+            tree.split(vertices, radii, &mut groups);
         }
         Ok(tree)
     }
-    fn split(&mut self, vertices: &[Vec3], radii: &[f64], ids: &mut [u32]) {
-        let point = |id: u32| wide(vertices[id as usize]);
-        let mut lo = point(ids[0]);
-        let mut hi = lo;
-        for &i in &*ids {
-            lo = lo.min(point(i));
-            hi = hi.max(point(i));
+    fn split(&mut self, vertices: &[Vec3], radii: &[f64], groups: &mut [(u32, u32)]) {
+        let point = |g: (u32, u32)| wide(vertices[self.ids[g.0 as usize] as usize]);
+        let mut p_lo = point(groups[0]);
+        let mut p_hi = p_lo;
+        for &g in &*groups {
+            let p = point(g);
+            p_lo = p_lo.min(p);
+            p_hi = p_hi.max(p);
         }
         let root = self.nodes.len();
-        let id = ids[0];
-        let r = DVec3::splat(radii[id as usize]);
+        let (start, count) = groups[0];
+        let rep = self.ids[start as usize] as usize;
+        let r = DVec3::splat(radii[rep]);
         self.nodes.push(Node {
-            lo: lo - r,
-            hi: hi + r,
+            p_lo,
+            p_hi,
+            lo: p_lo - r,
+            hi: p_hi + r,
             end: root + 1,
-            id: Some(id),
+            start,
+            count,
         });
-        if ids.len() == 1 {
+        if groups.len() == 1 {
             return;
         }
-        let span = hi - lo;
-        let key = |i: u32| {
-            let p = point(i);
+        let span = p_hi - p_lo;
+        let axis_key = |g: (u32, u32)| {
+            let p = point(g);
             if span.x >= span.y && span.x >= span.z {
                 p.x
             } else if span.y >= span.z {
@@ -138,35 +174,195 @@ impl VertexBvh {
                 p.z
             }
         };
-        let mid = ids.len() / 2;
-        ids.select_nth_unstable_by(mid, |&a, &b| key(a).total_cmp(&key(b)).then(a.cmp(&b)));
-        let (left, right) = ids.split_at_mut(mid);
+        let mid = groups.len() / 2;
+        groups.select_nth_unstable_by(mid, |&a, &b| {
+            axis_key(a)
+                .total_cmp(&axis_key(b))
+                .then(self.ids[a.0 as usize].cmp(&self.ids[b.0 as usize]))
+        });
+        let (left, right) = groups.split_at_mut(mid);
         self.split(vertices, radii, left);
         let second = self.nodes.len();
         self.split(vertices, radii, right);
         self.nodes[root] = Node {
+            p_lo: self.nodes[root + 1].p_lo.min(self.nodes[second].p_lo),
+            p_hi: self.nodes[root + 1].p_hi.max(self.nodes[second].p_hi),
             lo: self.nodes[root + 1].lo.min(self.nodes[second].lo),
             hi: self.nodes[root + 1].hi.max(self.nodes[second].hi),
             end: self.nodes.len(),
-            id: None,
+            start: 0,
+            count: 0,
         };
     }
     /// Visit the boxes containing the query point, without allocating scratch.
     pub fn nearby(&self, p: Vec3) -> impl Iterator<Item = u32> + '_ {
         let p = wide(p);
         let mut cursor = 0;
+        let mut leaf_pos = 0usize;
+        let mut leaf_end = 0usize;
         core::iter::from_fn(move || {
-            while let Some(node) = self.nodes.get(cursor) {
+            loop {
+                if leaf_pos < leaf_end {
+                    let id = self.ids[leaf_pos];
+                    leaf_pos += 1;
+                    return Some(id);
+                }
+                let node = self.nodes.get(cursor)?;
                 if p.min(node.lo) != node.lo || p.max(node.hi) != node.hi {
                     cursor = node.end;
                     continue;
                 }
                 cursor += 1;
-                if let Some(id) = node.id {
-                    return Some(id);
+                if node.count > 0 {
+                    leaf_pos = node.start as usize;
+                    leaf_end = leaf_pos + node.count as usize;
                 }
             }
-            None
+        })
+    }
+    /// Visit vertices whose inflated box contains `p` AND whose point lies within
+    /// `p ± r`, enforcing symmetry with `coincident((p, r), (q, r_q))`.
+    pub fn nearby_within(&self, p: Vec3, r: f64) -> impl Iterator<Item = u32> + '_ {
+        let p = wide(p);
+        let q_lo = p - DVec3::splat(r);
+        let q_hi = p + DVec3::splat(r);
+        let mut cursor = 0;
+        let mut leaf_pos = 0usize;
+        let mut leaf_end = 0usize;
+        core::iter::from_fn(move || {
+            loop {
+                if leaf_pos < leaf_end {
+                    let id = self.ids[leaf_pos];
+                    leaf_pos += 1;
+                    return Some(id);
+                }
+                let node = self.nodes.get(cursor)?;
+                if p.min(node.lo) != node.lo
+                    || p.max(node.hi) != node.hi
+                    || q_hi.min(node.p_lo) != node.p_lo
+                    || q_lo.max(node.p_hi) != node.p_hi
+                {
+                    cursor = node.end;
+                    continue;
+                }
+                #[cfg(test)]
+                tests::VERTEX_BVH_VISITS.with(|n| n.set(n.get() + 1));
+                cursor += 1;
+                if node.count > 0 {
+                    leaf_pos = node.start as usize;
+                    leaf_end = leaf_pos + node.count as usize;
+                }
+            }
+        })
+    }
+    fn init_remaining(&self, out: &mut Vec<u32>) -> Result<(), PhysicsError> {
+        out.clear();
+        out.try_reserve_exact(self.nodes.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        out.resize(self.nodes.len(), 0);
+        for i in (0..self.nodes.len()).rev() {
+            let n = &self.nodes[i];
+            if n.count > 0 {
+                out[i] = n.count;
+            } else {
+                let left = i + 1;
+                let right = self.nodes[left].end;
+                out[i] = out[left] + out[right];
+            }
+        }
+        Ok(())
+    }
+}
+
+struct HaloIndex {
+    tree: VertexBvh,
+    verts: Vec<Vec3>,
+    radii: Vec<f64>,
+    min_vertex: Vec<u32>,
+    /// Sorted unique `(ga, gb, min_u, min_v)` with `canon[u] != canon[v]`.
+    edges: Vec<(u32, u32, u32, u32)>,
+}
+
+impl HaloIndex {
+    fn build(
+        vertices: &[Vec3],
+        radii: &[f64],
+        canon: &[u32],
+        raw_edges: &[(u32, u32, u32)],
+    ) -> Result<Self, PhysicsError> {
+        let mut active = reserved(vertices.len())?;
+        for (i, &r) in radii.iter().enumerate() {
+            if r.is_finite() {
+                active.push(i as u32);
+            }
+        }
+        let gkey = |u: u32| {
+            let p = vertices[u as usize];
+            (
+                [
+                    (p.x + 0.).to_bits(),
+                    (p.y + 0.).to_bits(),
+                    (p.z + 0.).to_bits(),
+                ],
+                radii[u as usize].to_bits(),
+                canon[u as usize],
+            )
+        };
+        active.sort_unstable_by(|&a, &b| gkey(a).cmp(&gkey(b)).then(a.cmp(&b)));
+        let mut v_to_g = reserved(vertices.len())?;
+        v_to_g.resize(vertices.len(), u32::MAX);
+        let mut verts = Vec::new();
+        let mut group_radii = Vec::new();
+        let mut min_vertex = Vec::new();
+        let mut i = 0;
+        while i < active.len() {
+            let rep = active[i];
+            let k = gkey(rep);
+            let gid = verts.len() as u32;
+            verts
+                .try_reserve(1)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            group_radii
+                .try_reserve(1)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            min_vertex
+                .try_reserve(1)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            verts.push(vertices[rep as usize]);
+            group_radii.push(radii[rep as usize]);
+            min_vertex.push(rep);
+            while i < active.len() && gkey(active[i]) == k {
+                v_to_g[active[i] as usize] = gid;
+                i += 1;
+            }
+        }
+        let tree = VertexBvh::new(&verts, &group_radii)?;
+        let mut edges = reserved(raw_edges.len())?;
+        for &(u, v, _) in raw_edges {
+            if canon[u as usize] == canon[v as usize] {
+                continue;
+            }
+            let (ga, gb) = (v_to_g[u as usize], v_to_g[v as usize]);
+            if ga != u32::MAX && gb != u32::MAX {
+                edges.push((ga, gb, u, v));
+            }
+        }
+        edges.sort_unstable();
+        let mut write = 0;
+        for read in 0..edges.len() {
+            let e = edges[read];
+            if write == 0 || (edges[write - 1].0, edges[write - 1].1) != (e.0, e.1) {
+                edges[write] = e;
+                write += 1;
+            }
+        }
+        edges.truncate(write);
+        Ok(Self {
+            tree,
+            verts,
+            radii: group_radii,
+            min_vertex,
+            edges,
         })
     }
 }
@@ -182,51 +378,76 @@ impl WeldGeometry<'_> {
             .then(a.cmp(&b))
     }
 
-    // Match actual endpoints before mapping to fans. A closer isolated
-    // vertex must not steal a corner from an oppositely wound real edge.
+    // Match actual endpoints before mapping to fans. Deduplicated (pos, radius, canon)
+    // groups collapse coincident real clouds to O(1), and min-side relational joins
+    // avoid quadratic star-hub scans while preserving exact tie-break semantics.
     fn ghost_owners(
         &self,
-        tree: &VertexBvh,
+        halo: &HaloIndex,
         canon: &[u32],
-        edges: &[(u32, u32)],
         points: [Vec3; 3],
+        cands: &mut [Vec<u32>; 3],
     ) -> [Option<u32>; 3] {
         let radii = weld_radii(points);
         let mut nearest = [None; 3];
-        let mut matches = [None; 3];
         for k in 0..3 {
-            let prev = (k + 2) % 3;
-            for u in tree.nearby(points[k]) {
-                let i = u as usize;
-                if !coincident((points[k], radii[k]), (self.vertices[i], self.radii[i])) {
+            cands[k].clear();
+            for g in halo.tree.nearby_within(points[k], radii[k]) {
+                let gi = g as usize;
+                if !coincident((points[k], radii[k]), (halo.verts[gi], halo.radii[gi])) {
                     continue;
                 }
-                let error = (wide(self.vertices[i]) - wide(points[k])).length_squared();
-                let key = (error.to_bits(), u);
+                cands[k].push(g);
+                let error = (wide(halo.verts[gi]) - wide(points[k])).length_squared();
+                let key = (error.to_bits(), halo.min_vertex[gi]);
                 if nearest[k].is_none_or(|old| key < old) {
                     nearest[k] = Some(key);
                 }
-                // Real u -> v reverses ghost prev -> k. Rank the endpoints
-                // together, breaking equal errors by original vertex index.
-                let first = edges.partition_point(|&(a, _)| a < u);
-                for &(a, v) in &edges[first..] {
-                    if a != u {
-                        break;
-                    }
-                    let j = v as usize;
-                    if canon[i] == canon[j]
-                        || !coincident(
+            }
+        }
+        let mut matches = [None; 3];
+        for k in 0..3 {
+            let prev = (k + 2) % 3;
+            if cands[k].is_empty() || cands[prev].is_empty() {
+                continue;
+            }
+            for &ga in &cands[k] {
+                let err_a = (wide(halo.verts[ga as usize]) - wide(points[k])).length_squared();
+                let first = halo.edges.partition_point(|&(a, _, _, _)| a < ga);
+                if first == halo.edges.len() || halo.edges[first].0 != ga {
+                    continue;
+                }
+                let end = first + halo.edges[first..].partition_point(|&(a, _, _, _)| a == ga);
+                let deg = end - first;
+                if deg <= cands[prev].len() {
+                    for &(_, gb, u, v) in &halo.edges[first..end] {
+                        let gj = gb as usize;
+                        if !coincident(
                             (points[prev], radii[prev]),
-                            (self.vertices[j], self.radii[j]),
-                        )
-                    {
-                        continue;
+                            (halo.verts[gj], halo.radii[gj]),
+                        ) {
+                            continue;
+                        }
+                        let total =
+                            err_a + (wide(halo.verts[gj]) - wide(points[prev])).length_squared();
+                        let pair = (total.to_bits(), u, v, k);
+                        if matches[k].is_none_or(|old| pair < old) {
+                            matches[k] = Some(pair);
+                        }
                     }
-                    let total =
-                        error + (wide(self.vertices[j]) - wide(points[prev])).length_squared();
-                    let pair = (total.to_bits(), u, v, k);
-                    if matches[k].is_none_or(|old| pair < old) {
-                        matches[k] = Some(pair);
+                } else {
+                    let slice = &halo.edges[first..end];
+                    for &gb in &cands[prev] {
+                        if let Ok(pos) = slice.binary_search_by_key(&gb, |&(_, b, _, _)| b) {
+                            let (_, _, u, v) = slice[pos];
+                            let gj = gb as usize;
+                            let total = err_a
+                                + (wide(halo.verts[gj]) - wide(points[prev])).length_squared();
+                            let pair = (total.to_bits(), u, v, k);
+                            if matches[k].is_none_or(|old| pair < old) {
+                                matches[k] = Some(pair);
+                            }
+                        }
                     }
                 }
             }
@@ -262,27 +483,84 @@ impl WeldGeometry<'_> {
             && coincident(self.corner(i, (e + 1) % 3), self.corner(j, k))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn weld_visit(
+        &self,
+        tree: &VertexBvh,
+        node_idx: usize,
+        p: Vec3,
+        r: f64,
+        canon_id: u32,
+        canon: &mut [u32],
+        remaining: &mut [u32],
+    ) -> u32 {
+        if remaining[node_idx] == 0 {
+            return 0;
+        }
+        let node = &tree.nodes[node_idx];
+        let pw = wide(p);
+        let q_lo = pw - DVec3::splat(r);
+        let q_hi = pw + DVec3::splat(r);
+        if pw.min(node.lo) != node.lo
+            || pw.max(node.hi) != node.hi
+            || q_hi.min(node.p_lo) != node.p_lo
+            || q_lo.max(node.p_hi) != node.p_hi
+        {
+            return 0;
+        }
+        #[cfg(test)]
+        tests::VERTEX_BVH_VISITS.with(|n| n.set(n.get() + 1));
+        if node.count > 0 {
+            let mut assigned = 0u32;
+            let start = node.start as usize;
+            let slice = &tree.ids[start..start + node.count as usize];
+            let rep = slice[0] as usize;
+            if coincident((p, r), (self.vertices[rep], self.radii[rep])) {
+                for &other in slice {
+                    let j = other as usize;
+                    if canon[j] == u32::MAX {
+                        canon[j] = canon_id;
+                        assigned += 1;
+                    }
+                }
+            }
+            remaining[node_idx] -= assigned;
+            return assigned;
+        }
+        let left = node_idx + 1;
+        let right = tree.nodes[left].end;
+        let assigned = self.weld_visit(tree, left, p, r, canon_id, canon, remaining)
+            + self.weld_visit(tree, right, p, r, canon_id, canon, remaining);
+        remaining[node_idx] -= assigned;
+        assigned
+    }
+
     fn weld_vertices(&self, tree: &VertexBvh) -> Result<Vec<u32>, PhysicsError> {
-        let mut order = reserved(self.vertices.len())?;
-        order.extend(tree.nodes.iter().filter_map(|n| n.id));
+        let mut order = reserved(tree.ids.len())?;
+        order.extend_from_slice(&tree.ids);
         order.sort_unstable_by(|&a, &b| self.compare_vertices(a, b));
         let mut canon = reserved(self.vertices.len())?;
         canon.resize(self.vertices.len(), u32::MAX);
+        if tree.nodes.is_empty() {
+            return Ok(canon);
+        }
+        let mut remaining = Vec::new();
+        tree.init_remaining(&mut remaining)?;
         for id in order {
             let i = id as usize;
             if canon[i] != u32::MAX {
                 continue;
             }
-            canon[i] = id;
-            let p = self.vertices[i];
-            for other in tree.nearby(p) {
-                let j = other as usize;
-                if canon[j] == u32::MAX
-                    && coincident((p, self.radii[i]), (self.vertices[j], self.radii[j]))
-                {
-                    canon[j] = id;
-                }
-            }
+            self.weld_visit(
+                tree,
+                0,
+                self.vertices[i],
+                self.radii[i],
+                id,
+                &mut canon,
+                &mut remaining,
+            );
+            debug_assert_eq!(canon[i], id);
         }
         Ok(canon)
     }
@@ -298,8 +576,7 @@ impl WeldGeometry<'_> {
         if canon != self.weld_vertices(&tree)? {
             return Err(PhysicsError::BinaryMalformed);
         }
-        let halo_tree = (!self.ghosts.is_empty()).then_some(tree);
-        self.topology(canon, halo_tree, normals, ghost_normals)
+        self.topology(canon, normals, ghost_normals)
     }
 
     fn collapse_repeated_edges(
@@ -348,13 +625,11 @@ impl WeldGeometry<'_> {
     fn topology(
         &self,
         canon: Vec<u32>,
-        halo_tree: Option<VertexBvh>,
         normals: &[Vec3],
         ghost_normals: Vec<Vec3>,
     ) -> Result<(qbvh::VertexFans, Vec<[i8; 3]>), PhysicsError> {
         let (vertices, indices) = (self.vertices, self.indices);
-        // The third field encodes the original face and corner. Sort by raw
-        // origin first only when a halo needs to look up incident edges.
+        // The third field encodes the original face and corner.
         let mut edges = reserved(3 * (indices.len() + self.ghosts.len()))?;
         for (i, ids) in indices.iter().enumerate() {
             for k in 0..3 {
@@ -362,19 +637,11 @@ impl WeldGeometry<'_> {
             }
         }
         let mut ghost_ids = reserved(self.ghosts.len())?;
-        if let Some(tree) = halo_tree {
-            edges.sort_unstable();
-            // Compact duplicate destinations once for all halo lookups.
-            let mut last_v = None;
-            let mut unique = reserved(edges.len())?;
-            for &(u, v, _) in &edges {
-                if last_v != Some((u, v)) {
-                    unique.push((u, v));
-                    last_v = Some((u, v));
-                }
-            }
+        if !self.ghosts.is_empty() {
+            let halo = HaloIndex::build(self.vertices, self.radii, &canon, &edges)?;
+            let mut cands = [Vec::new(), Vec::new(), Vec::new()];
             for &points in self.ghosts {
-                ghost_ids.push(self.ghost_owners(&tree, &canon, &unique, points));
+                ghost_ids.push(self.ghost_owners(&halo, &canon, points, &mut cands));
             }
         }
         for (u, v, _) in &mut edges {
@@ -418,11 +685,7 @@ impl WeldGeometry<'_> {
             if rev_len == 0 {
                 continue;
             }
-            let real_fwd = fwd
-                .iter()
-                .filter(|&&(_, _, id)| (id as usize / 3) < indices.len())
-                .count();
-            if real_fwd.saturating_mul(rev_len) > MAX_NON_MANIFOLD_PAIR_WORK {
+            if fwd.len().saturating_mul(rev_len) > MAX_NON_MANIFOLD_PAIR_WORK {
                 continue;
             }
             let rev = &edges[first..first + rev_len];
@@ -553,8 +816,7 @@ impl TriMesh3d {
         }
         let tree = VertexBvh::new(weld.vertices, weld.radii)?;
         let canon = weld.weld_vertices(&tree)?;
-        let halo_tree = (!ghosts.is_empty()).then_some(tree);
-        let (fans, edge_angles) = weld.topology(canon, halo_tree, &normals, ghost_normals)?;
+        let (fans, edge_angles) = weld.topology(canon, &normals, ghost_normals)?;
         let accel = Arc::new(qbvh::Accel::build(
             &mut leaves,
             &vertices,
@@ -850,6 +1112,7 @@ mod tests {
     use super::*;
     std::thread_local! {
         pub(super) static REVERSE_COMPARISONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        pub(super) static VERTEX_BVH_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
 
     #[test]
@@ -1113,5 +1376,81 @@ mod tests {
             assert_eq!(tri.vertex_corner(Vec3::X * 0.00005), Some(0));
             assert_eq!(tri.vertex_corner(Vec3::X * 0.001), None);
         }
+    }
+
+    #[test]
+    fn mixed_big_and_tiny_weld_radii_stay_linearithmic() {
+        // Exact P0-1 adversarial fixture: 2,000 big vertices at origin (r ~ 1e-5) +
+        // 2,000 separated tiny triangles at x in [1e-7, 9e-6] (r ~ 1e-10).
+        const N: usize = 2_000;
+        let mut vertices = Vec::with_capacity(N * 3 + N * 3);
+        let mut indices = Vec::with_capacity(N * 2);
+        for i in 0..N {
+            let base = vertices.len() as u32;
+            let z = i as f32 * 0.01;
+            vertices.push(Vec3::ZERO);
+            vertices.push(Vec3::new(1.0, 0.0, z));
+            vertices.push(Vec3::new(0.0, 1.0, z));
+            indices.push([base, base + 1, base + 2]);
+        }
+        for i in 0..N {
+            let base = vertices.len() as u32;
+            let x = 1e-7 + (i as f32) * (8.9e-6 / N as f32);
+            vertices.push(Vec3::new(x, 0.0, 0.0));
+            vertices.push(Vec3::new(x + 1e-8, 0.0, 0.0));
+            vertices.push(Vec3::new(x, 1e-8, 0.0));
+            indices.push([base, base + 1, base + 2]);
+        }
+        VERTEX_BVH_VISITS.set(0);
+        let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
+        let visits = VERTEX_BVH_VISITS.get();
+        assert_eq!(mesh.indices.len(), N * 2);
+        // Quadratic would exceed 4,000,000 visits; symmetric pruning + remaining count stays O(V log V).
+        assert!(
+            visits < 250_000,
+            "mixed weld radii caused excessive VertexBvh visits: {visits}"
+        );
+    }
+
+    #[test]
+    fn ghost_owners_avoid_quadratic_star_hub_and_coincident_vertex_scans() {
+        // Exact P0-2 adversarial fixtures:
+        // (1) Star hub: 2,000 real triangles sharing origin + 2,000 ghosts touching origin.
+        const N: usize = 2_000;
+        let mut verts = Vec::with_capacity(N + 2);
+        verts.push(Vec3::ZERO);
+        for k in 0..=N {
+            let a = (k as f32) * (core::f32::consts::TAU / (N + 1) as f32);
+            let (s, c) = sin_cos(a);
+            verts.push(Vec3::new(c, s, 0.0));
+        }
+        let real: Vec<[u32; 3]> = (1..=N as u32).map(|k| [0, k, k + 1]).collect();
+        let ghosts: Vec<[Vec3; 3]> = (1..=N)
+            .map(|k| [verts[k + 1], Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)])
+            .collect();
+        VERTEX_BVH_VISITS.set(0);
+        let star = TriMesh3d::try_new_with_ghost_halo(verts, real, ghosts).unwrap();
+        assert_eq!(star.indices.len(), N);
+        assert!(VERTEX_BVH_VISITS.get() < 250_000);
+
+        // (2) Coincident real vertices: 2,000 distinct indices all at origin + 2,000 ghosts.
+        let mut c_verts = Vec::with_capacity(N * 3);
+        let mut c_real = Vec::with_capacity(N);
+        for i in 0..N {
+            let base = c_verts.len() as u32;
+            c_verts.push(Vec3::ZERO);
+            c_verts.push(Vec3::new(1.0, 0.0, i as f32 * 0.01));
+            c_verts.push(Vec3::new(0.0, 1.0, i as f32 * 0.01));
+            c_real.push([base, base + 1, base + 2]);
+        }
+        let c_ghosts = vec![[Vec3::X, Vec3::ZERO, -Vec3::Y]; N];
+        VERTEX_BVH_VISITS.set(0);
+        let cloud = TriMesh3d::try_new_with_ghost_halo(c_verts, c_real, c_ghosts).unwrap();
+        assert_eq!(cloud.indices.len(), N);
+        assert!(
+            VERTEX_BVH_VISITS.get() < 250_000,
+            "coincident real vertices caused excessive halo visits: {}",
+            VERTEX_BVH_VISITS.get()
+        );
     }
 }

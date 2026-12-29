@@ -79,7 +79,7 @@ impl LiveInspectorSession {
     ) -> Result<&LiveInspectorFrame> {
         let delta_slice = self
             .incoming
-            .decode_binary_with_limits_into(bytes, limits)?;
+            .decode_binary_with_limits_for_session(bytes, limits)?;
         if let Some(packet) = delta_slice {
             self.apply_delta_packet(packet, limits)?;
         } else {
@@ -111,7 +111,11 @@ impl LiveInspectorSession {
             for (i, b) in self.incoming.bodies.iter().enumerate() {
                 let abs = if has_world_pos {
                     let p = self.incoming.world_positions[i];
-                    [p[0], p[1], if is_2d { 0.0 } else { p[2] }]
+                    let clean = [p[0], p[1], if is_2d { 0.0 } else { p[2] }];
+                    if is_2d {
+                        self.incoming.world_positions[i] = clean;
+                    }
+                    clean
                 } else {
                     [
                         origin[0] + f64::from(b.pos[0]),
@@ -227,11 +231,8 @@ impl LiveInspectorSession {
             self.merge_3d(limits.max_bodies)?;
         }
 
-        // Preserve keyframe shapes when an incremental packet omits the shape list.
-        if self.incoming.shapes.is_empty() {
-            core::mem::swap(&mut self.incoming.shapes, &mut self.frame.shapes);
-        }
-        core::mem::swap(&mut self.incoming.bodies, &mut self.next_bodies);
+        // Reserve fallible storage BEFORE mutating `self.frame` so OOM leaves
+        // previously committed bodies and shapes intact.
         self.incoming.world_positions.clear();
         if self.incoming.is_f64 {
             self.incoming
@@ -242,6 +243,11 @@ impl LiveInspectorSession {
                 .world_positions
                 .extend_from_slice(&self.next_abs);
         }
+        // Preserve keyframe shapes when an incremental packet omits the shape list.
+        if self.incoming.shapes.is_empty() {
+            core::mem::swap(&mut self.incoming.shapes, &mut self.frame.shapes);
+        }
+        core::mem::swap(&mut self.incoming.bodies, &mut self.next_bodies);
         core::mem::swap(&mut self.frame, &mut self.incoming);
         core::mem::swap(&mut self.abs_positions, &mut self.next_abs);
         Ok(())
@@ -334,31 +340,32 @@ impl LiveInspectorSession {
                 }
                 (_, Some(uid)) => {
                     let u = &updates[ui];
-                    if let Some(DeltaPosition2d::Absolute(q)) = u.position {
-                        let abs = [
-                            dequantize_dyadic_i64(q[0], u32::from(pos_fb)),
-                            dequantize_dyadic_i64(q[1], u32::from(pos_fb)),
-                            0.0,
-                        ];
-                        let body = LiveInspectorBody {
-                            id: uid,
-                            kind: 2,
-                            awake: apply_sleep_new(u.flags)?,
-                            pos: project_pos(abs, origin, true)?,
-                            rot: u.rotation.map_or([0.0, 0.0, 0.0, 1.0], rot2_to_quat),
-                            vel: u.linear_velocity.map_or([0.0; 3], |v| [v.x, v.y, 0.0]),
-                            half_extents: [0.25, 0.25, 0.1],
-                            local_center: [0.0; 3],
-                            local_com: [0.0; 3],
-                        };
-                        push_body(
-                            &mut self.next_bodies,
-                            &mut self.next_abs,
-                            body,
-                            abs,
-                            max_bodies,
-                        )?;
-                    }
+                    let Some(DeltaPosition2d::Absolute(q)) = u.position else {
+                        return Err(MALFORMED);
+                    };
+                    let abs = [
+                        dequantize_dyadic_i64(q[0], u32::from(pos_fb)),
+                        dequantize_dyadic_i64(q[1], u32::from(pos_fb)),
+                        0.0,
+                    ];
+                    let body = LiveInspectorBody {
+                        id: uid,
+                        kind: 2,
+                        awake: apply_sleep_new(u.flags)?,
+                        pos: project_pos(abs, origin, true)?,
+                        rot: u.rotation.map_or([0.0, 0.0, 0.0, 1.0], rot2_to_quat),
+                        vel: u.linear_velocity.map_or([0.0; 3], |v| [v.x, v.y, 0.0]),
+                        half_extents: [0.25, 0.25, 0.1],
+                        local_center: [0.0; 3],
+                        local_com: [0.0; 3],
+                    };
+                    push_body(
+                        &mut self.next_bodies,
+                        &mut self.next_abs,
+                        body,
+                        abs,
+                        max_bodies,
+                    )?;
                     ui += 1;
                 }
                 (None, None) => break,
@@ -455,34 +462,35 @@ impl LiveInspectorSession {
                 }
                 (_, Some(uid)) => {
                     let u = &updates[ui];
-                    if let Some(DeltaPosition3d::Absolute(q)) = u.position {
-                        let abs = [
-                            dequantize_dyadic_i64(q[0], u32::from(pos_fb)),
-                            dequantize_dyadic_i64(q[1], u32::from(pos_fb)),
-                            dequantize_dyadic_i64(q[2], u32::from(pos_fb)),
-                        ];
-                        let body = LiveInspectorBody {
-                            id: uid,
-                            kind: 2,
-                            awake: apply_sleep_new(u.flags)?,
-                            pos: project_pos(abs, origin, false)?,
-                            rot: u.rotation.map_or([0.0, 0.0, 0.0, 1.0], |r| {
-                                let q = r.to_quat();
-                                [q.x, q.y, q.z, q.w]
-                            }),
-                            vel: u.linear_velocity.map_or([0.0; 3], |v| [v.x, v.y, v.z]),
-                            half_extents: [0.25, 0.25, 0.25],
-                            local_center: [0.0; 3],
-                            local_com: [0.0; 3],
-                        };
-                        push_body(
-                            &mut self.next_bodies,
-                            &mut self.next_abs,
-                            body,
-                            abs,
-                            max_bodies,
-                        )?;
-                    }
+                    let Some(DeltaPosition3d::Absolute(q)) = u.position else {
+                        return Err(MALFORMED);
+                    };
+                    let abs = [
+                        dequantize_dyadic_i64(q[0], u32::from(pos_fb)),
+                        dequantize_dyadic_i64(q[1], u32::from(pos_fb)),
+                        dequantize_dyadic_i64(q[2], u32::from(pos_fb)),
+                    ];
+                    let body = LiveInspectorBody {
+                        id: uid,
+                        kind: 2,
+                        awake: apply_sleep_new(u.flags)?,
+                        pos: project_pos(abs, origin, false)?,
+                        rot: u.rotation.map_or([0.0, 0.0, 0.0, 1.0], |r| {
+                            let q = r.to_quat();
+                            [q.x, q.y, q.z, q.w]
+                        }),
+                        vel: u.linear_velocity.map_or([0.0; 3], |v| [v.x, v.y, v.z]),
+                        half_extents: [0.25, 0.25, 0.25],
+                        local_center: [0.0; 3],
+                        local_com: [0.0; 3],
+                    };
+                    push_body(
+                        &mut self.next_bodies,
+                        &mut self.next_abs,
+                        body,
+                        abs,
+                        max_bodies,
+                    )?;
                     ui += 1;
                 }
                 (None, None) => break,
@@ -871,5 +879,49 @@ mod tests {
         let c = frame.bodies[0].center();
         assert!(abs_f32(c[0] - 1.0) < 1e-3, "{c:?}");
         assert!(abs_f32(c[1] - 2.75) < 1e-3, "{c:?}");
+
+        // Sorted 2D keyframe must canonicalize world_positions[i][2] to 0.0.
+        let mut kf_z = kf;
+        kf_z.world_positions = alloc::vec![[101.0, 202.0, 42.0]];
+        let mut kf_z_bytes = Vec::new();
+        kf_z.write_binary(None, &mut kf_z_bytes).unwrap();
+        let mut session_z = LiveInspectorSession::new();
+        let committed = session_z.ingest_binary(&kf_z_bytes).unwrap();
+        assert_eq!(committed.world_positions[0][2], 0.0);
+
+        // Relative or None delta for an unknown body must return BinaryMalformed.
+        for bad_pos in [Some(DeltaPosition2d::Relative([1, 2])), None] {
+            let mut bad_d = Vec::new();
+            encode_delta_2d(
+                &DeltaFrame2d {
+                    world_kind: WorldKind::World2dF64,
+                    quant: DeltaQuantConfig {
+                        position_frac_bits: 4,
+                        velocity_frac_bits: 4,
+                        quat_precision: QuatPrecision::Bits32,
+                    },
+                    base_tick: 5,
+                    target_tick: 6,
+                    bodies: alloc::vec![BodyDelta2d {
+                        body_id: BodyId::from_raw(99, 1),
+                        position: bad_pos,
+                        rotation: None,
+                        linear_velocity: None,
+                        angular_velocity: None,
+                        flags: BodyDeltaFlags::from_transition(SleepTransition::Unchanged, false),
+                    }],
+                    removed_bodies: Vec::new(),
+                },
+                &mut bad_d,
+            )
+            .unwrap();
+            let mut bad_inc = Vec::new();
+            inc.write_binary(Some(&bad_d), &mut bad_inc).unwrap();
+            assert_eq!(
+                session_z.ingest_binary(&bad_inc),
+                Err(PhysicsError::BinaryMalformed)
+            );
+            assert_eq!(session_z.frame().unwrap().tick, 5);
+        }
     }
 }

@@ -909,8 +909,11 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
         if enclosed {
             last_good = Some(current);
         }
+        let finish_or_fail = |good: Option<(Vec3, Vertex)>| {
+            good.map_or(EpaOutcome::Failed, |(n, w)| EpaOutcome::Hit(n, w))
+        };
         let Some(next) = pair.sample(face.n) else {
-            return EpaOutcome::Hit(current.0, current.1);
+            return finish_or_fail(last_good);
         };
         let height = wide(face.n).dot(wide(next.p)) as f32;
         // Jolt separating-axis exit: if support along outward normal is negative, cores don't overlap.
@@ -922,12 +925,14 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
             if let Some((n, w)) = refine_depth(pair, s, max_f32(0.0, face.d), upper) {
                 return EpaOutcome::Hit(n, w);
             }
-            return EpaOutcome::Hit(current.0, current.1);
+            return finish_or_fail(last_good);
         }
         let face_d = max_f32(0.0, face.d);
-        if height - face_d <= 1.0e-6 * max_f32(1.0, face_d) || v[..i].iter().any(|x| x.p == next.p)
-        {
+        if height - face_d <= 1.0e-6 * max_f32(1.0, face_d) {
             return EpaOutcome::Hit(current.0, current.1);
+        }
+        if v[..i].iter().any(|x| x.p == next.p) {
+            return finish_or_fail(last_good);
         }
 
         // Classify every live face before extracting the boundary. The
@@ -992,7 +997,7 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
             staged[k] = f;
         }
         if !all_built {
-            return EpaOutcome::Hit(current.0, current.1);
+            return finish_or_fail(last_good);
         }
         if has_defect {
             // Jolt defect verification: confirm normal is not 180-deg inverted.
@@ -1005,7 +1010,7 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
                     }
                 }
             }
-            return EpaOutcome::Hit(current.0, current.1);
+            return finish_or_fail(last_good);
         }
 
         // Commit: mark removed faces, append new faces, and stitch all base + radial twin edges.
@@ -1293,5 +1298,50 @@ mod depth_tests {
             panic!("missing penetration");
         };
         assert!((n.dot(w.p) - 2.).abs() < 1e-5);
+    }
+
+    struct StallOnBoundaryFace;
+    impl ConvexSupport3d for StallOnBoundaryFace {
+        fn support(&self, d: Vec3) -> Vec3 {
+            // Return NaN along the unenclosed boundary normal (-Y) so EPA exits early
+            // before any face encloses the origin, proving it returns Failed rather than
+            // a bogus zero-depth Hit from the boundary face.
+            if d.y < -0.5 {
+                return Vec3::splat(f32::NAN);
+            }
+            Vec3::new(
+                if d.x >= 0.0 { 1.0 } else { -1.0 },
+                if d.y >= 0.0 { 1.0 } else { -1.0 },
+                if d.z >= 0.0 { 1.0 } else { -1.0 },
+            )
+        }
+        fn radius(&self) -> f32 {
+            0.0
+        }
+    }
+
+    #[test]
+    fn unenclosed_epa_early_exit_returns_failed_instead_of_zero_depth_hit() {
+        let s: &dyn ConvexSupport3d = &StallOnBoundaryFace;
+        let b = Box3d::try_new(Vec3::ONE).unwrap();
+        let pair = Pair {
+            a: ShapeSupport::Custom(s),
+            b: ShapeSupport::Box(&b),
+            ta: Transform3::IDENTITY,
+            tb: Transform3::IDENTITY,
+        };
+        // Seed a boundary tetrahedron whose bottom face contains the origin (y = 0, outward normal -Y).
+        let v = [
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(-2.0, 0.0, 2.0),
+            Vec3::new(-2.0, 0.0, -2.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ]
+        .map(|p| Vertex {
+            p,
+            ..Default::default()
+        });
+        let simplex = Simplex { v, n: 4 };
+        assert!(matches!(epa(&pair, simplex), EpaOutcome::Failed));
     }
 }

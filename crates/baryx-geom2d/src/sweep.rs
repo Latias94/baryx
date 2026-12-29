@@ -170,26 +170,72 @@ impl ConstraintPlane2d {
         Self { normal, offset: 0. }
     }
 }
-// A violated wall fixes one coordinate. Each preceding wall then clips
-// one endpoint of the remaining interval along its tangent.
-fn project(input: DVec2, rows: impl Iterator<Item = (DVec2, f64)> + Clone) -> DVec2 {
+const UNBOUNDED_CAP: f32 = f32::MAX * 0.5;
+const MIN_NONFLUSHED: f32 = 1.0e-20;
+
+// Randomized Seidel projection in 2D using a zero-alloc deterministic bijection.
+// A violated wall fixes a 1D line; earlier walls bound an explicit [t_lo, t_hi]
+// interval so infeasible systems abort immediately in O(N) expected time.
+fn project(input: DVec2, total: usize, row_at: impl Fn(usize) -> (DVec2, f64)) -> Option<DVec2> {
+    use baryx_foundation::math::{DeterministicPermutation, clamp_f64, max_f64, min_f64};
     let mut v = input;
-    for (i, (n, h)) in rows.clone().enumerate() {
-        if n.dot(v) >= h {
+    let perm = DeterministicPermutation::new(total);
+    for (step_i, idx_i) in perm.clone().enumerate() {
+        let (n, h) = row_at(idx_i);
+        let n2 = n.length_squared();
+        if n2 == 0. {
+            if h > 0. {
+                return None;
+            }
             continue;
         }
-        v = input + n * ((h - n.dot(input)) / n.length_squared());
-        for (m, k) in rows.clone().take(i) {
-            if m.dot(v) >= k {
+        let tol_i = 32. * f64::EPSILON * (n.abs().dot(v.abs()) + h.abs());
+        if n.dot(v) >= h - tol_i {
+            continue;
+        }
+        let p0 = n * (h / n2);
+        let dir = DVec2::new(-n.y, n.x);
+        let t_opt = dir.dot(input - p0) / n2;
+        let mut t_lo = f64::NEG_INFINITY;
+        let mut t_hi = f64::INFINITY;
+        for idx_j in perm.clone().take(step_i) {
+            #[cfg(test)]
+            tests::PLANE_STEPS_2D.with(|c| c.set(c.get() + 1));
+            let (m, k) = row_at(idx_j);
+            let rate = m.dot(dir);
+            let rhs = k - m.dot(p0);
+            if rate.abs() <= 32. * f64::EPSILON * m.abs().dot(dir.abs()) {
+                let ptol = 32. * f64::EPSILON * (m.abs().dot(p0.abs()) + k.abs());
+                if rhs > ptol {
+                    return None;
+                }
                 continue;
             }
-            let det = n.perp_dot(m);
-            if det != 0. {
-                v = DVec2::new((h * m.y - k * n.y) / det, (k * n.x - h * m.x) / det);
+            let bound = rhs / rate;
+            if rate > 0. {
+                t_lo = max_f64(t_lo, bound);
+            } else {
+                t_hi = min_f64(t_hi, bound);
+            }
+            if t_lo > t_hi
+                && (!t_lo.is_finite()
+                    || !t_hi.is_finite()
+                    || t_lo - t_hi > 32. * f64::EPSILON * (t_lo.abs() + t_hi.abs() + 1.))
+            {
+                return None;
             }
         }
+        let t = if t_lo <= t_hi {
+            clamp_f64(t_opt, t_lo, t_hi)
+        } else {
+            0.5 * (t_lo + t_hi)
+        };
+        v = p0 + dir * t;
+        if !v.is_finite() {
+            return None;
+        }
     }
-    v
+    v.is_finite().then_some(v)
 }
 /// Closest velocity satisfying all walls and absolute per-axis speed caps.
 /// Invalid inputs or absence of a feasible rounded solution stop the body.
@@ -204,11 +250,18 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
     {
         return Vec2::ZERO;
     }
-    let cap = max_velocity.abs();
+    let bound = |v: f32| {
+        if v.abs() < UNBOUNDED_CAP {
+            v.abs()
+        } else {
+            f32::MAX
+        }
+    };
+    let cap = Vec2::new(bound(max_velocity.x), bound(max_velocity.y));
     let mut cap_planes = [ConstraintPlane2d::fixed(Vec2::ZERO); 4];
     let mut cap_count = 0usize;
     for (n, c) in [(Vec2::X, cap.x), (Vec2::Y, cap.y)] {
-        if c < f32::MAX {
+        if c < UNBOUNDED_CAP {
             cap_planes[cap_count] = ConstraintPlane2d {
                 normal: n,
                 offset: -c,
@@ -223,8 +276,8 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
 
     let feasible = |v: Vec2| {
         v.is_finite()
-            && abs_f32(v.x) <= cap.x
-            && abs_f32(v.y) <= cap.y
+            && (cap.x >= UNBOUNDED_CAP || abs_f32(v.x) <= cap.x)
+            && (cap.y >= UNBOUNDED_CAP || abs_f32(v.y) <= cap.y)
             && planes.iter().all(|p| {
                 wide(p.normal).dot(wide(v)) >= f64::from(p.offset) && p.normal.dot(v) >= p.offset
             })
@@ -233,49 +286,57 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
     if feasible(velocity.flush_subnormal()) {
         return velocity.flush_subnormal();
     }
+    let total = planes.len() + cap_count;
     let solve = |margin: DVec2| {
-        project(
-            input,
-            planes
-                .iter()
-                .map(|p| {
-                    let n = wide(p.normal);
-                    (
-                        n,
-                        f64::from(p.offset) + n.x.abs() * margin.x + n.y.abs() * margin.y,
-                    )
-                })
-                .chain(
-                    cap_planes[..cap_count]
-                        .iter()
-                        .map(|p| (wide(p.normal), f64::from(p.offset))),
-                ),
-        )
+        project(input, total, |idx| {
+            if idx < planes.len() {
+                let p = planes[idx];
+                let n = wide(p.normal);
+                (
+                    n,
+                    f64::from(p.offset) + n.x.abs() * margin.x + n.y.abs() * margin.y,
+                )
+            } else {
+                let p = cap_planes[idx - planes.len()];
+                (wide(p.normal), f64::from(p.offset))
+            }
+        })
     };
-    let best = solve(DVec2::ZERO);
-    if !best.is_finite() {
+    let Some(best) = solve(DVec2::ZERO) else {
         return Vec2::ZERO;
-    }
+    };
     let rounded = narrow(best).min(cap).max(-cap).flush_subnormal();
     if feasible(rounded) {
         return rounded;
     }
     for step in [0., 0.25, 0.5, 1., 2., 4., 8.] {
-        let center = if step == 0. {
-            best
+        let Some(center) = (if step == 0. {
+            Some(best)
         } else {
             solve(DVec2::new(best.x.abs(), best.y.abs()) * (step * f64::from(f32::EPSILON)))
+        }) else {
+            continue;
         };
-        let ends = |x| {
+        let scale = baryx_foundation::math::max_f64(center.x.abs(), center.y.abs());
+        let zero_noise = 64. * f64::EPSILON * (scale + 1.);
+        let ends = |x: f64| {
             let lo = narrow_down_f32(x);
             let hi = narrow_up_f32(x);
-            [lo.next_down(), lo, hi, hi.next_up()]
+            let nonflushed = if x > 0. && hi < MIN_NONFLUSHED {
+                MIN_NONFLUSHED
+            } else if x < 0. && lo > -MIN_NONFLUSHED {
+                -MIN_NONFLUSHED
+            } else {
+                hi
+            };
+            let snap_zero = if x.abs() <= zero_noise { 0. } else { lo };
+            [lo.next_down(), lo, hi, hi.next_up(), nonflushed, snap_zero]
         };
         let mut closest = None;
         let mut error = f64::INFINITY;
         for x in ends(center.x) {
             for y in ends(center.y) {
-                let v = Vec2::new(x, y).flush_subnormal();
+                let v = Vec2::new(x, y).min(cap).max(-cap).flush_subnormal();
                 let d = (wide(v) - best).length_squared();
                 if d < error && feasible(v) {
                     closest = Some(v);
@@ -932,8 +993,12 @@ pub use crate::distance::project_point_2d;
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use crate::{ChainSegment2d, Circle2d};
+    std::thread_local! {
+        pub(super) static PLANE_STEPS_2D: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
 
     #[test]
     fn support_alignment_breaks_ties_before_primitive_id() {
@@ -1033,5 +1098,58 @@ mod tests {
             );
             walls.reverse();
         }
+    }
+
+    #[test]
+    fn spiral_planes_and_infeasible_early_exit_stay_linear_in_2d() {
+        const N: usize = 600;
+        let mut planes = alloc::vec::Vec::with_capacity(N + 1);
+        for i in 0..N {
+            let a = (i as f32) * 0.01;
+            let (s, c) = baryx_foundation::math::sin_cos(a);
+            planes.push(ConstraintPlane2d {
+                normal: Vec2::new(c, s),
+                offset: -1.0,
+            });
+        }
+        PLANE_STEPS_2D.set(0);
+        let v = solve_planes_2d(&planes, Vec2::new(10.0, 0.0), Vec2::splat(100.0));
+        let steps_feasible = PLANE_STEPS_2D.get();
+        assert!(v.is_finite());
+        assert!(
+            steps_feasible < N * 40,
+            "2D Seidel degraded on {N} ordered planes: {steps_feasible} inner steps"
+        );
+
+        // Add contradicting wall -> infeasible must early-exit on first solve without 6 retries.
+        planes.push(ConstraintPlane2d {
+            normal: Vec2::X,
+            offset: 2.0,
+        });
+        planes.push(ConstraintPlane2d {
+            normal: -Vec2::X,
+            offset: 2.0,
+        });
+        PLANE_STEPS_2D.set(0);
+        assert_eq!(
+            solve_planes_2d(&planes, Vec2::new(10.0, 0.0), Vec2::splat(100.0)),
+            Vec2::ZERO
+        );
+        assert!(
+            PLANE_STEPS_2D.get() < N * 40,
+            "infeasible 2D planes caused excessive steps: {}",
+            PLANE_STEPS_2D.get()
+        );
+
+        // Subnormal positive offset must not lock to zero under flush_subnormal.
+        let sub_plane = [ConstraintPlane2d {
+            normal: Vec2::Y,
+            offset: 5e-21,
+        }];
+        let out = solve_planes_2d(&sub_plane, Vec2::ZERO, Vec2::splat(10.0));
+        assert!(
+            out.y >= 1e-20,
+            "expected non-flushed positive y, got {out:?}"
+        );
     }
 }

@@ -155,3 +155,122 @@ fn ray_exact_endpoint_does_not_drop_internal_nodes_across_leaf_counts_and_simd()
         }
     }
 }
+
+#[test]
+fn mixed_normal_and_wide_axes_do_not_drop_exact_grazing_point_leaf() {
+    let y_dir = f32::from_bits((127 + 127) << 23);
+    let y_pt = 3. * f32::from_bits((127 + 125) << 23);
+    let pt = xyz(5.25, y_pt, 0.);
+    let tree = Tree::build_sah(alloc::vec![Leaf {
+        bounds: Area::new(pt, pt),
+        leaf_id: 9,
+        tie_key: 1,
+        filter: CollisionFilter::ALL,
+    }]);
+    let ray = Ray {
+        origin: Vector::ZERO,
+        dir: xyz(7., y_dir, 0.),
+        max_t: 1.,
+    };
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+        let hit = tree
+            .cast_ray(ray, CollisionFilter::ALL, mode, |_, _, _| Some(0.75))
+            .expect("mixed normal+wide axis ray must not miss exact grazing point leaf");
+        assert_eq!(hit.leaf_id, 9);
+        assert_eq!(hit.t, 0.75);
+    }
+}
+
+#[test]
+fn rebased_exact_diagonal_grazing_point_leaf_is_preserved() {
+    let eps = f32::from_bits((127 - 24) << 23);
+    let pt = xyz(3. * eps, 7. * eps, 0.);
+    let chunk = Chunk::prepare(
+        DVector::ZERO,
+        alloc::vec![Leaf {
+            bounds: Area::new(pt, pt),
+            leaf_id: 11,
+            tie_key: 1,
+            filter: CollisionFilter::ALL,
+        }],
+    );
+    let origin = DVector::X * -3e8 + DVector::Y * -7e8;
+    let dir = xyz(3., 7., 0.);
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+        let hit = chunk
+            .cast_ray_f64_rebased(origin, dir, 2e8, CollisionFilter::ALL, mode, |_, _, t, _| {
+                Some(t)
+            })
+            .expect("rebased diagonal ray must not drop exact grazing point leaf");
+        assert_eq!(hit.leaf_id, 11);
+    }
+}
+
+#[test]
+fn wide_single_leaf_hit_past_f32_max_parameter_is_visited() {
+    let dir = Vector::X * 1e-37;
+    let bounds = Area::new(xyz(0., 0., 0.), xyz(100., 1., 1.));
+    let chunk = Chunk::prepare(
+        DVector::ZERO,
+        alloc::vec![Leaf {
+            bounds,
+            leaf_id: 42,
+            tie_key: 1,
+            filter: CollisionFilter::ALL,
+        }],
+    );
+    let target_x = 100.0f32;
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+        let hit = chunk
+            .cast_ray_f64_rebased(
+                DVector::ZERO,
+                dir,
+                1e40,
+                CollisionFilter::ALL,
+                mode,
+                |_, origin, _, limit| {
+                    let t = (target_x - origin.x) / dir.x;
+                    (t >= 0. && t <= limit).then_some(t)
+                },
+            )
+            .expect("hit at x=100 inside large single leaf must not be truncated at f32::MAX");
+        assert_eq!(hit.leaf_id, 42);
+        assert!((hit.t - 100.0 / f64::from(dir.x)).abs() <= 1e33);
+    }
+}
+
+#[test]
+fn distant_rebase_preserves_tied_leaf_without_rounding_offset_up() {
+    let chunk = Chunk::prepare(
+        DVector::ZERO,
+        alloc::vec![
+            Leaf {
+                bounds: Area::new(xyz(0., -1., -1.), xyz(1., 1., 1.)),
+                leaf_id: 2,
+                tie_key: 2,
+                filter: CollisionFilter::ALL,
+            },
+            Leaf {
+                bounds: Area::new(xyz(0., -1., -1.), xyz(1., 1., 1.)),
+                leaf_id: 1,
+                tie_key: 1,
+                filter: CollisionFilter::ALL,
+            },
+        ],
+    );
+    let origin = DVector::X * -1e20;
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+        let hit = chunk
+            .cast_ray_f64_rebased(
+                origin,
+                Vector::X,
+                1.0001e20,
+                CollisionFilter::ALL,
+                mode,
+                |_, _, entry, _| Some(entry),
+            )
+            .unwrap();
+        assert_eq!(hit.tie_key, 1);
+        assert_eq!(hit.leaf_id, 1);
+    }
+}

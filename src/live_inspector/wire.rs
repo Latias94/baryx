@@ -955,6 +955,23 @@ impl LiveInspectorFrame {
         bytes: &'a [u8],
         limits: BinaryLimits,
     ) -> Result<Option<&'a [u8]>> {
+        self.decode_binary_inner(bytes, limits, true)
+    }
+
+    pub(super) fn decode_binary_with_limits_for_session<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        limits: BinaryLimits,
+    ) -> Result<Option<&'a [u8]>> {
+        self.decode_binary_inner(bytes, limits, false)
+    }
+
+    fn decode_binary_inner<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        limits: BinaryLimits,
+        verify_delta: bool,
+    ) -> Result<Option<&'a [u8]>> {
         if bytes.len() > limits.max_total_bytes {
             return Err(PhysicsError::BinaryLimitExceeded {
                 kind: BinaryLimitKind::TotalBytes,
@@ -1007,7 +1024,9 @@ impl LiveInspectorFrame {
         };
         let delta = if payload == 1 {
             let packet = blob_limited(r, limits.max_total_bytes)?;
-            self.check_delta(packet, delta_limits)?;
+            if verify_delta {
+                self.check_delta(packet, delta_limits)?;
+            }
             self.bodies.clear();
             Some(packet)
         } else {

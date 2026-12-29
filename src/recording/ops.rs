@@ -250,14 +250,14 @@ macro_rules! recording_ops {
             9 / 10 ApplyImpulse => apply_impulse {
                 /// Target dynamic body handle.
                 body_id: BodyId => read_body_id, write_body_id;
-                /// Linear impulse in N璺痵.
+                /// Linear impulse in N·s.
                 impulse: Vector => read_vector, write_vector;
             }
             /// Apply a linear impulse at a world-space point.
             10 / 11 ApplyImpulseAtPoint => apply_impulse_at_point {
                 /// Target dynamic body handle.
                 body_id: BodyId => read_body_id, write_body_id;
-                /// Linear impulse in N璺痵.
+                /// Linear impulse in N·s.
                 impulse: Vector => read_vector, write_vector;
                 /// Application point in world coordinates.
                 point: $point => $read_point, $write_point;
@@ -266,14 +266,14 @@ macro_rules! recording_ops {
             11 / 12 ApplyTorque => apply_torque {
                 /// Target dynamic body handle.
                 body_id: BodyId => read_body_id, write_body_id;
-                /// Torque in N璺痬.
+                /// Torque in N·m.
                 torque: Angular => read_angular, write_angular;
             }
             /// Apply an angular impulse.
             12 / 13 ApplyAngularImpulse => apply_angular_impulse {
                 /// Target dynamic body handle.
                 body_id: BodyId => read_body_id, write_body_id;
-                /// Angular impulse in N璺痬璺痵.
+                /// Angular impulse in N·m·s.
                 impulse: Angular => read_angular, write_angular;
             }
             /// Create a joint with optional break thresholds.
@@ -292,7 +292,7 @@ macro_rules! recording_ops {
                 joint_id: JointId => read_joint_id, write_joint_id;
                 /// Maximum reaction force in newtons.
                 force: Option<f32> => read_opt_f32, write_opt_f32;
-                /// Maximum reaction torque in N璺痬.
+                /// Maximum reaction torque in N·m.
                 torque: Option<f32> => read_opt_f32, write_opt_f32;
             }
         }

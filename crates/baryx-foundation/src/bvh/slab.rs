@@ -16,8 +16,38 @@ pub(super) fn padded_limit(t: f32) -> f32 {
     }
 }
 
+/// Directed-rounded division bounds `(lo, hi)` for exact `(num_hi + num_lo) / d`.
+/// When `num_hi + num_lo` is an exact two-term difference, guarantees
+/// `lo <= (num_hi + num_lo) / d <= hi` without over-padding exact quotients.
+#[inline]
+fn exact_div_bounds(num_hi: f64, num_lo: f64, d: f64) -> (f64, f64) {
+    let (nh, nl, den) = if d > 0. {
+        (num_hi, num_lo, d)
+    } else {
+        (-num_hi, -num_lo, -d)
+    };
+    let q = nh / den;
+    if !q.is_finite() {
+        return (q, q);
+    }
+    let (p, e) = crate::math::two_prod_f64(q, den);
+    if !p.is_finite() {
+        return (q.next_down(), q.next_up());
+    }
+    let rem = crate::math::compensated_sum4_f64(nh, nl, -p, -e);
+    if rem < 0. {
+        (q.next_down(), q)
+    } else if rem > 0. {
+        (q, q.next_up())
+    } else {
+        (q, q)
+    }
+}
+
 /// Intersect a point or box sweep before narrowing. Only the root interval is
-/// padded for relocation. Leaf entries use the closed, unpadded global clip.
+/// padded for relocation. Leaf entries preserve rounded-to-nearest `f64` times
+/// when the interval is non-empty, and verify exact directed-rounded EFT bounds
+/// on near-grazing misses so exact diagonal point leaves are never dropped.
 pub(super) fn ray_interval<const N: usize>(
     origin: [(f64, f64); N],
     dir: [f64; N],
@@ -48,6 +78,86 @@ pub(super) fn ray_interval<const N: usize>(
             lo = lo.next_down();
             hi = hi.next_up();
         }
+        enter = crate::math::max_f64(enter, lo);
+        exit = crate::math::min_f64(exit, hi);
+    }
+    if enter <= exit {
+        return Some((crate::math::canonicalize_zero_f64(enter), exit));
+    }
+    if pad > 0. {
+        return None;
+    }
+    // Cold grazing-boundary verification with exact two_diff + directed division.
+    let mut exact_enter = 0.;
+    let mut exact_exit = max_t;
+    for i in 0..N {
+        let (lower, upper) = origin[i];
+        let min = f64::from(bounds[i].0);
+        let max = f64::from(bounds[i].1);
+        if dir[i] == 0. {
+            if upper < min || lower > max {
+                return None;
+            }
+            continue;
+        }
+        let ((nh, nl), (fh, fl)) = if dir[i] > 0. {
+            (
+                crate::math::two_diff_f64(min, upper),
+                crate::math::two_diff_f64(max, lower),
+            )
+        } else {
+            (
+                crate::math::two_diff_f64(max, lower),
+                crate::math::two_diff_f64(min, upper),
+            )
+        };
+        let (lo, _) = exact_div_bounds(nh, nl, dir[i]);
+        let (_, hi) = exact_div_bounds(fh, fl, dir[i]);
+        exact_enter = crate::math::max_f64(exact_enter, lo);
+        exact_exit = crate::math::min_f64(exact_exit, hi);
+        if exact_enter > exact_exit {
+            return None;
+        }
+    }
+    Some((crate::math::canonicalize_zero_f64(exact_enter), exact_exit))
+}
+
+/// Intersect a ray against `bounds` directly relative to `base` (`p(base) = origin + dir * base`)
+/// so large `origin` and `dir * base` cancel before division, preserving local precision even at
+/// extreme world coordinates (`|origin| ~ 1e20`).
+pub(super) fn ray_interval_from_base<const N: usize>(
+    origin: [(f64, f64); N],
+    dir: [f64; N],
+    base: f64,
+    bounds: [(f32, f32); N],
+    max_t: f64,
+) -> Option<(f64, f64)> {
+    let mut enter = 0.;
+    let mut exit = crate::math::max_f64(0., max_t - base);
+    for i in 0..N {
+        let (lower, upper) = origin[i];
+        let min = f64::from(bounds[i].0);
+        let max = f64::from(bounds[i].1);
+        if dir[i] == 0. {
+            if upper < min || lower > max {
+                return None;
+            }
+            continue;
+        }
+        let (p, e) = crate::math::two_prod_f64(dir[i], base);
+        let (near_num, far_num) = if dir[i] > 0. {
+            (
+                crate::math::compensated_sum4_f64(min, -upper, -p, -e),
+                crate::math::compensated_sum4_f64(max, -lower, -p, -e),
+            )
+        } else {
+            (
+                crate::math::compensated_sum4_f64(max, -lower, -p, -e),
+                crate::math::compensated_sum4_f64(min, -upper, -p, -e),
+            )
+        };
+        let (lo, _) = exact_div_bounds(near_num, 0., dir[i]);
+        let (_, hi) = exact_div_bounds(far_num, 0., dir[i]);
         enter = crate::math::max_f64(enter, lo);
         exit = crate::math::min_f64(exit, hi);
         if enter > exit {
@@ -126,7 +236,9 @@ impl RebasedBest {
 }
 
 /// Keep the traversal and clip in global time when one f32 interval cannot
-/// cover the chunk. A candidate's exact entry becomes its own local zero.
+/// cover the chunk. A candidate's exact entry becomes its own local zero; if a
+/// single leaf still spans more than `f32::MAX` in parameter space, step across
+/// `[entry, min(exit, clip)]` in bounded `f32::MAX` segments.
 #[cold]
 pub(super) fn visit_wide<const N: usize>(
     origin: [(f64, f64); N],
@@ -137,38 +249,57 @@ pub(super) fn visit_wide<const N: usize>(
     mut visit: impl FnMut(usize, [f32; N], f32, f64) -> super::VisitControl,
 ) -> f64 {
     use super::{CHILD_INDEX_MASK, IS_LEAF_BIT, TraversalStack, VisitControl};
-    use crate::math::{clamp_f32, min_f32};
-    let root = (0u32, 0., [(0., 0.); N]);
+    use crate::math::{clamp_f32, min_f32, min_f64};
+    const MAX_LEAF_SEGMENTS: usize = 1024;
+    let root = (0u32, 0., clip, [(0., 0.); N]);
     let mut stack = TraversalStack::filled(root);
     stack.push(root);
     let mut base = start;
-    while let Some((id, entry, bounds)) = stack.pop() {
+    while let Some((id, entry, exit, bounds)) = stack.pop() {
         if entry > clip {
             continue;
         }
         let index = (id & CHILD_INDEX_MASK) as usize;
         if id & IS_LEAF_BIT != 0 {
-            // Division to obtain entry can put the point just outside a face.
-            let point = core::array::from_fn(|i| {
-                let (lo, hi) = bounds[i];
-                clamp_f32(rebase_axis(origin[i].0, dir[i], entry).0, lo, hi)
-            });
-            let limit = min_f32(narrow_up_f32(clip - entry), f32::MAX);
-            match visit(index, point, limit, entry) {
-                VisitControl::Stop => return entry,
-                VisitControl::Clip(t) if t >= 0. && t <= limit && entry + f64::from(t) <= clip => {
-                    base = entry;
-                    clip = entry + f64::from(t);
+            let mut seg_start = entry;
+            for _ in 0..MAX_LEAF_SEGMENTS {
+                let seg_end = min_f64(exit, clip);
+                if seg_start > seg_end {
+                    break;
                 }
-                _ => {}
+                // Division to obtain entry can put the point just outside a face.
+                let point = core::array::from_fn(|i| {
+                    let (lo, hi) = bounds[i];
+                    clamp_f32(rebase_axis(origin[i].0, dir[i], seg_start).0, lo, hi)
+                });
+                let limit = min_f32(narrow_up_f32(clip - seg_start), f32::MAX);
+                match visit(index, point, limit, seg_start) {
+                    VisitControl::Stop => return seg_start,
+                    VisitControl::Clip(t)
+                        if t >= 0. && t <= limit && seg_start + f64::from(t) <= clip =>
+                    {
+                        base = seg_start;
+                        clip = seg_start + f64::from(t);
+                        break;
+                    }
+                    _ => {}
+                }
+                if seg_end - seg_start <= f64::from(f32::MAX) {
+                    break;
+                }
+                let next = seg_start + f64::from(f32::MAX);
+                if !next.is_finite() || next <= seg_start {
+                    break;
+                }
+                seg_start = next;
             }
         } else {
             let first = stack.len;
             for slot in 0..4 {
                 if let Some((id, bounds)) = child(index, slot)
-                    && let Some((t, _)) = ray_interval(origin, dir, bounds, clip, 0.)
+                    && let Some((t, t_exit)) = ray_interval(origin, dir, bounds, clip, 0.)
                 {
-                    stack.insert(first, (id, t, bounds), |a, b| a.1 >= b.1);
+                    stack.insert(first, (id, t, t_exit, bounds), |a, b| a.1 >= b.1);
                 }
             }
         }
@@ -204,6 +335,16 @@ pub(super) struct PreparedAxis<S: Simd4> {
 }
 
 impl<S: Simd4> PreparedAxis<S> {
+    #[inline(always)]
+    pub(super) fn is_wide(&self) -> bool {
+        self.wide
+    }
+
+    #[inline(always)]
+    pub(super) fn set_wide(&mut self) {
+        self.wide = true;
+    }
+
     #[inline(always)]
     pub(super) fn new(s: S, query: (f32, f32), dir: f32, root: (f32, f32), max_t: f32) -> Self {
         let (lo, hi) = query;
@@ -295,10 +436,20 @@ pub(super) struct PreparedSweep3d<S: Simd4> {
 impl<S: Simd4> PreparedSweep3d<S> {
     #[inline(always)]
     pub(super) fn new(s: S, q: Aabb3, d: Vec3, root: Aabb3, max_t: f32) -> Self {
+        let mut x = PreparedAxis::new(s, (q.min.x, q.max.x), d.x, (root.min.x, root.max.x), max_t);
+        let mut y = PreparedAxis::new(s, (q.min.y, q.max.y), d.y, (root.min.y, root.max.y), max_t);
+        let mut z = PreparedAxis::new(s, (q.min.z, q.max.z), d.z, (root.min.z, root.max.z), max_t);
+        // Never mix fast reciprocal rounding on one axis with unpadded wide_interval
+        // bounds on another; promote all axes together on cold wide rays.
+        if x.is_wide() || y.is_wide() || z.is_wide() {
+            x.set_wide();
+            y.set_wide();
+            z.set_wide();
+        }
         Self {
-            x: PreparedAxis::new(s, (q.min.x, q.max.x), d.x, (root.min.x, root.max.x), max_t),
-            y: PreparedAxis::new(s, (q.min.y, q.max.y), d.y, (root.min.y, root.max.y), max_t),
-            z: PreparedAxis::new(s, (q.min.z, q.max.z), d.z, (root.min.z, root.max.z), max_t),
+            x,
+            y,
+            z,
             zero_u: s.splat_u32(0),
             zero_f: s.splat_f32(0.0),
         }

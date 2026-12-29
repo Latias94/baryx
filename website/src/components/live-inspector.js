@@ -287,6 +287,12 @@ export function createWasmLiveInspector(api) {
       if (!bytes) {
         return { ok: false, error: 'Binary input must be an ArrayBuffer or TypedArray' };
       }
+      if (bytes.byteLength > MAX_LIVE_MESSAGE_BYTES) {
+        return {
+          ok: false,
+          error: `Binary frame (${bytes.byteLength} bytes) exceeds maximum allowed wire size (${MAX_LIVE_MESSAGE_BYTES} bytes)`,
+        };
+      }
       const ptr = api.live_inspector_in_ptr(bytes.byteLength);
       if (!ptr && bytes.byteLength > 0) {
         return { ok: false, error: 'Binary frame exceeds maximum allowed wire size' };

@@ -61,19 +61,13 @@ pub fn two_prod_f64(mut a: f64, mut b: f64) -> (f64, f64) {
 // Grow a non-overlapping expansion in place. Each input adds at most one
 // component, and zero elimination leaves the low components in ascending order.
 #[inline]
-fn expansion_sum<const N: usize>(mut terms: [f64; N]) -> f64 {
+fn grow_expansion(terms: &mut [f64], count: usize) -> usize {
     let mut len = 0;
-    for i in 0..N {
-        // Cancel first if two same-sign high terms could overflow.
-        if len > 0 && (terms[len - 1].abs() >= f64::MAX / 2. || terms[i].abs() >= f64::MAX / 2.) {
-            let high = terms[len - 1];
-            if let Some(j) =
-                (i..N).find(|&j| terms[j].is_sign_negative() != high.is_sign_negative())
-            {
-                terms.swap(i, j);
-            }
-        }
+    for i in 0..count {
         let mut hi = terms[i];
+        if hi == 0. {
+            continue;
+        }
         let mut n = 0;
         for j in 0..len {
             let (sum, lo) = two_sum_f64(hi, terms[j]);
@@ -89,14 +83,20 @@ fn expansion_sum<const N: usize>(mut terms: [f64; N]) -> f64 {
         }
         len = n;
     }
-    // Collapse from the high end. At a halfway case the sign of the next
-    // nonzero component decides which side of the midpoint the exact sum lies on.
+    len
+}
+
+// Collapse from the high end. At a halfway case the sign of the next
+// nonzero component (or an infinitesimal sticky tail) breaks ties exactly.
+#[inline]
+fn collapse_expansion(terms: &[f64], sticky_sign: f64) -> f64 {
     let mut hi = 0.;
-    for j in (0..len).rev() {
+    for j in (0..terms.len()).rev() {
         let (sum, lo) = two_sum_f64(hi, terms[j]);
         hi = sum;
         if lo != 0. {
-            if j > 0 && lo.is_sign_negative() == terms[j - 1].is_sign_negative() {
+            let next_sign = if j > 0 { terms[j - 1] } else { sticky_sign };
+            if next_sign != 0. && lo.is_sign_negative() == next_sign.is_sign_negative() {
                 let step = lo + lo;
                 if (hi + step) - hi == step {
                     hi += step;
@@ -106,6 +106,150 @@ fn expansion_sum<const N: usize>(mut terms: [f64; N]) -> f64 {
         }
     }
     canonicalize_zero_f64(hi)
+}
+
+#[cold]
+fn expansion_sum_extreme<const N: usize>(terms: [f64; N]) -> f64 {
+    if terms.iter().any(|x| !x.is_finite()) {
+        return canonicalize_zero_f64(terms.into_iter().fold(0., |a, b| a + b));
+    }
+    // Split at an exact power of two so high terms can be scaled down by 2^-6
+    // (eliminating all intermediate overflow up to N <= 64) without disturbing
+    // subnormal/small low terms if the high terms cancel identically.
+    const SPLIT: f64 = f64::from_bits((1023 + 256) << 52);
+    const DOWN: f64 = 1.0 / 64.0;
+    const UP: f64 = 64.0;
+    let mut hi_terms = [0.; N];
+    let mut lo_terms = [0.; N];
+    let (mut hi_count, mut lo_count) = (0, 0);
+    for x in terms {
+        if x.abs() >= SPLIT {
+            hi_terms[hi_count] = x * DOWN;
+            hi_count += 1;
+        } else if x != 0. {
+            lo_terms[lo_count] = x;
+            lo_count += 1;
+        }
+    }
+    let hi_len = grow_expansion(&mut hi_terms, hi_count);
+    let lo_len = grow_expansion(&mut lo_terms, lo_count);
+    if hi_len == 0 {
+        return collapse_expansion(&lo_terms[..lo_len], 0.);
+    }
+    if hi_terms[hi_len - 1].abs() < f64::MAX / (UP * 2.0) {
+        let mut combined = [0.; N];
+        let mut count = 0;
+        for &x in &lo_terms[..lo_len] {
+            combined[count] = x;
+            count += 1;
+        }
+        for &x in &hi_terms[..hi_len] {
+            combined[count] = x * UP;
+            count += 1;
+        }
+        let len = grow_expansion(&mut combined, count);
+        return collapse_expansion(&combined[..len], 0.);
+    }
+    let sticky = if lo_len > 0 { lo_terms[lo_len - 1] } else { 0. };
+    canonicalize_zero_f64(collapse_expansion(&hi_terms[..hi_len], sticky) * UP)
+}
+
+#[inline]
+fn expansion_sum<const N: usize>(mut terms: [f64; N]) -> f64 {
+    // Any term >= f64::MAX / 4 could overflow during intermediate Shewchuk growth.
+    if terms
+        .iter()
+        .any(|x| !x.is_finite() || x.abs() >= f64::MAX * 0.25)
+    {
+        return expansion_sum_extreme(terms);
+    }
+    let len = grow_expansion(&mut terms, N);
+    collapse_expansion(&terms[..len], 0.)
+}
+
+/// Deterministic, zero-allocation, cross-ISA-identical pseudo-random bijection over `0..len`.
+///
+/// Uses a 4-round balanced Feistel network on the smallest even-bit domain `2^(2k) >= len`
+/// with cycle-walking, guaranteeing `O(len)` total time and exact permutation semantics.
+#[derive(Clone, Debug)]
+pub struct DeterministicPermutation {
+    len: u64,
+    domain: u64,
+    cursor: u64,
+    half: u32,
+    mask: u64,
+}
+
+impl DeterministicPermutation {
+    /// Construct a deterministic permutation iterator over `0..len`.
+    #[inline]
+    pub fn new(len: usize) -> Self {
+        let len64 = len as u64;
+        if len64 <= 1 {
+            return Self {
+                len: len64,
+                domain: len64,
+                cursor: 0,
+                half: 0,
+                mask: 0,
+            };
+        }
+        let raw_bits = (64 - (len64 - 1).leading_zeros()).max(2);
+        let bits = (raw_bits + 1) & !1;
+        let half = bits / 2;
+        let mask = (1u64 << half) - 1;
+        let domain = 1u64 << bits;
+        Self {
+            len: len64,
+            domain,
+            cursor: 0,
+            half,
+            mask,
+        }
+    }
+
+    #[inline]
+    fn feistel(&self, x: u64) -> u64 {
+        let mut l = x & self.mask;
+        let mut r = (x >> self.half) & self.mask;
+        for k in [
+            0x9E37_79B9_7F4A_7C15u64,
+            0xBF58_476D_1CE4_E5B9u64,
+            0x94D0_49BB_1331_11EBu64,
+            0x27D4_EB2F_1656_67C5u64,
+        ] {
+            let f = r.wrapping_mul(k).wrapping_add(k ^ (r >> 1)) & self.mask;
+            let next_r = l ^ f;
+            l = r;
+            r = next_r;
+        }
+        l | (r << self.half)
+    }
+}
+
+impl Iterator for DeterministicPermutation {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.len <= 1 {
+            if self.cursor < self.len {
+                let out = self.cursor as usize;
+                self.cursor += 1;
+                return Some(out);
+            }
+            return None;
+        }
+        while self.cursor < self.domain {
+            let x = self.cursor;
+            self.cursor += 1;
+            let y = self.feistel(x);
+            if y < self.len {
+                return Some(y as usize);
+            }
+        }
+        None
+    }
 }
 
 /// Add three finite terms, preserving cancellation and rounding only the final expansion.
@@ -552,5 +696,57 @@ mod tests {
             exact_triangle_area_f64(DVec3::ZERO, DVec3::X * huge, DVec3::Y * huge).z,
             f64::INFINITY
         );
+    }
+
+    #[test]
+    fn compensated_sum_handles_all_permutations_near_f64_max_without_overflow() {
+        let m = f64::MAX;
+        let h = f64::from_bits((1023 + 970) << 52);
+        let a = m.next_down();
+        let vals4 = [a, -h, -m, 3. * h];
+        for i in 0..4 {
+            for j in 0..4 {
+                if j == i {
+                    continue;
+                }
+                for k in 0..4 {
+                    if k == i || k == j {
+                        continue;
+                    }
+                    let l = 6 - i - j - k;
+                    let sum = compensated_sum4_f64(vals4[i], vals4[j], vals4[k], vals4[l]);
+                    assert_eq!(sum.to_bits(), 0, "perm ({i},{j},{k},{l}) gave {sum}");
+                }
+            }
+        }
+        let vals3 = [a, -h, -m];
+        for i in 0..3 {
+            for j in 0..3 {
+                if j == i {
+                    continue;
+                }
+                let k = 3 - i - j;
+                assert_eq!(compensated_sum3_f64(vals3[i], vals3[j], vals3[k]), -3. * h);
+            }
+        }
+        let sub = f64::from_bits(1);
+        assert_eq!(compensated_sum3_f64(m, -m, sub), sub);
+        assert_eq!(compensated_sum4_f64(m, sub, -m, 0.), sub);
+    }
+
+    #[test]
+    fn deterministic_permutation_is_exact_bijection() {
+        for n in [0usize, 1, 2, 3, 4, 5, 7, 16, 17, 100, 600, 1025] {
+            let mut seen = alloc::vec![false; n];
+            let mut count = 0;
+            for idx in DeterministicPermutation::new(n) {
+                assert!(idx < n);
+                assert!(!seen[idx], "duplicate index {idx} for n={n}");
+                seen[idx] = true;
+                count += 1;
+            }
+            assert_eq!(count, n);
+            assert!(seen.into_iter().all(|v| v));
+        }
     }
 }

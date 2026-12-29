@@ -3,7 +3,7 @@
 // filter storage and SIMD kernels. No dimension checks occur during traversal.
 use super::slab::padded_limit;
 use super::{TraversalStack, VisitControl, visit_ordered};
-use crate::math::{canonicalize_zero_f32, max_f64, narrow_down_f32};
+use crate::math::{canonicalize_zero_f32, narrow_down_f32};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
@@ -838,12 +838,16 @@ impl Chunk {
             mode,
             |leaf, _, limit| {
                 let b = leaf.bounds;
-                let Some((entry, _)) =
-                    super::slab::ray_interval(orig_arr, dir_arr, axes(b.min, b.max), max_t, 0.)
-                else {
+                let Some((local_f64, _)) = super::slab::ray_interval_from_base(
+                    orig_arr,
+                    dir_arr,
+                    t_enter,
+                    axes(b.min, b.max),
+                    max_t,
+                ) else {
                     return VisitControl::Continue;
                 };
-                let local = narrow_down_f32(max_f64(0., entry - t_enter));
+                let local = narrow_down_f32(local_f64);
                 if local > limit {
                     return VisitControl::Continue;
                 }

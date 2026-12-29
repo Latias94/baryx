@@ -18,37 +18,92 @@ impl ConstraintPlane3d {
     }
 }
 const UNBOUNDED_CAP: f32 = f32::MAX * 0.5;
+const MIN_NONFLUSHED: f32 = 1.0e-20;
 
-// A violated half-space forces the new minimum onto its boundary. Repeat
-// on that plane and clip each intersection line against the earlier rows.
-fn project(input: DVec3, rows: impl Iterator<Item = (DVec3, f64)> + Clone) -> Option<DVec3> {
+// Randomized Seidel projection in 3D using a zero-alloc deterministic bijection.
+// A violated half-space forces the minimum onto its boundary; each 1D intersection
+// line explicitly tracks [t_lo, t_hi] and aborts immediately when infeasible.
+fn project(input: DVec3, total: usize, row_at: impl Fn(usize) -> (DVec3, f64)) -> Option<DVec3> {
+    use baryx_foundation::math::{DeterministicPermutation, clamp_f64, max_f64, min_f64};
     let mut v = input;
-    for (i, (n, h)) in rows.clone().enumerate() {
+    let perm = DeterministicPermutation::new(total);
+    for (step_i, idx_i) in perm.clone().enumerate() {
+        let (n, h) = row_at(idx_i);
+        let n2 = n.length_squared();
+        if n2 == 0. {
+            if h > 0. {
+                return None;
+            }
+            continue;
+        }
         if n.dot(v) >= h - 32. * f64::EPSILON * (n.abs().dot(v.abs()) + h.abs()) {
             continue;
         }
-        v = input + n * ((h - n.dot(input)) / n.length_squared());
-        for (j, (m, k)) in rows.clone().take(i).enumerate() {
+        v = input + n * ((h - n.dot(input)) / n2);
+        for (step_j, idx_j) in perm.clone().take(step_i).enumerate() {
+            let (m, k) = row_at(idx_j);
+            let m2 = m.length_squared();
+            if m2 == 0. {
+                if k > 0. {
+                    return None;
+                }
+                continue;
+            }
             if m.dot(v) >= k - 32. * f64::EPSILON * (m.abs().dot(v.abs()) + k.abs()) {
                 continue;
             }
             let line = n.cross(m);
             let len2 = line.length_squared();
-            if len2 == 0. {
+            if len2 <= 1.0e-28 * n2 * m2 {
+                // Parallel or anti-parallel planes: check strict opposite-normal infeasibility.
+                let dot_nm = n.dot(m);
+                let ratio = dot_nm / n2;
+                let k_on_n = h * ratio;
+                if dot_nm < 0. && k > k_on_n + 32. * f64::EPSILON * (k.abs() + k_on_n.abs()) {
+                    return None;
+                }
                 continue;
             }
             let origin = (m * h - n * k).cross(line) / len2;
-            let mut t = line.dot(input - origin) / len2;
-            for (q, b) in rows.clone().take(j) {
+            let t_opt = line.dot(input - origin) / len2;
+            let mut t_lo = f64::NEG_INFINITY;
+            let mut t_hi = f64::INFINITY;
+            for idx_r in perm.clone().take(step_j) {
+                #[cfg(test)]
+                tests::PLANE_STEPS_3D.with(|c| c.set(c.get() + 1));
+                let (q, b) = row_at(idx_r);
                 let rate = q.dot(line);
-                if rate.abs() > 32. * f64::EPSILON * q.abs().dot(line.abs()) {
-                    let bound = (b - q.dot(origin)) / rate;
-                    if (rate > 0. && t < bound) || (rate < 0. && t > bound) {
-                        t = bound;
+                let rhs = b - q.dot(origin);
+                if rate.abs() <= 32. * f64::EPSILON * q.abs().dot(line.abs()) {
+                    let ptol = 32. * f64::EPSILON * (q.abs().dot(origin.abs()) + b.abs());
+                    if rhs > ptol {
+                        return None;
                     }
+                    continue;
+                }
+                let bound = rhs / rate;
+                if rate > 0. {
+                    t_lo = max_f64(t_lo, bound);
+                } else {
+                    t_hi = min_f64(t_hi, bound);
+                }
+                if t_lo > t_hi
+                    && (!t_lo.is_finite()
+                        || !t_hi.is_finite()
+                        || t_lo - t_hi > 32. * f64::EPSILON * (t_lo.abs() + t_hi.abs() + 1.))
+                {
+                    return None;
                 }
             }
+            let t = if t_lo <= t_hi {
+                clamp_f64(t_opt, t_lo, t_hi)
+            } else {
+                0.5 * (t_lo + t_hi)
+            };
             v = origin + line * t;
+            if !v.is_finite() {
+                return None;
+            }
         }
     }
     v.is_finite().then_some(v)
@@ -78,22 +133,27 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         bound(max_velocity.y),
         bound(max_velocity.z),
     );
+    let mut cap_planes = [(DVec3::ZERO, 0.0f64); 6];
+    let mut cap_count = 0usize;
+    for (n, c) in [(DVec3::X, cap.x), (DVec3::Y, cap.y), (DVec3::Z, cap.z)] {
+        if c < UNBOUNDED_CAP {
+            cap_planes[cap_count] = (n, -f64::from(c));
+            cap_planes[cap_count + 1] = (-n, -f64::from(c));
+            cap_count += 2;
+        }
+    }
     let input = wide(velocity);
-    let caps = [(DVec3::X, cap.x), (DVec3::Y, cap.y), (DVec3::Z, cap.z)]
-        .into_iter()
-        .filter(|&(_, c)| c < UNBOUNDED_CAP)
-        .flat_map(|(n, c)| [(n, -f64::from(c)), (-n, -f64::from(c))]);
+    let total = planes.len() + cap_count;
     let solve = |margin: DVec3| {
-        project(
-            input,
-            planes
-                .iter()
-                .map(|p| {
-                    let n = wide(p.normal);
-                    (n, f64::from(p.offset) + n.abs().dot(margin))
-                })
-                .chain(caps.clone()),
-        )
+        project(input, total, |idx| {
+            if idx < planes.len() {
+                let p = planes[idx];
+                let n = wide(p.normal);
+                (n, f64::from(p.offset) + n.abs().dot(margin))
+            } else {
+                cap_planes[idx - planes.len()]
+            }
+        })
     };
     let Some(best) = solve(DVec3::ZERO) else {
         return Vec3::ZERO;
@@ -112,7 +172,24 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         return rounded;
     }
     let search_cell = |center: DVec3| -> Option<Vec3> {
-        let ends = |x| [narrow_down_f32(x), narrow_up_f32(x)];
+        let scale = baryx_foundation::math::max_f64(
+            baryx_foundation::math::max_f64(center.x.abs(), center.y.abs()),
+            center.z.abs(),
+        );
+        let zero_noise = 64. * f64::EPSILON * (scale + 1.);
+        let ends = |x: f64| {
+            let lo = narrow_down_f32(x);
+            let hi = narrow_up_f32(x);
+            let nonflushed = if x > 0. && hi < MIN_NONFLUSHED {
+                MIN_NONFLUSHED
+            } else if x < 0. && lo > -MIN_NONFLUSHED {
+                -MIN_NONFLUSHED
+            } else {
+                hi
+            };
+            let snap_zero = if x.abs() <= zero_noise { 0. } else { lo };
+            [lo, hi, nonflushed, snap_zero]
+        };
         let mut best_v = None;
         let mut error = f64::INFINITY;
         for x in ends(center.x) {
@@ -238,7 +315,11 @@ impl InternalEdgeRemovingCollector3d {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    std::thread_local! {
+        pub(super) static PLANE_STEPS_3D: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
     use baryx_foundation::math::Quat;
 
     fn rotated_wedges(trials: usize, mut check: impl FnMut(usize, Quat, Vec3, Vec3)) {
@@ -474,5 +555,61 @@ mod tests {
                     && wide(p.normal).dot(wide(v)) >= p.offset as f64)
             );
         });
+    }
+
+    #[test]
+    fn golden_spiral_cone_and_infeasible_early_exit_stay_linear_in_3d() {
+        const N: usize = 600;
+        let golden = 2.3999632f32;
+        let mut planes = alloc::vec::Vec::with_capacity(N + 2);
+        for i in 0..N {
+            let theta = (i as f32) * golden;
+            let (s, c) = baryx_foundation::math::sin_cos(theta);
+            let tilt = 0.25 + 0.5 * (i as f32 / N as f32);
+            let n = Vec3::new(c * tilt, 1.0, s * tilt).normalize_or_zero();
+            planes.push(ConstraintPlane3d {
+                normal: n,
+                offset: -1.0,
+            });
+        }
+        PLANE_STEPS_3D.set(0);
+        let v = solve_planes_3d(&planes, Vec3::new(0.0, -5.0, 0.0), Vec3::splat(100.0));
+        let steps_feasible = PLANE_STEPS_3D.get();
+        assert!(v.is_finite());
+        assert!(
+            steps_feasible < 200_000,
+            "3D Seidel degraded to cubic on {N} spiral planes: {steps_feasible} inner steps"
+        );
+
+        // Add contradicting half-spaces -> infeasible must abort immediately without 6 retries.
+        planes.push(ConstraintPlane3d {
+            normal: Vec3::Y,
+            offset: 2.0,
+        });
+        planes.push(ConstraintPlane3d {
+            normal: -Vec3::Y,
+            offset: 2.0,
+        });
+        PLANE_STEPS_3D.set(0);
+        assert_eq!(
+            solve_planes_3d(&planes, Vec3::new(0.0, -5.0, 0.0), Vec3::splat(100.0)),
+            Vec3::ZERO
+        );
+        assert!(
+            PLANE_STEPS_3D.get() < 200_000,
+            "infeasible 3D planes triggered retry amplification: {}",
+            PLANE_STEPS_3D.get()
+        );
+
+        // Subnormal positive offset must not lock to zero under flush_subnormal.
+        let sub_plane = [ConstraintPlane3d {
+            normal: Vec3::Y,
+            offset: 5e-21,
+        }];
+        let out = solve_planes_3d(&sub_plane, Vec3::ZERO, Vec3::splat(10.0));
+        assert!(
+            out.y >= 1e-20,
+            "expected non-flushed positive y, got {out:?}"
+        );
     }
 }

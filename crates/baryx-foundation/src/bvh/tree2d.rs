@@ -275,20 +275,24 @@ impl Tree {
 
         let root = self.root_bounds;
         let o = ray.origin;
-        let x = PreparedAxis::new(
+        let mut x = PreparedAxis::new(
             s,
             (o.x, upper.x),
             ray.dir.x,
             (root.min.x, root.max.x),
             ray.max_t,
         );
-        let y = PreparedAxis::new(
+        let mut y = PreparedAxis::new(
             s,
             (o.y, upper.y),
             ray.dir.y,
             (root.min.y, root.max.y),
             ray.max_t,
         );
+        if x.is_wide() || y.is_wide() {
+            x.set_wide();
+            y.set_wide();
+        }
         move |node_idx, best_t_pad| {
             let node = &self.nodes[node_idx];
             let (enter, exit, vx) = x.slab(

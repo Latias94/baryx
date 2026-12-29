@@ -393,7 +393,7 @@ fn brute_force_sweep_entry(bounds: Aabb3, dir: Vec3, max_t: f32, leaf: Aabb3) ->
             } else {
                 (hi / d64, lo / d64)
             };
-            enter = max_f64(enter, t0);
+            enter = crate::math::max_f64(enter, t0);
             exit = crate::math::min_f64(exit, t1);
             if enter > exit {
                 return None;

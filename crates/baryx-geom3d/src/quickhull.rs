@@ -360,15 +360,52 @@ pub fn build_with_support(
             arena[i].twins[e] = twin;
         }
     }
+    let use_oracle = support.is_some() && scale == 1. && eps > 0. && {
+        let max_rel = world.iter().fold(0.0_f64, |acc, &p| {
+            let rel = p - world[0];
+            if rel.is_finite() {
+                baryx_foundation::math::max_f64(acc, magnitude(rel))
+            } else {
+                f64::INFINITY
+            }
+        });
+        max_rel.is_finite() && 64. * f64::EPSILON * max_rel < eps
+    };
     let mut next = vec![None; points.len()];
     let mut cavity = Vec::new();
     let mut rim = Vec::new();
     let mut cap = Vec::new();
+    let mut refresh_conflict = |f: &mut Slot, used: &[bool]| -> bool {
+        let u = f.face.tri[0];
+        if use_oracle && let Some(oracle) = support.as_mut() {
+            let n = f.face.normal;
+            let h = n.dot(world[u] - world[0]);
+            if h.is_finite() {
+                match oracle(n, h, used) {
+                    Some((score, index)) => {
+                        if index >= points.len() || used[index] || !score.is_finite() {
+                            return false;
+                        }
+                        if score * scale > eps && f.sees(points, points[index]) {
+                            f.conflict = Some((score * scale, index));
+                            return true;
+                        }
+                    }
+                    None => {
+                        f.conflict = None;
+                        return true;
+                    }
+                }
+            }
+        }
+        f.scan(points, used, eps);
+        true
+    };
     while accepted.len() < limit.min(points.len()) {
         let mut best = None;
         for &i in &live {
             let f = &mut arena[i];
-            if f.conflict.is_some_and(|(_, j)| used[j]) {
+            if f.conflict.is_some_and(|(_, j)| used[j]) && !refresh_conflict(f, &used) {
                 f.scan(points, &used, eps);
             }
             if let Some((score, eye)) = f.conflict {
@@ -439,20 +476,8 @@ pub fn build_with_support(
                 }
             }
             // A grazing cap can expose points absent from every old list.
-            if let Some(oracle) = support.as_mut() {
-                let n = f.face.normal;
-                if let Some((score, index)) = oracle(n, n.dot(world[u] - world[a]), &used) {
-                    if index >= points.len() || used[index] || !score.is_finite() {
-                        break;
-                    }
-                    if score * scale > eps && f.sees(points, points[index]) {
-                        f.conflict = Some((score * scale, index));
-                    } else {
-                        f.scan(points, &used, eps);
-                    }
-                }
-            } else {
-                f.scan(points, &used, eps);
+            if !refresh_conflict(&mut f, &used) {
+                break;
             }
             cap.push(f);
         }
@@ -529,11 +554,17 @@ mod tests {
             &points,
             5,
             1e-8,
-            Some(&mut |_, _, _| {
+            Some(&mut |n, h, used| {
                 if core::mem::take(&mut reject) {
                     Some((1., usize::MAX))
                 } else {
-                    None
+                    points
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| !used[i])
+                        .map(|(i, &p)| (n.dot(p - points[0]) - h, i))
+                        .filter(|&(d, _)| d > 1e-8)
+                        .max_by(|a, b| a.0.total_cmp(&b.0))
                 }
             }),
         )
@@ -741,5 +772,52 @@ mod tests {
         for n in [4, 6] {
             rotated_cubes(n, false);
         }
+    }
+
+    #[test]
+    fn support_oracle_falls_back_to_scaled_scan_on_extreme_and_large_coordinates() {
+        // 1) Extreme coordinates (scale != 1.0): oracle must be bypassed so world[u] - world[0] never overflows.
+        let extreme =
+            [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z, DVec3::splat(1.)].map(|p| p * 1.0e308);
+        let mut called = false;
+        let hull = build_with_support(
+            &extreme,
+            5,
+            0.0,
+            Some(&mut |_, _, _| {
+                called = true;
+                None
+            }),
+        )
+        .unwrap();
+        assert!(!called);
+        assert_eq!(hull.vertices(&extreme), extreme);
+
+        // 2) Large coordinate span where points[0]-relative cancellation exceeds eps:
+        // must fall back to face-relative scan even if an oracle would miss via None.
+        let far = DVec3::splat(1.0e12);
+        let cloud = [
+            DVec3::ZERO,
+            far,
+            far + DVec3::X,
+            far + DVec3::Y,
+            far + DVec3::Z,
+            far + DVec3::new(0.5, 0.5, 0.5),
+            far + DVec3::new(1.0, 1.0, 1.0),
+        ];
+        let mut far_called = false;
+        let hull = build_with_support(
+            &cloud,
+            cloud.len(),
+            1.0e-5,
+            Some(&mut |_, _, _| {
+                far_called = true;
+                None
+            }),
+        )
+        .unwrap();
+        assert!(!far_called);
+        let verts = hull.vertices(&cloud);
+        assert!(verts.contains(&cloud[6]));
     }
 }
