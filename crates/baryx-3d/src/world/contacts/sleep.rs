@@ -624,6 +624,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 },
             )?;
             // Complete CCD and validate every compound before publishing any pose.
+            let prev_contacts = self.s.contacts.pairs.len();
             for i in 0..self.finalized.len() {
                 if self.finalized[i].is_some() {
                     continue;
@@ -635,6 +636,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     self.time_ccd(|world| world.sweep(&b, &mut v, filter, hooks))?;
                 }
                 self.finalized[i] = Some(self.finalize_compound(b, v, slot, dt, sleeping)?);
+            }
+            if self.s.contacts.pairs.len() != prev_contacts && self.s.contacts.sort_by_key() {
+                self.broad.contact_index.reset();
             }
             self.time_ccd(|world| world.sensor_sweeps(filter, staged))?;
             #[cfg(feature = "articulation")]

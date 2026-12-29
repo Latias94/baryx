@@ -256,6 +256,13 @@ impl Contacts {
     pub(super) fn live_pairs(&self) -> impl Iterator<Item = &Pair> + Clone {
         self.pairs.iter().filter(|p| p.is_live())
     }
+    pub(super) fn sort_by_key(&mut self) -> bool {
+        if self.pairs.is_sorted_by_key(|p| p.key) {
+            return false;
+        }
+        self.pairs.sort_unstable_by_key(|p| p.key);
+        true
+    }
     fn compact(&mut self) -> bool {
         if self.retired == 0 {
             return false;

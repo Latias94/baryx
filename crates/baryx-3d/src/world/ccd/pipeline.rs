@@ -454,6 +454,7 @@ impl<P: WorldPos3> World3dCore<P> {
             },
         )?;
         // Publish the first and optional sliding impact together in awake order.
+        let prev_contacts = self.s.contacts.pairs.len();
         for result in &scratch.static_impacts {
             for impact in (*result)?.into_iter().flatten() {
                 self.s.contacts.impact(
@@ -463,6 +464,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     &mut self.events,
                 );
             }
+        }
+        if self.s.contacts.pairs.len() != prev_contacts && self.s.contacts.sort_by_key() {
+            self.broad.contact_index.reset();
         }
         ::core::mem::swap(&mut self.s.sets.awake_set.states, &mut scratch.states);
         Ok(())
@@ -706,6 +710,9 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch.order.clear();
         if self.solver.tracks.kinematic {
             self.limit_carried_pairs(filter, hooks)?;
+        }
+        if self.s.contacts.sort_by_key() {
+            self.broad.contact_index.reset();
         }
         ::core::mem::swap(
             &mut self.broad.ccd.states,

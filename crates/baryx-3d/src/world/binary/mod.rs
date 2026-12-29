@@ -1269,4 +1269,118 @@ mod flat_v1_binary_tests {
             })
         );
     }
+
+    #[test]
+    fn waking_sleeping_islands_preserves_canonical_contact_and_joint_order() {
+        let make = || {
+            let mut w = World3d::new();
+            let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+            w.attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::HalfSpace(
+                    HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
+                )),
+            )
+            .unwrap();
+            let mut islands = [BodyId::NULL; 2];
+            for (idx, x) in [-6.0f32, 6.0f32].into_iter().enumerate() {
+                let a = w
+                    .create_body(BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, 0.)))
+                    .unwrap();
+                let b = w
+                    .create_body(BodyDesc3d::dynamic_at(Vec3::new(x + 1.1, 0.5, 0.)))
+                    .unwrap();
+                for body in [a, b] {
+                    w.attach_shape(
+                        body,
+                        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+                    )
+                    .unwrap();
+                }
+                w.create_joint(JointDesc3d::distance(
+                    a,
+                    b,
+                    JointFrame3d::default(),
+                    0.9,
+                    1.3,
+                ))
+                .unwrap();
+                islands[idx] = a;
+            }
+            for _ in 0..90 {
+                w.step(1. / 60.).unwrap();
+            }
+            assert!(w.s.slot(islands[0]).unwrap().set_index >= FIRST_SLEEPING_SET);
+            assert!(w.s.slot(islands[1]).unwrap().set_index >= FIRST_SLEEPING_SET);
+            (w, islands)
+        };
+        let (mut ab, ids_ab) = make();
+        ab.wake_body(ids_ab[0]).unwrap();
+        ab.wake_body(ids_ab[1]).unwrap();
+        let (mut ba, ids_ba) = make();
+        ba.wake_body(ids_ba[1]).unwrap();
+        ba.wake_body(ids_ba[0]).unwrap();
+        assert_eq!(
+            ab.state_digest(DigestMode::Semantic).unwrap(),
+            ba.state_digest(DigestMode::Semantic).unwrap()
+        );
+        let keys_ab: Vec<_> = ab.s.contacts.live_pairs().map(|p| p.key).collect();
+        let keys_ba: Vec<_> = ba.s.contacts.live_pairs().map(|p| p.key).collect();
+        assert!(
+            !keys_ab.is_empty() && keys_ab == keys_ba && keys_ab.windows(2).all(|w| w[0] < w[1])
+        );
+        let links_ab: Vec<_> = ab.s.links.iter().map(|l| l.id).collect();
+        let links_ba: Vec<_> = ba.s.links.iter().map(|l| l.id).collect();
+        assert!(links_ab.len() == 2 && links_ab == links_ba && links_ab[0] < links_ab[1]);
+        for w in [&ab, &ba] {
+            let mut bytes = Vec::new();
+            w.encode_binary_state(&mut bytes).unwrap();
+            let mut restored = World3d::new();
+            restored.decode_binary_state(&bytes).unwrap();
+            assert_eq!(
+                w.state_digest(DigestMode::ExactInternal).unwrap(),
+                restored.state_digest(DigestMode::ExactInternal).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn ccd_impact_contacts_remain_sorted_for_immediate_binary_roundtrip() {
+        let mut w = World3d::new();
+        let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::HalfSpace(
+                HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
+            )),
+        )
+        .unwrap();
+        // Existing resting pair has higher shape index than the fast bullet pair below.
+        let mut bullet_desc = BodyDesc3d::dynamic_at(Vec3::new(0., 3.0, 0.));
+        bullet_desc.is_bullet = true;
+        bullet_desc.linear_velocity = Vec3::new(0., -300.0, 0.);
+        let bullet = w.create_body(bullet_desc).unwrap();
+        w.attach_shape(
+            bullet,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap())),
+        )
+        .unwrap();
+        let resting = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(10., 0.5, 0.)))
+            .unwrap();
+        w.attach_shape(
+            resting,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+        )
+        .unwrap();
+        w.step(1. / 60.).unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut restored = World3d::new();
+        restored.decode_binary_state(&bytes).unwrap();
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            restored.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
 }

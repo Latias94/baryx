@@ -266,10 +266,16 @@ impl<P: WorldPos3> World3dCore<P> {
                 .contacts
                 .add(Pair { start: 0, ..p }, slab.contacts.warm(&p));
         }
+        if !slab.contacts.pairs.is_empty() && self.s.contacts.sort_by_key() {
+            self.broad.contact_index.reset();
+        }
         self.s.contacts.mutated = true;
         if !slab.joints.is_empty() {
             self.broad.link_order = Default::default();
             self.s.links.extend_from_slice(&slab.joints);
+            if !self.s.links.is_sorted_by_key(|j| j.id) {
+                self.s.links.sort_unstable_by_key(|j| j.id);
+            }
         }
         if Arc::strong_count(&slab) == 1 && self.pools.sleep.len() < self.pools.sleep.capacity() {
             self.pools.sleep.push(slab);
