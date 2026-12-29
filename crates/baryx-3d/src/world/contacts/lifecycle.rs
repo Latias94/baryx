@@ -43,7 +43,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     .iter()
                     .flat_map(|j| [j.desc.body_a, j.desc.body_b]),
             )
-            .chain(self.s.custom.slab_supports(slab))
+            .chain(self.s.custom.slab_supports(&self.s, slab))
         {
             if self
                 .s
@@ -684,7 +684,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 let sh = self.s.shape(id)?;
                 let a = sh.data();
                 let anchor = fixture_origin(&b, a);
-                let ta = pose(&b, anchor, a);
+                let source = LocalFrameCollider3d::new(&b, a, anchor);
+                let ta = source.pose;
                 let arm = b.rotation.rotate(a.local_transform.p - b.center);
                 let area = if spin == Vec3::ZERO {
                     bounds.union(Aabb3::new(bounds.min + d, bounds.max + d))
@@ -729,12 +730,14 @@ impl<P: WorldPos3> World3dCore<P> {
                         ) {
                             return;
                         }
-                        let tb = pose(self.s.sim(slot), anchor, c);
+                        let target = LocalFrameCollider3d::new(self.s.sim(slot), c, anchor);
+                        let tb = target.pose;
                         if self.s.passage.ignores(id, other.owner)
-                            || self.s.passage.behind(
+                            || self.s.passage.behind_surface(
                                 id,
-                                ta,
-                                &c.shape,
+                                source.surface,
+                                source.plane(),
+                                target.shape(c),
                                 tb,
                                 self.s.config.linear_slop,
                             )
@@ -742,12 +745,12 @@ impl<P: WorldPos3> World3dCore<P> {
                             return;
                         }
                         geom::visit_pivot_hits_3d(
-                            &c.shape,
+                            target.shape(c),
                             tb,
                             -d,
                             Vec3::ZERO,
                             Vec3::ZERO,
-                            &a.shape,
+                            source.shape(a),
                             ta,
                             spin,
                             arm,

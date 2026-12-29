@@ -178,7 +178,8 @@ fn sparse_material_is_one_budgeted_record_and_diff_reports_key() {
         })
     ));
     let bytes = encoded(&w);
-    assert_eq!(bytes.len(), baseline.len() + 40);
+    // One v1 section header, one count and one material record.
+    assert_eq!(bytes.len(), baseline.len() + 16 + 8 + 28);
     let mut limits = BinaryLimits {
         max_shapes: 0,
         max_total_bytes: bytes.len(),
@@ -1135,5 +1136,29 @@ fn glide_across_t_junction_and_chunks() {
             );
         }
         assert!(w.body_transform(body).unwrap().p.y > 0.48);
+    }
+}
+
+#[test]
+fn recycled_shape_order_and_material_section_round_trip_together() {
+    for count in [3, 70] {
+        let mut w = World3d::new();
+        let (b, first) = add(&mut w, BodyDesc3d::static_at(O));
+        for i in 1..count {
+            add(&mut w, BodyDesc3d::static_at(X * (i as f32 * 2.)));
+        }
+        w.detach_shape(first).unwrap();
+        w.attach_shape(b, cube()).unwrap();
+        w.register_material(9, PhysicsMaterial3d::default())
+            .unwrap();
+        let bytes = encoded(&w);
+        let mut other = World3d::new();
+        other.decode_binary_state(&bytes).unwrap();
+        assert_eq!(diff_world_state_3d(&w, &other), None);
+        assert_eq!(encoded(&other), bytes);
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal),
+            other.state_digest(DigestMode::ExactInternal)
+        );
     }
 }

@@ -477,12 +477,14 @@ fn decode_state3<P: WorldPos3>(
         trees: Default::default(),
     })
 }
+const MATERIALS: u32 = u32::from_le_bytes(*b"MATL");
 const SLEEP_DRIFT: u32 = u32::from_le_bytes(*b"SLP3");
 type Sections<'a> = (
     &'a [u8],
     &'a [u8],
     &'a [u8],
     &'a [u8],
+    Option<&'a [u8]>,
     Option<&'a [u8]>,
     Option<&'a [u8]>,
 );
@@ -503,21 +505,21 @@ fn sections(payload: &[u8]) -> Res<Sections<'_>> {
     let s = section(&mut r, STATE, 2)?;
     let t = section(&mut r, SHAPETABLE, 1)?;
     let o = section(&mut r, OUTPUTS, 1)?;
-    let mut options = None;
-    let mut drift = None;
-    if r.remaining() != 0 {
+    let mut optional = |tag: u32| -> Res<Option<&[u8]>> {
         let tail = &payload[payload.len() - r.remaining()..];
-        if tail.starts_with(&solver_options::TAG.to_le_bytes()) {
-            options = Some(section(&mut r, solver_options::TAG, 1)?);
+        if tail.starts_with(&tag.to_le_bytes()) {
+            Ok(Some(section(&mut r, tag, 1)?))
+        } else {
+            Ok(None)
         }
-        if r.remaining() != 0 {
-            drift = Some(section(&mut r, SLEEP_DRIFT, 1)?);
-        }
-    }
+    };
+    let options = optional(solver_options::TAG)?;
+    let drift = optional(SLEEP_DRIFT)?;
+    let materials = optional(MATERIALS)?;
     if r.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
-    Ok((m, s, o, t, options, drift))
+    Ok((m, s, o, t, options, drift, materials))
 }
 fn encode_meta<P: WorldPos3>(w: &World3dCore<P>, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
     let mut x = BinaryWriter::new(out);
@@ -669,20 +671,6 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         bindings::encode(w, &self.s)?;
         self.s.custom.encode(w, registry)?;
-        // Optional suffix leaves every material-free world byte-identical.
-        if !self.s.materials.is_empty() {
-            w.u32(u32::from_le_bytes(*b"MATL"))?;
-            w.u64(self.s.materials.len() as u64)?;
-            for &(id, m) in self.s.materials.iter() {
-                w.u16(id)?;
-                for v in m.coefficients() {
-                    f32w(w, v)?;
-                }
-                w.u8(m.friction_rule as u8)?;
-                w.u8(m.restitution_rule as u8)?;
-                w.u64(m.user_data)?;
-            }
-        }
         for &rank in self.s.shape_order_ranks().iter() {
             w.u32(rank)?;
         }
@@ -704,6 +692,22 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if !drift.is_empty() {
             append_section(&mut payload, SLEEP_DRIFT, 1, &drift)?;
+        }
+        // Optional suffix leaves every material-free world byte-identical.
+        if !self.s.materials.is_empty() {
+            let mut bytes = Vec::new();
+            let w = &mut BinaryWriter::new(&mut bytes);
+            w.u64(self.s.materials.len() as u64)?;
+            for &(id, m) in self.s.materials.iter() {
+                w.u16(id)?;
+                for v in m.coefficients() {
+                    f32w(w, v)?;
+                }
+                w.u8(m.friction_rule as u8)?;
+                w.u8(m.restitution_rule as u8)?;
+                w.u64(m.user_data)?;
+            }
+            append_section(&mut payload, MATERIALS, 1, &bytes)?;
         }
         encode_frame(out, world_kind::<P>(), caps, &payload)
     }
@@ -792,7 +796,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if caps & !supported != 0 {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
-        let (meta, state, out, assets, options, drift) = sections(frame.payload)?;
+        let (meta, state, out, assets, options, drift, materials) = sections(frame.payload)?;
         let table = read_table(assets, &mut budget)?;
         let (digest, rollback_budget) = decode_meta(&mut BinaryReader::new(meta))?;
         let r = &mut BinaryReader::new(state);
@@ -805,13 +809,8 @@ impl<P: WorldPos3> World3dCore<P> {
         bindings::decode(r, &mut budget, &mut s)?;
         s.custom = custom::Custom::decode(r, &mut budget, registry, &s)?;
         s.custom.adopt_handles();
-        let mut first_rank = if r.remaining() != 0 {
-            Some(r.u32()?)
-        } else {
-            None
-        };
-        if first_rank == Some(u32::from_le_bytes(*b"MATL")) {
-            first_rank = None;
+        if let Some(bytes) = materials {
+            let r = &mut BinaryReader::new(bytes);
             let count = records(r, usize::from(u16::MAX), 28)?;
             // Sub-shape material entries share the aggregate shape metadata budget.
             budget.charge(BinaryLimitKind::Shapes, count)?;
@@ -841,8 +840,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 .normalized(id)?;
                 materials.push((id, material));
             }
+            if r.remaining() != 0 {
+                return Err(PhysicsError::BinaryMalformed);
+            }
         }
-        decode_shape_order(r, &mut s, first_rank)?;
+        decode_shape_order(r, &mut s, None)?;
         if r.remaining() != 0 || caps != capabilities(&s) {
             return Err(PhysicsError::BinaryMalformed);
         }

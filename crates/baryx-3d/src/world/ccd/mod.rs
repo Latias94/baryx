@@ -161,22 +161,30 @@ fn swept_shape(shape: &Shape3d, start: Transform3, arm: Vec3, path: &[(Vec3, Qua
 }
 
 impl CcdScratch {
-    // A primary cast only certifies the start until committed. A secondary
-    // cast starts at the previously published impact, before the carry.
-    fn stop_recasts(&mut self, i: usize) {
-        if !self.clamped[i] {
-            self.states[i].delta_pos = Vec3::ZERO;
-            self.states[i].delta_rot = Quat::IDENTITY;
-            self.solid_time[i] = 0.;
-            self.versions[i] += 1;
-            self.clamped[i] = true;
-        }
+    // When one body exhausts its recast budget, halt only that body at the
+    // certified frontier so unrelated free trajectories keep advancing.
+    fn stop_recasts(&mut self, i: usize, frontier: f32, path: &[(Vec3, Quat)]) {
+        self.clamp_free(i, frontier, path);
         self.hits[i] = Ok(None);
     }
-
+    fn clamp_free(&mut self, i: usize, frontier: f32, path: &[(Vec3, Quat)]) {
+        if self.clamped[i] {
+            return;
+        }
+        let index = if path.is_empty() {
+            1
+        } else {
+            ((frontier * path.len() as f32) as usize + 1).min(path.len())
+        };
+        let v = &mut self.states[i];
+        (v.delta_pos, v.delta_rot) = sample_path(path, index, frontier, v.delta_pos, v.delta_rot);
+        self.solid_time[i] = frontier;
+        self.clamped[i] = true;
+        self.versions[i] += 1;
+    }
     fn allow_recast(&mut self, i: usize) -> bool {
         if self.recast_count[i] >= MAX_CCD_RECASTS_PER_BODY {
-            self.stop_recasts(i);
+            self.hits[i] = Ok(None);
             return false;
         }
         self.recast_count[i] += 1;

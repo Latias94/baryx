@@ -129,31 +129,6 @@ impl<P: WorldPos3> State<P> {
             self.sensors.rank_cache = cache;
         }
     }
-    // Offline comparisons cannot refresh the cache or allocate temporary ranks.
-    // Only a stale, inverted attachment order needs the slower ordinal lookup.
-    pub(super) fn shape_rank_reader(&self) -> impl Fn(usize, usize) -> u32 + '_ {
-        let cache = &self.sensors.rank_cache;
-        let current = cache.epoch == Some(self.ids.shape.epoch());
-        let stamps = &self.sensors.attached_at;
-        let live = (0..self.shapes.len()).filter(|&i| !self.by_index(i as u32).id.is_null());
-        let inverted = !current && !live.clone().map(|i| stamps[i]).is_sorted();
-        move |slot, ordinal| {
-            if current {
-                cache
-                    .ranks
-                    .get(ordinal)
-                    .copied()
-                    .unwrap_or(ordinal as u32 + 1)
-            } else if inverted {
-                1 + live
-                    .clone()
-                    .filter(|&i| (stamps[i], i) < (stamps[slot], slot))
-                    .count() as u32
-            } else {
-                ordinal as u32 + 1
-            }
-        }
-    }
     pub(super) fn shape_order_ranks(&self) -> alloc::borrow::Cow<'_, [u32]> {
         let cache = &self.sensors.rank_cache;
         if cache.epoch == Some(self.ids.shape.epoch()) {

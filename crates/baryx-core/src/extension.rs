@@ -49,6 +49,8 @@ pub struct ConstraintStageContext<'a> {
     pub step: u64,
     /// Substep ordinal.
     pub substep: u32,
+    /// Total substeps in this tick for the active solver component.
+    pub substeps: u32,
     /// Duration of one substep.
     pub h: f32,
     /// Stable block ordinal for multi-block constraints.
@@ -73,6 +75,7 @@ impl<'a> ConstraintStageContext<'a> {
         Self {
             step,
             substep,
+            substeps: substep.saturating_add(1),
             h,
             block_order,
             use_bias,
@@ -80,6 +83,11 @@ impl<'a> ConstraintStageContext<'a> {
             sleeping_supports: &[],
             rows,
         }
+    }
+    /// Bind the resolved total substep count for this solver component.
+    pub fn with_substeps(mut self, substeps: u32) -> Self {
+        self.substeps = substeps;
+        self
     }
     /// Bind the awake transient participants in solver order.
     pub fn with_live_supports(mut self, supports: &'a [BodyId]) -> Self {

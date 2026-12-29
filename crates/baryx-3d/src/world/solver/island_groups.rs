@@ -1,5 +1,162 @@
 use super::*;
 
+// Dense awake indices are valid for exactly one prepared topology. Passive
+// writes connect solver rows without becoming wake or sleep dependencies.
+#[derive(Default)]
+pub(super) struct SolveComponents {
+    pub(super) nodes: Vec<Node>,
+    pub(super) budgets: SolveBudgets,
+    has_kinematics: bool,
+}
+#[derive(Default, Clone, Copy)]
+pub(super) struct Node {
+    parent: usize,
+    size: usize,
+    excluded: bool,
+    next: usize,
+}
+// Kinematics synchronize clocks but do not own dynamic writeback. Their
+// edges are added only after the dynamic component lists are frozen.
+#[derive(Default)]
+pub(in crate::world) struct SolveBudgets {
+    roots: Vec<usize>,
+    requests: Vec<(u32, u32)>,
+}
+impl SolveBudgets {
+    pub(super) fn reserve(&mut self, n: usize) -> Res {
+        reserve(&mut self.roots, n)?;
+        reserve(&mut self.requests, n)
+    }
+    pub(in crate::world) fn get(&self, i: usize) -> (u32, u32) {
+        self.requests[self.roots[i]]
+    }
+    pub(in crate::world) fn raise(&mut self, i: usize, steps: u32, iters: u32) -> bool {
+        let current = &mut self.requests[self.roots[i]];
+        let next = (current.0.max(steps), current.1.max(iters));
+        let changed = *current != next;
+        *current = next;
+        changed
+    }
+    fn root(&mut self, mut i: usize) -> usize {
+        while self.roots[i] != i {
+            self.roots[i] = self.roots[self.roots[i]];
+            i = self.roots[i];
+        }
+        i
+    }
+    fn join(&mut self, [a, b]: [BodySlot; 2]) {
+        if a.set_index != SET_AWAKE || b.set_index != SET_AWAKE {
+            return;
+        }
+        let a = self.root(a.local_index as usize);
+        let b = self.root(b.local_index as usize);
+        self.roots[a.max(b)] = a.min(b);
+    }
+}
+impl SolveComponents {
+    fn find(&mut self, mut i: usize) -> usize {
+        while i != self.nodes[i].parent {
+            let p = self.nodes[i].parent;
+            self.nodes[i].parent = self.nodes[p].parent;
+            i = self.nodes[i].parent;
+        }
+        i
+    }
+    pub(super) fn build<P: WorldPos3>(
+        &mut self,
+        s: &State<P>,
+        contacts: &[ContactKey],
+        joints: &[JointKey],
+    ) -> Res {
+        self.nodes.clear();
+        self.nodes
+            .extend((0..s.sets.awake_set.sims.len()).map(|parent| Node {
+                parent,
+                next: parent,
+                size: 1,
+                ..Default::default()
+            }));
+        let edges = contacts
+            .iter()
+            .filter(|c| c.sensor.is_none())
+            .map(|c| c.slots)
+            .chain(joints.iter().map(|j| j.slots))
+            .chain(s.custom.solve_edges(s));
+        for pair in edges {
+            if pair
+                .iter()
+                .any(|slot| slot.set_index != SET_AWAKE || slot.body_type() != BodyType::Dynamic)
+            {
+                continue;
+            }
+            let [mut a, mut b] = pair.map(|slot| self.find(slot.local_index as usize));
+            if a == b {
+                continue;
+            }
+            if self.nodes[a].size < self.nodes[b].size {
+                ::core::mem::swap(&mut a, &mut b);
+            }
+            let next = self.nodes[a].next;
+            self.nodes[a].next = self.nodes[b].next;
+            self.nodes[b].next = next;
+            self.nodes[b].parent = a;
+            self.nodes[a].size += self.nodes[b].size;
+        }
+        for i in 0..self.nodes.len() {
+            self.nodes[i].parent = self.find(i);
+        }
+        for id in s.custom.solver_bodies(s) {
+            let slot = s.slot(id)?;
+            if slot.set_index == SET_AWAKE {
+                let root = self.nodes[slot.local_index as usize].parent;
+                self.nodes[root].excluded = true;
+            }
+        }
+        self.has_kinematics = s.sets.awake_set.sims.iter().any(|b| {
+            s.slots
+                .get(b.id.index as usize)
+                .is_some_and(|slot| slot.body_type() == BodyType::Kinematic)
+        });
+        let budgets = &mut self.budgets;
+        budgets.roots.clear();
+        budgets
+            .roots
+            .extend(self.nodes.iter().map(|node| node.parent));
+        if self.has_kinematics {
+            for pair in contacts
+                .iter()
+                .filter(|c| c.sensor.is_none())
+                .map(|c| c.slots)
+                .chain(joints.iter().map(|j| j.slots))
+            {
+                if pair
+                    .iter()
+                    .any(|slot| slot.body_type() == BodyType::Kinematic)
+                {
+                    budgets.join(pair);
+                }
+            }
+            for [a, b] in s.custom.kinematic_edges(s) {
+                budgets.join([s.slot(a)?, s.slot(b)?]);
+            }
+            for i in 0..budgets.roots.len() {
+                budgets.roots[i] = budgets.root(i);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn root(&self, i: usize) -> usize {
+        self.nodes[i].parent
+    }
+    pub(super) fn reset_requests(&mut self, cfg: SolverConfig) {
+        self.budgets.requests.clear();
+        self.budgets.requests.resize(
+            self.nodes.len(),
+            (cfg.extra_substeps, cfg.extra_solver_iterations),
+        );
+    }
+}
+
 const GLOBAL: usize = usize::MAX;
 const UNASSIGNED: usize = GLOBAL - 1;
 
@@ -36,7 +193,6 @@ impl<const W: usize> PartitionedIslandPlan<W> {
         s: &State<P>,
         topology: &Topology,
         graph: &ConstraintGraph,
-        islands: &PersistentIslandGraph,
     ) -> Res {
         self.built = false;
         self.count = 0;
@@ -52,8 +208,10 @@ impl<const W: usize> PartitionedIslandPlan<W> {
                 self.body_owner[slot.local_index as usize].0 = GLOBAL;
             }
         };
-        for id in s.custom.solver_bodies() {
-            exclude(s.slot(id)?);
+        for (node, (_, slot)) in topology.components.nodes.iter().zip(&topology.awake) {
+            if topology.components.nodes[node.parent].excluded {
+                exclude(*slot);
+            }
         }
         #[cfg(feature = "articulation")]
         if s.trees.any_awake() {
@@ -73,7 +231,7 @@ impl<const W: usize> PartitionedIslandPlan<W> {
                 color,
                 ColorStage::DynamicOverflow | ColorStage::StaticOverflow
             );
-            if !overflow && topology.kinematic_budgets.is_empty() {
+            if !overflow && !topology.components.has_kinematics {
                 continue;
             }
             for slots in bucket
@@ -106,36 +264,21 @@ impl<const W: usize> PartitionedIslandPlan<W> {
             if self.body_owner[i].0 != UNASSIGNED {
                 continue;
             }
-            let root = islands.island_of(sims[i].id.index).ok_or(BAD)?;
-            let n = islands.body_count(root) as usize;
+            let components = &topology.components;
+            let n = components.nodes[components.root(i)].size;
             if n > 64 {
                 self.large = true;
                 self.body_owner[i].0 = GLOBAL;
                 continue;
             }
-            // Single-body islands dominate mesh drops. Their only member is
-            // already known, so avoid traversing the island list and directory.
             let mut members = [0usize; 64];
-            let mut len = 0;
+            let len = n;
             let mut blocked = false;
-            if n == 1 {
-                members[0] = i;
-                len = 1;
-            } else {
-                islands.visit_bodies(root, |id| {
-                    if let Some(slot) = s.slots.get(id as usize)
-                        && slot.set_index == SET_AWAKE
-                        && len < 64
-                    {
-                        let j = slot.local_index as usize;
-                        blocked |= self.body_owner[j].0 == GLOBAL;
-                        members[len] = j;
-                        len += 1;
-                    }
-                });
-            }
-            if len != n || n == 0 {
-                return Err(BAD);
+            let mut j = i;
+            for member in &mut members[..n] {
+                *member = j;
+                blocked |= self.body_owner[j].0 == GLOBAL;
+                j = components.nodes[j].next;
             }
             if blocked {
                 for &j in &members[..len] {

@@ -2,6 +2,38 @@
 //! static pose on demand so rebasing never rounds a cached plane offset.
 use super::*;
 
+/// Geometry and transform in one local query frame. Keep the authored frame
+/// separately for one-way directions that differ from a plane's normal.
+pub(super) struct LocalFrameCollider3d {
+    pub pose: Transform3,
+    pub surface: Transform3,
+    relocated: Option<Shape3d>,
+}
+impl LocalFrameCollider3d {
+    pub fn new<P: WorldPos3>(body: &BodySim3d<P>, desc: &ShapeDesc3d, origin: DVec3) -> Self {
+        let surface = query::relative_instance(body, desc, origin);
+        let relocated = relative(body, desc, origin);
+        Self {
+            pose: if relocated.is_some() {
+                Transform3::IDENTITY
+            } else {
+                surface
+            },
+            surface,
+            relocated,
+        }
+    }
+    pub fn shape<'a>(&'a self, desc: &'a ShapeDesc3d) -> &'a Shape3d {
+        self.relocated.as_ref().unwrap_or(&desc.shape)
+    }
+    pub fn plane(&self) -> Option<HalfSpace3d> {
+        match &self.relocated {
+            Some(Shape3d::HalfSpace(h)) => Some(*h),
+            _ => None,
+        }
+    }
+}
+
 // Express a static plane in the query frame. The large translation and
 // local offset cancel before any conversion to the solver's precision.
 pub(super) fn relative<P: WorldPos3>(

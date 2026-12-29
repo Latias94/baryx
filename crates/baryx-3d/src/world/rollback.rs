@@ -64,7 +64,7 @@ impl<P: WorldPos3> State<P> {
         if !Arc::ptr_eq(&d.cold.disabled_set, &self.cold.disabled_set) {
             let old =
                 ::core::mem::replace(&mut d.cold.disabled_set, self.cold.disabled_set.clone());
-            pools.recycle_disabled(old);
+            pools.retire_disabled(old, d.cold.disabled_publisher.as_ref());
         }
         self.sets
             .copy_sleeping_into_pooled(&mut d.sets, &mut pools.roots, &mut pools.sleep);
@@ -545,6 +545,7 @@ impl<P: WorldPos3> World3dCore<P> {
             .retain(|b| !Arc::ptr_eq(b, &snap.s.cold.disabled_set));
         snap.s.copy_to(&mut self.s, &mut self.pools);
         self.s.custom.adopt_handles();
+        self.resolve_custom_supports();
         self.awake_sleep_eligible_count = None;
         self.broad.contact_index.reset();
         if reindex {
@@ -603,6 +604,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
+        self.refresh_islands()?;
+        // Solver overlays belong to the abandoned timeline.
+        self.broad.hook_cache.clear();
         self.publish()?;
         self.broad.compact_keys();
         Ok(())

@@ -2,14 +2,16 @@
 use super::*;
 
 impl TreeStep {
-    pub(super) fn add_load(&mut self, arm: Vec3, p: Vec3, t: Vec3) -> Res {
+    pub(super) fn add_load(&mut self, link: Vec3, root: Vec3, arm: Vec3, p: Vec3, t: Vec3) -> Res {
         let Self::Coupled(target) = self else {
             return Err(BAD);
         };
-        let m = t + arm.cross(p);
+        let arm = (DVec3::from(link) - DVec3::from(root)).offset(arm);
+        let p = DVec3::from(p);
+        let m = DVec3::from(t) + arm.cross(p);
         finite(m.is_finite())?;
         for (x, v) in target.iter_mut().zip([m.x, m.y, m.z, p.x, p.y, p.z]) {
-            *x += v as f64;
+            *x += v;
         }
         Ok(())
     }
@@ -18,12 +20,124 @@ impl TreeStep {
 // A block can fail after an earlier row has scattered. Save just the affected
 // trees, independently of the pose integrator's whole-substep checkpoints.
 #[derive(Default)]
-pub(super) struct SupportTrial {
+pub(super) struct CouplingTransaction {
+    // One dense union-find covers tree indices followed by awake and late
+    // rigid indices. The first write retains the incoming rigid state.
+    parent: Vec<usize>,
+    // Late wakes can migrate into a different dense order before CCD.
+    published: Vec<usize>,
+    pub(super) restored: Vec<usize>,
+    failed: Vec<bool>,
+    tree_count: usize,
+    pub(super) rigid: Vec<Option<BodyState3d>>,
     trees: Vec<(usize, TreeStep, usize)>,
     states: Vec<crate::articulation::State>,
     stops: Vec<[f64; 6]>,
 }
+impl CouplingTransaction {
+    pub(super) fn clear(&mut self) {
+        self.tree_count = 0;
+        self.parent.clear();
+        self.published.clear();
+        self.restored.clear();
+        self.failed.clear();
+        self.rigid.clear();
+    }
+    fn root(&mut self, mut i: usize) -> usize {
+        while self.parent[i] != i {
+            self.parent[i] = self.parent[self.parent[i]];
+            i = self.parent[i];
+        }
+        i
+    }
+    pub(super) fn publish_late(&mut self, start: usize, index: usize) {
+        if self.published.is_empty() {
+            self.published.extend(0..start);
+        }
+        self.published.push(index);
+    }
+    fn join(&mut self, a: usize, b: usize) {
+        let a = self.root(a);
+        let b = self.root(b);
+        self.parent[a.max(b)] = a.min(b);
+    }
+    pub(super) fn begin(
+        &mut self,
+        trees: usize,
+        bodies: usize,
+        rows: &[Row],
+        order: &[(usize, usize)],
+        custom: &Custom,
+        step: u32,
+    ) {
+        self.clear();
+        self.tree_count = trees;
+        self.parent.extend(0..trees + bodies);
+        self.failed.resize(trees, false);
+        self.rigid.resize(bodies, None);
+        for &(_, row) in order {
+            let ids = rows[row].ends.map(|end| match end {
+                End::Link { tree, .. } => Some(tree),
+                End::Body {
+                    index: Some(i),
+                    mass,
+                    ..
+                } if mass != Vec3::ZERO => Some(trees + i),
+                _ => None,
+            });
+            if let [Some(a), Some(b)] = ids {
+                self.join(a, b);
+            }
+        }
+        for (tree, body) in custom.coupled_bodies(step) {
+            self.join(tree, trees + body);
+        }
+        for i in 0..self.parent.len() {
+            self.parent[i] = self.root(i);
+        }
+    }
+    pub(super) fn blocked(&self, tree: usize) -> bool {
+        self.failed.get(tree).copied().unwrap_or(false)
+    }
+    pub(super) fn rollback<P: WorldPos3>(
+        &mut self,
+        tree: usize,
+        entries: &mut [Entry<P>],
+        states: &mut [BodyState3d],
+        late: &mut [(BodyId, BodyState3d, u32)],
+    ) {
+        if tree >= self.tree_count {
+            return;
+        }
+        let root = self.parent[tree];
+        for (i, e) in entries.iter_mut().enumerate() {
+            if self.parent[i] == root {
+                self.failed[i] = true;
+                if !e.quarantined {
+                    e.tree.restore_step_checkpoint();
+                    e.tree.rnea_f.fill([0.; 6]);
+                }
+            }
+        }
+        for (i, saved) in self.rigid.iter().enumerate() {
+            if self.parent[self.tree_count + i] == root
+                && let Some(v) = saved
+            {
+                let index = self.published.get(i).copied().unwrap_or(i);
+                if index < states.len() {
+                    states[index] = *v;
+                    self.restored.push(index);
+                } else if let Some(x) = late.get_mut(i - states.len()) {
+                    x.1 = *v;
+                }
+            }
+        }
+    }
+}
 impl<P: WorldPos3> Trees<P> {
+    pub(in crate::world) fn support_blocked(&self, i: usize) -> bool {
+        self.transaction.blocked(i)
+    }
     pub(in crate::world) fn support_awake(&self, i: usize) -> bool {
         !self.entries[i].sleeping && !self.entries[i].quarantined
     }
@@ -45,26 +159,11 @@ impl<P: WorldPos3> Trees<P> {
     }
     // A later ABA failure rolls the entire substep back for this tree. Share
     // the first rigid checkpoint with ordinary contacts on the same body.
-    pub(in crate::world) fn checkpoint_support_body(
-        &mut self,
-        links: &[(usize, ArticulationLinkId)],
-        i: usize,
-        states: &[BodyState3d],
-    ) {
-        if self.rigid_checkpoints.is_empty() {
-            self.rigid_checkpoints.resize(states.len(), None);
-        }
-        self.rigid_checkpoints[i].get_or_insert(states[i]);
-        let mut prev = None;
-        for &(tree, _) in links {
-            if prev != Some(tree) {
-                self.support_pairs.push((tree, i));
-                prev = Some(tree);
-            }
-        }
+    pub(in crate::world) fn checkpoint_support_body(&mut self, i: usize, states: &[BodyState3d]) {
+        self.transaction.rigid[i].get_or_insert(states[i]);
     }
     pub(in crate::world) fn checkpoint_supports(&mut self, links: &[(usize, ArticulationLinkId)]) {
-        let save = &mut self.support_trial;
+        let save = &mut self.transaction;
         save.trees.clear();
         save.states.clear();
         save.stops.clear();
@@ -79,7 +178,7 @@ impl<P: WorldPos3> Trees<P> {
         }
     }
     pub(in crate::world) fn restore_supports(&mut self) {
-        let save = &self.support_trial;
+        let save = &self.transaction;
         for &(i, target, start) in &save.trees {
             let model = &mut self.entries[i].tree;
             let end = start + model.link_count();
@@ -109,7 +208,7 @@ impl<P: WorldPos3> Trees<P> {
         let model = &mut self.entries[i].tree;
         let pose = model.link_world_pose(link)?;
         let arm = pose.q.rotate(model.links[link].com);
-        model.apply_contact_impulse((link, pose.p), None, j, k + arm.cross(j))?;
-        self.targets[i].add_load((pose.p - model.link_world_pose(0)?.p) + arm, j, k)
+        model.apply_contact_impulse((link, arm), None, j, k)?;
+        self.targets[i].add_load(pose.p, model.link_world_pose(0)?.p, arm, j, k)
     }
 }

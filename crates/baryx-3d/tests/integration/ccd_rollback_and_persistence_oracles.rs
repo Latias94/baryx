@@ -1373,3 +1373,226 @@ fn shared_fixture_translation_preserves_box_penetration_in_either_order() {
     };
     assert_eq!(run(false), run(true));
 }
+
+#[derive(Clone)]
+struct DeckBlock {
+    members: Vec<BodyId>,
+    active: Option<BodyId>,
+    passive: Vec<BodyId>,
+    prevent: bool,
+    budget: u32,
+    callbacks: u32,
+}
+impl DeckBlock {
+    fn new(body: BodyId) -> Self {
+        Self {
+            members: vec![body],
+            active: None,
+            passive: Vec::new(),
+            prevent: false,
+            budget: 0,
+            callbacks: 0,
+        }
+    }
+}
+impl UserConstraint for DeckBlock {
+    fn bodies(&self) -> &[BodyId] {
+        &self.members
+    }
+    fn prepare_step(&mut self, c: &mut ConstraintStageContext<'_>) {
+        self.budget = c.substeps;
+        self.callbacks = 0;
+    }
+    fn prepare_substep(&mut self, c: &mut ConstraintStageContext<'_>) {
+        assert_eq!(self.budget, c.substeps);
+        assert_eq!(c.substep, self.callbacks);
+        self.callbacks += 1;
+    }
+    fn store_impulses(&mut self, c: &ConstraintStageContext<'_>) {
+        assert_eq!(self.budget, c.substeps);
+    }
+}
+impl UserConstraint3d for DeckBlock {
+    fn prevents_sleep(&self) -> bool {
+        self.prevent
+    }
+    fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+        out.extend(self.active);
+    }
+    fn passive_dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+        out.extend_from_slice(&self.passive);
+    }
+    fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+        (O, O)
+    }
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        h.push_u32(self.budget);
+        h.push_u32(self.callbacks);
+        Ok(())
+    }
+}
+#[test]
+fn manual_sleep_after_restore_follows_only_wake_edges() {
+    let mut w = world();
+    let [owner, active, passive] = [O, X, Y].map(|p| mass(&mut w, p, 1.));
+    let mut block = DeckBlock::new(owner);
+    block.active = Some(active);
+    block.passive.push(passive);
+    w.register_user_constraint(block).unwrap();
+    w.step(DT).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    for restore in [false, true] {
+        if restore {
+            w.restore_snapshot(&snap).unwrap();
+        }
+        assert_eq!(w.stats().awake_island_count, 2);
+        w.set_body_sleeping(owner, true).unwrap();
+        assert_eq!(
+            [owner, active, passive].map(|id| w.is_body_awake(id)),
+            [Some(false), Some(false), Some(true)]
+        );
+    }
+}
+#[test]
+fn moving_passive_support_does_not_delay_quiet_chassis_sleep() {
+    let mut w = world();
+    let [owner, deck] = [O, Y].map(|p| mass(&mut w, p, 1.));
+    let mut block = DeckBlock::new(owner);
+    block.passive.push(deck);
+    w.register_user_constraint(block).unwrap();
+    w.set_body_linear_velocity(deck, X).unwrap();
+    for _ in 0..120 {
+        w.step(DT).unwrap();
+    }
+    assert_eq!(w.is_body_awake(owner), Some(false));
+    assert_eq!(w.is_body_awake(deck), Some(true));
+}
+#[test]
+fn disabled_permanent_member_suppresses_wakes_and_sleep_veto() {
+    let mut w = world();
+    let [a, b, c] = [O, Y, X].map(|p| mass(&mut w, p, 1.));
+    let mut block = DeckBlock::new(a);
+    block.members.push(b);
+    block.active = Some(c);
+    block.prevent = true;
+    let id = w.register_user_constraint(block).unwrap();
+    w.set_body_enabled(b, false).unwrap();
+    w.set_body_sleeping(c, true).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.user_constraint::<DeckBlock>(id).unwrap().callbacks, 0);
+    assert_eq!(w.is_body_awake(c), Some(false));
+    w.set_body_sleeping(a, true).unwrap();
+}
+#[cfg(feature = "std")]
+#[test]
+fn sleeping_chassis_cannot_synchronize_independent_deck_budgets() {
+    let run = |mode, pool: &dyn TaskScheduler| {
+        let mut w = World3d::try_with_config(
+            O,
+            SolverConfig {
+                simd_mode: mode,
+                ..config()
+            },
+        )
+        .unwrap();
+        let owner = mass(&mut w, O, 1.);
+        let slow = mass(&mut w, X, 1.);
+        let mut body = BodyDesc3d::dynamic_at(Y);
+        body.extra_substeps = 3;
+        let fast = w.create_body(body).unwrap();
+        let mut bridge = DeckBlock::new(owner);
+        bridge.passive.extend([fast, slow]);
+        w.register_user_constraint(bridge).unwrap();
+        let probe = w.register_user_constraint(DeckBlock::new(slow)).unwrap();
+        w.step_with_scheduler(DT, pool).unwrap();
+        assert_eq!(w.user_constraint::<DeckBlock>(probe).unwrap().callbacks, 4);
+        w.set_body_sleeping(owner, true).unwrap();
+        w.step_with_scheduler(DT, pool).unwrap();
+        assert_eq!(w.user_constraint::<DeckBlock>(probe).unwrap().callbacks, 1);
+        assert_eq!(w.is_body_awake(fast), Some(true));
+        digest(&w)
+    };
+    let expected = run(SimdMode::Scalar4, &InlineScheduler);
+    for n in 1..=16 {
+        let pool = ResidentThreadPool::new(n);
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            assert_eq!(run(mode, &pool), expected);
+        }
+    }
+}
+#[test]
+fn cancelled_distant_plane_offset_matches_local_bullet_stop() {
+    let run = |height: f32| {
+        let mut w = ccd();
+        let mut ground = plane();
+        ground.shape = Shape3d::HalfSpace(HalfSpace3d {
+            normal: Y,
+            offset: -height,
+        });
+        add(&mut w, BodyDesc3d::static_at(Y * height), ground);
+        let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(Y * 1.25), sphere(0.25));
+        w.set_body_bullet(b, true).unwrap();
+        w.set_body_linear_velocity(b, -Y * 150.).unwrap();
+        w.step(DT).unwrap();
+        pos(&w, b)
+    };
+    let local = run(0.);
+    assert!(local.y > 0.2);
+    assert_eq!(run(16_777_216.), local);
+}
+
+#[test]
+fn visitor_crosses_sensor_after_its_carrier_hits_a_wall() {
+    let mut w = ccd();
+    let mut b = BodyDesc3d::dynamic_at(-X);
+    b.linear_velocity = X * (4. / DT);
+    b.is_bullet = true;
+    let (carrier, _) = add(&mut w, b, sphere(0.1));
+    let mut sensor = sphere(0.05);
+    sensor.is_sensor = true;
+    sensor.local_transform.p = Y * 2.;
+    let sid = w.attach_shape(carrier, sensor).unwrap();
+    add(
+        &mut w,
+        BodyDesc3d::static_at(X * 0.2),
+        cuboid(Vec3::splat(0.1)),
+    );
+    let (visitor, vid) = add(&mut w, BodyDesc3d::kinematic_at(Y), sphere(0.05));
+    w.set_kinematic_target(visitor, Y * 2.5, Quat::IDENTITY)
+        .unwrap();
+    w.step(DT).unwrap();
+    assert!(pos(&w, carrier).x.abs() < 0.01);
+    assert_eq!(
+        w.events()
+            .sensors
+            .iter()
+            .filter(|e| e.sensor_shape == sid && e.visitor_shape == vid)
+            .map(|e| e.entered)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+}
+
+#[test]
+fn kinematic_carry_sweeps_non_bullet_dynamic_target() {
+    let mut w = ccd();
+    let (plate, _) = add(
+        &mut w,
+        BodyDesc3d::kinematic_at(-X * 2.),
+        cuboid(Vec3::new(0.1, 1., 1.)),
+    );
+    let (carried, _) = add(&mut w, BodyDesc3d::dynamic_at(O), sphere(0.25));
+    let (target, _) = add(&mut w, BodyDesc3d::dynamic_at(X * 1.5), sphere(0.25));
+    w.set_kinematic_target(plate, X * 3., Quat::IDENTITY)
+        .unwrap();
+    w.step(DT).unwrap();
+    let gap = pos(&w, target).x - pos(&w, carried).x;
+    assert!(gap >= 0.49, "{gap}");
+    assert!(vel(&w, target).x > 0.);
+}

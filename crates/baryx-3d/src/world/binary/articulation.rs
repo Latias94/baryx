@@ -391,7 +391,7 @@ impl<P: WorldPos3> Trees<P> {
                 check(t.has_collider(id) && seen.insert(id) && link < tree.link_count())?;
                 let desc = decode_desc(r, budget, table)?;
                 validate_shape(&mut desc.clone(), BodyType::Dynamic)?;
-                check(!desc.is_sensor)?;
+
                 t.set_shape_owner(id, owner);
                 shapes.push(Collider { id, link, desc });
             }

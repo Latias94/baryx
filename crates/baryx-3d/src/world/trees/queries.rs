@@ -144,6 +144,8 @@ pub struct UnifiedRayHit3d<P = Vec3> {
     pub back_face: bool,
     /// Collider identity, including link callback handles.
     pub shape_id: ShapeId,
+    /// Whether the hit collider is a sensor.
+    pub is_sensor: bool,
     /// Collider metadata.
     pub user_data: u64,
 }
@@ -162,6 +164,8 @@ pub struct UnifiedShapeCastHit3d<P = Vec3> {
     pub contact_normal: Vec3,
     /// Collider identity.
     pub shape_id: ShapeId,
+    /// Whether the hit collider is a sensor.
+    pub is_sensor: bool,
 }
 impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
     /// Resolve a live link collider in constant time, including its generation.
@@ -170,6 +174,9 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
             LinkView::Live(t) => {
                 let &(i, j) = t.link_indices.get(id.index as usize)?;
                 let e = t.entries.get(i)?;
+                if e.quarantined {
+                    return None;
+                }
                 (e.id, e.shapes.get(j)?)
             }
             LinkView::Frozen(t) => {
@@ -198,12 +205,15 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
         f: QueryFilter3d,
         mut visit: impl FnMut(ArticulationLinkId, &Collider, Transform3, DVec3),
     ) -> Res {
-        if f.body_types & 4 == 0 || !f.sensor_mode.accepts(false) {
+        if f.body_types & 4 == 0 {
             return Ok(());
         }
         let trees = &self.links;
         let mut error = None;
         let mut test = |index: u32| {
+            if !trees.live(index) {
+                return;
+            }
             let (id, base, c, frame) = match trees.get(index) {
                 Ok(v) => v,
                 Err(err) => {
@@ -211,7 +221,8 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                     return;
                 }
             };
-            if f.excluded_bodies.contains(&Some(id.body()))
+            if !f.sensor_mode.accepts(c.desc.is_sensor)
+                || f.excluded_bodies.contains(&Some(id.body()))
                 || f.exclude_body == Some(id.body())
                 || Some(c.id) == f.exclude_shape
                 || !f.collision.matches(c.desc.filter)
@@ -219,9 +230,8 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                 return;
             }
             let local = c.desc.local_transform;
-            let relative = host::subtract(base.to_dvec3(), origin)
-                .offset(frame.p)
-                .offset(frame.q.rotate(local.p));
+            let relative =
+                compensated_offset2_3d(base.to_dvec3(), frame.p, frame.q.rotate(local.p), origin);
             let t = Transform3 {
                 p: relative.sub_to_f32(DVec3::ZERO),
                 q: frame.q * local.q,
@@ -373,6 +383,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                     started_inside: h.started_inside,
                     back_face: h.back_face,
                     shape_id: h.shape_id,
+                    is_sensor: self.s.shape(h.shape_id).is_ok_and(|s| s.data().is_sensor),
                     user_data: h.user_data,
                 },
             );
@@ -466,6 +477,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                             started_inside,
                             back_face,
                             shape_id: c.id,
+                            is_sensor: c.desc.is_sensor,
                             user_data: c.desc.user_data,
                         },
                         None,
@@ -526,6 +538,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                                 && geom::point_in_shape_3d(&c.desc.shape, local, ray.origin),
                             back_face: h.back_face,
                             shape_id: c.id,
+                            is_sensor: c.desc.is_sensor,
                             user_data: c.desc.user_data,
                         },
                         h.triangle_index,
@@ -558,6 +571,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                 witness_target: h.witness_target,
                 contact_normal: h.contact_normal,
                 shape_id: h.shape,
+                is_sensor: self.s.shape(h.shape).is_ok_and(|s| s.data().is_sensor),
             });
         let a = Transform3 {
             p: Vec3::ZERO,
@@ -593,6 +607,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                                 witness_target: point(h.precise_witnesses[1]),
                                 contact_normal: h.contact_normal,
                                 shape_id: c.id,
+                                is_sensor: c.desc.is_sensor,
                             });
                         }
                     },
@@ -614,7 +629,7 @@ impl<P: WorldPos3> LinkSnapshot<P> {
         self.tree = t.link_bvh.clone();
         self.poses.clear();
         self.poses.resize(t.shape_owners.len(), None);
-        for e in &t.entries {
+        for e in t.entries.iter().filter(|e| !e.quarantined) {
             for c in e.shapes.iter() {
                 self.poses[c.id.index as usize] =
                     Some((e.id, e.origin, c.clone(), e.tree.link_world_pose(c.link)));
@@ -627,6 +642,16 @@ pub(in crate::world) enum LinkView<'a, P> {
     Frozen(&'a LinkSnapshot<P>),
 }
 impl<P: WorldPos3> LinkView<'_, P> {
+    fn live(&self, index: u32) -> bool {
+        match self {
+            Self::Live(t) => t
+                .link_indices
+                .get(index as usize)
+                .and_then(|&(i, _)| t.entries.get(i))
+                .is_some_and(|e| !e.quarantined),
+            Self::Frozen(t) => t.poses.get(index as usize).is_some_and(Option::is_some),
+        }
+    }
     fn bvh(&self) -> &Bvh4Tree3d {
         match self {
             Self::Live(t) => &t.link_bvh,
@@ -635,7 +660,7 @@ impl<P: WorldPos3> LinkView<'_, P> {
     }
     pub(in crate::world) fn owner(&self, id: ShapeId) -> Option<BodyId> {
         match self {
-            Self::Live(t) => t.collider_body(id),
+            Self::Live(t) => self.live(id.index).then(|| t.collider_body(id)).flatten(),
             Self::Frozen(t) => {
                 let (tree, _, c, _) = t.poses.get(id.index as usize)?.as_ref()?;
                 (c.id == id).then(|| tree.body())

@@ -29,6 +29,7 @@ pub(crate) use kinematics::{init_soft_twist_branch, verify_soft_twist_branch_mat
 use limits::*;
 use spatial::*;
 pub use spatial::{LinkBody, SpatialMat6, SpatialVec6};
+pub use state::ArticulationPredictScratch;
 pub use types::{
     ArticulationJoint, ArticulationJointDynamics, ArticulationSoftLimit, Base, Drive, IkResult3d,
     IkSettings3d, IkTarget3d, JointState,

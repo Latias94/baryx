@@ -18,29 +18,29 @@ struct Instance<'a> {
     end: End,
 }
 fn link_anchor<P: WorldPos3>(e: &Entry<P>, c: &Collider) -> Res<P> {
-    if !P::DOUBLE {
-        return Ok(e.origin);
-    }
     let frame = e.tree.link_world_pose(c.link)?;
-    Ok(P::from_dvec3(compensated_offset_3d(
+    Ok(P::from_dvec3(compensated_offset2_3d(
         e.origin.to_dvec3(),
         frame.p,
-        -DVec3::from(frame.q.rotate(c.desc.local_transform.p)),
+        frame.q.rotate(c.desc.local_transform.p),
+        DVec3::ZERO,
     )))
 }
 
 impl<'a> Instance<'a> {
     fn link<P: WorldPos3>(tree: usize, e: &'a Entry<P>, c: &'a Collider, origin: P) -> Res<Self> {
-        let offset = e.origin.sub_to_f32(origin);
         let link_pose = e.tree.link_world_pose(c.link)?;
-        let mut pose = link_pose * c.desc.local_transform;
-        if P::DOUBLE {
-            pose.p = compensated_offset_3d(e.origin.to_dvec3(), link_pose.p, origin.to_dvec3())
-                .offset(link_pose.q.rotate(c.desc.local_transform.p))
-                .sub_to_f32(DVec3::ZERO);
-        } else {
-            pose.p += offset;
-        }
+        let local = c.desc.local_transform;
+        let pose = Transform3 {
+            p: compensated_offset2_3d(
+                e.origin.to_dvec3(),
+                link_pose.p,
+                link_pose.q.rotate(local.p),
+                origin.to_dvec3(),
+            )
+            .sub_to_f32(DVec3::ZERO),
+            q: link_pose.q * local.q,
+        };
         Ok(Self {
             shape: c.id,
             body: e.id.body(),
@@ -56,8 +56,10 @@ impl<'a> Instance<'a> {
             end: End::Link {
                 tree,
                 link: c.link,
-                point: -offset,
-                local_point: Vec3::ZERO,
+                pivot: link_pose.p,
+                arm: -compensated_offset_3d(e.origin.to_dvec3(), link_pose.p, origin.to_dvec3())
+                    .sub_to_f32(DVec3::ZERO),
+                local_arm: Vec3::ZERO,
             },
         })
     }
@@ -94,12 +96,9 @@ impl<'a> Instance<'a> {
             q: sim.rotation * d.local_transform.q,
         };
         let start = hooks::passage_start(*s.sim(slot), s.pending_moves);
-        let plane = |body| match planes::relative(body, d, origin) {
-            Some(Shape3d::HalfSpace(h)) => Some(h),
-            _ => None,
-        };
-        let start_plane = plane(&start);
-        let plane = plane(&sim);
+        let initial = LocalFrameCollider3d::new(&start, d, origin);
+        let start_plane = initial.plane();
+        let plane = LocalFrameCollider3d::new(&sim, d, origin).plane();
         let r = sim.rigid(slot.locked_axes().0);
         Self {
             shape: sh.id,
@@ -109,7 +108,7 @@ impl<'a> Instance<'a> {
             plane,
             start_plane,
             surface_pose: pose,
-            start_pose: super::pose(&start, origin, d),
+            start_pose: initial.surface,
             pose: if plane.is_some() {
                 Transform3::IDENTITY
             } else {
@@ -132,11 +131,9 @@ impl<'a> Instance<'a> {
     fn at(self, p: Vec3, scale: ContactMassScale3d, side: usize) -> End {
         let mut end = self.end;
         match &mut end {
-            End::Link {
-                point, local_point, ..
-            } => {
-                *point += p;
-                *local_point = self.link_pose.q.inv_rotate(*point - self.link_pose.p);
+            End::Link { arm, local_arm, .. } => {
+                *arm += p;
+                *local_arm = self.link_pose.q.inv_rotate(*arm);
             }
             End::Body {
                 arm,
@@ -465,17 +462,10 @@ impl<P: WorldPos3> Trees<P> {
             awake_trees += 1;
             any_self_collision |= e.tree.self_collision();
             for (j, c) in e.shapes.iter().enumerate() {
-                if c.desc.shape.is_empty() {
+                if c.desc.is_sensor || c.desc.shape.is_empty() {
                     continue;
                 }
-                let bounds = if P::DOUBLE {
-                    e.collider_bounds(c, pad.x)?
-                } else {
-                    let pose = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
-                    let b = c.desc.shape.compute_aabb(pose);
-                    e.origin
-                        .conservative_world_aabb(Aabb3::new(b.min - pad, b.max + pad))
-                };
+                let bounds = e.collider_bounds(c, pad.x)?;
                 finite(bounds.min.is_finite() && bounds.max.is_finite())?;
                 broad.leaves.push(Bvh4Leaf3d {
                     bounds,
@@ -1055,18 +1045,27 @@ impl<P: WorldPos3> World3dCore<P> {
                     continue;
                 }
                 let link_pose = e.tree.link_world_pose(c.link)?;
-                let pose = link_pose * c.desc.local_transform;
+                let local = c.desc.local_transform;
+                let arm = link_pose.q.rotate(local.p);
+                let origin =
+                    compensated_offset2_3d(e.origin.to_dvec3(), link_pose.p, arm, DVec3::ZERO);
+                let pose = Transform3 {
+                    p: Vec3::ZERO,
+                    q: link_pose.q * local.q,
+                };
                 let local_aabb = c.desc.shape.compute_aabb(pose);
-                let base_world = e.origin.conservative_world_aabb(Aabb3::new(
-                    local_aabb.min - expand,
-                    local_aabb.max + expand,
-                ));
+                let base_world = Aabb3::from_f64_offset(
+                    Aabb3::new(local_aabb.min - expand, local_aabb.max + expand),
+                    origin,
+                );
                 let mut swept =
                     base_world.union(Aabb3::new(base_world.min + d, base_world.max + d));
                 if spin != Vec3::ZERO {
-                    let half = (local_aabb.max - local_aabb.min) * 0.5;
-                    let arm = (pose.p - link_pose.p).length() + half.length();
-                    let rot_pad = Vec3::splat(arm * min_f32(spin.length(), 2.0));
+                    let radius = (arm + local_aabb.min)
+                        .abs()
+                        .max((arm + local_aabb.max).abs())
+                        .length();
+                    let rot_pad = Vec3::splat(radius * min_f32(spin.length(), 2.0));
                     swept = Aabb3::new(swept.min - rot_pad, swept.max + rot_pad);
                 }
                 let link_id = ArticulationLinkId(e.id, c.link);
@@ -1135,20 +1134,17 @@ impl<P: WorldPos3> World3dCore<P> {
                         } else {
                             [other.data(), &c.desc]
                         };
-                        let tf = query::relative_instance(
-                            self.s.sim(slot),
-                            other.data(),
-                            e.origin.to_dvec3(),
-                        );
+                        let target =
+                            LocalFrameCollider3d::new(self.s.sim(slot), other.data(), origin);
                         let mut sample = None;
                         geom::visit_pivot_hits_3d(
                             &c.desc.shape,
                             pose,
                             d,
                             spin,
-                            pose.p - link_pose.p,
-                            &other.data().shape,
-                            tf,
+                            arm,
+                            target.shape(other.data()),
+                            target.pose,
                             Vec3::ZERO,
                             Vec3::ZERO,
                             1.,
@@ -1177,7 +1173,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             self.combiners,
                         )
                         .and_then(|mut edit| {
-                            edit.positions[0] = e.origin.to_dvec3().offset(
+                            edit.positions[0] = origin.offset(
                                 hit.witness_query + (hit.witness_target - hit.witness_query) * 0.5,
                             );
                             edit.articulation_links = if link_first {

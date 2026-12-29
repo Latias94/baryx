@@ -24,8 +24,8 @@ pub(super) use contact::{conveyor_axis, meets_hit_event_threshold};
 pub(super) use integrate::target_velocity;
 #[cfg(feature = "articulation")]
 pub(super) use integrate::{Budget, integrate_rotation};
+pub(super) use island_groups::SolveBudgets;
 pub(super) use simd_ops::Pass;
-pub(super) use step::kinematic_index;
 
 use batch::Stage;
 use batch::*;
@@ -63,6 +63,7 @@ struct JointKey {
 }
 #[derive(Default)]
 struct Topology {
+    components: SolveComponents,
     valid: bool,
     body_epoch: u64,
     shape_epoch: u64,
@@ -71,12 +72,6 @@ struct Topology {
     awake: Vec<(BodyId, BodySlot)>,
     contacts: Vec<ContactKey>,
     joints: Vec<JointKey>,
-    breakable_count: usize,
-    extra_budget_joints: Vec<(BodyId, BodyId, u32, u32)>,
-    extra_budget_bodies: Vec<(BodyId, u32, u32)>,
-    unique_islands: Vec<u32>,
-    kinematic_budgets: Vec<(u32, u32)>,
-    islands_cached: bool,
     pub(in crate::world) has_phase_joints: bool,
 }
 // Update in place, avoiding a second copy of the previous frame. A partial
@@ -288,6 +283,8 @@ impl Scratch {
         self.invalidate_colors();
         self.colors.reserve(pairs)?;
         reserve(&mut self.prepared.topology.awake, bodies)?;
+        reserve(&mut self.prepared.topology.components.nodes, bodies)?;
+        self.prepared.topology.components.budgets.reserve(bodies)?;
         reserve(&mut self.prepared.topology.contacts, pairs)?;
         reserve(&mut self.prepared.topology.joints, pairs)?;
         reserve(&mut self.prepared.bodies, bodies)?;
@@ -362,13 +359,17 @@ impl Scratch {
         unopposed(mask(b.linear, b.bits), free.lin_vel - velocity)
             || unopposed(b.angular, free.ang_vel - angular)
     }
+    #[cfg(all(test, feature = "articulation"))]
+    pub(super) fn test_budgets(&self, i: usize) -> (u32, u32) {
+        self.prepared.topology.components.budgets.get(i)
+    }
     pub(super) fn invalidate_colors(&mut self) {
         self.colors.invalidate();
         self.invalidate_plan();
     }
     pub(super) fn invalidate_plan(&mut self) {
         self.prepared.topology.valid = false;
-        self.prepared.topology.islands_cached = false;
+
         self.w4.planned = false;
         self.w8.planned = false;
         self.w4.verified.invalidate();

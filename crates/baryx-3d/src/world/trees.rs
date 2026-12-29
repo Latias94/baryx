@@ -115,10 +115,12 @@ impl<P: WorldPos3> Entry<P> {
             }
             let frame = tree.link_world_pose(c.link)?;
             let local = c.desc.local_transform;
-            let center = origin
-                .to_dvec3()
-                .offset(frame.p)
-                .offset(frame.q.rotate(local.p));
+            let center = compensated_offset2_3d(
+                origin.to_dvec3(),
+                frame.p,
+                frame.q.rotate(local.p),
+                DVec3::ZERO,
+            );
             let b = c.desc.shape.compute_aabb(Transform3 {
                 p: Vec3::ZERO,
                 q: frame.q * local.q,
@@ -176,8 +178,9 @@ enum End {
     Link {
         tree: usize,
         link: usize,
-        point: Vec3,
-        local_point: Vec3,
+        arm: Vec3,
+        local_arm: Vec3,
+        pivot: Vec3,
     },
     Body {
         id: BodyId,
@@ -275,16 +278,15 @@ pub(super) struct Trees<P> {
     graph: ConstraintGraph,
     bounds: Option<Box<contact::LinkBounds>>,
     targets: Vec<TreeStep>,
-    support_trial: supports::SupportTrial,
+    transaction: supports::CouplingTransaction,
+    finish_origins: Vec<P>,
     keep_awake: Vec<bool>,
-    support_pairs: Vec<(usize, usize)>,
     previous_drives: Vec<Option<Drive>>,
     pub steps: u32,
     pub pairs_emitted: usize,
     pub any_bounced: bool,
     hit_start: usize,
     solved: Vec<([ShapeId; 2], [BodyId; 2], usize, ContactImpulse3d)>,
-    rigid_checkpoints: Vec<Option<BodyState3d>>,
     late: Vec<(BodyId, BodyState3d, u32)>,
 }
 impl<P: WorldPos3> Trees<P> {
@@ -402,9 +404,21 @@ impl<P: WorldPos3> Trees<P> {
     ) -> Res<(&ShapeDesc3d, Transform3)> {
         let (entry, collider) = self.collider(id)?;
         let desc = &collider.desc;
-        let mut frame = entry.tree.link_world_pose(collider.link)?;
-        frame.p = entry.origin.to_dvec3().offset(frame.p).sub_to_f32(origin);
-        Ok((desc, frame * desc.local_transform))
+        let frame = entry.tree.link_world_pose(collider.link)?;
+        let local = desc.local_transform;
+        Ok((
+            desc,
+            Transform3 {
+                p: compensated_offset2_3d(
+                    entry.origin.to_dvec3(),
+                    frame.p,
+                    frame.q.rotate(local.p),
+                    origin,
+                )
+                .sub_to_f32(DVec3::ZERO),
+                q: frame.q * local.q,
+            },
+        ))
     }
     fn collider(&self, id: ShapeId) -> Res<(&Entry<P>, &Collider)> {
         let &(i, j) = self.link_indices.get(id.index as usize).ok_or(BAD)?;
@@ -426,8 +440,7 @@ impl<P: WorldPos3> Trees<P> {
         self.sampling = false;
         self.rows.clear();
         self.solved.clear();
-        self.rigid_checkpoints.clear();
-        self.support_pairs.clear();
+        self.transaction.clear();
         self.keep_awake.clear();
         self.order.clear();
         self.targets.clear();
@@ -455,6 +468,7 @@ impl<P: WorldPos3> Trees<P> {
                 continue;
             }
             motion.record(&e.tree, e.origin.to_dvec3(), step.is_none())?;
+            let mut parts = 1;
             for c in e.shapes.iter() {
                 if c.desc.shape.is_empty() {
                     continue;
@@ -463,7 +477,7 @@ impl<P: WorldPos3> Trees<P> {
                 let pivot = e.origin.to_dvec3().offset(frame.p);
                 let b = c.desc.shape.compute_aabb(c.desc.local_transform);
                 let radius = b.min.abs().max(b.max.abs()).length();
-                let error = motion.chord_error(&e.tree, c.link)?;
+                let error = motion.chord_error(c.link, radius)?;
                 let extent = Vec3::splat(radius + error);
                 let bounds = |center| Aabb3::from_f64_offset(Aabb3::new(-extent, extent), center);
                 let sweep = self.sweeps.get_mut(c.id.index as usize).ok_or(BAD)?;
@@ -485,6 +499,10 @@ impl<P: WorldPos3> Trees<P> {
                     sweep.bounds = bounds(pivot);
                 }
                 sweep.last = pivot;
+                parts = parts.max(sweep.parts);
+            }
+            if step.is_some_and(|k| k + 1 == e.steps) {
+                motion.prepare_grid(&e.tree, parts)?;
             }
         }
         Ok(())
@@ -499,7 +517,7 @@ impl<P: WorldPos3> Trees<P> {
         }
         for (e, motion) in self.entries.iter().zip(&self.motions) {
             for c in e.shapes.iter() {
-                if c.desc.shape.is_empty() {
+                if c.desc.is_sensor || c.desc.shape.is_empty() {
                     continue;
                 }
                 let sample = self.sweeps.get(c.id.index as usize).ok_or(BAD)?;
@@ -882,13 +900,14 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Add a convex collider. Density is metadata because the ABA model supplies mass.
     /// Rigid queries return rigid handles only. Use the articulation ray, cast and
     /// overlap queries for links. Callback shape handles use even generations.
+    /// Sensor fixtures participate in scene queries without producing solver rows.
     pub fn attach_articulation_shape(
         &mut self,
         id: ArticulationLinkId,
         mut shape: ShapeDesc3d,
     ) -> Res {
         validate_shape(&mut shape, BodyType::Dynamic)?;
-        check(!shape.is_sensor)?;
+
         let pad = self.s.config.speculative_distance;
         let trees = &mut self.s.trees;
         let i = trees.index(id.0)?;
@@ -956,6 +975,40 @@ impl<P: WorldPos3> World3dCore<P> {
         let e = self.s.trees.get(id.0)?;
         let t = e.tree.link_world_pose(id.1)?;
         Ok(BodyPose3d::new(e.origin.add_f32(t.p), t.q))
+    }
+    /// Predict one constrained substep without publishing changes. Poses are in
+    /// the tree frame, in link order, including the base at index zero.
+    pub fn predict_articulation_substep_poses(
+        &self,
+        id: ArticulationId,
+        dt: f32,
+        gravity: Vec3,
+        scratch: &mut crate::ArticulationPredictScratch,
+        out_poses: &mut [Transform3],
+    ) -> Res {
+        let e = self.s.trees.get(id)?;
+        check(!e.quarantined)?;
+        scratch.predict(&e.tree, dt, gravity, out_poses)
+    }
+    /// Apply simultaneous (link index, linear impulse at COM, angular impulse)
+    /// loads to scratch. Write world-axis (COM linear, angular) velocity changes
+    /// for every link and return whether any velocity changed.
+    pub fn trial_articulation_impulses(
+        &self,
+        id: ArticulationId,
+        impulses: &[(usize, Vec3, Vec3)],
+        scratch: &mut crate::ArticulationPredictScratch,
+        out_velocities: &mut [(Vec3, Vec3)],
+    ) -> Res<bool> {
+        let e = self.s.trees.get(id)?;
+        check(!e.quarantined)?;
+        scratch.trial(&e.tree, impulses, out_velocities)
+    }
+    /// World-axis vector from the inboard pivot to the link center of mass.
+    pub fn articulation_link_com_offset(&self, link: ArticulationLinkId) -> Res<Vec3> {
+        let tree = &self.s.trees.get(link.0)?.tree;
+        let pose = tree.link_world_pose(link.1)?;
+        Ok(pose.q.rotate(tree.links[link.1].com))
     }
     /// World twist about the inboard frame.
     pub fn articulation_link_velocity(&self, id: ArticulationLinkId) -> Res<SpatialVec6> {

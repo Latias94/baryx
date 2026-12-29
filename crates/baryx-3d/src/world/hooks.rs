@@ -563,11 +563,14 @@ impl Passage {
         let t = s.sim(s.slot(surface.owner)?);
         let mover = s.sim(s.slot(other.owner)?);
         let p = fixture_origin(mover, other.data());
-        Ok(self.behind(
+        let ground = LocalFrameCollider3d::new(t, surface.data(), p);
+        let moving = LocalFrameCollider3d::new(mover, other.data(), p);
+        Ok(self.behind_surface(
             surface.id,
-            pose(t, p, surface.data()),
-            &other.data().shape,
-            pose(mover, p, other.data()),
+            ground.surface,
+            ground.plane(),
+            moving.shape(other.data()),
+            moving.pose,
             s.config.linear_slop,
         ) && self.behind_at_start(s, surface, other)?)
     }
@@ -580,23 +583,16 @@ impl Passage {
         let a = passage_start(*s.sim(s.slot(surface.owner)?), &s.pending_moves);
         let b = passage_start(*s.sim(s.slot(other.owner)?), &s.pending_moves);
         let p = fixture_origin(&b, other.data());
-        Ok(self.behind(
+        let ground = LocalFrameCollider3d::new(&a, surface.data(), p);
+        let moving = LocalFrameCollider3d::new(&b, other.data(), p);
+        Ok(self.behind_surface(
             surface.id,
-            pose(&a, p, surface.data()),
-            &other.data().shape,
-            pose(&b, p, other.data()),
+            ground.surface,
+            ground.plane(),
+            moving.shape(other.data()),
+            moving.pose,
             s.config.linear_slop,
         ))
-    }
-    pub fn behind(
-        &self,
-        id: ShapeId,
-        tf: Transform3,
-        mover: &Shape3d,
-        tm: Transform3,
-        slop: f32,
-    ) -> bool {
-        self.behind_surface(id, tf, None, mover, tm, slop)
     }
     pub(super) fn behind_surface(
         &self,
@@ -730,11 +726,13 @@ impl<P: WorldPos3> State<P> {
         let ba = self.sim(sa);
         let bb = self.sim(sb);
         let anchor = contact_origin(ba, a.data(), bb, b.data());
+        let x = LocalFrameCollider3d::new(ba, a.data(), anchor);
+        let y = LocalFrameCollider3d::new(bb, b.data(), anchor);
         Ok(geom::overlap_shape_3d(
-            &a.data().shape,
-            pose(ba, anchor, a.data()),
-            &b.data().shape,
-            pose(bb, anchor, b.data()),
+            x.shape(a.data()),
+            x.pose,
+            y.shape(b.data()),
+            y.pose,
             self.config.simd_mode,
         ))
     }

@@ -508,3 +508,72 @@ fn restoring_same_anchor_reuses_disabled_writer_across_reserved_rings() {
         }
     }
 }
+
+#[test]
+fn alternating_anchor_and_mirror_reuse_disabled_publications() {
+    crate::measure();
+    let mut a = World3d::new();
+    let mut b = World3d::new();
+    a.reserve_rollback_capacity(8, 8, 8, 8).unwrap();
+    b.reserve_rollback_capacity(8, 8, 8, 8).unwrap();
+    let id = a.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    a.set_body_enabled(id, false).unwrap();
+    let mut anchor = World3dSnapshot::default();
+    let mut mirror = World3dSnapshot::default();
+    a.capture_snapshot(&mut anchor);
+    let mut cycle = |x| {
+        a.sync_body_transform(id, Vec3::X * x, Quat::IDENTITY, true)
+            .unwrap();
+        a.capture_snapshot(&mut mirror);
+        b.restore_snapshot(&mirror).unwrap();
+        a.restore_snapshot(&anchor).unwrap();
+        assert_eq!(b.body_transform(id).unwrap().p, Vec3::X * x);
+        assert_eq!(a.body_transform(id).unwrap().p, Vec3::ZERO);
+    };
+    for i in 1..9 {
+        cycle(i as f32);
+    }
+    let before = crate::ALLOC.counts();
+    for i in 9..81 {
+        cycle(i as f32);
+    }
+    assert_eq!(before, crate::ALLOC.counts());
+}
+#[cfg(feature = "articulation")]
+#[test]
+fn repeated_link_trials_and_fk_predictions_reuse_scratch() {
+    crate::measure();
+    let mut w = World3d::new();
+    let base = Base::Floating(LinkBody::from_diagonal(1., Vec3::X * 0.5, Vec3::ONE));
+    let id = w
+        .create_articulation(ArticulationTree::new(base, Transform3::IDENTITY).unwrap())
+        .unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    assert_eq!(w.articulation_link_com_offset(link).unwrap(), Vec3::X * 0.5);
+    let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+    let mut scratch = ArticulationPredictScratch::default();
+    let mut poses = [Transform3::IDENTITY];
+    let mut velocities = [(Vec3::ZERO, Vec3::ZERO)];
+    let mut run = || {
+        w.predict_articulation_substep_poses(id, DT, -Vec3::Y, &mut scratch, &mut poses)
+            .unwrap();
+        assert!(poses[0].p.y < 0.);
+        assert!(
+            w.trial_articulation_impulses(
+                id,
+                &[(0, Vec3::Y, Vec3::ZERO)],
+                &mut scratch,
+                &mut velocities
+            )
+            .unwrap()
+        );
+        assert_eq!(velocities[0], (Vec3::Y, Vec3::ZERO));
+    };
+    run();
+    let before = crate::ALLOC.counts();
+    for _ in 0..32 {
+        run();
+    }
+    assert_eq!(before, crate::ALLOC.counts());
+    assert_eq!(digest, w.state_digest(DigestMode::ExactInternal).unwrap());
+}

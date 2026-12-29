@@ -24,7 +24,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         p: Vec2,
         q: Rot2,
     ) -> Result<(), PhysicsError> {
-        self.validate_pose_bounds(idx, p, q, None)
+        self.validate_pose_bounds(idx, p, q, None, false)
     }
 
     pub(super) fn validate_pose_bounds(
@@ -33,6 +33,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         p: Vec2,
         q: Rot2,
         precise_position: Option<(precision::WidePosition2d, DVec2)>,
+        allow_high_word_collapse: bool,
     ) -> Result<(), PhysicsError> {
         if !p.is_finite() || !q.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -76,9 +77,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 });
                 if !relative.min.is_finite()
                     || !relative.max.is_finite()
-                    || !valid(relative.min.into(), relative.max.into())
                     || position.x.abs() >= f64::from(f32::MAX)
                     || position.y.abs() >= f64::from(f32::MAX)
+                    || if allow_high_word_collapse {
+                        !valid(relative.min.into(), relative.max.into())
+                    } else {
+                        !valid(position.offset(relative.min), position.offset(relative.max))
+                    }
                 {
                     return Err(PhysicsError::NonFinite);
                 }
@@ -322,6 +327,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             tf.p,
             tf.q,
             absolute.map(|p| (p.into(), self.local_origin())),
+            false,
         )?;
         let center = tf.p + tf.q.rotate(self.bodies[idx].local_center);
         if !center.is_finite() {

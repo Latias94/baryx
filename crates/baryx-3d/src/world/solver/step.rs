@@ -88,62 +88,6 @@ pub(super) fn log_state(
     }
     log_rigid_state(log, t, stage, states)
 }
-pub(in crate::world) fn kinematic_index(
-    slots: &PagedCowVec<BodySlot, 256>,
-    index: u32,
-) -> Option<usize> {
-    let slot = slots.get(index as usize)?;
-    (slot.body_type() == BodyType::Kinematic && slot.set_index == SET_AWAKE)
-        .then_some(slot.local_index as usize)
-}
-
-fn sync_kinematic_budgets<P: WorldPos3>(
-    s: &State<P>,
-    contacts: &[ContactKey],
-    joints: &[JointKey],
-    kinematics: &mut [(u32, u32)],
-    g: &mut PersistentIslandGraph,
-) -> bool {
-    let mut changed = false;
-    let edges = contacts
-        .iter()
-        .filter(|p| p.sensor.is_none())
-        .map(|p| p.bodies)
-        .chain(joints.iter().map(|j| j.bodies))
-        .chain(s.custom.kinematic_edges(s));
-    for bodies in edges {
-        let indices = bodies.map(|id| kinematic_index(&s.slots, id.index));
-        if indices == [None, None] {
-            continue;
-        }
-        let roots = bodies.map(|id| g.island_of(id.index));
-        let mut budget = (s.config.extra_substeps, s.config.extra_solver_iterations);
-        for (i, root) in indices.into_iter().zip(roots) {
-            if let Some((x, y)) = i
-                .map(|i| kinematics[i])
-                .or_else(|| root.and_then(|r| g.state(r)).map(|(_, _, x, y)| (x, y)))
-            {
-                budget = (budget.0.max(x), budget.1.max(y));
-            }
-        }
-        for (i, root) in indices.into_iter().zip(roots) {
-            if let Some(i) = i {
-                if kinematics[i] != budget {
-                    kinematics[i] = budget;
-                    changed = true;
-                }
-            } else if let Some(root) = root
-                && let Some((awake, time, x, y)) = g.state(root)
-                && (x, y) != budget
-            {
-                g.set_state(root, awake, time, budget.0, budget.1);
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
 impl<P: WorldPos3> World3dCore<P> {
     pub(in crate::world) fn refresh_islands(&mut self) -> Res<bool> {
         let mut split = false;
@@ -192,11 +136,15 @@ impl<P: WorldPos3> World3dCore<P> {
         let topology = &mut self.solver.prepared.topology;
         // Custom blocks and awake articulated rows can reserve colors independently
         // of rigid endpoints. Rebuild throughout those epochs and on exit.
-        let cacheable = !s.custom.has_active(s);
+        let active_custom = s.custom.has_active(s);
+        let cacheable = !active_custom;
         #[cfg(feature = "articulation")]
         let cacheable = cacheable && !s.trees.any_awake();
         let reuse = topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !relinked;
         if !reuse {
+            topology
+                .components
+                .build(s, &topology.contacts, &topology.joints)?;
             self.solver.w4.islands.built = false;
             self.solver.w8.islands.built = false;
             self.solver.w4.planned = false;
@@ -204,181 +152,61 @@ impl<P: WorldPos3> World3dCore<P> {
             self.solver.w4.verified.invalidate();
             self.solver.w8.verified.invalidate();
         }
-        let awake_len = s.sets.awake_set.sims.len();
-        let islands_stable = reuse && !relinked && topology.islands_cached;
-        let single_island = if awake_len > 0 {
-            g.island_of(s.sets.awake_set.sims[0].id.index)
-                .filter(|&id| g.body_count(id) as usize == awake_len)
-        } else {
-            None
-        };
-        let request = |g: &mut PersistentIslandGraph, a: BodyId, steps: u32, iters: u32| {
-            if (steps != 0 || iters != 0)
-                && let Some(id) = g.island_of(a.index)
-                && let Some((_, t, x, y)) = g.state(id)
-            {
-                g.set_state(id, true, t, x.max(steps), y.max(iters));
-            }
-        };
-        if let Some(only_id) = single_island {
-            g.set_state(
-                only_id,
-                true,
-                f32::MAX,
-                cfg.extra_substeps,
-                cfg.extra_solver_iterations,
-            );
-            if !islands_stable {
-                topology.unique_islands.clear();
-                topology.unique_islands.push(only_id);
-                topology.extra_budget_bodies.clear();
-                for b in &s.sets.awake_set.sims {
-                    if b.steps != 0 || b.iters != 0 {
-                        topology.extra_budget_bodies.push((b.id, b.steps, b.iters));
-                    }
-                }
-            }
-            if !topology.extra_budget_bodies.is_empty() {
-                let mut x = cfg.extra_substeps;
-                let mut y = cfg.extra_solver_iterations;
-                for &(_, steps, iters) in &topology.extra_budget_bodies {
-                    x = x.max(steps);
-                    y = y.max(iters);
-                }
-                g.set_state(only_id, true, f32::MAX, x, y);
-            }
-        } else if islands_stable {
-            for &id in &topology.unique_islands {
-                g.set_state(
-                    id,
-                    true,
-                    f32::MAX,
-                    cfg.extra_substeps,
-                    cfg.extra_solver_iterations,
-                );
-            }
-            for &(id, steps, iters) in &topology.extra_budget_bodies {
-                request(g, id, steps, iters);
-            }
-        } else {
-            topology.unique_islands.clear();
-            topology.extra_budget_bodies.clear();
-            let mut last_id = NULL_INDEX;
-            for b in &s.sets.awake_set.sims {
-                if b.steps != 0 || b.iters != 0 {
-                    topology.extra_budget_bodies.push((b.id, b.steps, b.iters));
-                }
-                if let Some(id) = g.island_of(b.id.index)
-                    && id != last_id
-                {
-                    last_id = id;
-                    topology.unique_islands.push(id);
-                }
-            }
-            topology.unique_islands.sort_unstable();
-            topology.unique_islands.dedup();
-            for &id in &topology.unique_islands {
-                g.set_state(
-                    id,
-                    true,
-                    f32::MAX,
-                    cfg.extra_substeps,
-                    cfg.extra_solver_iterations,
-                );
-            }
-            for &(id, steps, iters) in &topology.extra_budget_bodies {
-                request(g, id, steps, iters);
-            }
-        }
-        topology.islands_cached = cacheable;
         self.profile.reused_color_rows = if reuse {
             self.solver.colors.len()
         } else {
             self.solver.colors.update(graph, topology, cacheable)?
         };
-        if reuse {
-            for &(body_a, body_b, steps, iters) in &topology.extra_budget_joints {
-                request(g, body_a, steps, iters);
-                request(g, body_b, steps, iters);
+        topology.components.reset_requests(cfg);
+        let budgets = &mut topology.components.budgets;
+        for (i, b) in s.sets.awake_set.sims.iter().enumerate() {
+            if let Some(root) = g.island_of(b.id.index) {
+                g.set_state(root, true, f32::MAX, 0, 0);
             }
-            reserve(&mut self.events.broken_joints, topology.breakable_count)?;
-        } else {
-            let mut breakable = 0;
-            topology.extra_budget_joints.clear();
-            for (k, l) in s.links.iter().enumerate() {
-                let d = l.desc;
-                let [a, b] = topology.joints[k].slots;
-                if a.set_index >= SET_DISABLED
-                    || b.set_index >= SET_DISABLED
-                    || (a.body_type() != BodyType::Dynamic && b.body_type() != BodyType::Dynamic)
-                {
-                    continue;
-                }
-                if owners(a, b).1 > 0 {
-                    breakable += usize::from(d.breakable());
-                    if d.extra_substeps != 0 || d.extra_solver_iterations != 0 {
-                        topology.extra_budget_joints.push((
-                            d.body_a,
-                            d.body_b,
+            if b.steps != 0 || b.iters != 0 {
+                budgets.raise(i, b.steps, b.iters);
+            }
+        }
+        let mut breakable = 0;
+        for (l, key) in s.links.iter().zip(&topology.joints) {
+            let d = l.desc;
+            let [a, b] = key.slots;
+            if a.set_index >= SET_DISABLED || b.set_index >= SET_DISABLED || owners(a, b).1 == 0 {
+                continue;
+            }
+            breakable += usize::from(d.breakable());
+            if d.extra_substeps != 0 || d.extra_solver_iterations != 0 {
+                for slot in [a, b] {
+                    if slot.set_index == SET_AWAKE {
+                        budgets.raise(
+                            slot.local_index as usize,
                             d.extra_substeps,
                             d.extra_solver_iterations,
-                        ));
-                        request(g, d.body_a, d.extra_substeps, d.extra_solver_iterations);
-                        request(g, d.body_b, d.extra_substeps, d.extra_solver_iterations);
-                    }
-                }
-            }
-            topology.breakable_count = breakable;
-            reserve(&mut self.events.broken_joints, breakable)?;
-        }
-        let base_budget = (cfg.extra_substeps, cfg.extra_solver_iterations);
-        let kinematics = &mut topology.kinematic_budgets;
-        kinematics.clear();
-        if topology
-            .awake
-            .iter()
-            .any(|(_, slot)| slot.body_type() == BodyType::Kinematic)
-        {
-            kinematics.resize(awake_len, base_budget);
-            for &(id, steps, iters) in &topology.extra_budget_bodies {
-                if let Some(i) = kinematic_index(&s.slots, id.index) {
-                    kinematics[i] = (base_budget.0.max(steps), base_budget.1.max(iters));
-                }
-            }
-            for &(a, b, steps, iters) in &topology.extra_budget_joints {
-                for id in [a, b] {
-                    if let Some(i) = kinematic_index(&s.slots, id.index) {
-                        kinematics[i] = (kinematics[i].0.max(steps), kinematics[i].1.max(iters));
+                        );
                     }
                 }
             }
         }
-        loop {
-            #[cfg(feature = "articulation")]
-            if s.trees.any_awake() {
-                s.trees.sync_connected_budgets(cfg, g, &s.slots, kinematics);
-                if s.custom.sync_link_budgets(&mut s.trees, cfg, g) {
-                    continue;
+        reserve(&mut self.events.broken_joints, breakable)?;
+        #[cfg(feature = "articulation")]
+        if s.trees.any_awake() {
+            loop {
+                s.trees.sync_connected_budgets(cfg, budgets, &s.slots);
+                if !s
+                    .custom
+                    .sync_link_budgets(&mut s.trees, cfg, budgets, &s.slots)
+                {
+                    break;
                 }
-            }
-            let uniform = kinematics.is_empty()
-                || (topology.unique_islands.iter().all(|&root| {
-                    g.state(root)
-                        .is_some_and(|(_, _, x, y)| (x, y) == base_budget)
-                }) && kinematics.iter().all(|&budget| budget == base_budget));
-            if uniform
-                || !sync_kinematic_budgets(s, &topology.contacts, &topology.joints, kinematics, g)
-            {
-                break;
             }
         }
         if !s.custom.is_empty() {
             let mut blocks = ::core::mem::take(&mut s.custom);
-            let result = blocks.prepare(s, graph, g, &topology.kinematic_budgets, dt);
+            let result = blocks.prepare(s, graph, budgets, dt);
             s.custom = blocks;
             result?;
         }
-        let kinematics = &topology.kinematic_budgets;
+
         if !reuse {
             graph.sort_mesh_contacts();
         }
@@ -390,26 +218,15 @@ impl<P: WorldPos3> World3dCore<P> {
             let labels = &mut self.broad.members;
             labels.clear();
             labels.resize(awake.len(), NULL_INDEX);
+            for (i, b) in awake.iter().enumerate() {
+                let root = topology.components.root(i);
+                labels[root] = labels[root].min(b.id.index);
+            }
             h.push_u64(awake.len() as u64);
             for (i, b) in awake.iter().enumerate() {
-                let (steps, iters) = if let Some(root) = g.island_of(b.id.index) {
-                    if labels[i] == NULL_INDEX {
-                        let mut first = NULL_INDEX;
-                        g.visit_bodies(root, |k| first = first.min(k));
-                        g.visit_bodies(root, |k| {
-                            if let Some(slot) = s.slots.get(k as usize) {
-                                labels[slot.local_index as usize] = first;
-                            }
-                        });
-                    }
-                    let (_, _, steps, iters) = g.state(root).ok_or(BAD)?;
-                    (steps, iters)
-                } else {
-                    labels[i] = b.id.index;
-                    kinematics[i]
-                };
+                let (steps, iters) = topology.components.budgets.get(i);
                 h.push_u64(b.id.raw());
-                h.push_u32(labels[i]);
+                h.push_u32(labels[topology.components.root(i)]);
                 h.push_u32(steps + cfg.substeps);
                 h.push_u32(iters + 1);
                 h.push_u32(graph.body_color_masks().get(i).copied().unwrap_or(0));
@@ -443,7 +260,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let awake_len = s.sets.awake_set.sims.len();
         self.solver.budget.resize(awake_len, Budget::default());
         let prep = &mut self.solver.prepared;
-        let kinematics = &prep.topology.kinematic_budgets;
+        let requests = &prep.topology.components.budgets;
         prep.bodies.resize(awake_len, SlimBody::default());
         prep.has_rotating = false;
         prep.soft.fill(None);
@@ -458,18 +275,6 @@ impl<P: WorldPos3> World3dCore<P> {
         let sims = &s.sets.awake_set.sims;
         let shapes = &s.shapes;
         let awake_slots = &prep.topology.awake;
-        let islands = &*g;
-        let uniform_budget = if let Some(only_id) = single_island {
-            islands.state(only_id).map(|(_, _, x, y)| (x, y))
-        } else if cacheable
-            && kinematics.is_empty()
-            && prep.topology.extra_budget_bodies.is_empty()
-            && prep.topology.extra_budget_joints.is_empty()
-        {
-            Some((cfg.extra_substeps, cfg.extra_solver_iterations))
-        } else {
-            None
-        };
         let any_rot = ::core::sync::atomic::AtomicBool::new(false);
         let any_sample = ::core::sync::atomic::AtomicBool::new(false);
         let max_steps = ::core::sync::atomic::AtomicU32::new(cfg.substeps);
@@ -485,19 +290,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let slot = awake_slots[i].1;
             let bits = slot.locked_axes().0;
             let kinematic = slot.body_type() == BodyType::Kinematic;
-            let (x, y) = if kinematic {
-                kinematics[i]
-            } else {
-                uniform_budget.unwrap_or_else(|| {
-                    islands
-                        .island_of(b.id.index)
-                        .and_then(|id| islands.state(id))
-                        .map_or(
-                            (cfg.extra_substeps, cfg.extra_solver_iterations),
-                            |(_, _, x, y)| (x, y),
-                        )
-                })
-            };
+            let (x, y) = requests.get(i);
             let steps = x + cfg.substeps;
             let encoded = if kinematic {
                 slot.local_index + 1
@@ -691,7 +484,6 @@ impl<P: WorldPos3> World3dCore<P> {
             layers: &self.layers,
             tracks,
             prepared,
-            islands: g,
             profile: &mut self.profile,
             s,
             graph,
@@ -718,17 +510,7 @@ impl<P: WorldPos3> World3dCore<P> {
         result?;
         self.commit_breakage()?;
         #[cfg(feature = "articulation")]
-        if !self.s.trees.is_empty() {
-            self.s.trees.finish_tick(
-                dt,
-                self.s.config,
-                self.s.gravity,
-                &mut self.events,
-                &mut self.s.sets.awake_set.states,
-            )?;
-            self.s.custom.sync_live_articulation_supports(&self.s.trees);
-            self.commit_tree_wakes()?;
-        }
+        self.commit_tree_wakes()?;
         Ok(())
     }
 }

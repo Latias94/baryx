@@ -327,7 +327,8 @@ impl<P: WorldPos3> World3dCore<P> {
         if slot.set_index >= FIRST_SLEEPING_SET {
             return Ok(());
         }
-        let _ = self.refresh_islands()?;
+        self.resolve_custom_supports();
+        self.refresh_islands()?;
         let root = self.islands.island_of(id.index).ok_or(BAD)?;
         self.broad.members.clear();
         self.islands
@@ -336,7 +337,7 @@ impl<P: WorldPos3> World3dCore<P> {
             !self
                 .s
                 .custom
-                .sleep_preventing_bodies()
+                .sleep_preventing_bodies(&self.s)
                 .any(|b| self.islands.island_of(b.index) == Some(root)),
         )?;
         for k in 0..self.broad.members.len() {
@@ -353,6 +354,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.slot_mut(i)?;
             }
         }
+        let prefix = self.s.pending_moves.len();
         for k in 0..self.broad.members.len() {
             let i = self.broad.members[k];
             let s = *self.s.slots.get(i as usize).ok_or(BAD)?;
@@ -361,8 +363,16 @@ impl<P: WorldPos3> World3dCore<P> {
             b.clear_forces();
             b.sleep = threshold;
             let b = *self.s.sim(s);
-            self.note_move(&b, true, false, false);
+            let pending = &mut self.s.pending_moves;
+            if let Ok(i) = pending[..prefix].binary_search_by_key(&b.id, |m| m.body_id) {
+                pending[i].went_to_sleep = true;
+            } else {
+                let mut m = BodyMoveRecord3d::initial(&b);
+                m.went_to_sleep = true;
+                pending.push(m);
+            }
         }
+        self.s.pending_moves.sort_unstable_by_key(|m| m.body_id);
         self.broad.sleep.clear();
         self.broad.sleep.push(root);
         self.freeze_ready()

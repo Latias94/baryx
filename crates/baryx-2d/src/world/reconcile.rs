@@ -91,6 +91,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             pose.p,
             q,
             absolute.map(|p| (p.into(), self.local_origin())),
+            false,
         )?;
         let center = pose.p + q.rotate(b.local_center);
         if !center.is_finite() {

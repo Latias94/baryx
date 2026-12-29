@@ -8,8 +8,23 @@ pub(crate) struct ArticulationSweep {
     centers: Vec<DVec3>,
     root_error: f32,
     joints: Vec<JointState>,
+    frames: Vec<Transform3>,
+    grid: Vec<Transform3>,
+    parts: usize,
+    bounds: Vec<ArcBound>,
+    pub(crate) stop: Option<f32>,
 }
 
+// Bounds on angular speed, angular acceleration and pivot acceleration
+// over a normalized substep. Parent angular velocity rotates each child axis.
+#[derive(Default, Clone, Copy)]
+struct ArcBound {
+    spin: f32,
+    alpha: f32,
+    accel: f32,
+    max_accel: f32,
+    max_curve: f32,
+}
 fn interpolate(a: Quat, b: Quat, t: f32) -> Checked<Quat> {
     if t == 0. || a == b {
         return Ok(a);
@@ -46,6 +61,12 @@ impl ArticulationSweep {
             self.root_error = 0.;
             self.roots.clear();
             self.joints.clear();
+            self.frames.clear();
+            self.grid.clear();
+            self.parts = 1;
+            self.stop = None;
+            self.bounds.clear();
+            self.bounds.resize(tree.states.len(), ArcBound::default());
         }
         self.roots
             .try_reserve(1)
@@ -62,16 +83,53 @@ impl ArticulationSweep {
         }
         self.roots.push(tree.states[0].world);
         self.joints.extend(tree.states.iter().map(|s| s.joint));
-        if !first && tree.is_floating() {
-            // The pivot moves opposite the mass-weighted sum of the COM arcs.
-            let mut sum = 0.;
-            let mut mass = 0.;
+        self.frames.extend(tree.states.iter().map(|s| s.world));
+        if !first {
+            let n = tree.link_count();
+            let k = self.steps();
+            let (mut sum, mut mass) = (0., 0.);
             for (i, l) in tree.links.iter().enumerate() {
-                let m = l.inertia.0[3][3];
-                sum += m * f64::from(self.arc_error(tree, i, l.com.length())?);
-                mass += m;
+                let local = |j: usize| {
+                    if i == 0 {
+                        Ok(self.roots[j])
+                    } else {
+                        State {
+                            joint: self.joints[j * n + i],
+                            ..Default::default()
+                        }
+                        .local_pose(l)
+                    }
+                };
+                let (a, b) = (local(k - 1)?, local(k)?);
+                let angle = if a.q == b.q {
+                    0.
+                } else {
+                    log(b.q * a.q.conjugate()).length()
+                };
+                let parent = if i == 0 {
+                    ArcBound::default()
+                } else {
+                    self.bounds[l.parent]
+                };
+                let bound = &mut self.bounds[i];
+                bound.spin = parent.spin + angle;
+                bound.alpha = parent.alpha + parent.spin * angle;
+                bound.accel = parent.accel
+                    + (parent.spin * parent.spin + parent.alpha)
+                        * max_f32(a.p.length(), b.p.length())
+                    + 2. * parent.spin * (b.p - a.p).length();
+                let curve = bound.spin * bound.spin + bound.alpha;
+                bound.max_accel = max_f32(bound.max_accel, bound.accel);
+                bound.max_curve = max_f32(bound.max_curve, curve);
+                if tree.is_floating() {
+                    let m = l.inertia.0[3][3];
+                    sum += m * f64::from(bound.accel + curve * l.com.length());
+                    mass += m;
+                }
             }
-            self.root_error = finite((sum / mass) as f32)?;
+            if tree.is_floating() {
+                self.root_error = max_f32(self.root_error, finite((0.125 * sum / mass) as f32)?);
+            }
         }
         Ok(())
     }
@@ -95,18 +153,6 @@ impl ArticulationSweep {
                 a.p
             } else if t == 1. {
                 b.p
-            } else if tree.is_floating() {
-                let center =
-                    self.centers[k] + (self.centers[k + 1] - self.centers[k]) * f64::from(t);
-                let mut moment = DVec3::ZERO;
-                let mut mass = 0.;
-                for (j, link) in tree.links.iter().enumerate() {
-                    let m = link.inertia.0[3][3];
-                    let local = self.relative_pose(tree, j, time)?.transform_point(link.com);
-                    moment += DVec3::from(s.world.q.rotate(local)) * m;
-                    mass += m;
-                }
-                vector(center.sub_to_f32(moment / mass))?
             } else {
                 a.p + (b.p - a.p) * t
             };
@@ -123,6 +169,66 @@ impl ArticulationSweep {
         Ok(s)
     }
 
+    pub(crate) fn chord_error(&self, i: usize, radius: f32) -> Checked<f32> {
+        let b = self.bounds[i];
+        finite(self.root_error + 0.125 * (b.max_accel + radius * b.max_curve))
+    }
+    // Evaluate all links together once per sample. A floating root follows
+    // the interpolated system COM, including every descendant's eccentricity.
+    fn evaluate(&self, tree: &ArticulationTree, time: f32, out: &mut [Transform3]) -> Checked<()> {
+        let u = time * self.steps() as f32;
+        let k = (u as usize).min(self.steps() - 1);
+        let t = u - k as f32;
+        let n = tree.link_count();
+        if t == 0. || t == 1. {
+            let start = (k + usize::from(t == 1.)) * n;
+            out.copy_from_slice(&self.frames[start..start + n]);
+            return Ok(());
+        }
+        out[0] = self.frame(tree, 0, time)?.world;
+        let floating = tree.is_floating();
+        if floating {
+            out[0].p = Vec3::ZERO;
+        }
+        for (i, l) in tree.links.iter().enumerate().skip(1) {
+            out[i] = pose(out[l.parent] * self.frame(tree, i, time)?.local_pose(l)?)?;
+        }
+        if floating {
+            let mut moment = DVec3::ZERO;
+            let mut mass = 0.;
+            for (l, p) in tree.links.iter().zip(out.iter()) {
+                let m = l.inertia.0[3][3];
+                moment += DVec3::from(p.p).offset(p.q.rotate(l.com)) * m;
+                mass += m;
+            }
+            let center = self.centers[k] + (self.centers[k + 1] - self.centers[k]) * f64::from(t);
+            let offset = vector(center.sub_to_f32(moment / mass))?;
+            for p in out {
+                p.p = vector(p.p + offset)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn prepare_grid(&mut self, tree: &ArticulationTree, parts: usize) -> Checked<()> {
+        self.parts = parts;
+        if parts == 1 || self.steps() == 0 {
+            return Ok(());
+        }
+        let count = self.steps() * parts;
+        let n = tree.link_count();
+        let mut grid = core::mem::take(&mut self.grid);
+        let len = (count + 1)
+            .checked_mul(n)
+            .ok_or(PhysicsError::CapacityExceeded)?;
+        grid.try_reserve(len)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        grid.resize(len, Transform3::IDENTITY);
+        for (i, sample) in grid.chunks_exact_mut(n).enumerate() {
+            self.evaluate(tree, i as f32 / count as f32, sample)?;
+        }
+        self.grid = grid;
+        Ok(())
+    }
     pub(crate) fn pivot(
         &self,
         tree: &ArticulationTree,
@@ -132,110 +238,72 @@ impl ArticulationSweep {
         if self.steps() == 0 {
             return tree.link_world_pose(i);
         }
-        pose(self.frame(tree, 0, time)?.world * self.relative_pose(tree, i, time)?)
-    }
-
-    fn relative_pose(
-        &self,
-        tree: &ArticulationTree,
-        mut i: usize,
-        time: f32,
-    ) -> Checked<Transform3> {
-        let mut offset = Transform3::IDENTITY;
-        while i != 0 {
-            let link = &tree.links[i];
-            offset = self.frame(tree, i, time)?.local_pose(link)? * offset;
-            i = link.parent;
+        if self.stop.is_some_and(|stop| time >= stop) {
+            return tree.link_world_pose(i);
         }
-        Ok(offset)
-    }
-
-    // Bound the pivot's deviation from its chord by max |p''| / 8 on [0,1].
-    // For one hinge this is R theta^2 / 8 >= R (1 - cos(theta/2)).
-    // Walking outward from the fixture also accounts for moving joint offsets
-    // and the cross term between each parent rotation and descendant motion.
-    pub(crate) fn chord_error(&self, tree: &ArticulationTree, i: usize) -> Checked<f32> {
-        finite(self.root_error + self.arc_error(tree, i, 0.)?)
-    }
-
-    fn arc_error(&self, tree: &ArticulationTree, mut i: usize, mut radius: f32) -> Checked<f32> {
-        let k = self.steps();
-        if k == 0 {
-            return Ok(0.);
+        let grid = if self.parts == 1 {
+            &self.frames
+        } else {
+            &self.grid
+        };
+        let count = self.steps() * self.parts;
+        let u = time * count as f32;
+        let k = (u as usize).min(count - 1);
+        let t = u - k as f32;
+        let n = tree.link_count();
+        let (a, b) = (grid[k * n + i], grid[(k + 1) * n + i]);
+        if t == 0. {
+            return Ok(a);
         }
-        let n = tree.states.len();
-        let (mut speed, mut accel) = (0., 0.);
-        loop {
-            let (a, b) = if i == 0 {
-                (self.roots[k - 1], self.roots[k])
-            } else {
-                let local = |j| {
-                    State {
-                        joint: self.joints[j * n + i],
-                        ..Default::default()
-                    }
-                    .local_pose(&tree.links[i])
-                };
-                (local(k - 1)?, local(k)?)
-            };
-            let angle = if a.q == b.q {
-                0.
-            } else {
-                log(b.q * a.q.conjugate()).length()
-            };
-            accel += angle * (angle * radius + 2. * speed);
+        if t == 1. {
+            return Ok(b);
+        }
+        Ok(Transform3 {
+            p: a.p + (b.p - a.p) * t,
+            q: interpolate(a.q, b.q, t)?,
+        })
+    }
+    pub(crate) fn commit_at(&self, tree: &mut ArticulationTree, time: f32) -> Checked<()> {
+        if self.steps() == 0 || self.stop.is_some() {
+            return Ok(());
+        }
+        for (i, link) in tree.links.iter().enumerate() {
+            let mut s = self.frame(tree, i, time)?;
             if i == 0 {
-                break;
-            }
-            speed += angle * radius + (b.p - a.p).length();
-            radius += max_f32(a.p.length(), b.p.length());
-            i = tree.links[i].parent;
-        }
-        finite(accel * 0.125)
-    }
-}
-
-impl ArticulationTree {
-    // Preserve joint rates and world momentum about the system COM while
-    // evaluating a collision at TOI and then restoring the committed geometry.
-    pub(crate) fn set_ccd_pose(
-        &mut self,
-        sample: Option<(&ArticulationSweep, f32)>,
-    ) -> Checked<()> {
-        for (i, link) in self.links.iter().enumerate() {
-            let mut s = match sample {
-                Some((path, t)) => path.frame(self, i, t)?,
-                None => self.checkpoint[i],
-            };
-            if i == 0 {
-                s.v = self
+                s.world.p = Vec3::ZERO;
+                s.v = tree
                     .link_velocity(0)?
                     .rotate(s.world.q.conjugate())
                     .checked()?;
             } else {
-                s.joint.velocity = self.states[i].joint.velocity;
-                let parent = self.next[link.parent];
-                if sample.is_some() {
-                    s.refresh(link, parent)?;
-                } else {
-                    // Restore checkpoint geometry bit for bit, including its spatial transform.
-                    s.refresh_velocity(link, parent.v)?;
-                }
+                s.joint.velocity = tree.states[i].joint.velocity;
+                s.refresh(link, tree.next[link.parent])?;
             }
-            self.next[i] = s;
+            tree.next[i] = s;
         }
-        if self.is_floating() {
-            // L_com = L_root - c x P. Convert back using the new eccentricity.
-            let mut target = self.momentum_about(self.states[0].world.p);
-            let dc = com_offset(&self.links, &self.next) - com_offset(&self.links, &self.states);
+        let offset = if tree.is_floating() {
+            let u = time * self.steps() as f32;
+            let k = (u as usize).min(self.steps() - 1);
+            let center =
+                self.centers[k] + (self.centers[k + 1] - self.centers[k]) * f64::from(u - k as f32);
+            vector(center.sub_to_f32(com_offset(&tree.links, &tree.next)))?
+        } else {
+            self.frame(tree, 0, time)?.world.p
+        };
+        for s in &mut tree.next {
+            s.world.p = vector(s.world.p + offset)?;
+        }
+        if tree.is_floating() {
+            let mut target = tree.momentum_about(tree.states[0].world.p);
+            let dc = com_offset(&tree.links, &tree.next) - com_offset(&tree.links, &tree.states);
             let shift = dc.cross(DVec3::new(target[3], target[4], target[5]));
             target[0] += shift.x;
             target[1] += shift.y;
             target[2] += shift.z;
-            self.balance_about_root(target, None)?;
+            tree.balance_about_root(target, None)?;
         }
-        core::mem::swap(&mut self.states, &mut self.next);
-        self.ab_cache_valid = false;
+        core::mem::swap(&mut tree.states, &mut tree.next);
+        tree.ab_cache_valid = false;
         Ok(())
     }
 }

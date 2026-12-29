@@ -515,7 +515,13 @@ impl World2dF64 {
                 let wp = self.bodies.history(idx).current.shifted(shift);
                 let local_p = wp.local(new_origin);
                 let b = &self.bodies[idx];
-                self.validate_pose_bounds(idx, local_p, b.transform.q, Some((wp, new_origin)))?;
+                self.validate_pose_bounds(
+                    idx,
+                    local_p,
+                    b.transform.q,
+                    Some((wp, new_origin)),
+                    shift != DVec2::ZERO,
+                )?;
                 let previous = self.bodies.history(idx).previous.shifted(shift);
                 if !previous.hi.is_finite()
                     || !local_p.is_finite()

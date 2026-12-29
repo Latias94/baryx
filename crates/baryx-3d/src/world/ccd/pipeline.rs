@@ -64,12 +64,14 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let da = self.s.shape(e.sensor_shape)?.data();
             let db = self.s.shape(e.visitor_shape)?.data();
-            let origin = instance(a, da);
+            let origin = contact_origin(a, da, b, db);
+            let x = LocalFrameCollider3d::new(a, da, origin);
+            let y = LocalFrameCollider3d::new(b, db, origin);
             if !geom::overlap_shape_3d(
-                &da.shape,
-                relative_instance(a, da, origin),
-                &db.shape,
-                relative_instance(b, db, origin),
+                x.shape(da),
+                x.pose,
+                y.shape(db),
+                y.pose,
                 self.s.config.simd_mode,
             ) {
                 self.s.sensors.passes.push((time, e));
@@ -243,7 +245,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         continue;
                     }
                     let target = self.s.sim(ss);
-                    let tb = relative_instance(target, ds, origin);
+                    let frame = LocalFrameCollider3d::new(target, ds, origin);
+                    let tb = frame.pose;
                     let final_target = if ss.set_index == SET_AWAKE {
                         &self.finalized[ss.local_index as usize]
                             .as_ref()
@@ -253,11 +256,12 @@ impl<P: WorldPos3> World3dCore<P> {
                         target
                     };
                     let final_source = &self.finalized[i].as_ref().ok_or(BAD)?.sim;
+                    let last = LocalFrameCollider3d::new(final_target, ds, origin);
                     if geom::overlap_shape_3d(
                         &da.shape,
                         relative_instance(final_source, da, origin),
-                        &ds.shape,
-                        relative_instance(final_target, ds, origin),
+                        last.shape(ds),
+                        last.pose,
                         mode,
                     ) {
                         continue;
@@ -265,9 +269,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     let other_arm = target.rotation.rotate(ds.local_transform.p - target.center);
                     let delta = final_target.com_delta(target);
                     let spin = final_target.rotation * target.rotation.conjugate();
-                    let target_path = if ss.set_index == SET_AWAKE
-                        && self.broad.ccd.solid_time[ss.local_index as usize] >= 1.
-                    {
+                    let stop = if ss.set_index == SET_AWAKE {
+                        self.broad.ccd.solid_time[ss.local_index as usize]
+                    } else {
+                        1.
+                    };
+                    let target_path = if ss.set_index == SET_AWAKE && stop >= 1. {
                         self.solver.path(ss.local_index as usize)
                     } else {
                         &[]
@@ -280,9 +287,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     while t < time {
                         let vt = vi as f32 / path.len() as f32;
                         let st = si as f32 / target_path.len().max(1) as f32;
-                        let next = min_f32(vt, st);
+                        let next = min_f32(min_f32(vt, st), if t < stop { stop } else { 1. });
                         let (p, q) = sample_path(path, vi, next, v.delta_pos, v.delta_rot);
-                        let target_next = sample_path(target_path, si, next, delta, spin);
+                        let target_next = sample_stopped(target_path, si, next, stop, delta, spin);
                         let dt = next - t;
                         let r = prev.1.rotate(arm);
                         let start = Transform3 {
@@ -301,7 +308,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             p - prev.0 - (target_next.0 - other_prev.0),
                             turn(prev.1, q),
                             r,
-                            &ds.shape,
+                            frame.shape(ds),
                             other,
                             turn(rot, target_next.1),
                             rt,
@@ -342,6 +349,7 @@ impl<P: WorldPos3> World3dCore<P> {
     fn reschedule_bullets(
         &mut self,
         index: usize,
+        frontier: f32,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
@@ -381,6 +389,9 @@ impl<P: WorldPos3> World3dCore<P> {
         for k in 0..self.broad.ccd.recasts.len() {
             let i = self.broad.ccd.recasts[k];
             if !self.broad.ccd.allow_recast(i) {
+                self.broad
+                    .ccd
+                    .stop_recasts(i, frontier, self.solver.path(i));
                 continue;
             }
             let b = self.s.sets.awake_set.sims[i];
@@ -552,6 +563,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 scratch.order.push(hit.order(i, false, 0));
             }
         }
+        let mut frontier = 0.0;
         let max_pops = len.saturating_mul(4).max(64);
         for _ in 0..max_pops {
             let Some(Reverse(entry)) = self.broad.ccd.order.pop() else {
@@ -577,6 +589,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 && self.broad.ccd.versions[target.local_index as usize] != hit.target_version
             {
                 if !self.broad.ccd.allow_recast(i) {
+                    self.broad
+                        .ccd
+                        .stop_recasts(i, frontier, self.solver.path(i));
+                    if self.s.config.enable_dynamic_ccd && self.solver.tracks.bullets {
+                        self.reschedule_bullets(i, frontier, filter, hooks)?;
+                    }
                     continue;
                 }
                 // Only the retained source interval is eligible for a fresh cast.
@@ -592,6 +610,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             // Recast any remaining motion from the contact pose so sliding or
             // being carried cannot move a bullet through a second obstacle.
+            frontier = max_f32(frontier, hit.time);
             let mut hit = hit;
             let blocker = if !entry.secondary && hit.carry != Vec3::ZERO && hit.time < 1. {
                 if self.broad.ccd.recast_count[i] >= MAX_CCD_RECASTS_PER_BODY {
@@ -663,22 +682,25 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             if self.s.config.enable_dynamic_ccd && self.solver.tracks.bullets {
-                self.reschedule_bullets(i, filter, hooks)?;
+                self.reschedule_bullets(i, frontier, filter, hooks)?;
                 if let Ok(shape) = self.s.shape(hit.key.1)
                     && let slot = self.s.slot(shape.owner)?
                     && slot.body_type() == BodyType::Dynamic
                     && slot.set_index == SET_AWAKE
                     && hit.target_version == 0
                 {
-                    self.reschedule_bullets(slot.local_index as usize, filter, hooks)?;
+                    self.reschedule_bullets(slot.local_index as usize, frontier, filter, hooks)?;
                 }
             }
         }
         let scratch = &mut self.broad.ccd;
-        for k in 0..scratch.order.len() {
-            let entry = &scratch.order.as_slice()[k].0;
-            if scratch.recast_count[entry.source] == entry.generation {
-                scratch.stop_recasts(entry.source);
+        // Only when the global pop budget itself runs out with pending hits do we
+        // conservatively truncate remaining free dynamics at the certified frontier.
+        if !scratch.order.is_empty() {
+            for i in 0..len {
+                if self.s.slot(self.s.sets.awake_set.sims[i].id)?.body_type() == BodyType::Dynamic {
+                    scratch.clamp_free(i, frontier, self.solver.path(i));
+                }
             }
         }
         scratch.order.clear();
@@ -925,25 +947,34 @@ impl<P: WorldPos3> World3dCore<P> {
             let mut endpoint = *body;
             (endpoint.position, endpoint.rotation) =
                 body.target.unwrap_or_else(|| body.integrated_pose(state));
-            let tf = relative_instance(&endpoint, shape, origin.to_dvec3());
+            let tf = LocalFrameCollider3d::new(&endpoint, shape, origin.to_dvec3());
             (tf, mask(Vec3::splat(body.inv_mass), slot.locked_axes().0))
         };
-        let (ta, ma) = pose(sa, a.data());
-        let (tb, mb) = pose(sb, b.data());
-        let (da, db) = (&a.data().shape, &b.data().shape);
+        let (fa, ma) = pose(sa, a.data());
+        let (fb, mb) = pose(sb, b.data());
+        let (ta, tb) = (fa.pose, fb.pose);
+        let (da, db) = (fa.shape(a.data()), fb.shape(b.data()));
         if !da.compute_aabb(ta).intersects(db.compute_aabb(tb)) {
             return Ok(0.);
         }
         if self.s.passage.ignores(a.id, b.owner)
             || self.s.passage.ignores(b.id, a.owner)
-            || self
-                .s
-                .passage
-                .behind(a.id, ta, db, tb, self.s.config.linear_slop)
-            || self
-                .s
-                .passage
-                .behind(b.id, tb, da, ta, self.s.config.linear_slop)
+            || self.s.passage.behind_surface(
+                a.id,
+                fa.surface,
+                fa.plane(),
+                db,
+                tb,
+                self.s.config.linear_slop,
+            )
+            || self.s.passage.behind_surface(
+                b.id,
+                fb.surface,
+                fb.plane(),
+                da,
+                ta,
+                self.s.config.linear_slop,
+            )
         {
             return Ok(0.);
         }
@@ -1076,7 +1107,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let mut error = None;
                 let mut test = |j| {
                     let other = self.s.by_index(j);
-                    let Some(tb) = carried_wall(
+                    let Some(wall) = carried_wall(
                         &self.s,
                         &self.broad.ccd.states,
                         &self.broad.suppressed,
@@ -1096,8 +1127,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         delta,
                         Vec3::ZERO,
                         Vec3::ZERO,
-                        &dc.shape,
-                        tb,
+                        wall.shape(dc),
+                        wall.pose,
                         Vec3::ZERO,
                         Vec3::ZERO,
                         fraction,
@@ -1389,17 +1420,39 @@ impl<P: WorldPos3> World3dCore<P> {
                     q: rotation * desc.local_transform.q,
                 }
             };
+            let frame = LocalFrameCollider3d::new(target, surface.data(), b.com().to_dvec3());
             if geom::overlap_shape_3d(
                 &instance.shape,
                 transform(b, instance, truncated.0, truncated.1),
-                &surface.data().shape,
-                transform(target, surface.data(), motion.delta_pos, motion.delta_rot),
+                frame.shape(surface.data()),
+                if frame.plane().is_some() {
+                    frame.pose
+                } else {
+                    transform(target, surface.data(), motion.delta_pos, motion.delta_rot)
+                },
                 self.s.config.simd_mode,
             ) {
                 self.s.passage.latch(platform, b.id, child);
             }
         }
         Ok(hit)
+    }
+}
+
+// An early endpoint encodes the displacement to the stop, not a full-tick
+// velocity. The caller inserts the stop itself into the merged time grid.
+pub(super) fn sample_stopped(
+    path: &[(Vec3, Quat)],
+    index: usize,
+    t: f32,
+    stop: f32,
+    delta: Vec3,
+    spin: Quat,
+) -> (Vec3, Quat) {
+    if t >= stop {
+        (delta, spin)
+    } else {
+        sample_path(path, index, t / stop, delta, spin)
     }
 }
 
@@ -1444,7 +1497,7 @@ fn carried_wall<P: WorldPos3>(
     delta: Vec3,
     origin: DVec3,
     filter: &dyn PureParallelContactFilter,
-) -> Option<Transform3> {
+) -> Option<LocalFrameCollider3d> {
     let d = sh.data();
     let dc = other.data();
     let Ok(slot) = s.slot(other.owner) else {
@@ -1484,10 +1537,16 @@ fn carried_wall<P: WorldPos3>(
         }
         _ => return None,
     }
-    let tb = relative_instance(&wall, dc, origin);
+    let tb = LocalFrameCollider3d::new(&wall, dc, origin);
     if s.passage.ignores(other.id, sh.owner)
-        || s.passage
-            .behind(other.id, tb, &d.shape, ta, s.config.linear_slop)
+        || s.passage.behind_surface(
+            other.id,
+            tb.surface,
+            tb.plane(),
+            &d.shape,
+            ta,
+            s.config.linear_slop,
+        )
     {
         return None;
     }

@@ -36,6 +36,7 @@ mod fracture;
 mod planes;
 pub use compound::CompoundHandle3d;
 pub use fracture::*;
+use planes::LocalFrameCollider3d;
 #[cfg(feature = "articulation")]
 mod trees;
 #[cfg(feature = "articulation")]
@@ -467,6 +468,21 @@ impl<P: WorldPos3> Pools<P> {
         Arc::make_mut(set)
     }
 
+    // A restore may retire a writer while an anchor or mirror still holds
+    // it. Only the original publisher retains a shared buffer for later use.
+    fn retire_disabled(
+        &mut self,
+        old: Arc<DenseBodySet<BodySim3d<P>>>,
+        publisher: Option<&Arc<()>>,
+    ) {
+        if old.sims.capacity() > 0
+            && (Arc::strong_count(&old) == 1
+                || publisher.is_some_and(|id| Arc::ptr_eq(id, &self.disabled_writer)))
+            && !self.disabled.iter().any(|s| Arc::ptr_eq(s, &old))
+        {
+            self.stash_disabled(old);
+        }
+    }
     pub(super) fn recycle_disabled(&mut self, old: Arc<DenseBodySet<BodySim3d<P>>>) {
         if Arc::strong_count(&old) == 1 && old.sims.capacity() > 0 {
             self.stash_disabled(old);

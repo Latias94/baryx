@@ -419,7 +419,7 @@ fn p1_10_spinning_translation_has_zero_contact_normal_speed() {
 }
 
 #[test]
-fn p1_11_rotated_null_projection_stays_zero() {
+fn rotated_near_null_projection_retains_small_linear_loads() {
     let q = Quat {
         x: 0.,
         y: 0.,
@@ -429,10 +429,16 @@ fn p1_11_rotated_null_projection_stays_zero() {
     let mut t = ArticulationTree::new(Base::Fixed, Transform3 { q, p: Vec3::ZERO }).unwrap();
     slider(&mut t, 0.1, None, None);
     let n = q.rotate(Vec3::Y);
-    assert_eq!(t.link_impulse_response(1, Vec3::ZERO, n).unwrap(), 0.);
-    t.apply_external_impulse(1, Vec3::ZERO, n * 1e9, Vec3::ZERO)
+    // The rounded world axis has a small, real component along the slider.
+    let k = t.link_impulse_response(1, Vec3::ZERO, n).unwrap();
+    assert!(k > 0. && k < 1e-12);
+    t.apply_external_impulse(1, Vec3::ZERO, n, Vec3::ZERO)
         .unwrap();
-    assert_eq!(t.joint_state(1).unwrap().velocity, Vec3::ZERO);
+    let v = t.joint_state(1).unwrap().velocity;
+    assert_ne!(v, Vec3::ZERO);
+    t.apply_external_impulse(1, Vec3::ZERO, n * 1024., Vec3::ZERO)
+        .unwrap();
+    assert!((t.joint_state(1).unwrap().velocity - v * 1025.).length() < 1e-10);
     assert!(
         t.link_impulse_response(
             1,
@@ -893,4 +899,53 @@ fn static_trigger_preserves_sleeping_link() {
         }
         assert_eq!(w.is_articulation_sleeping(id), Some(true));
     }
+}
+
+#[test]
+fn constrained_trials_respect_unilateral_stops_and_do_not_mutate_world() {
+    let mut w = world();
+    let mut t = fixed();
+    slider(&mut t, 1., Some((0., 1.)), None);
+    let id = w.create_articulation(t).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    let mut scratch = ArticulationPredictScratch::default();
+    let mut velocities = [(Vec3::ZERO, Vec3::ZERO); 2];
+    assert!(
+        !w.trial_articulation_impulses(
+            id,
+            &[(1, -Vec3::X, Vec3::ZERO)],
+            &mut scratch,
+            &mut velocities
+        )
+        .unwrap()
+    );
+    assert_eq!(velocities[1].0, Vec3::ZERO);
+    assert!(
+        w.trial_articulation_impulses(
+            id,
+            &[(1, Vec3::X, Vec3::ZERO)],
+            &mut scratch,
+            &mut velocities
+        )
+        .unwrap()
+    );
+    assert_eq!(velocities[1].0, Vec3::X);
+    let mut poses = [Transform3::IDENTITY; 2];
+    w.predict_articulation_substep_poses(id, H, -Vec3::X, &mut scratch, &mut poses)
+        .unwrap();
+    assert_eq!(poses[1].p.x, 0.);
+    assert!(
+        w.trial_articulation_impulses(
+            id,
+            &[(2, Vec3::X, Vec3::ZERO)],
+            &mut scratch,
+            &mut velocities
+        )
+        .is_err()
+    );
+    assert!(
+        w.predict_articulation_substep_poses(id, H, Vec3::ZERO, &mut scratch, &mut poses[..1])
+            .is_err()
+    );
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
 }

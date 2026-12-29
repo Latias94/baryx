@@ -314,11 +314,13 @@ pub(super) fn restore<P: WorldPos3>(
             w.islands.try_add_body(i, true)?;
         }
     }
+    w.resolve_custom_supports();
     let sleeping = w.s.sets.sleeping_directory().clone();
     for slab in sleeping.iter().flatten() {
         w.index_slab(slab, true);
     }
     w.broad.relink = true;
+    w.refresh_islands()?;
     w.broad.chunks_changed = true;
     w.dirty = true;
     w.refresh_all()?;

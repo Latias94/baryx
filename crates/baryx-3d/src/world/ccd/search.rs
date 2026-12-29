@@ -122,11 +122,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             ) {
                 return;
             }
-            let tf = relative_instance(self.s.sim(slot), fd, origin);
+            let face_frame = LocalFrameCollider3d::new(self.s.sim(slot), fd, origin);
+            let tf = face_frame.pose;
             geom::manifold::visit_oriented_patches_3d_with_options(
                 &d.shape,
                 at,
-                &fd.shape,
+                face_frame.shape(fd),
                 tf,
                 margin,
                 ShapeQueryOptions3d {
@@ -137,7 +138,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 |sub, m, _, _| {
                     if subshape_material(fd, sub) != mat
                         || decisions.is_some_and(|cache| {
-                            !cache.can_occlude([a.id, b.id], sweep_patch(&fd.shape, sub))
+                            !cache.can_occlude([a.id, b.id], sweep_patch(face_frame.shape(fd), sub))
                         })
                     {
                         return;
@@ -145,8 +146,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     for j in 0..m.point_count as usize {
                         if let Some(mut h) = ShapeCastHit3d::from_manifold(&m, j, at, tf, sub) {
                             h.target_id = face.id.raw();
-                            hidden |= ContactWelder::recover(&mut h, &fd.shape, tf)
-                                && welder.hides(h, edge, (&fd.shape, tf), (&td.shape, tb));
+                            hidden |= ContactWelder::recover(&mut h, face_frame.shape(fd), tf)
+                                && welder.hides(
+                                    h,
+                                    edge,
+                                    (face_frame.shape(fd), tf),
+                                    (&td.shape, tb),
+                                );
                         }
                     }
                 },
@@ -169,7 +175,16 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         push: Option<&SweepHit>,
     ) -> Res<Option<SweepHit>> {
         let d = push.map_or(v.delta_pos, |h| h.motion.0 + h.carry);
-        let bullet = push.is_some() || slot.flags() & body_flags::IS_BULLET != 0;
+        let is_bullet = slot.flags() & body_flags::IS_BULLET != 0;
+        let kinematic_push = push.is_some_and(|h| {
+            self.s
+                .shape(h.key.1)
+                .and_then(|p| self.s.slot(p.owner))
+                .is_ok_and(|ps| ps.body_type() == BodyType::Kinematic)
+        });
+        let sweep_dynamics = self.s.config.enable_dynamic_ccd
+            && (kinematic_push || (is_bullet && self.solver.tracks.bullets));
+        let bullet = push.is_some() || is_bullet;
         let path = if push.is_some() {
             &[][..]
         } else {
@@ -239,8 +254,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 // Sum of the pivot paths bounds relative translation and both
                 // angular arcs, even for opposing motion and full rotations.
                 let relative_sweep = swept.travel + travel.unwrap_or(0.);
-                if ((!bullet || !self.s.config.enable_dynamic_ccd)
-                    && s.body_type() == BodyType::Dynamic)
+                if (!sweep_dynamics && s.body_type() == BodyType::Dynamic)
+                    || (s.body_type() == BodyType::Dynamic
+                        && push.is_some_and(|h| {
+                            self.s.shape(h.key.1).is_ok_and(|p| p.owner == sh.owner)
+                        }))
                     || (!bullet && dc.shape.is_concave() && relative_sweep < thresh)
                     || dc.is_sensor
                     || dc.shape.is_empty()
@@ -253,7 +271,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 {
                     return;
                 }
-                let tb = relative_instance(self.s.sim(s), dc, origin);
+                let frame = LocalFrameCollider3d::new(self.s.sim(s), dc, origin);
+                let tb = frame.pose;
                 if let Some(travel) = travel {
                     // A diagonal wall has a wide world AABB. Reject shapes
                     // outside its start frame even after expanding by its travel.
@@ -299,17 +318,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         }
                     }
                 }
-                if s.body_type() == BodyType::Dynamic
-                    && slot.flags() & body_flags::IS_BULLET == 0
-                    && push.is_some_and(|h| {
-                        self.s
-                            .shape(h.key.1)
-                            .and_then(|p| self.s.slot(p.owner))
-                            .is_ok_and(|ps| ps.body_type() != BodyType::Kinematic)
-                    })
-                {
-                    return;
-                }
                 if target.flags != 0 {
                     return;
                 }
@@ -323,7 +331,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     .sim(s)
                     .rotation
                     .rotate(dc.local_transform.p - self.s.sim(s).center);
-                let budget = penetration_budget(&da.shape, &dc.shape, self.s.config.linear_slop);
+                let budget =
+                    penetration_budget(&da.shape, frame.shape(dc), self.s.config.linear_slop);
                 // Merge both substep grids without folding full-turn rotations.
                 let mut t0 = push.map_or(0., |h| h.time);
                 let mut prev = push.map_or((Vec3::ZERO, Quat::IDENTITY), |h| h.motion);
@@ -395,7 +404,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             spin
                         }
                     };
-                    let target_spin = sweep_spin(&dc.shape, target_arm, target_rotation);
+                    let target_spin = sweep_spin(frame.shape(dc), target_arm, target_rotation);
                     let angular = sweep_spin(&da.shape, arm, rotation);
                     let arm0 = q.rotate(arm);
                     let start = Transform3 {
@@ -440,7 +449,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     }
                                 };
                             let ra = support(&da.shape, arm, ta.q, a_hit.1, r);
-                            let rb = support(&dc.shape, target_arm, tb.q, b_hit.1, target_lever);
+                            let rb =
+                                support(frame.shape(dc), target_arm, tb.q, b_hit.1, target_lever);
                             let u = if hit.capped && bullet && s.body_type() != BodyType::Dynamic {
                                 hit.fraction
                             } else {
@@ -466,7 +476,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     // linear_slop compression during a heavy landing).
                                     max_f32(
                                         budget,
-                                        0.25 * min_f32(width(&da.shape), width(&dc.shape)),
+                                        0.25 * min_f32(width(&da.shape), width(frame.shape(dc))),
                                     )
                                 } else {
                                     budget
@@ -531,7 +541,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             _ => primitive,
                         };
                         if let Some((h, cache)) = effects.and_then(|e| e.hooks.as_mut()) {
-                            let patch = sweep_patch(&dc.shape, primitive);
+                            let patch = sweep_patch(frame.shape(dc), primitive);
                             material = match cache.apply(
                                 *h,
                                 material,
@@ -677,7 +687,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         }
                     };
                     let face = if !ordered && angular == Vec3::ZERO && target_spin == Vec3::ZERO {
-                        sphere_box_face(&da.shape, start, relative, &dc.shape, other, bound)
+                        sphere_box_face(&da.shape, start, relative, frame.shape(dc), other, bound)
                     } else {
                         None
                     };
@@ -771,8 +781,17 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 ..Default::default()
                             };
                             geom::sweep::visit_cast_hits_3d_with_options(
-                                &da.shape, start, relative, angular, &dc.shape, other, bound, 128,
-                                options, mode, visit,
+                                &da.shape,
+                                start,
+                                relative,
+                                angular,
+                                frame.shape(dc),
+                                other,
+                                bound,
+                                128,
+                                options,
+                                mode,
+                                visit,
                             );
                         } else {
                             geom::visit_pivot_hits_3d(
@@ -781,7 +800,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 relative,
                                 angular,
                                 arm0,
-                                &dc.shape,
+                                frame.shape(dc),
                                 other,
                                 target_spin,
                                 target_arm0,
@@ -799,16 +818,16 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     test(plane.index, None)
                 }
                 // A force integrated after the wake prepass can drive a bullet
-                // into a still-parked dynamic target. It is never a static wall.
-                if bullet && self.s.config.enable_dynamic_ccd {
+                // or a kinematically carried body into a still-parked dynamic
+                // target. It is never a static wall.
+                if sweep_dynamics {
                     self.sleeping
                         .query_aabb_with(area, da.filter, mode, |i| test(i, None));
                 }
                 self.static_tree
                     .query_aabb_with(area, da.filter, mode, |i| test(i, None));
             }
-            if (bullet && self.s.config.enable_dynamic_ccd)
-                || push.is_some()
+            if sweep_dynamics
                 || self
                     .moving
                     .moving_kinematic_bounds
@@ -819,9 +838,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     area,
                     da.filter,
                     mode,
-                    slot.flags() & body_flags::IS_BULLET != 0
-                        && self.s.config.enable_dynamic_ccd
-                        && self.solver.tracks.bullets,
+                    sweep_dynamics,
                     |i, travel| {
                         if i != id.index {
                             test(i, Some(travel));

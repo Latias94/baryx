@@ -659,3 +659,93 @@ impl ArticulationTree {
         Ok(())
     }
 }
+
+/// Reusable storage for read-only articulated dynamics. Buffers grow to fit
+/// the largest model seen. Topology is shared only for the duration of a call.
+#[derive(Default)]
+pub struct ArticulationPredictScratch {
+    model: Option<ArticulationTree>,
+    velocities: Vec<(Vec3, Vec3)>,
+}
+impl ArticulationPredictScratch {
+    fn evaluate<T>(
+        &mut self,
+        source: &ArticulationTree,
+        f: impl FnOnce(&mut ArticulationTree, &mut Vec<(Vec3, Vec3)>) -> Checked<T>,
+    ) -> Checked<T> {
+        if self.model.is_none() {
+            self.model = Some(ArticulationTree::new(Base::Fixed, Transform3::IDENTITY)?);
+        }
+        let model = self.model.as_mut().ok_or(INVALID)?;
+        let old = core::mem::replace(&mut model.links, source.links.clone());
+        model.states.clone_from(&source.states);
+        model.soft_limits.clone_from(&source.soft_limits);
+        model.feedforward_tau.clone_from(&source.feedforward_tau);
+        model
+            .soft_twist_branch
+            .clone_from(&source.soft_twist_branch);
+        model.gravity_compensation = source.gravity_compensation;
+        model.max_mass = source.max_mass;
+        model.min_mass_moment = source.min_mass_moment;
+        model.reset_binary_scratch();
+        let result = f(model, &mut self.velocities);
+        model.links = old;
+        result
+    }
+    pub(crate) fn predict(
+        &mut self,
+        tree: &ArticulationTree,
+        dt: f32,
+        gravity: Vec3,
+        out: &mut [Transform3],
+    ) -> Checked<()> {
+        if out.len() < tree.link_count() {
+            return Err(INVALID);
+        }
+        self.evaluate(tree, |model, _| {
+            model.substep(dt, gravity)?;
+            for (dst, state) in out.iter_mut().zip(&model.states) {
+                *dst = state.world;
+            }
+            Ok(())
+        })
+    }
+    pub(crate) fn trial(
+        &mut self,
+        tree: &ArticulationTree,
+        impulses: &[(usize, Vec3, Vec3)],
+        out: &mut [(Vec3, Vec3)],
+    ) -> Checked<bool> {
+        if out.len() < tree.link_count() {
+            return Err(INVALID);
+        }
+        for &(i, j, k) in impulses {
+            tree.link_world_pose(i)?;
+            vector(j)?;
+            vector(k)?;
+        }
+        self.evaluate(tree, |model, velocities| {
+            let loads = impulses.iter().map(|&(i, j, k)| {
+                let arm = model.states[i].world.q.rotate(model.links[i].com);
+                (i, DVec3::from(arm), j, k)
+            });
+            ArticulationTree::project_loads(&model.links, &model.states, loads, &mut model.work)?;
+            model.solve_impulse()?;
+            model.integrate(1., false)?;
+            model.commit_impulses();
+            velocities.clear();
+            let mut changed = false;
+            for (i, l) in tree.links.iter().enumerate() {
+                let before = tree.link_velocity(i)?;
+                let after = model.link_velocity(i)?;
+                let dw = after.angular - before.angular;
+                let arm = tree.states[i].world.q.rotate(l.com);
+                let dv = vector(after.linear - before.linear + dw.cross(arm))?;
+                changed |= dv != Vec3::ZERO || dw != Vec3::ZERO;
+                velocities.push((dv, vector(dw)?));
+            }
+            out[..velocities.len()].copy_from_slice(velocities);
+            Ok(changed)
+        })
+    }
+}

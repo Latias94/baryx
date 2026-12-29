@@ -211,6 +211,193 @@ pub enum WorldStateDiff3d<P: WorldPos3 = Vec3> {
     },
 }
 
+impl<P: WorldPos3> WorldStateDiff3d<P> {
+    /// Return the original scalar representations when the difference has a
+    /// single value on each side. Structural differences have no scalar pair.
+    pub fn value(&self) -> Option<baryx_core::DiffValue> {
+        use baryx_core::DiffValue as V;
+        let (field, a, b) = match *self {
+            Self::StepIndex { a, b } => return Some(V::U64 { a, b }),
+            Self::BodyCount { a, b }
+            | Self::ShapeCount { a, b }
+            | Self::ContactCount { a, b }
+            | Self::JointCount { a, b } => {
+                return Some(V::Int {
+                    a: a as u64,
+                    b: b as u64,
+                });
+            }
+            #[cfg(feature = "articulation")]
+            Self::ArticulationCount { a, b } => {
+                return Some(V::Int {
+                    a: a as u64,
+                    b: b as u64,
+                });
+            }
+            Self::BodyHandle { a, b, .. } => {
+                return Some(V::U64 {
+                    a: a.raw(),
+                    b: b.raw(),
+                });
+            }
+            Self::ShapeHandle { a, b, .. } => {
+                return Some(V::U64 {
+                    a: a.raw(),
+                    b: b.raw(),
+                });
+            }
+            Self::JointHandle { a, b, .. } => {
+                return Some(V::U64 {
+                    a: a.raw(),
+                    b: b.raw(),
+                });
+            }
+            #[cfg(feature = "articulation")]
+            Self::ArticulationHandle { a, b, .. } => {
+                return Some(V::U64 {
+                    a: a.raw(),
+                    b: b.raw(),
+                });
+            }
+            Self::GlobalField {
+                field,
+                a_bits: a,
+                b_bits: b,
+            }
+            | Self::BodyField {
+                field,
+                a_bits: a,
+                b_bits: b,
+                ..
+            }
+            | Self::BodyPosition {
+                field,
+                a_bits: a,
+                b_bits: b,
+                ..
+            }
+            | Self::ShapeField {
+                field,
+                a_bits: a,
+                b_bits: b,
+                ..
+            }
+            | Self::JointField {
+                field,
+                a_bits: a,
+                b_bits: b,
+                ..
+            }
+            | Self::ContactField {
+                field,
+                a_bits: a,
+                b_bits: b,
+                ..
+            } => (field, a, b),
+            #[cfg(feature = "articulation")]
+            Self::ArticulationField {
+                field,
+                a_bits: a,
+                b_bits: b,
+                ..
+            } => (field, a, b),
+            Self::DigestUnavailable
+            | Self::Passage
+            | Self::Material { .. }
+            | Self::IgnoredPair { .. }
+            | Self::ContactPair { .. } => return None,
+        };
+        Some(match field {
+            "quarantined"
+            | "self_collision"
+            | "sleeping"
+            | "drive"
+            | "target"
+            | "apply_gyroscopic_force"
+            | "enhanced_internal_edge_removal"
+            | "is_sensor"
+            | "enable_hit_events"
+            | "touching"
+            | "bounced"
+            | "collide_connected"
+            | "swing_twist.has_motor"
+            | "pulley.allow_slack"
+            | "sensors.prev.entered"
+            | "ExactInternal" => V::Bool {
+                a: a != 0,
+                b: b != 0,
+            },
+            f if f.starts_with("config.enable_") => V::Bool {
+                a: a != 0,
+                b: b != 0,
+            },
+            "inertia" => V::F64 { a, b },
+            f if f.starts_with("target.p.")
+                || f.starts_with("pulley.ground_anchor_")
+                || (P::DOUBLE && (f.starts_with("position.") || f.starts_with("origin."))) =>
+            {
+                V::F64 { a, b }
+            }
+            "user_data" | "compound.body" | "compound.shape" | "compound.epoch" | "owner"
+            | "body_a" | "body_b" | "collider.id" | "path.path_id" | "shape.geometry" => {
+                V::U64 { a, b }
+            }
+            f if f.starts_with("exact_internal[")
+                || f.starts_with("sensors.prev.") && f != "sensors.prev.len" =>
+            {
+                V::U64 { a, b }
+            }
+            "config.substeps"
+            | "config.extra_substeps"
+            | "config.extra_solver_iterations"
+            | "config.restitution_iterations"
+            | "config.min_parallel_color_constraints"
+            | "steps"
+            | "iters"
+            | "body_type"
+            | "set_index"
+            | "flags"
+            | "attached_at"
+            | "compound.ordinal"
+            | "compound.slots"
+            | "compound.generation"
+            | "material_id"
+            | "friction_combine_rule"
+            | "restitution_combine_rule"
+            | "filter.memberships"
+            | "filter.filters"
+            | "shape.kind"
+            | "manifold_count"
+            | "point_count"
+            | "material_a"
+            | "material_b"
+            | "point.subshape_a"
+            | "point.subshape_b"
+            | "point.feature_id"
+            | "disabled_pairs.a"
+            | "disabled_pairs.b"
+            | "link_count"
+            | "shape_count"
+            | "parent"
+            | "dofs"
+            | "collider.link"
+            | "joint.kind"
+            | "extra_substeps"
+            | "extra_solver_iterations"
+            | "kind"
+            | "generic6dof.axis"
+            | "path.rotation_mode"
+            | "path.motor.kind" => V::Int { a, b },
+            f if f.ends_with(".len") => V::Int { a, b },
+            _ if a > u32::MAX as u64 || b > u32::MAX as u64 => V::U64 { a, b },
+            _ => V::F32 {
+                a: a as u32,
+                b: b as u32,
+            },
+        })
+    }
+}
+
 #[inline]
 fn f32_bits(v: f32) -> u64 {
     u64::from(canonicalize_zero_f32(v).to_bits())
@@ -322,9 +509,10 @@ fn check_art<P: WorldPos3>(
     })
 }
 
-/// Compare two [`World3dCore`] instances read-only without heap allocation and return the first
+/// Compare two [`World3dCore`] instances read-only and return the first
 /// exact bit-level divergence. A failed digest yields a diagnostic even if both
 /// worlds reject hashing. Only a confirmed match returns None.
+/// Large stores use temporary sorted indices during this offline comparison.
 pub fn diff_world_state_3d<P: WorldPos3>(
     a: &World3dCore<P>,
     b: &World3dCore<P>,
@@ -751,8 +939,8 @@ pub fn diff_world_state_3d<P: WorldPos3>(
             .shape
             .high_water_mark()
             .max(b.s.ids.shape.high_water_mark());
-    let ranks_a = a.s.shape_rank_reader();
-    let ranks_b = b.s.shape_rank_reader();
+    let ranks_a = ShapeOrderIndex::new(&a.s);
+    let ranks_b = ShapeOrderIndex::new(&b.s);
     let mut live = 0;
     for i in 0..shape_hwm {
         let sa = a.s.shapes.get(i).filter(|s| !s.id.is_null());
@@ -772,8 +960,8 @@ pub fn diff_world_state_3d<P: WorldPos3>(
         if let Some(d) = check_shape(
             ida,
             "attached_at",
-            ranks_a(i, live).into(),
-            ranks_b(i, live).into(),
+            ranks_a.rank(live).into(),
+            ranks_b.rank(live).into(),
         ) {
             return Some(d);
         }
@@ -843,19 +1031,19 @@ pub fn diff_world_state_3d<P: WorldPos3>(
     if jc_a != jc_b {
         return Some(WorldStateDiff3d::JointCount { a: jc_a, b: jc_b });
     }
-    let joint_hwm =
-        a.s.ids
-            .joint
-            .high_water_mark()
-            .max(b.s.ids.joint.high_water_mark());
-    for slot in 0..joint_hwm {
-        let ja = find_joint_slot(a, slot as u32);
-        let jb = find_joint_slot(b, slot as u32);
+    let mut left = [None; 64];
+    let mut right = [None; 64];
+    let ja = canonical_joints(a, &mut left);
+    let jb = canonical_joints(b, &mut right);
+    for (ja, jb) in ja.iter().flatten().zip(jb.iter().flatten()) {
+        let slot = ja.id.index.min(jb.id.index);
+        let ja = (ja.id.index == slot).then_some(*ja);
+        let jb = (jb.id.index == slot).then_some(*jb);
         let ida = ja.map_or(JointId::NULL, |j| j.id);
         let idb = jb.map_or(JointId::NULL, |j| j.id);
         if ida != idb {
             return Some(WorldStateDiff3d::JointHandle {
-                slot: slot as u32,
+                slot,
                 a: ida,
                 b: idb,
             });
@@ -890,16 +1078,13 @@ pub fn diff_world_state_3d<P: WorldPos3>(
     if cc_a != cc_b {
         return Some(WorldStateDiff3d::ContactCount { a: cc_a, b: cc_b });
     }
-    let mut prev_a: Option<(PairKey, u64, u64)> = None;
-    let mut prev_b: Option<(PairKey, u64, u64)> = None;
-    for index in 0..cc_a {
-        let ca = next_contact_3d(a, prev_a);
-        let cb = next_contact_3d(b, prev_b);
-        let (Some((ca_store, pa)), Some((cb_store, pb))) = (ca, cb) else {
-            break;
-        };
-        prev_a = Some((pa.key, pa.shapes[0].raw(), pa.shapes[1].raw()));
-        prev_b = Some((pb.key, pb.shapes[0].raw(), pb.shapes[1].raw()));
+    let mut left = [None; 64];
+    let mut right = [None; 64];
+    let ca = canonical_contacts(a, &mut left);
+    let cb = canonical_contacts(b, &mut right);
+    for (index, (&(ca_store, pa), &(cb_store, pb))) in
+        ca.iter().flatten().zip(cb.iter().flatten()).enumerate()
+    {
         if pa.shapes != pb.shapes {
             return Some(WorldStateDiff3d::ContactPair {
                 index,
@@ -973,16 +1158,16 @@ pub fn diff_world_state_3d<P: WorldPos3>(
     }
     // Opaque constraints and remaining internal queues have no field-level
     // inspector. Report the first differing digest word if both hashes exist.
-    let digest = |world: &World3dCore<P>| {
-        world.state_digest_at(
+    let digest = |w: &World3dCore<P>, ranks: &ShapeOrderIndex<'_>| {
+        w.state_digest_at(
             DigestMode::ExactInternal,
-            world.s.tick,
-            &world.s.pending_moves,
-            &[], // Canonical ranks were compared field by field above.
+            w.s.tick,
+            &w.s.pending_moves,
+            ranks.slice(),
         )
     };
-    let left = digest(a);
-    let right = digest(b);
+    let left = digest(a, &ranks_a);
+    let right = digest(b, &ranks_b);
     if left.is_err() && right.is_err() {
         return Some(WorldStateDiff3d::DigestUnavailable);
     }
@@ -1009,35 +1194,109 @@ pub fn diff_world_state_3d<P: WorldPos3>(
     None
 }
 
-fn find_joint_slot<P: WorldPos3>(w: &World3dCore<P>, slot: u32) -> Option<&Link> {
-    w.s.links
-        .iter()
-        .chain(
+// Keep small offline comparisons on the stack. Larger worlds build one
+// sorted reference directory per store, independent of handle high-water marks.
+use alloc::borrow::Cow;
+struct ShapeOrderIndex<'a> {
+    ranks: Cow<'a, [u32]>,
+    inline: [u32; 64],
+    len: usize,
+}
+impl<'a> ShapeOrderIndex<'a> {
+    fn new<P: WorldPos3>(s: &'a State<P>) -> Self {
+        let mut idx = Self {
+            ranks: Cow::Borrowed(&[]),
+            inline: [0; 64],
+            len: 0,
+        };
+        if s.shapes.len() > 64 || s.sensors.rank_cache.epoch == Some(s.ids.shape.epoch()) {
+            idx.ranks = s.shape_order_ranks();
+            return idx;
+        }
+        let mut order = [(0, 0); 64];
+        let mut n = 0;
+        for i in 0..s.shapes.len() {
+            if !s.by_index(i as u32).id.is_null() {
+                order[n] = (s.sensors.attached_at[i], n);
+                n += 1;
+            }
+        }
+        if !order[..n].is_sorted() {
+            order[..n].sort_unstable();
+            for (i, &(_, ordinal)) in order[..n].iter().enumerate() {
+                idx.inline[ordinal] = i as u32 + 1;
+            }
+            idx.len = n;
+        }
+        idx
+    }
+    fn slice(&self) -> &[u32] {
+        if self.len == 0 {
+            &self.ranks
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+    fn rank(&self, i: usize) -> u32 {
+        self.slice().get(i).copied().unwrap_or(i as u32 + 1)
+    }
+}
+fn canonical<'a, T: Copy + 'a, K: Ord>(
+    items: impl Iterator<Item = T>,
+    buf: &'a mut [Option<T>],
+    key: impl Fn(T) -> K,
+) -> Cow<'a, [Option<T>]> {
+    let mut iter = items.map(Some);
+    let mut n = 0;
+    for slot in buf.iter_mut() {
+        let Some(item) = iter.next() else { break };
+        *slot = item;
+        n += 1;
+    }
+    if let Some(item) = iter.next() {
+        let mut v = buf[..n].to_vec();
+        v.push(item);
+        v.extend(iter);
+        v.sort_unstable_by_key(|x| x.map(&key));
+        return Cow::Owned(v);
+    }
+    buf[..n].sort_unstable_by_key(|x| x.map(&key));
+    Cow::Borrowed(&buf[..n])
+}
+fn canonical_joints<'a, P: WorldPos3>(
+    w: &'a World3dCore<P>,
+    buf: &'a mut [Option<&'a Link>],
+) -> Cow<'a, [Option<&'a Link>]> {
+    canonical(
+        w.s.links.iter().chain(
             w.s.sets
                 .sleeping_directory()
                 .iter()
                 .flatten()
                 .flat_map(|s| &s.joints),
-        )
-        .find(|j| j.id.index == slot)
+        ),
+        buf,
+        |j| j.id.index,
+    )
 }
-
-fn next_contact_3d<P: WorldPos3>(
-    w: &World3dCore<P>,
-    after: Option<(PairKey, u64, u64)>,
-) -> Option<(&Contacts, &Pair)> {
-    let key_of = |p: &Pair| (p.key, p.shapes[0].raw(), p.shapes[1].raw());
-    ::core::iter::once(&w.s.contacts)
-        .chain(
-            w.s.sets
-                .sleeping_directory()
-                .iter()
-                .flatten()
-                .map(|s| &s.contacts),
-        )
-        .flat_map(|c| c.live_pairs().map(move |p| (c, p)))
-        .filter(|(_, p)| after.is_none_or(|prev| key_of(p) > prev))
-        .min_by_key(|(_, p)| key_of(p))
+type ContactRef<'a> = Option<(&'a Contacts, &'a Pair)>;
+fn canonical_contacts<'a, P: WorldPos3>(
+    w: &'a World3dCore<P>,
+    buf: &'a mut [ContactRef<'a>],
+) -> Cow<'a, [ContactRef<'a>]> {
+    canonical(
+        ::core::iter::once(&w.s.contacts)
+            .chain(
+                w.s.sets
+                    .sleeping_directory()
+                    .iter()
+                    .flatten()
+                    .map(|s| &s.contacts),
+            )
+            .flat_map(|c| c.live_pairs().map(move |p| (c, p))),
+        buf,
+        |(_, p)| (p.key, p.shapes[0].raw(), p.shapes[1].raw()),
+    )
 }
 
 #[cfg(test)]
@@ -1169,5 +1428,23 @@ mod regression {
                 Some(WorldStateDiff3d::JointField { .. })
             ));
         }
+    }
+
+    #[cfg(feature = "articulation")]
+    #[test]
+    fn articulation_diff_values_preserve_scalar_types_and_bits() {
+        use baryx_core::DiffValue as V;
+        let mut w = World3d::new();
+        let id = w
+            .create_articulation(
+                ArticulationTree::new(crate::Base::Fixed, Transform3::IDENTITY).unwrap(),
+            )
+            .unwrap();
+        let value = |field| check_art::<Vec3>(id, 0, field, 0, 1).unwrap().value();
+        assert_eq!(value("inertia"), Some(V::F64 { a: 0, b: 1 }));
+        assert_eq!(value("sleeping"), Some(V::Bool { a: false, b: true }));
+        assert_eq!(value("collider.id"), Some(V::U64 { a: 0, b: 1 }));
+        assert_eq!(value("parent"), Some(V::Int { a: 0, b: 1 }));
+        assert_eq!(value("drive.stiffness"), Some(V::F32 { a: 0, b: 1 }));
     }
 }

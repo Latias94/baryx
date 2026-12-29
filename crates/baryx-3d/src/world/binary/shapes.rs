@@ -534,7 +534,7 @@ fn shape_order_rejects_more_records_than_live_handles_in_world_frame() {
         &mut BinaryBudget::new(BinaryLimits::default()),
     )
     .unwrap();
-    let (meta, state, out, assets, _, _) = sections(frame.payload).unwrap();
+    let (meta, state, out, assets, ..) = sections(frame.payload).unwrap();
     let mut state = state.to_vec();
     // Tick, gravity, config length and data, cutoff high word, one body pool.
     let shape_pool = 8 + 12 + 8 + 70 + 4 + 16 + 4;

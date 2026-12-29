@@ -171,6 +171,55 @@ impl<P: WorldPos3> World3dCore<P> {
         count != 0
     }
 
+    fn finalize_compound(
+        &self,
+        b: BodySim3d<P>,
+        v: BodyState3d,
+        slot: BodySlot,
+        dt: f32,
+        sleeping: bool,
+    ) -> Res<Finalized<P>> {
+        let c = self.s.config;
+        let (mut sim, mut state, mut movement, mut quarantined) = finish_body(
+            b,
+            v,
+            slot,
+            c,
+            dt,
+            if sleeping && Self::sleep_eligible(slot) {
+                let mut e = 0.;
+                let mut cursor = b.head;
+                while let Some(id) = cursor {
+                    let sh = self.s.shape(id)?;
+                    cursor = sh.next;
+                    e = max_f32(e, extent(&b, sh.data()));
+                }
+                e
+            } else {
+                0.
+            },
+        );
+        if !movement.is_finite()
+            || self
+                .validate_pose(&sim, sim.position, sim.rotation)
+                .is_err()
+        {
+            sim = b;
+            sim.target = None;
+            sim.clear_forces();
+            state = BodyState3d::default();
+            movement = Vec3::ZERO;
+            quarantined = true;
+        }
+        Ok(Finalized {
+            sim,
+            state,
+            single: None,
+            movement,
+            quarantined,
+        })
+    }
+
     pub(in crate::world) fn finalize(
         &mut self,
         dt: f32,
@@ -190,6 +239,8 @@ impl<P: WorldPos3> World3dCore<P> {
             && !has_phase_joints
             && hooks.is_none()
             && self.s.passage.surfaces.is_empty();
+        #[cfg(feature = "articulation")]
+        let in_place = in_place && self.s.trees.is_empty();
         let static_only = in_place
             && self.s.continuous.is_empty()
             && !self.solver.tracks.kinematic
@@ -583,46 +634,32 @@ impl<P: WorldPos3> World3dCore<P> {
                 if !staged && slot.body_type() == BodyType::Dynamic {
                     self.time_ccd(|world| world.sweep(&b, &mut v, filter, hooks))?;
                 }
-                let (mut sim, mut state, mut movement, mut quarantined) = finish_body(
-                    b,
-                    v,
-                    slot,
-                    c,
-                    dt,
-                    if sleeping && Self::sleep_eligible(slot) {
-                        let mut e = 0.;
-                        let mut cursor = b.head;
-                        while let Some(id) = cursor {
-                            let sh = self.s.shape(id)?;
-                            cursor = sh.next;
-                            e = max_f32(e, extent(&b, sh.data()));
-                        }
-                        e
-                    } else {
-                        0.
-                    },
-                );
-                if !movement.is_finite()
-                    || self
-                        .validate_pose(&sim, sim.position, sim.rotation)
-                        .is_err()
-                {
-                    sim = b;
-                    sim.target = None;
-                    sim.clear_forces();
-                    state = BodyState3d::default();
-                    movement = Vec3::ZERO;
-                    quarantined = true;
-                }
-                self.finalized[i] = Some(Finalized {
-                    sim,
-                    state,
-                    single: None,
-                    movement,
-                    quarantined,
-                });
+                self.finalized[i] = Some(self.finalize_compound(b, v, slot, dt, sleeping)?);
             }
             self.time_ccd(|world| world.sensor_sweeps(filter, staged))?;
+            #[cfg(feature = "articulation")]
+            if !self.s.trees.is_empty() {
+                self.s.trees.finish_tick(
+                    dt,
+                    self.s.config,
+                    self.s.gravity,
+                    &mut self.events,
+                    &mut self.s.sets.awake_set.states,
+                )?;
+                // Rebuild any staged publication invalidated by a late tree fault.
+                for &i in self.s.trees.restored_rigids() {
+                    let awake = &self.s.sets.awake_set;
+                    let b = awake.sims[i];
+                    self.finalized[i] = Some(self.finalize_compound(
+                        b,
+                        awake.states[i],
+                        self.s.slot(b.id)?,
+                        dt,
+                        sleeping,
+                    )?);
+                }
+                self.s.custom.sync_live_articulation_supports(&self.s.trees);
+            }
             // Relax has accumulated the predicted substep motion. Apply only
             // the residual from that prediction to the final CCD pose, once per
             // endpoint, before replacing the tick-start sims.
@@ -754,7 +791,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
-        for body in self.s.custom.sleep_preventing_bodies().chain(
+        for body in self.s.custom.sleep_preventing_bodies(&self.s).chain(
             self.events
                 .broken_joints
                 .iter()
@@ -776,53 +813,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 .is_some_and(|(_, t, _, _)| t > 0.0 && t >= c.sleep_time_threshold)
         });
         if !self.broad.sleep.is_empty() {
-            if self.s.custom.has_passive_supports() {
-                // Passive supports couple awake islands during solving without
-                // propagating wakes across sleep. Split any freezing island
-                // touched by a passive support using only non-passive edges.
-                let mut split_any = false;
-                self.broad.members.clear();
-                for &root in &self.broad.sleep {
-                    if self.s.custom.root_has_passive_support(root, &self.islands) {
-                        self.islands.visit_bodies(root, |body_index| {
-                            self.broad.members.push(body_index);
-                        });
-                        self.islands.mark_edge_removed(root);
-                        split_any = true;
-                    }
-                }
-                if split_any {
-                    while self.islands.next_split().is_some() {
-                        let contacts = self
-                            .s
-                            .contacts
-                            .live_pairs()
-                            .filter(|p| p.sensor.is_none())
-                            .map(|p| (p.bodies[0].index, p.bodies[1].index));
-                        let joints = self
-                            .s
-                            .links
-                            .iter()
-                            .map(|l| (l.desc.body_a.index, l.desc.body_b.index));
-                        let active_custom = self.s.custom.active_edges(&self.s);
-                        self.islands
-                            .split_one_island(contacts.chain(joints).chain(active_custom));
-                    }
-                    self.broad.sleep.retain(|&root| {
-                        self.islands
-                            .state(root)
-                            .is_some_and(|(_, t, _, _)| t > 0.0 && t >= c.sleep_time_threshold)
-                    });
-                    for &body_index in &self.broad.members {
-                        if let Some(root) = self.islands.island_of(body_index) {
-                            self.broad.sleep.push(root);
-                        }
-                    }
-                    self.broad.sleep.sort_unstable();
-                    self.broad.sleep.dedup();
-                    self.broad.relink = true;
-                }
-            }
             // Only newly parked islands generate a transition. A soft pose
             // correction can also stage a body that was already asleep.
             for record in &mut self.staging {

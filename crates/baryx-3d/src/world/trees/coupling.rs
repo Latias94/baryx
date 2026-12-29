@@ -42,18 +42,19 @@ impl<P: WorldPos3> Trees<P> {
             return Ok(false);
         }
         e.tree.checkpoint_step();
-        let path = self.motions.get(index).filter(|m| m.steps() > 0);
+        let path = self.motions.get_mut(index).filter(|m| m.steps() > 0);
         let result = (|| {
-            if let Some(path) = path {
-                e.tree.set_ccd_pose(Some((path, time)))?;
+            if let Some(path) = path.as_deref() {
+                path.commit_at(&mut e.tree, time)?;
             }
             if let Some(impulse) = solve(&mut e.tree, lever)? {
                 let pivot = e.tree.link_world_pose(id.1)?.p;
                 e.tree
                     .apply_external_impulse(id.1, pivot, impulse, lever.cross(impulse))?;
-                if path.is_some() {
-                    e.tree.set_ccd_pose(None)?;
+                if let Some(path) = path {
+                    path.stop.get_or_insert(time);
                 }
+                self.links_dirty = true;
                 e.wake();
             } else if path.is_some() {
                 e.tree.restore_step_checkpoint();
@@ -98,13 +99,13 @@ impl<P: WorldPos3> Velocities<'_, P> {
     fn velocity(&mut self, end: End, angular: bool) -> Res<Vec3> {
         match end {
             End::Link {
-                tree, link, point, ..
+                tree, link, arm, ..
             } => {
                 let t = &self.entries[tree].tree;
                 let result = if angular {
                     t.link_velocity(link).map(|v| v.angular)
                 } else {
-                    t.link_velocity_at_point(link, point)
+                    t.velocity_at_arm(link, arm)
                 };
                 self.check_tree(tree, result)
             }
@@ -124,14 +125,10 @@ impl<P: WorldPos3> Velocities<'_, P> {
     fn inverse(&mut self, end: End, n: Vec3, angular: bool) -> Res<f32> {
         match end {
             End::Link {
-                tree, link, point, ..
+                tree, link, arm, ..
             } => {
                 let t = &mut self.entries[tree].tree;
-                let result = if angular {
-                    t.angular_response(link, n)
-                } else {
-                    t.link_impulse_response(link, point, n)
-                };
+                let result = t.contact_response((link, arm), None, n, angular);
                 self.check_tree(tree, result)
             }
             End::Body {
@@ -149,14 +146,15 @@ impl<P: WorldPos3> Velocities<'_, P> {
         }
         match end {
             End::Link {
-                tree, link, point, ..
+                tree, link, arm, ..
             } => {
                 let model = &mut self.entries[tree].tree;
                 let result = model
-                    .apply_contact_impulse((link, point), None, p, t)
+                    .apply_contact_impulse((link, arm), None, p, t)
                     .and_then(|_| model.link_world_pose(0));
                 let root = self.check_tree(tree, result)?.p;
-                self.targets[tree].add_load(point - root, p, t)?;
+                let pivot = self.entries[tree].tree.link_world_pose(link)?.p;
+                self.targets[tree].add_load(pivot, root, arm, p, t)?;
             }
             End::Body {
                 index: Some(i),
@@ -195,10 +193,10 @@ impl Row {
         for (value, end) in incoming.iter_mut().zip(self.ends) {
             *value = match end {
                 End::Link {
-                    tree, link, point, ..
+                    tree, link, arm, ..
                 } => {
                     let e = &mut entries[tree];
-                    match e.tree.link_velocity_at_point(link, point) {
+                    match e.tree.velocity_at_arm(link, arm) {
                         Ok(v) => v,
                         Err(error) if numerical_tree_error(error) => {
                             e.quarantine(events);
@@ -258,24 +256,20 @@ impl Row {
             End::Link {
                 tree: ta,
                 link: la,
-                point: pa,
+                arm: pa,
                 ..
             },
             End::Link {
                 tree: tb,
                 link: lb,
-                point: pb,
+                arm: pb,
                 ..
             },
         ] = self.ends
             && ta == tb
         {
             let t = &mut v.entries[ta].tree;
-            let response = if angular {
-                t.paired_angular_response(la, lb, n)
-            } else {
-                t.paired_impulse_response(la, pa, lb, pb, n)
-            };
+            let response = t.contact_response((la, pa), Some((lb, pb)), n, angular);
             return Ok(v.check_tree(ta, response)? * self.paired_scale(angular));
         }
         Ok(
@@ -295,13 +289,13 @@ impl Row {
             End::Link {
                 tree: ta,
                 link: la,
-                point: pa,
+                arm: pa,
                 ..
             },
             End::Link {
                 tree: tb,
                 link: lb,
-                point: pb,
+                arm: pb,
                 ..
             },
         ] = self.ends
@@ -316,6 +310,37 @@ impl Row {
                 t * self.paired_scale(true),
             );
             return v.check_tree(ta, result);
+        }
+        // Independent trees have distinct ABA scratch. Stage both solves and
+        // both momentum targets before publishing either side of the row.
+        if let [End::Link { tree: a, .. }, End::Link { tree: b, .. }] = self.ends {
+            let mut targets = [v.targets[a], v.targets[b]];
+            for (side, end) in self.ends.iter().enumerate() {
+                if let End::Link {
+                    tree, link, arm, ..
+                } = *end
+                {
+                    let sign = if side == 0 { 1. } else { -1. };
+                    let j = p * (sign * self.link_scale(side, false));
+                    let k = t * (sign * self.link_scale(side, true));
+                    let model = &mut v.entries[tree].tree;
+                    let result = model.stage_contact((link, arm), None, j, k).and_then(|()| {
+                        targets[side].add_load(
+                            model.link_world_pose(link)?.p,
+                            model.link_world_pose(0)?.p,
+                            arm,
+                            j,
+                            k,
+                        )
+                    });
+                    v.check_tree(tree, result)?;
+                }
+            }
+            for (tree, target) in [a, b].into_iter().zip(targets) {
+                v.entries[tree].tree.commit_contact();
+                v.targets[tree] = target;
+            }
+            return Ok(());
         }
         v.apply(
             self.ends[0],
@@ -651,8 +676,16 @@ impl<P: WorldPos3> World3dCore<P> {
             .extend(self.s.trees.late.iter().map(|(id, _, _)| *id));
         self.preflight_wakes()?;
         self.commit_wakes()?;
+        let start = self
+            .s
+            .trees
+            .transaction
+            .rigid
+            .len()
+            .saturating_sub(self.s.trees.late.len());
         for &(id, v, _) in &self.s.trees.late {
             let j = self.s.slot(id)?.local_index as usize;
+            self.s.trees.transaction.publish_late(start, j);
             self.s.sets.awake_set.states[j] = v;
         }
         self.s.trees.late.clear();
@@ -817,11 +850,14 @@ impl<P: WorldPos3> Trees<P> {
                 r.cache.angular = old.angular * scale;
             }
         }
-        t.rigid_checkpoints.clear();
-        t.support_pairs.clear();
-        if !t.order.is_empty() {
-            t.rigid_checkpoints.resize(count + t.late.len(), None);
-        }
+        t.transaction.begin(
+            t.entries.len(),
+            count + t.late.len(),
+            &t.rows,
+            &t.order,
+            custom,
+            step,
+        );
         t.order.sort_unstable();
         for (e, target) in t.entries.iter_mut().zip(&mut t.targets) {
             if !e.quarantined
@@ -832,6 +868,12 @@ impl<P: WorldPos3> Trees<P> {
                     Err(error) if numerical_tree_error(error) => e.quarantine(events),
                     Err(error) => return Err(error),
                 }
+            }
+        }
+        for i in 0..t.entries.len() {
+            if t.entries[i].quarantined && matches!(t.targets[i], TreeStep::Coupled(_)) {
+                t.transaction
+                    .rollback(i, &mut t.entries, &mut [], &mut t.late);
             }
         }
         Ok(())
@@ -861,24 +903,24 @@ impl<P: WorldPos3> Trees<P> {
     pub(in crate::world) fn sync_connected_budgets(
         &mut self,
         cfg: SolverConfig,
-        g: &mut PersistentIslandGraph,
+        budgets: &mut solver::SolveBudgets,
         slots: &PagedCowVec<BodySlot, 256>,
-        kinematics: &mut [(u32, u32)],
     ) {
+        let awake = |id: BodyId| {
+            slots
+                .get(id.index as usize)
+                .filter(|s| s.set_index == SET_AWAKE)
+                .map(|s| s.local_index as usize)
+        };
         loop {
             let mut changed = false;
             for row in &self.rows {
                 let (mut steps, _) = row.step_budget(&self.entries);
                 for end in row.ends {
                     if let End::Body { id, .. } = end
-                        && let Some(root) = g.island_of(id.index)
-                        && let Some((_, _, extra, _)) = g.state(root)
+                        && let Some(i) = awake(id)
                     {
-                        steps = steps.max(cfg.substeps + extra);
-                    } else if let End::Body { id, .. } = end
-                        && let Some(i) = solver::kinematic_index(slots, id.index)
-                    {
-                        steps = steps.max(cfg.substeps + kinematics[i].0);
+                        steps = steps.max(cfg.substeps + budgets.get(i).0);
                     }
                 }
                 if steps == 0 {
@@ -895,18 +937,8 @@ impl<P: WorldPos3> Trees<P> {
                             }
                         }
                         End::Body { id, .. } => {
-                            if let Some(root) = g.island_of(id.index)
-                                && let Some((awake, time, extra, iters)) = g.state(root)
-                                && cfg.substeps + extra < steps
-                            {
-                                g.set_state(root, awake, time, steps - cfg.substeps, iters);
-                                changed = true;
-                            }
-                            if let Some(i) = solver::kinematic_index(slots, id.index)
-                                && cfg.substeps + kinematics[i].0 < steps
-                            {
-                                kinematics[i].0 = steps - cfg.substeps;
-                                changed = true;
+                            if let Some(i) = awake(id) {
+                                changed |= budgets.raise(i, steps - cfg.substeps, 0);
                             }
                         }
                     }
@@ -944,7 +976,7 @@ impl<P: WorldPos3> Trees<P> {
             if row
                 .ends
                 .iter()
-                .any(|end| matches!(end, End::Link { tree, .. } if v.entries[*tree].quarantined))
+                .any(|end| matches!(end, End::Link { tree, .. } if v.entries[*tree].quarantined || self.transaction.blocked(*tree)))
             {
                 continue;
             }
@@ -956,7 +988,7 @@ impl<P: WorldPos3> Trees<P> {
                 } = end
                     && mass != Vec3::ZERO
                 {
-                    self.rigid_checkpoints[i].get_or_insert(*v.state(i));
+                    self.transaction.rigid[i].get_or_insert(*v.state(i));
                 }
             }
             let (_, h) = row.step_budget(v.entries);
@@ -972,14 +1004,7 @@ impl<P: WorldPos3> Trees<P> {
                 Err(error) if numerical_tree_error(error) => {
                     if let Some(tree) = v.failed_tree.take() {
                         v.entries[tree].quarantine(events);
-                        Self::restore_coupled(
-                            tree,
-                            &self.rows,
-                            &self.support_pairs,
-                            &mut self.rigid_checkpoints,
-                            v.awake,
-                            v.late,
-                        );
+                        self.transaction.rollback(tree, v.entries, v.awake, v.late);
                         continue;
                     } else {
                         for end in row.ends {
@@ -1007,43 +1032,6 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
-    // Restore the rigid endpoints of the failed substep, including late wakes.
-    fn restore_coupled(
-        tree: usize,
-        rows: &[Row],
-        supports: &[(usize, usize)],
-        checkpoints: &mut [Option<BodyState3d>],
-        states: &mut [BodyState3d],
-        late: &mut [(BodyId, BodyState3d, u32)],
-    ) {
-        for &(owner, i) in supports {
-            if owner == tree
-                && let Some(saved) = checkpoints[i].take()
-            {
-                states[i] = saved;
-            }
-        }
-        for row in rows {
-            if !row
-                .ends
-                .iter()
-                .any(|end| matches!(end, End::Link { tree: i, .. } if *i == tree))
-            {
-                continue;
-            }
-            for end in row.ends {
-                if let End::Body { index: Some(i), .. } = end
-                    && let Some(saved) = checkpoints.get_mut(i).and_then(Option::take)
-                {
-                    if i < states.len() {
-                        states[i] = saved;
-                    } else {
-                        late[i - states.len()].1 = saved;
-                    }
-                }
-            }
-        }
-    }
     // Integrates articulation poses + FK + coupled joint limits at the rigid Integrate
     // boundary (BEFORE Pass::Relax), then updates row gaps and contact lever arms.
     pub(in crate::world) fn integrate_poses(
@@ -1053,7 +1041,7 @@ impl<P: WorldPos3> Trees<P> {
         events: &mut StepEvents,
     ) -> Res {
         for (tree, (e, &target)) in self.entries.iter_mut().zip(&self.targets).enumerate() {
-            if !e.sleeping && !e.quarantined && step < e.steps {
+            if !e.sleeping && !e.quarantined && step < e.steps && !self.transaction.blocked(tree) {
                 let result = match target {
                     TreeStep::Independent(gravity) => e.tree.advance_interval(e.h, gravity, 1),
                     TreeStep::Coupled(momentum) => e.tree.integrate_poses(e.h, momentum),
@@ -1066,17 +1054,15 @@ impl<P: WorldPos3> Trees<P> {
                     }
                     Err(error) if numerical_tree_error(error) => {
                         e.quarantine(events);
-                        Self::restore_coupled(
-                            tree,
-                            &self.rows,
-                            &self.support_pairs,
-                            &mut self.rigid_checkpoints,
-                            states,
-                            &mut self.late,
-                        );
                     }
                     Err(error) => return Err(error),
                 }
+            }
+        }
+        for tree in 0..self.entries.len() {
+            if self.entries[tree].quarantined && !self.transaction.blocked(tree) {
+                self.transaction
+                    .rollback(tree, &mut self.entries, states, &mut self.late);
             }
         }
         if self.sampling {
@@ -1099,13 +1085,15 @@ impl<P: WorldPos3> Trees<P> {
                     End::Link {
                         tree,
                         link,
-                        point,
-                        local_point,
+                        arm,
+                        local_arm,
+                        pivot,
                     } => {
-                        let new_pose = self.entries[*tree].tree.link_world_pose(*link)?;
-                        let new_p = new_pose.transform_point(*local_point);
-                        dp[side] = new_p - *point;
-                        *point = new_p;
+                        let pose = self.entries[*tree].tree.link_world_pose(*link)?;
+                        let next = pose.q.rotate(*local_arm);
+                        dp[side] = (pose.p - *pivot) + (next - *arm);
+                        *pivot = pose.p;
+                        *arm = next;
                     }
                     End::Body {
                         index: Some(idx),
@@ -1138,7 +1126,7 @@ impl<P: WorldPos3> Trees<P> {
         for r in &self.rows {
             if r.ends
                 .iter()
-                .any(|end| matches!(end, End::Link { tree, .. } if self.entries[*tree].quarantined))
+                .any(|end| matches!(end, End::Link { tree, .. } if self.entries[*tree].quarantined || self.transaction.blocked(*tree)))
             {
                 continue;
             }
@@ -1166,8 +1154,8 @@ impl<P: WorldPos3> Trees<P> {
         bodies.into_iter().any(|id| {
             id.generation & 1 == 0
                 && self
-                    .get(ArticulationId(id.index, !id.generation))
-                    .is_ok_and(|e| e.quarantined)
+                    .index(ArticulationId(id.index, !id.generation))
+                    .is_ok_and(|i| self.entries[i].quarantined || self.transaction.blocked(i))
         })
     }
     pub(in crate::world) fn collect_solved(&self, cache: &mut hooks::HookCache) {
@@ -1191,7 +1179,7 @@ impl<P: WorldPos3> Trees<P> {
             if first
                 .ends
                 .iter()
-                .any(|end| matches!(end, End::Link { tree, .. } if self.entries[*tree].quarantined))
+                .any(|end| matches!(end, End::Link { tree, .. } if self.entries[*tree].quarantined || self.transaction.blocked(*tree)))
             {
                 continue;
             }
@@ -1297,6 +1285,9 @@ impl<P: WorldPos3> Trees<P> {
         contacts.truncate(i);
     }
 
+    pub(in crate::world) fn restored_rigids(&self) -> &[usize] {
+        &self.transaction.restored
+    }
     // Absorb large floating-base root displacements (> 16 m) into high-precision `entry.origin`
     // and evaluate per-tree sleep state once per tick.
     pub(in crate::world) fn finish_tick(
@@ -1311,8 +1302,12 @@ impl<P: WorldPos3> Trees<P> {
         let pad = cfg.speculative_distance;
         let lin_sq = cfg.sleep_linear_threshold * cfg.sleep_linear_threshold;
         let ang_sq = cfg.sleep_angular_threshold * cfg.sleep_angular_threshold;
+        self.transaction.restored.clear();
+        self.finish_origins.clear();
+        self.finish_origins
+            .extend(self.entries.iter().map(|e| e.origin));
         for (tree, e) in self.entries.iter_mut().enumerate() {
-            if e.sleeping || e.quarantined {
+            if e.sleeping || e.quarantined || self.transaction.blocked(tree) {
                 continue;
             }
             let validated_bounds = Entry::bounds(&e.tree, &e.shapes, e.origin, pad);
@@ -1360,6 +1355,34 @@ impl<P: WorldPos3> Trees<P> {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        // Bounds validation and origin rebasing can still reject the last substep.
+        for failure in &events.quarantined[first_failure..] {
+            let id = failure.body_id;
+            let tree = self.index(ArticulationId(id.index, !id.generation))?;
+            self.transaction
+                .rollback(tree, &mut self.entries, states, &mut self.late);
+        }
+        if events.quarantined.len() != first_failure {
+            events.contacts.retain(|e| {
+                !matches!(e.kind, ContactEventKind::Hit { .. })
+                    || !self.failed_pair([e.body_a, e.body_b])
+            });
+        }
+        self.transaction.rigid.fill(None);
+        // Healthy peers may have rebased before a later tree failed.
+        for (tree, e) in self.entries.iter_mut().enumerate() {
+            if self.transaction.blocked(tree) && events.quarantined.len() != first_failure {
+                e.origin = self.finish_origins[tree];
+                self.links_dirty |= !e.shapes.is_empty();
+            }
+            if e.quarantined || self.transaction.blocked(tree) {
+                e.refresh_aabb(pad)?;
+                continue;
+            }
+            if e.sleeping {
+                continue;
+            }
             if cfg.enable_sleeping
                 && !self.keep_awake.get(tree).copied().unwrap_or(false)
                 && e.tree.can_sleep(lin_sq, ang_sq)
@@ -1372,31 +1395,6 @@ impl<P: WorldPos3> Trees<P> {
                 }
             } else {
                 e.sleep_time = 0.;
-            }
-        }
-        // Bounds validation and origin rebasing can still reject the last substep.
-        for failure in &events.quarantined[first_failure..] {
-            let id = failure.body_id;
-            let tree = self.index(ArticulationId(id.index, !id.generation))?;
-            Self::restore_coupled(
-                tree,
-                &self.rows,
-                &self.support_pairs,
-                &mut self.rigid_checkpoints,
-                states,
-                &mut self.late,
-            );
-        }
-        if events.quarantined.len() != first_failure {
-            events.contacts.retain(|e| {
-                !matches!(e.kind, ContactEventKind::Hit { .. })
-                    || !self.failed_pair([e.body_a, e.body_b])
-            });
-        }
-        self.rigid_checkpoints.fill(None);
-        for e in &mut self.entries {
-            if e.quarantined {
-                e.refresh_aabb(pad)?;
             }
         }
         if self.links_dirty {
@@ -1570,8 +1568,8 @@ mod coupling_oracles {
         assert_ne!(states[0].lin_vel, Vec3::ZERO);
         // A later response fails after successful rigid scatter in the same substep.
         for end in &mut t.rows[0].ends {
-            if let End::Link { point, .. } = end {
-                point.x = f32::NAN;
+            if let End::Link { arm, .. } = end {
+                arm.x = f32::NAN;
             }
         }
         t.run_until(
@@ -1699,7 +1697,7 @@ mod coupling_oracles {
         assert_eq!(trees.late[2].1.delta_rot, Quat::IDENTITY);
     }
     #[test]
-    fn p1_12_tree_island_tree_fixed_point() {
+    fn tree_synchronization_propagates_only_substeps() {
         let mut w = world();
         for x in [0., 2., 4.] {
             let tree = ArticulationTree::new(
@@ -1715,7 +1713,12 @@ mod coupling_oracles {
             w.attach_articulation_shape(link, ball(0.5)).unwrap();
         }
         let bodies = [1., 3.].map(|x| {
-            let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::X * x)).unwrap();
+            let mut d = BodyDesc3d::dynamic_at(Vec3::X * x);
+            if x == 3. {
+                d.extra_substeps = 4;
+                d.extra_solver_iterations = 2;
+            }
+            let b = w.create_body(d).unwrap();
             w.attach_shape(b, ball(0.5)).unwrap();
             b
         });
@@ -1723,19 +1726,17 @@ mod coupling_oracles {
         let g = &mut w.islands;
         let ids = bodies.map(|b| g.island_of(b.index).unwrap());
         assert_ne!(ids[0], ids[1]);
-        g.set_state(ids[1], true, 0., 4, 2);
+
         let t = &mut w.s.trees;
         assert_eq!(t.rows.len(), 4);
-        t.sync_connected_budgets(w.s.config, g, &w.s.slots, &mut []);
+
         assert_eq!(t.steps, 5);
         for e in &t.entries {
             assert_eq!(e.steps, 5);
             assert_eq!(e.h, 0.0125 / 5.);
         }
-        for id in ids {
-            assert_eq!(g.state(id).unwrap().2, 4);
-        }
-        assert_eq!(g.state(ids[1]).unwrap().3, 2);
+        assert_eq!(w.solver.test_budgets(0), (4, 0));
+        assert_eq!(w.solver.test_budgets(1), (4, 2));
     }
     #[test]
     fn p2_6_ccd_link_sweeps_include_crossing_and_offset_rotation() {
@@ -2011,6 +2012,12 @@ mod coupling_oracles {
                     [true, false]
                 );
             } else {
+                let a = w.body_transform(id).unwrap().p;
+                let b = w.articulation_link_pose(link).unwrap().p;
+                assert!((b - Vec3::new(0.5, 0.25, 0.)).length() < 1e-4, "{b:?}");
+                assert!(b.x - a.x >= 0.9999);
+                let angular_momentum = a.cross(linear) + b.cross(v.linear) + angular + v.angular;
+                assert!(angular_momentum.length() < 1e-3, "{angular_momentum:?}");
                 assert!(
                     linear.x.abs() < 1e-3 && v.linear.x.abs() < 1e-3,
                     "{linear:?} {v:?}"
@@ -2628,7 +2635,7 @@ mod coupling_oracles {
         }
     }
     #[test]
-    fn restoring_ccd_pose_preserves_central_and_eccentric_impulse_momentum() {
+    fn impact_commits_toi_pose_and_conserves_world_angular_momentum() {
         for arm in [Vec3::ZERO, Vec3::X * 0.5] {
             let mut tree = eccentric_rotor();
             let mut path = ArticulationSweep::default();
@@ -2637,19 +2644,18 @@ mod coupling_oracles {
             path.record(&tree, DVec3::ZERO, false).unwrap();
             tree.checkpoint_step();
             let end = tree.link_world_pose(0).unwrap();
-            tree.set_ccd_pose(Some((&path, 0.5))).unwrap();
+            path.commit_at(&mut tree, 0.5).unwrap();
+            let impact = tree.link_world_pose(0).unwrap();
+            assert_ne!(impact, end);
             let com = tree.link_world_pose(0).unwrap().transform_point(Vec3::X);
             let j = Vec3::Y * 2.;
             tree.apply_external_impulse(0, com + arm, j, Vec3::ZERO)
                 .unwrap();
-            tree.set_ccd_pose(None).unwrap();
-            assert_eq!(tree.link_world_pose(0).unwrap(), end);
-            let p = tree
-                .total_spatial_momentum(end.transform_point(Vec3::X))
-                .unwrap();
+            assert_eq!(tree.link_world_pose(0).unwrap(), impact);
+            let p = tree.total_spatial_momentum(Vec3::ZERO).unwrap();
             assert!((p.linear - j).length() < 3e-6, "{p:?}");
             assert!(
-                (p.angular - (Vec3::Z * 5.44 + arm.cross(j))).length() < 3e-6,
+                (p.angular - (Vec3::Z * 5.44 + (com + arm).cross(j))).length() < 3e-6,
                 "{p:?}"
             );
         }
@@ -2773,5 +2779,210 @@ mod coupling_oracles {
         w.step_with_hooks(1. / 60., &hook).unwrap();
         assert_eq!(hook.0.get(), Some(-0.25));
         assert!(w.articulation_link_pose(link).unwrap().p.x > 3.75);
+    }
+
+    #[test]
+    fn rigid_bridge_rolls_back_all_connected_trees_only() {
+        let mut w = world();
+        for x in [-1., 1., 8.] {
+            moving_link(&mut w, Vec3::X * x, Vec3::ZERO, Vec3::ZERO, ball(0.5));
+        }
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(id, ball(0.5)).unwrap();
+        w.step(0.01).unwrap();
+        let t = &mut w.s.trees;
+        assert_eq!(t.order.len(), 2);
+        for e in &mut t.entries {
+            e.tree.checkpoint_step();
+            e.tree
+                .apply_external_impulse(0, Vec3::ZERO, Vec3::X, Vec3::ZERO)
+                .unwrap();
+        }
+        let mut states = [BodyState3d::default()];
+        t.transaction.rigid[0] = Some(states[0]);
+        states[0].lin_vel = Vec3::Y;
+        t.entries[0].quarantine(&mut w.events);
+        t.transaction
+            .rollback(0, &mut t.entries, &mut states, &mut t.late);
+        assert_eq!(states[0].lin_vel, Vec3::ZERO);
+        assert_eq!(
+            t.entries[1].tree.link_velocity(0).unwrap().linear,
+            Vec3::ZERO
+        );
+        assert!(!t.entries[1].quarantined);
+        assert_eq!(t.entries[2].tree.link_velocity(0).unwrap().linear, Vec3::X);
+    }
+    #[test]
+    fn quarantined_links_are_absent_from_live_and_frozen_queries() {
+        let mut w = world();
+        let mut shape = ball(0.5);
+        shape.is_sensor = true;
+        let link = moving_link(&mut w, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, shape);
+        let ray = Ray3d {
+            origin: -Vec3::X,
+            dir: Vec3::X,
+            max_t: 2.,
+        };
+        let filter = CollisionFilter::default();
+        let hit = w.cast_ray_all_targets(ray, filter).unwrap().unwrap();
+        assert!(hit.is_sensor);
+        let index = w.s.trees.index(link.0).unwrap();
+        w.s.trees.entries[index].quarantined = true;
+        let frozen = w.capture_query_snapshot();
+        assert_eq!(w.shape_owner(hit.shape_id), None);
+        assert_eq!(frozen.shape_owner(hit.shape_id), None);
+        assert!(w.cast_ray_all_targets(ray, filter).unwrap().is_none());
+        assert!(frozen.cast_ray_all_targets(ray, filter).unwrap().is_none());
+        let mut count = 0;
+        w.visit_articulation_shapes_in_aabb(
+            Vec3::ZERO,
+            Aabb3::new(-Vec3::ONE, Vec3::ONE),
+            filter,
+            |_, _, _, _| count += 1,
+        )
+        .unwrap();
+        assert_eq!(count, 0);
+    }
+    #[test]
+    fn large_link_pivot_retains_half_meter_load_arm() {
+        let pivot = Vec3::X * 16_777_216.;
+        let mut target = TreeStep::Coupled([0.; 6]);
+        target
+            .add_load(pivot, pivot, Vec3::X * 0.5, Vec3::Y, Vec3::ZERO)
+            .unwrap();
+        assert!(matches!(
+            target,
+            TreeStep::Coupled([0., 0., 0.5, 0., 1., 0.])
+        ));
+    }
+
+    #[test]
+    fn failed_bounds_restore_rebased_peer_and_published_rigid() {
+        let mut w = world();
+        for x in [-1., 1.] {
+            moving_link(&mut w, Vec3::X * x, Vec3::ZERO, Vec3::ZERO, ball(0.5));
+        }
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(id, ball(0.5)).unwrap();
+        w.step(0.01).unwrap();
+        let t = &mut w.s.trees;
+        let origin = t.entries[0].origin;
+        let pose = t.entries[0].tree.link_world_pose(0).unwrap();
+        for e in &mut t.entries {
+            e.tree.checkpoint_step();
+        }
+        t.entries[0].tree.states[0].world.p.x = 32.;
+        t.entries[1].tree.states[0].world.p.x = f32::NAN;
+        let mut states = [BodyState3d::default()];
+        t.transaction.rigid[0] = Some(states[0]);
+        states[0].delta_pos = Vec3::Y;
+        t.finish_tick(0.01, w.s.config, Vec3::ZERO, &mut w.events, &mut states)
+            .unwrap();
+        assert!(t.entries[1].quarantined);
+        assert_eq!(t.entries[0].origin, origin);
+        assert_eq!(t.entries[0].tree.link_world_pose(0).unwrap(), pose);
+        assert_eq!(states[0].delta_pos, Vec3::ZERO);
+        assert_eq!(t.restored_rigids(), &[0]);
+    }
+    #[test]
+    fn concentric_hinges_keep_early_curvature_for_eccentric_fixture() {
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        for (parent, axis) in [Vec3::Z, Vec3::Y].into_iter().enumerate() {
+            tree.add_link(
+                parent,
+                Transform3::IDENTITY,
+                LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE),
+                ArticulationJoint::Revolute {
+                    axis,
+                    limits: None,
+                    drive: None,
+                },
+                JointState::default(),
+            )
+            .unwrap();
+        }
+        let mut path = ArticulationSweep::default();
+        path.record(&tree, DVec3::ZERO, true).unwrap();
+        for link in 1..=2 {
+            tree.set_joint_state(
+                link,
+                JointState {
+                    position: 0.5,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        path.record(&tree, DVec3::ZERO, false).unwrap();
+        let error = path.chord_error(2, 10.).unwrap();
+        assert!(error > 1.25);
+        assert_eq!(path.chord_error(2, 0.).unwrap(), 0.);
+        path.record(&tree, DVec3::ZERO, false).unwrap();
+        assert_eq!(path.chord_error(2, 10.).unwrap(), error);
+        path.prepare_grid(&tree, 64).unwrap();
+        let actual = path.pivot(&tree, 2, 0.25).unwrap().q.rotate(Vec3::X * 10.);
+        let expected = Quat::from_axis_angle(Vec3::Z, 0.25)
+            .rotate(Quat::from_axis_angle(Vec3::Y, 0.25).rotate(Vec3::X * 10.));
+        assert!((actual - expected).length() < 1e-4);
+    }
+
+    #[test]
+    fn unloading_stop_response_matches_velocity_scatter() {
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let link = tree
+            .add_link(
+                0,
+                Transform3::IDENTITY,
+                LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE),
+                ArticulationJoint::Prismatic {
+                    axis: Vec3::X,
+                    limits: Some((0., 1.)),
+                    drive: None,
+                },
+                JointState::default(),
+            )
+            .unwrap();
+        let end = (link, Vec3::ZERO);
+        tree.apply_contact_impulse(end, None, -Vec3::X * 1.5, Vec3::ZERO)
+            .unwrap();
+        for expected in [0., 0.5] {
+            let response = tree.contact_response(end, None, Vec3::X, false).unwrap();
+            let before = tree.link_velocity(link).unwrap().linear.x;
+            tree.apply_contact_impulse(end, None, Vec3::X, Vec3::ZERO)
+                .unwrap();
+            let after = tree.link_velocity(link).unwrap().linear.x;
+            assert_eq!(after - before, response);
+            assert_eq!(response, expected);
+        }
+    }
+    #[test]
+    fn failed_second_tree_stage_does_not_publish_first_impulse() {
+        let mut w = world();
+        for x in [0., 1.] {
+            moving_link(&mut w, Vec3::X * x, Vec3::ZERO, Vec3::ZERO, ball(0.5));
+        }
+        w.step(0.01).unwrap();
+        let t = &mut w.s.trees;
+        let row = &mut t.rows[0];
+        let End::Link {
+            arm, tree: second, ..
+        } = &mut row.ends[1]
+        else {
+            unreachable!()
+        };
+        *arm = Vec3::splat(f32::NAN);
+        let second = *second;
+        let mut v = Velocities {
+            entries: &mut t.entries,
+            targets: &mut t.targets,
+            awake: &mut [],
+            late: &mut [],
+            failed_tree: None,
+        };
+        assert!(row.apply(&mut v, Vec3::X, Vec3::ZERO).is_err());
+        assert_eq!(v.failed_tree, Some(second));
+        for e in v.entries.iter() {
+            assert_eq!(e.tree.link_velocity(0).unwrap().linear, Vec3::ZERO);
+        }
     }
 }

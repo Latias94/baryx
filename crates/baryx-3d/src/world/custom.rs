@@ -240,6 +240,20 @@ struct Block {
     h: f32,
 }
 impl Block {
+    fn enabled<P: WorldPos3>(&self, s: &State<P>) -> bool {
+        self.object
+            .bodies()
+            .iter()
+            .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED))
+    }
+    fn eligible<P: WorldPos3>(&self, s: &State<P>) -> bool {
+        self.enabled(s)
+            && self.object.bodies().iter().any(|&id| {
+                s.slot(id).is_ok_and(|slot| {
+                    slot.set_index == SET_AWAKE && slot.body_type() == BodyType::Dynamic
+                })
+            })
+    }
     fn reset_supports(&mut self) {
         self.live.clear();
         self.sleeping_passive.clear();
@@ -446,7 +460,7 @@ impl Custom {
                 .iter()
                 .any(|&id| lookup(id).is_some_and(|slot| slot.set_index == SET_DISABLED))
             {
-                if !b.prev_supports.is_empty() || !b.prev_passive_supports.is_empty() {
+                if !b.prev_supports.is_empty() {
                     Self::unlink_block(b, g);
                     changed = true;
                 }
@@ -478,44 +492,59 @@ impl Custom {
                 supports.sort_unstable_by_key(|id| id.raw());
                 supports.dedup();
             }
-            if b.supports != b.prev_supports || b.passive_supports != b.prev_passive_supports {
+            if b.supports != b.prev_supports {
                 Self::unlink_block(b, g);
                 changed = true;
             }
         }
         changed
     }
-    pub(super) fn solver_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
-        self.blocks.iter().flat_map(Block::solver_members)
-    }
-    pub(super) fn slab_supports<'a, P>(
+    pub(super) fn solver_bodies<'a, P: WorldPos3>(
         &'a self,
+        s: &'a State<P>,
+    ) -> impl Iterator<Item = BodyId> + 'a {
+        self.blocks
+            .iter()
+            .filter(move |b| b.eligible(s))
+            .flat_map(Block::solver_members)
+    }
+    pub(super) fn solve_edges<'a, P: WorldPos3>(
+        &'a self,
+        s: &'a State<P>,
+    ) -> impl Iterator<Item = [BodySlot; 2]> + 'a {
+        self.blocks
+            .iter()
+            .filter(move |b| b.eligible(s))
+            .flat_map(move |b| {
+                let members = b
+                    .solver_members()
+                    .filter_map(|id| s.slot(id).ok())
+                    .filter(|slot| {
+                        slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE
+                    });
+                members.clone().zip(members.skip(1)).map(|(a, b)| [a, b])
+            })
+    }
+    pub(super) fn slab_supports<'a, P: WorldPos3>(
+        &'a self,
+        s: &'a State<P>,
         slab: &'a SleepingIslandSlab3d<P>,
     ) -> impl Iterator<Item = BodyId> + 'a {
         self.blocks
             .iter()
             .filter(move |block| {
-                block
-                    .object
-                    .bodies()
-                    .iter()
-                    .chain(&block.supports)
-                    .any(|id| slab.bodies.iter().any(|b| b.id == *id))
+                block.enabled(s)
+                    && block
+                        .object
+                        .bodies()
+                        .iter()
+                        .chain(&block.supports)
+                        .any(|id| slab.bodies.iter().any(|b| b.id == *id))
             })
             .flat_map(|block| block.object.bodies().iter().chain(&block.supports).copied())
     }
     pub(super) fn has_active<P: WorldPos3>(&self, s: &State<P>) -> bool {
-        self.blocks.iter().any(|b| {
-            let mut active = false;
-            for &id in b.object.bodies() {
-                let Ok(slot) = s.slot(id) else { return true };
-                if slot.set_index == SET_DISABLED {
-                    return false;
-                }
-                active |= slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE;
-            }
-            active
-        })
+        self.blocks.iter().any(|b| b.eligible(s))
     }
     pub(super) fn has_prepared_rows(&self) -> bool {
         !self.blocks.is_empty() && !self.order.is_empty()
@@ -526,31 +555,7 @@ impl Custom {
     ) -> impl Iterator<Item = (u32, u32)> + 'a {
         self.blocks.iter().flat_map(move |b| {
             let ids = b.object.bodies();
-            let enabled = ids
-                .iter()
-                .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED));
-            let active = b.solver_members().filter(move |&id| {
-                enabled
-                    && s.slot(id).is_ok_and(|slot| {
-                        slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE
-                    })
-            });
-            active
-                .clone()
-                .zip(active.skip(1))
-                .map(|(a, b)| (a.index, b.index))
-        })
-    }
-    /// Active (wake-propagating) dynamic edges, excluding passive-only supports.
-    pub fn active_edges<'a, P: WorldPos3>(
-        &'a self,
-        s: &'a State<P>,
-    ) -> impl Iterator<Item = (u32, u32)> + 'a {
-        self.blocks.iter().flat_map(move |b| {
-            let ids = b.object.bodies();
-            let enabled = ids
-                .iter()
-                .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED));
+            let enabled = b.enabled(s);
             let active = ids.iter().chain(&b.supports).copied().filter(move |&id| {
                 enabled
                     && s.slot(id).is_ok_and(|slot| {
@@ -563,43 +568,34 @@ impl Custom {
                 .map(|(a, b)| (a.index, b.index))
         })
     }
-    pub fn has_passive_supports(&self) -> bool {
-        self.blocks.iter().any(|b| !b.passive_supports.is_empty())
-    }
-    pub fn root_has_passive_support(&self, root: u32, g: &PersistentIslandGraph) -> bool {
-        self.blocks.iter().any(|b| {
-            !b.passive_supports.is_empty()
-                && b.passive_supports
-                    .iter()
-                    .any(|id| g.island_of(id.index) == Some(root))
-        })
-    }
     pub fn kinematic_edges<'a, P: WorldPos3>(
         &'a self,
         s: &'a State<P>,
     ) -> impl Iterator<Item = [BodyId; 2]> + 'a {
         self.blocks.iter().flat_map(move |block| {
-            let members = block.object.bodies();
-            let enabled = members
-                .iter()
-                .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED));
+            let enabled = block.eligible(s);
             let active = block.solver_members().filter(move |&id| {
                 enabled && s.slot(id).is_ok_and(|slot| slot.set_index == SET_AWAKE)
             });
             active.clone().zip(active.skip(1)).map(|(a, b)| [a, b])
         })
     }
-    pub fn sleep_preventing_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
+    pub fn sleep_preventing_bodies<'a, P: WorldPos3>(
+        &'a self,
+        s: &'a State<P>,
+    ) -> impl Iterator<Item = BodyId> + 'a {
         self.blocks
             .iter()
-            .filter(|b| b.object.prevents_sleep())
+            .filter(move |b| b.enabled(s) && b.object.prevents_sleep())
             .flat_map(|b| b.object.bodies().iter().chain(b.supports.iter()).copied())
     }
     fn unlink_block(block: &Block, g: &mut PersistentIslandGraph) {
         for id in block
-            .solver_members()
-            .chain(block.prev_supports.iter().copied())
-            .chain(block.prev_passive_supports.iter().copied())
+            .object
+            .bodies()
+            .iter()
+            .chain(&block.supports)
+            .chain(&block.prev_supports)
         {
             if let Some(island) = g.island_of(id.index) {
                 g.mark_edge_removed(island);
@@ -650,6 +646,21 @@ impl Custom {
             .any(|block| !block.object.quarantine_on_solver_error())
     }
     #[cfg(feature = "articulation")]
+    pub(super) fn coupled_bodies(&self, step: u32) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.order
+            .iter()
+            .map(|x| &self.blocks[x.3])
+            .filter(move |b| step < b.steps)
+            .flat_map(|b| {
+                b.links.resolved.iter().flat_map(move |&(tree, _)| {
+                    b.ends
+                        .iter()
+                        .filter(|e| e.slot.body_type() == BodyType::Dynamic)
+                        .map(move |e| (tree, e.slot.local_index as usize))
+                })
+            })
+    }
+    #[cfg(feature = "articulation")]
     pub(super) fn active_trees(&self, step: u32) -> impl Iterator<Item = (usize, bool)> + '_ {
         self.order
             .iter()
@@ -669,47 +680,31 @@ impl Custom {
         &self,
         trees: &mut Trees<impl WorldPos3>,
         cfg: SolverConfig,
-        g: &mut PersistentIslandGraph,
+        budgets: &mut solver::SolveBudgets,
+        slots: &PagedCowVec<BodySlot, 256>,
     ) -> bool {
         let mut changed = false;
         for b in &self.blocks {
             if b.links.resolved.is_empty() {
                 continue;
             }
-            let roots = || {
-                b.object
-                    .bodies()
-                    .iter()
-                    .chain(&b.supports)
-                    .map(|id| id.index)
-            };
-            let mut steps = b
-                .links
-                .resolved
+            let Some(slot) = b
+                .object
+                .bodies()
                 .iter()
-                .map(|&(i, _)| trees.support_steps(i))
-                .max()
-                .unwrap_or(0);
-            if steps == 0 {
+                .filter_map(|id| slots.get(id.index as usize))
+                .find(|slot| slot.set_index == SET_AWAKE && slot.body_type() == BodyType::Dynamic)
+            else {
                 continue;
-            }
-            for index in roots() {
-                if let Some((_, _, extra, _)) = g.island_of(index).and_then(|r| g.state(r)) {
-                    steps = steps.max(cfg.substeps + extra);
-                }
-            }
-            for &(i, _) in &b.links.resolved {
-                if trees.support_awake(i) {
-                    changed |= trees.raise_support_steps(i, steps);
-                }
-            }
-            for index in roots() {
-                if let Some(root) = g.island_of(index)
-                    && let Some((awake, time, extra, iters)) = g.state(root)
-                    && cfg.substeps + extra < steps
-                {
-                    g.set_state(root, awake, time, steps - cfg.substeps, iters);
-                    changed = true;
+            };
+            let i = slot.local_index as usize;
+            for &(tree, _) in &b.links.resolved {
+                if trees.support_awake(tree) {
+                    let steps = trees
+                        .support_steps(tree)
+                        .max(cfg.substeps + budgets.get(i).0);
+                    changed |= trees.raise_support_steps(tree, steps);
+                    changed |= budgets.raise(i, steps - cfg.substeps, 0);
                 }
             }
         }
@@ -719,19 +714,14 @@ impl Custom {
         &mut self,
         s: &mut State<P>,
         graph: &mut ConstraintGraph,
-        g: &PersistentIslandGraph,
-        kinematics: &[(u32, u32)],
+        budgets: &solver::SolveBudgets,
         dt: f32,
     ) -> Res {
         self.order.clear();
         for (index, b) in self.blocks.iter_mut().enumerate() {
             b.owners.clear();
             b.ends.clear();
-            if b.object
-                .bodies()
-                .iter()
-                .any(|&id| s.slot(id).is_ok_and(|x| x.set_index == SET_DISABLED))
-            {
+            if !b.eligible(s) {
                 continue;
             }
             dependencies(b.object.as_ref(), s, &mut b.owners)?;
@@ -754,14 +744,7 @@ impl Custom {
                     if !b.owners.contains(&owner) {
                         b.owners.push(owner);
                     }
-                    if let Some((_, _, x, y)) = g.island_of(body.index).and_then(|i| g.state(i)) {
-                        steps = steps.max(x);
-                        iters = iters.max(y);
-                    }
-                }
-                if let Some(i) = solver::kinematic_index(&s.slots, body.index) {
-                    steps = steps.max(kinematics[i].0);
-                    iters = iters.max(kinematics[i].1);
+                    (steps, iters) = budgets.get(slot.local_index as usize);
                 }
                 b.ends.push(Endpoint {
                     body,
@@ -787,10 +770,6 @@ impl Custom {
                 let owner = SolverOwner::Rigid(slot.local_index);
                 if !b.owners.contains(&owner) {
                     b.owners.push(owner);
-                }
-                if let Some((_, _, x, y)) = g.island_of(support.index).and_then(|i| g.state(i)) {
-                    steps = steps.max(x);
-                    iters = iters.max(y);
                 }
                 b.ends.push(Endpoint {
                     body: support,
@@ -860,6 +839,7 @@ impl Custom {
                     false,
                     &mut b.candidate[..b.count],
                 )
+                .with_substeps(b.steps)
                 .with_live_supports(&b.live)
                 .with_sleeping_supports(&b.sleeping_passive),
             );
@@ -910,7 +890,7 @@ impl Custom {
                 if b.links
                     .resolved
                     .iter()
-                    .any(|&(tree, _)| !trees.support_awake(tree))
+                    .any(|&(tree, _)| !trees.support_awake(tree) || trees.support_blocked(tree))
                 {
                     b.clear();
                     continue;
@@ -918,11 +898,7 @@ impl Custom {
                 if matches!(phase, Stage::Warm) {
                     for e in &b.ends {
                         if e.slot.body_type() == BodyType::Dynamic {
-                            trees.checkpoint_support_body(
-                                &b.links.resolved,
-                                e.slot.local_index as usize,
-                                states,
-                            );
+                            trees.checkpoint_support_body(e.slot.local_index as usize, states);
                         }
                     }
                 }
@@ -943,6 +919,7 @@ impl Custom {
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
+                            .with_substeps(b.steps)
                             .with_live_supports(&b.live)
                             .with_sleeping_supports(&b.sleeping_passive),
                         );
@@ -963,6 +940,7 @@ impl Custom {
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
+                            .with_substeps(b.steps)
                             .with_live_supports(&b.live)
                             .with_sleeping_supports(&b.sleeping_passive),
                         );
@@ -999,6 +977,7 @@ impl Custom {
                                     apply_bias,
                                     &mut b.candidate[..count],
                                 )
+                                .with_substeps(b.steps)
                                 .with_live_supports(&b.live)
                                 .with_sleeping_supports(&b.sleeping_passive),
                             );
@@ -1033,6 +1012,7 @@ impl Custom {
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
+                            .with_substeps(b.steps)
                             .with_live_supports(&b.live)
                             .with_sleeping_supports(&b.sleeping_passive),
                         );
@@ -1059,6 +1039,7 @@ impl Custom {
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
+                            .with_substeps(b.steps)
                             .with_live_supports(&b.live)
                             .with_sleeping_supports(&b.sleeping_passive),
                         );
@@ -1268,6 +1249,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
+        self.resolve_custom_supports();
+        self.close_support_wakes()
+    }
+    pub(super) fn resolve_custom_supports(&mut self) {
         if self.s.custom.refresh_supports(
             &self.s.slots,
             &self.s.ids.body,
@@ -1277,7 +1262,6 @@ impl<P: WorldPos3> World3dCore<P> {
         ) {
             self.broad.relink = true;
         }
-        self.close_support_wakes()
     }
 
     // A contact or tree may wake another block after the initial support query.
@@ -1288,6 +1272,9 @@ impl<P: WorldPos3> World3dCore<P> {
         loop {
             self.broad.wakes.clear();
             for b in &self.s.custom.blocks {
+                if !b.enabled(&self.s) {
+                    continue;
+                }
                 let members = b.object.bodies().iter().chain(&b.supports).copied();
                 let active = members.clone().any(|id| {
                     self.s.slot(id).is_ok_and(|s| {

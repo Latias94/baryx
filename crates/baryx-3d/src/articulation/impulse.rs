@@ -25,30 +25,17 @@ fn spatial_axis(col: usize) -> (Vec3, Vec3) {
     }
 }
 
-// A rotated world load can already contain cancellation before joint
-// projection. Only products along the projected axis contribute to its error.
-const PROJECTION_TOLERANCE: f64 = 8. * f32::EPSILON as f64;
 fn local_load(basis: &DMat3, v: DVec3) -> DVec3 {
-    let project = |axis: DVec3| {
-        let [x, y, z] = [axis.x * v.x, axis.y * v.y, axis.z * v.z];
-        let value = (x + y) + z;
-        let scale = abs_f64(x) + abs_f64(y) + abs_f64(z);
-        if abs_f64(value) <= PROJECTION_TOLERANCE * scale {
-            0.
-        } else {
-            value
-        }
-    };
     DVec3::new(
-        project(basis.x_axis),
-        project(basis.y_axis),
-        project(basis.z_axis),
+        basis.x_axis.dot(v),
+        basis.y_axis.dot(v),
+        basis.z_axis.dot(v),
     )
 }
 
 impl ArticulationTree {
     // Assemble J^T p first, independently of the mass factorization. The
-    // same guarded projection drives both response queries and application.
+    // same linear projection drives both response queries and application.
     fn project_wrench_into(
         links: &[Link],
         states: &[State],
@@ -80,11 +67,19 @@ impl ArticulationTree {
         second: Option<(usize, DVec3, Vec3, Vec3)>,
         work: &mut [Work],
     ) -> Checked<()> {
+        Self::project_loads(links, states, core::iter::once(first).chain(second), work)
+    }
+    pub(super) fn project_loads(
+        links: &[Link],
+        states: &[State],
+        loads: impl Iterator<Item = (usize, DVec3, Vec3, Vec3)>,
+        work: &mut [Work],
+    ) -> Checked<()> {
         for w in work.iter_mut() {
             w.p = ZERO;
             w.passive_tau = ZERO;
         }
-        for (i, arm, linear, angular) in core::iter::once(first).chain(second) {
+        for (i, arm, linear, angular) in loads {
             let force = DVec3::from(vector(linear)?);
             let torque = DVec3::from(vector(angular)?);
             let frame = states.get(i).ok_or(PhysicsError::InvalidHandle)?.world;
@@ -100,19 +95,7 @@ impl ArticulationTree {
             let l = &links[i];
             let s = states[i];
             let p = work[i].p;
-            let mut tau = l.st.mul(p);
-            // Bound cancellation in each joint row independently.
-            for (r, x) in tau.iter_mut().enumerate().take(l.n) {
-                let scale = l.st.0[r]
-                    .iter()
-                    .zip(p)
-                    .map(|(&a, b)| abs_f64(a * b))
-                    .sum::<f64>();
-                if abs_f64(*x) <= PROJECTION_TOLERANCE * scale {
-                    *x = 0.;
-                }
-            }
-            work[i].passive_tau = tau;
+            work[i].passive_tau = l.st.mul(p);
             work[i].p = ZERO;
             work[i].stops = locks(l.joint, s.joint);
             if i > 0 {
@@ -120,26 +103,6 @@ impl ArticulationTree {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn project_wrench(
-        &mut self,
-        first: (usize, Vec3),
-        second: Option<(usize, Vec3)>,
-        linear: Vec3,
-        angular: Vec3,
-    ) -> Checked<()> {
-        Self::project_wrench_into(
-            &self.links,
-            &self.states,
-            Self::pivot_arm(&self.states, first)?,
-            second
-                .map(|p| Self::pivot_arm(&self.states, p))
-                .transpose()?,
-            linear,
-            angular,
-            &mut self.work,
-        )
     }
 
     fn solve_with_stops_at(links: &[Link], states: &[State], work: &mut [Work]) -> Checked<()> {
@@ -297,14 +260,23 @@ impl ArticulationTree {
     // Apply contact deltas against the accumulated stop reaction. A negative
     // delta first unloads that reaction before it can accelerate the joint.
     // Store the reaction in joint space so paired and single contacts share it.
-    pub(crate) fn apply_contact_impulse(
+    fn solve_contact_load(
         &mut self,
         first: (usize, Vec3),
         second: Option<(usize, Vec3)>,
         linear: Vec3,
         angular: Vec3,
     ) -> Checked<()> {
-        self.project_wrench(first, second, linear, angular)?;
+        let wide = |(i, arm): (usize, Vec3)| (i, DVec3::from(arm));
+        Self::project_wrench_into(
+            &self.links,
+            &self.states,
+            wide(first),
+            second.map(wide),
+            linear,
+            angular,
+            &mut self.work,
+        )?;
         for (i, (w, previous)) in self.work.iter_mut().zip(&self.rnea_f).enumerate() {
             if *previous == ZERO {
                 continue;
@@ -320,7 +292,51 @@ impl ArticulationTree {
                 }
             }
         }
-        self.solve_impulse()?;
+        self.solve_impulse()
+    }
+    pub(crate) fn contact_response(
+        &mut self,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
+        n: Vec3,
+        angular: bool,
+    ) -> Checked<f32> {
+        let (j, k) = if angular {
+            (Vec3::ZERO, n)
+        } else {
+            (n, Vec3::ZERO)
+        };
+        self.solve_contact_load(first, second, j, k)?;
+        let velocity = |(i, arm): (usize, Vec3)| -> Checked<f64> {
+            let w = &self.work[i];
+            let q = self.states[i].world.q;
+            let force = DVec3::from(j);
+            let torque = DVec3::from(k) + DVec3::from(arm).cross(force);
+            let basis = DQuat::from_f32(q).normalize_or_identity().to_mat3();
+            let f = local_load(&basis, force);
+            let t = local_load(&basis, torque);
+            Ok(dot([t.x, t.y, t.z, f.x, f.y, f.z], w.a))
+        };
+        finite(max_f64(
+            0.,
+            velocity(first)? - second.map(velocity).transpose()?.unwrap_or(0.),
+        ) as f32)
+    }
+    pub(crate) fn velocity_at_arm(&self, link: usize, arm: Vec3) -> Checked<Vec3> {
+        let v = self.link_velocity(link)?;
+        vector(v.linear + v.angular.cross(arm))
+    }
+    pub(crate) fn stage_contact(
+        &mut self,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Checked<()> {
+        self.solve_contact_load(first, second, linear, angular)?;
+        self.integrate(1., false)
+    }
+    pub(crate) fn commit_contact(&mut self) {
         for (i, (w, previous)) in self.work.iter().zip(&mut self.rnea_f).enumerate() {
             *previous = ZERO;
             if w.stops == [Vec3::ZERO; 3] {
@@ -334,8 +350,17 @@ impl ArticulationTree {
                 }
             }
         }
-        self.integrate(1., false)?;
-        core::mem::swap(&mut self.states, &mut self.next);
+        self.commit_impulses();
+    }
+    pub(crate) fn apply_contact_impulse(
+        &mut self,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Checked<()> {
+        self.stage_contact(first, second, linear, angular)?;
+        self.commit_contact();
         Ok(())
     }
     pub(crate) fn angular_response(&mut self, link: usize, axis: Vec3) -> Checked<f32> {

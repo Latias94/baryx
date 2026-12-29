@@ -9,7 +9,6 @@ pub(super) struct Context<'a, P> {
     pub(super) prepared: &'a mut Preparation,
     pub(super) profile: &'a mut StepProfile3d,
     pub(super) s: &'a mut State<P>,
-    pub(super) islands: &'a PersistentIslandGraph,
     pub(super) graph: &'a ConstraintGraph,
     pub(super) proof: &'a mut DisjointVerifier,
     pub(super) budget: &'a mut [Budget],
@@ -48,8 +47,7 @@ impl<P: WorldPos3> Context<'_, P> {
         let s = self.s;
         let cfg = s.config;
         if !pack.islands.built {
-            pack.islands
-                .build(s, &self.prepared.topology, self.graph, self.islands)?;
+            pack.islands.build(s, &self.prepared.topology, self.graph)?;
         }
         self.profile.island_groups = pack.islands.count;
         self.profile.reused_solver_plan = pack.planned;
