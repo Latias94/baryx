@@ -242,3 +242,93 @@ fn linear_reversal_crosses_static_sensor_and_hits_thin_wall() {
         }
     }
 }
+
+#[test]
+fn linear_track_sampling_skips_smooth_cruising_and_honors_smallest_compound_shape() {
+    // Ordinary cruising speed under normal gravity stays well within the straight
+    // chord bound (0.25 * 9.81 / 3600 = 0.68 mm << 20 mm) for both single shapes
+    // and rotation-locked compounds.
+    let mut cruise = World3d::try_with_config(-Vec3::Y * 9.81, SolverConfig::default()).unwrap();
+    let single = cruise
+        .create_body(BodyDesc3d::dynamic_at(Vec3::Y * 2.))
+        .unwrap();
+    cruise
+        .attach_shape(
+            single,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(0.8, 0.2, 1.45)).unwrap(),
+            )),
+        )
+        .unwrap();
+    cruise
+        .set_body_velocity(single, Vec3::Z * 10., Vec3::ZERO)
+        .unwrap();
+    let compound = cruise
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(5., 2., 0.)))
+        .unwrap();
+    cruise
+        .attach_shape(
+            compound,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.4)).unwrap())),
+        )
+        .unwrap();
+    let mut off = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap()));
+    off.local_transform.p = Vec3::X * 0.5;
+    cruise.attach_shape(compound, off).unwrap();
+    cruise
+        .set_body_locked_axes(compound, LockedAxes3d::ROTATION_LOCKED)
+        .unwrap();
+    cruise
+        .set_body_velocity(compound, Vec3::Z * 10., Vec3::ZERO)
+        .unwrap();
+    cruise.step(1. / 60.).unwrap();
+    assert!(cruise.solver.path(0).is_empty());
+    assert!(cruise.solver.path(1).is_empty());
+
+    // Under acceleration whose reversal arc (0.25 * 72 / 1024 = 0.0176 m) is below
+    // the large shape's threshold (0.02 m) but above the small shape's (0.0075 m),
+    // both attachment orders must sample and detect the sensor crossing.
+    for small_first in [true, false] {
+        let mut w = World3d::try_with_config(
+            -Vec3::X * 72.,
+            SolverConfig {
+                substeps: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sensor_body = w
+            .create_body(BodyDesc3d::static_at(Vec3::X * 2.024))
+            .unwrap();
+        let mut sensor = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.005, 1., 1.)).unwrap(),
+        ));
+        sensor.is_sensor = true;
+        let target = w.attach_shape(sensor_body, sensor).unwrap();
+
+        let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        let large = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+        let mut small = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.015).unwrap()));
+        small.local_transform.p = Vec3::X * 2.0;
+        if small_first {
+            w.attach_shape(body, small).unwrap();
+            w.attach_shape(body, large).unwrap();
+        } else {
+            w.attach_shape(body, large).unwrap();
+            w.attach_shape(body, small).unwrap();
+        }
+        w.set_body_locked_axes(body, LockedAxes3d::ROTATION_LOCKED)
+            .unwrap();
+        w.set_body_velocity(body, Vec3::X * 1.6875, Vec3::ZERO)
+            .unwrap();
+        w.step(1. / 32.).unwrap();
+        assert!(w.events().quarantined.is_empty());
+        assert!(
+            w.events()
+                .sensors
+                .iter()
+                .any(|e| e.sensor_shape == target && e.visitor_body == body),
+            "small_first={small_first}"
+        );
+    }
+}
