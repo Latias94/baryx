@@ -336,6 +336,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         // A non-finite solve may have contaminated the constraint caches as well as
         // its output velocities. Retire affected contacts before sleep and events.
         if !self.events.quarantined.is_empty() {
+            self.events
+                .quarantined
+                .sort_unstable_by_key(|q| q.body_id.raw());
             self.joint_topology_len = None;
             let isolated = |id: BodyId| self.bodies[id.index as usize].quarantined;
             self.contacts
@@ -373,26 +376,32 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             }
         }
-        if self.config.enable_sleeping && !self.events.quarantined.is_empty() {
+        let rebuilt = self.config.enable_sleeping && !self.events.quarantined.is_empty();
+        if rebuilt {
             // Removing a quarantined member can split a component.
             self.connect_active(true)?;
         } else if merged || any_eligible {
+            // The next pre-solve needs fresh eligibility flags and unpromoted edges.
+            self.joint_topology_len = None;
             self.finalize_islands(any_eligible, merged);
         }
 
         if !self.moved_bodies.is_sorted_by_key(|r| r.body_id.raw()) {
             self.moved_bodies.sort_unstable_by_key(|r| r.body_id.raw());
         }
-        if any_eligible {
+        if any_eligible || rebuilt {
+            // A split recomputes eligibility, including zero-duration sleep windows.
             // Link sleeping lists in solver ordinal order, independent of dense swaps.
-
             for m in &mut self.moved_bodies {
-                if !m.fell_asleep {
-                    continue;
-                }
                 let body_idx = m.body_id.index;
                 let idx = body_idx as usize;
-                m.fell_asleep = !self.islands.is_island_awake(self.dense[idx]);
+                if !(m.fell_asleep
+                    || rebuilt && is_dynamic_state(self.solver_scratch.body_to_encoded[idx]))
+                {
+                    continue;
+                }
+                m.fell_asleep =
+                    self.dense[idx] != u32::MAX && !self.islands.is_island_awake(self.dense[idx]);
                 if !m.fell_asleep {
                     continue;
                 }

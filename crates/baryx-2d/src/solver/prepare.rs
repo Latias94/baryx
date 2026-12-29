@@ -332,6 +332,7 @@ pub(crate) fn prepare_2d_step(
         .readonly_travel
         .resize(scratch.readonly_states.len(), 0.);
 
+    scratch.plan_ready = true;
     Ok(PreparedStep2d {
         step_index,
         h,

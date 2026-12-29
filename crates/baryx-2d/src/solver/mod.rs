@@ -293,6 +293,7 @@ pub(crate) struct ScratchSolver2d {
     pub target_angles: Vec<(usize, f32)>,
     pub body_to_encoded: Vec<u32>,
     pub need_sweep: bool,
+    pub plan_ready: bool,
     pub reuse_joint_graph: bool,
     pub batches: Vec<SimdContactBatch2d>,
     plan: ContactPlan,
@@ -325,6 +326,7 @@ impl Default for ScratchSolver2d {
             target_angles: Vec::new(),
             body_to_encoded: Vec::new(),
             need_sweep: false,
+            plan_ready: false,
             reuse_joint_graph: false,
             batches: Vec::new(),
             plan: ContactPlan::default(),
@@ -347,9 +349,15 @@ fn visit_wide<B>(
     mut kernel: impl FnMut(&mut B, Option<StateIo<'_>>, StateIo<'_>),
 ) {
     if static_a {
-        slice.for_each_batch_b_only_io(|batch, b| kernel(batch, None, b));
+        slice.for_each_batch_b_only_io(
+            #[inline(always)]
+            |batch, b| kernel(batch, None, b),
+        );
     } else {
-        slice.for_each_batch_io(|batch, a, b| kernel(batch, Some(a), b));
+        slice.for_each_batch_io(
+            #[inline(always)]
+            |batch, a, b| kernel(batch, Some(a), b),
+        );
     }
 }
 #[inline(always)]
@@ -364,29 +372,35 @@ fn gather(states: Option<&StateIo<'_>>, position: bool, rotation: bool) -> Unpac
         drs: [0.; WIDE],
     };
     if let Some(states) = states {
-        states.visit(|i, st| {
-            out.vx[i] = st.lin_vel.x;
-            out.vy[i] = st.lin_vel.y;
-            out.w[i] = st.ang_vel;
-            if position {
-                out.dpx[i] = st.delta_pos.x;
-                out.dpy[i] = st.delta_pos.y;
-            }
-            if rotation {
-                out.drc[i] = st.delta_rot.cos;
-                out.drs[i] = st.delta_rot.sin;
-            }
-        });
+        states.visit(
+            #[inline(always)]
+            |i, st| {
+                out.vx[i] = st.lin_vel.x;
+                out.vy[i] = st.lin_vel.y;
+                out.w[i] = st.ang_vel;
+                if position {
+                    out.dpx[i] = st.delta_pos.x;
+                    out.dpy[i] = st.delta_pos.y;
+                }
+                if rotation {
+                    out.drc[i] = st.delta_rot.cos;
+                    out.drs[i] = st.delta_rot.sin;
+                }
+            },
+        );
     }
     out
 }
 #[inline(always)]
 fn scatter(states: Option<StateIo<'_>>, x: &[f32; WIDE], y: &[f32; WIDE], w: &[f32; WIDE]) {
     if let Some(mut states) = states {
-        states.scatter_all_with(|i, st| {
-            st.lin_vel = Vec2::new(x[i], y[i]);
-            st.ang_vel = w[i];
-        });
+        states.scatter_all_with(
+            #[inline(always)]
+            |i, st| {
+                st.lin_vel = Vec2::new(x[i], y[i]);
+                st.ang_vel = w[i];
+            },
+        );
     }
 }
 

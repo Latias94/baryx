@@ -9,8 +9,33 @@ struct Member {
     awake: bool,
     eligible: bool,
 }
+// Keep a full ordered edge description: matching counts alone cannot prove
+// that a packed lane still names the same dynamic/readonly endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ContactEdge {
+    bodies: [BodyId; 2],
+    shapes: [ShapeId; 2],
+    touching: bool,
+    solid: bool,
+}
+impl From<&ContactRecord2d> for ContactEdge {
+    fn from(c: &ContactRecord2d) -> Self {
+        Self {
+            bodies: [c.body_a, c.body_b],
+            shapes: [c.shape_a, c.shape_b],
+            touching: !c.is_sensor && c.touching,
+            solid: !c.is_sensor && c.has_manifold && c.manifold.point_count != 0,
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub(super) struct ActiveIslands {
+    // Transient pair and contact ordinals, deliberately excluded by copy_into.
+    pub(super) boxes: Vec<Option<boxes::Memo>>,
+    pub(super) contact_edges: Vec<ContactEdge>,
+    pub(super) same_edges: bool,
+    pub(super) active_slots: Vec<usize>,
     graph: PersistentIslandGraph,
     edges: Vec<(u32, u32)>,
     pending: Vec<(u32, u32)>,
@@ -158,6 +183,10 @@ impl ActiveIslands {
     // Only the canonical last solve is observable. Keep each destination's graph
     // and edge cache together. The next solve reconciles them with its own input.
     pub(super) fn copy_into(&self, dst: &mut Self) {
+        dst.boxes.clear();
+        dst.contact_edges.clear();
+        dst.active_slots.clear();
+        dst.same_edges = false;
         dst.record_by_member.clone_from(&self.record_by_member);
         dst.records.clone_from(&self.records);
         dst.rebuilding = false;

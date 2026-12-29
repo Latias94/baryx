@@ -3,6 +3,44 @@
 use super::*;
 use baryx_geom2d::{FeatureId, Manifold2d, ManifoldPoint2d};
 
+/// Pure geometry only. Anchors, hooks and impulses are applied to a copy.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Memo {
+    key: [[u32; 6]; 2],
+    limit: u32,
+    patch: Manifold2d,
+}
+
+pub(super) fn cached(
+    slot: &mut Option<Memo>,
+    a: &Shape2d,
+    ta: Transform2,
+    b: &Shape2d,
+    tb: Transform2,
+    limit: f32,
+) -> Manifold2d {
+    let (Shape2d::Box(left), Shape2d::Box(right)) = (a, b) else {
+        return collide_shapes_2d(a, ta, b, tb, limit);
+    };
+    let bits = |half: Vec2, t: Transform2| {
+        [half.x, half.y, t.p.x, t.p.y, t.q.cos, t.q.sin].map(f32::to_bits)
+    };
+    let key = [bits(left.half_extents, ta), bits(right.half_extents, tb)];
+    if let Some(saved) = slot
+        && saved.key == key
+        && saved.limit == limit.to_bits()
+    {
+        return saved.patch;
+    }
+    let patch = collide(a, ta, b, tb, limit);
+    *slot = Some(Memo {
+        key,
+        limit: limit.to_bits(),
+        patch,
+    });
+    patch
+}
+
 struct Rect {
     tf: Transform2,
     half: Vec2,
@@ -137,13 +175,16 @@ pub(super) fn collide(
     let flip = db > 0.98 * da + 0.001;
     let (reference, incident, i) = if flip { (&rb, &ra, ib) } else { (&ra, &rb, ia) };
     let n = reference.normals[i];
-    let mut j = 0;
-    let mut dot = f32::INFINITY;
-    for (k, &axis) in incident.normals.iter().enumerate() {
-        let d = n.dot(axis);
-        if d < dot {
-            dot = d;
-            j = k;
+    let mut j = (i + 2) & 3;
+    if !aligned {
+        j = 0;
+        let mut dot = f32::INFINITY;
+        for (k, &axis) in incident.normals.iter().enumerate() {
+            let d = n.dot(axis);
+            if d < dot {
+                dot = d;
+                j = k;
+            }
         }
     }
     let k = (j + 1) & 3;

@@ -660,6 +660,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &self,
         key: ContactKey2d,
         prev_rec: Option<&ContactRecord2d>,
+        memo: &mut Option<boxes::Memo>,
         filter: &dyn PureParallelContactFilter,
         passage: &mut Option<(BodyId, ShapeId, ShapeId)>,
     ) -> Option<ContactRecord2d> {
@@ -707,9 +708,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 return None;
             }
         }
-        let (mut manifold, _point_error) =
+        let (mut manifold, _point_error) = if Pos::DOUBLE {
             self.bodies
-                .contact_manifold(sa, sb, self.local_origin(), spec);
+                .contact_manifold(sa, sb, self.local_origin(), spec)
+        } else {
+            (
+                boxes::cached(memo, &sa.shape, tf_a, &sb.shape, tf_b, spec),
+                [DVec2::ZERO; 2],
+            )
+        };
         if manifold.point_count == 0 {
             return None;
         }
@@ -806,35 +813,34 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         filter: &dyn PureParallelContactFilter,
         scheduler: &dyn TaskScheduler,
     ) -> Result<(), PhysicsError> {
-        // The merge is linear and canonical. Independent geometry can then be
-        // distributed in contiguous ranges. One-way latches require key order.
-        let distribute =
-            self.candidate_pairs.len() >= self.config.min_parallel_color_constraints.max(512);
+        // Only one-way latches require serial evaluation in key order.
+        let mut boxes = core::mem::take(&mut self.islands.boxes);
+        boxes.resize(self.candidate_pairs.len(), None);
+        let distribute = scheduler.worker_count() > 1
+            && self.candidate_pairs.len() >= self.config.min_parallel_color_constraints.max(512);
         let one_way = |shapes: &[ShapeRecord2d], a: u32, b: u32| {
             shapes[a as usize].one_way.is_some() || shapes[b as usize].one_way.is_some()
         };
-        if !distribute {
-            self.next_contacts.clear();
-        }
-        self.previous_indices.clear();
-        let mut old = 0;
-        for i in 0..self.candidate_pairs.len() {
-            let (a, b) = self.candidate_pairs[i];
-            let key = ContactKey2d::new(a, b);
-            while old < self.contacts.len() && self.contacts[old].key < key {
-                old += 1;
+        let previous = |old: &mut usize, key: ContactKey2d, contacts: &[ContactRecord2d]| {
+            while *old < contacts.len() && contacts[*old].key < key {
+                *old += 1;
             }
-            let previous = if old < self.contacts.len() && self.contacts[old].key == key {
-                old
+            if *old < contacts.len() && contacts[*old].key == key {
+                *old
             } else {
                 usize::MAX
-            };
-            if distribute {
-                self.previous_indices.push(previous);
-            } else {
+            }
+        };
+        if !distribute {
+            self.next_contacts.clear();
+            let mut old = 0;
+            for (i, memo) in boxes.iter_mut().enumerate() {
+                let (a, b) = self.candidate_pairs[i];
+                let key = ContactKey2d::new(a, b);
+                let index = previous(&mut old, key, &self.contacts);
                 let mut passage = None;
                 if let Some(c) =
-                    self.contact_for_pair(key, self.contacts.get(previous), filter, &mut passage)
+                    self.contact_for_pair(key, self.contacts.get(index), memo, filter, &mut passage)
                 {
                     self.next_contacts.push(c);
                 }
@@ -842,25 +848,38 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     self.latch(body, surface, Some(trigger));
                 }
             }
-        }
-        if distribute {
-            let mut pairs = core::mem::take(&mut self.candidate_pairs);
-            let mut previous = core::mem::take(&mut self.previous_indices);
+        } else {
+            let pairs = &self.candidate_pairs;
+            let mut deferred = core::mem::take(&mut self.previous_indices);
+            deferred.resize(pairs.len(), usize::MAX);
             let mut results = core::mem::take(&mut self.next_contacts);
             results.resize_with(pairs.len(), ContactRecord2d::default);
-            let status = baryx_core::disjoint::for_each_dense_range(
-                &mut pairs,
-                &mut previous,
+            let status = baryx_core::disjoint::for_each_dense_indexed(
+                &mut boxes,
+                &mut deferred,
                 &mut results,
+                baryx_core::scheduler::TaskKind::NarrowPhaseCollide,
                 scheduler,
-                |keys, indices, out| {
-                    for ((&(a, b), &index), slot) in keys.iter().zip(indices.iter()).zip(out) {
+                |base, memos, indices, out| {
+                    // Seek once per contiguous task, then merge locally. Only deferred
+                    // latch work needs to publish the previous ordinal to the caller.
+                    let (a, b) = pairs[base];
+                    let first = ContactKey2d::new(a, b);
+                    let mut old = self.contacts.partition_point(|c| c.key < first);
+                    for (i, ((memo, deferred), slot)) in
+                        memos.iter_mut().zip(indices).zip(out).enumerate()
+                    {
+                        let (a, b) = pairs[base + i];
+                        let key = ContactKey2d::new(a, b);
+                        let index = previous(&mut old, key, &self.contacts);
                         if self.one_way_count != 0 && one_way(&self.shapes, a, b) {
+                            *deferred = index;
                             continue;
                         }
                         if let Some(c) = self.contact_for_pair(
-                            ContactKey2d::new(a, b),
+                            key,
                             self.contacts.get(index),
+                            memo,
                             filter,
                             &mut None,
                         ) {
@@ -871,13 +890,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     }
                 },
             );
-            self.candidate_pairs = pairs;
-            self.previous_indices = previous;
+
+            self.previous_indices = deferred;
             self.next_contacts = results;
             status?;
             // Only latch-dependent pairs need a serial replay in canonical key order.
             if self.one_way_count != 0 {
-                for i in 0..self.candidate_pairs.len() {
+                for (i, memo) in boxes.iter_mut().enumerate() {
                     let (a, b) = self.candidate_pairs[i];
                     if !one_way(&self.shapes, a, b) {
                         continue;
@@ -886,6 +905,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     if let Some(c) = self.contact_for_pair(
                         ContactKey2d::new(a, b),
                         self.contacts.get(self.previous_indices[i]),
+                        memo,
                         filter,
                         &mut passage,
                     ) {
@@ -901,6 +921,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.next_contacts.retain(|c| c.has_manifold);
         }
 
+        self.islands.boxes = boxes;
         // A later fixture in the same compound can establish a passage. Apply
         // that decision to earlier pairs as well, independent of shape order.
         if !self.passages.is_empty() {

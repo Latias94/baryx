@@ -4,7 +4,10 @@ use super::*;
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn propagate_joint_wakes(&mut self) {
-        if self.bodies.sleeping_count() == 0 && self.custom.is_empty() {
+        if self.bodies.sleeping_count() == 0
+            && self.custom.is_empty()
+            && self.unstepped_start_asleep.is_empty()
+        {
             return;
         }
         loop {
@@ -207,7 +210,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hooks: Option<&dyn PhysicsHooks2d>,
         scheduler: &dyn TaskScheduler,
     ) -> Result<(), PhysicsError> {
-        // Stage 2: Narrowphase & sorted $O(C + P)$ merge-join persistence with warm-start matching.
+        // Stage 2: Sorted narrowphase merge with warm-start matching.
         self.prune_passages(true);
         self.prune_latches();
         self.hook_cache.clear();
@@ -242,6 +245,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if !self.awake_bvh_dirty {
                 break;
             }
+            self.joint_topology_len = None;
             core::mem::swap(&mut self.contacts, &mut self.next_contacts);
             self.resume_contacts();
             self.commit_query_epoch();
@@ -249,20 +253,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.update_contacts_narrowphase(filter, scheduler)?;
         }
         self.profile.broadphase_pairs = self.candidate_pairs.len();
-        let mut active_manifolds = 0usize;
-        let mut max_penetration = 0.0_f32;
-        for c in &self.contacts {
-            if !c.retired && !c.is_sensor && c.has_manifold && c.manifold.point_count > 0 {
-                active_manifolds += 1;
-                for p in c.manifold.points() {
-                    if p.separation < 0.0 {
-                        max_penetration = max_f32(max_penetration, -p.separation);
-                    }
-                }
-            }
-        }
-        self.profile.narrowphase_manifolds = active_manifolds;
-        self.profile.max_penetration = max_penetration;
         self.profile.mark(1);
         self.record_stage_digest(tick, DeterminismStage::NarrowPhaseManifolds);
         Ok(())
@@ -283,14 +273,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         for (d, &i) in self.active.iter().enumerate() {
             self.dense[i] = d as u32;
         }
-        // With no contact edges, sleeping, or custom constraints, the sorted active
-        // slots and the joint list completely determine islands and colors.
-        let cacheable = !self.config.enable_sleeping
-            && self.contacts.is_empty()
-            && !self.active_joints.is_empty()
-            && self.custom.is_empty()
-            && self.events.quarantined.is_empty();
-        let reuse = cacheable && self.joint_topology_len == Some(self.active.len());
+        // Joint edits and body-type transitions invalidate the joint revision
+        // in refresh_joints. Compare active slots and every contact ordinal too.
+        let cacheable = self.custom.is_empty()
+            && self.events.quarantined.is_empty()
+            && (!self.contacts.is_empty() || !self.active_joints.is_empty());
+        let reuse = self.solver_scratch.plan_ready
+            && cacheable
+            && self.joint_topology_len == Some(self.active.len())
+            && self.islands.same_edges
+            && self.active == self.islands.active_slots;
+        if cacheable && !reuse {
+            self.islands.active_slots.clone_from(&self.active);
+        }
         self.joint_topology_len = None;
         if !reuse {
             self.connect_active(false)?;
@@ -299,7 +294,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.profile.mark(2);
 
         // Stage 4: Build awake solver states + 32-color `ConstraintGraph`.
-        self.build_constraint_graph_and_states(reuse)?;
+        self.build_constraint_graph_and_states(reuse, scheduler)?;
         let total_substeps = self
             .config
             .substeps
@@ -450,21 +445,63 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn build_constraint_graph_and_states(
         &mut self,
         reuse: bool,
+        scheduler: &dyn TaskScheduler,
     ) -> Result<(), PhysicsError> {
         let scratch = &mut self.solver_scratch;
         scratch.reset_reaction_iterations(self.config.extra_solver_iterations as usize);
         scratch.reuse_joint_graph = reuse;
         scratch.need_sweep = self.one_way_count != 0;
+        scratch
+            .body_to_encoded
+            .resize(self.bodies.len(), STATIC_DUMMY_ENCODED);
+        scratch.plan_ready = false;
+        // A reused all-dynamic layout has a stable ordinal for every row.
+        // Refresh velocities and mutable bullet flags without repacking IDs.
+        if reuse
+            && scratch.readonly_states.len() == 1
+            && scratch.dynamic_awake_bodies.len() == self.active.len()
+        {
+            for (d, &idx) in self.active.iter().enumerate() {
+                scratch.body_to_encoded[idx] = encode_dynamic_state(d as u32);
+            }
+            let grain = if self.active.len() < self.config.min_parallel_color_constraints.max(1024)
+            {
+                self.active.len().max(1)
+            } else {
+                256
+            };
+            baryx_core::disjoint::for_each_dense_pair(
+                &mut scratch.awake_states,
+                &mut scratch.awake_allow_fast_rot,
+                grain,
+                baryx_core::scheduler::TaskKind::SolverGang,
+                scheduler,
+                |base, states, flags| {
+                    for ((st, flag), &idx) in states.iter_mut().zip(flags).zip(&self.active[base..])
+                    {
+                        let b = &self.bodies[idx];
+                        *st = BodyState2d {
+                            lin_vel: b.lin_vel,
+                            ang_vel: b.ang_vel,
+                            delta_rot: Rot2::IDENTITY,
+                            ..BodyState2d::default()
+                        };
+                        *flag = self
+                            .body_slots
+                            .get(idx)
+                            .is_some_and(|s| s.flags() & body_flags::IS_BULLET != 0);
+                    }
+                },
+            )?;
+            scratch.need_sweep |= scratch.awake_allow_fast_rot.contains(&true);
+            return Ok(());
+        }
         scratch.dynamic_awake_bodies.clear();
         scratch.awake_allow_fast_rot.clear();
         scratch.awake_states.clear();
         scratch.readonly_states.clear();
         scratch.readonly_states.push(BodyState2d::default()); // Index 0 = static dummy.
         scratch.target_angles.clear();
-
-        scratch
-            .body_to_encoded
-            .resize(self.bodies.len(), STATIC_DUMMY_ENCODED);
 
         for &idx in &self.active {
             let Some(slot) = self.body_slots.get(idx).copied() else {

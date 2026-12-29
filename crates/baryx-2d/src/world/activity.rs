@@ -314,7 +314,29 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 
     pub(super) fn wake_from_contacts(&mut self) {
-        for c in &self.contacts {
+        let edges = &mut self.islands.contact_edges;
+        let mut same = edges.len() == self.contacts.len();
+        edges.truncate(self.contacts.len());
+        let mut count = 0;
+        let mut peak = 0.;
+        for (ordinal, c) in self.contacts.iter().enumerate() {
+            let edge = islands::ContactEdge::from(c);
+            if let Some(last) = edges.get_mut(ordinal) {
+                if *last != edge {
+                    same = false;
+                    *last = edge;
+                }
+            } else {
+                edges.push(edge);
+            }
+            if !c.retired && !c.is_sensor && c.has_manifold && c.manifold.point_count > 0 {
+                count += 1;
+                for p in c.manifold.points() {
+                    if p.separation < 0. {
+                        peak = max_f32(peak, -p.separation);
+                    }
+                }
+            }
             if c.is_sensor || !c.has_manifold {
                 continue;
             }
@@ -345,6 +367,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.wake_queue.push(other);
             }
         }
+        self.islands.same_edges = same;
+        self.profile.narrowphase_manifolds = count;
+        self.profile.max_penetration = peak;
         self.flush_wakes();
     }
     // Support and powered drives propagate through the whole connected island.

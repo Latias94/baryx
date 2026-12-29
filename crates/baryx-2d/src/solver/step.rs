@@ -36,6 +36,9 @@ impl ContactStages<'_> {
             stage,
             ColorStage::DynamicOverflow | ColorStage::StaticOverflow
         );
+        if batches.is_empty() {
+            return Err(PhysicsError::InvalidHandle);
+        }
         let chunk = if serial { 1 } else { batches.len() };
         let total = if serial { 1 } else { count };
         for (offset, rows) in batches.chunks_mut(chunk).enumerate() {
@@ -117,6 +120,14 @@ pub(crate) fn solve_2d_substep_range(
     let substeps = prep.substeps;
 
     use crate::world::custom::CustomStage;
+    // A color cannot have more live constraints than dynamic endpoints.
+    // Do not start a resident session if every possible stage is inline.
+    let scheduler: &dyn TaskScheduler =
+        if scratch.awake_states.len() < config.min_parallel_color_constraints.max(COLOR_INLINE) {
+            &crate::InlineScheduler
+        } else {
+            scheduler
+        };
     run_solver_gang(scheduler, |gang| {
         for substep in range {
             if !config.enable_warm_starting {
@@ -140,8 +151,10 @@ pub(crate) fn solve_2d_substep_range(
             let count = scratch.awake_states.len();
             let grain = if count < config.min_parallel_color_constraints.max(384) {
                 count.max(1)
+            } else if count >= 2048 {
+                256
             } else {
-                if count >= 2048 { 256 } else { 64 }
+                64
             };
             gang.for_each_dense(&mut scratch.awake_states, grain, |base, states| {
                 for (st, &id) in states.iter_mut().zip(&scratch.dynamic_awake_bodies[base..]) {
@@ -341,6 +354,12 @@ pub(crate) fn finish_2d_step(
         } else {
             1
         };
+        let scheduler: &dyn TaskScheduler =
+            if contacts.len() < config.min_parallel_color_constraints.max(COLOR_INLINE) {
+                &crate::InlineScheduler
+            } else {
+                scheduler
+            };
         run_solver_gang(scheduler, |gang| {
             for pass in 0..(passes + u32::from(wave)) {
                 let pass = RestitutionPass {
