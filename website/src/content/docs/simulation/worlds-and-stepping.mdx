@@ -20,7 +20,7 @@ A tick separates ordered game input from published simulation output.
 | `enable_dynamic_ccd` | false | Dynamic-vs-dynamic continuous collision detection alongside static/kinematic CCD |
 | `simd_mode` | `Auto` | Select a supported backend |
 
-Feed `World2d::step` a scheduler explicitly, or use `step_default`. `World3d::step` runs inline. The public physics scheduler trait is `TaskScheduler`. A scheduler controls execution, while `CommandBuffer3d` gives game writes a stable order.
+Both `World2d::step` and `World3d::step` run inline on the calling thread; pass a `TaskScheduler` to `step_with_scheduler` for deterministic multi-threaded stepping. A scheduler controls execution, while `CommandBuffer2d` / `CommandBuffer3d` give game writes a stable order.
 
 ## Submit one producer
 

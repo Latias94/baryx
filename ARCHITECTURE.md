@@ -53,7 +53,13 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
 
 1. **Unified Handle & Three-Tier Body/Shape Storage (`ADR-0004`, `ADR-0011`, `ADR-0016`)**:
    - Opaque `BodyId(u32 index, u32 gen)` indexes `PagedCowVec<BodySlot, 256>` (16 B/slot = 4 KB
-     page, backed by a shared versioned directory root and pre-allocated CoW page pool).
+     heap-constructed `Arc<[T]>` page backed by a shared versioned directory root and pre-allocated
+     CoW page pool, avoiding large stack arrays even in unoptimized Debug builds).
+   - Heavy world subsystems (`State`, `Broad`, `solver::Scratch`, `SpatialLayers`, `ConstraintGraph`
+     color buckets, `MeshContactScratch3d`, `Snapshot` state, `CoreCheckpoint3d`, and vehicle frame
+     scratch) live behind heap indirection so public worlds, snapshots, checkpoints, and extension
+     controllers keep compact inline footprints (`World3d` = 920 B, `World3dSnapshot` = 56 B) and
+     execute cleanly within Windows' 1 MiB Debug main-thread stack.
    - Shapes split into three layers: Tier-0 immutable Geometry Assets (`Arc`), mutable Shape
      Instances with independent generations, and versioned Runtime Proxies (`ADR-0011`).
      `MutableCompoundShape2d` / `MutableCompoundShape3d` share `CompoundChildId` incremental editing
@@ -164,7 +170,8 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
   The 18-scene WASM Playground gates peak penetration via `telemetry_max_penetration()` and
   checks replay. Three-point sleep drift survives rollback through `SLP2` and `SLP3`.
 - **Safety and performance.** Miri covers unsafe SIMD and disjoint worker primitives in `verim`
-  and `baryx-core`. Stateful tests, binary corpora and fuzz targets exercise lifecycle and codec
-  boundaries. Counting allocators check steady-state allocation budgets. `ci/check_boundaries.py`,
-  Clippy and dependency policy protect the crate graph and ownership contracts. See
-  [the benchmark guide](bench/README.md) for stability-gated throughput comparisons.
+  and `baryx-core`. Stateful tests, binary corpora, fuzz targets, and a 256 KiB unoptimized Debug
+  thread stack-budget gate (`tests/contracts/debug_stack_budget.rs`) exercise lifecycle, codec, and
+  stack-footprint boundaries. Counting allocators check steady-state allocation budgets.
+  `ci/check_boundaries.py`, Clippy and dependency policy protect the crate graph and ownership
+  contracts. See [the benchmark guide](bench/README.md) for stability-gated throughput comparisons.

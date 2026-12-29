@@ -20,7 +20,7 @@ import Preview from '../../../../components/Preview.astro';
 | `enable_dynamic_ccd` | false | 在静态/运动学 CCD 之外开启高速动态刚体间 CCD |
 | `simd_mode` | `Auto` | 选择当前平台支持的 SIMD 后端 |
 
-调用 `World2d::step` 时需要显式传入调度器，也可以使用 `step_default`；`World3d::step` 默认以内联方式单线程运行。对外公开的物理任务调度 trait 为 `TaskScheduler`。调度器负责控制并发执行方式，而 `CommandBuffer3d` 则确保来自游戏逻辑的写入操作保持稳定、确定的顺序。
+`World2d::step` 与 `World3d::step` 均默认在调用线程以内联方式运行；如需多线程确定性步进，请向 `step_with_scheduler` 传入公开的 `TaskScheduler`。调度器负责控制并发执行方式，而 `CommandBuffer2d` / `CommandBuffer3d` 则确保来自游戏逻辑的写入操作保持稳定、确定的顺序。
 
 ## 提交单生产者命令
 

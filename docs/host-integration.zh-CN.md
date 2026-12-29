@@ -25,7 +25,8 @@
    - 按 render_origin 相对坐标读回布娃娃姿态，随后执行次级动画（头发/布料）
 ```
 
-- **查询纪元规范（Query epoch discipline）**：`world.sync_queries()?` 返回一个借用的 `QueryView3d<'_, P>`（其 `Deref` 目标为 `&World3dCore<P>`）。可在多个并行只读系统之间自由共享该不可变借用，随后在调用 `apply_batch_ordered`、`step` 或任何会修改世界的扩展方法之前将其释放。
+- **查询纪元规范与无锁 Read-During-Step**：`world.sync_queries()?` 返回一个借用的 `QueryView3d<'_, P>`（其 `Deref` 目标为 `&World3dCore<P>`）。可在多个并行只读系统之间自由共享该不可变借用，随后在调用 `apply_batch_ordered`、`step` 或任何会修改世界的扩展方法之前将其释放。若引擎需要在 `step()` 推进物理的**同一时间**由其他线程并发执行 AI/渲染射线查询，请在步进前调用 `world.capture_query_snapshot()`（或复用 `world.capture_query_snapshot_into(&mut snap)` 维持稳态零分配）捕获独立的 `ReadOnlyQuerySnapshot3d<P>`，读线程可在写线程步进期间完全无锁地查询该冻结纪元。
+- **原子批处理生命周期与隔离事件监控**：批量生成或销毁刚体波次时优先使用 `world.create_bodies_batch(&items)` 与 `world.destroy_bodies_batch(&ids)` 以获得原子语义；每步之后检查 `world.events().quarantined`（`QuarantineEvent`），及时记录或回收出现数值异常的刚体与铰接树，避免异常对象静默停摆。
 - **避免全实体遍历扫描**：遍历 `world.moved_bodies()` 而非世界中的全部刚体。休眠刚体与静态刚体不会产生任何移动记录。将完整的宿主实体标识位存入 `BodyDesc3d::user_data`，并在写回变换前校验实体存活状态。
 - **渲染插值与瞬移处理**：使用固定步长余数 `alpha` 在 `record.prev_pose` 与 `record.pose` 之间平滑插值。当 `record.teleported` 为 `true`——或刚刚完成回滚快照恢复时——直接贴合视觉变换并重置插值基准，防止物体在画面上拖影拉丝。
 
@@ -54,6 +55,7 @@
 | **形状扫掠比例与状态** | `cast_shape` 接收位移 `d = unit_dir * max_dist`，返回 `[0, 1]` 区间内的 `precise_fraction` 与 5 种 `ShapeCastStatus` 枚举之一。 | 先防卫 `max_dist == 0.0`。将 `Hit`、`InitialOverlap` 与 `ZeroMotion` 视为阻挡命中；将 `Separating` 视为未命中；对 `IterationCap` 采取保守处理。坡度对齐优先使用 `hit.surface_normal` 而非 `hit.contact_normal` 以免台阶棱角把脚向外踢偏，并在薄双面几何上检查 `hit.back_face`。 |
 | **排除多刚体自身骨架** | `QueryFilter3d<'a>` 支持 1 个 `exclude_body` 外加任意长度的借用切片 `excluded_bodies: &'a [BodyId]`（通过不会失败的 `.exclude_bodies(&ids)`）。 | 可直接将角色自身的 `body_ids()` 切片传给 `.exclude_bodies(&ids)`，不再受 4 刚体上限约束。对密集骨架仍建议将受击盒隔离到专用的 `CollisionFilter` 层级位以便 BVH 剪枝，并在密集场景（> 16 个有效命中）中通过 `cast_shape_with_scratch` 复用 `ShapeCastScratch3d` 以实现稳态零分配。 |
 | **刚体 vs `ArticulationTree`** | `cast_ray` 与 `cast_shape` 仅查询刚体；约化坐标铰接体位于独立的查询通道。 | 默认查询会自动忽略 `ArticulatedRagdoll3d` 连杆。当射线或扫掠需要同时命中铰接桥、起重机或铰接布娃娃连杆时，使用 `cast_ray_articulation` / `cast_shape_articulation` 或统一接口 `cast_ray_all_targets` / `cast_shape_all_targets`（`QueryTarget3d`）。 |
+| **`GroupFilterTable` 碰撞组编号** | `GroupFilterTable::try_new(group_count)` 从 **`ShapeDesc::user_data`**（范围 `0..group_count`）而非 `BodyDesc::user_data` 读取碰撞组编号。 | 搭配 `GroupFilterTable`（或 `CompositeContactFilter`）调用 `step_with_filter` 时，请把宿主实体 ID 留在 `BodyDesc::user_data`，将碰撞组索引写入 `ShapeDesc::user_data`。 |
 
 下面这份自包含适配器示例组合了 `256 m` 二次幂对齐的 `render_origin`、`started_inside` 投影回退、`ShapeCastStatus` 分流处理以及可复用的扫掠暂存缓冲区：
 
@@ -174,6 +176,7 @@ fn main() -> Result<(), PhysicsError> {
 
 - **干净的 `glam` 与 `serde` Feature 统一**：`baryx` 的可选 `glam` feature 仅以 `default-features = false, features = ["nostd-libm", "f64"]` 拉入 `glam`，因此启用 `baryx/glam` 不会把 `libm` 传染给渲染器侧对 `glam` 的使用。宿主既可启用 `baryx/glam` 获得 `From`/`Into` 转换，也可在边界直接拷贝字段。启用 `baryx/serde` 会向全工作区透传 `verim` 数学类型的 `#![no_std]` 零分配 `Serialize`/`Deserialize` 支持。
 - **MSRV 与 `no_std`**：`verim` 支持 Rust `1.85+`，零强制依赖且无堆分配器需求（非常适合用于共享网络同步或动画数学 crate）。完整的 `baryx` 工作区在 `#![no_std]` + `alloc` 下支持 Rust `1.88+`。
+- **Debug 栈安全（Windows 默认 1 MiB 主线程）**：CoW 分页（`PagedCowVec`）、`ConstraintGraph`、`MeshContactScratch3d`、`World3dCore`、`World2dCore`、快照、检查点以及四大扩展草稿均已堆化，内联体积极小（`World3d <= 1 KiB`、`World3dSnapshot <= 64 B`）。CI 已纳入 **256 KiB** 未优化 Debug 线程门禁（`tests/contracts/debug_stack_budget.rs`），全量 2D/3D/f64 初始化、CoW 预留、网格步进、二进制往返与全部扩展均可直接在主线程运行，无需额外开 8 MiB 初始化线程规避。
 - **将 `DeterministicFpGuard` 作用域收窄到最小**：Baryx 在内部通过 RAII 守卫管理浮点控制标志。不要在无关的渲染、音频或第三方数学代码期间一直持有 `DeterministicFpGuard`。
 - **自定义 `TaskScheduler` 不变量**：确保每个逻辑工作索引 `0..n` 恰好执行一次，在返回前 join 全部工作线程，避免可能导致线程池饥饿的嵌套阻塞派发，并按确定性键 `(tick, phase, producer)` 对每份 `CommandBuffer` 排序——绝不能依赖工作线程的完成顺序。
 
@@ -285,13 +288,13 @@ fn main() -> Result<(), PhysicsError> {
 
 ## 事务式拉取步进、深度回滚池、次级运动瞬移与实时遥测
 
-以下 5 项 v0.4 宿主集成模式可帮助大型引擎控制单帧预算、维持稳态零分配并接入实时观测：
+以下生产级宿主集成模式可帮助大型引擎控制单帧预算、维持稳态零分配并接入实时观测：
 
-- **统一 RAII 拉取模型步进（Pull-model stepping）**：无需阻塞线程调用 `step()`，可将物理计算直接编排进纤程或任务窃取（work-stealing）调度图。2D（`World2d` / `World2dF64` 返回 `WorldStep2d` / `WorldStep2dF64`）与 3D（`World3d` / `World3dF64` 返回 `WorldStep3d` / `WorldStep3dF64`）统一采用相同的作用域 RAII 步进守卫契约：`let mut step = world.begin_step(dt)?;`，通过 `step.continue_step()?` 或 `step.continue_step_batched(max_units)?` 按预算分批推进，并调用 `step.finish_step()?` 原子提交；提前 `drop(step)` 即逐比特回滚世界状态。
+- **统一 RAII 拉取模型步进与钩子**：无需阻塞线程调用 `step()`，可将物理计算直接编排进纤程或任务窃取（work-stealing）调度图。2D（`World2d` / `World2dF64` 返回 `WorldStep2d` / `WorldStep2dF64`）与 3D（`World3d` / `World3dF64` 返回 `WorldStep3d` / `WorldStep3dF64`）共享完全一致的作用域 RAII 步进契约（`begin_step`、`begin_step_with_hooks`、`begin_step_with_options`、`continue_step`、`continue_step_batched` 与 `finish_step`）；提前 `drop(step)` 即逐比特回滚世界状态。自定义用户约束（`register_user_constraint` / `user_constraint` / `user_constraint_mut` / `remove_user_constraint` / `user_constraint_count`）与可断裂关节阈值（`set_joint_break_limits` / `joint_break_limits`）在 2D/3D 之间也已完全统一命名。
 - **O(1) 轴锁刚体迁移率查询**：在 `baryx-3d` 上编写自定义约束、载具、布娃娃或刚柔耦合逻辑时，可直接调用 `world.body_mobility_world(id)` 以 O(1) 获取已计入轴锁的 `(com, inv_mass_vec3, world_inv_inertia)`（世界质心、三轴逆质量向量与世界逆惯性张量），避免重复旋转计算惯性矩阵。
 - **Reelback 深度回滚容量预留**：在场景加载期调用 `world.reserve_rollback_capacity(bodies, shapes, pairs, pages)?` 预先保留热缓冲区、宽相候选对与动态 CoW 目录池，使 16–64+ 帧的深度格斗/RTS 回滚环在稳态下保持零堆分配。
 - **二次元次级运动瞬移重置**：当头发或裙摆运行在角色局部参考系（`LocalSpaceConfig3d` + `set_reference_frame`）中时，凡遇过场切镜、传送重生或瞬移闪现，务必调用 `controller.on_teleport(new_pose)?` 剥离残留的冲刺与旋转携带速度，防止粒子拉丝爆飞。
-- **低带宽 `BARYXDLT` 增量同步、`BARYXREC`/`BARYXSTR` 录制与 `LiveInspectorServer` 实时遥测**：结合 `DeltaEncoder3d` / `DeltaDecoder3d`（`BARYXDLT` v1，休眠场景自动收敛为精确 92 字节帧头）执行高频状态复制，搭配 `BARYXREC` v1 单文件归档（`WorldRecorder3d`，支持可选 `BXLZ` 压缩、命令流与 64 字节 `RecordingStepProfile`）或 `BARYXSTR` v1 有界内存流式分段录制（`StreamingWorldRecorder3d` / `ChunkedRecordingWriter`，由 `WorldReplayer3d::from_bytes` 在默认安全 `RecordingLimits` 下统一解码），并配合非阻塞 `LiveInspectorServer::bind("127.0.0.1:9001")`（`capture_live_frame_3d` + `accept_pending()` + `broadcast_frame(&frame)`）将桌面端或服务端实时画面直接投射至浏览器回放器。
+- **低带宽 `BARYXDLT` 增量同步、`BARYXREC`/`BARYXSTR` 录制与 `LiveInspectorServer` 实时遥测**：结合 `DeltaEncoder3d` / `DeltaDecoder3d`（`BARYXDLT` v1，休眠场景自动收敛为精确 92 字节帧头）执行高频状态复制，搭配 `BARYXREC` v1 单文件归档（`WorldRecorder3d`，支持可选 `BXLZ` 压缩、命令流与 64 字节 `RecordingStepProfile`）或 `BARYXSTR` v1 有界内存流式分段录制（`StreamingWorldRecorder3d` / `ChunkedRecordingWriter`，由 `WorldReplayer3d::from_bytes` 在默认安全 `RecordingLimits` 下统一解码），并配合非阻塞 `LiveInspectorServer::bind("127.0.0.1:9001")`（`capture_live_frame_3d` + `accept_pending()` + `broadcast_frame(&frame)`，`LiveInspectorSession` 内置 4 MiB 单帧入站保护上限）将桌面端或服务端实时画面直接投射至浏览器回放器。
 
 ```rust
 use baryx::d2::World2d;
@@ -305,25 +308,31 @@ use baryx::softbody::{
 fn main() -> Result<(), PhysicsError> {
     // 1. 2D 事务式 RAII 拉取步进（提前 drop 即逐比特回滚）。
     let mut w2 = World2d::new();
-    let d2_before = w2.canonical_digest(DigestMode::ExactInternal)?;
+    let d2_before = w2.state_digest(DigestMode::ExactInternal)?;
     {
         let mut step = w2.begin_step(1.0 / 60.0)?;
         let _ = step.continue_step()?;
     }
-    assert_eq!(w2.canonical_digest(DigestMode::ExactInternal)?, d2_before);
+    assert_eq!(w2.state_digest(DigestMode::ExactInternal)?, d2_before);
     {
         let mut step = w2.begin_step(1.0 / 60.0)?;
         while step.continue_step()? {}
         step.finish_step()?;
     }
 
-    // 2. 3D RAII 拉取步进 + Reelback 深度回滚容量预留。
+    // 2. 3D RAII 拉取步进、无锁 Read-During-Step 快照与深度回滚容量预留。
     let mut w3 = World3d::new();
     w3.reserve_rollback_capacity(64, 64, 128, 128)?;
     let box_id = w3.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 2.0, 0.0)))?;
     w3.attach_shape(box_id, ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.4))?)))?;
+    let _ = w3.sync_queries()?;
+    let mut read_snap = w3.capture_query_snapshot();
+    w3.capture_query_snapshot_into(&mut read_snap);
     {
         let mut step = w3.begin_step(1.0 / 60.0)?;
+        // 写线程推进 w3 期间，read_snap 仍可完全无锁查询冻结纪元。
+        let ray = Ray3d { origin: Vec3::new(0.0, 5.0, 0.0), dir: -Vec3::Y, max_t: 10.0 };
+        assert!(read_snap.cast_ray(ray, QueryFilter3d::ALL)?.is_some());
         while step.continue_step()? {}
         step.finish_step()?;
     }

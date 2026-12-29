@@ -10,7 +10,7 @@ Save the state before input, predict forward and replay from the earliest correc
 
 ## Two tiers of state
 
-Tier 0 shares cold data such as untouched pages through copy-on-write roots. A later write can require a private copy. Tier 1 copies active state and registered extension payloads into reusable slots. `Semantic` covers observable motion. `ExactInternal` includes solver history needed to diagnose replay divergence.
+Tier 0 shares cold data such as untouched pages through copy-on-write roots. A later write can require a private copy. Tier 1 copies active state and world-owned constraint blocks into reusable slots; host-owned gameplay controllers (characters, ragdolls, soft bodies) checkpoint alongside the world via `RollbackParticipant`. `Semantic` covers observable motion. `ExactInternal` includes solver history needed to diagnose replay divergence.
 
 | Budget | Reference workload or target | Caveat |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ Tier 0 shares cold data such as untouched pages through copy-on-write roots. A l
 
 ## Replay a prediction
 
-1. Register extensions before capture. Size pools with `reserve_rollback_capacity` and warm each snapshot slot under representative contact load. Inspect `estimated_tier1_bytes`.
+1. Register world-owned constraints (such as vehicles) before capture, and checkpoint host-owned `RollbackParticipant` controllers alongside each world snapshot. Size pools with `reserve_rollback_capacity` and warm each snapshot slot under representative contact load. Inspect `estimated_tier1_bytes`.
 2. In a GGPO-style loop, store tick N before applying N's inputs. Tag each ring slot with the full tick to detect overwrite.
 3. Restore, reapply commands in the same order and run to the present. Identical inputs should reproduce the digest. Changed inputs need a corrected reference trajectory.
 
@@ -47,13 +47,13 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-For 2D use `World2dSnapshot`, `try_restore_snapshot` and `canonical_digest`. Rewind host-side inputs, controller state and event deduplication too. Suppress duplicate presentation effects during resimulation.
+For 2D use the symmetric `World2dSnapshot`, `restore_snapshot`, and `state_digest` APIs. Rewind host-side inputs, `RollbackParticipant` controllers, and event deduplication too. Suppress duplicate presentation effects during resimulation.
 
 ## CoW recycling, deep ring budgets, reconciliation, and binary sync
 
 - **Deep rollback directory budgets**: `reserve_rollback_capacity` scales the CoW directory-root pool dynamically from the requested page capacity (reserving pages via `CowPagePool::try_reserve_pages_only` and directory roots via `try_reserve_directories`), eliminating directory-root exhaustion and fallback heap allocations on deep multi-page GGPO rollback rings.
 - **Recycle evicted snapshots**: pass `|old| world.recycle_snapshot(old)` to `RollbackRing::capture_slot_for_step_with` and `truncate_after_with` so exclusive CoW pages and sleeping slabs return immediately without heap churn.
 - **Soft client reconciliation**: use `world.reconcile_body_state(id, pose, v, w, ReconcilePolicy::default())` and `snapshot.body_change_flags(&world, id)` to apply small authoritative corrections without clearing contact warm-starts.
-- **Late-join, delta sync & save/load**: serialize complete world and extension state with `encode_binary_state` / `decode_binary_state` (`BARYXWLD` v1), stream compact body deltas via `BARYXDLT`, and capture offline/live diagnostics with `BARYXREC`.
+- **Late-join, delta sync & save/load**: serialize complete world and world-owned constraint state with `encode_binary_state` / `decode_binary_state` (`BARYXWLD` v1), checkpoint host-owned `RollbackParticipant` payloads alongside it, stream compact body deltas via `BARYXDLT`, and capture offline/live diagnostics with `BARYXREC`.
 
 Read [Binary persistence & netcode](/baryx/determinism/binary-persistence-and-netcode/) for full details, or try [a live rewind](/baryx/showcase/playground/).

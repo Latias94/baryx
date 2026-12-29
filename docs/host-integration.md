@@ -25,7 +25,8 @@ Keep all physics mutations inside one deterministic fixed-timestep phase (`dt = 
    - Read ragdoll poses relative to render_origin, then run secondary animation (hair/cloth)
 ```
 
-- **Query epoch discipline**: `world.sync_queries()?` returns a borrowed `QueryView3d<'_, P>` (which `Deref`s to `&World3dCore<P>`). Share that immutable borrow freely across parallel read-only systems, then drop it before calling `apply_batch_ordered`, `step`, or any mutating extension call.
+- **Query epoch discipline & lock-free Read-During-Step**: `world.sync_queries()?` returns a borrowed `QueryView3d<'_, P>` (which `Deref`s to `&World3dCore<P>`). Share that immutable borrow freely across parallel read-only systems, then drop it before calling `apply_batch_ordered`, `step`, or any mutating extension call. If your engine runs AI/rendering queries concurrently *while* `step()` executes on another thread, capture a detached `ReadOnlyQuerySnapshot3d<P>` via `world.capture_query_snapshot()` (or reuse one in-place via `world.capture_query_snapshot_into(&mut snap)` for zero steady-state allocations) before stepping; readers traverse that frozen epoch lock-free even while the live world mutates.
+- **Atomic batch lifecycle & quarantine telemetry**: Prefer `world.create_bodies_batch(&items)` and `world.destroy_bodies_batch(&ids)` for spawning or clearing waves atomically. Inspect `world.events().quarantined` (`QuarantineEvent`) after each step so numerically invalid bodies or articulation trees are logged or despawned cleanly instead of silently parking.
 - **No per-entity full scans**: iterate `world.moved_bodies()` rather than every body in the world. Sleeping and static bodies emit zero move records. Store full host entity bits in `BodyDesc3d::user_data` and validate entity liveness before writing transforms back.
 - **Interpolation & teleports**: render smoothly between `record.prev_pose` and `record.pose` using the fixed-timestep remainder alpha. When `record.teleported` is true—or immediately after a rollback restore—snap the visual transform and reset the interpolation baseline so objects never smear across the screen.
 
@@ -54,6 +55,7 @@ Four subtle query behaviors routinely trip up host adapters if left unhandled:
 | **Shape sweep fraction & status** | `cast_shape` takes displacement `d = unit_dir * max_dist` and returns `precise_fraction` in `[0, 1]` with one of 5 `ShapeCastStatus` variants. | Guard `max_dist == 0.0`. Treat `Hit`, `InitialOverlap`, and `ZeroMotion` as blocking hits; treat `Separating` as a miss; handle `IterationCap` conservatively. Prefer `hit.surface_normal` over `hit.contact_normal` for slope alignment so stair lips do not kick feet sideways, and check `hit.back_face` on thin double-sided geometry. |
 | **Excluding multi-body self rigs** | `QueryFilter3d<'a>` supports 1 `exclude_body` plus an arbitrarily long borrowed `excluded_bodies: &'a [BodyId]` slice via infallible `.exclude_bodies(&ids)`. | Pass the character's own `body_ids()` slice directly to `.exclude_bodies(&ids)` without hitting a 4-body cap. For dense rigs, also isolate hitboxes on a dedicated `CollisionFilter` layer bit for BVH pruning, and reuse `ShapeCastScratch3d` via `cast_shape_with_scratch` in dense scenes (> 16 accepted hits) for steady-state zero allocations. |
 | **Rigid bodies vs `ArticulationTree`** | `cast_ray` and `cast_shape` query rigid bodies only; reduced-coordinate articulations live on a separate query channel. | Default queries automatically ignore `ArticulatedRagdoll3d` links. When rays or sweeps must hit articulated bridges, cranes, or ragdoll links too, use `cast_ray_articulation` / `cast_shape_articulation` or the unified `cast_ray_all_targets` / `cast_shape_all_targets` APIs (`QueryTarget3d`). |
+| **`GroupFilterTable` group IDs** | `GroupFilterTable::try_new(group_count)` reads collision group indices from **`ShapeDesc::user_data`** (in `0..group_count`), not `BodyDesc::user_data`. | Keep host entity handles in `BodyDesc::user_data` and write group IDs into `ShapeDesc::user_data` when pairing `GroupFilterTable` (or `CompositeContactFilter`) with `step_with_filter`. |
 
 The following self-contained adapter combines a `256 m` power-of-two `render_origin`, `started_inside` projection fallback, `ShapeCastStatus` triage, and reusable sweep scratch storage:
 
@@ -174,6 +176,7 @@ Keep gameplay physics and visual animation responsibilities cleanly separated:
 
 - **Clean `glam` & `serde` feature unification**: `baryx`'s optional `glam` feature pulls `glam` with `default-features = false, features = ["nostd-libm", "f64"]`, so enabling `baryx/glam` will not force `libm` across your renderer's `glam` usage. Hosts can either enable `baryx/glam` for `From`/`Into` conversions or copy fields directly at the boundary. Enabling `baryx/serde` forwards `#![no_std]` zero-allocation `Serialize`/`Deserialize` on `verim` math types across the workspace.
 - **MSRV & `no_std`**: `verim` supports Rust `1.85+` with zero mandatory dependencies and no allocator (suitable for shared netcode or animation math crates). The full `baryx` workspace supports Rust `1.88+` under `#![no_std]` + `alloc`.
+- **Debug stack safety (Windows 1 MiB main thread)**: CoW page storage (`PagedCowVec`), `ConstraintGraph`, `MeshContactScratch3d`, `World3dCore`, `World2dCore`, snapshots, checkpoints, and extension scratch buffers are heap-backed so inline footprints remain tiny (`World3d <= 1 KiB`, `World3dSnapshot <= 64 B`). CI verifies full 2D/3D/f64 initialization, CoW reservation, mesh stepping, binary round-trips, and all four extensions inside a **256 KiB** unoptimized Debug thread—no dedicated 8 MiB host init thread is required.
 - **Scope `DeterministicFpGuard` narrowly**: Baryx manages floating-point control flags internally with RAII guards. Do not hold `DeterministicFpGuard` open across unrelated rendering, audio, or third-party math code.
 - **Custom `TaskScheduler` invariants**: execute every logical worker index `0..n` exactly once, join all workers before returning, avoid nested blocking dispatches that starve the pool, and key every `CommandBuffer` by deterministic `(tick, phase, producer)`—never by worker completion order.
 
@@ -285,13 +288,13 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Pull-Model Stepping, Deep Rollback Pools, Secondary Motion & Live Telemetry
 
-Five v0.4 integration patterns keep complex hosts frame-budgeted, allocation-free, and observable:
+Production host integration patterns that keep complex engines frame-budgeted, allocation-free, and observable:
 
-- **Unified RAII pull-model stepping**: Integrate Baryx directly into fiber or work-stealing job graphs without blocking a thread on `step()`. Both 2D (`World2d` / `World2dF64` returning `WorldStep2d` / `WorldStep2dF64`) and 3D (`World3d` / `World3dF64` returning `WorldStep3d` / `WorldStep3dF64`) share the same RAII step guard contract: `let mut step = world.begin_step(dt)?;`, drive bounded work via `step.continue_step()?` or `step.continue_step_batched(max_units)?`, and commit atomically with `step.finish_step()?`. Dropping `step` early rolls back world state bit-for-bit.
+- **Unified RAII pull-model stepping & hooks**: Integrate Baryx directly into fiber or work-stealing job graphs without blocking a thread on `step()`. Both 2D (`World2d` / `World2dF64` returning `WorldStep2d` / `WorldStep2dF64`) and 3D (`World3d` / `World3dF64` returning `WorldStep3d` / `WorldStep3dF64`) share the exact same RAII step guard contract (`begin_step`, `begin_step_with_hooks`, `begin_step_with_options`, `continue_step`, `continue_step_batched`, and `finish_step`). Dropping `step` early rolls back world state bit-for-bit. Custom user constraints (`register_user_constraint` / `user_constraint` / `user_constraint_mut` / `remove_user_constraint` / `user_constraint_count`) and breakable joint limits (`set_joint_break_limits` / `joint_break_limits`) also share identical names across 2D and 3D.
 - **O(1) axis-locked body mobility queries**: When implementing custom constraints, vehicles, ragdolls, or soft-body coupling on top of `baryx-3d`, call `world.body_mobility_world(id)` to fetch the body's precomputed world center of mass, axis-locked inverse-mass vector, and world inverse inertia tensor `(com, inv_mass_vec3, world_inv_inertia)` in O(1) without recomputing orientation transforms.
 - **Reelback deep rollback capacity**: Preallocate hot buffers, broadphase pairs, and the dynamic CoW directory pool up front with `world.reserve_rollback_capacity(bodies, shapes, pairs, pages)?` so deep fighting-game or RTS rollback rings (`16..=64+` frames) capture and restore with zero steady-state heap allocations.
 - **Anime secondary motion teleports**: When running hair or pleated cloth in a moving character frame (`LocalSpaceConfig3d` + `set_reference_frame`), always call `controller.on_teleport(new_pose)?` on cutscene cuts, respawn warps, or dash blinks so carried sprint/spin velocities are stripped cleanly with zero particle stretch.
-- **Low-bandwidth `BARYXDLT` delta sync, `BARYXREC`/`BARYXSTR` recording & `LiveInspectorServer`**: Pair `DeltaEncoder3d` / `DeltaDecoder3d` (`BARYXDLT` v1, collapsing sleeping scenes to exact 92-byte packets) for high-frequency network replication with `BARYXREC` v1 archives (`WorldRecorder3d` with optional `BXLZ` compression, command streams, and 64-byte `RecordingStepProfile`) or `BARYXSTR` v1 bounded-RAM chunked streams (`StreamingWorldRecorder3d` / `ChunkedRecordingWriter`, decoded via `WorldReplayer3d::from_bytes` under safe-default `RecordingLimits`) and non-blocking `LiveInspectorServer::bind("127.0.0.1:9001")` (`capture_live_frame_3d` + `accept_pending()` + `broadcast_frame(&frame)`) to inspect live desktop/server physics straight from the browser Replayer.
+- **Low-bandwidth `BARYXDLT` delta sync, `BARYXREC`/`BARYXSTR` recording & `LiveInspectorServer`**: Pair `DeltaEncoder3d` / `DeltaDecoder3d` (`BARYXDLT` v1, collapsing sleeping scenes to exact 92-byte packets) for high-frequency network replication with `BARYXREC` v1 archives (`WorldRecorder3d` with optional `BXLZ` compression, command streams, and 64-byte `RecordingStepProfile`) or `BARYXSTR` v1 bounded-RAM chunked streams (`StreamingWorldRecorder3d` / `ChunkedRecordingWriter`, decoded via `WorldReplayer3d::from_bytes` under safe-default `RecordingLimits`) and non-blocking `LiveInspectorServer::bind("127.0.0.1:9001")` (`capture_live_frame_3d` + `accept_pending()` + `broadcast_frame(&frame)`, with a built-in 4 MiB incoming frame guard on `LiveInspectorSession`) to inspect live desktop/server physics straight from the browser Replayer.
 
 ```rust
 use baryx::d2::World2d;
@@ -305,25 +308,31 @@ use baryx::softbody::{
 fn main() -> Result<(), PhysicsError> {
     // 1. 2D transactional RAII pull-stepping (early drop rolls back bit-for-bit).
     let mut w2 = World2d::new();
-    let d2_before = w2.canonical_digest(DigestMode::ExactInternal)?;
+    let d2_before = w2.state_digest(DigestMode::ExactInternal)?;
     {
         let mut step = w2.begin_step(1.0 / 60.0)?;
         let _ = step.continue_step()?;
     }
-    assert_eq!(w2.canonical_digest(DigestMode::ExactInternal)?, d2_before);
+    assert_eq!(w2.state_digest(DigestMode::ExactInternal)?, d2_before);
     {
         let mut step = w2.begin_step(1.0 / 60.0)?;
         while step.continue_step()? {}
         step.finish_step()?;
     }
 
-    // 2. 3D RAII pull-stepping + Reelback deep rollback capacity reservation.
+    // 2. 3D RAII pull-stepping, Read-During-Step snapshot & deep rollback capacity reservation.
     let mut w3 = World3d::new();
     w3.reserve_rollback_capacity(64, 64, 128, 128)?;
     let box_id = w3.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 2.0, 0.0)))?;
     w3.attach_shape(box_id, ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.4))?)))?;
+    let _ = w3.sync_queries()?;
+    let mut read_snap = w3.capture_query_snapshot();
+    w3.capture_query_snapshot_into(&mut read_snap);
     {
         let mut step = w3.begin_step(1.0 / 60.0)?;
+        // `read_snap` stays valid and lock-free while the writer steps `w3`.
+        let ray = Ray3d { origin: Vec3::new(0.0, 5.0, 0.0), dir: -Vec3::Y, max_t: 10.0 };
+        assert!(read_snap.cast_ray(ray, QueryFilter3d::ALL)?.is_some());
         while step.continue_step()? {}
         step.finish_step()?;
     }

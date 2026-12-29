@@ -7,10 +7,10 @@ description: "以规范的 BARYXWLD v1 帧格式序列化完整模拟状态，�
 
 ## 规范的 `BARYXWLD` v1 持久化
 
-2D 与 3D 物理世界（`World2d`、`World2dF64`、`World3d`、`World3dF64`）均可将完整的权威状态——包括刚体、碰撞形状、关节、休眠孤岛、接触热启动冲量、带代际版本号的 ID 池以及已注册扩展——序列化为单一确定性的 `BARYXWLD` v1 数据帧：
+2D 与 3D 物理世界（`World2d`、`World2dF64`、`World3d`、`World3dF64`）均可将完整的权威状态——包括刚体、碰撞形状、关节、休眠孤岛、接触热启动冲量、带代际版本号的 ID 池以及世界持有的用户约束（如经 `VehicleCodec3d` 持久化的载具）——序列化为单一确定性的 `BARYXWLD` v1 数据帧（宿主持有的 `RollbackParticipant` 控制器如角色、布娃娃与柔体由宿主按自身帧协议并列序列化）：
 
-- `world.encode_binary_state(&mut bytes)` 写出以魔数 `b"BARYXWLD"` 开头的扁平规范小端序二进制帧（含扁平 70 字节 `SolverConfig` 与扁平形状/扩展布局）。
-- `world.decode_binary_state(&bytes)`（以及 `CookedMeshBlob::load_bytes`、`CookedCompoundBlob::decode_bytes` 与 `WorldReplayer::from_bytes`）默认自动强制执行安全上限 `BinaryLimits::default()`（`32 MiB` 总字节、`65,536` 刚体/关节、`131,072` 形状、`1,048,576` 顶点/三角形、`64` 节区、`64` 扩展，通过 `BinaryBudget` 累计扣减）并以事务语义恢复目标世界；若载荷损坏或超出限额，解码器会返回 `PhysicsError::BinaryLimitExceeded { kind, limit, requested }` 并保持目标世界不被破坏。加载受信任的大型归档时，可改用 `decode_binary_state_with_limits(&bytes, limits)` 指定上限或使用 `decode_binary_state_unchecked(&bytes)` 关闭资源限额。
+- `world.encode_binary_state(&mut bytes)` 写出以魔数 `b"BARYXWLD"` 开头的扁平规范小端序二进制帧（含扁平 70 字节 `SolverConfig` 与扁平形状/约束布局）。
+- `world.decode_binary_state(&bytes)`（以及 `CookedMeshBlob::load_bytes`、`CookedCompoundBlob::decode_bytes` 与 `WorldReplayer::from_bytes`）默认自动强制执行安全上限 `BinaryLimits::default()`（`32 MiB` 总字节、`65,536` 刚体/关节、`131,072` 形状、`1,048,576` 顶点/三角形、`64` 节区，通过 `BinaryBudget` 累计扣减）并以事务语义恢复目标世界；若载荷损坏或超出限额，解码器会返回 `PhysicsError::BinaryLimitExceeded { kind, limit, requested }` 并保持目标世界不被破坏。加载受信任的大型归档时，可改用 `decode_binary_state_with_limits(&bytes, limits)` 指定上限或使用 `decode_binary_state_unchecked(&bytes)` 关闭资源限额。
 - 将该数据帧解码至全新的对等节点世界后，不仅可得到 0-bit 一致的 `state_digest(DigestMode::ExactInternal)`，后续步进也保持逐比特精确同步。
 
 ## 非破坏性客户端纠偏
