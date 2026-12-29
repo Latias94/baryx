@@ -41,12 +41,19 @@ pub(in crate::world) struct StaticQueryCache3d {
     epoch: Option<u64>,
     leaves: Vec<Option<StaticQueryLeaf3d>>,
 }
+impl StaticQueryCache3d {
+    pub(in crate::world) fn invalidate(&mut self) {
+        self.epoch = None;
+    }
+
+    pub(in crate::world) fn reserve(&mut self, slots: usize) -> Res {
+        rollback::reserve(&mut self.leaves, slots)
+    }
+}
 impl<P: WorldPos3> World3dCore<P> {
-    // No rollback state or publication reader owns this directory. A restore
-    // republishes the trees and advances the epoch before queries can use it.
     pub(in crate::world) fn publish_static_query(&mut self, next: u64) {
         if self.dirty {
-            self.static_query.epoch = None;
+            self.static_query.invalidate();
             return;
         }
         if self.static_query.epoch == Some(self.epoch) {
@@ -434,4 +441,60 @@ fn static_overlap_rebinds_edits_reuse_and_restore() {
     w.set_shape_filter(id, CollisionFilter::NONE).unwrap();
     w.sync_queries().unwrap();
     check(&w, &[]);
+}
+
+#[test]
+fn aborted_static_publication_cannot_alias_the_next_edit() {
+    let mut w = World3d::new();
+    let rect = |r| Shape3d::Box(Box3d::try_new(Vec3::splat(r)).unwrap());
+    let b = w.create_body(BodyDesc3d::static_at(Vec3::X * 1.5)).unwrap();
+    let id = w.attach_shape(b, ShapeDesc3d::new(rect(1.))).unwrap();
+    let other = w.create_body(BodyDesc3d::dynamic_at(Vec3::X * 8.)).unwrap();
+    w.attach_shape(other, ShapeDesc3d::new(rect(0.5))).unwrap();
+    for sync in [false, true] {
+        let epoch = w.sync_queries().unwrap().epoch;
+        let abort = |w: &mut World3d| -> Res {
+            w.replace_shape(id, rect(0.25))?;
+            assert_eq!(w.sync_queries()?.epoch, epoch + 1);
+            Err(PhysicsError::InvalidParameter)
+        };
+        let result = if sync {
+            w.try_sync_transaction(abort)
+        } else {
+            w.try_core_transaction(&mut Default::default(), abort)
+        };
+        assert_eq!(result, Err(PhysicsError::InvalidParameter));
+        assert_eq!(w.static_query.epoch, None);
+        // An unrelated edit reuses the aborted epoch without touching static proxies.
+        w.sync_body_transform(
+            other,
+            Vec3::X * if sync { 10. } else { 9. },
+            Quat::IDENTITY,
+            false,
+        )
+        .unwrap();
+        assert_eq!(w.sync_queries().unwrap().epoch, epoch + 1);
+        let snapshot = w.capture_query_snapshot();
+        let mut live = Vec::new();
+        let mut captured = Vec::new();
+        w.overlap_shape(
+            &rect(0.75),
+            Transform3::IDENTITY,
+            QueryFilter3d::ALL,
+            &mut live,
+        )
+        .unwrap();
+        snapshot
+            .overlap_shape(
+                &rect(0.75),
+                Transform3::IDENTITY,
+                QueryFilter3d::ALL,
+                &mut captured,
+            )
+            .unwrap();
+        assert_eq!(captured, [id]);
+        assert_eq!(live, captured);
+    }
+    w.begin_step(1. / 60.).unwrap().abort_step().unwrap();
+    assert_eq!(w.static_query.epoch, None);
 }

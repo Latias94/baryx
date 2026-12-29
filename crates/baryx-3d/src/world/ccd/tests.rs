@@ -193,3 +193,52 @@ fn planar_budget_checks_the_whole_arc_and_keeps_exposed_edges() {
     assert!(!check(0., 0., 0.006));
     assert!(!check(1.9, 0.01, 0.));
 }
+
+#[test]
+fn linear_reversal_crosses_static_sensor_and_hits_thin_wall() {
+    for sensor in [true, false] {
+        let mut w = World3d::try_with_config(
+            -Vec3::X * 1024.,
+            SolverConfig {
+                substeps: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wall = w
+            .create_body(BodyDesc3d::static_at(Vec3::X * 0.0625))
+            .unwrap();
+        let mut desc = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.005, 1., 1.)).unwrap(),
+        ));
+        desc.is_sensor = sensor;
+        let target = w.attach_shape(wall, desc).unwrap();
+        let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(
+            body,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.015).unwrap())),
+        )
+        .unwrap();
+        if sensor {
+            w.set_body_locked_axes(body, LockedAxes3d::ROTATION_LOCKED)
+                .unwrap();
+        }
+        w.set_body_velocity(body, Vec3::X * 24., Vec3::ZERO)
+            .unwrap();
+        w.step(1. / 32.).unwrap();
+        assert!(w.events().quarantined.is_empty());
+        if sensor {
+            assert!(
+                w.events()
+                    .sensors
+                    .iter()
+                    .any(|e| e.sensor_shape == target && e.visitor_body == body)
+            );
+        } else {
+            // The final velocity already separates, so there is no impact
+            // impulse. The solid cutoff must still match the outbound TOI.
+            let toi = (0.0625 - 0.005 - 0.015) / (0.125 * 2.);
+            assert!((w.broad.ccd.solid_time[0] - toi).abs() < 1e-4);
+        }
+    }
+}

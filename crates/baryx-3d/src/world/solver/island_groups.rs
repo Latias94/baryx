@@ -174,6 +174,8 @@ pub(super) struct PartitionedIslandPlan<const W: usize> {
 }
 #[derive(Default)]
 pub(super) struct IslandGroup<const W: usize> {
+    #[cfg(test)]
+    pub(super) fused: bool,
     pub(super) global: Vec<usize>,
     pub(super) modified: bool,
     pub(super) states: Vec<BodyState3d>,
@@ -452,6 +454,10 @@ where
                     }
                 }
             };
+        }
+        #[cfg(test)]
+        {
+            self.fused = false;
         }
         self.modified = broad.modified_contacts;
         prepare!(contacts);

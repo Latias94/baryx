@@ -910,3 +910,68 @@ fn shrinking_local_lanes_are_inert_beside_global_bodies() {
         assert_eq!(expected, run(mode, &ResidentThreadPool::new(8), true));
     }
 }
+
+#[test]
+fn mesh_drop_steady_contacts_use_independent_static_batches() {
+    // One period of the benchmark terrain in debug, the full 4k drop in release.
+    let (nx, nz) = if cfg!(debug_assertions) {
+        (16, 4)
+    } else {
+        (128, 128)
+    };
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for z in 0..=nz {
+        for x in 0..=nx {
+            let height = ((x % 16) as i32 - 8).unsigned_abs().max(2) as f32 / 16.;
+            vertices.push(Vec3::new(x as f32, height, z as f32));
+            if x < nx && z < nz {
+                let a = z * (nx + 1) + x;
+                let b = a + nx + 1;
+                faces.extend(if (x + z) % 2 == 0 {
+                    [[a, b, a + 1], [a + 1, b, b + 1]]
+                } else {
+                    [[a, b, b + 1], [a, b + 1, a + 1]]
+                });
+            }
+        }
+    }
+    let mut w = World3d::try_with_config(
+        -Vec3::Y * 9.81,
+        SolverConfig {
+            enable_sleeping: false,
+            simd_mode: SimdMode::Wide4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mesh = TriMesh3d::try_new(vertices, faces).unwrap();
+    let mut ground = ShapeDesc3d::new(Shape3d::TriMesh(Arc::new(mesh)));
+    ground.friction = 0.6;
+    w.attach_shape(floor, ground).unwrap();
+    for z in (1..nz).step_by(2) {
+        for x in (1..nx).step_by(2) {
+            let p = Vec3::new(x as f32, 3., z as f32);
+            let id = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+            let mut shape = ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap(),
+            ));
+            shape.friction = 0.6;
+            shape.filter = CollisionFilter::new(2, 1);
+            w.attach_shape(id, shape).unwrap();
+        }
+    }
+    for tick in 0..180 {
+        w.step(1. / 60.).unwrap();
+        if tick >= 168 {
+            let plan = &w.solver.w4.islands;
+            assert_eq!(plan.count, (nx as usize * nz as usize / 4).div_ceil(128));
+            assert!(w.solver.tracks.samples.is_empty());
+            assert!(
+                plan.groups[..plan.count].iter().all(|g| g.fused),
+                "tick {tick}"
+            );
+        }
+    }
+}

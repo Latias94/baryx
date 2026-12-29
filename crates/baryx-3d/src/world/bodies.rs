@@ -492,6 +492,9 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     pub(super) fn retire_body_unchecked(&mut self, id: BodyId, slot: BodySlot) -> Res {
         self.retire_contacts(id, None);
+        if slot.set_index == SET_STATIC {
+            self.static_query.invalidate();
+        }
         // No intermediate compound mass needs to be invertible during teardown.
         let mut cursor = self.s.sim(slot).head;
         while let Some(sh) = cursor {

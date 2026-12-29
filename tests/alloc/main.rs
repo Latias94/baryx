@@ -28,3 +28,24 @@ mod orthogonal_torture;
 mod parity_2d_v04;
 #[cfg(feature = "softbody")]
 mod softbody_tearing;
+
+#[cfg(all(feature = "std", feature = "3d"))]
+#[test]
+fn reserved_static_query_accepts_newly_eligible_leaf_without_allocating() {
+    use baryx::d3::*;
+    let _guard = MEASURE.lock().unwrap();
+    let mut w = World3d::new();
+    let b = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut desc = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::ONE).unwrap()));
+    desc.local_transform.p = Vec3::X;
+    let id = w.attach_shape(b, desc).unwrap();
+    w.reserve_rollback_capacity(8, 8, 8, 8).unwrap();
+    for _ in 0..4 {
+        w.step(1. / 60.).unwrap();
+    }
+    w.set_shape_local_transform(id, Transform3::IDENTITY)
+        .unwrap();
+    let before = COUNTER.counts();
+    w.step(1. / 60.).unwrap();
+    assert_eq!(COUNTER.counts(), before);
+}

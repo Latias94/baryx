@@ -613,7 +613,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             _ => primitive,
                         };
                         if let Some((h, cache)) = effects.and_then(|e| e.hooks.as_mut()) {
-                            let patch = sweep_patch(frame.shape(dc), primitive);
+                            let patch = if matches!(frame.shape(dc).baked(), Shape3d::TriMesh(_)) {
+                                cache.mesh_sweep_patch(&material)
+                            } else {
+                                None
+                            }
+                            .unwrap_or_else(|| sweep_patch(frame.shape(dc), primitive));
                             material = match cache.apply(
                                 *h,
                                 material,

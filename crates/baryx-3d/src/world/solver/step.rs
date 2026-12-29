@@ -1,9 +1,8 @@
 use super::*;
 
 // A centered rod can sweep a large distance even with a stationary COM.
-// Use the integrated angular budget, never the endpoint quaternion (a whole
-// turn has indistinguishable endpoints). Both preparation paths use this test.
-fn sample_rotation(sh: &ShapeSlot3d, center: Vec3, angle: f32, cfg: SolverConfig) -> bool {
+// Use the integrated angular budget, never the endpoint quaternion.
+fn sample_rotation(sh: &ShapeSlot3d, center: Vec3, angle: f32, threshold: f32) -> bool {
     let d = sh.data();
     if sh.next.is_some() || d.local_transform.p != center {
         return true;
@@ -14,8 +13,7 @@ fn sample_rotation(sh: &ShapeSlot3d, center: Vec3, angle: f32, cfg: SolverConfig
     if let Shape3d::Box(cube) = d.shape.baked() {
         let h = cube.half_extents;
         let radius = max_f32(h.x, max_f32(h.y, h.z));
-        return radius > 2. * min_f32(h.x, min_f32(h.y, h.z))
-            && angle * radius >= ccd::sweep_threshold(&d.shape, cfg);
+        return radius > 2. * min_f32(h.x, min_f32(h.y, h.z)) && angle * radius >= threshold;
     }
     false
 }
@@ -350,17 +348,28 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 (v.lin_vel, v.ang_vel) = target_velocity(b, p, q, dt);
             }
-            if steps > 1 && bits & 56 != 56 {
-                let angle = (v.ang_vel.length() + angular.length() * dt) * dt;
-                if angle >= ::core::f32::consts::FRAC_PI_2
+            if steps > 1 {
+                let angle = if bits & 56 != 56 {
+                    (v.ang_vel.length() + angular.length() * dt) * dt
+                } else {
+                    0.
+                };
+                budget_out.sample = angle >= ::core::f32::consts::FRAC_PI_2
                     || b.head.is_some_and(|id| {
                         let sh = shapes.get(id.index as usize).expect("live proxy");
-                        sample_rotation(sh, b.center, angle, cfg)
-                    })
-                {
-                    budget_out.sample = true;
-                    *sample = true;
-                }
+                        let threshold = ccd::sweep_threshold(&sh.data().shape, cfg);
+                        if bits & 56 != 56 && sample_rotation(sh, b.center, angle, threshold) {
+                            return true;
+                        }
+                        // Each component bounds the speed throughout free integration.
+                        // Its vector length bounds travel even if acceleration reverses
+                        // the body, and includes the initial speed before solver impulses.
+                        let travel = (v.lin_vel.abs() + budget_out.linear.abs() * dt) * dt;
+                        !kinematic
+                            && (sh.next.is_some()
+                                || travel.length_squared() >= threshold * threshold)
+                    });
+                *sample |= budget_out.sample;
             }
         };
         if awake_len >= cfg.min_parallel_color_constraints.max(256) && scheduler.worker_count() > 1

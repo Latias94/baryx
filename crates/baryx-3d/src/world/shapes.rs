@@ -66,6 +66,9 @@ impl<P: WorldPos3> World3dCore<P> {
         } else {
             ProxyOwner::from_set(slot.set_index)
         };
+        if old_owner == ProxyOwner::Static || owner == ProxyOwner::Static {
+            self.static_query.invalidate();
+        }
         if owner != old_owner || owner.cold() {
             self.shape_mut(id)?;
         }

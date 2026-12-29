@@ -207,6 +207,7 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut a.states, bodies)?;
         reserve(&mut a.body_indices, bodies)?;
         reserve(&mut self.proxies_by_shape, shapes)?;
+        self.static_query.reserve(shapes.max(self.s.shapes.len()))?;
         let b = &mut self.broad;
         self.layers.awake.reserve(shapes)?;
         self.layers.sleeping.reserve(shapes)?;
@@ -467,6 +468,8 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     pub(super) fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<CowPools>) -> Res {
         let snap_s = snap.state();
+        // Transactions can reuse the aborted publication's epoch on the next edit.
+        self.static_query.invalidate();
         // Packed lane indices belong to the old dense directory, even on a
         // journal rollback that restores the same tick and handle generations.
         self.broad.link_order = Default::default();

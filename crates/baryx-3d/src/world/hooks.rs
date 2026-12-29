@@ -977,6 +977,22 @@ impl HookCache {
                 edit.from_manifold && edit.solves() && edit.disabled_points == 0
             })
     }
+    // A retained substep can revisit a triangle already solved in a discrete
+    // patch. Reuse only that triangle's decision, never a neighboring material
+    // or a different primitive from the same mesh.
+    pub(super) fn mesh_sweep_patch(&self, witness: &SolverContact3d) -> Option<usize> {
+        let start = self
+            .edits
+            .partition_point(|entry| entry.0.0 < witness.shapes);
+        self.edits[start..]
+            .iter()
+            .take_while(|((pair, _), edit)| *pair == witness.shapes && edit.from_manifold)
+            .find_map(|((_, patch), edit)| {
+                (edit.subshape_materials == witness.subshape_materials
+                    && edit.subshapes[..edit.point_count as usize].contains(&witness.subshapes[0]))
+                .then_some(*patch)
+            })
+    }
     pub(super) fn solved_edit(
         &self,
         shapes: [ShapeId; 2],
@@ -1276,6 +1292,13 @@ fn cached_mask_and_subshapes_are_patch_local() {
     cache.clear();
     assert!(!cache.apply(&Disable, c, 0, 0).unwrap().solves());
     assert!(cache.apply(&Disable, sweep, 0, 0).unwrap().solves());
+    assert_eq!(cache.mesh_sweep_patch(&sweep), Some(0));
+    let mut other = sweep;
+    other.subshapes[0] = [0, 1];
+    assert_eq!(cache.mesh_sweep_patch(&other), None);
+    other.subshapes[0] = [0, 0];
+    other.subshape_materials = [0, 2];
+    assert_eq!(cache.mesh_sweep_patch(&other), None);
 }
 #[test]
 fn terrain_floor_follows_edits() {

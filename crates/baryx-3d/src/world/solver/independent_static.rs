@@ -62,6 +62,10 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
             return;
         }
         let Self { group: g, cfg } = self;
+        #[cfg(test)]
+        {
+            g.fused = true;
+        }
         for batch in &mut g.contacts.items[..g.contacts.len] {
             let mut lanes = [BodyState3d::default(); W];
             let mut indices = [0usize; W];
