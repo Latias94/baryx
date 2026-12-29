@@ -341,6 +341,12 @@ const BIG_TICK = (1n << 54n) + 7n;
   const negZeroOrigin = buildBinaryFrame({ dim: 3, origin: [-0.0, 0, 0], bodies: [] });
   assert.equal(live.ingestBinary(negZeroOrigin).ok, false, '-0.0 origin must be rejected');
 
+  // Oversized binary message (> 4 MiB) must be rejected before copying into WASM.
+  const oversized = new Uint8Array(4 * 1024 * 1024 + 1);
+  const oversizedRes = live.ingestBinary(oversized);
+  assert.equal(oversizedRes.ok, false, 'oversized binary frame must be rejected');
+  assert.match(oversizedRes.error, /exceeds maximum allowed wire size/i);
+
   assert.equal(live.ingestBinary(buildBinaryFrame({
     bodies: [{ id: 1n, pos: [0, 0, 0], half_extents: [-0.5, 0.5, 0.5] }],
   })).ok, false);

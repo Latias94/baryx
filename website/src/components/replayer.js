@@ -1,6 +1,7 @@
 import { paintDebugBuffers, renderLegend } from './canvas-renderer.js';
 import {
   createWasmLiveInspector,
+  MAX_LIVE_MESSAGE_BYTES,
   paintLiveInspectorFrame,
   parseLiveInspectorFrame,
   validateLiveUrl,
@@ -8,7 +9,6 @@ import {
 
 const decoder = new TextDecoder();
 const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
-const MAX_LIVE_MESSAGE_BYTES = 4 * 1024 * 1024;
 
 function formatDeltaMeters(v) {
   const n = Number(v || 0);

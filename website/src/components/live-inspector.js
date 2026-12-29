@@ -5,6 +5,7 @@ import { DEBUG_FLAGS } from './canvas-renderer.js';
 
 export { DEBUG_FLAGS };
 export const LIVE_INSPECTOR_BINARY_MAGIC = 'BARYXLI1';
+export const MAX_LIVE_MESSAGE_BYTES = 4 * 1024 * 1024;
 
 const L1_LEN = Math.hypot(0.42, 0.78, 0.46);
 const L1X = 0.42 / L1_LEN, L1Y = 0.78 / L1_LEN, L1Z = 0.46 / L1_LEN;
