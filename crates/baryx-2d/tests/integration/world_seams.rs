@@ -750,3 +750,60 @@ fn custom_constraint_diff() {
         })
     ));
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn parked_bullet_recasts_match_every_width_and_worker_count() {
+    let mut expected = None;
+    for n in 1..=16 {
+        let pool = ResidentThreadPool::new(n);
+        for simd_mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            SimdMode::Auto,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            let mut w = World2d::try_with_config(
+                V::ZERO,
+                SolverConfig {
+                    simd_mode,
+                    min_parallel_color_constraints: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for lane in 0..16 {
+                let p = V::X * (lane as f32 * 5.);
+                let support = w
+                    .create_body(BodyDesc2d::static_at(p - V::Y * 0.1))
+                    .unwrap();
+                w.attach_shape(
+                    support,
+                    ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(V::new(0.4, 0.1)).unwrap())),
+                )
+                .unwrap();
+                for (offset, linear_velocity, is_bullet) in [
+                    (V::Y, -V::Y * 120., true),
+                    (V::new(-1.8, 0.12), V::X * 132., false),
+                ] {
+                    let id = w
+                        .create_body(BodyDesc2d {
+                            is_bullet,
+                            linear_velocity,
+                            ..BodyDesc2d::dynamic_at(p + offset)
+                        })
+                        .unwrap();
+                    w.attach_shape(
+                        id,
+                        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.12).unwrap())),
+                    )
+                    .unwrap();
+                }
+            }
+            w.step_with_scheduler(DT, &pool).unwrap();
+            let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+            assert_eq!(*expected.get_or_insert(digest), digest);
+        }
+    }
+}

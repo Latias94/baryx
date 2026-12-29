@@ -238,6 +238,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             }
             self.shape_ids.free(id.index, id.generation);
+            self.update_shape_order(false);
             if !self.compounds.0.is_empty() {
                 Arc::make_mut(&mut self.compounds).detach(owner, id);
             }

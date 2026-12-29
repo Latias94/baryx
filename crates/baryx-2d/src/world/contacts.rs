@@ -426,7 +426,33 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 return None;
             }
         }
-        let mut manifold = boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec);
+        // Never subtract two already narrowed positions for a hybrid pair.
+        // Anchors stay fixture-local. Only the published point needs lifting.
+        let mut manifold = if Pos::DOUBLE {
+            let position = |s: &ShapeRecord2d| {
+                self.bodies
+                    .fixture_frame(s.body_id.index as usize, self.local_origin(), false)
+                    .wide_position(s.local_transform.p)
+            };
+            let a = position(sa);
+            let delta = position(sb).relative(a).sub_to_f32(DVec2::ZERO);
+            let mut patch = boxes::collide(
+                &sa.shape,
+                Transform2 {
+                    p: Vec2::ZERO,
+                    ..tf_a
+                },
+                &sb.shape,
+                Transform2 { p: delta, ..tf_b },
+                spec,
+            );
+            for pt in patch.points_mut() {
+                pt.point = a.shifted(-DVec2::from(pt.point)).local(self.local_origin());
+            }
+            patch
+        } else {
+            boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec)
+        };
         if manifold.point_count == 0 {
             return None;
         }

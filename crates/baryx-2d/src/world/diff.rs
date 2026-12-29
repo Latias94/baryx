@@ -145,6 +145,137 @@ pub enum WorldStateDiff2d {
     },
 }
 
+impl WorldStateDiff2d {
+    /// Typed bit values for scalar fields. Structural differences have no field value.
+    pub fn value(&self) -> Option<baryx_core::DiffValue> {
+        use baryx_core::DiffValue::*;
+        let (field, a, b) = match *self {
+            Self::GlobalField {
+                field,
+                a_bits,
+                b_bits,
+            }
+            | Self::BodyField {
+                field,
+                a_bits,
+                b_bits,
+                ..
+            }
+            | Self::ShapeField {
+                field,
+                a_bits,
+                b_bits,
+                ..
+            }
+            | Self::JointField {
+                field,
+                a_bits,
+                b_bits,
+                ..
+            }
+            | Self::ContactField {
+                field,
+                a_bits,
+                b_bits,
+                ..
+            } => (field, a_bits, b_bits),
+            _ => return None,
+        };
+        Some(match field {
+            "position_error.x"
+            | "position_error.y"
+            | "prev_position_error.x"
+            | "prev_position_error.y"
+            | "origin.x"
+            | "origin.y"
+            | "world_position.x"
+            | "world_position.y"
+            | "prev_world_position.x"
+            | "prev_world_position.y"
+            | "target.world.x"
+            | "target.world.y" => F64 { a, b },
+            "config.enable_warm_starting"
+            | "config.enable_sleeping"
+            | "config.enable_restitution_propagation"
+            | "config.enable_dynamic_ccd"
+            | "pending_wake"
+            | "awake"
+            | "disabled"
+            | "quarantined"
+            | "teleported"
+            | "one_way"
+            | "is_sensor"
+            | "enable_hit_events"
+            | "collide_connected"
+            | "enable_motor"
+            | "enable_limit"
+            | "spring.present"
+            | "spring.max_effort_present"
+            | "was_touching"
+            | "has_manifold"
+            | "sensor_is_b"
+            | "touching" => Bool {
+                a: a != 0,
+                b: b != 0,
+            },
+            "target.id"
+            | "compound.body"
+            | "compound.shape"
+            | "compound.epoch"
+            | "body_id"
+            | "body_a"
+            | "body_b"
+            | "user_data"
+            | "sleep_drift.com"
+            | "sleep_drift.axis"
+            | "ExactInternal"
+            | "UserConstraint2d"
+            | "id_pools"
+            | "queued_edits"
+            | "latches_and_passages"
+            | "compounds"
+            | "islands"
+            | "pending_ends" => U64 { a, b },
+            "config.substeps"
+            | "config.extra_substeps"
+            | "config.extra_solver_iterations"
+            | "config.restitution_iterations"
+            | "config.min_parallel_color_constraints"
+            | "targets.len"
+            | "compounds.len"
+            | "compound.ordinal"
+            | "compound.slots"
+            | "compound.generation"
+            | "body_type"
+            | "flags"
+            | "locked_axes"
+            | "island_root"
+            | "shape_count"
+            | "set_index"
+            | "local_index"
+            | "sleep_next"
+            | "first_shape"
+            | "non_colliding_joint_count"
+            | "attached_at"
+            | "next_body_shape"
+            | "filter.memberships"
+            | "filter.filters"
+            | "material"
+            | "friction_combine_rule"
+            | "restitution_combine_rule"
+            | "shape.kind"
+            | "polygon.count"
+            | "kind"
+            | "point_count"
+            | "point.feature_id" => Int { a, b },
+            _ => F32 {
+                a: a as u32,
+                b: b as u32,
+            },
+        })
+    }
+}
+
 #[inline]
 fn f32_bits(v: f32) -> u64 {
     u64::from(baryx_foundation::math::canonicalize_zero_f32(v).to_bits())
@@ -413,11 +544,17 @@ fn diff_world_2d_core<Pos: WorldPos2>(
             let pb = b.bodies.position(i);
             let prev_a = a.bodies.previous(i);
             let prev_b = b.bodies.previous(i);
+            let [ea, pa_err] = a.bodies.history(i).errors();
+            let [eb, pb_err] = b.bodies.history(i).errors();
             if let Some(d) = first_diff!(check_bits_body, id;
                 "world_position.x" => f64_bits(pa.x), f64_bits(pb.x),
                 "world_position.y" => f64_bits(pa.y), f64_bits(pb.y),
                 "prev_world_position.x" => f64_bits(prev_a.x), f64_bits(prev_b.x),
                 "prev_world_position.y" => f64_bits(prev_a.y), f64_bits(prev_b.y),
+                "position_error.x" => f64_bits(ea.x),f64_bits(eb.x),
+                "position_error.y" => f64_bits(ea.y),f64_bits(eb.y),
+                "prev_position_error.x" => f64_bits(pa_err.x),f64_bits(pb_err.x),
+                "prev_position_error.y" => f64_bits(pa_err.y),f64_bits(pb_err.y),
             ) {
                 return Some(d);
             }
@@ -521,8 +658,8 @@ fn diff_world_2d_core<Pos: WorldPos2>(
             b: shape_count_b,
         });
     }
-    let ranks_a = a.shape_rank_reader();
-    let ranks_b = b.shape_rank_reader();
+    let ranks_a = a.shape_order_ranks();
+    let ranks_b = b.shape_order_ranks();
     let shape_slots = a.shapes.len().max(b.shapes.len());
     let mut live_ordinal = 0usize;
     for i in 0..shape_slots {
@@ -544,8 +681,14 @@ fn diff_world_2d_core<Pos: WorldPos2>(
         let (Some(sa), Some(sb)) = (sa, sb) else {
             continue;
         };
-        let rank_a = ranks_a(i, live_ordinal).unwrap_or(live_ordinal as u32 + 1);
-        let rank_b = ranks_b(i, live_ordinal).unwrap_or(live_ordinal as u32 + 1);
+        let rank_a = ranks_a
+            .get(live_ordinal)
+            .copied()
+            .unwrap_or(live_ordinal as u32 + 1);
+        let rank_b = ranks_b
+            .get(live_ordinal)
+            .copied()
+            .unwrap_or(live_ordinal as u32 + 1);
         live_ordinal += 1;
         if let Some(d) = diff_shape_record_2d(ida, sa, sb, rank_a, rank_b) {
             return Some(d);
@@ -642,16 +785,7 @@ fn diff_world_2d_core<Pos: WorldPos2>(
     if cc_a != cc_b {
         return Some(WorldStateDiff2d::ContactCount { a: cc_a, b: cc_b });
     }
-    let mut prev_a: Option<(ContactKey2d, u64, u64)> = None;
-    let mut prev_b: Option<(ContactKey2d, u64, u64)> = None;
-    for index in 0..cc_a {
-        let ca = next_contact_2d(a, prev_a);
-        let cb = next_contact_2d(b, prev_b);
-        let (Some(ca), Some(cb)) = (ca, cb) else {
-            break;
-        };
-        prev_a = Some((ca.key, ca.shape_a.raw(), ca.shape_b.raw()));
-        prev_b = Some((cb.key, cb.shape_a.raw(), cb.shape_b.raw()));
+    for (index, (ca, cb)) in canonical_contacts(a).zip(canonical_contacts(b)).enumerate() {
         let pair_a = [ca.shape_a, ca.shape_b];
         let pair_b = [cb.shape_a, cb.shape_b];
         if pair_a != pair_b {
@@ -717,16 +851,15 @@ fn diff_world_2d_core<Pos: WorldPos2>(
     None
 }
 
-fn next_contact_2d<Pos: WorldPos2>(
-    w: &World2dCore<Pos>,
-    after: Option<(ContactKey2d, u64, u64)>,
-) -> Option<&ContactRecord2d> {
-    let key_of = |c: &ContactRecord2d| (c.key, c.shape_a.raw(), c.shape_b.raw());
-    w.contacts
-        .iter()
-        .chain(&w.sleeping_contacts)
-        .filter(|c| !c.retired && after.is_none_or(|prev| key_of(c) > prev))
-        .min_by_key(|c| key_of(c))
+// Both streams are sorted by contact key at migration boundaries.
+fn canonical_contacts<P: WorldPos2>(w: &World2dCore<P>) -> impl Iterator<Item = &ContactRecord2d> {
+    let mut active = w.contacts.iter().filter(|c| !c.retired).peekable();
+    let mut sleeping = w.sleeping_contacts.iter().filter(|c| !c.retired).peekable();
+    core::iter::from_fn(move || match (active.peek(), sleeping.peek()) {
+        (Some(a), Some(b)) if b.key < a.key => sleeping.next(),
+        (Some(_), _) => active.next(),
+        _ => sleeping.next(),
+    })
 }
 
 fn diff_shape_record_2d(
@@ -1264,4 +1397,40 @@ fn diff_contact_record_2d(
         }
     }
     None
+}
+
+#[test]
+fn typed_field_values_preserve_width_and_flags() {
+    use baryx_core::DiffValue::*;
+    let a = 0x1234_0000_0000_0001;
+    let b = u64::MAX;
+    assert_eq!(
+        check_bits_global("target.world.x", a, b).unwrap().value(),
+        Some(F64 { a, b })
+    );
+    assert_eq!(
+        check_bits_body(BodyId::NULL, "sleep_drift.com", a, b)
+            .unwrap()
+            .value(),
+        Some(U64 { a, b })
+    );
+    assert_eq!(
+        check_bits_shape(ShapeId::NULL, "filter.filters", 12, 35)
+            .unwrap()
+            .value(),
+        Some(Int { a: 12, b: 35 })
+    );
+    assert_eq!(
+        check_bits_joint(JointId::NULL, "enable_motor", 1, 0)
+            .unwrap()
+            .value(),
+        Some(Bool { a: true, b: false })
+    );
+    assert_eq!(
+        check_bits_contact([ShapeId::NULL; 2], "point.separation", 1, 2)
+            .unwrap()
+            .value(),
+        Some(F32 { a: 1, b: 2 })
+    );
+    assert_eq!(WorldStateDiff2d::ContactCount { a: 1, b: 2 }.value(), None);
 }

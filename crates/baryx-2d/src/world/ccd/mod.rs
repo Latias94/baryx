@@ -1,4 +1,5 @@
 //! Compound CCD. Collect rear traversals and blocking hits on the same timeline.
+use super::precision::WidePosition2d;
 use super::*;
 use alloc::collections::BinaryHeap;
 
@@ -13,14 +14,26 @@ mod pipeline;
 mod search;
 mod swept;
 use swept::penetration_budget;
-// Each clamped fixture can invalidate predictions of many other bullets.
-// Bound the extra casts per moving body, including all its compound fixtures.
+// One impact may park multiple compound fixtures. Charge each other
+// trajectory once per event, independent of the fixture count.
 const RECAST_BUDGET: u8 = 4;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct RecastScratch {
     counts: Vec<u8>,
+    charged: Vec<bool>,
+    touched: Vec<usize>,
+    woken: Vec<usize>,
+    last_slide: Vec<Option<usize>>,
     stopped: Vec<usize>,
+}
+
+impl RecastScratch {
+    fn finish_event(&mut self) {
+        for i in self.touched.drain(..) {
+            self.charged[i] = false;
+        }
+    }
 }
 
 // A queued prediction is valid only while both trajectory segments survive.
@@ -41,6 +54,8 @@ pub(super) struct Slide {
     free: Vec2,
     support: u32,
     depth: u8,
+    prefix: Vec2,
+    previous: Segment,
 }
 impl Slide {
     fn displacement(self, t: f32) -> Vec2 {
@@ -51,9 +66,7 @@ impl Slide {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SensorSweepHit {
     pub toi: f32,
-    segments: [Segment; 2],
-    pub moving_body: u32,
-    pub other_body: u32,
+
     pub sensor_shape: ShapeId,
     pub visitor_shape: ShapeId,
     pub sensor_body: BodyId,
@@ -124,7 +137,7 @@ struct FixtureSweep {
     offset: Vec2,
     start: Transform2,
     pivot: Transform2,
-    fixture_position: DVec2,
+    fixture_position: WidePosition2d,
     delta: Vec2,
     angle: f32,
     elapsed: f32,
@@ -134,9 +147,9 @@ impl FixtureSweep {
     // Rotation requires a COM pivot. For translation the fixture origin is an
     // equivalent pivot and keeps both cores small in the cast's local frame.
     // The physical COM and arm remain untouched for impulse resolution.
-    fn cast_frame<P: WorldPos2>(&self, angle: f32) -> (Transform2, Vec2, DVec2) {
+    fn cast_frame<P: WorldPos2>(&self, angle: f32) -> (Transform2, Vec2, WidePosition2d) {
         if !P::DOUBLE {
-            return (self.pivot, self.offset, self.pivot.p.into());
+            return (self.pivot, self.offset, DVec2::from(self.pivot.p).into());
         }
         if angle == 0. {
             return (self.start, Vec2::ZERO, self.fixture_position);
@@ -145,7 +158,7 @@ impl FixtureSweep {
             self.pivot,
             self.offset,
             self.fixture_position
-                .offset(-self.pivot.q.rotate(self.offset)),
+                .shifted(self.pivot.q.rotate(self.offset).into()),
         )
     }
 }
@@ -156,7 +169,9 @@ impl Motion {
         let offset = arm(shape, body);
         let (start, fixture_position) = w.sweep_pose(shape, self.rotation, self.travelled);
         let center = if P::DOUBLE {
-            fixture_position.sub_to_f32(start.q.rotate(offset).into())
+            fixture_position
+                .shifted(start.q.rotate(offset).into())
+                .local(w.local_origin())
         } else {
             body.world_center + self.travelled
         };
@@ -198,23 +213,25 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         s: &ShapeRecord2d,
         rotation: Rot2,
         travelled: Vec2,
-    ) -> (Transform2, DVec2) {
+    ) -> (Transform2, WidePosition2d) {
         let i = s.body_id.index as usize;
         let body = &self.bodies[i];
         let orientation = rotation * body.transform.q;
         let q = orientation * s.local_transform.q;
         if !Pos::DOUBLE {
             let p = body.world_center + travelled + q.rotate(arm(s, body));
-            return (Transform2 { p, q }, p.into());
+            return (Transform2 { p, q }, DVec2::from(p).into());
         }
         let mut frame = self.bodies.fixture_frame(i, self.local_origin(), false);
         frame.body.q = orientation;
         let motion = travelled
             + (body.transform.q.rotate(body.local_center) - orientation.rotate(body.local_center));
-        let p = frame.position(s.local_transform.p).offset(motion);
+        let p = frame
+            .wide_position(s.local_transform.p)
+            .shifted(-DVec2::from(motion));
         (
             Transform2 {
-                p: p.sub_to_f32(DVec2::ZERO),
+                p: p.local(self.local_origin()),
                 q,
             },
             p,

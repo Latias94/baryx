@@ -53,7 +53,7 @@ pub(super) struct StepTrial {
 pub(super) struct Undo {
     pub recording: bool,
     pub bodies: Vec<(usize, BodyData2d)>,
-    pub positions: Vec<(usize, [DVec2; 4])>,
+    pub positions: Vec<(usize, precision::PoseHistory2d)>,
     pub joints: Vec<(usize, JointRecord2d)>,
     pub parked: Vec<ContactRecord2d>,
     pub saved_parked: bool,
@@ -172,7 +172,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         t.islands.copy_into(&mut self.islands);
         self.pending_lifecycle_events.copy_from(&t.pending);
         for &(i, v) in self.undo.positions.iter().rev() {
-            self.bodies.history_mut(i).copy_from_slice(&v);
+            *self.bodies.history_mut(i) = v;
         }
         for &(i, v) in self.undo.bodies.iter().rev() {
             if self.bodies[i].awake == v.awake && self.bodies[i].quarantined == v.quarantined {

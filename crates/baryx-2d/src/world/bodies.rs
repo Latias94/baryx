@@ -32,7 +32,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         idx: usize,
         p: Vec2,
         q: Rot2,
-        precise_position: Option<(DVec2, DVec2)>,
+        precise_position: Option<(precision::WidePosition2d, DVec2)>,
     ) -> Result<(), PhysicsError> {
         if !p.is_finite() || !q.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -67,6 +67,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if precise_position.is_none() {
                     return Err(PhysicsError::NonFinite);
                 }
+                // The absolute high word may erase the entire fixture extent.
+                // Validate in the fixture frame and require finite outward bounds.
                 let position = frame.position(s.local_transform.p);
                 let relative = s.shape.compute_aabb(Transform2 {
                     p: Vec2::ZERO,
@@ -74,7 +76,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 });
                 if !relative.min.is_finite()
                     || !relative.max.is_finite()
-                    || !valid(position.offset(relative.min), position.offset(relative.max))
+                    || !valid(relative.min.into(), relative.max.into())
+                    || position.x.abs() >= f64::from(f32::MAX)
+                    || position.y.abs() >= f64::from(f32::MAX)
                 {
                     return Err(PhysicsError::NonFinite);
                 }
@@ -249,6 +253,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             slot.shape_count = 0;
         }
         self.bodies.remove(b_idx);
+        self.update_shape_order(false);
 
         self.body_ids.free(body_id.index, body_id.generation);
         self.publish_edits();
@@ -312,7 +317,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 validate_rot2(transform.q)?
             },
         };
-        self.validate_pose_bounds(idx, tf.p, tf.q, absolute.map(|p| (p, self.local_origin())))?;
+        self.validate_pose_bounds(
+            idx,
+            tf.p,
+            tf.q,
+            absolute.map(|p| (p.into(), self.local_origin())),
+        )?;
         let center = tf.p + tf.q.rotate(self.bodies[idx].local_center);
         if !center.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -438,20 +448,32 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     // Validate local publications before changing poses.
     pub(super) fn rebase_publications(
         &mut self,
-        frame_delta: DVec2,
+        frame_delta: precision::WidePosition2d,
         translate_world: bool,
-        moved: impl Fn(&[BodyMoveRecord2d<Pos::Transform>], usize, &BodyMoveRecord2d) -> (Vec2, Vec2),
+        moved: impl Fn(
+            &[BodyMoveRecord2d<Pos::Transform>],
+            &[[DVec2; 2]],
+            usize,
+            &BodyMoveRecord2d,
+        ) -> (Vec2, Vec2),
     ) -> Result<(), PhysicsError> {
-        let delta = frame_delta.sub_to_f32(DVec2::ZERO);
+        let delta = frame_delta.local(DVec2::ZERO);
         // A manifold belongs to its impact pose, which may precede both final
         // body transforms. Carry the projection remainder with the publication.
         let project = |c: &ContactRecord2d, i: usize| {
             let p = c.manifold.points[i].point;
             #[cfg(feature = "f64-world")]
             if Pos::DOUBLE {
-                let (shifted, low) = precision::translated(p.into(), c.point_error[i], frame_delta);
-                let local = shifted.sub_to_f32(DVec2::ZERO);
-                return (local, (shifted - DVec2::from(local)) + low);
+                // Keep the subtraction residual of the two origins as well as the
+                // original f32 projection error. Neither is an independent motion.
+                let next = precision::WidePosition2d {
+                    hi: p.into(),
+                    lo: c.point_error[i],
+                }
+                .shifted(frame_delta.hi)
+                .shifted(frame_delta.lo);
+                let local = next.local(DVec2::ZERO);
+                return (local, next.relative(DVec2::from(local).into()));
             }
             (p - delta, DVec2::ZERO)
         };
@@ -461,7 +483,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .chain(&self.sleeping_contacts)
             .any(|c| (0..c.manifold.points().len()).any(|i| !project(c, i).0.is_finite()))
             || self.moved_bodies.iter().enumerate().any(|(i, m)| {
-                let (prev, next) = moved(&self.moves, i, m);
+                let (prev, next) = moved(&self.moves, &self.move_errors, i, m);
                 !prev.is_finite() || !next.is_finite()
             })
         {
@@ -481,7 +503,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
         for (i, m) in self.moved_bodies.iter_mut().enumerate() {
-            (m.prev_transform.p, m.transform.p) = moved(&self.moves, i, m);
+            (m.prev_transform.p, m.transform.p) = moved(&self.moves, &self.move_errors, i, m);
         }
         Ok(())
     }
@@ -518,7 +540,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             }
         }
-        self.rebase_publications(delta.into(), true, |_, _, m| {
+        self.rebase_publications(DVec2::from(delta).into(), true, |_, _, _, m| {
             (m.prev_transform.p - delta, m.transform.p - delta)
         })?;
         for idx in 0..self.bodies.len() {

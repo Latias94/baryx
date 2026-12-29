@@ -1,6 +1,104 @@
 //! Candidate casts, frozen-target recasts and impact selection.
 use super::swept::{Support, fraction_plus_slop};
 use super::*;
+fn span(
+    start: f32,
+    end: f32,
+    from: Vec2,
+    to: Vec2,
+    turn: f32,
+    final_turn: f32,
+    t: f32,
+) -> (Motion, f32) {
+    let parked = t >= end;
+    let u = if parked {
+        1.
+    } else {
+        (t - start) / (end - start)
+    };
+    let travelled = if parked { to } else { from + (to - from) * u };
+    let angle = if parked {
+        final_turn
+    } else {
+        turn + (final_turn - turn) * u
+    };
+    (
+        Motion {
+            travelled,
+            rotation: Rot2::from_radians(angle),
+            delta: to - travelled,
+            angle: final_turn - angle,
+            elapsed: t,
+            last: None,
+        },
+        if parked { 1. } else { end },
+    )
+}
+fn fixture_relative_to_fixture(target: WidePosition2d, query: WidePosition2d) -> DVec2 {
+    target.relative(query)
+}
+
+// The geometry cast requires a convex query. Reverse only the geometric
+// frame, then transport the witnesses back into the original target frame.
+#[allow(clippy::too_many_arguments)]
+fn cast_pair_symmetric(
+    a: &Shape2d,
+    start: Transform2,
+    arm: Vec2,
+    d: Vec2,
+    angle: f32,
+    b: &Shape2d,
+    relative: DVec2,
+    q: Rot2,
+    other_arm: Vec2,
+    other_angle: f32,
+    end: f32,
+    iterations: u32,
+) -> Option<ShapeCastHit2d> {
+    if !matches!(
+        a.primitive(),
+        Shape2d::Segment(_) | Shape2d::ChainSegment(_)
+    ) {
+        return cast_relative_2d(
+            a,
+            start,
+            arm,
+            d,
+            angle,
+            b,
+            relative,
+            q,
+            other_arm,
+            other_angle,
+            end,
+            iterations,
+        );
+    }
+    let other = Transform2 {
+        p: relative.offset(start.p).sub_to_f32(DVec2::ZERO),
+        q,
+    };
+    let mut hit = cast_relative_2d(
+        b,
+        other,
+        other_arm,
+        -d,
+        other_angle,
+        a,
+        -relative,
+        start.q,
+        arm,
+        angle,
+        end,
+        iterations,
+    )?;
+    let shift = d * hit.fraction;
+    (hit.witness_query, hit.witness_target) =
+        (hit.witness_target + shift, hit.witness_query + shift);
+    hit.contact_normal = -hit.contact_normal;
+    hit.surface_normal = -hit.surface_normal;
+    Some(hit)
+}
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     // Other bullets may now strike a body that stopped short of its
     // predicted path. Recast just the unconsumed interval against its TOI pose.
@@ -11,7 +109,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         opt: &SweepOptions<'_>,
         hits: &mut BinaryHeap<Impact>,
         recasts: &mut RecastScratch,
-        sensors: &mut Vec<SensorSweepHit>,
     ) {
         let body = &self.bodies[index];
         let mut cursor = body.first_shape;
@@ -20,17 +117,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             cursor = target.next_body_shape;
             let frozen = self.swept_pose(target);
             let frozen_bounds = target.shape.compute_aabb(frozen);
+            let woken = core::mem::take(&mut recasts.woken);
             let mut recast = |id| {
                 let moving = &self.shapes[id as usize];
                 let i = moving.body_id.index as usize;
-                let sensor = moving.is_sensor || target.is_sensor;
-                // Sensors sample either endpoint's remaining trajectory, including
-                // prescribed kinematic motion past a now stationary fixture.
                 if i == index
-                    || (!sensor
-                        && (!is_dynamic_state(self.solver_scratch.body_to_encoded[i])
-                            || recasts.counts[i] > RECAST_BUDGET
-                            || !self.is_bullet(i)))
+                    || moving.is_sensor
+                    || target.is_sensor
+                    || !is_dynamic_state(self.solver_scratch.body_to_encoded[i])
+                    || recasts.counts[i] > RECAST_BUDGET
+                    || !(self.is_bullet(i)
+                        || self.is_bullet(index)
+                        || matches!(self.sweep_segments[i], Segment::Slide(_)))
                 {
                     return;
                 }
@@ -44,11 +142,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 )) {
                     return;
                 }
-                if sensor {
-                    if let Some(pass) = self.sensor_sweep_hit(i, sweep, other, opt.filter) {
-                        sensors.push(pass);
-                    }
-                } else if let Some(hit) = self.fixture_impact(sweep, other, opt, Some(recasts)) {
+                if let Some(hit) = self.fixture_impact(sweep, other, opt, Some(recasts)) {
                     hits.push(hit);
                 }
             };
@@ -63,6 +157,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     }
                 },
             );
+            // Wakes occurred after the immutable sweep tree was built.
+            for &i in &woken {
+                if self.sweep_segments[i] != Segment::Free {
+                    continue;
+                }
+                let mut fixture = self.bodies[i].first_shape;
+                while let Some(shape) = self.shapes.get(fixture as usize) {
+                    recast(fixture);
+                    fixture = shape.next_body_shape;
+                }
+            }
             // Slides may leave their original swept boxes.
             for (id, slide) in self.slides.iter().enumerate() {
                 // A new slide already queried the support's other fixtures.
@@ -77,6 +182,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     }
                 }
             }
+            recasts.woken = woken;
         }
     }
 
@@ -92,7 +198,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         path: Motion,
         opt: &SweepOptions<'_>,
         mut emit: impl FnMut(Impact),
-        sensor_hits: &mut Vec<SensorSweepHit>,
     ) {
         let body = self.bodies[idx];
         let mut cursor = body.first_shape;
@@ -112,24 +217,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
             let mut query = |other| {
                 let candidate = &self.shapes[other as usize];
-                let i = candidate.body_id.index as usize;
-                let st = self.motion(i).0;
                 if moving.is_sensor || candidate.is_sensor {
-                    if (path.last.is_some()
-                        || opt.bullet
-                        || opt.fast_static
-                        || (self
-                            .body_slots
-                            .get(i)
-                            .is_some_and(|slot| slot.body_type() == BodyType::Kinematic)
-                            && (st.delta_pos != Vec2::ZERO || st.signed_angle != 0.)))
-                        && let Some(sh) = self.sensor_sweep_hit(idx, sweep, other, opt.filter)
-                    {
-                        sensor_hits.push(sh);
-                    }
                     return;
                 }
-
                 if let Some(hit) = self.fixture_impact(sweep, other, opt, None) {
                     emit(hit);
                 }
@@ -203,66 +293,173 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
 
-    pub(super) fn sensor_sweep_hit(
+    // Walk the bounded slide chain backwards. A parked suffix is a stationary
+    // segment, so a moving sensor may still cross it after the last impact.
+    fn committed_motion(&self, i: usize, t: f32) -> (Motion, f32) {
+        let st = self.motion(i).0;
+        let mut end_pos = st.delta_pos;
+        let mut slide_id = self.recasts.last_slide[i];
+        while let Some(id) = slide_id {
+            let slide = self.slides[id];
+            if t >= slide.start {
+                return span(
+                    slide.start,
+                    slide.end,
+                    slide.prefix,
+                    end_pos,
+                    st.signed_angle,
+                    st.signed_angle,
+                    t,
+                );
+            }
+            end_pos = slide.prefix;
+            slide_id = match slide.previous {
+                Segment::Slide(prev) => Some(prev),
+                _ => None,
+            };
+        }
+        span(
+            0.,
+            self.final_solid_time[i],
+            Vec2::ZERO,
+            end_pos,
+            0.,
+            st.signed_angle,
+            t,
+        )
+    }
+
+    pub(super) fn collect_committed_sensors(
+        &mut self,
+        filter: &dyn PureParallelContactFilter,
+        hits: &mut Vec<SensorSweepHit>,
+        contained: bool,
+    ) {
+        self.recasts.last_slide.clear();
+        self.recasts.last_slide.resize(self.bodies.len(), None);
+        for (id, slide) in self.slides.iter().enumerate() {
+            self.recasts.last_slide[slide.body] = Some(id);
+        }
+        // Free-flight bounds already contain every clamped prefix. A slide or
+        // containment correction can leave that envelope, as can a new wake.
+        if contained || !self.slides.is_empty() || !self.recasts.woken.is_empty() {
+            self.sweep_leaves.clear();
+            for &i in &self.active {
+                let mut id = self.bodies[i].first_shape;
+                while let Some(s) = self.shapes.get(id as usize) {
+                    let mut t = 0.;
+                    let mut area = s.aabb;
+                    while t < 1. {
+                        let (path, end) = self.committed_motion(i, t);
+                        let sweep = path.fixture(id, self);
+                        area = area.union(bounds(
+                            s.shape.compute_aabb(sweep.start),
+                            sweep.pivot.p,
+                            path.delta,
+                            abs_f32(path.angle),
+                        ));
+                        t = end;
+                    }
+                    self.sweep_leaves.push(Bvh4Leaf2d {
+                        bounds: area,
+                        filter: s.filter,
+                        leaf_id: id,
+                        tie_key: id.into(),
+                    });
+                    id = s.next_body_shape;
+                }
+            }
+            self.sweep_bvh
+                .rebuild_sah_with_scratch(&self.sweep_leaves, &mut self.sweep_scratch);
+        }
+        for leaf in &self.sweep_leaves {
+            for (tree, active) in [
+                (&self.sweep_bvh, true),
+                (self.sleeping_bvh.committed(), false),
+                (self.static_bvh.committed(), false),
+            ] {
+                tree.query_aabb_with(leaf.bounds, leaf.filter, self.config.simd_mode, |other| {
+                    if (!active || leaf.leaf_id < other)
+                        && let Some(hit) = self.sensor_sweep_hit(leaf.leaf_id, other, filter)
+                    {
+                        hits.push(hit);
+                    }
+                });
+            }
+        }
+    }
+
+    fn sensor_sweep_hit(
         &self,
-        moving_body: usize,
-        sweep: FixtureSweep,
+        id: u32,
         other: u32,
         filter: &dyn PureParallelContactFilter,
     ) -> Option<SensorSweepHit> {
-        let moving = &self.shapes[sweep.id as usize];
+        let moving = &self.shapes[id as usize];
+        let moving_body = moving.body_id.index as usize;
         let target = &self.shapes[other as usize];
         let ti = target.body_id.index as usize;
         if target.body_id == moving.body_id || (!moving.is_sensor && !target.is_sensor) {
             return None;
         }
-        let key = ContactKey2d::new(sweep.id, other);
+        let key = ContactKey2d::new(id, other);
         let (sid_a, sid_b) = self.allowed_pair(key, filter)?;
-        let motion = self.remaining_motion(ti, sweep.elapsed);
-        let other_sweep = motion.fixture(other, self);
-        let elapsed = sweep.elapsed;
-        let remaining = 1. - elapsed;
-        let rel = sweep.delta - motion.delta;
-        let (pivot, arm, center) = sweep.cast_frame::<Pos>(sweep.angle);
-        let (other_pivot, other_arm, other_center) = other_sweep.cast_frame::<Pos>(motion.angle);
-        let hit = cast_relative_2d(
-            &moving.shape,
-            pivot,
-            arm,
-            rel,
-            sweep.angle,
-            &target.shape,
-            other_center - center,
-            other_pivot.q,
-            other_arm,
-            motion.angle,
-            1.0,
-            64,
-        )?;
-        if hit.status != ShapeCastStatus2d::Hit || hit.fraction >= 1.0 {
-            return None;
-        }
+        let mut elapsed = 0.;
+        let toi = loop {
+            let (a, ea) = self.committed_motion(moving_body, elapsed);
+            let (b, eb) = self.committed_motion(ti, elapsed);
+            let end = min_f32(ea, eb);
+            let trim = |mut path: Motion, until: f32| {
+                let fraction = (end - elapsed) / (until - elapsed);
+                path.delta = path.delta * fraction;
+                path.angle *= fraction;
+                path
+            };
+            let a = trim(a, ea).fixture(id, self);
+            let b = trim(b, eb).fixture(other, self);
+            let (pivot, arm, center) = a.cast_frame::<Pos>(a.angle);
+            let (other_pivot, other_arm, other_center) = b.cast_frame::<Pos>(b.angle);
+            if let Some(hit) = cast_pair_symmetric(
+                &moving.shape,
+                pivot,
+                arm,
+                a.delta - b.delta,
+                a.angle,
+                &target.shape,
+                fixture_relative_to_fixture(other_center, center),
+                other_pivot.q,
+                other_arm,
+                b.angle,
+                1.,
+                64,
+            ) && hit.status == ShapeCastStatus2d::Hit
+                && (hit.fraction < 1. || end < 1.)
+            {
+                break elapsed + (end - elapsed) * hit.fraction;
+            }
+            if end >= 1. {
+                return None;
+            }
+            elapsed = end;
+        };
         let (sensor_idx, visitor_idx, sensor_shape, visitor_shape, sensor_body, visitor_body) =
-            if self.sensor_is_b(key) == (sweep.id == key.shape_b) {
-                let (sm, st) = if sweep.id == key.shape_a {
+            if self.sensor_is_b(key) == (id == key.shape_b) {
+                let (sm, st) = if id == key.shape_a {
                     (sid_a, sid_b)
                 } else {
                     (sid_b, sid_a)
                 };
-                (sweep.id, other, sm, st, moving.body_id, target.body_id)
+                (id, other, sm, st, moving.body_id, target.body_id)
             } else {
                 let (st, sm) = if other == key.shape_a {
                     (sid_a, sid_b)
                 } else {
                     (sid_b, sid_a)
                 };
-                (other, sweep.id, st, sm, target.body_id, moving.body_id)
+                (other, id, st, sm, target.body_id, moving.body_id)
             };
         Some(SensorSweepHit {
-            toi: elapsed + remaining * hit.fraction,
-            segments: [self.sweep_segments[moving_body], self.sweep_segments[ti]],
-            moving_body: moving_body as u32,
-            other_body: ti as u32,
+            toi,
             sensor_shape,
             visitor_shape,
             sensor_body,
@@ -303,8 +500,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             || Some(other) == last
             || target.body_id == moving.body_id
             || (slot.body_type() == BodyType::Dynamic
-                && (!self.config.enable_dynamic_ccd
-                    || !(opt.bullet || (last.is_some() && self.is_bullet(ti)))))
+                && last.is_none()
+                && (!self.config.enable_dynamic_ccd || !opt.bullet))
         {
             return None;
         }
@@ -337,9 +534,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         {
             return None;
         }
-        // Charge only eligible pairs, including the one that triggers a conservative stop.
-        if let Some(recasts) = recasts {
-            let i = moving.body_id.index as usize;
+        // Both endpoints of one accepted event can expose many fixtures.
+        let i = moving.body_id.index as usize;
+        if let Some(recasts) = recasts
+            && !recasts.charged[i]
+        {
+            recasts.charged[i] = true;
+            recasts.touched.push(i);
             recasts.counts[i] += 1;
             if recasts.counts[i] > RECAST_BUDGET {
                 recasts.stopped.push(i);
@@ -385,7 +586,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         };
         let (cast_pivot, cast_arm, cast_center) = sweep.cast_frame::<Pos>(angle);
         let (_, other_arm, other_center) = other_sweep.cast_frame::<Pos>(other_angle);
-        let relative_center = other_center - cast_center;
+        let relative_center = fixture_relative_to_fixture(other_center, cast_center);
         let cast = |from: f32| {
             let rest = 1. - from;
             let shift = rel * from;
@@ -396,7 +597,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 origin.q = (Rot2::from_radians(angle * from) * pivot.q).normalize();
                 orientation = (Rot2::from_radians(other_angle * from) * q).normalize();
             }
-            let mut hit = cast_relative_2d(
+            let mut hit = cast_pair_symmetric(
                 &moving.shape,
                 origin,
                 cast_arm,
@@ -470,9 +671,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let pose = Transform2 {
                 p: if Pos::DOUBLE {
                     cast_center
-                        .offset(q.rotate(cast_arm))
-                        .offset(delta * t)
-                        .sub_to_f32(DVec2::ZERO)
+                        .shifted(-DVec2::from(q.rotate(cast_arm)))
+                        .shifted(-DVec2::from(delta * t))
+                        .local(self.local_origin())
                 } else {
                     center + delta * t + q.rotate(offset)
                 },
@@ -590,8 +791,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 hit.witness_query = center + delta * t + r;
                 hit.witness_target = if Pos::DOUBLE {
                     other_center
-                        .offset(qb.rotate(other_arm + point.local_anchor_b))
-                        .sub_to_f32(DVec2::ZERO)
+                        .shifted(-DVec2::from(qb.rotate(other_arm + point.local_anchor_b)))
+                        .local(self.local_origin())
                 } else {
                     target_center + rt
                 };

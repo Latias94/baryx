@@ -373,8 +373,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let ba = &self.bodies[j.body_a.index as usize];
             let bb = &self.bodies[j.body_b.index as usize];
             let delta = if Pos::DOUBLE {
-                self.bodies.position(j.body_b.index as usize)
-                    - self.bodies.position(j.body_a.index as usize)
+                self.bodies
+                    .history(j.body_b.index as usize)
+                    .current
+                    .relative(self.bodies.history(j.body_a.index as usize).current)
             } else {
                 DVec2::from(bb.transform.p) - DVec2::from(ba.transform.p)
             };

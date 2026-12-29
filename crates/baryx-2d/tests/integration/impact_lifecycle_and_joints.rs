@@ -161,7 +161,7 @@ fn excluded_overlapping_fixtures_do_not_spend_recast_budget() {
     assert_eq!(impact(16), clean);
 }
 #[test]
-fn exhausted_recast_after_hook_rollback_matches_clean_step() {
+fn compound_recast_after_hook_rollback_matches_clean_step() {
     struct Disable(BodyId, std::cell::Cell<usize>);
     impl PhysicsHooks2d for Disable {
         fn modify_solver_contacts(&self, ctx: ContactContext2d, out: &mut SolverContact2d) {
@@ -177,7 +177,7 @@ fn exhausted_recast_after_hook_rollback_matches_clean_step() {
     let step = |w: &mut World2d| {
         w.step_with_filter(DT, &InlineScheduler, &RecastFilter(Vec::new()))
             .unwrap();
-        assert!(w.body_transform(b).unwrap().p.x < -0.24);
+        assert!((w.body_transform(b).unwrap().p.x + 0.24).abs() < 0.001);
         w.canonical_digest(DigestMode::ExactInternal).unwrap()
     };
     let clean = step(&mut w);
@@ -714,3 +714,96 @@ fn propagation_digest_matches_across_widths_and_all_worker_counts() {
 }
 
 mod track_c;
+
+#[test]
+fn fast_ordinary_disk_recasts_against_a_parked_bullet() {
+    let mut w = world(0.);
+    add(
+        &mut w,
+        BodyDesc2d::static_at(-Vec2::Y * 0.1),
+        rect(0.4, 0.1),
+    );
+    let falling = projectile(&mut w, Vec2::Y, -Vec2::Y * 120., true);
+    let runner = projectile(&mut w, Vec2::new(-1.8, 0.12), Vec2::X * 132., false);
+    w.step_default(DT).unwrap();
+    assert!((w.body_transform(falling).unwrap().p.y - 0.12).abs() < 0.001);
+    let x = w.body_transform(runner).unwrap().p.x;
+    assert!((x + 0.24).abs() < 0.001, "{x}");
+}
+
+#[test]
+fn segment_sensor_sweeps_keep_original_visitor_identity() {
+    for edge in [
+        Shape2d::Segment(Segment2d::try_new(-Vec2::X, Vec2::X).unwrap()),
+        Shape2d::ChainSegment(
+            ChainSegment2d::try_new(-Vec2::X * 2., -Vec2::X, Vec2::X, Vec2::X * 2.).unwrap(),
+        ),
+    ] {
+        let mut w = world(0.);
+        let mut s = ShapeDesc2d::new(edge);
+        s.is_sensor = true;
+        let sensor = add(
+            &mut w,
+            BodyDesc2d {
+                linear_velocity: Vec2::Y * 120.,
+                ..BodyDesc2d::kinematic_at(-Vec2::Y)
+            },
+            s,
+        );
+        let visitor = add(&mut w, BodyDesc2d::static_at(Vec2::ZERO), disk(0.1));
+        w.step_default(DT).unwrap();
+        assert!(
+            w.events()
+                .sensors
+                .iter()
+                .map(|e| (e.sensor_body, e.visitor_body, e.entered))
+                .eq([(sensor, visitor, true), (sensor, visitor, false)])
+        );
+    }
+}
+
+#[test]
+fn carried_disk_sweeps_thin_walls_and_stationary_dynamics_before_reporting_sensors() {
+    for dynamic in [false, true] {
+        let mut w = world(0.);
+        let b = add(&mut w, BodyDesc2d::dynamic_at(Vec2::ZERO), disk(0.12));
+        add(
+            &mut w,
+            BodyDesc2d {
+                linear_velocity: Vec2::X * 180.,
+                ..BodyDesc2d::kinematic_at(-Vec2::X * 0.6)
+            },
+            rect(0.05, 1.),
+        );
+        let obstacle = add(
+            &mut w,
+            if dynamic {
+                BodyDesc2d::dynamic_at(Vec2::X)
+            } else {
+                BodyDesc2d::static_at(Vec2::X)
+            },
+            rect(0.01, 1.),
+        );
+        let mut trigger = |x| {
+            let mut s = rect(0.01, 0.2);
+            s.is_sensor = true;
+            add(&mut w, BodyDesc2d::static_at(Vec2::X * x), s)
+        };
+        let near = trigger(0.4);
+        trigger(1.6);
+        w.step_default(DT).unwrap();
+        let p = w.body_transform(b).unwrap().p;
+        assert!((p.x - 0.87).abs() < 0.006, "{dynamic} {p:?}");
+        if dynamic {
+            assert!(w.body_velocity(obstacle).unwrap().0.x > 0.);
+        }
+        assert!(
+            w.events()
+                .sensors
+                .iter()
+                .filter(|e| e.visitor_body == b)
+                .map(|e| (e.sensor_body, e.entered))
+                .eq([(near, true), (near, false)])
+        );
+    }
+}

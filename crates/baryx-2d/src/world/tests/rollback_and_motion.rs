@@ -202,14 +202,14 @@ fn compound_recasts_cannot_skip_an_earlier_static_wall() {
         .unwrap();
     }
     let c = bullet(&mut w, Vec2::new(-2.6, 2.65), Vec2::X * 240.);
-    // Without the wall the fifth recast must stop C at the current frontier
-    // when B parks, not at the prospective B-C impact near t = 0.85.
+    // The five fixtures share one parking event. C continues to the actual TOI.
     let mut jammed = w.clone();
     jammed.step(DT).unwrap();
     let stop = jammed.final_solid_time[b.index as usize];
     assert!((stop - 0.6).abs() < 0.002);
-    assert_eq!(jammed.final_solid_time[c.index as usize], stop);
-    assert!((jammed.body_transform(c).unwrap().p.x + 0.2).abs() < 0.001);
+    let t = jammed.final_solid_time[c.index as usize];
+    assert!((t - 0.85).abs() < 0.005, "{t}");
+    assert!(touching(&jammed, b, c));
 
     let wall = disk(&mut w, BodyDesc2d::static_at(Vec2::new(-1., 2.65)));
     w.step(DT).unwrap();
@@ -570,7 +570,7 @@ fn authoritative_previous_pose_survives_rebase_diff_and_binary() {
     assert_eq!(w.body_prev_transform(id).unwrap().p, start);
     assert_eq!(diff_world_state_2d_f64(&initial, &w), None);
     let mut other = w.clone();
-    other.bodies.history_mut(id.index as usize)[1].x += 1e-12;
+    other.bodies.history_mut(id.index as usize).previous.hi.x += 1e-12;
     assert!(matches!(
         diff_world_state_2d_f64(&w, &other),
         Some(WorldStateDiff2d::BodyField {
@@ -683,6 +683,183 @@ mod fixture_precision {
         w.attach_shape(b, s).unwrap()
     }
 
+    #[test]
+    fn rotated_and_shifted_fixtures_share_query_contact_and_sweep_centers() {
+        for rotated in [true, false] {
+            let mut w = scene(DVec2::ZERO);
+            let q = Rot2 { cos: 0.6, sin: 0.8 };
+            let (id, center) = if rotated {
+                let origin = DVec2::new(-f64::from(q.cos) * LARGE, -f64::from(q.sin) * LARGE);
+                let b = w
+                    .create_body_f64(
+                        origin,
+                        BodyDesc2d {
+                            rotation: q,
+                            ..BodyDesc2d::static_at(Vec2::ZERO)
+                        },
+                    )
+                    .unwrap();
+                let mut shape = circle();
+                shape.local_transform.p = Vec2::new(LARGE as f32, 1.);
+                (w.attach_shape(b, shape).unwrap(), Vec2::new(-0.8, 0.6))
+            } else {
+                let id = offset_wall(&mut w, LARGE, -(LARGE as f32));
+                w.shift_origin(DVec2::new(1., 0.)).unwrap();
+                (id, -Vec2::X)
+            };
+            w.sync_queries().unwrap();
+            assert_eq!(
+                w.fixture_offset(&w.shapes[id.index as usize], DVec2::ZERO),
+                DVec2::from(center)
+            );
+            let start = DVec2::from(center).offset(-Vec2::X * 2.);
+            let hit = w
+                .cast_ray_f64(start, Vec2::X, 4., CollisionFilter::ALL)
+                .unwrap();
+            assert_eq!(hit.shape_id, id);
+            assert!((hit.t - 1.5).abs() < 1e-6);
+            let mut out = Vec::new();
+            w.overlap_point(center, CollisionFilter::ALL, &mut out);
+            assert_eq!(out, [id]);
+            let mut discrete = w.clone();
+            let b = discrete
+                .create_body(BodyDesc2d::dynamic_at(center + Vec2::X * 0.75))
+                .unwrap();
+            discrete.attach_shape(b, circle()).unwrap();
+            discrete.step(DT).unwrap();
+            assert!((discrete.contacts[0].manifold.points()[0].separation + 0.25).abs() < 1e-6);
+            let b = w
+                .create_body_f64(
+                    start,
+                    BodyDesc2d {
+                        is_bullet: true,
+                        linear_velocity: Vec2::X * 240.,
+                        ..BodyDesc2d::default()
+                    },
+                )
+                .unwrap();
+            w.attach_shape(b, circle()).unwrap();
+            w.step(DT).unwrap();
+            assert!((w.final_solid_time[b.index as usize] - 0.25).abs() < 0.001);
+        }
+    }
+    #[test]
+    fn local_projection_and_ccd_cancel_both_translation_residuals() {
+        let mut w = scene(DVec2::ZERO);
+        let wall = w
+            .create_body(BodyDesc2d::static_at(Vec2::X * 1.75))
+            .unwrap();
+        w.attach_shape(wall, circle()).unwrap();
+        let body = w
+            .create_body(BodyDesc2d {
+                is_bullet: true,
+                linear_velocity: Vec2::X * 120.,
+                ..BodyDesc2d::dynamic_at(Vec2::X * 0.25)
+            })
+            .unwrap();
+        w.attach_shape(body, circle()).unwrap();
+        let delta = DVec2::new(LARGE, 0.);
+        w.shift_origin(delta).unwrap();
+        w.set_origin(-delta).unwrap();
+        assert_eq!(w.body_local_transform(body).unwrap().p.x, 0.25);
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut replay = scene(DVec2::ZERO);
+        replay.decode_binary_state(&bytes).unwrap();
+        for world in [&mut w, &mut replay] {
+            world.step(DT).unwrap();
+            assert!((world.final_solid_time[body.index as usize] - 0.25).abs() < 0.001);
+        }
+        assert_eq!(diff_world_state_2d_f64(&w, &replay), None);
+    }
+    #[test]
+    fn coincident_high_words_preserve_pair_separation_and_joint_sleep() {
+        let mut w = scene(DVec2::ZERO);
+        let wall = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        w.attach_shape(wall, circle()).unwrap();
+        let body = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::X * 0.75))
+            .unwrap();
+        w.attach_shape(body, circle()).unwrap();
+        let shift = DVec2::new(LARGE, 0.);
+        w.shift_origin(shift).unwrap();
+        w.step(DT).unwrap();
+        assert_eq!(w.contacts[0].manifold.points()[0].separation, -0.25);
+        let mut w = scene(DVec2::ZERO);
+        let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+        w.attach_shape(b, circle()).unwrap();
+        let mut desc = JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.);
+        if let JointKind2d::Distance {
+            min_length,
+            max_length,
+            ..
+        } = &mut desc.kind
+        {
+            *min_length = 0.;
+            *max_length = 3.;
+        }
+        desc.hertz = 0.001;
+        w.create_joint(desc).unwrap();
+        w.shift_origin(shift).unwrap();
+        w.set_origin(-shift).unwrap();
+        for _ in 0..120 {
+            w.step(DT).unwrap();
+        }
+        assert_eq!(w.is_body_awake(b), Some(false));
+    }
+    #[test]
+    fn fractional_rebases_restore_contact_residuals_and_digest() {
+        let mut w = scene(DVec2::ZERO);
+        for desc in [
+            BodyDesc2d::static_at(Vec2::ZERO),
+            BodyDesc2d::dynamic_at(Vec2::X * 0.75),
+        ] {
+            let b = w.create_body(desc).unwrap();
+            w.attach_shape(b, circle()).unwrap();
+        }
+        w.step(DT).unwrap();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        for _ in 0..8 {
+            for x in [0.1, 50000., 0.] {
+                w.set_origin(DVec2::new(x, -x)).unwrap();
+            }
+            assert_eq!(w.contacts[0].point_error, [DVec2::ZERO; 2]);
+            assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+        }
+    }
+    #[test]
+    fn move_residual_survives_teleport_with_the_same_high_word() {
+        let mut w = scene(DVec2::ZERO);
+        let b = w
+            .create_body(BodyDesc2d {
+                linear_velocity: Vec2::X * 15.,
+                ..BodyDesc2d::dynamic_at(Vec2::X * 0.25)
+            })
+            .unwrap();
+        w.step(DT).unwrap();
+        let delta = DVec2::new(LARGE, 0.);
+        w.shift_origin(delta).unwrap();
+        w.set_body_transform(
+            b,
+            WorldTransform2F64 {
+                p: -delta,
+                q: Rot2::IDENTITY,
+            },
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut replay = scene(DVec2::ZERO);
+        replay.decode_binary_state(&bytes).unwrap();
+        for world in [&mut w, &mut replay] {
+            world.shift_origin(-delta).unwrap();
+            let m = &world.moved_bodies()[0];
+            assert_eq!(m.prev_transform.p.x, 0.25);
+            assert_eq!(m.transform.p.x, 0.5);
+            assert_eq!(world.body_transform(b).unwrap().p.x, 0.);
+        }
+    }
     #[test]
     fn fixture_relative_rays_preserve_either_small_term() {
         for (body, offset, anchor, dir) in OFFSETS {

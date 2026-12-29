@@ -57,7 +57,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         &body,
                         precision::FixtureFrame {
                             body: body.transform,
-                            precise: absolute(ordinal).map(|p| (p, self.local_origin())),
+                            precise: absolute(ordinal).map(|p| (p.into(), self.local_origin())),
                         },
                     )?;
                     if desc.body_type == BodyType::Dynamic && !shape.is_sensor {
@@ -123,6 +123,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             out.push(id);
         }
         self.shapes.truncate(self.shape_ids.high_water_mark());
+        if count > 0 {
+            self.update_shape_order(true);
+        }
         Ok(())
     }
 

@@ -3,65 +3,41 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct ShapeRanks(pub baryx_core::binary::ShapeOrderCache);
-impl core::fmt::Debug for ShapeRanks {
+pub(super) struct ShapeOrderIndex(pub baryx_core::binary::ShapeOrderCache);
+impl Clone for ShapeOrderIndex {
+    fn clone(&self) -> Self {
+        let mut index = Self::default();
+        index.0.epoch = self.0.epoch;
+        index.0.ranks.clone_from(&self.0.ranks);
+        index
+    }
+}
+impl core::fmt::Debug for ShapeOrderIndex {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ShapeRanks")
+        f.debug_struct("ShapeOrderIndex")
             .field("epoch", &self.0.epoch)
             .finish_non_exhaustive()
     }
 }
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    pub(super) fn prepare_shape_order(&mut self) {
-        if self.config.enable_determinism_log
-            && self.rank_cache.0.epoch != Some(self.shape_ids.epoch())
-        {
-            self.rank_cache.0.fill(
-                self.shape_ids.epoch(),
-                self.shapes
-                    .iter()
-                    .filter(|s| s.alive)
-                    .map(|s| s.attached_at),
-            );
+    // The empty index encodes ascending attachment order. Tail appends and
+    // removals preserve that representation without scanning the live slots.
+    pub(super) fn update_shape_order(&mut self, may_invert: bool) {
+        if !may_invert && self.rank_cache.0.ranks.is_empty() {
+            self.rank_cache.0.epoch = Some(self.shape_ids.epoch());
+            return;
         }
-    }
-    // A read-only diff cannot refresh the cache. Ascending live slots already
-    // encode their ordinal, so only cold, inverted streams need a rank scan.
-    pub(super) fn shape_rank_reader(&self) -> impl Fn(usize, usize) -> Option<u32> + '_ {
-        let cache = &self.rank_cache.0;
-        let current = cache.epoch == Some(self.shape_ids.epoch());
-        let live = self.shapes.iter().enumerate().filter(|(_, s)| s.alive);
-        let inverted = !current && !live.clone().map(|(_, s)| s.attached_at).is_sorted();
-        move |slot, ordinal| {
-            if current {
-                cache.ranks.get(ordinal).copied()
-            } else if inverted {
-                let key = (self.shapes[slot].attached_at, slot);
-                Some(
-                    1 + live
-                        .clone()
-                        .filter(|(i, s)| (s.attached_at, *i) < key)
-                        .count() as u32,
-                )
-            } else {
-                None
-            }
-        }
-    }
-    pub(super) fn shape_order_ranks(&self) -> alloc::borrow::Cow<'_, [u32]> {
-        if self.rank_cache.0.epoch == Some(self.shape_ids.epoch()) {
-            return alloc::borrow::Cow::Borrowed(&self.rank_cache.0.ranks);
-        }
-        let mut scratch = baryx_core::binary::ShapeOrderCache::default();
-        scratch.fill(
+        self.rank_cache.0.fill(
             self.shape_ids.epoch(),
             self.shapes
                 .iter()
                 .filter(|s| s.alive)
                 .map(|s| s.attached_at),
         );
-        alloc::borrow::Cow::Owned(scratch.ranks)
+    }
+    pub(super) fn shape_order_ranks(&self) -> &[u32] {
+        &self.rank_cache.0.ranks
     }
 
     pub(super) fn hash_pool_state(&self, h: &mut CanonicalHasher) {
@@ -179,10 +155,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 h.push_u64(self.body_user_data.get(idx).copied().unwrap_or_default());
                 if Pos::DOUBLE {
                     h.push_dvec2(self.bodies.previous(idx))?;
-                    let low = &self.bodies.history(idx)[2..];
+                    let low = self.bodies.history(idx).errors();
                     if low != [DVec2::ZERO; 2] {
                         h.push_u32(u32::from_le_bytes(*b"BP64"));
-                        for &e in low {
+                        for e in low {
                             h.push_dvec2(e)?;
                         }
                     }
@@ -241,7 +217,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 h.push_vec2(target.displacement)?;
             }
         }
-        let shape_ranks = self.shape_rank_reader();
+        let shape_ranks = self.shape_order_ranks();
         for (live_idx, (idx, s)) in self
             .shapes
             .iter()
@@ -252,7 +228,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             h.push_u32(idx as u32);
             h.push_u64(s.body_id.raw());
             h.push_u32(s.next_body_shape);
-            if let Some(rank) = shape_ranks(idx, live_idx) {
+            if let Some(rank) = shape_ranks.get(live_idx).copied() {
                 h.push_u32(u32::from_le_bytes(*b"ORD2"));
                 h.push_u32(rank);
             }

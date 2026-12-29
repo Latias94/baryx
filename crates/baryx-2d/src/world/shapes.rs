@@ -90,6 +90,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Arc::make_mut(&mut self.shape_revision);
         self.shapes[s_idx] = shape;
         self.finish_attach(body_id, body_type, 1);
+        self.update_shape_order(s_idx + 1 != self.shapes.len());
         Ok(ShapeId::from_raw(index, generation))
     }
     pub(super) fn finish_attach(&mut self, body_id: BodyId, body_type: BodyType, count: u32) {
@@ -103,6 +104,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
         let mut cursor = body.first_shape;
         let mut sensors_only = true;
+
         // The intrusive list starts at the last fixture attached.
         for offset in 0..count {
             let s = &mut self.shapes[cursor as usize];
@@ -117,6 +119,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.stage_shape(id);
             }
         }
+
         if body.disabled {
             return;
         }

@@ -267,7 +267,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) {
         let body_pos = |i: usize| {
             if Pos::DOUBLE {
-                self.bodies.position(i).sub_to_f32(origin)
+                self.bodies.history(i).current.local(origin)
             } else {
                 self.bodies[i].transform.p - bvh_offset
             }

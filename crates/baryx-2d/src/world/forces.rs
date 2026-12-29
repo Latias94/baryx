@@ -362,7 +362,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
             // Rebase body origin into the explosion-centered frame for far-origin invariance.
             let body_p_rel = if Pos::DOUBLE {
-                self.bodies.position(b_idx).sub_to_f32(blast_world)
+                self.bodies.history(b_idx).current.local(blast_world)
             } else {
                 b.transform.p - blast_local
             };

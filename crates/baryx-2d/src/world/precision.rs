@@ -1,13 +1,64 @@
 //! Position precision and authoritative transforms for the shared simulation.
 use super::*;
-use baryx_foundation::math::{canonicalize_zero_f64, compensated_offset_2d, compensated_sum3_f64};
+use baryx_foundation::math::{canonicalize_zero_f64, compensated_offset_2d, compensated_sum4_f64};
+/// An authoritative coordinate and its unrounded translation residual.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct WidePosition2d {
+    pub(super) hi: DVec2,
+    pub(super) lo: DVec2,
+}
+impl From<DVec2> for WidePosition2d {
+    fn from(hi: DVec2) -> Self {
+        Self {
+            hi,
+            lo: DVec2::ZERO,
+        }
+    }
+}
+impl WidePosition2d {
+    pub(super) fn shifted(self, delta: DVec2) -> Self {
+        let (hi, lo) = translated(self.hi, self.lo, delta);
+        Self { hi, lo }
+    }
+    pub(super) fn relative(self, anchor: Self) -> DVec2 {
+        DVec2::new(
+            compensated_sum4_f64(self.hi.x, -anchor.hi.x, self.lo.x, -anchor.lo.x),
+            compensated_sum4_f64(self.hi.y, -anchor.hi.y, self.lo.y, -anchor.lo.y),
+        )
+    }
+    pub(super) fn local(self, origin: DVec2) -> Vec2 {
+        self.relative(origin.into()).sub_to_f32(DVec2::ZERO)
+    }
+}
+/// The two poses travel with their respective residuals through solver set migrations.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PoseHistory2d {
+    pub(super) current: WidePosition2d,
+    pub(super) previous: WidePosition2d,
+}
+impl PoseHistory2d {
+    pub(super) fn at(&self, previous: bool) -> WidePosition2d {
+        if previous {
+            self.previous
+        } else {
+            self.current
+        }
+    }
+    pub(super) fn errors(&self) -> [DVec2; 2] {
+        [self.current.lo, self.previous.lo]
+    }
+}
 mod sealed {
     use super::*;
     pub trait Sealed: Sized {
-        fn pose(local: Transform2, history: &[DVec2], previous: bool) -> Self::Transform
+        fn pose(
+            local: Transform2,
+            history: Option<&PoseHistory2d>,
+            previous: bool,
+        ) -> Self::Transform
         where
             Self: WorldPos2;
-        fn center(local: Vec2, history: &[DVec2], offset: Vec2) -> Self;
+        fn center(local: Vec2, history: Option<&PoseHistory2d>, offset: Vec2) -> Self;
         fn create(world: &mut World2dCore<Self>, desc: BodyDesc2d) -> Result<BodyId, PhysicsError>
         where
             Self: WorldPos2;
@@ -32,7 +83,13 @@ pub trait WorldPos2:
     sealed::Sealed + Copy + Default + core::fmt::Debug + Send + Sync + 'static
 {
     /// Additional position storage per solver row. Empty for local f32 positions.
-    type History: Copy + Default + core::fmt::Debug + AsRef<[DVec2]> + AsMut<[DVec2]> + Send + Sync;
+    type History: Copy
+        + Default
+        + core::fmt::Debug
+        + AsRef<[PoseHistory2d]>
+        + AsMut<[PoseHistory2d]>
+        + Send
+        + Sync;
     /// Whether authoritative positions use double precision.
     const DOUBLE: bool;
     /// Widen an absolute position.
@@ -43,7 +100,7 @@ pub trait WorldPos2:
     type Transform: Copy + core::fmt::Debug + Send + Sync;
 }
 impl WorldPos2 for Vec2 {
-    type History = [DVec2; 0];
+    type History = [PoseHistory2d; 0];
     const DOUBLE: bool = false;
     fn to_dvec2(self) -> DVec2 {
         self.into()
@@ -54,10 +111,10 @@ impl WorldPos2 for Vec2 {
     type Transform = Transform2;
 }
 impl sealed::Sealed for Vec2 {
-    fn pose(local: Transform2, _: &[DVec2], _: bool) -> Transform2 {
+    fn pose(local: Transform2, _: Option<&PoseHistory2d>, _: bool) -> Transform2 {
         local
     }
-    fn center(local: Vec2, _: &[DVec2], _: Vec2) -> Self {
+    fn center(local: Vec2, _: Option<&PoseHistory2d>, _: Vec2) -> Self {
         local
     }
     fn create(world: &mut World2d, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
@@ -78,8 +135,8 @@ impl sealed::Sealed for Vec2 {
 }
 #[cfg(feature = "f64-world")]
 impl WorldPos2 for DVec2 {
-    // Current and previous position followed by their frame translation errors.
-    type History = [DVec2; 4];
+    // The f32 specialization keeps the same accessors with zero storage.
+    type History = [PoseHistory2d; 1];
     const DOUBLE: bool = true;
     fn to_dvec2(self) -> DVec2 {
         self
@@ -91,17 +148,34 @@ impl WorldPos2 for DVec2 {
 }
 #[cfg(feature = "f64-world")]
 impl sealed::Sealed for DVec2 {
-    fn pose(local: Transform2, history: &[DVec2], previous: bool) -> WorldTransform2F64 {
+    fn pose(
+        local: Transform2,
+        history: Option<&PoseHistory2d>,
+        previous: bool,
+    ) -> WorldTransform2F64 {
         WorldTransform2F64 {
-            p: history[usize::from(previous)],
+            p: history.expect("hybrid pose").at(previous).hi,
             q: local.q,
         }
     }
-    fn center(_: Vec2, history: &[DVec2], offset: Vec2) -> Self {
-        history[0].offset(offset)
+    fn center(_: Vec2, history: Option<&PoseHistory2d>, offset: Vec2) -> Self {
+        history
+            .expect("hybrid pose")
+            .current
+            .shifted(-DVec2::from(offset))
+            .hi
     }
     fn create(world: &mut World2dF64, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
-        world.create_body_f64(world.origin.offset(desc.position), desc)
+        let position = WidePosition2d::from(world.origin).shifted(-DVec2::from(desc.position));
+        if !position.hi.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let id = world.local_create_body(desc)?;
+        *world.bodies.history_mut(id.index as usize) = PoseHistory2d {
+            current: position,
+            previous: position,
+        };
+        Ok(id)
     }
     fn sync(
         world: &mut World2dF64,
@@ -123,14 +197,21 @@ impl sealed::Sealed for DVec2 {
 #[derive(Clone, Copy)]
 pub(super) struct FixtureFrame {
     pub(super) body: Transform2,
-    pub(super) precise: Option<(DVec2, DVec2)>,
+    pub(super) precise: Option<(WidePosition2d, DVec2)>,
 }
 impl FixtureFrame {
     pub(super) fn position(self, offset: Vec2) -> DVec2 {
         let q = self.body.q;
-        let Some((p, anchor)) = self.precise else {
+        let Some((wide, anchor)) = self.precise else {
             return DVec2::from(self.body.p).offset(q.rotate(offset));
         };
+        let p = wide.hi;
+        if wide.lo != DVec2::ZERO {
+            return self.wide_position(offset).relative(anchor.into());
+        }
+        Self::rotated_position(p, q, offset, anchor)
+    }
+    fn rotated_position(p: DVec2, q: Rot2, offset: Vec2, anchor: DVec2) -> DVec2 {
         if q == Rot2::IDENTITY || offset == Vec2::ZERO {
             return compensated_offset_2d(p, offset, anchor);
         }
@@ -138,9 +219,25 @@ impl FixtureFrame {
         let (c, s) = (f64::from(q.cos), f64::from(q.sin));
         let (x, y) = (f64::from(offset.x), f64::from(offset.y));
         DVec2::new(
-            compensated_sum3_f64(p.x, c * x - s * y, -anchor.x),
-            compensated_sum3_f64(p.y, s * x + c * y, -anchor.y),
+            compensated_sum4_f64(p.x, c * x, -(s * y), -anchor.x),
+            compensated_sum4_f64(p.y, s * x, c * y, -anchor.y),
         )
+    }
+    // Preserve both products and the low word through pairwise cancellation.
+    pub(super) fn wide_position(self, offset: Vec2) -> WidePosition2d {
+        let (p, _) = self.precise.expect("hybrid fixture");
+        let q = self.body.q;
+        if offset == Vec2::ZERO {
+            return p;
+        }
+        if q == Rot2::IDENTITY {
+            return p.shifted(-DVec2::from(offset));
+        }
+        // Recover the exact product-sum remainder against the rounded high
+        // word before including any inherited translation residual.
+        let hi = Self::rotated_position(p.hi, q, offset, DVec2::ZERO);
+        let lo = Self::rotated_position(p.hi, q, offset, hi);
+        WidePosition2d { hi, lo }.shifted(-p.lo)
     }
     pub(super) fn compose(self, local: Transform2) -> Transform2 {
         if self.precise.is_none() {
@@ -166,7 +263,7 @@ impl<P: WorldPos2> BodyStore<P> {
             self[i].transform
         };
         let precise = if P::DOUBLE {
-            Some((self.history(i)[usize::from(previous)], anchor))
+            Some((self.history(i).at(previous), anchor))
         } else {
             body.p -= anchor.sub_to_f32(DVec2::ZERO);
             None
@@ -206,7 +303,7 @@ impl<P: WorldPos2> storage::World2d<P> {
         let local = self.body_local_transform(id)?;
         Some(P::pose(
             local,
-            self.bodies.history(id.index as usize),
+            self.bodies.pose_history(id.index as usize),
             false,
         ))
     }
@@ -218,7 +315,7 @@ impl<P: WorldPos2> storage::World2d<P> {
         let i = id.index as usize;
         Some(P::pose(
             self.bodies[i].prev_transform,
-            self.bodies.history(i),
+            self.bodies.pose_history(i),
             true,
         ))
     }
@@ -231,7 +328,7 @@ impl<P: WorldPos2> storage::World2d<P> {
         let b = &self.bodies[i];
         let center = P::center(
             b.world_center,
-            self.bodies.history(i),
+            self.bodies.pose_history(i),
             b.transform.q.rotate(b.local_center),
         );
         if b.disabled || b.quarantined {
@@ -260,7 +357,7 @@ impl<P: WorldPos2> storage::World2d<P> {
             {
                 visit(
                     BodyId::from_raw(i as u32, g),
-                    P::pose(b.transform, self.bodies.history(i), false),
+                    P::pose(b.transform, self.bodies.pose_history(i), false),
                 );
             }
         }
@@ -401,8 +498,6 @@ impl World2dF64 {
     fn change_frame(&mut self, new_origin: DVec2, shift: DVec2) -> Result<(), PhysicsError> {
         let new_origin = canonical_position(new_origin);
         let shifted = |p: DVec2| canonical_position(p - shift);
-        let pose = |h: &[DVec2], i: usize| translated(h[i], h[i + 2], shift);
-        let project = |p: DVec2| shifted(p).sub_to_f32(new_origin);
         if !shift.is_finite()
             || self.moves.iter().any(|m| {
                 !shifted(m.prev_transform.p).is_finite() || !shifted(m.transform.p).is_finite()
@@ -417,76 +512,82 @@ impl World2dF64 {
             if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.bodies[idx].quarantined
             {
-                let wp = pose(self.bodies.history(idx), 0).0;
-                let local_p = wp.sub_to_f32(new_origin);
+                let wp = self.bodies.history(idx).current.shifted(shift);
+                let local_p = wp.local(new_origin);
                 let b = &self.bodies[idx];
                 self.validate_pose_bounds(idx, local_p, b.transform.q, Some((wp, new_origin)))?;
-                let previous = pose(self.bodies.history(idx), 1).0;
-                if !previous.is_finite()
+                let previous = self.bodies.history(idx).previous.shifted(shift);
+                if !previous.hi.is_finite()
                     || !local_p.is_finite()
-                    || !previous.sub_to_f32(new_origin).is_finite()
+                    || !previous.local(new_origin).is_finite()
                     || !(local_p + b.transform.q.rotate(b.local_center)).is_finite()
                 {
                     return Err(PhysicsError::NonFinite);
                 }
             }
         }
-        let frame_delta = (new_origin - self.origin) + shift;
-        let delta = frame_delta.sub_to_f32(DVec2::ZERO);
+        let frame_delta = WidePosition2d::from(new_origin)
+            .shifted(self.origin)
+            .shifted(-shift);
+        let delta = frame_delta.local(DVec2::ZERO);
         if !delta.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
         if self.targets.iter().any(|t| {
-            !translated(t.world, t.error, shift)
-                .0
-                .sub_to_f32(new_origin)
-                .is_finite()
+            !(WidePosition2d {
+                hi: t.world,
+                lo: t.error,
+            })
+            .shifted(shift)
+            .local(new_origin)
+            .is_finite()
         }) {
             return Err(PhysicsError::NonFinite);
         }
 
-        self.rebase_publications(frame_delta, shift != DVec2::ZERO, |moves, i, m| {
+        // Publications can outlive a teleport or slot reuse.
+        self.rebase_publications(frame_delta, shift != DVec2::ZERO, |moves, errors, i, m| {
             if let Some(record) = moves.get(i) {
+                let [current, previous] = errors[i];
                 (
-                    project(record.prev_transform.p),
-                    project(record.transform.p),
+                    WidePosition2d {
+                        hi: record.prev_transform.p,
+                        lo: previous,
+                    }
+                    .shifted(shift)
+                    .local(new_origin),
+                    WidePosition2d {
+                        hi: record.transform.p,
+                        lo: current,
+                    }
+                    .shifted(shift)
+                    .local(new_origin),
                 )
             } else {
                 (m.prev_transform.p - delta, m.transform.p - delta)
             }
         })?;
-        // A live move normally publishes this exact history. Moves can also
-        // refer to retired generations, whose output is independent of the slot.
-        for (i, m) in self.moves.iter_mut().enumerate() {
-            let id = m.body_id;
-            let history = self
-                .body_ids
-                .is_valid(id.index, id.generation)
-                .then(|| self.bodies.history(id.index as usize));
-            let advance = |p, k: usize| match history {
-                Some(h) if h[k] == p => pose(h, k).0,
-                _ => shifted(p),
-            };
-            m.transform.p = advance(m.transform.p, 0);
-            m.prev_transform.p = advance(m.prev_transform.p, 1);
-            if let Some(local) = self.moved_bodies.get_mut(i) {
-                local.transform.p = m.transform.p.sub_to_f32(new_origin);
-                local.prev_transform.p = m.prev_transform.p.sub_to_f32(new_origin);
-            }
+        for (m, e) in self.moves.iter_mut().zip(&mut self.move_errors) {
+            (m.transform.p, e[0]) = translated(m.transform.p, e[0], shift);
+            (m.prev_transform.p, e[1]) = translated(m.prev_transform.p, e[1], shift);
         }
         for t in &mut self.targets {
             (t.world, t.error) = translated(t.world, t.error, shift);
-            t.local.p = t.world.sub_to_f32(new_origin);
+            t.local.p = WidePosition2d {
+                hi: t.world,
+                lo: t.error,
+            }
+            .local(new_origin);
         }
         for idx in 0..self.bodies.len() {
             if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.bodies[idx].quarantined
             {
                 let h = self.bodies.history_mut(idx);
-                (h[0], h[2]) = pose(h, 0);
-                (h[1], h[3]) = pose(h, 1);
-                let local_p = h[0].sub_to_f32(new_origin);
-                let local_prev = h[1].sub_to_f32(new_origin);
+                h.current = h.current.shifted(shift);
+                h.previous = h.previous.shifted(shift);
+                let local_p = h.current.local(new_origin);
+                let local_prev = h.previous.local(new_origin);
                 let b = &mut self.bodies[idx];
 
                 b.transform.p = local_p;
@@ -509,6 +610,12 @@ impl World2dF64 {
     }
     pub(super) fn publish_moves_f64(&mut self) {
         self.moves.clear();
+        self.move_errors.clear();
+        self.move_errors.extend(
+            self.moved_bodies
+                .iter()
+                .map(|m| self.bodies.history(m.body_id.index as usize).errors()),
+        );
         self.moves.extend(self.moved_bodies.iter().map(|m| {
             let i = m.body_id.index as usize;
             BodyMoveRecord2d {

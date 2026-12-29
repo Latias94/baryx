@@ -318,6 +318,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.sweep_segments[i] = Segment::Slide(self.slides.len());
             self.slides.push(Slide {
                 body: i,
+                prefix: st.delta_pos,
+                previous: impact.segments[0],
                 start,
                 end: 1.,
                 delta,

@@ -182,6 +182,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     origin: Pos,
 
     moves: Vec<BodyMoveRecord2d<Pos::Transform>>,
+    move_errors: Vec<[DVec2; 2]>,
     empty_roots: reconcile::EmptyRoots<Pos>,
     custom: custom::Custom2d,
     friction_combiner: Option<Combiner2d>,
@@ -205,7 +206,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     // Geometry and descriptors change only at topology boundaries. AABB caches
     // are rebuilt on restore and never participate in a snapshot digest.
     shape_revision: Arc<()>,
-    rank_cache: digest::ShapeRanks,
+    rank_cache: digest::ShapeOrderIndex,
     compounds: Arc<compound::Bindings>,
     shapes: Vec<ShapeRecord2d>,
     joints: storage::SharedRows<JointRecord2d>,
@@ -400,6 +401,7 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
         Self {
             origin: self.origin,
             moves: self.moves.clone(),
+            move_errors: self.move_errors.clone(),
             empty_roots: self.empty_roots.clone(),
             custom: {
                 let mut copy = self.custom.clone();
@@ -423,7 +425,7 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
             bodies: self.bodies.clone(),
             targets: self.targets.clone(),
             shape_revision: self.shape_revision.clone(),
-            rank_cache: Default::default(),
+            rank_cache: self.rank_cache.clone(),
             compounds: self.compounds.clone(),
             shapes: self.shapes.clone(),
             joints: self.joints.clone(),
@@ -508,6 +510,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Self {
             origin: Pos::default(),
             moves: Vec::new(),
+            move_errors: Vec::new(),
             step_index: 0,
             prev_substep_h: 0.0,
             gravity,

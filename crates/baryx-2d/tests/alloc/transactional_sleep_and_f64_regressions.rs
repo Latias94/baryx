@@ -18,6 +18,9 @@ fn at(x: f32) -> Transform2 {
 #[derive(Clone)]
 struct Counter([BodyId; 1], u8);
 impl UserConstraint2d for Counter {
+    fn prevents_sleep(&self) -> bool {
+        false
+    }
     fn jacobian(&self, _: usize, _: BodyId) -> (Vec2, f32) {
         (Vec2::X, 0.)
     }
@@ -331,4 +334,74 @@ fn world_2d_transactional_sleep_and_f64() {
         hybrid::dropped_finalized_step_restores_previous_positions();
         hybrid::point_impulse_preserves_sub_ulp_lever_arm();
     }
+}
+
+#[test]
+fn static_teleport_replay_reuses_retired_snapshot_pages() {
+    crate::measure();
+    let mut w = world();
+    let id = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    w.attach_shape(id, disk()).unwrap();
+    w.set_body_transform(id, at(1.)).unwrap();
+    let mut anchor = World2dSnapshot::default();
+    w.capture_snapshot(&mut anchor);
+    let mut ring: [World2dSnapshot; 16] = Default::default();
+    let mut replay = || {
+        for slot in &mut ring {
+            w.restore_snapshot(&anchor).unwrap();
+            w.step_default(DT).unwrap();
+            assert!(
+                w.moved_bodies()
+                    .iter()
+                    .any(|m| m.body_id == id && m.teleported)
+            );
+            w.capture_snapshot(slot);
+        }
+    };
+    for _ in 0..4 {
+        replay();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..8 {
+        replay();
+    }
+    assert_eq!(crate::ALLOC.counts(), before);
+}
+
+#[test]
+fn recycled_shape_order_and_mixed_contact_diff_need_no_warmup() {
+    crate::measure();
+    let mut w = world();
+    let fixed = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let mut extra = disk();
+    extra.local_transform.p = Vec2::X * -5.;
+    let first = w.attach_shape(fixed, extra.clone()).unwrap();
+    let mut balls = Vec::new();
+    for i in 0..128 {
+        let p = Vec2::X * (i as f32 * 3.);
+        let mut support = disk();
+        support.local_transform.p = p;
+        w.attach_shape(fixed, support).unwrap();
+        let b = w.create_body(BodyDesc2d::dynamic_at(p + Vec2::Y)).unwrap();
+        w.attach_shape(b, disk()).unwrap();
+        balls.push(b);
+    }
+    w.step_default(DT).unwrap();
+    for &id in balls.iter().step_by(2) {
+        w.set_body_sleeping(id, true).unwrap();
+    }
+    w.detach_shape(first).unwrap();
+    let next = w.attach_shape(fixed, extra).unwrap();
+    assert_eq!(first.index, next.index);
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let mut copy = world();
+    copy.restore_snapshot(&snap).unwrap();
+    let before = crate::ALLOC.counts();
+    assert_eq!(diff_world_state_2d(&copy, &w), None);
+    assert_eq!(
+        copy.state_digest(DigestMode::ExactInternal).unwrap(),
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+    assert_eq!(crate::ALLOC.counts(), before);
 }

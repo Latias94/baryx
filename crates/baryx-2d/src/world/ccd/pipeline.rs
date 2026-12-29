@@ -32,7 +32,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     // Commit only the dequeued prefix. Any retained motion is a fresh
     // prediction, so both participants must finish transitioning before casts.
-    fn commit_impact(&mut self, i: usize, j: usize, hit: Impact) {
+    fn commit_impact(&mut self, i: usize, j: usize, hit: Impact, recasts: &mut RecastScratch) {
         let t = hit.hit.fraction;
         let enc = self.solver_scratch.body_to_encoded[i];
         let slot = decode_state_index(enc);
@@ -49,7 +49,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .get(j)
             .is_some_and(|s| s.body_type() == BodyType::Dynamic);
         if dynamic {
-            self.ensure_sweep_body(j);
+            self.ensure_sweep_body(j, recasts);
             self.stop_at(j, t);
         }
         let mut target = self.motion(j).0;
@@ -232,53 +232,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hits.clear();
         let mut sensor_hits = core::mem::take(&mut self.sweep_sensor_hits);
         sensor_hits.clear();
-        // Parked bodies have no solver trajectory and must not be woken just
-        // to detect a kinematic trigger crossing. Sweep from the moving side.
-        if kin_pad > 0. {
-            for leaf in &self.sweep_leaves {
-                let shape = &self.shapes[leaf.leaf_id as usize];
-                let i = shape.body_id.index as usize;
-                if is_dynamic_state(self.solver_scratch.body_to_encoded[i]) {
-                    continue;
-                }
-                let (st, angular_travel) = self.motion(i);
-                if st.delta_pos == Vec2::ZERO && angular_travel == 0. {
-                    continue;
-                }
-                let path = Motion {
-                    travelled: Vec2::ZERO,
-                    rotation: Rot2::IDENTITY,
-                    delta: st.delta_pos,
-                    angle: st.signed_angle,
-                    elapsed: 0.,
-                    last: None,
-                };
-                let sweep = path.fixture(leaf.leaf_id, self);
-                for (tree, kinematic_only) in [
-                    (self.sleeping_bvh.committed(), false),
-                    (self.static_bvh.committed(), false),
-                    (&self.sweep_bvh, true),
-                ] {
-                    tree.query_aabb_with(
-                        leaf.bounds,
-                        shape.filter,
-                        self.config.simd_mode,
-                        |other| {
-                            // Awake dynamics already sweep the relative motion below.
-                            if kinematic_only
-                                && self.body_type(self.shapes[other as usize].body_id)
-                                    != Some(BodyType::Kinematic)
-                            {
-                                return;
-                            }
-                            if let Some(hit) = self.sensor_sweep_hit(i, sweep, other, filter) {
-                                sensor_hits.push(hit);
-                            }
-                        },
-                    );
-                }
-            }
-        }
         for &id in &self.solver_scratch.dynamic_awake_bodies {
             let i = id as usize;
             let bullet = self.is_bullet(i);
@@ -308,14 +261,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 elapsed: 0.,
                 last: None,
             };
-            self.collect_impacts(i, path, &opt, |hit| hits.push(hit), &mut sensor_hits);
+            self.collect_impacts(i, path, &opt, |hit| hits.push(hit));
         }
         // Heapify once. Newly clamped targets add individual O(log M) entries
         // without repeatedly sorting the remaining M initial predictions.
         let mut hits = BinaryHeap::from(hits);
         let mut recasts = core::mem::take(&mut self.recasts);
         recasts.counts.resize(self.bodies.len(), 0);
-        // Only bodies active at the start of this sweep can spend recasts.
+        recasts.charged.resize(self.bodies.len(), false);
+        recasts.woken.clear();
+        recasts.stopped.clear();
+        recasts.touched.clear();
         for &i in &self.active {
             recasts.counts[i] = 0;
         }
@@ -328,10 +284,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .max(64);
         let mut frontier = 0.;
         for _ in 0..max_pops {
-            let Some(hit) = hits.pop() else {
+            let Some(mut hit) = hits.pop() else {
                 break;
             };
-            frontier = hit.hit.fraction;
+            frontier = max_f32(frontier, hit.hit.fraction);
+            hit.hit.fraction = frontier;
             let Some([i, j]) = self.current_impact_bodies(&hit) else {
                 continue;
             };
@@ -343,7 +300,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             };
             let t = frontier;
             let first_slide = self.slides.len();
-            self.commit_impact(i, j, hit);
+            self.commit_impact(i, j, hit, &mut recasts);
 
             // Both endpoints now have their new segments. Do not run hooks,
             // wake targets or apply impulses for a future slide prediction.
@@ -353,18 +310,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     filter,
                     hooks,
                     bullet: self.is_bullet(slide.body),
-                    fast_static: false,
+                    fast_static: true,
                     angular_travel: 0.,
                 };
-                self.collect_impacts(
-                    slide.body,
-                    path,
-                    &opt,
-                    |hit| hits.push(hit),
-                    &mut sensor_hits,
-                );
+                self.collect_impacts(slide.body, path, &opt, |hit| hits.push(hit));
             }
-            if t < 1. && ((bullets > 0 && self.config.enable_dynamic_ccd) || self.sensor_count > 0)
+            if t < 1.
+                && ((bullets > 0 && self.config.enable_dynamic_ccd)
+                    || !self.slides.is_empty()
+                    || self.is_bullet(j))
             {
                 let opt = SweepOptions {
                     filter,
@@ -377,39 +331,32 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     if self.sweep_segments[body] == Segment::Parked
                         && (body == i || hit.segments[1] != Segment::Parked)
                     {
-                        self.recast_clamped(
-                            body,
-                            t,
-                            &opt,
-                            &mut hits,
-                            &mut recasts,
-                            &mut sensor_hits,
-                        );
+                        self.recast_clamped(body, t, &opt, &mut hits, &mut recasts);
                     }
                 }
                 // A budget stop is at this dequeue's time, never a cast's
                 // predicted TOI. Each stopped body becomes a target once.
                 while let Some(body) = recasts.stopped.pop() {
+                    // A conservative stop introduces another distinct obstacle.
+                    recasts.finish_event();
                     self.stop_at(body, t);
-                    self.recast_clamped(body, t, &opt, &mut hits, &mut recasts, &mut sensor_hits);
+                    self.recast_clamped(body, t, &opt, &mut hits, &mut recasts);
                 }
             }
+            recasts.finish_event();
         }
         // Only the last popped time has been verified when the queue jams.
-        // Validate both segments before parking any endpoint. Otherwise a stop
-        // here could invalidate a second live pair sharing the same body.
-        let mut hits = hits.into_vec();
-        // Partition in place so the full undequeued count remains observable.
-        let mut live = 0;
-        for k in 0..hits.len() {
-            if self.current_impact_bodies(&hits[k]).is_some() {
-                hits.swap(live, k);
-                live += 1;
-            }
-        }
-        for hit in &hits[..live] {
-            for i in self.impact_bodies(hit) {
-                if is_dynamic_state(self.solver_scratch.body_to_encoded[i]) {
+        // A newly frozen trajectory can obstruct a body with no queued hit.
+        // Stop all unverified dynamics together before sampling the final suffix.
+        let hits = hits.into_vec();
+        if frontier < 1.
+            && hits
+                .iter()
+                .any(|hit| self.current_impact_bodies(hit).is_some())
+        {
+            for k in 0..self.solver_scratch.dynamic_awake_bodies.len() {
+                let i = self.solver_scratch.dynamic_awake_bodies[k] as usize;
+                if self.sweep_segments[i] != Segment::Parked {
                     self.stop_at(i, frontier);
                 }
             }
@@ -429,17 +376,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if let Some(region) = region {
             self.limit_carried_pairs(region, kin_pad, filter, hooks)?;
         }
-        // Validate both sampled segments before deduplication. Parking ends
-        // free flight but leaves the stationary fixtures present through tick end.
-        let end = |body: u32, segment| match segment {
-            Segment::Free => self.final_solid_time[body as usize],
-            Segment::Slide(id) => self.slides[id].end,
-            Segment::Parked => 1.,
-        };
-        sensor_hits.retain(|sh| {
-            sh.toi < end(sh.moving_body, sh.segments[0])
-                && sh.toi < end(sh.other_body, sh.segments[1])
-        });
+        if self.sensor_count > 0 {
+            self.collect_committed_sensors(filter, &mut sensor_hits, region.is_some());
+        }
         if !sensor_hits.is_empty() {
             sensor_hits.sort_unstable_by(|a, b| {
                 a.sensor_shape
@@ -502,12 +441,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     // Wake publishes the entire circular sleep list into the awake tree.
     // Append the same suffix to the solver so finalization consumes each wake once.
-    fn ensure_sweep_body(&mut self, index: usize) {
+    fn ensure_sweep_body(&mut self, index: usize, recasts: &mut RecastScratch) {
         if !is_dynamic_state(self.solver_scratch.body_to_encoded[index]) {
             let start = self.active.len();
             self.wake_body_internal(index);
             let scratch = &mut self.solver_scratch;
             for &i in &self.active[start..] {
+                recasts.counts[i] = 0;
+                recasts.woken.push(i);
                 scratch.body_to_encoded[i] =
                     encode_dynamic_state(scratch.awake_states.len() as u32);
                 scratch.dynamic_awake_bodies.push(i as u32);
@@ -548,10 +489,76 @@ fn stale_predictions_consume_queue_budget_and_stop_unchecked_motion() {
     };
     bullet(0.);
     let later = bullet(2.);
+    // This parallel follower has no predicted collision but would pass through
+    // the leader if only the queued body stopped at the frontier.
+    let follower = add(BodyDesc2d {
+        linear_velocity: Vec2::X * 360.,
+        ..BodyDesc2d::dynamic_at(Vec2::new(-1.5, 2.))
+    });
+    let sensor = world
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::Y * 240.,
+            ..BodyDesc2d::kinematic_at(Vec2::new(3.55, -1.2))
+        })
+        .unwrap();
+    let mut sensor_shape = disk();
+    sensor_shape.is_sensor = true;
+    world.attach_shape(sensor, sensor_shape).unwrap();
     world
         .step_with_scheduler(1. / 60., &baryx_core::scheduler::InlineScheduler)
         .unwrap();
     assert_eq!(world.sweep_hits.len(), 71 - 64);
     let x = world.body_transform(later).unwrap().p.x;
     assert!(x > 0. && x < 5., "unchecked travel to {x}");
+    assert!((world.body_transform(follower).unwrap().p.x - (x - 1.5)).abs() < 1e-5);
+    assert!(
+        world
+            .events
+            .sensors
+            .iter()
+            .filter(|e| e.visitor_body == later)
+            .map(|e| e.entered)
+            .eq([true, false]),
+        "frontier x={x} {:?}",
+        world.events.sensors
+    );
+}
+
+#[test]
+fn mid_sweep_wake_resets_recast_history_for_the_sleeping_component() {
+    let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let mut disk = |desc| {
+        let b = w.create_body(desc).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Circle(
+                baryx_geom2d::Circle2d::try_new(0.1).unwrap(),
+            )),
+        )
+        .unwrap();
+        b
+    };
+    let sleeper = disk(BodyDesc2d::dynamic_at(Vec2::ZERO));
+    let sibling = disk(BodyDesc2d::dynamic_at(Vec2::Y));
+    disk(BodyDesc2d {
+        is_bullet: true,
+        linear_velocity: Vec2::X * 240.,
+        ..BodyDesc2d::dynamic_at(-Vec2::X * 2.)
+    });
+    w.create_joint(JointDesc2d::distance(
+        sleeper,
+        sibling,
+        Vec2::ZERO,
+        Vec2::ZERO,
+        1.,
+    ))
+    .unwrap();
+    w.set_body_sleeping(sleeper, true).unwrap();
+    w.recasts.counts.resize(w.bodies.len(), RECAST_BUDGET + 1);
+    w.step_default(1. / 60.).unwrap();
+    for id in [sleeper, sibling] {
+        let i = id.index as usize;
+        assert!(w.recasts.woken.contains(&i));
+        assert_eq!(w.recasts.counts[i], 0);
+    }
 }

@@ -87,7 +87,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
         self.disabled_pairs.clear();
-        self.prepare_shape_order();
+
         self.profile.begin();
         if !self.targets.is_empty() {
             self.drive_targets(dt)?;

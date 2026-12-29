@@ -142,6 +142,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.capture_snapshot(&mut before);
         let mut publication = self.sync_publication();
         let moves = self.moves.clone();
+        let errors = self.move_errors.clone();
         let result = run(self);
         if result.is_err() {
             // A whole-world decode may have replaced the binding identity.
@@ -149,6 +150,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.restore_snapshot(&before)?;
             self.restore_publication(publication, &before);
             self.moves = moves;
+            self.move_errors = errors;
         }
         result
     }
@@ -201,6 +203,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.events.clear_preserving_capacity();
         self.moved_bodies.clear();
         self.moves.clear();
+        self.move_errors.clear();
         self.last_log.clear();
 
         // A public restore publishes a new query epoch with rebuilt caches.
@@ -274,7 +277,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let new = &snapshot.bodies[i];
                 if new.first_shape != u32::MAX
                     && (old.transform != new.transform
-                        || (Pos::DOUBLE && self.bodies.position(i) != snapshot.bodies.position(i))
+                        || (Pos::DOUBLE
+                            && self.bodies.history(i).current
+                                != snapshot.bodies.history(i).current)
                         || old.awake != new.awake
                         || old.disabled != new.disabled
                         || old.quarantined != new.quarantined)
@@ -290,13 +295,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.body_user_data.restore_from(&snapshot.body_user_data);
         snapshot.body_ids.copy_into(&mut self.body_ids);
         snapshot.shape_ids.copy_into(&mut self.shape_ids);
-        self.rank_cache.0.epoch = None;
+
         snapshot.joint_ids.copy_into(&mut self.joint_ids);
         self.compounds.clone_from(&snapshot.compounds);
 
         self.targets.clone_from(&snapshot.targets);
         if !same_shapes {
             self.shapes.clone_from(&snapshot.shapes);
+            self.update_shape_order(true);
             self.shape_revision.clone_from(&snapshot.shape_revision);
             self.sensor_count = self
                 .shapes
@@ -350,6 +356,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 #[derive(Default)]
 pub struct CoreCheckpoint2d<Pos: WorldPos2 = Vec2> {
     moves: Vec<BodyMoveRecord2d<Pos::Transform>>,
+    move_errors: Vec<[DVec2; 2]>,
     before: World2dCoreSnapshot<Pos>,
     publication: Option<SyncPublication>,
 }
@@ -359,6 +366,7 @@ impl<Pos: WorldPos2> CoreCheckpoint2d<Pos> {
     fn capture(&mut self, w: &World2dCore<Pos>) {
         w.capture_core(&mut self.before);
         self.moves.clone_from(&w.moves);
+        self.move_errors.clone_from(&w.move_errors);
         if let Some(p) = &mut self.publication {
             p.owner.clone_from(&w.custom.owner);
             p.events.contacts.clone_from(&w.events.contacts);
@@ -385,6 +393,7 @@ impl<Pos: WorldPos2> CoreCheckpoint2d<Pos> {
             w.restore_core(&self.before);
             w.finish_snapshot_restore();
             core::mem::swap(&mut w.moves, &mut self.moves);
+            core::mem::swap(&mut w.move_errors, &mut self.move_errors);
             core::mem::swap(&mut w.events, &mut p.events);
             core::mem::swap(&mut w.moved_bodies, &mut p.moves);
             core::mem::swap(&mut w.last_log, &mut p.log);
@@ -463,6 +472,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let shapes = shapes.max(self.shapes.len());
         if Pos::DOUBLE {
             reserve(&mut self.moves, bodies)?;
+            reserve(&mut self.move_errors, bodies)?;
         }
         self.bodies
             .try_reserve(bodies.saturating_sub(self.bodies.len()))?;

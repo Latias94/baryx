@@ -899,3 +899,18 @@ fn solved_motor_replays_across_widths_and_workers() {
         }
     }
 }
+
+#[test]
+fn manual_sleep_honors_active_custom_constraints_across_the_island() {
+    let (mut w, a, b) = pair();
+    let key = w.add_custom_constraint(rows(&[a, b], Mode::Push)).unwrap();
+    for id in [a, b] {
+        assert_eq!(
+            w.set_body_sleeping(id, true),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(w.is_body_awake(id), Some(true));
+    }
+    w.remove_custom_constraint(key).unwrap();
+    w.set_body_sleeping(a, true).unwrap();
+}

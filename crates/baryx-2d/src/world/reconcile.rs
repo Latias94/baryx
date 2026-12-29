@@ -86,7 +86,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         } else {
             bodies::validate_rot2(pose.q)?
         };
-        self.validate_pose_bounds(i, pose.p, q, absolute.map(|p| (p, self.local_origin())))?;
+        self.validate_pose_bounds(
+            i,
+            pose.p,
+            q,
+            absolute.map(|p| (p.into(), self.local_origin())),
+        )?;
         let center = pose.p + q.rotate(b.local_center);
         if !center.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -440,8 +445,7 @@ impl World2dF64 {
         ang_vel: f32,
         policy: ReconcilePolicy,
     ) -> Result<ReconcileOutcome, PhysicsError> {
-        let old = self
-            .body_transform_f64(id)
+        self.body_transform_f64(id)
             .ok_or(PhysicsError::InvalidHandle)?;
         let local = Transform2 {
             p: pose.p.sub_to_f32(self.origin),
@@ -451,7 +455,8 @@ impl World2dF64 {
             id,
             local,
             Some(precision::canonical_position(pose.p)),
-            pose.p - old.p,
+            precision::WidePosition2d::from(pose.p)
+                .relative(self.bodies.history(id.index as usize).current),
             (lin_vel, ang_vel),
             policy,
         )

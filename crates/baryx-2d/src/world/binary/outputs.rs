@@ -90,7 +90,7 @@ pub(super) fn encode(
         // Worlds that never changed frame retain their original v1 payload.
         let bodies = (0..h.bodies.len()).map(|i| {
             let row = h.bodies.history(i);
-            [row[2], row[3]]
+            row.errors()
         });
         let targets = h.targets.iter().map(|t| [t.error, DVec2::ZERO]);
         let contacts = h
@@ -99,7 +99,12 @@ pub(super) fn encode(
             .chain(&h.sleeping_contacts)
             .filter(|c| !c.retired)
             .map(|c| c.point_error);
-        for (i, errors) in bodies.chain(targets).chain(contacts).enumerate() {
+        for (i, errors) in bodies
+            .chain(targets)
+            .chain(contacts)
+            .chain(h.move_errors.iter().copied())
+            .enumerate()
+        {
             if errors != [DVec2::ZERO; 2] {
                 write_len(&mut w, i)?;
                 for e in errors {
@@ -253,7 +258,11 @@ pub(super) fn decode(
         }
         let first_contact = slots.saturating_add(world.targets.len());
         let first_sleeping = first_contact.saturating_add(world.contacts.len());
-        let limit = first_sleeping.saturating_add(world.sleeping_contacts.len());
+        let first_move = first_sleeping.saturating_add(world.sleeping_contacts.len());
+        let limit = first_move.saturating_add(hybrid.moves.len());
+        world
+            .move_errors
+            .resize(hybrid.moves.len(), [DVec2::ZERO; 2]);
         let mut next = 0;
         while r.remaining() != 0 {
             let i = read_len(&mut r, limit)?;
@@ -265,7 +274,8 @@ pub(super) fn decode(
                 if !world.body_slots.get(i).is_some_and(|s| s.is_alive()) {
                     return Err(PhysicsError::BinaryMalformed);
                 }
-                world.bodies.history_mut(i)[2..].copy_from_slice(&errors);
+                let h = world.bodies.history_mut(i);
+                [h.current.lo, h.previous.lo] = errors;
             } else if i < first_contact {
                 let t = world
                     .targets
@@ -275,6 +285,15 @@ pub(super) fn decode(
                     return Err(PhysicsError::BinaryMalformed);
                 }
                 t.error = errors[0];
+            } else if i >= first_move {
+                let j = i - first_move;
+                let m = hybrid.moves.get(j).ok_or(PhysicsError::BinaryMalformed)?;
+                if m.transform.p + errors[0] != m.transform.p
+                    || m.prev_transform.p + errors[1] != m.prev_transform.p
+                {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                world.move_errors[j] = errors;
             } else {
                 let c = if i < first_sleeping {
                     world.contacts.get_mut(i - first_contact)

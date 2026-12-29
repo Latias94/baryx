@@ -481,7 +481,12 @@ impl<P: WorldPos2> storage::World2d<P> {
                 return None;
             }
             let tf = self.fixture_transform(s);
-            let h = direction.cast(&s.shape, tf, ray.origin, max_t)?;
+            // The normalized cast may round at its endpoint. Only prune the tree,
+            // never feed another fixture's result back into the shape test.
+            let h = direction.cast(&s.shape, tf, ray.origin, ray.max_t)?;
+            if h.t > max_t {
+                return None;
+            }
             if best.is_none_or(|prev| (h.t, id.raw()) < (prev.t, prev.shape_id.raw())) {
                 *best = Some(WorldRayHit2d {
                     started_inside: point_in_shape_2d(&s.shape, tf, ray.origin),
@@ -496,8 +501,8 @@ impl<P: WorldPos2> storage::World2d<P> {
             Some(h.t)
         };
         // Slab entries can lie just above the rounded f32 hit. Widen the BVH
-        // clip by one ULP while keeping the exact (t, shape ID) ordering.
-        let clip = |t: f32| min_f32(ray.max_t, t.next_up());
+        // clip for direction normalization and the two rounded projections.
+        let clip = |t: f32| min_f32(ray.max_t, (t * (1. + 8. * f32::EPSILON)).next_up());
         for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
             let max_t = match best {
                 Some(hit) if CLOSEST => clip(hit.t),
@@ -569,6 +574,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn oblique_equal_hits_survive_normalization_and_cross_tree_clipping() {
+        let mut w = World2d::new();
+        let pos = Vec2::new(2_097_152., 4_613_734.5);
+        let mut add = |desc| {
+            let b = w.create_body(desc).unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Segment(
+                    Segment2d::try_new(-Vec2::Y * 4., Vec2::Y * 4.).unwrap(),
+                )),
+            )
+            .unwrap()
+        };
+        let first = add(BodyDesc2d::kinematic_at(pos));
+        let second = add(BodyDesc2d::static_at(pos));
+        let ray = Ray2d {
+            origin: Vec2::ZERO,
+            dir: Vec2::new(5., 11.),
+            max_t: 500_000.,
+        };
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            w.config.simd_mode = mode;
+            let mut t = None;
+            for id in [second, first] {
+                let h = w
+                    .cast_ray_with_predicate(ray, CollisionFilter::ALL, |s, _| s == id)
+                    .unwrap();
+                assert!(f64::from(h.t.next_up()) * 5. < f64::from(pos.x));
+                assert_eq!(*t.get_or_insert(h.t), h.t);
+            }
+            let h = w.cast_ray(ray, CollisionFilter::ALL).unwrap();
+            assert_eq!((h.shape_id, Some(h.t)), (first, t));
+        }
+    }
     #[test]
     fn closest_ray_breaks_rounded_segment_ties_within_a_tree() {
         check_segment_tie(false);

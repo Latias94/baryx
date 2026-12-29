@@ -685,7 +685,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         graph.finalize(true);
         let root = graph.island_root(id.index);
-        if root == u32::MAX || graph.is_island_awake(id.index) {
+        if root == u32::MAX
+            || graph.is_island_awake(id.index)
+            || self
+                .custom
+                .sleep_preventing_bodies(&self.body_ids, &self.bodies)
+                .any(|b| graph.island_root(b.index) == root)
+        {
             return Err(PhysicsError::InvalidParameter);
         }
         self.resume_contacts();

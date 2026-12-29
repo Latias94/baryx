@@ -130,7 +130,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &mut self,
         id: BodyId,
         mut local: Transform2,
-        world: DVec2,
+        world: precision::WidePosition2d,
         displacement: Vec2,
     ) -> Res<()> {
         let i = id.index as usize;
@@ -155,8 +155,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let target = KinematicTarget {
             id,
             local,
-            world,
-            error: DVec2::ZERO,
+            world: world.hi,
+            error: world.lo,
             displacement,
         };
         match self.targets.binary_search_by_key(&id.index, |t| t.id.index) {
@@ -246,28 +246,26 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let state = self.predicted_state(id, dt)?;
         let i = id.index as usize;
         let mut b = self.bodies[i];
-        let mut history = Pos::History::default();
-        let history = history.as_mut();
-        history.copy_from_slice(self.bodies.history(i));
+        let mut history = self.bodies.pose_history(i).copied();
         let Some(state) = state else {
-            return Ok(Pos::pose(b.transform, history, false));
+            return Ok(Pos::pose(b.transform, history.as_ref(), false));
         };
         if let Some(target) = self.target(id) {
-            if let Some(position) = history.first_mut() {
-                *position = target.world;
+            if let Some(h) = history.as_mut() {
+                h.current = target.world.into();
             }
-            return Ok(Pos::pose(target.local, history, false));
+            return Ok(Pos::pose(target.local, history.as_ref(), false));
         }
         if !commit_motion(
             &mut b,
             state.delta_pos,
             state.delta_rot,
-            history,
+            history.as_mut(),
             self.local_origin(),
         ) {
             return Err(PhysicsError::NonFinite);
         }
-        Ok(Pos::pose(b.transform, history, false))
+        Ok(Pos::pose(b.transform, history.as_ref(), false))
     }
 }
 impl World2d {
@@ -311,7 +309,7 @@ impl World2d {
         self.queue_target(
             id,
             Transform2 { p, q },
-            DVec2::ZERO.offset(p),
+            DVec2::from(p).into(),
             p - current.p,
         )
     }
@@ -340,8 +338,12 @@ impl World2dF64 {
         if !target.p.is_finite() || !target.q.is_finite() || !dt.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
-        let delta_origin = target.p.sub_to_f32(current.p);
+        self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        let delta_origin = -self
+            .bodies
+            .history(id.index as usize)
+            .current
+            .local(target.p);
         self.set_body_target_transform_core(id, delta_origin, target.q, dt)
     }
 
@@ -354,21 +356,24 @@ impl World2dF64 {
         let locks = self
             .body_locked_axes(id)
             .ok_or(PhysicsError::InvalidHandle)?;
-        let mut p = p;
+        let old = self.bodies.history(id.index as usize).current;
+        let mut next = precision::WidePosition2d::from(p);
         if locks.contains(LockedAxes2d::LOCK_LIN_X) {
-            p.x = current.p.x;
+            next.hi.x = current.p.x;
+            next.lo.x = old.lo.x;
         }
         if locks.contains(LockedAxes2d::LOCK_LIN_Y) {
-            p.y = current.p.y;
+            next.hi.y = current.p.y;
+            next.lo.y = old.lo.y;
         }
         self.queue_target(
             id,
             Transform2 {
-                p: p.sub_to_f32(self.origin),
+                p: next.local(self.origin),
                 q,
             },
-            p,
-            p.sub_to_f32(current.p),
+            next,
+            next.relative(old).sub_to_f32(DVec2::ZERO),
         )
     }
     /// Prescribed end pose in authoritative world coordinates, if any.

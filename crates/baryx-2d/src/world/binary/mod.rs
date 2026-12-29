@@ -409,8 +409,15 @@ fn restore_topology(
     let f64_world = origin.is_some();
     let positions = bodies::decode(section(sections, BODIES, budget)?, world, budget, f64_world)?;
     shapes::decode(section(sections, SHAPES, budget)?, world, budget)?;
+    world.update_shape_order(true);
     constraints::decode(section(sections, CONSTRAINTS, budget)?, world, budget)?;
     islands::decode(section(sections, ISLANDS, budget)?, world)?;
+    let hybrid = outputs::decode(
+        section(sections, OUTPUTS, budget)?,
+        world,
+        f64_world,
+        budget,
+    )?;
     validate::topology(world, origin, &positions)?;
     world.count_parked();
     world.pending_contact_wake = true;
@@ -439,17 +446,13 @@ fn restore_topology(
     if !f64_world {
         world.refresh_all_proxies();
     }
+    let publication = (world.epoch, world.epoch_kind);
     world.commit_query_epoch();
+    (world.epoch, world.epoch_kind) = publication;
     if let Some(active) = unsorted {
         world.active = active;
         world.awake_bvh_dirty = true;
     }
-    let hybrid = outputs::decode(
-        section(sections, OUTPUTS, budget)?,
-        world,
-        f64_world,
-        budget,
-    )?;
     Ok((positions, hybrid))
 }
 fn decode_custom(
@@ -689,8 +692,9 @@ impl World2dF64 {
             .enumerate()
         {
             let h = staged.bodies.history_mut(i);
-            h[..2].copy_from_slice(&[p, previous]);
-            if (0..2).any(|k| h[k] + h[k + 2] != h[k]) {
+            h.current.hi = p;
+            h.previous.hi = previous;
+            if [h.current, h.previous].iter().any(|v| v.hi + v.lo != v.hi) {
                 return Err(PhysicsError::BinaryMalformed);
             }
         }

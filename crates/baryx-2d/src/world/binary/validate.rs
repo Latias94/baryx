@@ -153,7 +153,15 @@ fn fixtures(
             // The decoded positions are staged separately until validation finishes.
             let frame = precision::FixtureFrame {
                 body: b.transform,
-                precise: origin.map(|o| (positions[i], o)),
+                precise: origin.map(|o| {
+                    (
+                        precision::WidePosition2d {
+                            hi: positions[i],
+                            lo: w.bodies.history(i).current.lo,
+                        },
+                        o,
+                    )
+                }),
             };
             let bounds = s.shape.compute_aabb(frame.compose(s.local_transform));
             if !b.quarantined && (!bounds.min.is_finite() || !bounds.max.is_finite()) {
@@ -288,7 +296,12 @@ pub(super) fn topology(
         if let Some(o) = origin
             && slot.is_alive()
             && !b.quarantined
-            && positions[i].sub_to_f32(o) != b.transform.p
+            && (precision::WidePosition2d {
+                hi: positions[i],
+                lo: w.bodies.history(i).current.lo,
+            })
+            .local(o)
+                != b.transform.p
         {
             return Err(InvalidParameter);
         }
@@ -336,7 +349,12 @@ pub(super) fn topology(
     for t in &w.targets {
         if w.body_type(t.id) != Some(BodyType::Kinematic)
             || w.is_body_enabled(t.id) != Some(true)
-            || t.world.sub_to_f32(origin.unwrap_or(DVec2::ZERO)) != t.local.p
+            || (precision::WidePosition2d {
+                hi: t.world,
+                lo: t.error,
+            })
+            .local(origin.unwrap_or(DVec2::ZERO))
+                != t.local.p
             || w.bodies[t.id.index as usize]
                 .linear_locks
                 .mask(t.displacement)

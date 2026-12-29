@@ -35,10 +35,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             for &i in self.active.iter().chain(&self.changed_statics) {
                 let h = self.bodies.history_mut(i);
                 if self.undo.recording {
-                    self.undo.positions.push((i, [h[0], h[1], h[2], h[3]]));
+                    self.undo.positions.push((i, *h));
                 }
-                h[1] = h[0];
-                h[3] = h[2];
+                h.previous = h.current;
             }
         }
         if self.config.enable_sleeping {
@@ -61,7 +60,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 .mask(st.lin_vel.flush_subnormal());
             let next_w = flush_subnormal_f32(st.ang_vel);
             let (b, history) = self.bodies.row_mut(idx);
-            let history = history.as_mut();
+            let history = history.as_mut().first_mut();
             b.prev_transform = b.transform;
             if !next_v.is_finite()
                 || !next_w.is_finite()
@@ -166,21 +165,23 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 BodyState2d::default()
             };
             let (b, history) = self.bodies.row_mut(idx);
-            let history = history.as_mut();
+            let mut history = history.as_mut().first_mut();
             if let Some(target) = prediction::target_for(&self.targets, idx) {
                 b.transform = target.local;
                 b.world_center = target.local.p;
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.;
-                if let Some(p) = history.first_mut() {
-                    *p = target.world;
-                    history[2] = target.error;
+                if let Some(h) = history.as_deref_mut() {
+                    h.current = precision::WidePosition2d {
+                        hi: target.world,
+                        lo: target.error,
+                    };
                 }
             } else if !commit_motion(
                 b,
                 ro.delta_pos,
                 ro.delta_rot,
-                history,
+                history.as_deref_mut(),
                 self.origin.to_dvec2(),
             ) {
                 b.lin_vel = Vec2::ZERO;
@@ -200,7 +201,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             if b.transform != b.prev_transform
                 || b.teleported
-                || (Pos::DOUBLE && history[0] != history[1])
+                || (history.is_some_and(|h| h.current != h.previous))
             {
                 if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
                     self.moved_bodies.push(BodyMoveRecord2d {
@@ -473,7 +474,7 @@ pub(super) fn commit_motion(
     b: &mut BodyData2d,
     delta: Vec2,
     rotation: Rot2,
-    history: &mut [DVec2],
+    history: Option<&mut precision::PoseHistory2d>,
     origin: DVec2,
 ) -> bool {
     let old_q = b.transform.q;
@@ -483,14 +484,14 @@ pub(super) fn commit_motion(
         old_q
     };
     let arm = q.rotate(b.local_center);
-    let (p, center, update) = if let [position, _, low, _] = history {
+    let (p, center, update) = if let Some(h) = history {
         let displacement = delta + (old_q.rotate(b.local_center) - arm);
         // Integrate both components with their own residual, including motion
         // smaller than one ulp of the current world coordinate.
-        let (next, tail) = precision::translated(*position, *low, -DVec2::from(displacement));
-        let p = next.sub_to_f32(origin);
+        let next = h.current.shifted(-DVec2::from(displacement));
+        let p = next.local(origin);
         let center = p + arm;
-        (p, center, Some((position, low, next, tail)))
+        (p, center, Some((&mut h.current, next)))
     } else {
         let center = b.world_center + delta;
         (center - arm, center, None)
@@ -498,9 +499,8 @@ pub(super) fn commit_motion(
     if !p.is_finite() || !center.is_finite() || !q.is_finite() {
         return false;
     }
-    if let Some((position, low, next, tail)) = update {
+    if let Some((position, next)) = update {
         *position = next;
-        *low = tail;
     }
     b.transform = Transform2 {
         p: Vec2::new(canonicalize_zero_f32(p.x), canonicalize_zero_f32(p.y)),

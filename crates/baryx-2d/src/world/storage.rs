@@ -17,7 +17,7 @@ type Slab<P> = DenseBodySet<Row<P>>;
 struct ColdSets<P: WorldPos2> {
     // Fixed sets need no dense solver iteration. Index by handle to detach only
     // the edited page when e.g. a joint breaks against a static anchor.
-    static_set: PagedCowVec<Row<P>, 32>,
+    static_set: SharedRoot<PagedCowVec<Row<P>, 32>>,
     disabled_set: PagedCowVec<Row<P>, 32>,
     statics: usize,
 }
@@ -112,27 +112,29 @@ impl<P: WorldPos2> BodyStore<P> {
     pub(crate) fn get(&self, i: usize) -> Option<&BodyData2d> {
         self.row(i).map(|r| &r.0)
     }
-    pub(super) fn history(&self, i: usize) -> &[DVec2] {
-        self.row(i).expect("allocated slot").1.as_ref()
+    pub(super) fn pose_history(&self, i: usize) -> Option<&precision::PoseHistory2d> {
+        self.row(i)?.1.as_ref().first()
     }
-    pub(super) fn history_mut(&mut self, i: usize) -> &mut [DVec2] {
-        self.row_mut(i).1.as_mut()
+    pub(super) fn history(&self, i: usize) -> &precision::PoseHistory2d {
+        self.pose_history(i).expect("hybrid pose")
+    }
+    pub(super) fn history_mut(&mut self, i: usize) -> &mut precision::PoseHistory2d {
+        self.row_mut(i).1.as_mut().first_mut().expect("hybrid pose")
     }
     pub(super) fn init_position(&mut self, i: usize, p: DVec2) {
-        let h = self.history_mut(i);
-        h[..2].fill(p);
-        h[2..].fill(DVec2::ZERO);
+        *self.history_mut(i) = precision::PoseHistory2d {
+            current: p.into(),
+            previous: p.into(),
+        };
     }
     pub(super) fn set_position(&mut self, i: usize, p: DVec2) {
-        let h = self.history_mut(i);
-        h[0] = p;
-        h[2] = DVec2::ZERO;
+        self.history_mut(i).current = p.into();
     }
     pub(super) fn position(&self, i: usize) -> DVec2 {
-        self.history(i)[0]
+        self.history(i).current.hi
     }
     pub(super) fn previous(&self, i: usize) -> DVec2 {
-        self.history(i)[1]
+        self.history(i).previous.hi
     }
     fn row(&self, i: usize) -> Option<&Row<P>> {
         let l = *self.locations.get(i)?;
@@ -249,7 +251,7 @@ impl<P: WorldPos2> BodyStore<P> {
                 if body.first_shape != u32::MAX
                     && !old[i].awake
                     && (old[i].transform != body.transform
-                        || (P::DOUBLE && old.position(i) != self.position(i)))
+                        || (P::DOUBLE && old.history(i).current != self.history(i).current))
                 {
                     out.push(i);
                 }
@@ -291,9 +293,7 @@ impl<P: WorldPos2> BodyStore<P> {
         dst.prepare_transition();
         dst.locations
             .restore_from_pooled(&self.locations, &mut dst.pool.pages);
-        dst.cold
-            .static_set
-            .restore_from_pooled(&self.cold.static_set, &mut dst.pool.fixed_pages);
+        dst.cold.static_set.clone_from(&self.cold.static_set);
         dst.cold
             .disabled_set
             .restore_from_pooled(&self.cold.disabled_set, &mut dst.pool.fixed_pages);
@@ -408,7 +408,7 @@ impl<P: WorldPos2> BodyStore<P> {
             self.unlink(i);
             let local = self.store_fixed(i, SET_DISABLED, Default::default());
             self.locate(i, SET_DISABLED, local);
-            self.history_mut(i)[1] = prev;
+            self.history_mut(i).previous = prev.into();
         } else {
             self.unlink(i);
             self.locate(i, NULL_INDEX, NULL_INDEX);
@@ -424,7 +424,9 @@ impl<P: WorldPos2> BodyStore<P> {
     }
     fn store_fixed(&mut self, i: usize, set: u32, row: Row<P>) -> u32 {
         let rows = if set == SET_STATIC {
-            &mut self.cold.static_set
+            self.cold
+                .static_set
+                .exclusive(|next, old| next.restore_from_pooled(old, &mut self.pool.fixed_pages))
         } else {
             &mut self.cold.disabled_set
         };
@@ -542,6 +544,9 @@ impl<P: WorldPos2> BodyStore<P> {
                 return self
                     .cold
                     .static_set
+                    .exclusive(|next, old| {
+                        next.restore_from_pooled(old, &mut self.pool.fixed_pages)
+                    })
                     .get_mut_pooled(i, &mut self.pool.fixed_pages)
                     .expect("static body");
             }
@@ -566,15 +571,16 @@ impl<P: WorldPos2> BodyStore<P> {
 // Snapshot roots for sorted contact streams and slot-ordered constraint records.
 // A displaced allocation can be reused as soon as the last branch releases it.
 #[derive(Debug)]
-pub(super) struct SharedRows<T> {
-    rows: Arc<Vec<T>>,
+pub(super) struct SharedRoot<R> {
+    rows: Arc<R>,
     // Only the writer that created a generation retains it for recycling.
     // Snapshot slots and forks borrow it without pinning it in a second pool.
     owned: bool,
-    spares: Vec<Arc<Vec<T>>>,
+    spares: Vec<Arc<R>>,
 }
-impl<T> SharedRows<T> {
-    fn exclusive(&mut self, init: impl FnOnce(&mut Vec<T>, &Vec<T>)) -> &mut Vec<T> {
+pub(super) type SharedRows<T> = SharedRoot<Vec<T>>;
+impl<R: Default> SharedRoot<R> {
+    fn exclusive(&mut self, init: impl FnOnce(&mut R, &R)) -> &mut R {
         if Arc::get_mut(&mut self.rows).is_none() {
             // Each ring slot pins a different generation until its next capture.
             let mut next = self
@@ -594,18 +600,7 @@ impl<T> SharedRows<T> {
         Arc::get_mut(&mut self.rows).expect("exclusive rows")
     }
 
-    // A filtered snapshot replaces every row. Never copy a shared generation
-    // just to discard its contents. The slot owns and recycles its filtered roots.
-    pub(super) fn overwrite(&mut self) -> &mut Vec<T> {
-        self.exclusive(|_, _| {})
-    }
-
-    pub(super) fn capture_into(&self, slot: &mut Arc<Vec<T>>) {
-        // A writer retains its displaced generation in spares before restoring
-        // an anchor or detaching. Releasing this slot unpins it in that pool.
-        Arc::clone_from(slot, &self.rows);
-    }
-    pub(super) fn restore_from(&mut self, src: &Arc<Vec<T>>) {
+    pub(super) fn restore_from(&mut self, src: &Arc<R>) {
         if !Arc::ptr_eq(&self.rows, src) {
             let index = self.spares.iter().position(|r| Arc::ptr_eq(r, src));
             let next = index.map_or_else(|| src.clone(), |i| self.spares.swap_remove(i));
@@ -618,7 +613,7 @@ impl<T> SharedRows<T> {
             .map_err(|_| PhysicsError::CapacityExceeded)
     }
 
-    fn replace(&mut self, next: Arc<Vec<T>>, owned: bool) {
+    fn replace(&mut self, next: Arc<R>, owned: bool) {
         let old = core::mem::replace(&mut self.rows, next);
         if self.owned {
             self.spares.push(old);
@@ -626,7 +621,7 @@ impl<T> SharedRows<T> {
         self.owned = owned;
     }
 }
-impl<T> Default for SharedRows<T> {
+impl<R: Default> Default for SharedRoot<R> {
     fn default() -> Self {
         Self {
             rows: Arc::default(),
@@ -635,7 +630,7 @@ impl<T> Default for SharedRows<T> {
         }
     }
 }
-impl<T> Clone for SharedRows<T> {
+impl<R: Default> Clone for SharedRoot<R> {
     fn clone(&self) -> Self {
         Self {
             rows: self.rows.clone(),
@@ -647,8 +642,21 @@ impl<T> Clone for SharedRows<T> {
         self.restore_from(&src.rows);
     }
 }
-impl<T> core::ops::Deref for SharedRows<T> {
-    type Target = Vec<T>;
+impl<T> SharedRows<T> {
+    // A filtered snapshot replaces every row. Never copy a shared generation
+    // just to discard its contents. The slot owns and recycles its filtered roots.
+    pub(super) fn overwrite(&mut self) -> &mut Vec<T> {
+        self.exclusive(|_, _| {})
+    }
+
+    pub(super) fn capture_into(&self, slot: &mut Arc<Vec<T>>) {
+        // A writer retains its displaced generation in spares before restoring
+        // an anchor or detaching. Releasing this slot unpins it in that pool.
+        Arc::clone_from(slot, &self.rows);
+    }
+}
+impl<R> core::ops::Deref for SharedRoot<R> {
+    type Target = R;
     fn deref(&self) -> &Self::Target {
         &self.rows
     }
