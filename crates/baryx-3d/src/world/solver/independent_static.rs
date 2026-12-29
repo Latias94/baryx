@@ -15,7 +15,7 @@ pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) ->
     }
     let mut seen = 0u128;
     for b in &g.contacts.items[..g.contacts.len] {
-        if !b.static_a
+        if b.static_a == b.static_b
             || !b.uniform
             || b.has_invalid
             || b.bounce
@@ -24,7 +24,8 @@ pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) ->
         {
             return false;
         }
-        for &id in &b.states.1[..b.len] {
+        let ids = if b.static_a { &b.states.1 } else { &b.states.0 };
+        for &id in &ids[..b.len] {
             if !is_dynamic_state(id) {
                 return false;
             }
@@ -53,7 +54,12 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
         for batch in &mut g.contacts.items[..g.contacts.len] {
             let mut lanes = [BodyState3d::default(); W];
             let mut indices = [0usize; W];
-            for (lane, &id) in batch.states.1[..batch.len].iter().enumerate() {
+            let ids = if batch.static_a {
+                &batch.states.1
+            } else {
+                &batch.states.0
+            };
+            for (lane, &id) in ids[..batch.len].iter().enumerate() {
                 let i = decode_state_index(id);
                 indices[lane] = i;
                 lanes[lane] = g.states[i];
@@ -69,10 +75,25 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
                 }
                 macro_rules! pass {
                     ($phase:ident,$iter:expr) => {{
+                        macro_rules! solve {
+                            ($mass:ty) => {
+                                if batch.static_a {
+                                    batch.run_contact::<S, $mass, StaticSideA, { Pass::$phase as u8 }, _, _>(
+                                        s, &mut DummyIo, &mut lanes, step, $iter, cfg,
+                                    );
+                                } else {
+                                    // Use the regular static read (identity rotation) for B.
+                                    let mut fixed = LocalIo { states: &[], indices: [STATIC_DUMMY_ENCODED; W] };
+                                    batch.run_contact::<S, $mass, DynSideA<S, $mass>, { Pass::$phase as u8 }, _, _>(
+                                        s, &mut lanes, &mut fixed, step, $iter, cfg,
+                                    );
+                                }
+                            };
+                        }
                         if batch.isotropic {
-                            batch.run_contact::<S,IsoMass<S>,StaticSideA,{Pass::$phase as u8},_,_>(s,&mut DummyIo,&mut lanes,step,$iter,cfg);
+                            solve!(IsoMass<S>);
                         } else {
-                            batch.run_contact::<S,FullMass<S>,StaticSideA,{Pass::$phase as u8},_,_>(s,&mut DummyIo,&mut lanes,step,$iter,cfg);
+                            solve!(FullMass<S>);
                         }
                     }};
                 }
@@ -85,20 +106,30 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
                 for iter in 0..iters {
                     pass!(Push, iter);
                 }
-                let mut rotated = false;
-                for (v, &i) in lanes.iter_mut().zip(live) {
+                // Scatter the inertia directly while each integrated body is hot.
+                // The ownership check above makes a second endpoint scan redundant.
+                let mut changed = [false; W];
+                let mass = if batch.static_a {
+                    &mut batch.b
+                } else {
+                    &mut batch.a
+                };
+                for (lane, (v, &i)) in lanes.iter_mut().zip(live).enumerate() {
                     let r = &mut g.budgets[i];
-                    if r.integrate_position(v) && r.rotating {
-                        rotated |= r.refresh_inertia(v, step + 1);
+                    if r.integrate_position(v) && r.rotating && r.refresh_inertia(v, step + 1) {
+                        mass.set_inv_i(lane, r.inv_i);
+                        changed[lane] = true;
                     }
                 }
-                if rotated {
-                    Refresh {
-                        budget: &g.budgets,
-                        batches: ::core::slice::from_mut(batch),
-                        rot_epoch: step + 1,
-                    }
-                    .call(s);
+                if changed.contains(&true) {
+                    let m = FullMass::read(s, mass);
+                    let (a, b) = if batch.static_a {
+                        (None, Some(m))
+                    } else {
+                        (Some(m), None)
+                    };
+                    let mask = X::load::<W>(s, |i| u8::from(changed[i]) as f32).gt(X::splat(s, 0.));
+                    batch.data.first.refresh_mass(s, a, b, mask, &changed);
                 }
                 for iter in 0..iters {
                     pass!(Relax, iter);

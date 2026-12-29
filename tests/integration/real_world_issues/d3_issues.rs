@@ -80,7 +80,7 @@ fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
         }
     }
     let mesh = Arc::new(TriMesh3d::try_new(vertices, faces).unwrap());
-    let run = |mode, workers, logged| {
+    let run = |mode, workers, logged, reverse: bool| {
         let mut world = World3d::try_with_config(
             GRAVITY_3D,
             SolverConfig {
@@ -91,16 +91,24 @@ fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
             },
         )
         .unwrap();
-        let floor = world
-            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
-            .unwrap();
-        world
-            .attach_shape(floor, ShapeDesc3d::new(Shape3d::TriMesh(mesh.clone())))
-            .unwrap();
+        let add_floor = |world: &mut World3d| {
+            let floor = world
+                .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+                .unwrap();
+            world
+                .attach_shape(floor, ShapeDesc3d::new(Shape3d::TriMesh(mesh.clone())))
+                .unwrap();
+        };
+        if !reverse {
+            add_floor(&mut world);
+        }
         for i in 0..16 {
             let p = Vec3::new((1 + 2 * (i % 4)) as f32, 3., (1 + 2 * (i / 4)) as f32);
             let id = world.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
             world.attach_shape(id, box_sd(0.18, 0.65, 0.18)).unwrap();
+        }
+        if reverse {
+            add_floor(&mut world);
         }
         let scheduler = ScopedThreadScheduler::new(workers);
         let step = |w: &mut World3d| {
@@ -133,10 +141,18 @@ fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
         branch
     };
     // Logging also forces the unfused pass traversal as an independent oracle.
-    let reference = run(SimdMode::Scalar4, 1, true);
+    let reference = run(SimdMode::Scalar4, 1, true, false);
     for workers in 1..=16 {
         let mode = SIMD_MODES[(workers - 1) % SIMD_MODES.len()];
-        assert_eq!(run(mode, workers, false), reference, "{mode:?} {workers}");
+        assert_eq!(
+            run(mode, workers, false, false),
+            reference,
+            "{mode:?} {workers}"
+        );
+    }
+    let reversed = run(SimdMode::Scalar4, 1, true, true);
+    for &mode in SIMD_MODES {
+        assert_eq!(run(mode, 8, false, true), reversed, "{mode:?} reversed");
     }
 }
 

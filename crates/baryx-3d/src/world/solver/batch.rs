@@ -71,10 +71,10 @@ pub(super) struct Storage<const W: usize, D> {
     pub(super) items: Vec<Batch<W, D>>,
     pub(super) len: usize,
 }
-pub(super) struct Refresh<'a, const W: usize, D> {
-    pub(super) budget: &'a [Budget],
-    pub(super) batches: &'a mut [Batch<W, D>],
-    pub(super) rot_epoch: u32,
+struct Refresh<'a, const W: usize, D> {
+    budget: &'a [Budget],
+    batches: &'a mut [Batch<W, D>],
+    rot_epoch: u32,
 }
 impl<const W: usize, D: Rows<W>> SimdDispatch for Refresh<'_, W, D> {
     type Output = ();
