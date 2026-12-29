@@ -99,6 +99,33 @@ fn cast_pair_symmetric(
     hit.surface_normal = -hit.surface_normal;
     Some(hit)
 }
+
+// A long rotating arm can exhaust the speed-bound iterations near its pivot.
+// Restart in chronological order from exact fractions of the original motion.
+// Only an interior restart can turn an initial overlap into evidence of transit.
+fn sensor_fraction(cast: impl Fn(f32, f32) -> Option<ShapeCastHit2d>) -> Option<f32> {
+    use ShapeCastStatus2d::{Hit, InitialOverlap, IterationCap};
+    let hit = cast(0., 1.)?;
+    match hit.status {
+        Hit => return Some(hit.fraction),
+        IterationCap => (),
+        _ => return None,
+    }
+    const PARTS: u32 = 32;
+    const SPAN: f32 = 1. / PARTS as f32;
+    for i in 0..PARTS {
+        let start = i as f32 * SPAN;
+        if let Some(hit) = cast(start, SPAN) {
+            match hit.status {
+                Hit => return Some(start + hit.fraction * SPAN),
+                InitialOverlap if i > 0 => return Some(start),
+                _ => (),
+            }
+        }
+    }
+    None
+}
+
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     // Other bullets may now strike a body that stopped short of its
     // predicted path. Recast just the unconsumed interval against its TOI pose.
@@ -419,23 +446,39 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let b = trim(b, eb).fixture(other, self);
             let (pivot, arm, center) = a.cast_frame::<Pos>(a.angle);
             let (other_pivot, other_arm, other_center) = b.cast_frame::<Pos>(b.angle);
-            if let Some(hit) = cast_pair_symmetric(
-                &moving.shape,
-                pivot,
-                arm,
-                a.delta - b.delta,
-                a.angle,
-                &target.shape,
-                fixture_relative_to_fixture(other_center, center),
-                other_pivot.q,
-                other_arm,
-                b.angle,
-                1.,
-                64,
-            ) && hit.status == ShapeCastStatus2d::Hit
-                && (hit.fraction < 1. || end < 1.)
+            let delta = a.delta - b.delta;
+            let relative = fixture_relative_to_fixture(other_center, center);
+            let cast = |from: f32, span: f32| {
+                let turn = |q, angle: f32| {
+                    if from == 0. || angle == 0. {
+                        q
+                    } else {
+                        (Rot2::from_radians(angle * from) * q).normalize()
+                    }
+                };
+                let shift = delta * from;
+                cast_pair_symmetric(
+                    &moving.shape,
+                    Transform2 {
+                        p: pivot.p + shift,
+                        q: turn(pivot.q, a.angle),
+                    },
+                    arm,
+                    delta * span,
+                    a.angle * span,
+                    &target.shape,
+                    relative.offset(-shift),
+                    turn(other_pivot.q, b.angle),
+                    other_arm,
+                    b.angle * span,
+                    1.,
+                    64,
+                )
+            };
+            if let Some(t) = sensor_fraction(cast)
+                && (t < 1. || end < 1.)
             {
-                break elapsed + (end - elapsed) * hit.fraction;
+                break elapsed + (end - elapsed) * t;
             }
             if end >= 1. {
                 return None;

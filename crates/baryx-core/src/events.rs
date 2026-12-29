@@ -122,9 +122,51 @@ pub struct QuarantineEvent {
 pub struct PendingEndEvents {
     contacts: Vec<ContactEvent>,
     sensors: Vec<SensorEvent>,
+    sorted_runs: bool,
+}
+
+// Merge the equal-sized runs joined by each binary carry. Copy just the
+// left run into the vector's spare capacity and merge forward in place.
+// Each event moves at most once per level across a batch of appends.
+fn merge_tail<T: Copy, K: Ord>(events: &mut Vec<T>, key: impl Fn(&T) -> K) {
+    let n = events.len();
+    for level in 0..n.trailing_zeros() {
+        let half = 1usize << level;
+        let mid = n - half;
+        if key(&events[mid - 1]) <= key(&events[mid]) {
+            continue;
+        }
+        let start = mid - half;
+        events.extend_from_within(start..mid);
+        let (mut left, mut right) = (n, mid);
+        for dst in start..n {
+            if left == events.len() {
+                break;
+            }
+            let src = if right == n || key(&events[left]) <= key(&events[right]) {
+                left += 1;
+                left - 1
+            } else {
+                right += 1;
+                right - 1
+            };
+            events[dst] = events[src];
+        }
+        events.truncate(n);
+    }
 }
 
 impl PendingEndEvents {
+    /// Maintain sorted runs for allocation-free canonical reads between appends.
+    /// Each set bit of the stream length gives one run length, largest first.
+    /// Keys are pairs of raw shape handles. The default queue keeps insertion order.
+    pub fn with_sorted_runs() -> Self {
+        Self {
+            sorted_runs: true,
+            ..Self::default()
+        }
+    }
+
     /// Queues a contact-end transition for `(shape_a, shape_b)`.
     #[inline]
     pub fn push_contact_end(
@@ -141,6 +183,9 @@ impl PendingEndEvents {
             body_b,
             kind: ContactEventKind::End,
         });
+        if self.sorted_runs {
+            merge_tail(&mut self.contacts, |e| (e.shape_a.raw(), e.shape_b.raw()));
+        }
     }
 
     /// Queues a sensor-exit transition for `(sensor_shape, visitor_shape)`.
@@ -159,6 +204,11 @@ impl PendingEndEvents {
             visitor_body,
             entered: false,
         });
+        if self.sorted_runs {
+            merge_tail(&mut self.sensors, |e| {
+                (e.sensor_shape.raw(), e.visitor_shape.raw())
+            });
+        }
     }
 
     /// Read-only view of pending contact ends (for deterministic hashing and diagnostics).
@@ -176,6 +226,7 @@ impl PendingEndEvents {
     /// Copies contents from `src` reusing existing allocations.
     #[inline]
     pub fn copy_from(&mut self, src: &Self) {
+        self.sorted_runs = src.sorted_runs;
         self.contacts.clone_from(&src.contacts);
         self.sensors.clone_from(&src.sensors);
     }
@@ -190,6 +241,11 @@ impl PendingEndEvents {
     /// Pre-allocates capacity for up to `pairs` contact ends and sensor exits.
     #[inline]
     pub fn try_reserve(&mut self, pairs: usize) -> Result<(), PhysicsError> {
+        let pairs = if self.sorted_runs {
+            pairs.saturating_add(pairs / 2)
+        } else {
+            pairs
+        };
         self.contacts
             .try_reserve(pairs.saturating_sub(self.contacts.len()))
             .map_err(|_| PhysicsError::CapacityExceeded)?;
@@ -393,7 +449,8 @@ impl StepEvents {
 /// Stateless pure read-only contact filter invoked safely from parallel narrowphase workers (ADR-0008).
 pub trait PureParallelContactFilter: Send + Sync {
     /// Returns `true` if contact generation between `(shape_a, body_a)` and `(shape_b, body_b)`
-    /// should proceed.
+    /// should proceed. Both engines pass each shape's `user_data` in the corresponding
+    /// `user_data_a` or `user_data_b` argument. Body handles identify their owners.
     fn should_collide(
         &self,
         shape_a: ShapeId,

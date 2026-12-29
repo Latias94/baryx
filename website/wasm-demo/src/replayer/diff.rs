@@ -582,4 +582,32 @@ mod tests {
             ("0x0000000000000000", "0x0000000000000001", "")
         );
     }
+
+    #[test]
+    fn format_diff_2d_preserves_counts_step_index_and_handles() {
+        for (diff, expected_kind, expected_field) in [
+            (WorldStateDiff2d::BodyCount { a: 5, b: 6 }, "BodyCount", "body_count"),
+            (WorldStateDiff2d::ShapeCount { a: 5, b: 6 }, "ShapeCount", "shape_count"),
+            (WorldStateDiff2d::JointCount { a: 5, b: 6 }, "JointCount", "joint_count"),
+            (
+                WorldStateDiff2d::ContactCount { a: 5, b: 6 },
+                "ContactCount",
+                "contact_count",
+            ),
+        ] {
+            let (kind, target, field, a_s, b_s, ulp) = fmt_2d(diff);
+            assert_eq!(kind, expected_kind);
+            assert_eq!(target, "World");
+            assert_eq!(field, expected_field);
+            assert_eq!((a_s.as_str(), b_s.as_str(), ulp.as_str()), ("5", "6", ""));
+        }
+        let (kind, target, field, a_s, b_s, ulp) =
+            fmt_2d(WorldStateDiff2d::StepIndex { a: 12, b: 13 });
+        assert_eq!((kind, target.as_str(), field.as_str()), ("StepIndex", "World", "step_index"));
+        assert_eq!((a_s.as_str(), b_s.as_str(), ulp.as_str()), ("12", "13", ""));
+        let (kind, target, field, a_s, b_s, ulp) = fmt_2d(WorldStateDiff2d::DigestUnavailable);
+        assert_eq!(kind, "WorldDiff");
+        assert!(target.contains("DigestUnavailable"));
+        assert_eq!((field.as_str(), a_s.as_str(), b_s.as_str(), ulp.as_str()), ("", "", "", ""));
+    }
 }

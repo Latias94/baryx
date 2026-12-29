@@ -1130,3 +1130,184 @@ fn host_motion_and_transaction_contract_across_four_worlds() {
         moved_bodies
     );
 }
+
+#[test]
+fn parity_shape_group_filter_substep_context_and_diff_values() {
+    use baryx::core::{DiffValue, GroupFilterTable, GroupFilterTag};
+    use baryx::d2::{
+        ConstraintStageContext, SolverConfig, UserConstraint, UserConstraint2d, WorldStateDiff2d,
+        diff_world_state_2d,
+    };
+    use baryx::d3::{
+        InlineScheduler as InlineScheduler3d, UserConstraint3d, WorldStateDiff3d,
+        diff_world_state_3d,
+    };
+    use baryx::foundation::hash::CanonicalHasher;
+
+    // 1. GroupFilterTable::try_new + shape.user_data filtering parity across 2D & 3D
+    let mut table = GroupFilterTable::try_new(4).unwrap();
+    assert!(table.disable_collision(1, 2));
+    {
+        let mut w2 = World2d::new();
+        let b1 = w2.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let b2 = w2
+            .create_body(BodyDesc2d::dynamic_at(Vec2::X * 0.4))
+            .unwrap();
+        let mut s1 = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+        let mut s2 = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+        s1.user_data = GroupFilterTag::encode(7, 1);
+        s2.user_data = GroupFilterTag::encode(7, 2);
+        w2.attach_shape(b1, s1).unwrap();
+        w2.attach_shape(b2, s2).unwrap();
+        w2.step_with_filter(DT, &InlineScheduler2d, &table).unwrap();
+        assert_eq!(w2.events().contacts.len(), 0);
+    }
+    {
+        let mut w3 = World3d::new();
+        let b1 = w3.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let b2 = w3
+            .create_body(BodyDesc3d::dynamic_at(Vec3::X * 0.4))
+            .unwrap();
+        let mut s1 = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+        let mut s2 = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+        s1.user_data = GroupFilterTag::encode(7, 1);
+        s2.user_data = GroupFilterTag::encode(7, 2);
+        w3.attach_shape(b1, s1).unwrap();
+        w3.attach_shape(b2, s2).unwrap();
+        w3.step_with_filter(DT, &InlineScheduler3d, &table).unwrap();
+        assert_eq!(w3.events().contacts.len(), 0);
+    }
+
+    // 2. ConstraintStageContext.substeps + DigestUnavailable parity across 2D & 3D
+    #[derive(Clone)]
+    struct SubstepProbe2d {
+        body: [BodyId2d; 1],
+        max_seen_substeps: u32,
+        stages: u32,
+    }
+    impl UserConstraint for SubstepProbe2d {
+        fn bodies(&self) -> &[BodyId2d] {
+            &self.body
+        }
+        fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+            self.max_seen_substeps = self.max_seen_substeps.max(ctx.substeps);
+            self.stages |= 1;
+        }
+        fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+            assert_eq!(ctx.substeps, 4);
+            self.stages |= 1 << (ctx.substep + 1);
+        }
+    }
+    impl UserConstraint2d for SubstepProbe2d {
+        fn jacobian(&self, _: usize, _: BodyId2d) -> (Vec2, f32) {
+            (Vec2::X, 0.0)
+        }
+        fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+            Err(PhysicsError::InvalidParameter)
+        }
+    }
+
+    #[derive(Clone)]
+    struct SubstepProbe3d {
+        body: [BodyId3d; 1],
+        max_seen_substeps: u32,
+        stages: u32,
+    }
+    impl UserConstraint for SubstepProbe3d {
+        fn bodies(&self) -> &[BodyId3d] {
+            &self.body
+        }
+        fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+            self.max_seen_substeps = self.max_seen_substeps.max(ctx.substeps);
+            self.stages |= 1;
+        }
+        fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+            assert_eq!(ctx.substeps, 4);
+            self.stages |= 1 << (ctx.substep + 1);
+        }
+    }
+    impl UserConstraint3d for SubstepProbe3d {
+        fn jacobian(&self, _: usize, _: BodyId3d) -> (Vec3, Vec3) {
+            (Vec3::X, Vec3::ZERO)
+        }
+        fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+            Err(PhysicsError::InvalidParameter)
+        }
+    }
+
+    let cfg = SolverConfig {
+        substeps: 4,
+        ..Default::default()
+    };
+    let mut w2a = World2d::try_with_config(Vec2::ZERO, cfg).unwrap();
+    let mut w2b = World2d::try_with_config(Vec2::ZERO, cfg).unwrap();
+    let b2a = w2a.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    let b2b = w2b.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    let c2 = w2a
+        .add_custom_constraint(SubstepProbe2d {
+            body: [b2a],
+            max_seen_substeps: 0,
+            stages: 0,
+        })
+        .unwrap();
+    w2b.add_custom_constraint(SubstepProbe2d {
+        body: [b2b],
+        max_seen_substeps: 0,
+        stages: 0,
+    })
+    .unwrap();
+    w2a.step(DT).unwrap();
+    w2b.step(DT).unwrap();
+    let p2 = w2a.custom_constraint::<SubstepProbe2d>(c2).unwrap();
+    assert_eq!((p2.max_seen_substeps, p2.stages), (4, 0b11111));
+    assert_eq!(
+        diff_world_state_2d(&w2a, &w2b),
+        Some(WorldStateDiff2d::DigestUnavailable)
+    );
+
+    let mut w3a = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    let mut w3b = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    let b3a = w3a.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let b3b = w3b.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let c3 = w3a
+        .register_user_constraint(SubstepProbe3d {
+            body: [b3a],
+            max_seen_substeps: 0,
+            stages: 0,
+        })
+        .unwrap();
+    w3b.register_user_constraint(SubstepProbe3d {
+        body: [b3b],
+        max_seen_substeps: 0,
+        stages: 0,
+    })
+    .unwrap();
+    w3a.step(DT).unwrap();
+    w3b.step(DT).unwrap();
+    let p3 = w3a.user_constraint::<SubstepProbe3d>(c3).unwrap();
+    assert_eq!((p3.max_seen_substeps, p3.stages), (4, 0b11111));
+    assert_eq!(
+        diff_world_state_3d(&w3a, &w3b),
+        Some(WorldStateDiff3d::DigestUnavailable)
+    );
+
+    // 3. WorldStateDiff::value() parity for counts, step index, and DigestUnavailable
+    assert_eq!(
+        WorldStateDiff2d::BodyCount { a: 5, b: 6 }.value(),
+        Some(DiffValue::Int { a: 5, b: 6 })
+    );
+    assert_eq!(
+        WorldStateDiff3d::<Vec3>::BodyCount { a: 5, b: 6 }.value(),
+        Some(DiffValue::Int { a: 5, b: 6 })
+    );
+    assert_eq!(
+        WorldStateDiff2d::StepIndex { a: 9, b: 10 }.value(),
+        Some(DiffValue::U64 { a: 9, b: 10 })
+    );
+    assert_eq!(
+        WorldStateDiff3d::<Vec3>::StepIndex { a: 9, b: 10 }.value(),
+        Some(DiffValue::U64 { a: 9, b: 10 })
+    );
+    assert_eq!(WorldStateDiff2d::DigestUnavailable.value(), None);
+    assert_eq!(WorldStateDiff3d::<Vec3>::DigestUnavailable.value(), None);
+}

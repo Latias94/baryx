@@ -369,23 +369,30 @@ impl World2dF64 {
     }
 }
 
-// Each shape pair can end only once before publication. Snapshots already
-// store canonical order. For an exact read in the middle of a destruction batch,
-// select the next unique pair without allocating or mutating the live queue.
-fn ordered_ends<T>(events: &[T], key: impl Fn(&T) -> (u64, u64)) -> impl Iterator<Item = &T> {
-    let sorted = events.is_sorted_by_key(&key);
-    let mut previous = None;
-    let mut direct = events.iter();
-    core::iter::from_fn(move || {
-        if sorted {
-            return direct.next();
+// A sorted snapshot needs a single pass. Live queues maintain one sorted run
+// per set bit of the stream length. Merge their heads in O(n log n) time
+// with fixed stack storage, including during reverse-order destruction.
+fn ordered_ends<T>(mut events: &[T], key: impl Fn(&T) -> (u64, u64)) -> impl Iterator<Item = &T> {
+    let mut runs: [&[T]; usize::BITS as usize] = [&[]; usize::BITS as usize];
+    let mut count = 0;
+    if events.is_sorted_by_key(&key) {
+        runs[0] = events;
+        count = usize::from(!events.is_empty());
+    } else {
+        while !events.is_empty() {
+            (runs[count], events) = events.split_at(1usize << events.len().ilog2());
+            count += 1;
         }
-        let next = events
-            .iter()
-            .filter(|e| previous.is_none_or(|p| key(e) > p))
-            .min_by_key(|e| key(e))?;
-        previous = Some(key(next));
-        Some(next)
+    }
+    core::iter::from_fn(move || {
+        let i = (0..count).min_by_key(|&i| key(&runs[i][0]))?;
+        let (first, rest) = runs[i].split_first()?;
+        runs[i] = rest;
+        if rest.is_empty() {
+            count -= 1;
+            runs[i] = runs[count];
+        }
+        Some(first)
     })
 }
 

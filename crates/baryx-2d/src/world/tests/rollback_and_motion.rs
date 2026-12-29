@@ -670,6 +670,72 @@ mod fixture_precision {
     }
 
     const LARGE: f64 = (1_u64 << 54) as f64;
+    #[test]
+    fn sensor_transit_survives_shift_beyond_double_spacing() {
+        let mut w = scene(DVec2::ZERO);
+        let k = w
+            .create_body(BodyDesc2d {
+                linear_velocity: Vec2::X * 120.,
+                ..BodyDesc2d::kinematic_at(-Vec2::X)
+            })
+            .unwrap();
+        let mut shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.125).unwrap()));
+        shape.is_sensor = true;
+        let sensor = w.attach_shape(k, shape).unwrap();
+        let b = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let visitor = w.attach_shape(b, circle()).unwrap();
+        let shift = DVec2::new(LARGE, 0.);
+        w.shift_origin(shift).unwrap();
+        w.step(DT).unwrap();
+        assert!(
+            w.events
+                .sensors
+                .iter()
+                .map(|e| (e.sensor_shape, e.visitor_shape, e.entered))
+                .eq([(sensor, visitor, true), (sensor, visitor, false)])
+        );
+        w.shift_origin(-shift).unwrap();
+        assert!((w.body_transform(k).unwrap().p.x - 1.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn generated_contact_recovers_offset_after_inverse_shift() {
+        let mut w = scene(DVec2::ZERO);
+        for d in [
+            BodyDesc2d::static_at(Vec2::ZERO),
+            BodyDesc2d::dynamic_at(Vec2::X * 0.75),
+        ] {
+            let b = w.create_body(d).unwrap();
+            w.attach_shape(b, circle()).unwrap();
+        }
+        let shift = DVec2::new(LARGE, 0.);
+        w.shift_origin(shift).unwrap();
+        w.step(DT).unwrap();
+        w.shift_origin(-shift).unwrap();
+        assert_eq!(w.contacts[0].manifold.points()[0].point, Vec2::X * 0.375);
+        assert_eq!(w.contacts[0].point_error, [DVec2::ZERO; 2]);
+    }
+
+    #[test]
+    fn mobility_retains_rotated_center_products_before_cancellation() {
+        let mut w = scene(DVec2::ZERO);
+        let b = w
+            .create_body(BodyDesc2d {
+                rotation: Rot2::from_radians(0.7),
+                ..BodyDesc2d::dynamic_at(Vec2::new(-80_000_000., -60_000_000.))
+            })
+            .unwrap();
+        w.set_body_mass_properties(b, 1., Vec2::new(100_000_000., 3.), 1.)
+            .unwrap();
+        let tf = w.body_transform(b).unwrap();
+        let (c, s) = (f64::from(tf.q.cos), f64::from(tf.q.sin));
+        let expected = DVec2::new(
+            tf.p.x + c * 100_000_000. - s * 3.,
+            tf.p.y + s * 100_000_000. + c * 3.,
+        );
+        assert_eq!(w.body_mobility_world(b).unwrap().0, expected);
+    }
+
     const OFFSETS: [(f64, f32, f64, Vec2); 2] = [
         (-LARGE, LARGE as f32, 1., Vec2::new(-1., 0.)),
         (LARGE, 1., LARGE, Vec2::X),
@@ -1154,4 +1220,195 @@ fn distant_anchors_preserve_implicit_distance_spring_sleep_decision() {
         }
         assert_eq!(w.is_body_awake(b), Some(awake));
     }
+}
+
+#[test]
+fn shape_group_filter_controls_discrete_and_swept_pairs() {
+    use baryx_core::{GroupFilterTable, GroupFilterTag};
+    for enabled in [false, true] {
+        let mut filter = GroupFilterTable::try_new(3).unwrap();
+        assert!(filter.disable_collision(1, 2));
+        if enabled {
+            assert!(filter.enable_collision(1, 2));
+        }
+        for (swept, sensor) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut w = world();
+            let mut add = |desc: BodyDesc2d, subgroup| {
+                assert_eq!(desc.user_data, 0);
+                let b = w.create_body(desc).unwrap();
+                let mut shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap()));
+                shape.user_data = GroupFilterTag::encode(42, subgroup);
+                shape.is_sensor = sensor && subgroup == 1;
+                w.attach_shape(b, shape).unwrap();
+                b
+            };
+            let wall = add(BodyDesc2d::static_at(Vec2::ZERO), 1);
+            let mover = add(
+                BodyDesc2d {
+                    linear_velocity: if swept { Vec2::X * 120. } else { Vec2::ZERO },
+                    is_bullet: swept,
+                    ..BodyDesc2d::dynamic_at(-Vec2::X * if swept { 1. } else { 0.15 })
+                },
+                2,
+            );
+            w.step_with_filter(DT, &InlineScheduler, &filter).unwrap();
+            if sensor {
+                let expected: &[bool] = match (enabled, swept) {
+                    (false, _) => &[],
+                    (true, false) => &[true],
+                    (true, true) => &[true, false],
+                };
+                assert!(
+                    w.events
+                        .sensors
+                        .iter()
+                        .map(|e| e.entered)
+                        .eq(expected.iter().copied())
+                );
+            } else {
+                assert_eq!(touching(&w, wall, mover), enabled);
+                if swept {
+                    assert_eq!(w.body_transform(mover).unwrap().p.x < 0., enabled);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotating_long_segment_sensor_reports_transit_near_pivot() {
+    let mut w = world();
+    let k = w
+        .create_body(BodyDesc2d {
+            angular_velocity: core::f32::consts::FRAC_PI_2 / DT,
+            ..BodyDesc2d::kinematic_at(Vec2::ZERO)
+        })
+        .unwrap();
+    let mut shape = ShapeDesc2d::new(Shape2d::Segment(
+        baryx_geom2d::Segment2d::try_new(-Vec2::X * 100., Vec2::X * 100.).unwrap(),
+    ));
+    shape.is_sensor = true;
+    let sensor = w.attach_shape(k, shape).unwrap();
+    let visitor = disk(&mut w, BodyDesc2d::static_at(Vec2::new(0.25, 0.125)));
+    disk(&mut w, BodyDesc2d::static_at(Vec2::new(-0.25, 0.125)));
+    w.step(DT).unwrap();
+    assert!(
+        w.events
+            .sensors
+            .iter()
+            .map(|e| (e.sensor_shape, e.visitor_body, e.entered))
+            .eq([(sensor, visitor, true), (sensor, visitor, false)])
+    );
+}
+
+#[derive(Clone)]
+struct StageProbe {
+    body: [BodyId; 1],
+    seen: [u32; 5],
+}
+impl StageProbe {
+    fn record(&mut self, stage: usize, ctx: &crate::ConstraintStageContext<'_>) {
+        assert_eq!(ctx.substeps, 4);
+        assert!(ctx.substep < ctx.substeps);
+        assert_eq!(ctx.substep + 1 == ctx.substeps, ctx.substep == 3);
+        self.seen[stage] |= 1 << ctx.substep;
+    }
+}
+impl crate::UserConstraint for StageProbe {
+    fn bodies(&self) -> &[BodyId] {
+        &self.body
+    }
+    fn prepare_step(&mut self, ctx: &mut crate::ConstraintStageContext<'_>) {
+        self.record(0, ctx);
+    }
+    fn prepare_substep(&mut self, ctx: &mut crate::ConstraintStageContext<'_>) {
+        self.record(1, ctx);
+    }
+    fn warm_start(&mut self, ctx: &mut crate::ConstraintStageContext<'_>) {
+        self.record(2, ctx);
+    }
+    fn solve_rows(&mut self, ctx: &mut crate::ConstraintStageContext<'_>) {
+        self.record(3, ctx);
+    }
+    fn store_impulses(&mut self, ctx: &crate::ConstraintStageContext<'_>) {
+        self.record(4, ctx);
+    }
+}
+impl UserConstraint2d for StageProbe {
+    fn jacobian(&self, _: usize, _: BodyId) -> (Vec2, f32) {
+        (Vec2::X, 0.)
+    }
+    fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        Err(PhysicsError::InvalidParameter)
+    }
+}
+fn probe_world() -> (World2d, UserConstraintId) {
+    let mut w = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            substeps: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b = disk(&mut w, BodyDesc2d::dynamic_at(Vec2::ZERO));
+    let id = w
+        .add_custom_constraint(StageProbe {
+            body: [b],
+            seen: [0; 5],
+        })
+        .unwrap();
+    (w, id)
+}
+#[test]
+fn substep_context_covers_every_custom_constraint_stage() {
+    let (mut w, id) = probe_world();
+    w.step(DT).unwrap();
+    assert_eq!(
+        w.custom_constraint::<StageProbe>(id).unwrap().seen,
+        [1, 15, 15, 15, 8]
+    );
+}
+#[test]
+fn unavailable_digests_do_not_imply_equal_worlds() {
+    let (a, _) = probe_world();
+    let (b, _) = probe_world();
+    for w in [&a, &b] {
+        assert!(w.canonical_digest(DigestMode::ExactInternal).is_err());
+    }
+    assert_eq!(
+        diff_world_state_2d(&a, &b),
+        Some(WorldStateDiff2d::DigestUnavailable)
+    );
+}
+
+#[test]
+fn reverse_destruction_preserves_canonical_contact_and_sensor_ends() {
+    let mut w = world();
+    let mut ids = Vec::new();
+    for i in 0..126 {
+        let p = Vec2::X * (i as f32 * 6.);
+        let b = w.create_body(BodyDesc2d::dynamic_at(p)).unwrap();
+        let mut shape = circle();
+        shape.is_sensor = i % 2 == 0;
+        w.attach_shape(b, shape).unwrap();
+        ids.push(b);
+        let other = w
+            .create_body(BodyDesc2d::static_at(p + Vec2::X * 0.25))
+            .unwrap();
+        w.attach_shape(other, circle()).unwrap();
+    }
+    w.step(DT).unwrap();
+    ids.reverse();
+    w.destroy_bodies_batch(&ids).unwrap();
+    let pending = &w.pending_lifecycle_events;
+    assert_eq!(pending.contacts().len(), 63);
+    assert_eq!(pending.sensors().len(), 63);
+    let mut sorted = w.clone();
+    sorted.pending_lifecycle_events.sort_canonical();
+    assert_eq!(
+        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        sorted.canonical_digest(DigestMode::ExactInternal).unwrap()
+    );
+    assert_eq!(diff_world_state_2d(&w, &sorted), None);
 }

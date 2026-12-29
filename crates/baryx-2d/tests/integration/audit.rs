@@ -43,6 +43,7 @@ fn bullet_scene(y: f32) -> (World2d, BodyId, BodyId) {
         wall,
         ShapeDesc2d {
             filter: CollisionFilter::new(1, 1),
+            user_data: 7,
             ..circle(0.1)
         },
     )
@@ -79,7 +80,14 @@ impl PureParallelContactFilter for Deny {
 #[test]
 fn bullet_respects_callback() {
     let (mut w, b, _) = bullet_scene(0.0);
-    w.attach_shape(b, circle(0.1)).unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc2d {
+            user_data: 9,
+            ..circle(0.1)
+        },
+    )
+    .unwrap();
     w.step_with_filter(DT, &InlineScheduler, &Deny).unwrap();
     assert!(w.body_transform(b).unwrap().p.x > 0.99);
 }

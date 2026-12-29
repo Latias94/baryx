@@ -540,7 +540,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             passages: Vec::new(),
             latches: Vec::new(),
             disabled_pairs: Vec::new(),
-            pending_lifecycle_events: PendingEndEvents::default(),
+            pending_lifecycle_events: PendingEndEvents::with_sorted_runs(),
             removals: Default::default(),
             joint_topology_len: None,
             graph: ConstraintGraph::new(),

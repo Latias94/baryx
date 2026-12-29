@@ -58,7 +58,7 @@ mod sealed {
         ) -> Self::Transform
         where
             Self: WorldPos2;
-        fn center(local: Vec2, history: Option<&PoseHistory2d>, offset: Vec2) -> Self;
+        fn center(local: Vec2, precise: impl FnOnce() -> DVec2) -> Self;
         fn create(world: &mut World2dCore<Self>, desc: BodyDesc2d) -> Result<BodyId, PhysicsError>
         where
             Self: WorldPos2;
@@ -114,7 +114,7 @@ impl sealed::Sealed for Vec2 {
     fn pose(local: Transform2, _: Option<&PoseHistory2d>, _: bool) -> Transform2 {
         local
     }
-    fn center(local: Vec2, _: Option<&PoseHistory2d>, _: Vec2) -> Self {
+    fn center(local: Vec2, _: impl FnOnce() -> DVec2) -> Self {
         local
     }
     fn create(world: &mut World2d, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
@@ -158,12 +158,8 @@ impl sealed::Sealed for DVec2 {
             q: local.q,
         }
     }
-    fn center(_: Vec2, history: Option<&PoseHistory2d>, offset: Vec2) -> Self {
-        history
-            .expect("hybrid pose")
-            .current
-            .shifted(-DVec2::from(offset))
-            .hi
+    fn center(_: Vec2, precise: impl FnOnce() -> DVec2) -> Self {
+        precise()
     }
     fn create(world: &mut World2dF64, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
         let position = WidePosition2d::from(world.origin).shifted(-DVec2::from(desc.position));
@@ -326,11 +322,12 @@ impl<P: WorldPos2> storage::World2d<P> {
         }
         let i = id.index as usize;
         let b = &self.bodies[i];
-        let center = P::center(
-            b.world_center,
-            self.bodies.pose_history(i),
-            b.transform.q.rotate(b.local_center),
-        );
+        let center = P::center(b.world_center, || {
+            self.bodies
+                .fixture_frame(i, DVec2::ZERO, false)
+                .wide_position(b.local_center)
+                .hi
+        });
         if b.disabled || b.quarantined {
             return Some((center, Vec2::ZERO, 0.));
         }

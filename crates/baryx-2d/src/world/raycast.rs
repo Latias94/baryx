@@ -400,8 +400,9 @@ impl World2dF64 {
                 return None;
             }
             let origin = Vec2::new((x + dx * base) as f32, (y + dy * base) as f32);
+            // Another fixture's rounded hit must never truncate the normalized cast.
             let local_max_t = baryx_foundation::math::narrow_up_f32(
-                baryx_foundation::math::min_f64(cur_limit - base, f64::from(f32::MAX)),
+                baryx_foundation::math::min_f64(max_t - base, f64::from(f32::MAX)),
             );
             let hit = direction.cast(&s.shape, tf, origin, local_max_t)?;
             let t = base + f64::from(hit.t);
@@ -436,6 +437,13 @@ impl World2dF64 {
                 }
             }
         } else {
+            // Preserve ties across rounded projections within and between trees.
+            let clip = |t: f64| {
+                baryx_foundation::math::min_f64(
+                    max_t,
+                    (t * (1. + 8. * f64::from(f32::EPSILON))).next_up(),
+                )
+            };
             for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
                 let mut tree_limit = limit;
                 bvh::visit_hybrid_ray(
@@ -446,7 +454,7 @@ impl World2dF64 {
                     filter.collision,
                     self.config.simd_mode,
                     |id, cur_limit| {
-                        let t = test(id, cur_limit)?;
+                        let t = clip(test(id, cur_limit)?);
                         if t < tree_limit {
                             tree_limit = t;
                         }
@@ -575,6 +583,46 @@ mod tests {
                     .unwrap();
                 assert_eq!((pred_hit.t, pred_hit.shape_id), (t, first));
             }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "f64-world")]
+    fn hybrid_ray_ties_preserve_smaller_handle_across_trees() {
+        let mut w =
+            World2dF64::try_with_origin(DVec2::ZERO, Vec2::ZERO, Default::default()).unwrap();
+        let p = Vec2::new(1., 2.2);
+        let mut attach = |desc| {
+            let b = w.create_body(desc).unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Segment(
+                    Segment2d::try_new(-Vec2::Y * 4., Vec2::Y * 4.).unwrap(),
+                )),
+            )
+            .unwrap()
+        };
+        let first = attach(BodyDesc2d::kinematic_at(p));
+        let second = attach(BodyDesc2d::static_at(p));
+        let dir = Vec2::new(5., 11.);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            w.config.simd_mode = mode;
+            let only = |id| {
+                w.cast_ray_f64_with_predicate(DVec2::ZERO, dir, 1., CollisionFilter::ALL, |s, _| {
+                    s == id
+                })
+                .unwrap()
+            };
+            let t = only(first).t;
+            assert_eq!(only(second).t, t);
+            let hit = w
+                .cast_ray_f64(DVec2::ZERO, dir, 1., CollisionFilter::ALL)
+                .unwrap();
+            assert_eq!((hit.t, hit.shape_id), (t, first));
+            assert!(
+                w.cast_ray_f64(DVec2::ZERO, dir, t.next_down(), CollisionFilter::ALL)
+                    .is_none()
+            );
         }
     }
 

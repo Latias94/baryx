@@ -1,4 +1,7 @@
 //! Composable read-only narrowphase policies.
+//!
+//! In both 2D and 3D, [PureParallelContactFilter::should_collide] receives
+//! the two shapes' `user_data` values alongside their shape and owner handles.
 use crate::PureParallelContactFilter;
 use alloc::vec::Vec;
 use baryx_foundation::{

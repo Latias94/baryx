@@ -1,9 +1,8 @@
 //! Canonical dense-rank attachment ordering for recycled shape slots.
 //!
-//! Legacy binary frames and non-recycled worlds imply strictly ascending live slot
-//! order (`1..=live_count`), emitting zero suffix bytes and allocating nothing.
-//! Only worlds with at least one slot-recycling order inversion produce dense
-//! 1-based ranks (`1..=live_count`), validated as an inverted permutation on decode.
+//! The v1 stream always includes a one-byte order flag. Zero implies ascending
+//! live slot order with no rank bytes. One is followed by a u32 rank per live
+//! shape in slot order, forming a non-identity permutation of `1..=live_count`.
 
 use alloc::vec::Vec;
 use baryx_foundation::{binary::BinaryReader, error::PhysicsError};
@@ -88,7 +87,7 @@ pub fn encode_shape_order(
 }
 
 /// Read the v1 shape-order flag and validate each explicit rank.
-/// Returns `Ok(false)` (leaving `out` empty) when no suffix is present (ascending order).
+/// Returns `Ok(false)` (leaving `out` empty) for flag zero (ascending order).
 /// Returns `Ok(true)` with `out.len() == live_count` when a valid inverted permutation
 /// `1..=live_count` was decoded and `live_count as u64 <= shape_epoch`.
 pub fn decode_shape_order_suffix(

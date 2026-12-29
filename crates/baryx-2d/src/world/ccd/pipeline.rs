@@ -408,13 +408,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
                 let ss = &self.shapes[sh.sensor_idx as usize];
                 let sv = &self.shapes[sh.visitor_idx as usize];
-                let end_m = collide_shapes_2d(
-                    &ss.shape,
-                    self.swept_pose(ss),
-                    &sv.shape,
-                    self.swept_pose(sv),
-                    0.0,
-                );
+                let end_pose = |s: &ShapeRecord2d| {
+                    let st = self.motion(s.body_id.index as usize).0;
+                    self.sweep_pose(s, st.delta_rot, st.delta_pos)
+                };
+                let (mut ts, sensor) = end_pose(ss);
+                let (mut tv, visitor) = end_pose(sv);
+                if Pos::DOUBLE {
+                    ts.p = Vec2::ZERO;
+                    tv.p = visitor.relative(sensor).sub_to_f32(DVec2::ZERO);
+                }
+                let end_m = collide_shapes_2d(&ss.shape, ts, &sv.shape, tv, 0.0);
                 let end_touching =
                     end_m.point_count > 0 && end_m.points().iter().any(|p| p.separation <= 0.0);
                 if !end_touching {

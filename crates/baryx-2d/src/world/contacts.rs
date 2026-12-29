@@ -284,14 +284,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let sid_a = ShapeId::from_raw(key.shape_a, self.shape_ids.generation_of(key.shape_a)?);
         let sid_b = ShapeId::from_raw(key.shape_b, self.shape_ids.generation_of(key.shape_b)?);
         filter
-            .should_collide(
-                sid_a,
-                a,
-                *self.body_user_data.get(a.index as usize)?,
-                sid_b,
-                b,
-                *self.body_user_data.get(b.index as usize)?,
-            )
+            .should_collide(sid_a, a, sa.user_data, sid_b, b, sb.user_data)
             .then_some((sid_a, sid_b))
     }
 
@@ -426,33 +419,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 return None;
             }
         }
-        // Never subtract two already narrowed positions for a hybrid pair.
-        // Anchors stay fixture-local. Only the published point needs lifting.
-        let mut manifold = if Pos::DOUBLE {
-            let position = |s: &ShapeRecord2d| {
-                self.bodies
-                    .fixture_frame(s.body_id.index as usize, self.local_origin(), false)
-                    .wide_position(s.local_transform.p)
-            };
-            let a = position(sa);
-            let delta = position(sb).relative(a).sub_to_f32(DVec2::ZERO);
-            let mut patch = boxes::collide(
-                &sa.shape,
-                Transform2 {
-                    p: Vec2::ZERO,
-                    ..tf_a
-                },
-                &sb.shape,
-                Transform2 { p: delta, ..tf_b },
-                spec,
-            );
-            for pt in patch.points_mut() {
-                pt.point = a.shifted(-DVec2::from(pt.point)).local(self.local_origin());
-            }
-            patch
-        } else {
-            boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec)
-        };
+        let (mut manifold, _point_error) =
+            self.bodies
+                .contact_manifold(sa, sb, self.local_origin(), spec);
         if manifold.point_count == 0 {
             return None;
         }
@@ -523,7 +492,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 body_b: sb.body_id,
                 manifold,
                 #[cfg(feature = "f64-world")]
-                point_error: Default::default(),
+                point_error: _point_error,
                 friction: mixed.friction,
                 restitution: mixed.restitution,
                 rolling_resistance: ContactRecord2d::mix_rolling(
@@ -656,5 +625,49 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         core::mem::swap(&mut self.contacts, &mut self.next_contacts);
         Ok(())
+    }
+}
+
+impl<Pos: WorldPos2> BodyStore<Pos> {
+    pub(super) fn contact_manifold(
+        &self,
+        sa: &ShapeRecord2d,
+        sb: &ShapeRecord2d,
+        origin: DVec2,
+        spec: f32,
+    ) -> (baryx_geom2d::Manifold2d, [DVec2; 2]) {
+        let mut errors = [DVec2::ZERO; 2];
+        let frame = |s: &ShapeRecord2d| self.fixture_frame(s.body_id.index as usize, origin, false);
+        let (a, b) = (frame(sa), frame(sb));
+        if !Pos::DOUBLE {
+            let patch = boxes::collide(
+                &sa.shape,
+                a.compose(sa.local_transform),
+                &sb.shape,
+                b.compose(sb.local_transform),
+                spec,
+            );
+            return (patch, errors);
+        }
+        // Subtract the wide fixture positions before narrowing. Keep the projection
+        // remainder of each published point for subsequent origin changes.
+        let anchor = a.wide_position(sa.local_transform.p);
+        let delta = b.wide_position(sb.local_transform.p).relative(anchor);
+        let ta = Transform2 {
+            p: Vec2::ZERO,
+            q: a.body.q * sa.local_transform.q,
+        };
+        let tb = Transform2 {
+            p: delta.sub_to_f32(DVec2::ZERO),
+            q: b.body.q * sb.local_transform.q,
+        };
+        let mut patch = boxes::collide(&sa.shape, ta, &sb.shape, tb, spec);
+        let local = anchor.shifted(origin);
+        for (pt, error) in patch.points_mut().iter_mut().zip(&mut errors) {
+            let wide = local.shifted(-DVec2::from(pt.point));
+            pt.point = wide.local(DVec2::ZERO);
+            *error = wide.relative(DVec2::from(pt.point).into());
+        }
+        (patch, errors)
     }
 }

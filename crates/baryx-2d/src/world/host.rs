@@ -395,7 +395,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::InvalidParameter);
         }
         let b = self.bodies[i];
-        let p = b.transform.p + b.transform.q.rotate(center);
+        let p = if Pos::DOUBLE {
+            self.bodies
+                .fixture_frame(i, self.local_origin(), false)
+                .position(center)
+                .sub_to_f32(DVec2::ZERO)
+        } else {
+            b.transform.p + b.transform.q.rotate(center)
+        };
         let r = b.transform.q.rotate(center - b.local_center);
         let v = b.lin_vel + Vec2::new(-r.y, r.x) * b.ang_vel;
         if !p.is_finite() || !v.is_finite() {
@@ -555,16 +562,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         shapes: &[ShapeRecord2d],
         origin: DVec2,
         linear_slop: f32,
-    ) -> Option<baryx_geom2d::Manifold2d> {
+    ) -> Option<(baryx_geom2d::Manifold2d, [DVec2; 2])> {
         let sa = &shapes[c.shape_a.index as usize];
         let sb = &shapes[c.shape_b.index as usize];
         if !sa.alive || !sb.alive {
             return None;
         }
-        let tf_a = bodies.relocated_fixture_transform(sa, origin);
-        let tf_b = bodies.relocated_fixture_transform(sb, origin);
         let slop = if c.is_sensor { 0.0 } else { linear_slop };
-        let mut m = boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, slop);
+        let (mut m, errors) = bodies.contact_manifold(sa, sb, origin, slop);
         if m.point_count == 0 {
             return None;
         }
@@ -574,7 +579,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             pt.local_anchor_b =
                 sb.local_transform.p + sb.local_transform.q.rotate(pt.local_anchor_b);
         }
-        Some(m)
+        Some((m, errors))
     }
     fn reconcile_teleported_contacts(
         &mut self,
@@ -589,7 +594,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if c.retired || !predicate(c, bodies) {
                 return true;
             }
-            let Some(m) =
+            let Some((m, _errors)) =
                 Self::teleported_manifold(c, bodies, shapes, self.origin.to_dvec2(), linear_slop)
             else {
                 if c.touching {
@@ -601,7 +606,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             c.manifold = m;
             #[cfg(feature = "f64-world")]
             {
-                c.point_error = Default::default();
+                c.point_error = _errors;
             }
             true
         });

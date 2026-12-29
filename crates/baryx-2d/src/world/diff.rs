@@ -10,6 +10,8 @@ fn f64_bits(v: f64) -> u64 {
 /// First exact bit-level divergence detected between two 2D worlds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorldStateDiff2d {
+    /// Neither world could provide a deterministic digest, so equality is unknown.
+    DigestUnavailable,
     /// Simulation step indices differ.
     StepIndex {
         /// Step index in world A.
@@ -179,7 +181,37 @@ impl WorldStateDiff2d {
                 b_bits,
                 ..
             } => (field, a_bits, b_bits),
-            _ => return None,
+            Self::StepIndex { a, b } => return Some(U64 { a, b }),
+            Self::BodyCount { a, b }
+            | Self::JointCount { a, b }
+            | Self::ShapeCount { a, b }
+            | Self::ContactCount { a, b } => {
+                return Some(Int {
+                    a: a as u64,
+                    b: b as u64,
+                });
+            }
+            Self::BodyHandle { a, b, .. } => {
+                return Some(U64 {
+                    a: a.raw(),
+                    b: b.raw(),
+                });
+            }
+            Self::ShapeHandle { a, b, .. } => {
+                return Some(U64 {
+                    a: a.raw(),
+                    b: b.raw(),
+                });
+            }
+            Self::JointHandle { a, b, .. } => {
+                return Some(U64 {
+                    a: a.raw(),
+                    b: b.raw(),
+                });
+            }
+            Self::DigestUnavailable | Self::ContactPair { .. } | Self::IgnoredPair { .. } => {
+                return None;
+            }
         };
         Some(match field {
             "position_error.x"
@@ -382,6 +414,7 @@ fn diff_hash(
             .into_iter()
             .zip(b)
             .find_map(|(a, b)| check_bits_global(field, a.into(), b.into())),
+        (Err(_), Err(_)) => Some(WorldStateDiff2d::DigestUnavailable),
         (a, b) => check_bits_global(field, a.is_ok().into(), b.is_ok().into()),
     }
 }
@@ -1399,38 +1432,6 @@ fn diff_contact_record_2d(
     None
 }
 
-#[test]
-fn typed_field_values_preserve_width_and_flags() {
-    use baryx_core::DiffValue::*;
-    let a = 0x1234_0000_0000_0001;
-    let b = u64::MAX;
-    assert_eq!(
-        check_bits_global("target.world.x", a, b).unwrap().value(),
-        Some(F64 { a, b })
-    );
-    assert_eq!(
-        check_bits_body(BodyId::NULL, "sleep_drift.com", a, b)
-            .unwrap()
-            .value(),
-        Some(U64 { a, b })
-    );
-    assert_eq!(
-        check_bits_shape(ShapeId::NULL, "filter.filters", 12, 35)
-            .unwrap()
-            .value(),
-        Some(Int { a: 12, b: 35 })
-    );
-    assert_eq!(
-        check_bits_joint(JointId::NULL, "enable_motor", 1, 0)
-            .unwrap()
-            .value(),
-        Some(Bool { a: true, b: false })
-    );
-    assert_eq!(
-        check_bits_contact([ShapeId::NULL; 2], "point.separation", 1, 2)
-            .unwrap()
-            .value(),
-        Some(F32 { a: 1, b: 2 })
-    );
-    assert_eq!(WorldStateDiff2d::ContactCount { a: 1, b: 2 }.value(), None);
-}
+#[cfg(test)]
+#[path = "diff_tests.rs"]
+mod tests;
