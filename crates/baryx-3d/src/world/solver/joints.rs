@@ -55,13 +55,19 @@ fn compute_inv_k<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     let (lin, entries) = a.anchor_k(b, ra, rb);
     let [kxx, _kxy, _kxz, kyy, _kyz, kzz] = entries;
     let scale = kxx.max(kyy.max(kzz));
-    let pos = entries
-        .iter()
-        .fold(scale.gt(z), |ok, k| s.mask_and(ok, s.is_finite(k.1)));
+    // A generic array map or fold can be outlined outside the AVX2 boundary.
+    let mut pos = scale.gt(z);
+    for k in &entries {
+        pos = s.mask_and(pos, s.is_finite(k.1));
+    }
     let inv_s = one / scale.when(pos, one);
     let pos = s.mask_and(pos, s.is_finite(inv_s.1));
     let inv_s = inv_s.when(pos, z);
-    let [xx, xy, xz, yy, yz, zz] = entries.map(|k| k.when(pos, z) * inv_s);
+    let mut scaled = entries;
+    for k in &mut scaled {
+        *k = k.when(pos, z) * inv_s;
+    }
+    let [xx, xy, xz, yy, yz, zz] = scaled;
     let cxx = yy * zz - yz * yz;
     let cxy = xz * yz - xy * zz;
     let cxz = xy * yz - xz * yy;
@@ -89,9 +95,10 @@ fn compute_inv_k<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         cyz * inv_det,
         czz * inv_det,
     ];
-    let full = inv_cols
-        .iter()
-        .fold(full, |ok, m| s.mask_and(ok, s.is_finite(m.1)));
+    let mut full = full;
+    for m in &inv_cols {
+        full = s.mask_and(full, s.is_finite(m.1));
+    }
     let need_fallback = if all_active {
         s.mask_not(full)
     } else {
@@ -102,8 +109,12 @@ fn compute_inv_k<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         return inv_cols;
     }
     let fb = one.when(need_fallback, z).lanes::<W>();
-    let k_raw = entries.map(X::lanes::<W>);
-    let mut out = inv_cols.map(X::lanes::<W>);
+    let mut k_raw = [[0.; W]; 6];
+    let mut out = [[0.; W]; 6];
+    for i in 0..6 {
+        k_raw[i] = entries[i].lanes::<W>();
+        out[i] = inv_cols[i].lanes::<W>();
+    }
     inv_k_fallback::<W>(
         fb,
         k_raw,
@@ -114,7 +125,11 @@ fn compute_inv_k<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         b.m.tensors::<W>(),
         &mut out,
     );
-    out.map(|col| X(s, s.load_f32s(&col)))
+    let mut result = inv_cols;
+    for i in 0..6 {
+        result[i] = X(s, s.load_f32s(&out[i]));
+    }
+    result
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -163,7 +178,11 @@ pub(super) fn spherical_kernel<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const
             j.k_epoch = pose_id;
             inv_k
         } else {
-            j.inv_k.each_ref().map(|c| c.read(s))
+            let mut cols = [X::splat(s, 0.); 6];
+            for (dst, src) in cols.iter_mut().zip(&j.inv_k) {
+                *dst = src.read(s);
+            }
+            cols
         };
         (ra, rb, inv_k)
     };
@@ -497,7 +516,11 @@ impl<const W: usize> Mass<W> {
     pub(super) fn read_inertia<S: Simd>(&self, s: S) -> M<S> {
         let xx = self.angular_xx.read(s);
         if let Some(ex) = self.extra.as_deref() {
-            let [xy, xz, yy, yz, zz] = ex.angular_rest.map(|c| c.read(s));
+            let mut rest = [xx; 5];
+            for (dst, src) in rest.iter_mut().zip(&ex.angular_rest) {
+                *dst = src.read(s);
+            }
+            let [xy, xz, yy, yz, zz] = rest;
             M(V(xx, xy, xz), V(xy, yy, yz), V(xz, yz, zz))
         } else {
             let z = X::splat(s, 0.);

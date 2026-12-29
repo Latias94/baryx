@@ -446,7 +446,11 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
     }
     let dp = (avg_speed / k_eff.when(valid, one)).when(valid, z).flush();
     a.impulse_pair_masked(b, avg_ra, avg_rb, n * dp, valid);
-    let shares = hit_points.map(|hit| (dp * inv_n).when(hit, z).lanes::<W>());
+    let mut shares = [[0.; W]; 4];
+    let share = dp * inv_n;
+    for (dst, hit) in shares.iter_mut().zip(hit_points) {
+        *dst = share.when(hit, z).lanes::<W>();
+    }
     let dp_l = dp.lanes::<W>();
     let arm_l = avg_arm.lanes::<W>();
     let spd_l = max_speed.lanes::<W>();
@@ -683,7 +687,11 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
                     .map(|value| value > 0.);
             }
         }
-        let projected = projected.map(|p| p.lanes::<W>());
+        let mut lanes = [[0.; W]; 4];
+        for (dst, p) in lanes.iter_mut().zip(projected) {
+            *dst = p.lanes::<W>();
+        }
+        let projected = lanes;
         for (i, &enabled) in active.iter().enumerate() {
             // Another lane's projection cannot turn speculative warm impulses into a hit.
             if !enabled || !projected[..count].iter().any(|p| p[i] > 0.) {

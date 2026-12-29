@@ -408,7 +408,9 @@ impl<S: Simd> ContactMass<S> for FullMass<S> {
     }
     #[inline(always)]
     fn tensors<const W: usize>(self) -> [SymMat3; W] {
-        let [x, y, z] = [self.inertia.0, self.inertia.1, self.inertia.2].map(V::lanes::<W>);
+        let x = self.inertia.0.lanes::<W>();
+        let y = self.inertia.1.lanes::<W>();
+        let z = self.inertia.2.lanes::<W>();
         from_fn(|i| SymMat3 {
             xx: x[i].x,
             xy: x[i].y,

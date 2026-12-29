@@ -285,11 +285,12 @@ impl<const W: usize> Patch<W> {
         if self.scaled
             && let Some(cold) = self.cold.as_deref()
         {
-            let scale = |m: FullMass<S>, i: usize| {
-                m.scaled(cold.mass_scale[i].read(s), cold.inertia_scale[i].read(s))
-            };
-            a = a.map(|m| scale(m, 0));
-            b = b.map(|m| scale(m, 1));
+            if let Some(m) = a {
+                a = Some(m.scaled(cold.mass_scale[0].read(s), cold.inertia_scale[0].read(s)));
+            }
+            if let Some(m) = b {
+                b = Some(m.scaled(cold.mass_scale[1].read(s), cold.inertia_scale[1].read(s)));
+            }
         }
         let z = X::splat(s, 0.);
         let one = X::splat(s, 1.);
@@ -348,7 +349,15 @@ impl<const W: usize> Patch<W> {
         }
         let ra = a.map(|m| (m.inertia, self.center_ra.read(s)));
         let rb = b.map(|m| (m.inertia, self.center_rb.read(s)));
-        let response = |x: V<S>| {
+        // These transforms must stay inside the target-feature dispatch even
+        // when the generic mass refresh is too large for closure inlining.
+        #[inline(always)]
+        fn response<S: Simd>(
+            x: V<S>,
+            mass: V<S>,
+            ra: Option<(M<S>, V<S>)>,
+            rb: Option<(M<S>, V<S>)>,
+        ) -> V<S> {
             let mut r = x.had(mass);
             if let Some((t, arm)) = ra {
                 r = r + t.mul(arm.cross(x)).cross(arm);
@@ -357,8 +366,14 @@ impl<const W: usize> Patch<W> {
                 r = r + t.mul(arm.cross(x)).cross(arm);
             }
             r
-        };
-        let plane = |x: V<S>, y: V<S>| {
+        }
+        #[inline(always)]
+        fn plane<S: Simd, const W: usize>(
+            u: V<S>,
+            v: V<S>,
+            x: V<S>,
+            y: V<S>,
+        ) -> impl Fn(usize) -> SymMat2 {
             let xx = u.dot(x).lanes::<W>();
             let xy = v.dot(x).lanes::<W>();
             let yy = v.dot(y).lanes::<W>();
@@ -369,11 +384,13 @@ impl<const W: usize> Patch<W> {
                     yy: yy[i],
                 })
             }
+        }
+        let tangent = plane::<S, W>(u, v, response(u, mass, ra, rb), response(v, mass, ra, rb));
+        let rolling = if self.has_rolling {
+            Some(plane::<S, W>(u, v, tensor.mul(u), tensor.mul(v)))
+        } else {
+            None
         };
-        let tangent = plane(response(u), response(v));
-        let rolling = self
-            .has_rolling
-            .then(|| plane(tensor.mul(u), tensor.mul(v)));
         for (i, &update) in changed.iter().enumerate() {
             if !update || self.count.0[i] == 0. {
                 continue;
