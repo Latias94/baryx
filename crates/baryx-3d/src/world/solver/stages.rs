@@ -541,7 +541,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 if has_tracks {
                     gang.serial(|| {
                         for (i, &offset) in tracks.offsets.iter().enumerate() {
-                            if step < budgets[i].steps && !local(i) {
+                            if budgets[i].sample && step < budgets[i].steps && !local(i) {
                                 let v = states[i];
                                 let parts = tracks.parts[i];
                                 let end = offset + (step as usize + 1) * parts;

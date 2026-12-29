@@ -22,6 +22,77 @@ pub type ShapeCastStatus3d = ShapeCastStatus;
 
 use motion::Motion;
 
+/// Fixed-capacity neighborhood shared by a static mesh cast and its seam probes.
+#[derive(Default)]
+pub struct MeshSweepContext {
+    candidates: crate::trimesh::MeshCandidateCache3d,
+}
+impl MeshSweepContext {
+    /// Cast about the query pivot and retain the packet order for follow-up probes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit(
+        &mut self,
+        a: &Shape3d,
+        start: Transform3,
+        d: Vec3,
+        angular: Vec3,
+        arm: Vec3,
+        mesh: &crate::TriMesh3d,
+        target: Transform3,
+        end: f32,
+        options: ShapeQueryOptions3d,
+        mode: SimdMode,
+        mut emit: impl FnMut(ShapeCastHit3d, Option<&mut crate::trimesh::MeshCandidateCache3d>),
+    ) {
+        let Some(mut motion) =
+            Motion::new_with_options(a, start, d, angular, target, end, 128, options, mode)
+        else {
+            return;
+        };
+        if angular != Vec3::ZERO {
+            motion.arm = arm;
+            motion.radius += arm.length();
+        }
+        if !motion.radius.is_finite() {
+            return;
+        }
+        motion.mesh = Some(mesh);
+        let side = options
+            .back_face_mode
+            .unwrap_or_else(|| mesh.back_face_mode());
+        // Defer only the small common case until the traversal certificate is
+        // complete. On overflow stream the prefix and remainder in visit order.
+        let mut pending = [None; 8];
+        let mut count = 0;
+        mesh.visit_packets(
+            motion.bounds(),
+            mode,
+            true,
+            Some(&mut self.candidates),
+            |face| {
+                if let Some(hit) = motion.cast_face(face, side) {
+                    if let Some(slot) = pending.get_mut(count) {
+                        *slot = Some(hit);
+                    } else {
+                        if count == pending.len() {
+                            for saved in pending.iter().flatten() {
+                                emit(*saved, None);
+                            }
+                        }
+                        emit(hit, None);
+                    }
+                    count += 1;
+                }
+            },
+        );
+        if count <= pending.len() {
+            for hit in pending.into_iter().flatten() {
+                emit(hit, Some(&mut self.candidates));
+            }
+        }
+    }
+}
+
 use crate::{
     BackFaceMode, HeightField3d, Manifold3d, Shape3d, ShapeQueryOptions3d,
     manifold::collide_shapes_3d, precision::narrow,

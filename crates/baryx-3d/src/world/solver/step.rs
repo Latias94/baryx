@@ -341,6 +341,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 bits,
                 motion: b.motion,
                 kinematic,
+                sample: false,
                 bullet: slot.flags() & body_flags::IS_BULLET != 0,
                 rotating,
             };
@@ -349,7 +350,7 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 (v.lin_vel, v.ang_vel) = target_velocity(b, p, q, dt);
             }
-            if !*sample && steps > 1 && bits & 56 != 56 {
+            if steps > 1 && bits & 56 != 56 {
                 let angle = (v.ang_vel.length() + angular.length() * dt) * dt;
                 if angle >= ::core::f32::consts::FRAC_PI_2
                     || b.head.is_some_and(|id| {
@@ -357,6 +358,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         sample_rotation(sh, b.center, angle, cfg)
                     })
                 {
+                    budget_out.sample = true;
                     *sample = true;
                 }
             }
@@ -439,12 +441,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 tracks.bullets = true;
             }
         }
-        let sample = tracks.kinematic
-            || tracks.bullets
-            || any_sample.load(::core::sync::atomic::Ordering::Relaxed);
-        if sample {
-            for (i, budget) in self.solver.budget.iter().enumerate() {
-                let parts = if budget.kinematic {
+        // Every possible moving target needs the relative sweep's time grid.
+        let relative = tracks.kinematic || tracks.bullets;
+        if relative || any_sample.load(::core::sync::atomic::Ordering::Relaxed) {
+            for (i, budget) in self.solver.budget.iter_mut().enumerate() {
+                budget.sample |= relative;
+                let parts = if !budget.sample {
+                    0
+                } else if budget.kinematic {
                     rotation_parts(s.sets.awake_set.states[i].ang_vel.length() * budget.h)?
                 } else {
                     1

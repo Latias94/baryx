@@ -428,13 +428,16 @@ where
         for &i in &self.global {
             self.states.push(awake.states[i]);
             self.budgets.push(budget[i]);
-            samples += budget[i].steps as usize;
+            if budget[i].sample {
+                samples += budget[i].steps as usize;
+            }
         }
         if cfg.enable_sleeping {
             self.free
                 .resize(self.global.len(), (Vec3::ZERO, Vec3::ZERO));
         }
-        let sample = !tracks.offsets.is_empty();
+        let sample = samples != 0;
+        debug_assert!(!sample || !tracks.offsets.is_empty());
         if sample {
             self.samples.resize(samples, (Vec3::ZERO, Quat::IDENTITY));
         }
@@ -513,11 +516,13 @@ fn solve_prepared<const W: usize>(
                 if r.integrate_position(v) && r.rotating {
                     rotated |= r.refresh_inertia(v, step + 1);
                 }
-                if sample {
+                if sample && r.sample {
                     group.samples[offset + step as usize] = (v.delta_pos, v.delta_rot);
                 }
             }
-            offset += r.steps as usize;
+            if r.sample {
+                offset += r.steps as usize;
+            }
         }
         if rotated {
             <Width<W> as LaneDispatch<W>>::refresh_contacts(

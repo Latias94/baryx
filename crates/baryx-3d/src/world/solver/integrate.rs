@@ -19,6 +19,7 @@ pub(in crate::world) struct Budget {
     pub(super) bits: u8,
     pub(super) kinematic: bool,
     pub(super) bullet: bool,
+    pub(super) sample: bool,
     pub(super) motion: MotionLimits,
     pub(super) rotating: bool,
 }

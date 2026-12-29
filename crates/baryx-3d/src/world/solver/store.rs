@@ -327,6 +327,9 @@ impl<const W: usize> Pack<W> {
             for g in groups {
                 let mut from = 0;
                 for (&i, r) in g.global.iter().zip(&g.budgets) {
+                    if !r.sample {
+                        continue;
+                    }
                     let start = tracks.offsets[i];
                     let len = r.steps as usize;
                     tracks.samples[start..start + len]

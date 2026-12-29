@@ -379,6 +379,22 @@ pub fn visit_oriented_patches_3d_with_options(
     limit: f32,
     options: ShapeQueryOptions3d,
     mode: SimdMode,
+    emit: impl FnMut(u32, Manifold3d, Vec3, bool),
+) {
+    visit_oriented_cached(a, ta, b, tb, limit, options, mode, None, emit);
+}
+
+/// Visit individual primitives, optionally reusing the sweep's packet neighborhood.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_oriented_cached(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    options: ShapeQueryOptions3d,
+    mode: SimdMode,
+    cache: Option<&mut MeshCandidateCache3d>,
     mut emit: impl FnMut(u32, Manifold3d, Vec3, bool),
 ) {
     let (a, b) = (a.baked(), b.baked());
@@ -444,7 +460,16 @@ pub fn visit_oriented_patches_3d_with_options(
         .back_face_mode
         .unwrap_or_else(|| b.default_back_face_mode());
     let mesh_ref = b.mesh();
-    b.visit_faces(padded(bounds, limit, extra), mode, |f| {
+    let prepared = match a {
+        Shape3d::Box(cube)
+            if mesh_ref.is_some() && tb.q == Transform3::IDENTITY.q && extra == 0. =>
+        {
+            Some(MeshBox::new(*cube, ta))
+        }
+        _ => None,
+    };
+    let query = padded(bounds, limit, extra);
+    let collect = |f: SurfaceTriangle| {
         let mut m = prepared_triangle_patch(
             a,
             ta,
@@ -455,7 +480,7 @@ pub fn visit_oriented_patches_3d_with_options(
             bf_mode,
             options.active_edge_movement_direction,
             extra,
-            None,
+            prepared.as_ref(),
             mesh_ref,
         );
         if m.point_count > 0 {
@@ -471,7 +496,12 @@ pub fn visit_oriented_patches_3d_with_options(
                 n.dot(m.normal) > 0.,
             )
         }
-    });
+    };
+    if let Some(mesh) = mesh_ref {
+        mesh.visit_packets(query, mode, true, cache, collect);
+    } else {
+        b.visit_faces(query, mode, collect);
+    }
 }
 
 /// Fixed-capacity buffered contact cluster for global 4-point quad reduction (zero allocs).

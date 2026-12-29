@@ -103,6 +103,14 @@ impl ContactWelder {
     pub(super) fn is_face(hit: &ShapeCastHit3d) -> bool {
         hit.contact_normal.dot(hit.surface_normal) >= FACE_ALIGN_COS
     }
+    // Only solid polyhedra have a second support-height test for aligned rims.
+    pub(super) fn can_be_hidden(edge: &ShapeCastHit3d, shape: &Shape3d) -> bool {
+        !Self::is_face(edge)
+            || matches!(
+                shape.baked(),
+                Shape3d::Box(_) | Shape3d::ConvexHull(_) | Shape3d::Voxels(_)
+            )
+    }
     // Only an actual continuation of the supporting plane can bury an orthogonal
     // side. Testing the entire target's support prevents suppressing raised steps.
     fn covers(shape: &Shape3d, tf: Transform3, p: Vec3) -> bool {
@@ -263,6 +271,18 @@ mod tests {
                 },
             ),
         )
+    }
+    #[test]
+    fn mesh_face_shortcut_preserves_t_junction_occlusion() {
+        let m = mesh();
+        for (n, hidden) in [
+            (Vec3::Y, false),
+            ((Vec3::Y - Vec3::X).normalize_or_zero(), true),
+        ] {
+            let e = hit(1, 1, Vec3::X, n, Vec3::Y);
+            assert_eq!(ContactWelder::can_be_hidden(&e, &m), hidden);
+            assert_eq!(welded(&m, &m, true, n, Vec3::Y), hidden);
+        }
     }
     #[test]
     fn same_mesh_t_junction() {

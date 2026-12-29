@@ -121,8 +121,11 @@ impl<P: WorldPos3> World3dCore<P> {
         if slot.body_type() != BodyType::Dynamic || d.is_sensor {
             return false;
         }
-        if !solver.path(slot.local_index as usize).is_empty() {
-            return true;
+        let path = solver.path(slot.local_index as usize);
+        if !path.is_empty() {
+            return slot.flags() & body_flags::IS_BULLET != 0
+                || max_f32(ccd::sampled_travel(sim, d, path), v.delta_pos.length())
+                    >= ccd::sweep_threshold(&d.shape, c);
         }
         if v.delta_pos == Vec3::ZERO && v.delta_rot == Quat::IDENTITY {
             return false;

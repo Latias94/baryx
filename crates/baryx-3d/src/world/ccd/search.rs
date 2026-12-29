@@ -57,9 +57,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         travel: Vec3,
         mut edge: ShapeCastHit3d,
         decisions: Option<&hooks::HookCache>,
+        mut candidates: Option<&mut geom::trimesh::MeshCandidateCache3d>,
     ) -> bool {
         let td = target.data();
-        if !ContactWelder::recover(&mut edge, &td.shape, tb) {
+        if !ContactWelder::recover(&mut edge, &td.shape, tb)
+            || !ContactWelder::can_be_hidden(&edge, &td.shape)
+        {
             return false;
         }
         let query = self.s.by_index(mover.index);
@@ -80,9 +83,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             origin,
         );
         let mode = self.s.config.simd_mode;
-        let mut hidden = false;
+        let hidden = ::core::cell::Cell::new(false);
+        let mut probed = false;
         let mut test = |i| {
-            if hidden || (i == target.id.index && !matches!(td.shape.baked(), Shape3d::TriMesh(_)))
+            if hidden.get()
+                || (i == target.id.index && probed)
+                || (i == target.id.index && !matches!(td.shape.baked(), Shape3d::TriMesh(_)))
             {
                 return;
             }
@@ -124,7 +130,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             }
             let face_frame = LocalFrameCollider3d::new(self.s.sim(slot), fd, origin);
             let tf = face_frame.pose;
-            geom::manifold::visit_oriented_patches_3d_with_options(
+            let cache = if i == target.id.index {
+                probed = true;
+                candidates.as_deref_mut()
+            } else {
+                None
+            };
+            geom::manifold::visit_oriented_cached(
                 &d.shape,
                 at,
                 face_frame.shape(fd),
@@ -135,6 +147,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     ..Default::default()
                 },
                 mode,
+                cache,
                 |sub, m, _, _| {
                     if subshape_material(fd, sub) != mat
                         || decisions.is_some_and(|cache| {
@@ -146,25 +159,34 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     for j in 0..m.point_count as usize {
                         if let Some(mut h) = ShapeCastHit3d::from_manifold(&m, j, at, tf, sub) {
                             h.target_id = face.id.raw();
-                            hidden |= ContactWelder::recover(&mut h, face_frame.shape(fd), tf)
-                                && welder.hides(
-                                    h,
-                                    edge,
-                                    (face_frame.shape(fd), tf),
-                                    (&td.shape, tb),
-                                );
+                            hidden.set(
+                                hidden.get()
+                                    || ContactWelder::recover(&mut h, face_frame.shape(fd), tf)
+                                        && welder.hides(
+                                            h,
+                                            edge,
+                                            (face_frame.shape(fd), tf),
+                                            (&td.shape, tb),
+                                        ),
+                            );
                         }
                     }
                 },
             );
         };
+        if matches!(td.shape.baked(), Shape3d::TriMesh(_)) {
+            test(target.id.index);
+            if hidden.get() {
+                return true;
+            }
+        }
         self.static_tree
             .query_aabb_with(area, d.filter, mode, &mut test);
         for plane in &self.s.ids.planes {
             test(plane.index);
         }
         self.s.chunks.visit(area, d.filter, mode, test);
-        hidden
+        hidden.get()
     }
     pub(super) fn search(
         &self,
@@ -418,7 +440,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         q: tq * tb.q,
                     };
                     let bound = min_f32(1., ((fraction - t0) / (t1 - t0)).next_up());
-                    let mut accept = |hit: SweepContact, effects: Option<&mut SerialEffects>| {
+                    let mut accept = |hit: SweepContact,
+                                      effects: Option<&mut SerialEffects>,
+                                      edge: Option<ShapeCastHit3d>,
+                                      candidates: Option<
+                        &mut geom::trimesh::MeshCandidateCache3d,
+                    >| {
                         // Suppress only the starting face of the retained interval.
                         if push.is_some_and(|h| {
                             h.key == (id, sh.id, hit.subshape)
@@ -509,6 +536,25 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             };
                             (u, rb)
                         };
+                        if let Some(edge) = edge
+                            && s.body_type() == BodyType::Static
+                            && !hit.capped
+                        {
+                            let delta = rotate_by(Quat::IDENTITY, angular, hit.fraction);
+                            let at = Transform3 {
+                                p: start.p + relative * hit.fraction + (delta.rotate(arm0) - arm0),
+                                q: delta * start.q,
+                            };
+                            let decisions = effects
+                                .as_ref()
+                                .and_then(|e| e.hooks.as_ref())
+                                .map(|(_, c)| &**c);
+                            if self.hidden_seam(
+                                id, at, sh, other, origin, relative, edge, decisions, candidates,
+                            ) {
+                                return;
+                            }
+                        }
                         let time = t0 + (t1 - t0) * advance;
                         let first = a.id == id;
                         let side = usize::from(first);
@@ -716,63 +762,62 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 )
                                 .is_some_and(|edge| {
                                     self.hidden_seam(
-                                        id, at, sh, other, origin, relative, edge, None,
+                                        id, at, sh, other, origin, relative, edge, None, None,
                                     )
                                 })
                             {
-                                accept(hit, None);
+                                accept(hit, None, None, None);
                             }
                         }
                     } else {
                         let enhanced = b.motion.enhanced_edges;
-                        let visit = |hit: ShapeCastHit3d| {
-                            if s.body_type() == BodyType::Static
-                                && hit.status != ShapeCastStatus::IterationCap
-                            {
-                                let delta = rotate_by(Quat::IDENTITY, angular, hit.fraction);
-                                let at = Transform3 {
-                                    p: start.p
-                                        + relative * hit.fraction
-                                        + (delta.rotate(arm0) - arm0),
-                                    q: delta * start.q,
-                                };
-                                let decisions = effects
-                                    .as_ref()
-                                    .and_then(|e| e.hooks.as_ref())
-                                    .map(|(_, c)| &**c);
-                                if self.hidden_seam(
-                                    id, at, sh, other, origin, relative, hit, decisions,
-                                ) {
-                                    return;
-                                }
-                            }
-
-                            if matches!(
+                        let mut visit = |hit: ShapeCastHit3d,
+                                         candidates: Option<
+                            &mut geom::trimesh::MeshCandidateCache3d,
+                        >| {
+                            if !(matches!(
                                 hit.status,
                                 ShapeCastStatus::Hit | ShapeCastStatus::IterationCap
                             ) || (hit.status == ShapeCastStatus::InitialOverlap
                                     // Test additional closing travel even for a deep start.
                                     // Separating recovery remains free to leave the overlap.
                                     && (hit.separation >= -budget || relative.length_squared().is_finite())
-                                    && (t0 == 0. || push.is_some()))
+                                    && (t0 == 0. || push.is_some())))
                             {
-                                accept(
-                                    SweepContact {
-                                        capped: hit.status == ShapeCastStatus::IterationCap,
-                                        initial_overlap: hit.status
-                                            == ShapeCastStatus::InitialOverlap,
-                                        fraction: hit.fraction,
-                                        normal: hit.contact_normal,
-                                        witness_query: hit.witness_query,
-                                        witness_target: hit.witness_target,
-                                        separation: hit.separation,
-                                        subshape: hit.subshape,
-                                    },
-                                    effects.as_deref_mut(),
-                                );
+                                return;
                             }
+
+                            accept(
+                                SweepContact {
+                                    capped: hit.status == ShapeCastStatus::IterationCap,
+                                    initial_overlap: hit.status == ShapeCastStatus::InitialOverlap,
+                                    fraction: hit.fraction,
+                                    normal: hit.contact_normal,
+                                    witness_query: hit.witness_query,
+                                    witness_target: hit.witness_target,
+                                    separation: hit.separation,
+                                    subshape: hit.subshape,
+                                },
+                                effects.as_deref_mut(),
+                                Some(hit),
+                                candidates,
+                            );
                         };
-                        if enhanced
+                        if let Shape3d::TriMesh(mesh) = frame.shape(dc).baked()
+                            && s.body_type() == BodyType::Static
+                        {
+                            let mut context = geom::sweep::MeshSweepContext::default();
+                            let options = ShapeQueryOptions3d {
+                                active_edge_movement_direction: (enhanced
+                                    && (angular == Vec3::ZERO || arm0 == Vec3::ZERO))
+                                    .then_some(relative),
+                                ..Default::default()
+                            };
+                            context.visit(
+                                &da.shape, start, relative, angular, arm0, mesh, other, bound,
+                                options, mode, visit,
+                            );
+                        } else if enhanced
                             && target_spin == Vec3::ZERO
                             && (angular == Vec3::ZERO || arm0 == Vec3::ZERO)
                         {
@@ -791,7 +836,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 128,
                                 options,
                                 mode,
-                                visit,
+                                |hit| visit(hit, None),
                             );
                         } else {
                             geom::visit_pivot_hits_3d(
@@ -806,7 +851,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 target_arm0,
                                 bound,
                                 mode,
-                                visit,
+                                |hit| visit(hit, None),
                             );
                         }
                     }

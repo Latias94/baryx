@@ -124,6 +124,16 @@ fn sweep_frame<P: WorldPos3>(body: &BodySim3d<P>, shape: &ShapeDesc3d) -> (DVec3
 // Each solver increment takes the short rotation arc. The rotated shape at
 // both endpoints bounds the chord of every point. For a point at radius r,
 // the sagitta is at most r * sin(half_angle)^2 for angles up to pi.
+// Match the pivot radius, turns and summation order used by search.
+pub(super) fn sampled_travel<P: WorldPos3>(
+    body: &BodySim3d<P>,
+    d: &ShapeDesc3d,
+    path: &[Pose],
+) -> f32 {
+    let (_, start) = sweep_frame(body, d);
+    let arm = body.rotation.rotate(d.local_transform.p - body.center);
+    swept_shape(&d.shape, start, arm, path).travel
+}
 fn swept_shape(shape: &Shape3d, start: Transform3, arm: Vec3, path: &[(Vec3, Quat)]) -> SweptShape {
     swept_points(shape, start, arm, path.iter().copied())
 }
