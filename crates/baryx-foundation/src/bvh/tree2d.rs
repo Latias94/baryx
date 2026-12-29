@@ -79,7 +79,7 @@ pub struct Bvh4BuildScratch2d {
 /// Compact 2D 4-wide `Bvh4` tree with inline bilateral 32-bit filters.
 #[derive(Clone, Debug, Default)]
 pub struct Bvh4Tree2d {
-    pub(super) nodes: Vec<Bvh4Node2d>,
+    pub(super) nodes: NodeStorage,
     pub(super) leaves: Vec<Bvh4Leaf2d>,
     pub(super) root_bounds: Aabb2,
     pub(super) root_filter: CollisionFilter,

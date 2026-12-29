@@ -352,3 +352,25 @@ fn grazing_at_half_the_smallest_subnormal_survives_simd_pruning() {
 }
 
 include!("tree_ray_tests.rs");
+
+#[test]
+fn all_query_rejects_either_zero_mask_after_slot_refit() {
+    let bounds = Aabb2::new(-Vec2::ONE, Vec2::ONE);
+    let leaf = Leaf {
+        bounds,
+        leaf_id: 1,
+        tie_key: 0,
+        filter: CollisionFilter::ALL,
+    };
+    for filter in [CollisionFilter::new(0, 1), CollisionFilter::new(1, 0)] {
+        let mut tree = Tree::build_sah(alloc::vec![leaf;4]);
+        assert!(tree.nodes.all_leaves_accept_all_filters);
+        let child = tree.nodes[0].child_id[0];
+        tree.leaves[(child & CHILD_INDEX_MASK) as usize].filter = filter;
+        tree.write_slot(0, 0, child, bounds, filter);
+        assert!(!tree.nodes.all_leaves_accept_all_filters);
+        let mut hits = 0;
+        tree.query_aabb_with(bounds, CollisionFilter::ALL, SimdMode::Auto, |_| hits += 1);
+        assert_eq!(hits, 3);
+    }
+}

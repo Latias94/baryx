@@ -82,7 +82,7 @@ pub struct Bvh4BuildScratch3d {
 #[derive(Clone, Debug, Default)]
 pub struct Bvh4Tree3d {
     pub(super) dynamic: bool,
-    pub(super) nodes: Vec<Bvh4Node3d>,
+    pub(super) nodes: NodeStorage,
     /// Cold per-node `filters` touched only when `!ALL_FILTERS_OPEN_BIT`.
     pub(super) node_filters: Vec<[u32; 4]>,
     pub(super) leaves: Vec<Bvh4Leaf3d>,

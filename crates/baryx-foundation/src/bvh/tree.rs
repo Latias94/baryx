@@ -22,6 +22,30 @@ fn axes(lo: Vector, hi: Vector) -> [(f32, f32); DIM] {
     core::array::from_fn(|i| (lo[i], hi[i]))
 }
 
+// Dynamic publication can replay raw node copies into an old back buffer.
+// Keep the proof with the node storage so that *any* untracked mutable
+// access (including replay) revokes it. A checked refit can only weaken it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct NodeStorage {
+    data: Vec<Node>,
+    all_leaves_accept_all_filters: bool,
+}
+// Node equality is structural. A replayed back buffer may conservatively
+// lack the traversal shortcut even when every node field is identical.
+impl PartialEq for NodeStorage {
+    fn eq(&self, other:&Self)->bool {self.data == other.data}
+}
+impl core::ops::Deref for NodeStorage {
+    type Target = Vec<Node>;
+    fn deref(&self) -> &Self::Target { &self.data }
+}
+impl core::ops::DerefMut for NodeStorage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.all_leaves_accept_all_filters = false;
+        &mut self.data
+    }
+}
+
 impl Tree {
     // Both SAH construction and incremental refits publish the same tagged slot.
     #[inline(always)]
@@ -33,6 +57,8 @@ impl Tree {
         area: Area,
         filter: CollisionFilter,
     ) {
+        let proven = self.nodes.all_leaves_accept_all_filters
+            && (child == EMPTY_SLOT || child & IS_LEAF_BIT == 0 || filter.matches(CollisionFilter::ALL));
         let n = &mut self.nodes[i];
         n.child_id[k] = if child == EMPTY_SLOT {
             EMPTY_SLOT
@@ -47,6 +73,7 @@ impl Tree {
         n.max_y[k] = area.max.y;
         n.memberships[k] = filter.memberships;
         self.write_layout_fields(i, k, area, filter.filters);
+        self.nodes.all_leaves_accept_all_filters = proven;
     }
 
     #[inline(always)]
@@ -59,9 +86,10 @@ impl Tree {
         // ALL still rejects leaves with a zero mask on either side. Checking
         // those at the leaf avoids touching filter storage on internal nodes.
         let all = filter == CollisionFilter::ALL;
+        let proven = all && self.nodes.all_leaves_accept_all_filters;
         let mut emit = |child: usize| {
             let leaf = &self.leaves[child];
-            if !all || leaf.filter.matches(filter) {
+            if proven || !all || leaf.filter.matches(filter) {
                 visit(leaf.leaf_id);
             }
         };
@@ -84,6 +112,7 @@ impl Tree {
                         }
                     }
                 } else {
+                    let mut direct = None;
                     while mask != 0 {
                         let slot = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
@@ -94,9 +123,13 @@ impl Tree {
                         let child = cid & CHILD_INDEX_MASK;
                         if cid & IS_LEAF_BIT != 0 {
                             emit(child as usize);
-                        } else {
-                            stack.push(child);
+                        } else if let Some(previous) = direct.replace(child) {
+                            stack.push(previous);
                         }
+                    }
+                    if let Some(child) = direct {
+                        index = child as usize;
+                        continue;
                     }
                 }
             }
@@ -174,9 +207,13 @@ impl Tree {
             &mut scratch.right_buf,
         );
         self.leaves.reserve(input_leaves.len());
+        let mut all = true;
         for &idx in &scratch.indices {
-            self.leaves.push(input_leaves[idx as usize]);
+            let leaf = input_leaves[idx as usize];
+            all &= leaf.filter.matches(CollisionFilter::ALL);
+            self.leaves.push(leaf);
         }
+        self.nodes.all_leaves_accept_all_filters = all;
         self.root_bounds = root_bounds;
         self.root_filter = root_filter;
     }
