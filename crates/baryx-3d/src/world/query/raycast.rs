@@ -142,7 +142,13 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             back_face_mode: f.back_face_mode,
             treat_convex_as_solid: f.treat_convex_as_solid,
         };
-        let fallback_normal = -dir_unit(dir);
+        let axial = match (dir.x != 0., dir.y != 0., dir.z != 0.) {
+            (true, false, false) => Some((0, f64::from(dir.x))),
+            (false, true, false) => Some((1, f64::from(dir.y))),
+            (false, false, true) => Some((2, f64::from(dir.z))),
+            _ => None,
+        };
+        let fallback_normal = || -dir_unit(dir);
         let mut limit_f64 = max_t;
         let mut stopped = false;
 
@@ -189,7 +195,8 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 return;
             }
             let d = sh.data();
-            if let Shape3d::HalfSpace(h) = *d.shape.baked() {
+            let shape = d.shape.baked();
+            if let Shape3d::HalfSpace(h) = *shape {
                 let n = (b.rotation * d.local_transform.q)
                     .rotate(h.normal)
                     .normalize_or_zero();
@@ -201,7 +208,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                             on_hit,
                             sh,
                             0.0,
-                            fallback_normal,
+                            fallback_normal(),
                             0,
                             false,
                             true,
@@ -235,7 +242,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 },
             };
             if d.shape.is_concave() {
-                if CLOSEST && let Shape3d::TriMesh(mesh) = d.shape.baked() {
+                if CLOSEST && let Shape3d::TriMesh(mesh) = shape {
                     if let Some((t, n, i, back)) = mesh.closest_ray_f64_with_mode(
                         tf,
                         local,
@@ -261,9 +268,9 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 );
                 return;
             }
-            if matches!(d.shape.baked(), Shape3d::Sphere(_) | Shape3d::Capsule(_)) {
+            if matches!(shape, Shape3d::Sphere(_) | Shape3d::Capsule(_)) {
                 if let Some((t, n, inside)) =
-                    round_ray(d.shape.baked(), tf.q, local, dir, f.treat_convex_as_solid)
+                    round_ray(shape, tf.q, local, dir, f.treat_convex_as_solid)
                 {
                     emit(
                         on_hit,
@@ -279,9 +286,45 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 }
                 return;
             }
-            if let Shape3d::Box(cube) = d.shape.baked()
+            if let Shape3d::Box(cube) = shape
                 && tf.q == Quat::IDENTITY
             {
+                if let Some((axis, speed)) = axial {
+                    let h = cube.half_extents;
+                    let (x, extent, direction) = match axis {
+                        0 if local.y.abs() <= f64::from(h.y) && local.z.abs() <= f64::from(h.z) => {
+                            (local.x, h.x, Vec3::X)
+                        }
+                        1 if local.x.abs() <= f64::from(h.x) && local.z.abs() <= f64::from(h.z) => {
+                            (local.y, h.y, Vec3::Y)
+                        }
+                        2 if local.x.abs() <= f64::from(h.x) && local.y.abs() <= f64::from(h.y) => {
+                            (local.z, h.z, Vec3::Z)
+                        }
+                        _ => return,
+                    };
+                    let extent = f64::from(extent);
+                    let inside = x.abs() <= extent;
+                    let exit = inside && !f.treat_convex_as_solid;
+                    let positive = (speed > 0.) == exit;
+                    let face = if positive { extent } else { -extent };
+                    let n = if inside && !exit && x != face {
+                        fallback_normal()
+                    } else if positive {
+                        direction
+                    } else {
+                        -direction
+                    };
+                    let t = if inside && !exit {
+                        0.
+                    } else {
+                        (face - x) / speed
+                    };
+                    if t >= 0. {
+                        emit(on_hit, sh, t, n, 0, exit, inside && !exit, limit, stop);
+                    }
+                    return;
+                }
                 if let Some((enter, enter_n, exit, exit_n, inside)) = slab_interval(
                     local,
                     dir,
@@ -292,7 +335,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     if inside {
                         if f.treat_convex_as_solid {
                             let n = if enter_n == Vec3::ZERO {
-                                fallback_normal
+                                fallback_normal()
                             } else {
                                 enter_n
                             };
@@ -302,7 +345,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                         }
                     } else {
                         let n = if enter_n == Vec3::ZERO {
-                            fallback_normal
+                            fallback_normal()
                         } else {
                             enter_n
                         };
@@ -401,7 +444,6 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             }
         }
         let origin = ray_bounds(o);
-        let axial = CLOSEST && (dir.x != 0.) as u8 + (dir.y != 0.) as u8 + (dir.z != 0.) as u8 == 1;
         let all = !self.dirty && f.unrestricted();
         for tree in self.trees(f) {
             if stopped {
@@ -414,15 +456,11 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 let Some(&slot) = self.s.slots.get(sh.owner.index as usize) else {
                     return;
                 };
-                if if all {
-                    slot.set_index != SET_DISABLED
-                } else {
-                    f.accepts(sh, slot)
-                } {
+                if f.accepts_candidate(sh, slot, all) {
                     refine(&mut on_hit, sh, self.s.sim(slot), true, limit, stop);
                 }
             };
-            if axial {
+            if CLOSEST && axial.is_some() {
                 // A point for exactly representable origins, otherwise the
                 // outward f32 enclosure. Every leaf still refines in f64.
                 tree.visit_aabb_sweep_closest(
@@ -500,7 +538,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                                 if inside {
                                     if f.treat_convex_as_solid {
                                         let n = if enter_n == Vec3::ZERO {
-                                            fallback_normal
+                                            fallback_normal()
                                         } else {
                                             enter_n
                                         };
@@ -530,7 +568,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                                     }
                                 } else {
                                     let n = if enter_n == Vec3::ZERO {
-                                        fallback_normal
+                                        fallback_normal()
                                     } else {
                                         enter_n
                                     };

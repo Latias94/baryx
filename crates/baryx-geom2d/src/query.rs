@@ -47,6 +47,13 @@ impl RayDirection2d {
         let inv_scale = 1.0 / scale;
         let sx = dir.x * inv_scale;
         let sy = dir.y * inv_scale;
+        if (sx.abs() == 1. && sy == 0.) || (sy.abs() == 1. && sx == 0.) {
+            return Self {
+                dir,
+                length: f64::from(scale),
+                unit: Vec2::new(sx, sy),
+            };
+        }
         let norm = sqrt_f32((sx * sx) + (sy * sy));
         let unit = Vec2::new(sx / norm, sy / norm);
         let length = (scale as f64) * (norm as f64);
@@ -61,9 +68,6 @@ impl RayDirection2d {
         origin: Vec2,
         max_t: f32,
     ) -> Option<ShapeRayHit2d> {
-        if !crate::valid_tf(tf) || shape.validate().is_err() {
-            return None;
-        }
         self.candidate(shape, tf, origin, max_t)?.finish()
     }
 
@@ -77,6 +81,9 @@ impl RayDirection2d {
         origin: Vec2,
         max_t: f32,
     ) -> Option<RayCandidate2d> {
+        if !crate::valid_tf(tf) || shape.validate().is_err() {
+            return None;
+        }
         let shape = shape.primitive();
         if !origin.is_finite() || !self.dir.is_finite() || !max_t.is_finite() || max_t < 0.0 {
             return None;
@@ -271,6 +278,32 @@ fn raycast_circle(c: Circle2d, origin: Vec2, unit_dir: Vec2, max_t: f32) -> Opti
 // comparisons, including the bottom/right/top/left priority at corners.
 #[inline]
 fn raycast_box(h: Vec2, o: Vec2, d: Vec2, max_t: f32) -> Option<LocalRayHit> {
+    // With one moving axis the other two faces only test membership.
+    // Keep the original f32 numerator and f64 division at closed endpoints.
+    if (d.x == 0.) != (d.y == 0.) {
+        let (speed, x, hx, y, hy, axis) = if d.x == 0. {
+            (d.y, o.y, h.y, o.x, h.x, Vec2::Y)
+        } else {
+            (d.x, o.x, h.x, o.y, h.y, Vec2::X)
+        };
+        if y.abs() > hy {
+            return None;
+        }
+        if x.abs() <= hx {
+            return Some(LocalRayHit {
+                t: 0.,
+                normal: Vec2::Y,
+            });
+        }
+        if (x > 0.) == (speed > 0.) {
+            return None;
+        }
+        let time = f64::from(x.abs() - hx) / f64::from(speed.abs());
+        return (time <= f64::from(max_t)).then_some(LocalRayHit {
+            t: time as f32,
+            normal: if speed < 0. { axis } else { -axis },
+        });
+    }
     let mut lower = 0.0_f64;
     let mut upper = max_t as f64;
     let mut normal = Vec2::Y;

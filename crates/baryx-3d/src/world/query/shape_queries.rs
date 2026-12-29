@@ -151,7 +151,16 @@ fn primitive_overlap(a: &Shape3d, ta: Transform3, b: &Shape3d, tb: Transform3) -
 
 fn box_ball_overlap(b: Box3d, tb: Transform3, s: Sphere3d, ts: Transform3) -> Option<bool> {
     let h = b.half_extents;
-    let p = tb.q.inv_rotate(ts.p - tb.p + ts.q.rotate(s.center)).abs();
+    let center = if s.center == Vec3::ZERO {
+        ts.p - tb.p
+    } else {
+        ts.p - tb.p + ts.q.rotate(s.center)
+    };
+    let p = if tb.q == Quat::IDENTITY {
+        center.abs()
+    } else {
+        tb.q.inv_rotate(center).abs()
+    };
     let offset = (p - h).max(Vec3::ZERO);
     let distance = offset.length_squared();
     let radius = s.radius * s.radius;

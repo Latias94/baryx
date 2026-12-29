@@ -466,12 +466,6 @@ impl<P: WorldPos2> storage::World2d<P> {
                 self.fixture_transform(s)
             };
             // Preserve the original normalization endpoint even after pruning.
-            if !tf.p.is_finite()
-                || !tf.q.is_finite()
-                || abs_f32(tf.q.cos * tf.q.cos + tf.q.sin * tf.q.sin - 1.) >= 0.001
-            {
-                return None;
-            }
             let hit = direction.candidate(&s.shape, tf, ray.origin, ray.max_t)?;
             if hit.t > max_t {
                 return None;

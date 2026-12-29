@@ -92,6 +92,13 @@ impl<'a> QueryFilter3d<'a> {
             && self.body_types == Self::ALL.body_types
             && self.collision == CollisionFilter::ALL
     }
+    fn accepts_candidate(self, sh: &ShapeSlot3d, s: BodySlot, published_all: bool) -> bool {
+        if published_all {
+            s.set_index != SET_DISABLED
+        } else {
+            self.accepts(sh, s)
+        }
+    }
     fn accepts(self, sh: &ShapeSlot3d, s: BodySlot) -> bool {
         s.set_index != SET_DISABLED
             && self.exclude_body != Some(sh.owner)
@@ -207,11 +214,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         let mode = self.s.config.simd_mode;
         let published_all = !self.dirty && f.unrestricted();
         let mut refine = |sh: &ShapeSlot3d, s: BodySlot, published: bool| {
-            if if published && published_all {
-                s.set_index != SET_DISABLED
-            } else {
-                f.accepts(sh, s)
-            } {
+            if f.accepts_candidate(sh, s, published && published_all) {
                 cb(sh, self.s.sim(s));
             }
         };
