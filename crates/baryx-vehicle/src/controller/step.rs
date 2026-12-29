@@ -74,18 +74,28 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                     continue;
                 }
                 let shape = w.shape_id.ok_or(PhysicsError::InvalidHandle)?;
-                let owner = world
-                    .shape_owner(shape)
-                    .ok_or(PhysicsError::InvalidHandle)?;
-                require(owner != self.chassis && w.contact_body == Some(owner))?;
-                match world
-                    .resolve_query_target(shape)
-                    .ok_or(PhysicsError::InvalidHandle)?
-                {
-                    ResolvedQueryTarget3d::Rigid { body, .. } => {
-                        require(body == owner && world.is_body_enabled(body) == Some(true))?
+                // A host can remove a support between probing and island assembly.
+                // A surviving shape must still belong to the recorded owner.
+                let target = if let Some(owner) = world.shape_owner(shape) {
+                    require(owner != self.chassis && w.contact_body == Some(owner))?;
+                    world.resolve_query_target(shape)
+                } else {
+                    None
+                };
+                match target {
+                    Some(ResolvedQueryTarget3d::Rigid { body, .. })
+                        if world.is_body_enabled(body) == Some(true) =>
+                    {
+                        require(w.contact_body == Some(body))?;
                     }
-                    ResolvedQueryTarget3d::ArticulationLink { link, .. } => ids[i] = Some(link),
+                    Some(ResolvedQueryTarget3d::ArticulationLink { link, .. }) => {
+                        ids[i] = Some(link)
+                    }
+                    _ => {
+                        let h = frame.history[i];
+                        frame.detach(i, d.suspension.max_length, h.brake, h.brake_used);
+                        continue;
+                    }
                 }
                 frame.corners[i] =
                     patch::contact_corner(d, pose, mass, com, w, frame.history[i].travel)?.0;
@@ -97,13 +107,11 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 dt,
                 pre_drive_omega: frame.history.map(|h| h.initial_spin),
             };
-            let mut speeds = [Vec2::ZERO; MAX_WHEELS];
-            stage.refresh_contacts(world, pose, &mut frame, Some(&mut speeds))?;
+            stage.refresh_contacts(world, pose, &mut frame, false)?;
             apply_tire_callback(
                 self.tire_force_callback.as_deref(),
                 &self.desc,
                 &mut frame,
-                &speeds,
                 dt,
             )?;
             validate_frame_finiteness(&frame, self.desc.wheels.len(), dt)?;
@@ -205,7 +213,6 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
             let mut wake =
                 active || frame.controls != previous.controls || pre_wrenches.is_nonzero();
             let mut link_ids = [None; MAX_WHEELS];
-            let mut patch_vels = [Vec2::ZERO; MAX_WHEELS];
             let predict = |i: usize| {
                 !(tick
                     .wrapping_add(u64::from(self.chassis.index))
@@ -247,6 +254,8 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 };
                 let (mut c, ext, patch_v) =
                     Probe::sample(&context, d, w, hit, &mut frame.history[i])?;
+                let patch_v = patch_v.flush_subnormal();
+                frame.history[i].patch_velocity = patch_v;
                 link_ids[i] = match w.shape_id.and_then(|id| query.resolve_query_target(id)) {
                     Some(ResolvedQueryTarget3d::ArticulationLink { link, .. }) => Some(link),
                     _ => None,
@@ -262,20 +271,11 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 wake |= contact_requires_wake(&query, &previous.wheels[i], w, &c, link_ids[i]);
                 frame.corners[i] = c;
                 frame.ext_corners[i] = ext;
-                patch_vels[i] = patch_v;
                 w.world_wheel_transform = patch::mesh_pose(pose, d, w)?;
                 w.suspension_force = max_zero_f32(c.load);
             }
             if let Some(input) = car_input {
-                advance_after_probes(
-                    desc,
-                    &mut frame,
-                    &previous,
-                    input,
-                    &mut drivetrain,
-                    &patch_vels,
-                    None,
-                )?;
+                advance_after_probes(desc, &mut frame, &previous, input, &mut drivetrain, None)?;
                 wake |= frame.drive.drive_active > 0.;
             }
             estimate_bar_loads(desc, &mut frame);
@@ -287,7 +287,7 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
             sample_links(world, &mut frame, &link_ids, &mut contacts.pairs)?;
             let mut collide_wrenches = Wrenches::default();
             if let Some(hook) = hooks.as_deref_mut() {
-                let hook_wheels = contact_samples(desc, &frame, &previous, &patch_vels);
+                let hook_wheels = contact_samples(desc, &frame, &previous);
                 (_, collide_wrenches) = hook_stage.call(
                     world,
                     pose,
@@ -324,7 +324,6 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                         &previous,
                         car_input,
                         &mut drivetrain,
-                        &patch_vels,
                         Some(DrivetrainModulation {
                             drive_scales: &controls.drive[..n],
                             brake_scales: &controls.brake[..n],
@@ -339,16 +338,10 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
             let chassis_impulsed = collide_wrenches.impulse != Vec3::ZERO
                 || collide_wrenches.angular_impulse != Vec3::ZERO;
             if chassis_impulsed {
-                hook_stage.refresh_contacts(world, pose, &mut frame, Some(&mut patch_vels))?;
+                hook_stage.refresh_contacts(world, pose, &mut frame, true)?;
             }
 
-            apply_tire_callback(
-                self.tire_force_callback.as_deref(),
-                desc,
-                &mut frame,
-                &patch_vels[..n],
-                dt,
-            )?;
+            apply_tire_callback(self.tire_force_callback.as_deref(), desc, &mut frame, dt)?;
             // In split stepping the final hook can still change this solve. Compute
             // drag and other assists once, after its velocity edits are visible.
             if scheduler.is_none()
@@ -366,14 +359,8 @@ impl<P: WorldPos3 + 'static> VehicleCore<P> {
                 wake |= loads.is_nonzero();
                 loads.apply(world, self.chassis)?;
                 if loads.impulse != Vec3::ZERO || loads.angular_impulse != Vec3::ZERO {
-                    hook_stage.refresh_contacts(world, pose, &mut frame, Some(&mut patch_vels))?;
-                    apply_tire_callback(
-                        self.tire_force_callback.as_deref(),
-                        desc,
-                        &mut frame,
-                        &patch_vels[..n],
-                        dt,
-                    )?;
+                    hook_stage.refresh_contacts(world, pose, &mut frame, true)?;
+                    apply_tire_callback(self.tire_force_callback.as_deref(), desc, &mut frame, dt)?;
                 }
             }
             wake |= contact_controls_changed(&frame, &previous, n);
@@ -494,7 +481,7 @@ impl HookStage<'_> {
         let activate = wake || world.is_body_awake(self.chassis) != Some(false);
         if activate && wake_supports(world, frame, n)? {
             // A loaded wheel can wake the deck beneath an unloaded wheel.
-            self.refresh_contacts(world, pose, frame, None)?;
+            self.refresh_contacts(world, pose, frame, false)?;
         }
         validate_frame_finiteness(frame, n, self.dt)?;
         let block = VehicleConstraint::<P>::edit_state(world, id, activate)?;

@@ -437,3 +437,79 @@ fn distant_static_shapes_are_not_candidates() {
         world.step(1. / 60.).unwrap();
     }
 }
+
+#[test]
+fn interleaved_sleeping_tree_contacts_reuse_sequential_impulse_queues() {
+    let _guard = crate::MEASURE.lock().unwrap();
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    let trees = [-1., 1.].map(|x| {
+        let tree = ArticulationTree::new(
+            Base::Floating(LinkBody::from_diagonal(10., Vec3::ZERO, Vec3::ONE)),
+            Transform3 {
+                p: Vec3::X * x,
+                q: Quat::IDENTITY,
+            },
+        )
+        .unwrap();
+        let id = world.create_articulation(tree.clone()).unwrap();
+        let link = world.articulation_link(id, 0).unwrap();
+        world
+            .attach_articulation_shape(
+                link,
+                ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        world
+            .restore_articulation_state(id, &tree, true, 1.)
+            .unwrap();
+        id
+    });
+    let points: Vec<_> = [-0.3, -0.1, 0.1, 0.3]
+        .into_iter()
+        .flat_map(|z| [-1., 1.].map(|x| Vec3::new(x, 0., z)))
+        .collect();
+    let asset =
+        SoftBodyAsset3d::try_new(points, vec![1.; 8], vec![0.05; 8], vec![], vec![], vec![])
+            .unwrap();
+    let mut soft = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::Y * 0.55, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            friction: 0.,
+            collision_margin: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..8 {
+        soft.apply_particle_impulse(i, -Vec3::Y * 0.01).unwrap();
+    }
+    let mut payload = Vec::new();
+    soft.capture_state(&mut payload);
+    let mut tick = || {
+        soft.restore_state(&payload).unwrap();
+        soft.prepare_step(&mut world, 0.01, &InlineScheduler)
+            .unwrap();
+        assert_eq!(soft.manifold().len(), 8);
+        assert!(
+            soft.manifold()
+                .particle_contacts()
+                .iter()
+                .all(|c| c.impulse.y > 0.)
+        );
+        assert!(
+            trees
+                .iter()
+                .all(|&id| world.is_articulation_sleeping(id) == Some(true))
+        );
+    };
+    tick();
+    let before = COUNTER.counts();
+    for _ in 0..16 {
+        tick();
+    }
+    assert_eq!(before, COUNTER.counts());
+}

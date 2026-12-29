@@ -409,6 +409,9 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
         let result =
             world.reconcile_body_state(self.core.chassis, pose, lin_vel, ang_vel, policy)?;
         if result == ReconcileOutcome::Teleported {
+            if let Controls::Motorcycle(_, lean) = &mut frame.controls {
+                lean.resultant = Vec3::ZERO;
+            }
             frame.links.fill(None);
             frame.corners.fill(Default::default());
             frame.history.fill(Default::default());

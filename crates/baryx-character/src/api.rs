@@ -245,8 +245,10 @@ macro_rules! controller_accessors {
         pub fn with_peer_id(mut self, id: u64) -> Self {
             if self.state.peer_id != Some(id) {
                 self.state.peer_id = Some(id);
-                self.state.detach();
-                self.active_contacts.clear();
+                if self.state.support_contact().is_some_and(|c| c.peer == Some(id)) {
+                    self.state.detach();
+                }
+                self.active_contacts.entries.retain(|c| c.peer != Some(id));
             }
             self
         }

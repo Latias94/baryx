@@ -675,3 +675,29 @@ fn parked_joint_removal_round_trips_and_respawn_reattaches() {
         .unwrap();
     assert_eq!(pool.is_limb_detached(0, 1), Some(false));
 }
+
+#[test]
+fn parked_pool_rejects_restored_joint_with_foreign_owners_before_stepping() {
+    let mut world = World3d::new();
+    let mut pool = RagdollPool3d::new(&mut world, asset(2), 1, pose(0.)).unwrap();
+    let mut bytes = Vec::new();
+    pool.capture_state(&mut bytes);
+    let id = pool.instance(0).unwrap().live_joint_id(0).unwrap();
+    let desc = *world.joint_desc(id).unwrap();
+    // A separately restored world can reuse the joint handle on another pair.
+    let mut peer = World3d::new();
+    RagdollPool3d::new(&mut peer, asset(1), 2, pose(0.)).unwrap();
+    let foreign = RagdollPool3d::new(&mut peer, asset(2), 1, pose(5.)).unwrap();
+    assert_eq!(foreign.instance(0).unwrap().live_joint_id(0), Some(id));
+    assert_ne!(peer.joint_desc(id).unwrap().body_a, desc.body_a);
+    pool.restore_state(&bytes).unwrap();
+    let before = peer.state_digest(DigestMode::ExactInternal).unwrap();
+    let error = Err(baryx_3d::PhysicsError::InvalidParameter);
+    assert_eq!(pool.prepare_step(&mut peer, DT), error);
+    assert_eq!(pool.step(&mut peer, DT), error);
+    assert_eq!(
+        peer.state_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+    assert!(peer.joint_desc(id).is_some());
+}

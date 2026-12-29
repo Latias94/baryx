@@ -36,7 +36,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     ) -> Result {
         finite(local_anchor.is_finite())?;
         require(self.config.enable_rigid_coupling && crate::state::valid_pin_body(body))?;
-        self.pin(i, Pin::Body(body, local_anchor))
+        self.pin(i, Pin::Body(body, local_anchor.flush_subnormal()))
     }
 
     fn pin(&mut self, i: usize, pin: Pin) -> Result {

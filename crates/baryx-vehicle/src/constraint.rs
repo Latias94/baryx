@@ -867,7 +867,7 @@ impl<P: WorldPos3> Frame<P> {
             supports[destination].w += delta.w;
         }
     }
-    fn detach(&mut self, i: usize, max_length: f32, brake: f32, brake_used: f32) {
+    pub(crate) fn detach(&mut self, i: usize, max_length: f32, brake: f32, brake_used: f32) {
         let wheel = &mut self.wheels[i];
         *wheel = crate::WheelState3d {
             angular_velocity: wheel.angular_velocity,

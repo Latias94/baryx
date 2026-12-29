@@ -900,3 +900,99 @@ fn spin_is_exported_once_at_the_host_final_substep() {
     assert!(sample.angular_velocity > 0.);
     assert_eq!(sample.spin_angle, sample.angular_velocity * DT);
 }
+
+fn rebind_prepared_vehicle(
+    world: &World3d,
+    car: &VehicleController3d,
+    callbacks: VehicleCallbacks3d,
+) -> (World3d, VehicleController3d) {
+    let mut registry = CustomConstraintRegistry3d::new();
+    car.register_codec(&mut registry).unwrap();
+    let mut bytes = Vec::new();
+    world
+        .encode_binary_state_with_registry(&mut bytes, &registry)
+        .unwrap();
+    let mut peer = World3d::new();
+    peer.decode_binary_state_with_registry(&bytes, &registry)
+        .unwrap();
+    let id = peer.constraint_handle(car.constraint_id().raw()).unwrap();
+    let mut joined = VehicleController3d::rebind(&peer, id, callbacks).unwrap();
+    joined
+        .prepare_step(&mut peer, DT, Default::default())
+        .unwrap();
+    (peer, joined)
+}
+
+#[test]
+fn prepared_wheel_detaches_on_hot_join_after_deck_removal_or_disable() {
+    for destroy in [false, true] {
+        let (mut world, deck) = light_deck(false);
+        let mut car = deck_vehicle(&mut world, 1, 0., 200., 0.);
+        car.prepare_step(
+            &mut world,
+            DT,
+            VehicleInput {
+                brake: 0.6,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(car.wheel_state(&world, 0).unwrap().contact_body, Some(deck));
+        if destroy {
+            world.destroy_body(deck).unwrap();
+        } else {
+            world.set_body_enabled(deck, false).unwrap();
+        }
+        let (mut peer, joined) = rebind_prepared_vehicle(&world, &car, Default::default());
+        assert!(!joined.wheel_state(&peer, 0).unwrap().grounded);
+        world.step(DT).unwrap();
+        peer.step(DT).unwrap();
+        assert_eq!(
+            car.wheel_state(&world, 0).unwrap(),
+            joined.wheel_state(&peer, 0).unwrap()
+        );
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            peer.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+}
+
+#[test]
+fn prepared_tire_speeds_survive_external_chassis_impulses_and_hot_join() {
+    for initial in [Vec3::ZERO, Vec3::new(1., 0., -3.)] {
+        let (mut world, _) = light_deck(false);
+        let mut car = deck_vehicle(&mut world, 1, 0., 200., 0.);
+        let callback = std::sync::Arc::new(|input: &TireForceInput| TireForceOutput {
+            aligning_torque: input.lateral_slip + input.longitudinal_slip,
+            ..Default::default()
+        });
+        car.set_tire_force_callback(Some(callback.clone()));
+        world
+            .set_body_linear_velocity(car.chassis(), initial)
+            .unwrap();
+        car.prepare_step(&mut world, DT, Default::default())
+            .unwrap();
+        assert!(car.wheel_state(&world, 0).unwrap().grounded);
+        world
+            .apply_impulse(car.chassis(), Vec3::X * (TEST_MASS * 2.))
+            .unwrap();
+        let (mut peer, joined) = rebind_prepared_vehicle(
+            &world,
+            &car,
+            VehicleCallbacks3d {
+                tire_force_callback: Some(callback),
+                ..Default::default()
+            },
+        );
+        world.step(DT).unwrap();
+        peer.step(DT).unwrap();
+        let wheel = car.wheel_state(&world, 0).unwrap();
+        assert_eq!(wheel.aligning_torque == 0., initial == Vec3::ZERO);
+        assert_eq!(wheel, joined.wheel_state(&peer, 0).unwrap());
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            peer.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+}

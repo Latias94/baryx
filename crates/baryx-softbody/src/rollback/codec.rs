@@ -282,7 +282,7 @@ impl<P: WorldPos3> Frame<P> {
         self.pins[i] = match tag {
             0 => Pin::Free,
             1 => Pin::Fixed(anchor),
-            2 if crate::state::valid_pin_body(id) => Pin::Body(id, anchor),
+            2 if crate::state::valid_pin_body(id) => Pin::Body(id, anchor.flush_subnormal()),
             _ => return Err(PhysicsError::InvalidParameter),
         };
         Ok(())

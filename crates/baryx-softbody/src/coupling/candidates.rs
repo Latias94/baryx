@@ -477,6 +477,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             rb.prev_rot = rb.cur_rot;
         }
         // Sorted cache keys put all links of a tree in one contiguous run.
+        let mut slot = 0;
         let mut start = 0;
         while start < self.bodies.len() {
             let Some(first) = self.bodies[start].link else {
@@ -499,11 +500,18 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             };
             let (sleeping, _) = world.save_articulation_state(tree, scratch)?;
             let floating = scratch.link_dof_range(0)?.1 == 6;
-            self.links.loads.reserve(end - start);
-            self.links
+            if slot == self.links.len() {
+                self.links.push(LinkScratch::default());
+            }
+            let trial = &mut self.links[slot];
+            trial.pending.clear();
+            trial.pending.reserve(2 * (end - start));
+            trial.prepared = None;
+            trial.elapsed = 0.;
+            trial
                 .poses
                 .resize(scratch.link_count(), Transform3::IDENTITY);
-            self.links
+            trial
                 .velocities
                 .resize(scratch.link_count(), (Vec3::ZERO, Vec3::ZERO));
             for rb in &mut self.bodies[start..end] {
@@ -516,6 +524,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 rb.tree_pose = scratch.link_world_pose(link.link_index())?;
                 rb.tree_count = scratch.link_count();
                 rb.fixed_base = !floating;
+                rb.tree_slot = slot;
                 rb.tree_start = start;
                 rb.tree_end = end;
                 if floating || link.link_index() != 0 {
@@ -540,6 +549,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 rb.prev_rot = rb.cur_rot;
             }
 
+            slot += 1;
             start = end;
         }
         for sh in &self.shapes {

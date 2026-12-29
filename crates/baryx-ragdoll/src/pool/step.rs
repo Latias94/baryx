@@ -146,11 +146,11 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             for &body in instance.body_ids() {
                 world.body_type(body).ok_or(PhysicsError::InvalidHandle)?;
             }
+            instance.check_joint_owners(world)?;
             if instance.mode() == RagdollMode::Parked {
                 continue;
             }
             let slot = &instance.state;
-            instance.check_joint_owners(world)?;
             if needs_joint_journal(world, &self.asset, slot) {
                 needs_world_mutation = true;
             }

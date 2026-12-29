@@ -4,7 +4,7 @@ use baryx_3d::ShapeId;
 use core::marker::PhantomData;
 
 use baryx_3d::{BodyId, BodyPose3d, DVec3, PhysicsError, Quat, Vec3, WorldPos3};
-use baryx_foundation::math::{flush_subnormal_f32, flush_subnormal_f64_eps};
+use baryx_foundation::math::{Vec2, flush_subnormal_f32, flush_subnormal_f64_eps};
 
 use crate::{
     Gear, MotorcycleInput3d, Result, TrackedVehicleInput3d, VehicleInput, desc::MAX_WHEELS, finite,
@@ -141,6 +141,8 @@ pub(crate) struct WheelHistory {
     // Unclamped probe travel includes overrun into the stop.
     pub travel: f32,
     pub initial_spin: f32,
+    // Longitudinal and lateral speeds sampled before external host impulses.
+    pub patch_velocity: Vec2,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -381,6 +383,8 @@ impl<P: WorldPos3> FrameCodec<P> {
                     u32::from(h.warm),
                     bits(h.travel),
                     bits(h.initial_spin),
+                    bits(h.patch_velocity.x),
+                    bits(h.patch_velocity.y),
                 ],
             );
         }
@@ -521,7 +525,7 @@ impl<P: WorldPos3> FrameCodec<P> {
                 && (-1.0..=1.).contains(&d.shaft_right),
         )?;
         // Check the entire variable-length region before reserving, even on wasm32.
-        const HISTORY_WORDS: usize = 5;
+        const HISTORY_WORDS: usize = 7;
         const WHEEL_WORDS: usize = 42;
         let count = reader.word()? as usize;
         let tail = self.wheel_count * (HISTORY_WORDS + WHEEL_WORDS);
@@ -552,6 +556,7 @@ impl<P: WorldPos3> FrameCodec<P> {
             };
             h.travel = reader.scalar()?;
             h.initial_spin = reader.scalar()?;
+            h.patch_velocity = Vec2::new(reader.scalar()?, reader.scalar()?);
             require(h.brake >= 0. && h.brake_used.abs() <= h.brake)?;
         }
         for (wheel, h) in frame.wheels[..self.wheel_count]
@@ -560,7 +565,9 @@ impl<P: WorldPos3> FrameCodec<P> {
         {
             *wheel = reader.wheel()?;
             wheel.aligning_torque = reader.scalar()?;
-            require(wheel.grounded || (!h.warm && h.travel == 0.))?;
+            require(
+                wheel.grounded || (!h.warm && h.travel == 0. && h.patch_velocity == Vec2::ZERO),
+            )?;
         }
         require(reader.0.next().is_none())?;
         Ok(frame)
@@ -780,7 +787,7 @@ mod tests {
         codec.visit(&decoded, |x| canonical.extend_from_slice(&x.to_le_bytes()));
         assert_eq!(canonical, bytes);
         let excluded = 8 + 6 + 8;
-        let wheel = excluded + 1 + 5;
+        let wheel = excluded + 1 + 7;
         for index in [excluded, wheel, wheel + 2] {
             let mut bad = bytes.clone();
             bad[4 * index..4 * index + 4].copy_from_slice(&7u32.to_le_bytes());

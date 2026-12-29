@@ -638,8 +638,9 @@ fn warm_flags(w: &World3d, c: &VehicleController3d) -> Vec<u32> {
         .windows(witness.as_flattened().len())
         .position(|b| b == witness.as_flattened())
         .unwrap();
-    bytes[end - 20 * c.descriptor().wheels.len()..end]
-        .as_chunks::<20>()
+    const HISTORY_BYTES: usize = 7 * 4;
+    bytes[end - HISTORY_BYTES * c.descriptor().wheels.len()..end]
+        .as_chunks::<HISTORY_BYTES>()
         .0
         .iter()
         .map(|part| u32::from_le_bytes(part[8..12].try_into().unwrap()))

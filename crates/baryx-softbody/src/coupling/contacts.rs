@@ -150,7 +150,8 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 }
 
                 // 2. INDEPENDENT VELOCITY-LEVEL IMPULSE (normal + gravity-adaptive restitution + Coulomb friction).
-                let rb = &mut self.bodies[cs_body_idx];
+                let rb = &self.bodies[cs_body_idx];
+                let scratch = &mut self.links[rb.tree_slot];
                 let contact_point = f.x[i] - n * r;
                 let r2 = contact_point - rb.cur_com;
                 let v_rb = if rb.body_type == BodyType::Static {
@@ -172,7 +173,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     } else {
                         0.
                     };
-                    let jn = self.links.contact_impulse(
+                    let jn = scratch.contact_impulse(
                         world,
                         &mut self.bodies,
                         cs_body_idx,
@@ -192,7 +193,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                         let speed = tangent.length();
                         if speed > 1e-10 {
                             let axis = tangent * (-1. / speed);
-                            let jt = self.links.contact_impulse(
+                            let jt = scratch.contact_impulse(
                                 world,
                                 &mut self.bodies,
                                 cs_body_idx,
@@ -406,7 +407,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 else {
                     continue;
                 };
-                let rb = &mut self.bodies[cs_body_idx];
+                let rb = &self.bodies[cs_body_idx];
                 let r2 = arm
                     + rb.prev_rot
                         .slerp(rb.cur_rot, toi)
@@ -440,7 +441,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 } else {
                     0.
                 };
-                let jn = self.links.contact_impulse(
+                let jn = self.links[rb.tree_slot].contact_impulse(
                     world,
                     &mut self.bodies,
                     cs_body_idx,

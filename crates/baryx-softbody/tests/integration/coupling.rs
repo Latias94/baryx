@@ -1285,3 +1285,167 @@ fn hinge_stop_and_post_impact_friction_cannot_add_energy() {
         }
     }
 }
+
+#[test]
+fn sleeping_hinge_release_then_opposite_stop_preserves_energy() {
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    tree.add_link(
+        0,
+        Transform3::IDENTITY,
+        LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE),
+        ArticulationJoint::Revolute {
+            axis: Vec3::Z,
+            limits: Some((0., 1.)),
+            drive: None,
+        },
+        JointState::default(),
+    )
+    .unwrap();
+    let id = world.create_articulation(tree.clone()).unwrap();
+    let link = world.articulation_link(id, 1).unwrap();
+    let mut deck = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(1.2, 0.1, 0.2)).unwrap(),
+    ));
+    deck.restitution = 1.;
+    world.attach_articulation_shape(link, deck).unwrap();
+    world
+        .restore_articulation_state(id, &tree, true, 1.)
+        .unwrap();
+    let asset = SoftBodyAsset3d::try_new(
+        vec![-Vec3::X, Vec3::X],
+        vec![1.; 2],
+        vec![0.1; 2],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut soft = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::Y * 0.2, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            friction: 0.,
+            restitution: 1.,
+            collision_margin: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    soft.apply_particle_impulse(0, -Vec3::Y * 0.01).unwrap();
+    soft.apply_particle_impulse(1, -Vec3::Y).unwrap();
+    let energy = |soft: &SoftBodyController3d, omega: f32| {
+        0.5 * (soft.particle_velocity(0).unwrap().length_squared()
+            + soft.particle_velocity(1).unwrap().length_squared()
+            + omega * omega)
+    };
+    let before = energy(&soft, 0.);
+    soft.prepare_step(&mut world, DT, &InlineScheduler).unwrap();
+    assert_eq!(soft.manifold().len(), 2);
+    assert!((soft.manifold().particle_contacts()[0].impulse.y - 0.01).abs() < 1e-6);
+    let omega = world.articulation_link_velocity(link).unwrap().angular.z;
+    let after = energy(&soft, omega);
+    assert!(after <= before + 1e-6, "{before} -> {after}, omega={omega}");
+}
+
+#[test]
+fn rotating_eccentric_hinge_decelerates_at_predicted_contact_pose() {
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    let omega = std::f32::consts::FRAC_PI_2 / DT;
+    tree.add_link(
+        0,
+        Transform3::IDENTITY,
+        LinkBody::from_diagonal(1., Vec3::X, Vec3::ONE),
+        ArticulationJoint::Revolute {
+            axis: Vec3::Z,
+            limits: None,
+            drive: None,
+        },
+        JointState {
+            velocity: Vec3::X * omega,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = world.create_articulation(tree).unwrap();
+    let link = world.articulation_link(id, 1).unwrap();
+    world
+        .attach_articulation_shape(
+            link,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d {
+                center: Vec3::X,
+                radius: 0.1,
+            })),
+        )
+        .unwrap();
+    let asset = SoftBodyAsset3d::try_new(
+        vec![Vec3::ZERO],
+        vec![1.],
+        vec![0.1],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut soft = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::new(-0.19, 1., 0.), Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            friction: 0.,
+            restitution: 0.,
+            collision_margin: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    soft.prepare_step(&mut world, DT, &InlineScheduler).unwrap();
+    let spin = world.articulation_link_velocity(link).unwrap().angular.z;
+    let v = soft.particle_velocity(0).unwrap();
+    // Unit mass at radius one plus unit central inertia gives Izz = 2.
+    assert!(v.x < -0.5 * omega && spin < 0.9 * omega, "{v:?}, {spin}");
+    assert!(spin * spin + 0.5 * v.length_squared() <= omega * omega);
+}
+
+#[test]
+fn body_anchor_flush_boundary_replays_from_the_first_solve() {
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    // Rotating two tiny components together would lift one above the flush boundary.
+    let mut desc = BodyDesc3d::kinematic_at(Vec3::ZERO);
+    desc.rotation = Quat::from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_4);
+    let id = body(&mut world, desc, 0.1, 1.);
+    let mut soft = point(Vec3::ZERO);
+    soft.attach_particle_to_body(0, id, Vec3::X).unwrap();
+    let seam = 1e-20_f32;
+    soft.attach_particle_to_body(
+        0,
+        id,
+        Vec3::new(seam.next_down(), -seam.next_down(), seam.next_up()),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    soft.capture_state(&mut bytes);
+    let mut peer = point(Vec3::ZERO);
+    peer.restore_state(&bytes).unwrap();
+    for branch in [&mut soft, &mut peer] {
+        branch
+            .prepare_step(&mut world, DT, &InlineScheduler)
+            .unwrap();
+    }
+    let mut replay = Vec::new();
+    soft.capture_state(&mut bytes);
+    peer.capture_state(&mut replay);
+    assert_eq!(soft.particle_positions()[0], Vec3::Z * seam.next_up());
+    assert_eq!(
+        soft.particle_velocity(0).unwrap(),
+        peer.particle_velocity(0).unwrap()
+    );
+    assert_eq!(bytes, replay);
+}

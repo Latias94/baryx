@@ -7,9 +7,9 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_3d::{
-    Aabb3, ArticulationLinkId, ArticulationPredictScratch, ArticulationTree, Base, BodyId,
-    BodyType, ImpulseTarget3d, LockedAxes3d, PhysicsError, PointImpulse3d, Quat, QueryFilter3d,
-    SensorMode, Shape3d, ShapeId, SymMat3, Transform3, Vec3, World3dCore, WorldPos3,
+    Aabb3, ArticulationId, ArticulationLinkId, ArticulationPredictScratch, ArticulationTree, Base,
+    BodyId, BodyType, ImpulseTarget3d, LockedAxes3d, PhysicsError, PointImpulse3d, Quat,
+    QueryFilter3d, SensorMode, Shape3d, ShapeId, SymMat3, Transform3, Vec3, World3dCore, WorldPos3,
 };
 use baryx_foundation::math::{
     Mat3, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, min_f32, sqrt_f32,
@@ -33,8 +33,7 @@ struct CachedBody<P> {
     tree_pose: Transform3,
     tree_count: usize,
     fixed_base: bool,
-    link_dv: Vec3,
-    link_dw: Vec3,
+    tree_slot: usize,
     tree_start: usize,
     tree_end: usize,
 
@@ -82,58 +81,58 @@ struct CachedBody<P> {
 struct LinkScratch {
     predict: ArticulationPredictScratch,
     poses: Vec<Transform3>,
-    loads: Vec<(usize, Vec3, Vec3)>,
+    pending: Vec<(usize, Vec3, Vec3)>,
+    elapsed: f32,
+    prepared: Option<(ArticulationId, f32)>,
     velocities: Vec<(Vec3, Vec3)>,
 }
 
 impl LinkScratch {
-    // Awake trees publish every accepted wrench in solve order. Only sleeping
-    // trees need accumulated loads while the wake decision is pending.
-    fn trial<P: WorldPos3>(
+    fn prepare<P: WorldPos3>(
         &mut self,
         world: &World3dCore<P>,
+        id: ArticulationId,
+        rb: &CachedBody<P>,
+    ) -> Result {
+        let t = self.elapsed;
+        if self.prepared != Some((id, t)) {
+            self.velocities
+                .resize(rb.tree_count, (Vec3::ZERO, Vec3::ZERO));
+            let gravity = if rb.was_awake {
+                world.gravity()
+            } else {
+                Vec3::ZERO
+            };
+            world.prepare_articulation_trial(id, t, gravity, &self.pending, &mut self.predict)?;
+            self.prepared = Some((id, t));
+        }
+        Ok(())
+    }
+
+    // Stops are unilateral. Replay each accepted load in contact order, including
+    // releases that were too small to wake the tree on their own.
+    fn wake_if_needed<P: WorldPos3>(
+        &mut self,
+        world: &mut World3dCore<P>,
+        id: ArticulationId,
         bodies: &[CachedBody<P>],
-        source: usize,
-        j: Vec3,
-        l: Vec3,
-    ) -> Result<(Vec3, Vec3, bool)> {
-        let rb = &bodies[source];
-        let link = rb.link.ok_or(PhysicsError::InvalidHandle)?;
-        self.velocities
-            .resize(rb.tree_count, (Vec3::ZERO, Vec3::ZERO));
-        if rb.was_awake {
-            let changed = world.trial_articulation_impulses(
-                link.articulation(),
-                &[(link.link_index(), j.flush_subnormal(), l.flush_subnormal())],
+    ) -> Result<bool> {
+        if self.pending.is_empty()
+            || !world.prepared_articulation_velocity_delta(
+                id,
                 &mut self.predict,
                 &mut self.velocities,
-            )?;
-            let (dv, dw) = self.velocities[link.link_index()];
-            return Ok((dv, dw, changed));
+            )?
+            || !tree_load_wakes(world, self, bodies)
+        {
+            return Ok(false);
         }
-        self.loads.clear();
-        for (i, b) in bodies[rb.tree_start..rb.tree_end].iter().enumerate() {
-            let (mut linear, mut angular) = (b.accum_lin_impulse, b.accum_ang_impulse);
-            if i + rb.tree_start == source {
-                linear += j;
-                angular += l;
-            }
-            if linear != Vec3::ZERO || angular != Vec3::ZERO {
-                self.loads.push((
-                    b.link.ok_or(PhysicsError::InvalidHandle)?.link_index(),
-                    linear.flush_subnormal(),
-                    angular.flush_subnormal(),
-                ));
-            }
+        for &(index, j, l) in &self.pending {
+            let link = world.articulation_link(id, index)?;
+            world.apply_articulation_link_impulse_at_com_offset(link, Vec3::ZERO, j, l)?;
         }
-        let changed = world.trial_articulation_impulses(
-            link.articulation(),
-            &self.loads,
-            &mut self.predict,
-            &mut self.velocities,
-        )?;
-        let (dv, dw) = self.velocities[link.link_index()];
-        Ok((dv - rb.link_dv, dw - rb.link_dw, changed))
+        self.pending.clear();
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -153,13 +152,22 @@ impl LinkScratch {
         let rb = &bodies[source];
         let dynamic = rb.body_type == BodyType::Dynamic && scale > 0.;
         let angular = arm.cross(axis);
-        let magnitude = if dynamic && rb.link.is_some() {
+        let magnitude = if let Some(link) = rb.link.filter(|_| dynamic) {
+            self.prepare(world, link.articulation(), rb)?;
             // Solve the monotone, piecewise-linear velocity response. A unit
             // trial alone cannot distinguish an open stop from one about to close.
             let mut response = |amount: f32| -> Result<f32> {
                 let j = q.rotate(axis * (-amount * scale));
                 let l = q.rotate(arm.cross(axis * (-amount * scale)));
-                let (v, w, _) = self.trial(world, bodies, source, j, l)?;
+                world.trial_prepared_articulation_impulse(
+                    link.articulation(),
+                    link.link_index(),
+                    j.flush_subnormal(),
+                    l.flush_subnormal(),
+                    &mut self.predict,
+                    &mut self.velocities,
+                )?;
+                let (v, w) = self.velocities[link.link_index()];
                 Ok(amount * soft - q.rotate(axis).dot(v) - q.rotate(angular).dot(w))
             };
             let mut lo = 0.;
@@ -235,59 +243,59 @@ impl LinkScratch {
     ) -> Result {
         let (j, l) = (q.rotate(j), q.rotate(l));
         if let Some(link) = bodies[source].link {
-            let (_, _, changed) = self.trial(world, bodies, source, j, l)?;
             let src = &bodies[source];
-            // Combining wrenches before clamping can let an earlier blocked
-            // impulse cancel a later impulse that should release the stop.
             let range = src.tree_start..src.tree_end;
-            let publish = changed
-                && (src.was_awake
-                    || (self.loads.len() == 1
-                        && self.loads[0].0 == link.link_index()
-                        && tree_load_wakes(world, self, &bodies[range.clone()])));
-            // A fully blocked load produces no pending motion. Keeping its
-            // wrench would bias the next trial in the opposite direction.
-            let pending = changed && !publish;
-            if publish {
-                world.apply_articulation_link_impulse_at_com_offset(
-                    link,
-                    Vec3::ZERO,
-                    (src.accum_lin_impulse + j).flush_subnormal(),
-                    (src.accum_ang_impulse + l).flush_subnormal(),
+            let awake = src.was_awake;
+            let id = link.articulation();
+            let index = link.link_index();
+            let (j, l) = (j.flush_subnormal(), l.flush_subnormal());
+            if awake {
+                world.apply_prepared_articulation_impulse(
+                    id,
+                    index,
+                    j,
+                    l,
+                    &mut self.predict,
+                    &mut self.velocities,
                 )?;
+            } else {
+                if !world.advance_prepared_articulation_impulse(
+                    id,
+                    index,
+                    j,
+                    l,
+                    &mut self.predict,
+                    &mut self.velocities,
+                )? {
+                    return Ok(());
+                }
+                self.pending.push((index, j, l));
             }
-            for b in &mut bodies[range] {
+            // Scatter the incremental change before the wake test replaces it
+            // with the cumulative velocity delta relative to the sleeping tree.
+            for b in &mut bodies[range.clone()] {
                 let (dv, dw) =
                     self.velocities[b.link.ok_or(PhysicsError::InvalidHandle)?.link_index()];
-                b.lin_vel_w += dv - b.link_dv;
-                b.ang_vel_w += dw - b.link_dw;
-                if !pending {
-                    b.was_awake |= publish;
-                    b.link_dv = Vec3::ZERO;
-                    b.link_dw = Vec3::ZERO;
-                    b.accum_lin_impulse = Vec3::ZERO;
-                    b.accum_ang_impulse = Vec3::ZERO;
-                } else {
-                    b.link_dv = dv;
-                    b.link_dw = dw;
-                }
+                b.lin_vel_w += dv;
+                b.ang_vel_w += dw;
                 b.lin_vel = q.inv_rotate(b.lin_vel_w);
                 b.ang_vel = q.inv_rotate(b.ang_vel_w);
-                b.has_impulse = pending;
             }
-            if !pending {
-                return Ok(());
+            if !awake && self.wake_if_needed(world, id, &bodies[range.clone()])? {
+                for b in &mut bodies[range] {
+                    b.was_awake = true;
+                }
             }
-        } else {
-            let b = &mut bodies[source];
-            b.lin_vel_w += Vec3::new(j.x * b.inv_mass.x, j.y * b.inv_mass.y, j.z * b.inv_mass.z);
-            b.ang_vel_w += b.cur_inv_i_w.mul_vec3(l);
-            b.lin_vel = q.inv_rotate(b.lin_vel_w);
-            b.ang_vel = q.inv_rotate(b.ang_vel_w);
-            b.has_impulse = true;
+            return Ok(());
         }
-        bodies[source].accum_lin_impulse += j;
-        bodies[source].accum_ang_impulse += l;
+        let b = &mut bodies[source];
+        b.lin_vel_w += Vec3::new(j.x * b.inv_mass.x, j.y * b.inv_mass.y, j.z * b.inv_mass.z);
+        b.ang_vel_w += b.cur_inv_i_w.mul_vec3(l);
+        b.lin_vel = q.inv_rotate(b.lin_vel_w);
+        b.ang_vel = q.inv_rotate(b.ang_vel_w);
+        b.has_impulse = true;
+        b.accum_lin_impulse += j;
+        b.accum_ang_impulse += l;
         Ok(())
     }
 }
@@ -405,7 +413,8 @@ pub(crate) struct CollidingShapeCache<P: WorldPos3> {
     bvh_shapes: Vec<ShapeId>,
     moving_shapes: Vec<ShapeId>,
     bodies: Vec<CachedBody<P>>,
-    links: LinkScratch,
+    // One retained slot per tree keeps interleaved contacts at the same predicted pose.
+    links: Vec<LinkScratch>,
     tree_scratch: Option<ArticulationTree>,
     body_keys: Vec<(BodyId, Option<ArticulationLinkId>)>,
     shapes: Vec<CachedShape>,
@@ -447,7 +456,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             bvh_shapes,
             moving_shapes: Vec::with_capacity(64),
             bodies,
-            links: LinkScratch::default(),
+            links: alloc::vec![LinkScratch::default()],
             tree_scratch: None,
             body_keys,
             shapes,
@@ -501,8 +510,7 @@ impl<P: WorldPos3> CachedBody<P> {
             tree_pose: Transform3::IDENTITY,
             tree_count: 0,
             fixed_base: false,
-            link_dv: Vec3::ZERO,
-            link_dw: Vec3::ZERO,
+            tree_slot: 0,
             tree_start: 0,
             tree_end: 0,
 
@@ -586,24 +594,25 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 rb.cur_rot
             };
             if let Some(link) = rb.link {
+                let scratch = &mut self.links[rb.tree_slot];
                 if i == rb.tree_start {
-                    self.links.poses.resize(rb.tree_count, Transform3::IDENTITY);
                     predicted = rb.was_awake
                         && match world.predict_articulation_substep_poses(
                             link.articulation(),
                             t,
                             world.gravity(),
-                            &mut self.links.predict,
-                            &mut self.links.poses,
+                            &mut scratch.predict,
+                            &mut scratch.poses,
                         ) {
                             Ok(()) => true,
                             // Leave numerical quarantine to the host world.
                             Err(PhysicsError::NonFinite | PhysicsError::InvalidParameter) => false,
                             Err(e) => return Err(e),
                         };
+                    scratch.elapsed = if predicted { t } else { 0. };
                 }
                 if predicted {
-                    let pose = self.links.poses[link.link_index()];
+                    let pose = scratch.poses[link.link_index()];
                     let delta = pose.p - rb.tree_pose.p;
                     let dq = (pose.q * rb.start_rot.conjugate()).canonical_hemisphere();
                     let spin = Vec3::new(dq.x, dq.y, dq.z);
@@ -741,28 +750,18 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         let sleep_ang = world.config().sleep_angular_threshold;
 
         // `self.bodies` is canonically sorted by `BodyId`, matching `apply_batch_ordered`.
-        let mut wake_tree = false;
         for (i, rb) in self.bodies.iter().enumerate() {
-            if !rb.has_impulse {
+            if let Some(link) = rb.link {
+                if i == rb.tree_start && !rb.was_awake {
+                    self.links[rb.tree_slot].wake_if_needed(
+                        world,
+                        link.articulation(),
+                        &self.bodies[i..rb.tree_end],
+                    )?;
+                }
                 continue;
             }
-            if let Some(link) = rb.link {
-                // Scatter marks the whole run, including any immobile base.
-                if i == rb.tree_start {
-                    wake_tree = {
-                        self.links
-                            .trial(world, &self.bodies, i, Vec3::ZERO, Vec3::ZERO)?;
-                        tree_load_wakes(world, &self.links, &self.bodies[i..rb.tree_end])
-                    };
-                }
-                if !wake_tree || rb.body_type != BodyType::Dynamic {
-                    continue;
-                }
-                let j = rb.accum_lin_impulse.flush_subnormal();
-                let l = rb.accum_ang_impulse.flush_subnormal();
-                if j != Vec3::ZERO || l != Vec3::ZERO {
-                    world.apply_articulation_link_impulse_at_com_offset(link, Vec3::ZERO, j, l)?;
-                }
+            if !rb.has_impulse {
                 continue;
             }
             if rb.body_type != BodyType::Dynamic {
@@ -879,8 +878,7 @@ fn eccentric_link_contact_predicts_and_applies_the_same_impulse_at_large_origins
         let rb = &cache.bodies[0];
         let arm = frame.x[0] - rb.cur_com;
         assert_eq!(arm, Vec3::X * 0.5);
-        let j = cache
-            .links
+        let j = cache.links[0]
             .contact_impulse(
                 &mut world,
                 &mut cache.bodies,

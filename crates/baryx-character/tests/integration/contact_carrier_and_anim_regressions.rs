@@ -445,3 +445,29 @@ fn character_rollback_rejects_noncanonical_targets() {
     subject.capture_state(&mut restored);
     assert_eq!(bytes, restored);
 }
+
+#[test]
+fn changing_peer_identity_preserves_moving_platform_carry() {
+    let mut world = World3d::new();
+    let platform = slab(
+        &mut world,
+        BodyDesc3d::kinematic_at(-Vec3::Y * 0.25),
+        Vec3::new(3., 0.25, 3.),
+    );
+    world
+        .set_body_linear_velocity(platform, Vec3::X * 3.)
+        .unwrap();
+    let mut player = CharacterVirtual3d::new(Default::default(), Vec3::Y * 0.82).unwrap();
+    player
+        .refresh_contacts(&world.sync_queries().unwrap())
+        .unwrap();
+    player.set_relative_velocity(Vec3::Z).unwrap();
+    let contacts = player.active_contacts().to_vec();
+    for id in [7, 12, 12] {
+        player = player.with_peer_id(id);
+        assert_eq!(player.peer_id(), Some(id));
+        assert_eq!(player.ground_body(), Some(platform));
+        assert_eq!(player.active_contacts(), contacts);
+        assert_eq!(player.linear_velocity(), Vec3::new(3., 0., 1.));
+    }
+}

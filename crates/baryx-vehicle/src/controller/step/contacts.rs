@@ -6,7 +6,7 @@ impl HookStage<'_> {
         world: &World3dCore<P>,
         pose: BodyPose3d<P>,
         frame: &mut Frame<P>,
-        mut speeds: Option<&mut [Vec2; MAX_WHEELS]>,
+        resample_velocity: bool,
     ) -> Result {
         for (i, (&d, w)) in self.desc.wheels.iter().zip(&frame.wheels).enumerate() {
             if !w.grounded {
@@ -38,11 +38,12 @@ impl HookStage<'_> {
                     self.desc.rubble_mass_ratio_threshold,
                 );
             }
-            let patch_v = Vec2::new(v.dot(c.forward), v.dot(c.right));
-            c.update_speed(d, w.angular_velocity, patch_v)?;
-            if let Some(speeds) = speeds.as_deref_mut() {
-                speeds[i] = patch_v;
+            // Rebuilding support mobility must not resample an already prepared tire.
+            let velocity = &mut frame.history[i].patch_velocity;
+            if resample_velocity {
+                *velocity = Vec2::new(v.dot(c.forward), v.dot(c.right)).flush_subnormal();
             }
+            c.update_speed(d, w.angular_velocity, *velocity)?;
         }
         Ok(())
     }
@@ -55,7 +56,6 @@ pub(super) fn advance_after_probes<P: WorldPos3>(
     previous: &Frame<P>,
     input: VehicleInput,
     drivetrain: &mut Drivetrain,
-    velocities: &[Vec2],
     modulation: Option<DrivetrainModulation<'_>>,
 ) -> Result {
     let dt = frame.drive.dt;
@@ -91,7 +91,7 @@ pub(super) fn advance_after_probes<P: WorldPos3>(
         frame.history[i].brake = axis.limit;
         frame.history[i].brake_used = axis.impulse;
         if w.grounded {
-            c.update_speed(*d, w.angular_velocity, velocities[i])?;
+            c.update_speed(*d, w.angular_velocity, frame.history[i].patch_velocity)?;
         }
     }
     Ok(())
@@ -124,13 +124,15 @@ pub(super) fn contact_samples<P: WorldPos3>(
     desc: &VehicleDesc3d,
     frame: &Frame<P>,
     previous: &Frame<P>,
-    velocities: &[Vec2],
 ) -> [WheelState3d<P>; MAX_WHEELS] {
     let mut samples = frame.wheels;
     for (i, (&d, w)) in desc.wheels.iter().zip(&mut samples).enumerate() {
         if w.grounded {
-            (w.longitudinal_slip, w.lateral_slip) =
-                pre_solve_slip(d, previous.wheels[i].angular_velocity, velocities[i]);
+            (w.longitudinal_slip, w.lateral_slip) = pre_solve_slip(
+                d,
+                previous.wheels[i].angular_velocity,
+                frame.history[i].patch_velocity,
+            );
         }
     }
     samples
@@ -193,22 +195,21 @@ pub(super) fn apply_tire_callback<P: WorldPos3>(
     callback: Option<&dyn TireForceCallback>,
     desc: &VehicleDesc3d,
     frame: &mut Frame<P>,
-    patch_vels: &[Vec2],
     dt: f32,
 ) -> Result {
     let Some(cb) = callback else {
         return Ok(());
     };
-    for (i, ((&d, w), &patch_v)) in desc
+    for (i, (&d, w)) in desc
         .wheels
         .iter()
         .zip(&mut frame.wheels[..desc.wheels.len()])
-        .zip(patch_vels)
         .enumerate()
     {
         if !w.grounded {
             continue;
         }
+        let patch_v = frame.history[i].patch_velocity;
         let omega = frame.history[i].initial_spin;
         let (long_slip, lat_slip) = pre_solve_slip(d, omega, patch_v);
         let ls = d.tire.load_sensitivity_scale(w.suspension_force);

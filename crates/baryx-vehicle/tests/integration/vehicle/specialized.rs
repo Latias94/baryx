@@ -1084,3 +1084,34 @@ fn identical_controller_checkpoints_preserve_chassis_sleep() {
     }
     assert_eq!(before, digest(&w));
 }
+
+#[test]
+fn motorcycle_teleport_discards_previous_lateral_resultant() {
+    let mut w = world();
+    floor(&mut w);
+    let mut bike = bike(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y * 0.71),
+        Default::default(),
+    );
+    w.set_body_linear_velocity(bike.chassis(), Vec3::X * 3.)
+        .unwrap();
+    bike.step(&mut w, DT, Default::default()).unwrap();
+    let previous = bike.telemetry(&w).unwrap();
+    assert!((previous.front.lateral_force + previous.rear.lateral_force).abs() > 1.);
+    let pose = BodyPose3d::new(Vec3::new(100., 0.71, 0.), Quat::IDENTITY);
+    assert_eq!(
+        bike.reconcile_state(
+            &mut w,
+            pose,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &[WheelCorrection3d::default(); 2],
+            Default::default()
+        )
+        .unwrap(),
+        ReconcileOutcome::Teleported
+    );
+    bike.prepare_step(&mut w, DT, Default::default()).unwrap();
+    assert_eq!(bike.telemetry(&w).unwrap().target_lean_angle, 0.);
+}
