@@ -109,7 +109,6 @@ pub(super) fn write_custom(
     if payload.len() > MAX_CUSTOM_COMMAND_BYTES {
         return Err(PhysicsError::CapacityExceeded);
     }
-    writer.u8(16)?;
     writer.u32(tag)?;
     writer.u32(payload.len() as u32)?;
     writer.bytes(payload)

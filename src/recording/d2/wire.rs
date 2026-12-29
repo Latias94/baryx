@@ -6,7 +6,9 @@ use super::super::{
     body_type_from_u8, body_type_to_u8, read_bool, read_opt_combine_rule, read_opt_f32, write_bool,
     write_opt_combine_rule, write_opt_f32,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
+#[cfg(test)]
+use alloc::vec::Vec;
 use baryx_2d::{
     BodyDesc2d, Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, JointDesc2d,
     JointKind2d, LimitSpring2d, LockedAxes2d, Rot2, ScaledShape2d, Segment2d, Shape2d, ShapeDesc2d,
@@ -62,21 +64,28 @@ pub(super) fn read_tf2(r: &mut BinaryReader<'_>) -> Result<Transform2, PhysicsEr
     })
 }
 
-pub(super) fn write_creation(
+#[cfg(feature = "f64-world")]
+pub(super) fn write_tf2_f64(
     w: &mut BinaryWriter<'_>,
-    desc: &BodyDesc2d,
-    shapes: &[ShapeDesc2d],
+    tf: baryx_2d::WorldTransform2F64,
 ) -> Result<(), PhysicsError> {
-    super::super::wire::write_creation(w, desc, shapes, write_body_desc_2d, write_shape_desc_2d)
+    write_dvec2(w, tf.p)?;
+    write_rot2(w, tf.q)
 }
-
-pub(super) fn read_creation(
+#[cfg(feature = "f64-world")]
+pub(super) fn read_tf2_f64(
     r: &mut BinaryReader<'_>,
-) -> Result<(BodyDesc2d, Vec<ShapeDesc2d>), PhysicsError> {
-    super::super::wire::read_creation(r, read_body_desc_2d, read_shape_desc_2d)
+) -> Result<baryx_2d::WorldTransform2F64, PhysicsError> {
+    Ok(baryx_2d::WorldTransform2F64 {
+        p: read_dvec2(r)?,
+        q: read_rot2(r)?,
+    })
 }
 
-fn write_body_desc_2d(w: &mut BinaryWriter<'_>, d: &BodyDesc2d) -> Result<(), PhysicsError> {
+pub(super) fn write_body_desc_2d(
+    w: &mut BinaryWriter<'_>,
+    d: &BodyDesc2d,
+) -> Result<(), PhysicsError> {
     w.u8(body_type_to_u8(d.body_type))?;
     write_vec2(w, d.position)?;
     write_rot2(w, d.rotation)?;
@@ -96,7 +105,7 @@ fn write_body_desc_2d(w: &mut BinaryWriter<'_>, d: &BodyDesc2d) -> Result<(), Ph
     w.u64(d.user_data)
 }
 
-fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, PhysicsError> {
+pub(super) fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, PhysicsError> {
     let body_type = body_type_from_u8(r.u8()?)?;
     let position = read_vec2(r)?;
     let rotation = read_rot2(r)?;

@@ -1,19 +1,19 @@
-use super::super::wire::{
-    read_commands, read_creation, read_custom, write_commands, write_creation, write_custom,
-};
+use super::super::wire;
 use super::super::{
     MAX_COMMAND_BYTES_PER_FRAME, read_body_id, read_bool, read_joint_id, read_opt_f32,
     write_body_id, write_bool, write_joint_id, write_opt_f32,
 };
 use super::wire::{
-    is_f64_pos3, read_body_desc_3d, read_joint_desc_3d, read_pos3, read_quat, read_shape_desc_3d,
-    read_vec3, write_body_desc_3d, write_joint_desc_3d, write_pos3, write_quat,
-    write_shape_desc_3d, write_vec3,
+    is_f64_pos3, read_body_desc_3d as read_body, read_joint_desc_3d as read_joint, read_pos3,
+    read_quat as read_rotation, read_shape_desc_3d as read_shape, read_vec3 as read_vector,
+    read_vec3 as read_angular, write_body_desc_3d as write_body,
+    write_joint_desc_3d as write_joint, write_pos3, write_quat as write_rotation,
+    write_shape_desc_3d as write_shape, write_vec3 as write_vector, write_vec3 as write_angular,
 };
 use alloc::vec::Vec;
 use baryx_3d::{
-    BodyDesc3d, BodyId, JointDesc3d, JointId, Quat, ShapeDesc3d, Vec3, World3d, World3dCore,
-    WorldPos3,
+    BodyDesc3d, BodyId, JointDesc3d as JointDesc, JointId, Quat as Rotation,
+    ShapeDesc3d as ShapeDesc, Vec3 as Vector, Vec3 as Angular, World3d, World3dCore, WorldPos3,
 };
 #[cfg(feature = "f64-world")]
 use baryx_3d::{DVec3, World3dF64};
@@ -31,144 +31,44 @@ const fn cmd3d_magic<P: WorldPos3>() -> &'static [u8; 4] {
     }
 }
 
-/// Deterministic 3D host mutation command recorded per simulation tick in `BARYXREC` v1.
-#[derive(Clone, Debug)]
-pub enum RecordedCommand3d<P = Vec3> {
-    /// Create a 3D rigid body and attach zero or more shapes in deterministic order.
-    CreateBody {
-        /// Body descriptor.
-        desc: BodyDesc3d<P>,
-        /// Attached shape descriptors (primitives and convex hulls).
-        shapes: Vec<ShapeDesc3d>,
-    },
-    /// Attach a shape to an existing live body.
-    AttachShape {
-        /// Target body handle.
-        body_id: BodyId,
-        /// Shape descriptor.
-        shape: ShapeDesc3d,
-    },
-    /// Destroy an existing rigid body and its attached shapes/joints.
-    DestroyBody {
-        /// Target body handle.
-        body_id: BodyId,
-    },
-    /// Teleport a body to an exact world position and orientation.
-    SetTransform {
-        /// Target body handle.
-        body_id: BodyId,
+recording_ops! {
+    [spatial, RecordedCommand3d<P: WorldPos3 = Vector>, World3dCore<P>,
+        cmd3d_magic::<P>(), BodyDesc3d<P>, CreateBody,]
+    point: P, read_pos3, write_pos3;
+    transform: {
         /// New world position.
-        position: P,
+        position: P => read_pos3, write_pos3;
         /// New world orientation.
-        rotation: Quat,
-    },
-    /// Prescribe the next kinematic target pose.
-    SetKinematicTarget {
-        /// Target kinematic body handle.
-        body_id: BodyId,
-        /// Target world position.
-        position: P,
-        /// Target world orientation.
-        rotation: Quat,
-    },
-    /// Replace linear and angular velocities atomically.
-    SetVelocity {
-        /// Target body handle.
-        body_id: BodyId,
-        /// Linear velocity (m/s).
-        linear: Vec3,
-        /// Angular velocity (rad/s).
-        angular: Vec3,
-    },
-    /// Explicitly sleep or wake a dynamic body's connected component.
-    SetSleeping {
-        /// Target body handle.
-        body_id: BodyId,
-        /// `true` to put the island to sleep, `false` to wake.
-        sleeping: bool,
-    },
-    /// Explicitly wake a body.
-    WakeBody {
-        /// Target body handle.
-        body_id: BodyId,
-    },
-    /// Add a center-of-mass force for one tick.
-    ApplyForce {
-        /// Target dynamic body handle.
-        body_id: BodyId,
-        /// Force vector in Newtons.
-        force: Vec3,
-    },
-    /// Add a force at a world-space point for one tick.
-    ApplyForceAtPoint {
-        /// Target dynamic body handle.
-        body_id: BodyId,
-        /// Force vector in Newtons.
-        force: Vec3,
-        /// Application point in world coordinates.
-        point: P,
-    },
-    /// Apply a center-of-mass linear impulse.
-    ApplyImpulse {
-        /// Target dynamic body handle.
-        body_id: BodyId,
-        /// Linear impulse in N·s.
-        impulse: Vec3,
-    },
-    /// Apply a world-space linear impulse at a world-space point.
-    ApplyImpulseAtPoint {
-        /// Target dynamic body handle.
-        body_id: BodyId,
-        /// Linear impulse in N·s.
-        impulse: Vec3,
-        /// Application point in world coordinates.
-        point: P,
-    },
-    /// Add a world-frame torque for one tick.
-    ApplyTorque {
-        /// Target dynamic body handle.
-        body_id: BodyId,
-        /// Torque vector in N·m.
-        torque: Vec3,
-    },
-    /// Apply a world-frame angular impulse.
-    ApplyAngularImpulse {
-        /// Target dynamic body handle.
-        body_id: BodyId,
-        /// Angular impulse in N·m·s.
-        impulse: Vec3,
-    },
-    /// Create a 3D joint (including optional breakable force/torque limits).
-    CreateJoint {
-        /// 3D joint descriptor.
-        desc: JointDesc3d,
-    },
-    /// Destroy a live 3D joint.
-    DestroyJoint {
-        /// Target joint handle.
-        joint_id: JointId,
-    },
-    /// Update the thresholds on a live joint without discarding cached impulses.
-    SetJointBreakLimits {
-        /// Target joint handle.
-        joint_id: JointId,
-        /// Maximum reaction force in Newtons.
-        force: Option<f32>,
-        /// Maximum reaction torque in newton metres.
-        torque: Option<f32>,
-    },
-    /// Opaque host-defined deterministic command payload dispatched via custom handler.
-    Custom {
-        /// Application-defined command tag.
-        tag: u32,
-        /// Opaque deterministic byte payload.
-        payload: Vec<u8>,
-    },
+        rotation: Rotation => read_rotation, write_rotation;
+    }
+    break_limits: set_joint_break_thresholds;
 }
+
+/// Hybrid double-precision (`DVec3`) 3D recorded command alias.
+#[cfg(feature = "f64-world")]
+pub type RecordedCommand3dF64 = RecordedCommand3d<DVec3>;
+
+command_api!(
+    RecordedCommand3d,
+    World3d,
+    encode_commands_3d,
+    decode_commands_3d,
+    apply_commands_3d,
+    apply_commands_3d_with_custom
+);
+#[cfg(feature = "f64-world")]
+command_api!(
+    RecordedCommand3dF64,
+    World3dF64,
+    encode_commands_3d_f64,
+    decode_commands_3d_f64,
+    apply_commands_3d_f64,
+    apply_commands_3d_f64_with_custom
+);
 
 // ShapeDesc3d does not implement PartialEq. Compare geometry and all descriptor
 // fields directly so equality does not allocate or depend on successful encoding.
-fn shape_eq(a: &ShapeDesc3d, b: &ShapeDesc3d) -> bool {
+fn shape_eq(a: &ShapeDesc, b: &ShapeDesc) -> bool {
     use alloc::sync::Arc;
     use baryx_3d::Shape3d::*;
     fn geometry(a: &baryx_3d::Shape3d, b: &baryx_3d::Shape3d) -> bool {
@@ -215,475 +115,4 @@ fn shape_eq(a: &ShapeDesc3d, b: &ShapeDesc3d) -> bool {
         && a.is_sensor == b.is_sensor
         && a.enable_hit_events == b.enable_hit_events
         && a.user_data == b.user_data
-}
-impl<P: PartialEq> PartialEq for RecordedCommand3d<P> {
-    fn eq(&self, other: &Self) -> bool {
-        use RecordedCommand3d::*;
-        // Match each ordinary variant by field name. The compiler checks that no
-        // field was omitted when a command gains another parameter.
-        macro_rules! compare {
-            ($($variant:ident { $($field:ident : $rhs:ident),+ }),+ $(,)?)=>{
-                match (self,other) {
-                    (CreateBody {desc,shapes},CreateBody{desc:other_desc,shapes:other_shapes})=>
-                        desc==other_desc && shapes.len()==other_shapes.len() && shapes.iter().zip(other_shapes).all(|(a,b)|shape_eq(a,b)),
-                    (AttachShape{body_id,shape},AttachShape{body_id:id,shape:other_shape})=>body_id==id && shape_eq(shape,other_shape),
-                    $(( $variant { $($field),+ }, $variant { $($field:$rhs),+ })=> $($field==$rhs)&&+,)+
-                    _=>false,
-                }
-            };
-        }
-        compare! {
-            DestroyBody {body_id: id},
-            SetTransform {body_id: id, position: p, rotation: q},
-            SetKinematicTarget {body_id: id, position: p, rotation: q},
-            SetVelocity {body_id: id, linear: v, angular: w},
-            SetSleeping {body_id: id, sleeping: flag},
-            WakeBody {body_id: id},
-            ApplyForce {body_id: id, force: f},
-            ApplyForceAtPoint {body_id: id, force: f, point: p},
-            ApplyImpulse {body_id: id, impulse: v},
-            ApplyImpulseAtPoint {body_id: id, impulse: v, point: p},
-            ApplyTorque {body_id: id, torque: t},
-            ApplyAngularImpulse {body_id: id, impulse: v},
-            CreateJoint {desc: d},
-            DestroyJoint {joint_id: id},
-            SetJointBreakLimits {joint_id: id, force: f, torque: t},
-            Custom {tag: t, payload: bytes},
-        }
-    }
-}
-
-/// Hybrid double-precision (`DVec3`) 3D recorded command alias.
-#[cfg(feature = "f64-world")]
-pub type RecordedCommand3dF64 = RecordedCommand3d<DVec3>;
-
-pub(super) fn encode_commands_3d_core<P: WorldPos3>(
-    commands: &[RecordedCommand3d<P>],
-    out: &mut Vec<u8>,
-) -> Result<(), PhysicsError> {
-    write_commands(cmd3d_magic::<P>(), commands, out, |w, cmd| {
-        match cmd {
-            RecordedCommand3d::CreateBody { desc, shapes } => {
-                w.u8(0)?;
-                write_creation(w, desc, shapes, write_body_desc_3d, write_shape_desc_3d)?;
-            }
-            RecordedCommand3d::AttachShape { body_id, shape } => {
-                w.u8(1)?;
-                write_body_id(w, *body_id)?;
-                write_shape_desc_3d(w, shape)?;
-            }
-            RecordedCommand3d::DestroyBody { body_id } => {
-                w.u8(2)?;
-                write_body_id(w, *body_id)?;
-            }
-            RecordedCommand3d::SetTransform {
-                body_id,
-                position,
-                rotation,
-            } => {
-                w.u8(3)?;
-                write_body_id(w, *body_id)?;
-                write_pos3(w, *position)?;
-                write_quat(w, *rotation)?;
-            }
-            RecordedCommand3d::SetKinematicTarget {
-                body_id,
-                position,
-                rotation,
-            } => {
-                w.u8(4)?;
-                write_body_id(w, *body_id)?;
-                write_pos3(w, *position)?;
-                write_quat(w, *rotation)?;
-            }
-            RecordedCommand3d::SetVelocity {
-                body_id,
-                linear,
-                angular,
-            } => {
-                w.u8(5)?;
-                write_body_id(w, *body_id)?;
-                write_vec3(w, *linear)?;
-                write_vec3(w, *angular)?;
-            }
-            RecordedCommand3d::SetSleeping { body_id, sleeping } => {
-                w.u8(6)?;
-                write_body_id(w, *body_id)?;
-                write_bool(w, *sleeping)?;
-            }
-            RecordedCommand3d::WakeBody { body_id } => {
-                w.u8(7)?;
-                write_body_id(w, *body_id)?;
-            }
-            RecordedCommand3d::ApplyForce { body_id, force } => {
-                w.u8(8)?;
-                write_body_id(w, *body_id)?;
-                write_vec3(w, *force)?;
-            }
-            RecordedCommand3d::ApplyForceAtPoint {
-                body_id,
-                force,
-                point,
-            } => {
-                w.u8(9)?;
-                write_body_id(w, *body_id)?;
-                write_vec3(w, *force)?;
-                write_pos3(w, *point)?;
-            }
-            RecordedCommand3d::ApplyImpulse { body_id, impulse } => {
-                w.u8(10)?;
-                write_body_id(w, *body_id)?;
-                write_vec3(w, *impulse)?;
-            }
-            RecordedCommand3d::ApplyImpulseAtPoint {
-                body_id,
-                impulse,
-                point,
-            } => {
-                w.u8(11)?;
-                write_body_id(w, *body_id)?;
-                write_vec3(w, *impulse)?;
-                write_pos3(w, *point)?;
-            }
-            RecordedCommand3d::ApplyTorque { body_id, torque } => {
-                w.u8(12)?;
-                write_body_id(w, *body_id)?;
-                write_vec3(w, *torque)?;
-            }
-            RecordedCommand3d::ApplyAngularImpulse { body_id, impulse } => {
-                w.u8(13)?;
-                write_body_id(w, *body_id)?;
-                write_vec3(w, *impulse)?;
-            }
-            RecordedCommand3d::CreateJoint { desc } => {
-                w.u8(14)?;
-                write_joint_desc_3d(w, desc)?;
-            }
-            RecordedCommand3d::DestroyJoint { joint_id } => {
-                w.u8(15)?;
-                write_joint_id(w, *joint_id)?;
-            }
-            RecordedCommand3d::SetJointBreakLimits {
-                joint_id,
-                force,
-                torque,
-            } => {
-                w.u8(17)?;
-                write_joint_id(w, *joint_id)?;
-                write_opt_f32(w, *force)?;
-                write_opt_f32(w, *torque)?;
-            }
-            RecordedCommand3d::Custom { tag, payload } => {
-                write_custom(w, *tag, payload)?;
-            }
-        }
-        Ok(())
-    })
-}
-
-pub(super) fn decode_commands_3d_core<P: WorldPos3>(
-    bytes: &[u8],
-    max_bytes: usize,
-) -> Result<Vec<RecordedCommand3d<P>>, PhysicsError> {
-    read_commands(cmd3d_magic::<P>(), bytes, max_bytes, |r| {
-        Ok(match r.u8()? {
-            0 => {
-                let (desc, shapes) = read_creation(r, read_body_desc_3d, read_shape_desc_3d)?;
-                RecordedCommand3d::CreateBody { desc, shapes }
-            }
-            1 => RecordedCommand3d::AttachShape {
-                body_id: read_body_id(r)?,
-                shape: read_shape_desc_3d(r)?,
-            },
-            2 => RecordedCommand3d::DestroyBody {
-                body_id: read_body_id(r)?,
-            },
-            3 => RecordedCommand3d::SetTransform {
-                body_id: read_body_id(r)?,
-                position: read_pos3(r)?,
-                rotation: read_quat(r)?,
-            },
-            4 => RecordedCommand3d::SetKinematicTarget {
-                body_id: read_body_id(r)?,
-                position: read_pos3(r)?,
-                rotation: read_quat(r)?,
-            },
-            5 => RecordedCommand3d::SetVelocity {
-                body_id: read_body_id(r)?,
-                linear: read_vec3(r)?,
-                angular: read_vec3(r)?,
-            },
-            6 => RecordedCommand3d::SetSleeping {
-                body_id: read_body_id(r)?,
-                sleeping: read_bool(r)?,
-            },
-            7 => RecordedCommand3d::WakeBody {
-                body_id: read_body_id(r)?,
-            },
-            8 => RecordedCommand3d::ApplyForce {
-                body_id: read_body_id(r)?,
-                force: read_vec3(r)?,
-            },
-            9 => RecordedCommand3d::ApplyForceAtPoint {
-                body_id: read_body_id(r)?,
-                force: read_vec3(r)?,
-                point: read_pos3(r)?,
-            },
-            10 => RecordedCommand3d::ApplyImpulse {
-                body_id: read_body_id(r)?,
-                impulse: read_vec3(r)?,
-            },
-            11 => RecordedCommand3d::ApplyImpulseAtPoint {
-                body_id: read_body_id(r)?,
-                impulse: read_vec3(r)?,
-                point: read_pos3(r)?,
-            },
-            12 => RecordedCommand3d::ApplyTorque {
-                body_id: read_body_id(r)?,
-                torque: read_vec3(r)?,
-            },
-            13 => RecordedCommand3d::ApplyAngularImpulse {
-                body_id: read_body_id(r)?,
-                impulse: read_vec3(r)?,
-            },
-            14 => RecordedCommand3d::CreateJoint {
-                desc: read_joint_desc_3d(r)?,
-            },
-            15 => RecordedCommand3d::DestroyJoint {
-                joint_id: read_joint_id(r)?,
-            },
-            17 => RecordedCommand3d::SetJointBreakLimits {
-                joint_id: read_joint_id(r)?,
-                force: read_opt_f32(r)?,
-                torque: read_opt_f32(r)?,
-            },
-            16 => {
-                let (tag, payload) = read_custom(r)?;
-                RecordedCommand3d::Custom { tag, payload }
-            }
-            _ => return Err(PhysicsError::BinaryMalformed),
-        })
-    })
-}
-
-/// Encodes a slice of `f32` 3D replay commands into a canonical binary payload.
-///
-/// # Errors
-///
-/// Returns [`PhysicsError::CapacityExceeded`] if counts, payload size, or encoded length exceed
-/// per-frame limits, or [`PhysicsError::NonFinite`] / [`PhysicsError::InvalidParameter`] on
-/// invalid descriptors.
-pub fn encode_commands_3d(
-    commands: &[RecordedCommand3d],
-    out: &mut Vec<u8>,
-) -> Result<(), PhysicsError> {
-    encode_commands_3d_core(commands, out)
-}
-
-/// Validates and decodes a canonical binary `f32` 3D command payload.
-///
-/// # Errors
-///
-/// Returns [`PhysicsError::BinaryLimitExceeded`] if `bytes.len() > MAX_COMMAND_BYTES_PER_FRAME`,
-/// [`PhysicsError::BinarySchema`] on unsupported schema version,
-/// [`PhysicsError::CapacityExceeded`] on excessive counts, or [`PhysicsError::BinaryMalformed`] /
-/// [`PhysicsError::NonFinite`] on corrupt wire data.
-pub fn decode_commands_3d(bytes: &[u8]) -> Result<Vec<RecordedCommand3d>, PhysicsError> {
-    decode_commands_3d_core(bytes, MAX_COMMAND_BYTES_PER_FRAME)
-}
-
-/// Deterministically applies a slice of [`RecordedCommand3d`] to `world`.
-///
-/// # Errors
-///
-/// Returns the first world mutation error encountered and atomically rolls `world` back to its
-/// prior snapshot.
-pub fn apply_commands_3d(
-    world: &mut World3d,
-    commands: &[RecordedCommand3d],
-) -> Result<(), PhysicsError> {
-    apply_commands_3d_with_custom(world, commands, |_, _, _| Ok(()))
-}
-
-/// Deterministically applies [`RecordedCommand3d`] to `world`, forwarding
-/// [`RecordedCommand3d::Custom`] payloads to `custom_handler`.
-///
-/// Atomic: if any command or shape attachment fails, `world` is rolled back bit-for-bit
-/// to its snapshot prior to the batch.
-///
-/// # Errors
-///
-/// Returns the first error raised by any world mutation or `custom_handler`, leaving `world`
-/// restored to its pre-batch snapshot.
-pub fn apply_commands_3d_with_custom<F>(
-    world: &mut World3d,
-    commands: &[RecordedCommand3d],
-    custom_handler: F,
-) -> Result<(), PhysicsError>
-where
-    F: FnMut(&mut World3d, u32, &[u8]) -> Result<(), PhysicsError>,
-{
-    apply_commands_3d_core_with_custom(world, commands, custom_handler)
-}
-
-/// Encodes a slice of hybrid `f64` 3D replay commands into a canonical binary payload.
-///
-/// # Errors
-///
-/// Same as [`encode_commands_3d`].
-#[cfg(feature = "f64-world")]
-pub fn encode_commands_3d_f64(
-    commands: &[RecordedCommand3dF64],
-    out: &mut Vec<u8>,
-) -> Result<(), PhysicsError> {
-    encode_commands_3d_core(commands, out)
-}
-
-/// Validates and decodes a canonical binary `f64` 3D command payload.
-///
-/// # Errors
-///
-/// Same as [`decode_commands_3d`].
-#[cfg(feature = "f64-world")]
-pub fn decode_commands_3d_f64(bytes: &[u8]) -> Result<Vec<RecordedCommand3dF64>, PhysicsError> {
-    decode_commands_3d_core(bytes, MAX_COMMAND_BYTES_PER_FRAME)
-}
-
-/// Deterministically applies a slice of [`RecordedCommand3dF64`] to `world`.
-///
-/// # Errors
-///
-/// Same as [`apply_commands_3d`].
-#[cfg(feature = "f64-world")]
-pub fn apply_commands_3d_f64(
-    world: &mut World3dF64,
-    commands: &[RecordedCommand3dF64],
-) -> Result<(), PhysicsError> {
-    apply_commands_3d_f64_with_custom(world, commands, |_, _, _| Ok(()))
-}
-
-/// Deterministically applies [`RecordedCommand3dF64`] to `world`, forwarding
-/// [`RecordedCommand3d::Custom`] payloads to `custom_handler`.
-///
-/// # Errors
-///
-/// Same as [`apply_commands_3d_with_custom`].
-#[cfg(feature = "f64-world")]
-pub fn apply_commands_3d_f64_with_custom<F>(
-    world: &mut World3dF64,
-    commands: &[RecordedCommand3dF64],
-    custom_handler: F,
-) -> Result<(), PhysicsError>
-where
-    F: FnMut(&mut World3dF64, u32, &[u8]) -> Result<(), PhysicsError>,
-{
-    apply_commands_3d_core_with_custom(world, commands, custom_handler)
-}
-
-fn apply_commands_3d_core_with_custom<P: WorldPos3, F>(
-    world: &mut World3dCore<P>,
-    commands: &[RecordedCommand3d<P>],
-    custom_handler: F,
-) -> Result<(), PhysicsError>
-where
-    F: FnMut(&mut World3dCore<P>, u32, &[u8]) -> Result<(), PhysicsError>,
-{
-    if commands.is_empty() {
-        return Ok(());
-    }
-    world.try_sync_transaction(|world| run_commands_3d_core(world, commands, custom_handler))
-}
-
-// The caller owns the transaction for the whole batch, recording step or seek.
-pub(super) fn run_commands_3d_core<P: WorldPos3>(
-    world: &mut World3dCore<P>,
-    commands: &[RecordedCommand3d<P>],
-    mut custom_handler: impl FnMut(&mut World3dCore<P>, u32, &[u8]) -> Result<(), PhysicsError>,
-) -> Result<(), PhysicsError> {
-    for cmd in commands {
-        match cmd {
-            RecordedCommand3d::CreateBody { desc, shapes } => {
-                let id = world.create_body(*desc)?;
-                for shape in shapes {
-                    world.attach_shape(id, shape.clone())?;
-                }
-            }
-            RecordedCommand3d::AttachShape { body_id, shape } => {
-                world.attach_shape(*body_id, shape.clone())?;
-            }
-            RecordedCommand3d::DestroyBody { body_id } => {
-                world.destroy_body(*body_id)?;
-            }
-            RecordedCommand3d::SetTransform {
-                body_id,
-                position,
-                rotation,
-            } => {
-                world.set_body_transform(*body_id, *position, *rotation)?;
-            }
-            RecordedCommand3d::SetKinematicTarget {
-                body_id,
-                position,
-                rotation,
-            } => {
-                world.set_kinematic_target(*body_id, *position, *rotation)?;
-            }
-            RecordedCommand3d::SetVelocity {
-                body_id,
-                linear,
-                angular,
-            } => {
-                world.set_body_velocity(*body_id, *linear, *angular)?;
-            }
-            RecordedCommand3d::SetSleeping { body_id, sleeping } => {
-                world.set_body_sleeping(*body_id, *sleeping)?;
-            }
-            RecordedCommand3d::WakeBody { body_id } => {
-                world.wake_body(*body_id)?;
-            }
-            RecordedCommand3d::ApplyForce { body_id, force } => {
-                world.apply_force(*body_id, *force)?;
-            }
-            RecordedCommand3d::ApplyForceAtPoint {
-                body_id,
-                force,
-                point,
-            } => {
-                world.apply_force_at_point(*body_id, *force, *point)?;
-            }
-            RecordedCommand3d::ApplyImpulse { body_id, impulse } => {
-                world.apply_impulse(*body_id, *impulse)?;
-            }
-            RecordedCommand3d::ApplyImpulseAtPoint {
-                body_id,
-                impulse,
-                point,
-            } => {
-                world.apply_impulse_at_point(*body_id, *impulse, *point)?;
-            }
-            RecordedCommand3d::ApplyTorque { body_id, torque } => {
-                world.apply_torque(*body_id, *torque)?;
-            }
-            RecordedCommand3d::ApplyAngularImpulse { body_id, impulse } => {
-                world.apply_angular_impulse(*body_id, *impulse)?;
-            }
-            RecordedCommand3d::CreateJoint { desc } => {
-                let _ = world.create_joint(*desc)?;
-            }
-            RecordedCommand3d::DestroyJoint { joint_id } => {
-                world.destroy_joint(*joint_id)?;
-            }
-            RecordedCommand3d::SetJointBreakLimits {
-                joint_id,
-                force,
-                torque,
-            } => {
-                world.set_joint_break_thresholds(*joint_id, *force, *torque)?;
-            }
-            RecordedCommand3d::Custom { tag, payload } => {
-                custom_handler(world, *tag, payload)?;
-            }
-        }
-    }
-    Ok(())
 }

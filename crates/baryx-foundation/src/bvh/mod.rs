@@ -37,7 +37,9 @@ pub enum VisitControl {
 
 // A split can leave at most three siblings pending per level. SAH switches to
 // quarters after 12 levels and incremental insertion also caps descent.
+const MAX_BVH_DEPTH: usize = 32;
 const TRAVERSAL_STACK_CAP: usize = 128;
+const _: () = assert!(3 * MAX_BVH_DEPTH < TRAVERSAL_STACK_CAP);
 
 // Both builders fit inline. Preserve every pending sibling even for deeper
 // topologies, allocating spill storage only after exhausting the inline slots.
@@ -100,6 +102,11 @@ impl<T: Copy> TraversalStack<T> {
         }
         self.push(value);
     }
+}
+
+fn reserve<T>(v: &mut alloc::vec::Vec<T>, n: usize) -> Result<(), crate::PhysicsError> {
+    v.try_reserve(n.saturating_sub(v.len()))
+        .map_err(|_| crate::PhysicsError::CapacityExceeded)
 }
 
 // Round only after accumulating all axes. A single upward-rounded product

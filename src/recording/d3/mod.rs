@@ -20,7 +20,6 @@ use baryx_3d::{
 use baryx_3d::{DVec3, World3dF64};
 use baryx_core::scheduler::InlineScheduler;
 use baryx_foundation::math::{abs_f32, max_f32};
-use commands::{decode_commands_3d_core, encode_commands_3d_core, run_commands_3d_core};
 
 use wire::is_f64_pos3;
 
@@ -76,9 +75,9 @@ impl<P: WorldPos3> session::RecordableWorld for World3dCore<P> {
     world_io!(
         RecordedCommand3d<P>,
         CustomConstraintRegistry3d,
-        encode_commands_3d_core,
-        decode_commands_3d_core,
-        run_commands_3d_core,
+        RecordedCommand3d::<P>::encode,
+        RecordedCommand3d::<P>::decode,
+        RecordedCommand3d::<P>::run,
         |world: &Self| world.state_digest(baryx_core::rollback::DigestMode::ExactInternal),
         Self::encode_binary_state_with_registry,
         Self::decode_binary_state_with_registry_and_limits

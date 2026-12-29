@@ -1,8 +1,9 @@
 //! Incremental fat bounds with immutable Mode-A publication (ADR-0005).
 #![warn(missing_docs)]
+use super::reserve;
 use super::{
-    ALL_FILTERS_OPEN_BIT, Bvh4BuildScratch3d, Bvh4Leaf3d, Bvh4Node3d, Bvh4Tree3d, CHILD_INDEX_MASK,
-    CollisionFilter, DynamicProxyId, EMPTY_SLOT, IS_LEAF_BIT, Ray3d,
+    Bvh4BuildScratch3d, Bvh4Leaf3d, Bvh4Node3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter,
+    DynamicProxyId, EMPTY_SLOT, IS_LEAF_BIT, Ray3d,
 };
 use crate::{
     PhysicsError,
@@ -26,27 +27,6 @@ fn bounds(n: &Bvh4Node3d, s: usize) -> Aabb3 {
     )
 }
 impl Tree {
-    // The open tag describes the same union mask as the static SAH builder.
-    fn write_child(&mut self, parent: Parent, child: u32, area: Aabb3, filter: CollisionFilter) {
-        let (i, k) = (parent.node as usize, parent.slot as usize);
-        let n = &mut self.nodes[i];
-        n.child_id[k] = if child == EMPTY_SLOT {
-            EMPTY_SLOT
-        } else if filter.filters == u32::MAX {
-            child | ALL_FILTERS_OPEN_BIT
-        } else {
-            child & !ALL_FILTERS_OPEN_BIT
-        };
-        n.min_x[k] = area.min.x;
-        n.min_y[k] = area.min.y;
-        n.min_z[k] = area.min.z;
-        n.max_x[k] = area.max.x;
-        n.max_y[k] = area.max.y;
-        n.max_z[k] = area.max.z;
-        n.memberships[k] = filter.memberships;
-        self.node_filters[i][k] = filter.filters;
-    }
-
     #[cfg(test)]
     fn refit(&mut self, leaf: usize, updated: Aabb3, links: &Topology) {
         self.leaves[leaf].bounds = updated;
@@ -86,10 +66,6 @@ impl Tree {
     fn resize_nodes(&mut self, n: usize) {
         self.nodes.resize(n, Node::EMPTY);
         self.node_filters.resize(n, [0; 4]);
-    }
-    fn reserve_nodes(&mut self, n: usize) -> Result<(), PhysicsError> {
-        reserve(&mut self.nodes, n)?;
-        reserve(&mut self.node_filters, n)
     }
     fn swap_remove_node(&mut self, i: usize) {
         self.nodes.swap_remove(i);
@@ -233,7 +209,7 @@ mod tests {
                 check_filters(tree, i)
             };
             assert_eq!(
-                child & ALL_FILTERS_OPEN_BIT != 0,
+                child & super::super::ALL_FILTERS_OPEN_BIT != 0,
                 filter.filters == u32::MAX
             );
             assert_eq!(tree.node_filters[index][slot], filter.filters);

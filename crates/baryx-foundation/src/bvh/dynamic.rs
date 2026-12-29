@@ -7,9 +7,8 @@ const fn insertion_levels(leaves: usize) -> u8 {
 }
 
 // At most three pending siblings per level, plus the next node.
-const _: () = assert!(
-    3 * (insertion_levels((CHILD_INDEX_MASK / 2) as usize) as usize) < super::TRAVERSAL_STACK_CAP
-);
+const _: () =
+    assert!(insertion_levels((CHILD_INDEX_MASK / 2) as usize) as usize <= super::MAX_BVH_DEPTH);
 
 /// Persistent fat bounds and user metadata for an active proxy.
 #[derive(Clone, Copy, Debug)]
@@ -669,11 +668,6 @@ fn reserve_growth<T>(v: &mut Vec<T>, count: usize) {
         v.reserve_exact(count - v.len());
     }
 }
-fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), PhysicsError> {
-    v.try_reserve(n.saturating_sub(v.len()))
-        .map_err(|_| PhysicsError::CapacityExceeded)
-}
-
 // A reader can hold the idle buffer for many frames. Record each slot once, even
 // when a swap removal and a subsequent split reuse it in the same publication.
 #[derive(Clone, Debug, Default)]
@@ -777,6 +771,17 @@ impl Topology {
 }
 
 impl Tree {
+    #[inline(always)]
+    fn write_child(&mut self, parent: Parent, child: u32, area: Area, filter: CollisionFilter) {
+        self.write_slot(
+            parent.node as usize,
+            parent.slot as usize,
+            child,
+            area,
+            filter,
+        );
+    }
+
     fn aggregate(&self, i: usize) -> (Area, CollisionFilter) {
         let n = &self.nodes[i];
         let mut area = Area::EMPTY;

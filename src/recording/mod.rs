@@ -636,6 +636,9 @@ fn diff_archives_with_restore<D>(
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod archive;
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[macro_use]
+mod ops;
+#[cfg(any(feature = "2d", feature = "3d"))]
 mod session;
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub use archive::OwnedRecording;
