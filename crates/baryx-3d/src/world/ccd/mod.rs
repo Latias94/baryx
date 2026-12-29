@@ -129,7 +129,7 @@ pub(super) fn sampled_travel<P: WorldPos3>(
 ) -> f32 {
     let (_, start) = sweep_frame(body, d);
     let arm = body.rotation.rotate(d.local_transform.p - body.center);
-    swept_shape(&d.shape, start, arm, path).travel
+    sweep_path::<false>(&d.shape, start, arm, path.iter().copied()).travel
 }
 // Each solver increment takes the short rotation arc. The rotated shape at
 // both endpoints bounds the chord of every point. For a point at radius r,
@@ -138,6 +138,17 @@ fn swept_shape(shape: &Shape3d, start: Transform3, arm: Vec3, path: &[(Vec3, Qua
     swept_points(shape, start, arm, path.iter().copied())
 }
 fn swept_points(
+    shape: &Shape3d,
+    start: Transform3,
+    arm: Vec3,
+    path: impl Iterator<Item = Pose>,
+) -> SweptShape {
+    sweep_path::<true>(shape, start, arm, path)
+}
+
+// Eligibility needs only the arc length. Use the same radius and accumulation
+// as the full search without building each intermediate oriented bound.
+fn sweep_path<const BOUNDS: bool>(
     shape: &Shape3d,
     start: Transform3,
     arm: Vec3,
@@ -162,22 +173,27 @@ fn swept_points(
                     .max((base.max - pivot).abs())
                     .length()
             });
-            let arc = rotation * q.conjugate();
-            let sin2 = Vec3::new(arc.x, arc.y, arc.z).length_squared();
-            let offset = rotation.rotate(arm) - arm;
-            local = shape.compute_aabb(Transform3 {
-                p: start.p + offset,
-                q: rotation * start.q,
-            });
-            pad = r * (sin2 + 8. * f32::EPSILON);
+            if BOUNDS {
+                let arc = rotation * q.conjugate();
+                let sin2 = Vec3::new(arc.x, arc.y, arc.z).length_squared();
+                let offset = rotation.rotate(arm) - arm;
+                local = shape.compute_aabb(Transform3 {
+                    p: start.p + offset,
+                    q: rotation * start.q,
+                });
+                pad = r * (sin2 + 8. * f32::EPSILON);
+            }
             out.travel += r * turn(q, rotation).length();
         }
-        let endpoint = Aabb3::new(local.min + next, local.max + next);
-        let span = previous.union(endpoint);
-        let pad = Vec3::splat(pad);
-        out.bounds = out.bounds.union(Aabb3::new(span.min - pad, span.max + pad));
+        if BOUNDS {
+            let endpoint = Aabb3::new(local.min + next, local.max + next);
+            let span = previous.union(endpoint);
+            let pad = Vec3::splat(pad);
+            out.bounds = out.bounds.union(Aabb3::new(span.min - pad, span.max + pad));
+            previous = endpoint;
+        }
         out.travel += (next - p).length();
-        (p, q, previous) = (next, rotation, endpoint);
+        (p, q) = (next, rotation);
     }
     out
 }
