@@ -143,7 +143,7 @@ pub(super) fn prepare_impact_wave(
             }
         }
     };
-    for batch in scratch.batches_by_color.iter().flatten() {
+    for batch in &scratch.batches {
         let p = &batch.points[0];
         for i in 0..batch.lane_count as usize {
             arm(
@@ -182,7 +182,7 @@ pub(super) fn prepare_impact_wave(
     }
     let replay =
         |index| pair(index).is_some_and(|ids| ids.iter().all(|&i| roots.get(i) == Some(&true)));
-    for batch in scratch.batches_by_color.iter_mut().flatten() {
+    for batch in &mut scratch.batches {
         for i in 0..batch.lane_count as usize {
             let pt = &batch.points[0];
             batch.replay[i] = if replay(batch.contact_indices[i])

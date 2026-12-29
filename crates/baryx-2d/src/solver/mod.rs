@@ -5,9 +5,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use baryx_core::disjoint::{
-    DisjointColorSlice, DisjointVerifier, GRAPH_COLOR_COUNT, OVERFLOW_COLOR_INDEX,
-    STATIC_DUMMY_ENCODED, VerifiedColorTable, decode_state_index, is_dynamic_state,
-    run_verified_color_stage,
+    BatchStates, DisjointColorSlice, DisjointVerifier, GRAPH_COLOR_COUNT, OVERFLOW_COLOR_INDEX,
+    STATIC_DUMMY_ENCODED, SolverGang, VerifiedColorTable, decode_state_index, is_dynamic_state,
+    run_solver_gang,
 };
 use baryx_core::graph::{ColorStage, ConstraintGraph};
 use baryx_core::scheduler::TaskScheduler;
@@ -55,23 +55,9 @@ const WIDE: usize = 8;
 // Each serial spill occupies a separate physical stage.
 const STAGES: usize = GRAPH_COLOR_COUNT + 1;
 
-// The configured cutoff decides whether to dispatch a color. Above it,
-// avoid waking a full gang for a handful of 32-constraint claims. Keep
-// at least two participants and scale the budget in logical constraints.
-struct ColorScheduler<'a>(&'a dyn TaskScheduler, usize);
-impl TaskScheduler for ColorScheduler<'_> {
-    fn worker_count(&self) -> usize {
-        self.0.worker_count().min(self.1.div_ceil(128).max(2))
-    }
-    fn scope_workers(
-        &self,
-        kind: baryx_core::scheduler::TaskKind,
-        count: usize,
-        f: &(dyn Fn(usize) + Send + Sync),
-    ) {
-        self.0.scope_workers(kind, count, f);
-    }
-}
+// Counts are logical constraints, independent of ISA and pool width.
+const COLOR_INLINE: usize = 32;
+const CONTACT_GRAIN: usize = 32;
 
 /// 8-wide SoA contact point arrays inside [`SimdContactBatch2d`].
 #[derive(Copy, Clone, Debug)]
@@ -262,6 +248,25 @@ pub(crate) const MAX_ANGULAR_ROTATION_PER_STEP_2D: f32 = core::f32::consts::FRAC
 /// Maximum per-step angular rotation for fast-rotating bullet 2D bodies (`IS_BULLET`).
 pub(crate) const MAX_BULLET_ROTATION_PER_STEP_2D: f32 = core::f32::consts::TAU;
 
+#[derive(Clone, Debug)]
+struct ContactPlan {
+    spans: [core::ops::Range<usize>; STAGES],
+    proof_start: [usize; STAGES],
+    static_a: [bool; STAGES],
+    // Contact ordinal to packed lane, with holes for sensors and inert pairs.
+    reverse: Vec<usize>,
+}
+impl Default for ContactPlan {
+    fn default() -> Self {
+        Self {
+            spans: core::array::from_fn(|_| 0..0),
+            proof_start: [0; STAGES],
+            static_a: [false; STAGES],
+            reverse: Vec::new(),
+        }
+    }
+}
+
 /// Single-fixture output of dense motion integration. Compound fixtures and
 /// membership changes go through the regular lifecycle publication path.
 #[derive(Clone, Copy, Debug, Default)]
@@ -289,7 +294,8 @@ pub(crate) struct ScratchSolver2d {
     pub body_to_encoded: Vec<u32>,
     pub need_sweep: bool,
     pub reuse_joint_graph: bool,
-    pub batches_by_color: Box<[Vec<SimdContactBatch2d>]>,
+    pub batches: Vec<SimdContactBatch2d>,
+    plan: ContactPlan,
     pins: joints::PinStorage,
     joint_colors: Box<[JointColor]>,
     overflow_joints: Vec<PreparedJoint2d>,
@@ -305,8 +311,6 @@ impl ScratchSolver2d {
 
 impl Default for ScratchSolver2d {
     fn default() -> Self {
-        let mut batches_by_color = Vec::with_capacity(STAGES);
-        batches_by_color.resize_with(STAGES, Vec::new);
         let mut joint_colors = Vec::with_capacity(OVERFLOW_COLOR_INDEX);
         joint_colors.resize_with(OVERFLOW_COLOR_INDEX, JointColor::default);
         Self {
@@ -322,12 +326,67 @@ impl Default for ScratchSolver2d {
             body_to_encoded: Vec::new(),
             need_sweep: false,
             reuse_joint_graph: false,
-            batches_by_color: batches_by_color.into_boxed_slice(),
+            batches: Vec::new(),
+            plan: ContactPlan::default(),
             pins: Default::default(),
             joint_colors: joint_colors.into_boxed_slice(),
             overflow_joints: Vec::new(),
             verifier: DisjointVerifier::default(),
         }
+    }
+}
+
+type StateIo<'a> = BatchStates<'a, BodyState2d, WIDE>;
+
+// A static dummy is the identity pose with zero velocity. Kinematic A
+// endpoints have distinct read-only indices and must still be gathered.
+#[inline(always)]
+fn visit_wide<B>(
+    slice: &mut DisjointColorSlice<'_, BodyState2d, B, WIDE>,
+    static_a: bool,
+    mut kernel: impl FnMut(&mut B, Option<StateIo<'_>>, StateIo<'_>),
+) {
+    if static_a {
+        slice.for_each_batch_b_only_io(|batch, b| kernel(batch, None, b));
+    } else {
+        slice.for_each_batch_io(|batch, a, b| kernel(batch, Some(a), b));
+    }
+}
+#[inline(always)]
+fn gather(states: Option<&StateIo<'_>>, position: bool, rotation: bool) -> UnpackedStates8 {
+    let mut out = UnpackedStates8 {
+        vx: [0.; WIDE],
+        vy: [0.; WIDE],
+        w: [0.; WIDE],
+        dpx: [0.; WIDE],
+        dpy: [0.; WIDE],
+        drc: [1.; WIDE],
+        drs: [0.; WIDE],
+    };
+    if let Some(states) = states {
+        states.visit(|i, st| {
+            out.vx[i] = st.lin_vel.x;
+            out.vy[i] = st.lin_vel.y;
+            out.w[i] = st.ang_vel;
+            if position {
+                out.dpx[i] = st.delta_pos.x;
+                out.dpy[i] = st.delta_pos.y;
+            }
+            if rotation {
+                out.drc[i] = st.delta_rot.cos;
+                out.drs[i] = st.delta_rot.sin;
+            }
+        });
+    }
+    out
+}
+#[inline(always)]
+fn scatter(states: Option<StateIo<'_>>, x: &[f32; WIDE], y: &[f32; WIDE], w: &[f32; WIDE]) {
+    if let Some(mut states) = states {
+        states.scatter_all_with(|i, st| {
+            st.lin_vel = Vec2::new(x[i], y[i]);
+            st.ang_vel = w[i];
+        });
     }
 }
 

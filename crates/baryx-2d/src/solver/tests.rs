@@ -1,6 +1,7 @@
 use super::contact::{solve_block_lcp_2x2_scalar, solve_block_lcp_2x2_simd};
 use super::restitution::{Restitution2dKernel, RestitutionPass};
 use super::*;
+use baryx_core::disjoint::run_verified_color_stage;
 use baryx_foundation::simd::SimdMode;
 
 #[test]

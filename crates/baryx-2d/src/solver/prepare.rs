@@ -25,7 +25,6 @@ pub(crate) struct PreparedStep2d {
     pub substeps: u32,
     pub warm_scale: f32,
     pub bounce: bool,
-    pub proof_start: [usize; STAGES],
     pub post_warm_digest: [u8; 32],
 }
 
@@ -42,7 +41,6 @@ impl Default for PreparedStep2d {
             substeps: 0,
             warm_scale: 1.0,
             bounce: false,
-            proof_start: [0; STAGES],
             post_warm_digest: [0u8; 32],
         }
     }
@@ -94,45 +92,93 @@ pub(crate) fn prepare_2d_step(
         1.0
     };
 
-    let mut bounce = false;
-    let mut proof_start = [0; STAGES];
-    let ranges = &mut pairs_by_color.ranges;
-    ranges.clear();
-    pairs_by_color.contacts.rebuild(|pairs| {
-        pairs.clear();
-        for (c, (stage, bucket)) in graph.ordered_color_stages().enumerate() {
-            // Spill rows can alias one another. Verify and execute one live lane at a time.
-            let width = match stage {
-                ColorStage::DynamicOverflow | ColorStage::StaticOverflow => 1,
-                _ => WIDE,
-            };
-            let c_indices = &bucket.contacts;
-            proof_start[c] = ranges.len();
-            let first = pairs.len();
-            let batches = &mut scratch.batches_by_color[c];
-            batches.resize_with(c_indices.len().div_ceil(width), SimdContactBatch2d::default);
-            for (b, batch) in batches.iter_mut().enumerate() {
-                let mut pair = ([STATIC_DUMMY_ENCODED; WIDE], [STATIC_DUMMY_ENCODED; WIDE]);
-                let start = b * width;
-                let count = (c_indices.len() - start).min(width);
-                // Only shrinking tails expose previously live lanes as padding.
-                if count < batch.lane_count as usize {
-                    *batch = SimdContactBatch2d::default();
+    // Packing and disjoint verification depend only on the ordered endpoints.
+    // Mass, anchors, material and warm starts are refreshed every tick.
+    let plan = &mut scratch.plan;
+    if !scratch.reuse_joint_graph
+        || !pairs_by_color
+            .contacts
+            .is_valid_for(scratch.awake_states.len(), scratch.readonly_states.len())
+    {
+        plan.reverse.clear();
+        plan.reverse.resize(contacts.len(), usize::MAX);
+        let ranges = &mut pairs_by_color.ranges;
+        ranges.clear();
+        let batches = &mut scratch.batches;
+        pairs_by_color.contacts.rebuild(|pairs| {
+            pairs.clear();
+            for (c, (stage, bucket)) in graph.ordered_color_stages().enumerate() {
+                let spill = matches!(
+                    stage,
+                    ColorStage::DynamicOverflow | ColorStage::StaticOverflow
+                );
+                let width = if spill { 1 } else { WIDE };
+                let first = pairs.len();
+                plan.proof_start[c] = ranges.len();
+                plan.static_a[c] = true;
+                for group in bucket.contacts.chunks(width) {
+                    let index = pairs.len();
+                    if index == batches.len() {
+                        batches.push(SimdContactBatch2d::default());
+                    }
+                    let batch = &mut batches[index];
+                    if group.len() < batch.lane_count as usize {
+                        *batch = SimdContactBatch2d::default();
+                    }
+                    batch.lane_count = group.len() as u8;
+                    let mut pair = ([STATIC_DUMMY_ENCODED; WIDE], [STATIC_DUMMY_ENCODED; WIDE]);
+                    for (lane, &ci) in group.iter().enumerate() {
+                        let contact = &contacts[ci as usize];
+                        pair.0[lane] = scratch.body_to_encoded[contact.body_a.index as usize];
+                        pair.1[lane] = scratch.body_to_encoded[contact.body_b.index as usize];
+                        plan.static_a[c] &= pair.0[lane] == STATIC_DUMMY_ENCODED;
+                        batch.contact_indices[lane] = ci;
+                        plan.reverse[ci as usize] = index * WIDE + lane;
+                    }
+                    pairs.push(pair);
+                    if spill {
+                        ranges.push((index, index + 1, true));
+                    }
                 }
+                plan.spans[c] = first..pairs.len();
+                if !spill && first < pairs.len() {
+                    ranges.push((first, pairs.len(), true));
+                }
+            }
+            batches.truncate(pairs.len());
+            Ok(())
+        })?;
+        pairs_by_color.contacts.verify_stages(
+            scratch.awake_states.len(),
+            scratch.readonly_states.len(),
+            ranges,
+            &mut scratch.verifier,
+        )?;
+    }
+    use core::sync::atomic::{AtomicBool, Ordering};
+    let bounce = AtomicBool::new(false);
+    let indices = pairs_by_color.contacts.indices();
+    let grain = if contacts.len() < config.min_parallel_color_constraints.max(256) {
+        scratch.batches.len().max(1)
+    } else {
+        8
+    };
+    baryx_core::disjoint::for_each_dense_chunk(
+        &mut scratch.batches,
+        grain,
+        baryx_core::scheduler::TaskKind::SolverGang,
+        scheduler,
+        |base, batches| {
+            let mut local_bounce = false;
+            for (batch, pair) in batches.iter_mut().zip(&indices[base..]) {
                 batch.needs_rolling = false;
-                batch.lane_count = count as u8;
-                for lane in 0..count {
-                    let ci = c_indices[start + lane];
-                    let contact = &contacts[ci as usize];
+                for lane in 0..batch.lane_count as usize {
+                    let contact = &contacts[batch.contact_indices[lane] as usize];
                     let warm_scale = impulse_scale(h, contact.last_h, warm_scale);
                     let ba_idx = contact.body_a.index as usize;
                     let bb_idx = contact.body_b.index as usize;
-                    let enc_a = scratch.body_to_encoded[ba_idx];
-                    let enc_b = scratch.body_to_encoded[bb_idx];
-                    pair.0[lane] = enc_a;
-                    pair.1[lane] = enc_b;
-                    batch.contact_indices[lane] = ci;
-
+                    let enc_a = pair.0[lane];
+                    let enc_b = pair.1[lane];
                     let ba = &bodies[ba_idx];
                     let bb = &bodies[bb_idx];
                     let mut soft = if !is_dynamic_state(enc_a) || !is_dynamic_state(enc_b) {
@@ -153,7 +199,7 @@ pub(crate) fn prepare_2d_step(
                     batch.inv_i_b[lane] = bb.inv_inertia;
                     batch.friction[lane] = contact.friction;
                     batch.restitution[lane] = contact.restitution;
-                    bounce |= contact.restitution > 0.;
+                    local_bounce |= contact.restitution > 0.;
                     batch.rolling_resistance[lane] = contact.rolling_resistance;
                     let old_roll = warm_scale * contact.manifold.rolling_impulse;
                     batch.rolling_impulse[lane] = old_roll;
@@ -263,24 +309,13 @@ pub(crate) fn prepare_2d_step(
                     batch.mass_scale[lane] = soft.mass_scale;
                     batch.impulse_scale[lane] = soft.impulse_scale;
                 }
-                pairs.push(pair);
-                if width == 1 {
-                    ranges.push((pairs.len() - 1, pairs.len(), true));
-                }
             }
-            if width == WIDE && !batches.is_empty() {
-                ranges.push((first, pairs.len(), true));
+            if local_bounce {
+                bounce.store(true, Ordering::Relaxed);
             }
-        }
-        Ok(())
-    })?;
-    pairs_by_color.contacts.verify_stages(
-        scratch.awake_states.len(),
-        scratch.readonly_states.len(),
-        ranges,
-        &mut scratch.verifier,
+        },
     )?;
-
+    let bounce = bounce.into_inner();
     let stage = JointStage {
         scheduler,
         cutoff: config.min_parallel_color_constraints,
@@ -308,7 +343,6 @@ pub(crate) fn prepare_2d_step(
         substeps,
         warm_scale,
         bounce,
-        proof_start,
         post_warm_digest: [0u8; 32],
     })
 }

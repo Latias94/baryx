@@ -58,16 +58,7 @@ fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
     let other = w.attach_shape(b, rect(0.5)).unwrap();
     w.step_with_scheduler(dt, &InlineScheduler).unwrap();
     assert_eq!(w.contacts[0].manifold.point_count, 2);
-    assert_eq!(
-        w.solver_scratch
-            .batches_by_color
-            .iter()
-            .flatten()
-            .next()
-            .unwrap()
-            .lane_count,
-        2
-    );
+    assert_eq!(w.solver_scratch.batches.first().unwrap().lane_count, 2);
     // Force the full rolling kernel through a second independent lane.
     let mut mixed = w.clone();
     mixed.shapes[other.index as usize].rolling_resistance = 0.3;

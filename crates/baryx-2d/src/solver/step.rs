@@ -14,11 +14,12 @@ enum ContactPass {
 struct ContactStages<'a> {
     config: &'a SolverConfig,
     pairs: &'a ColorPairs,
-    scheduler: &'a dyn TaskScheduler,
 }
 impl ContactStages<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
+        gang: &mut SolverGang<'_>,
         prep: &PreparedStep2d,
         scratch: &mut ScratchSolver2d,
         index: usize,
@@ -29,7 +30,8 @@ impl ContactStages<'_> {
         if count == 0 {
             return Ok(());
         }
-        let batches = &mut scratch.batches_by_color[index];
+        let batches = &mut scratch.batches[scratch.plan.spans[index].clone()];
+        let static_a = scratch.plan.static_a[index];
         let serial = matches!(
             stage,
             ColorStage::DynamicOverflow | ColorStage::StaticOverflow
@@ -40,24 +42,25 @@ impl ContactStages<'_> {
             let proof = self
                 .pairs
                 .contacts
-                .stage_proof(prep.proof_start[index] + offset)
+                .stage_proof(scratch.plan.proof_start[index] + offset)
                 .ok_or(PhysicsError::InvalidHandle)?;
-            run_verified_color_stage(
+            gang.for_each_color(
                 &mut scratch.awake_states,
                 &scratch.readonly_states,
                 &proof,
                 rows,
                 total,
-                &ColorScheduler(self.scheduler, total),
-                self.config.min_parallel_color_constraints,
+                self.config.min_parallel_color_constraints.max(COLOR_INLINE),
+                CONTACT_GRAIN,
                 |slice| match pass {
                     ContactPass::Solve(Pass::Warm) => {
-                        dispatch_simd(prep.simd_level, WarmStart2dKernel { slice })
+                        dispatch_simd(prep.simd_level, WarmStart2dKernel { slice, static_a })
                     }
                     ContactPass::Solve(Pass::Push) => dispatch_simd(
                         prep.simd_level,
                         PushContacts2dKernel {
                             slice,
+                            static_a,
                             inv_h: prep.inv_h,
                             max_push_speed: self.config.max_contact_push_speed,
                         },
@@ -66,6 +69,7 @@ impl ContactStages<'_> {
                         prep.simd_level,
                         SolveContacts2dKernel {
                             slice,
+                            static_a,
                             inv_h: prep.inv_h,
                         },
                     ),
@@ -106,7 +110,6 @@ pub(crate) fn solve_2d_substep_range(
     let contacts = ContactStages {
         config,
         pairs: pairs_by_color,
-        scheduler,
     };
     let h = prep.h;
     let gravity = prep.gravity;
@@ -114,180 +117,170 @@ pub(crate) fn solve_2d_substep_range(
     let substeps = prep.substeps;
 
     use crate::world::custom::CustomStage;
-    use baryx_core::{
-        disjoint::{for_each_dense_chunk, for_each_dense_pair},
-        scheduler::TaskKind,
-    };
-
-    for substep in range {
-        if !config.enable_warm_starting {
-            for color_batches in &mut scratch.batches_by_color {
-                for batch in color_batches {
+    run_solver_gang(scheduler, |gang| {
+        for substep in range {
+            if !config.enable_warm_starting {
+                for batch in &mut scratch.batches {
                     batch.rolling_impulse = [0.0; WIDE];
                     for pt in &mut batch.points {
                         pt.normal_impulse = [0.0; WIDE];
                         pt.tangent_impulse = [0.0; WIDE];
                     }
                 }
+                scratch.pins.clear_impulses();
+                for color in &mut scratch.joint_colors {
+                    color.clear_impulses();
+                }
+                for pj in &mut scratch.overflow_joints {
+                    pj.clear_substep_impulses();
+                }
             }
-            scratch.pins.clear_impulses();
-            for color in &mut scratch.joint_colors {
-                color.clear_impulses();
-            }
-            for pj in &mut scratch.overflow_joints {
-                pj.clear_substep_impulses();
-            }
-        }
 
-        // 2a. Integrate velocities (gravity + forces + Padé damping + 1e-20 subnormal flush).
-        let count = scratch.awake_states.len();
-        let grain = if count < config.min_parallel_color_constraints.max(2048) {
-            count.max(1)
-        } else {
-            256
-        };
-        for_each_dense_chunk(
-            &mut scratch.awake_states,
-            grain,
-            TaskKind::SolverGang,
-            scheduler,
-            |base, states| {
+            // 2a. Integrate velocities (gravity + forces + Padé damping + 1e-20 subnormal flush).
+            let count = scratch.awake_states.len();
+            let grain = if count < config.min_parallel_color_constraints.max(384) {
+                count.max(1)
+            } else {
+                if count >= 2048 { 256 } else { 64 }
+            };
+            gang.for_each_dense(&mut scratch.awake_states, grain, |base, states| {
                 for (st, &id) in states.iter_mut().zip(&scratch.dynamic_awake_bodies[base..]) {
                     integrate_velocity_2d(st, &bodies[id as usize], gravity, h);
                 }
-            },
-        )?;
+            })?;
 
-        // Custom rows close each partition, even on a cold start (prepare only).
-        let mut run_pass = |scratch: &mut ScratchSolver2d,
-                            prep: &PreparedStep2d,
-                            pass: Pass|
-         -> Result<(), PhysicsError> {
-            for (i, (color, bucket)) in graph.ordered_color_stages().enumerate() {
-                let ground = color == ColorStage::StaticOverflow;
-                let spill = ground || color == ColorStage::DynamicOverflow;
-                if config.enable_warm_starting || !matches!(pass, Pass::Warm) {
-                    if !bucket.joints.is_empty() {
-                        match color {
-                            ColorStage::Dynamic(c) | ColorStage::Static(c) => {
-                                stage.run(scratch, c, &pairs_by_color.joints, pass)?
+            // Custom rows close each partition, even on a cold start (prepare only).
+            let mut run_pass = |gang: &mut SolverGang<'_>,
+                                scratch: &mut ScratchSolver2d,
+                                prep: &PreparedStep2d,
+                                pass: Pass|
+             -> Result<(), PhysicsError> {
+                for (i, (color, bucket)) in graph.ordered_color_stages().enumerate() {
+                    let ground = color == ColorStage::StaticOverflow;
+                    let spill = ground || color == ColorStage::DynamicOverflow;
+                    if config.enable_warm_starting || !matches!(pass, Pass::Warm) {
+                        if !bucket.joints.is_empty() {
+                            match color {
+                                ColorStage::Dynamic(c) | ColorStage::Static(c) => {
+                                    stage.run(gang, scratch, c, &pairs_by_color.joints, pass)?
+                                }
+                                _ => stage.overflow(scratch, pass, ground, bucket.joints.len()),
                             }
-                            _ => stage.overflow(scratch, pass, ground, bucket.joints.len()),
                         }
+                        contacts.run(
+                            gang,
+                            prep,
+                            scratch,
+                            i,
+                            color,
+                            bucket.contacts.len(),
+                            ContactPass::Solve(pass),
+                        )?;
                     }
-                    contacts.run(
-                        prep,
-                        scratch,
-                        i,
-                        color,
-                        bucket.contacts.len(),
-                        ContactPass::Solve(pass),
-                    )?;
+                    if spill && !custom.is_empty() {
+                        let phase = match pass {
+                            Pass::Warm => CustomStage::Warm,
+                            Pass::Push => CustomStage::Push,
+                            Pass::Relax => CustomStage::Relax,
+                        };
+                        custom.run(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            step_index,
+                            substep,
+                            phase,
+                            config.enable_warm_starting,
+                            ground,
+                        )?;
+                    }
                 }
-                if spill && !custom.is_empty() {
-                    let phase = match pass {
-                        Pass::Warm => CustomStage::Warm,
-                        Pass::Push => CustomStage::Push,
-                        Pass::Relax => CustomStage::Relax,
-                    };
-                    custom.run(
-                        &mut scratch.awake_states,
-                        &scratch.readonly_states,
-                        step_index,
-                        substep,
-                        phase,
-                        config.enable_warm_starting,
-                        ground,
-                    )?;
+                Ok(())
+            };
+            run_pass(gang, scratch, prep, Pass::Warm)?;
+            if config.enable_determinism_log && substep == 0 {
+                let mut h_warm = CanonicalHasher::new("baryx.stage2d.v1");
+                h_warm.push_u64(step_index);
+                for st in &scratch.awake_states {
+                    let _ = h_warm.push_vec2(st.lin_vel);
+                    let _ = h_warm.push_f32(st.ang_vel);
                 }
+                prep.post_warm_digest = h_warm.finalize();
             }
-            Ok(())
-        };
-        run_pass(scratch, prep, Pass::Warm)?;
-        if config.enable_determinism_log && substep == 0 {
-            let mut h_warm = CanonicalHasher::new("baryx.stage2d.v1");
-            h_warm.push_u64(step_index);
-            for st in &scratch.awake_states {
-                let _ = h_warm.push_vec2(st.lin_vel);
-                let _ = h_warm.push_f32(st.ang_vel);
+
+            for _ in 0..=config.extra_solver_iterations {
+                run_pass(gang, scratch, prep, Pass::Push)?;
             }
-            prep.post_warm_digest = h_warm.finalize();
-        }
 
-        for _ in 0..=config.extra_solver_iterations {
-            run_pass(scratch, prep, Pass::Push)?;
-        }
+            // 2d. Integrate positions.
 
-        // 2d. Integrate positions.
-        let fast_rot = &scratch.awake_allow_fast_rot;
-        let max_ang_bullet = prep.max_ang_speed_bullet;
-        let max_ang_normal = prep.max_ang_speed_normal;
-        for_each_dense_pair(
-            &mut scratch.awake_states,
-            &mut scratch.awake_travel,
-            grain,
-            TaskKind::SolverGang,
-            scheduler,
-            |base, states, travel| {
-                for (offset, ((st, path), &allow_fast)) in states
-                    .iter_mut()
-                    .zip(travel)
-                    .zip(&fast_rot[base..])
-                    .enumerate()
-                {
-                    let max_ang = if allow_fast {
-                        max_ang_bullet
-                    } else {
-                        max_ang_normal
-                    };
-                    let b = &bodies[scratch.dynamic_awake_bodies[base + offset] as usize];
-                    apply_limits(st, b);
-                    integrate_dynamic_position_2d(st, path, h, max_ang);
+            let max_ang_bullet = prep.max_ang_speed_bullet;
+            let max_ang_normal = prep.max_ang_speed_normal;
+            gang.for_each_dense_triple(
+                &mut scratch.awake_states,
+                &mut scratch.awake_travel,
+                &mut scratch.awake_allow_fast_rot,
+                grain,
+                |base, states, travel, fast_rot| {
+                    for (offset, ((st, path), &allow_fast)) in states
+                        .iter_mut()
+                        .zip(travel)
+                        .zip(fast_rot.iter())
+                        .enumerate()
+                    {
+                        let max_ang = if allow_fast {
+                            max_ang_bullet
+                        } else {
+                            max_ang_normal
+                        };
+                        let b = &bodies[scratch.dynamic_awake_bodies[base + offset] as usize];
+                        apply_limits(st, b);
+                        integrate_dynamic_position_2d(st, path, h, max_ang);
+                    }
+                },
+            )?;
+            let mut start = 1;
+            for &(index, angle) in &scratch.target_angles {
+                for i in start..index {
+                    integrate_sweep_2d(
+                        &mut scratch.readonly_states[i],
+                        &mut scratch.readonly_travel[i],
+                        h,
+                    );
                 }
-            },
-        )?;
-        let mut start = 1;
-        for &(index, angle) in &scratch.target_angles {
-            for i in start..index {
+                let st = &mut scratch.readonly_states[index];
+                st.delta_pos += st.lin_vel * h;
+                st.signed_angle = angle * ((substep + 1) as f32 / substeps as f32);
+                scratch.readonly_travel[index] = abs_f32(st.signed_angle);
+                st.delta_rot = Rot2::from_radians(st.signed_angle);
+                start = index + 1;
+            }
+            for i in start..scratch.readonly_states.len() {
                 integrate_sweep_2d(
                     &mut scratch.readonly_states[i],
                     &mut scratch.readonly_travel[i],
                     h,
                 );
             }
-            let st = &mut scratch.readonly_states[index];
-            st.delta_pos += st.lin_vel * h;
-            st.signed_angle = angle * ((substep + 1) as f32 / substeps as f32);
-            scratch.readonly_travel[index] = abs_f32(st.signed_angle);
-            st.delta_rot = Rot2::from_radians(st.signed_angle);
-            start = index + 1;
-        }
-        for i in start..scratch.readonly_states.len() {
-            integrate_sweep_2d(
-                &mut scratch.readonly_states[i],
-                &mut scratch.readonly_travel[i],
-                h,
-            );
-        }
 
-        for _ in 0..=config.extra_solver_iterations {
-            run_pass(scratch, prep, Pass::Relax)?;
-        }
-        if config.enable_restitution_propagation {
-            // Sample the converged impulse once per substep. Warm starts and
-            // intermediate iterations must not count as separate compressions.
-            for batch in scratch.batches_by_color.iter_mut().flatten() {
-                for p in &mut batch.points {
-                    for i in 0..batch.lane_count as usize {
-                        if p.separation[i] <= CONTACT_EPS {
-                            p.compression[i] += p.normal_impulse[i];
+            for _ in 0..=config.extra_solver_iterations {
+                run_pass(gang, scratch, prep, Pass::Relax)?;
+            }
+            if config.enable_restitution_propagation {
+                // Sample the converged impulse once per substep. Warm starts and
+                // intermediate iterations must not count as separate compressions.
+                for batch in &mut scratch.batches {
+                    for p in &mut batch.points {
+                        for i in 0..batch.lane_count as usize {
+                            if p.separation[i] <= CONTACT_EPS {
+                                p.compression[i] += p.normal_impulse[i];
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Finalizes post-substep restitution, custom impulse storage,
@@ -342,39 +335,54 @@ pub(crate) fn finish_2d_step(
         let stages = ContactStages {
             config,
             pairs: pairs_by_color,
-            scheduler,
         };
         let passes = if propagate {
             config.restitution_iterations.max(1)
         } else {
             1
         };
-        for pass in 0..(passes + u32::from(wave)) {
-            let pass = RestitutionPass {
-                threshold: config.restitution_threshold,
-                propagate,
-                unwind: wave && pass == 0,
-                inv_h: prep.inv_h,
-            };
-            for (i, (color, bucket)) in graph.ordered_color_stages().enumerate() {
-                stages.run(
-                    prep,
-                    scratch,
-                    i,
-                    color,
-                    bucket.contacts.len(),
-                    ContactPass::Restitution(pass),
-                )?;
+        run_solver_gang(scheduler, |gang| {
+            for pass in 0..(passes + u32::from(wave)) {
+                let pass = RestitutionPass {
+                    threshold: config.restitution_threshold,
+                    propagate,
+                    unwind: wave && pass == 0,
+                    inv_h: prep.inv_h,
+                };
+                for (i, (color, bucket)) in graph.ordered_color_stages().enumerate() {
+                    stages.run(
+                        gang,
+                        prep,
+                        scratch,
+                        i,
+                        color,
+                        bucket.contacts.len(),
+                        ContactPass::Restitution(pass),
+                    )?;
+                }
             }
-        }
+            Ok(())
+        })?;
     }
 
     // 3. Store converged warm-start impulses back with software subnormal flush & `+0.0` canon.
-    for color_batches in &scratch.batches_by_color {
-        for batch in color_batches {
-            for lane in 0..(batch.lane_count as usize) {
-                let ci = batch.contact_indices[lane] as usize;
-                let contact = &mut contacts[ci];
+    let grain = if contacts.len() < config.min_parallel_color_constraints.max(384) {
+        contacts.len().max(1)
+    } else {
+        128
+    };
+    baryx_core::disjoint::for_each_dense_chunk(
+        contacts,
+        grain,
+        baryx_core::scheduler::TaskKind::SolverGang,
+        scheduler,
+        |base, records| {
+            for (contact, &address) in records.iter_mut().zip(&scratch.plan.reverse[base..]) {
+                if address == usize::MAX {
+                    continue;
+                }
+                let batch = &scratch.batches[address / WIDE];
+                let lane = address % WIDE;
                 contact.last_h = prep.h;
                 contact.manifold.rolling_impulse = flush_subnormal_f32(batch.rolling_impulse[lane]);
                 let mut total_n = 0.0f32;
@@ -390,20 +398,19 @@ pub(crate) fn finish_2d_step(
                 contact.total_normal_impulse = flush_subnormal_f32(total_n);
                 contact.max_approach_speed = flush_subnormal_f32(max_app);
             }
-        }
-    }
-    for (_, bucket) in graph.ordered_color_stages() {
-        for &ji in &bucket.joints {
-            joints[ji as usize].last_h = prep.h;
-        }
-    }
-    scratch
-        .pins
-        .store(joints, scheduler, config.min_parallel_color_constraints)?;
+        },
+    )?;
+    scratch.pins.store(
+        joints,
+        scheduler,
+        config.min_parallel_color_constraints,
+        prep.h,
+    )?;
     for color in &scratch.joint_colors {
-        color.store(joints);
+        color.store(joints, prep.h);
     }
     for pj in &scratch.overflow_joints {
+        joints[pj.joint_index as usize].last_h = prep.h;
         pj.store_into(&mut joints[pj.joint_index as usize]);
     }
     Ok(prep.post_warm_digest)

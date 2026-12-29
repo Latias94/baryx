@@ -4,6 +4,7 @@ use super::*;
 
 /// Apply the previous substep's normal, tangent and rolling impulses together.
 pub(super) struct WarmStart2dKernel<'a> {
+    pub(super) static_a: bool,
     pub(super) slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
 }
 
@@ -12,7 +13,9 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
 
     #[inline(always)]
     fn call<S: Simd>(mut self, s: S) {
-        self.slice.for_each_batch(
+        visit_wide(
+            &mut self.slice,
+            self.static_a,
             #[inline(always)]
             |batch, sa, sb| {
                 let UnpackedStates8 {
@@ -20,13 +23,13 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
                     vy: mut vay,
                     w: mut wa,
                     ..
-                } = unpack_states_8(sa);
+                } = gather(sa.as_ref(), false, false);
                 let UnpackedStates8 {
                     vx: mut vbx,
                     vy: mut vby,
                     w: mut wb,
                     ..
-                } = unpack_states_8(sb);
+                } = gather(Some(&sb), false, false);
 
                 let mut off = 0usize;
                 while off < WIDE {
@@ -86,8 +89,8 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
                     s.store_f32s(w_b, &mut wb[off..]);
                     off += S::LANES;
                 }
-                pack_velocities_8(sa, &vax, &vay, &wa);
-                pack_velocities_8(sb, &vbx, &vby, &wb);
+                scatter(sa, &vax, &vay, &wa);
+                scatter(Some(sb), &vbx, &vby, &wb);
             },
         );
     }
@@ -190,6 +193,7 @@ pub(super) fn solve_block_lcp_2x2_scalar(
 }
 
 pub(super) struct PushContacts2dKernel<'a> {
+    pub(super) static_a: bool,
     pub(super) slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
     pub(super) inv_h: f32,
     pub(super) max_push_speed: f32,
@@ -205,7 +209,9 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
         let zero = s.splat_f32(0.0);
         let one = s.splat_f32(1.0);
 
-        self.slice.for_each_batch(
+        visit_wide(
+            &mut self.slice,
+            self.static_a,
             #[inline(always)]
             |batch, sa, sb| {
                 let UnpackedStates8 {
@@ -213,13 +219,13 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     vy: mut vay,
                     w: mut wa,
                     ..
-                } = unpack_states_8(sa);
+                } = gather(sa.as_ref(), false, false);
                 let UnpackedStates8 {
                     vx: mut vbx,
                     vy: mut vby,
                     w: mut wb,
                     ..
-                } = unpack_states_8(sb);
+                } = gather(Some(&sb), false, false);
 
                 let mut off = 0usize;
                 while off < WIDE {
@@ -378,14 +384,15 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     s.store_f32s(w_b, &mut wb[off..]);
                     off += S::LANES;
                 }
-                pack_velocities_8(sa, &vax, &vay, &wa);
-                pack_velocities_8(sb, &vbx, &vby, &wb);
+                scatter(sa, &vax, &vay, &wa);
+                scatter(Some(sb), &vbx, &vby, &wb);
             },
         );
     }
 }
 
 pub(super) struct SolveContacts2dKernel<'a> {
+    pub(super) static_a: bool,
     pub(super) slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
     pub(super) inv_h: f32,
 }
@@ -398,7 +405,9 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
         let inv_h_v = s.splat_f32(self.inv_h);
         let zero = s.splat_f32(0.0);
 
-        self.slice.for_each_batch(
+        visit_wide(
+            &mut self.slice,
+            self.static_a,
             #[inline(always)]
             |batch, sa, sb| {
                 let UnpackedStates8 {
@@ -409,7 +418,7 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     dpy: dpay,
                     drc: dqac,
                     drs: dqas,
-                } = unpack_states_8(sa);
+                } = gather(sa.as_ref(), true, true);
                 let UnpackedStates8 {
                     vx: mut vbx,
                     vy: mut vby,
@@ -418,7 +427,7 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     dpy: dpby,
                     drc: dqbc,
                     drs: dqbs,
-                } = unpack_states_8(sb);
+                } = gather(Some(&sb), true, true);
 
                 let mut off = 0usize;
                 while off < WIDE {
@@ -629,8 +638,8 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     s.store_f32s(w_b, &mut wb[off..]);
                     off += S::LANES;
                 }
-                pack_velocities_8(sa, &vax, &vay, &wa);
-                pack_velocities_8(sb, &vbx, &vby, &wb);
+                scatter(sa, &vax, &vay, &wa);
+                scatter(Some(sb), &vbx, &vby, &wb);
             },
         );
     }
