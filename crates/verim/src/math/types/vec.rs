@@ -764,7 +764,9 @@ fn tiny_vector_above_flush_threshold_normalizes() {
 #[test]
 fn normalization_uses_the_reported_length_independently_of_axis_order() {
     let t = SUBNORMAL_FLUSH_THRESHOLD;
-    for large in [t.next_down(), t, t.next_up()] {
+    let t_down = f32::from_bits(t.to_bits() - 1);
+    let t_up = f32::from_bits(t.to_bits() + 1);
+    for large in [t_down, t, t_up] {
         // At 2.6e-4 each small scaled square is just over half an ULP
         // at 1. Adding them separately would round up twice.
         for a in [t * 1e-8, t * 1e-4, t * 2.6e-4, t * 3e-4, t * 5e-4] {

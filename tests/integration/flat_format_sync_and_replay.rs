@@ -795,17 +795,19 @@ fn vehicle_keyframes_and_custom_stepper_share_registry() {
         assert_eq!(dst.state_digest(ExactInternal).unwrap(), before);
         let mut stepped = 0;
         let mut handled = 0;
+        let mut on_custom = |w: &mut d3::World3d, t: u32, p: &[u8]| {
+            handled += 1;
+            handle(w, t, p)
+        };
+        let mut on_step = |w: &mut d3::World3d, tick: u64, dt: f32| {
+            stepped += 1;
+            assert_eq!(tick, 4);
+            w.step(dt)
+        };
         let options = ReplayOptions3d {
             registry: Some(&registry),
-            custom_handler: Some(&mut |w, t, p| {
-                handled += 1;
-                handle(w, t, p)
-            }),
-            stepper: Some(&mut |w, tick, dt| {
-                stepped += 1;
-                assert_eq!(tick, 4);
-                w.step(dt)
-            }),
+            custom_handler: Some(&mut on_custom),
+            stepper: Some(&mut on_step),
         };
         assert_eq!(
             replay
