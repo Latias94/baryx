@@ -1,4 +1,5 @@
-// LiveInspectorFrame v1 protocol validator, JSON & BARYXLI1 binary parser, command encoder, and 2D/3D Canvas renderer.
+// LiveInspectorFrame v1 JSON parser, WASM-backed BARYXLI1/BARYXDLT session bridge,
+// command JSON encoder, and 2D/3D Canvas renderer.
 
 import { DEBUG_FLAGS } from './canvas-renderer.js';
 
@@ -249,642 +250,94 @@ export function parseLiveInspectorFrame(raw) {
       contacts,
       chunks,
       lines,
-      delta: null,
     },
   };
 }
 
-class BinaryReader {
-  constructor(bytes) {
-    this.bytes = bytes;
-    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    this.pos = 0;
+function toBytes(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   }
-  ensure(n) {
-    if (n < 0 || this.pos + n > this.bytes.byteLength) {
-      throw new Error('Unexpected end of BARYXLI1 frame');
-    }
-  }
-  u8() {
-    this.ensure(1);
-    return this.view.getUint8(this.pos++);
-  }
-  bool() {
-    const v = this.u8();
-    if (v !== 0 && v !== 1) throw new Error('Invalid boolean byte');
-    return v === 1;
-  }
-  u32() {
-    this.ensure(4);
-    const v = this.view.getUint32(this.pos, true);
-    this.pos += 4;
-    return v;
-  }
-  u64() {
-    this.ensure(8);
-    const v = this.view.getBigUint64(this.pos, true);
-    this.pos += 8;
-    return v;
-  }
-  f32() {
-    this.ensure(4);
-    const v = this.view.getFloat32(this.pos, true);
-    this.pos += 4;
-    if (!Number.isFinite(v)) throw new Error('Non-finite f32');
-    return v;
-  }
-  f64() {
-    this.ensure(8);
-    const v = this.view.getFloat64(this.pos, true);
-    this.pos += 8;
-    if (!Number.isFinite(v)) throw new Error('Non-finite f64');
-    return v;
-  }
-  slice(n) {
-    this.ensure(n);
-    const out = this.bytes.subarray(this.pos, this.pos + n);
-    this.pos += n;
-    return out;
-  }
-  vec3f32() { return [this.f32(), this.f32(), this.f32()]; }
-  vec4f32() { return [this.f32(), this.f32(), this.f32(), this.f32()]; }
-  vec3f64() { return [this.f64(), this.f64(), this.f64()]; }
+  return null;
 }
 
-function checkNonNeg(v, label) {
-  if (!(v >= 0)) throw new Error(`Negative ${label}`);
-  return v;
-}
-
-function checkPos(v, label) {
-  if (!(v > 0)) throw new Error(`Non-positive ${label}`);
-  return v;
-}
-
-function readGeometry(r) {
-  const tag = r.u8();
-  switch (tag) {
-    case 0: return { kind: 'Empty' };
-    case 1: return { kind: 'Ball', center: r.vec3f32(), radius: checkNonNeg(r.f32(), 'Ball.radius') };
-    case 2: {
-      const half_extents = r.vec3f32();
-      half_extents.forEach(v => checkNonNeg(v, 'Box.half_extents'));
-      return { kind: 'Box', half_extents };
-    }
-    case 3: return {
-      kind: 'Capsule',
-      a: r.vec3f32(),
-      b: r.vec3f32(),
-      radius_a: checkNonNeg(r.f32(), 'Capsule.radius_a'),
-      radius_b: checkNonNeg(r.f32(), 'Capsule.radius_b'),
-    };
-    case 4: return {
-      kind: 'Cylinder',
-      half_height: checkNonNeg(r.f32(), 'Cylinder.half_height'),
-      top_radius: checkNonNeg(r.f32(), 'Cylinder.top_radius'),
-      bottom_radius: checkNonNeg(r.f32(), 'Cylinder.bottom_radius'),
-    };
-    case 5: return { kind: 'Segment', a: r.vec3f32(), b: r.vec3f32(), chain: r.bool() };
-    case 6: return { kind: 'Convex', vertices: r.u32() };
-    case 7: return { kind: 'Mesh', vertices: r.u32(), triangles: r.u32() };
-    case 8: return { kind: 'HeightField', rows: r.u32(), cols: r.u32() };
-    case 9: {
-      const dims = [r.u32(), r.u32(), r.u32()];
-      const voxel_size = r.vec3f32();
-      voxel_size.forEach(v => checkPos(v, 'Voxels.voxel_size'));
-      return { kind: 'Voxels', dims, voxel_size };
-    }
-    case 10: {
-      const normal = r.vec3f32();
-      const offset = r.f32();
-      const n2 = Math.fround(
-        Math.fround(Math.fround(normal[0] * normal[0]) + Math.fround(normal[1] * normal[1]))
-        + Math.fround(normal[2] * normal[2]),
-      );
-      if (!Number.isFinite(n2) || !(n2 > 0)) {
-        throw new Error('Invalid HalfSpace normal');
-      }
-      return { kind: 'HalfSpace', normal, offset };
-    }
-    case 11: return {
-      kind: 'RoundedTaperedCylinder',
-      half_height: checkNonNeg(r.f32(), 'RoundedTaperedCylinder.half_height'),
-      top_radius: checkNonNeg(r.f32(), 'RoundedTaperedCylinder.top_radius'),
-      bottom_radius: checkNonNeg(r.f32(), 'RoundedTaperedCylinder.bottom_radius'),
-      convex_radius: checkNonNeg(r.f32(), 'RoundedTaperedCylinder.convex_radius'),
-    };
-    default: throw new Error(`Unknown LiveInspectorGeometry tag: ${tag}`);
-  }
+function readWasmString(api, ptrFn, lenFn) {
+  const len = lenFn();
+  if (!len) return '';
+  return textDecoder.decode(new Uint8Array(api.memory.buffer, ptrFn(), len));
 }
 
 /**
- * Decodes a canonical `BARYXLI1` binary frame (`ArrayBuffer` or `Uint8Array`).
+ * Creates a single-source binary Live Inspector bridge backed by the Rust
+ * `LiveInspectorSession` inside `baryx_demo.wasm` (full BLAKE3 authentication,
+ * `f64` world-position origin tracking, body-local rotation, and strict canonical wire checks).
  */
-export function parseLiveInspectorBinaryFrame(input) {
-  const bytes = input instanceof Uint8Array
-    ? input
-    : input instanceof ArrayBuffer
-      ? new Uint8Array(input)
-      : ArrayBuffer.isView(input)
-        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
-        : null;
-  if (!bytes || bytes.byteLength < 8) {
-    return { ok: false, error: 'Binary frame too short' };
+export function createWasmLiveInspector(api) {
+  if (!api || typeof api.live_inspector_ingest_binary !== 'function') {
+    throw new Error('WASM module does not export live_inspector_ingest_binary');
   }
-  try {
-    const r = new BinaryReader(bytes);
-    const magic = textDecoder.decode(r.slice(8));
-    if (magic !== LIVE_INSPECTOR_BINARY_MAGIC) {
-      return { ok: false, error: `Unsupported binary magic: ${magic}` };
-    }
-    const dim = r.u8();
-    if (dim !== 2 && dim !== 3) {
-      return { ok: false, error: `Invalid dimension: ${dim}` };
-    }
-    const is_f64 = r.bool();
-    const payload = r.u8();
-    if (payload > 2 || (payload === 2 && !is_f64)) {
-      return { ok: false, error: `Invalid payload tag: ${payload}` };
-    }
-    const tickBig = r.u64();
-    const digestBytes = r.slice(32);
-    let digest = '';
-    for (let i = 0; i < 32; i++) {
-      digest += digestBytes[i].toString(16).padStart(2, '0');
-    }
-    const origin = r.vec3f64();
-    const fixed_dt = r.f32();
-    if (fixed_dt <= 0) {
-      return { ok: false, error: 'Non-positive fixed_dt' };
-    }
-    const labelLen = r.u32();
-    if (labelLen > 65536) {
-      return { ok: false, error: 'Label exceeds 64 KiB limit' };
-    }
-    const label = textDecoder.decode(r.slice(labelLen)) || 'live-peer';
-    const profile = {
-      broadphase_us: Number(r.u64()),
-      narrowphase_us: Number(r.u64()),
-      solver_us: Number(r.u64()),
-      total_us: Number(r.u64()),
-    };
-    const stats = {
-      bodies: r.u32(),
-      awake: r.u32(),
-      sleeping: r.u32(),
-      contacts: r.u32(),
-      joints: r.u32(),
-    };
-    const awake_islands = r.u32();
-    const sleeping_islands = r.u32();
-    const hasPhaseNanos = r.bool();
-    const phase_nanos = hasPhaseNanos ? Array.from({ length: 10 }, () => r.u64()) : null;
-
-    const bodies = [];
-    const world_positions = [];
-    let delta = null;
-    if (payload === 1) {
-      const deltaLen = r.u32();
-      delta = r.slice(deltaLen).slice();
-      const decoded = decodeBaryxDelta(delta);
-      if (!decoded.ok) {
-        return { ok: false, error: `Invalid BARYXDLT payload: ${decoded.error}` };
+  return {
+    reset() {
+      api.live_inspector_reset();
+    },
+    ingestBinary(input) {
+      const bytes = toBytes(input);
+      if (!bytes) {
+        return { ok: false, error: 'Binary input must be an ArrayBuffer or TypedArray' };
       }
-      const d = decoded.delta;
-      if (d.dim !== dim) {
-        return { ok: false, error: `BARYXDLT dim (${d.dim}) mismatches frame dim (${dim})` };
+      const ptr = api.live_inspector_in_ptr(bytes.byteLength);
+      if (!ptr && bytes.byteLength > 0) {
+        return { ok: false, error: 'Binary frame exceeds maximum allowed wire size' };
       }
-      const deltaIsF64 = d.worldKind === 1 || d.worldKind === 3;
-      if (deltaIsF64 !== is_f64) {
-        return { ok: false, error: `BARYXDLT precision (${deltaIsF64}) mismatches frame is_f64 (${is_f64})` };
+      if (bytes.byteLength > 0) {
+        new Uint8Array(api.memory.buffer, ptr, bytes.byteLength).set(bytes);
       }
-      if (d.targetTick !== tickBig) {
-        return { ok: false, error: `BARYXDLT target_tick (${d.targetTick}) mismatches frame tick (${tickBig})` };
+      const ok = api.live_inspector_ingest_binary(bytes.byteLength);
+      if (!ok) {
+        const err = readWasmString(api, api.live_inspector_err_ptr, api.live_inspector_err_len);
+        return { ok: false, error: err || 'Malformed binary frame' };
       }
-    } else {
-      const bodyCount = r.u32();
-      if (bodyCount > MAX_LIVE_OVERLAYS) {
-        return { ok: false, error: 'Body count exceeds browser render cap' };
+      const raw = readWasmString(api, api.live_inspector_out_ptr, api.live_inspector_out_len);
+      const frame = JSON.parse(raw);
+      for (const b of frame.bodies) {
+        if (typeof b.id_exact !== 'string') b.id_exact = String(b.id);
       }
-      for (let i = 0; i < bodyCount; i++) {
-        const rawId = r.u64();
-        const kind = r.u8();
-        if (kind > 2) throw new Error(`Invalid body kind: ${kind}`);
-        const awake = r.bool();
-        const pos = r.vec3f32();
-        const rot = r.vec4f32();
-        const vel = r.vec3f32();
-        const half_extents = r.vec3f32();
-        half_extents.forEach(v => checkNonNeg(v, 'body.half_extents'));
-        const center = r.vec3f32();
-        const com = r.vec3f32();
-        if (bodies.length < MAX_LIVE_BODIES) {
-          bodies.push({
-            id: Number(rawId),
-            id_exact: rawId.toString(),
-            kind,
-            awake,
-            pos,
-            rot,
-            vel,
-            half_extents: [
-              Math.max(0.02, Math.abs(half_extents[0])),
-              Math.max(0.02, Math.abs(half_extents[1])),
-              Math.max(0.02, Math.abs(half_extents[2])),
-            ],
-            center,
-            com,
-          });
+      frame.contacts = Array.isArray(frame.contacts) ? frame.contacts : [];
+      frame.chunks = Array.isArray(frame.chunks) ? frame.chunks : [];
+      frame.lines = Array.isArray(frame.lines) ? frame.lines : [];
+      if (frame.telemetry) {
+        if (Array.isArray(frame.telemetry.profile)) {
+          frame.telemetry.profile = frame.telemetry.profile.map(v => BigInt(v));
+        }
+        if (Array.isArray(frame.telemetry.extensions)) {
+          frame.telemetry.extensions = frame.telemetry.extensions.map(ext => ({
+            id: ext.id,
+            value: BigInt(ext.value),
+          }));
         }
       }
-      if (payload === 2) {
-        for (let i = 0; i < bodyCount; i++) {
-          const wp = r.vec3f64();
-          if (i < MAX_LIVE_BODIES) world_positions.push(wp);
-        }
+      return { ok: true, frame };
+    },
+    encodeCommandBinary(command) {
+      const json = encodeLiveInspectorCommandJson(command);
+      const encoded = textEncoder.encode(json);
+      const ptr = api.live_inspector_in_ptr(encoded.byteLength);
+      if (!ptr && encoded.byteLength > 0) {
+        throw new Error('Command exceeds staging buffer');
       }
-    }
-
-    const shapeCount = r.u32();
-    if (shapeCount > MAX_LIVE_OVERLAYS) throw new Error('Shape count exceeds limit');
-    const shapes = [];
-    for (let i = 0; i < shapeCount; i++) {
-      const id = r.u64();
-      const body_id = r.u64();
-      const pos = r.vec3f32();
-      const rot = r.vec4f32();
-      const geometry = readGeometry(r);
-      shapes.push({ id_exact: id.toString(), body_id_exact: body_id.toString(), pos, rot, geometry });
-    }
-
-    const contactCount = r.u32();
-    if (contactCount > MAX_LIVE_OVERLAYS) throw new Error('Contact count exceeds limit');
-    const contacts = [];
-    for (let i = 0; i < contactCount; i++) {
-      const point = r.vec3f32();
-      const normal = r.vec3f32();
-      const normal_impulse = r.f32();
-      if (normal_impulse < 0) throw new Error('Negative contact impulse');
-      contacts.push({ point, normal, normal_impulse });
-    }
-
-    const chunkCount = r.u32();
-    if (chunkCount > MAX_LIVE_OVERLAYS) throw new Error('Chunk count exceeds limit');
-    const chunks = [];
-    for (let i = 0; i < chunkCount; i++) {
-      chunks.push({ min: r.vec3f32(), max: r.vec3f32() });
-    }
-
-    const lineCount = r.u32();
-    if (lineCount > MAX_LIVE_OVERLAYS) throw new Error('Line count exceeds limit');
-    const lines = [];
-    for (let i = 0; i < lineCount; i++) {
-      lines.push({ a: r.vec3f32(), b: r.vec3f32(), color: r.u32() });
-    }
-
-    const extCount = r.u32();
-    if (extCount > MAX_LIVE_OVERLAYS) throw new Error('Extension count exceeds limit');
-    const extensions = [];
-    for (let i = 0; i < extCount; i++) {
-      extensions.push({ id: r.u32(), value: r.u64() });
-    }
-
-    if (r.pos !== bytes.byteLength) {
-      return { ok: false, error: 'Trailing bytes in BARYXLI1 frame' };
-    }
-
-    return {
-      ok: true,
-      frame: {
-        v: 1,
-        dim,
-        is_f64,
-        tick: Number(tickBig),
-        tick_exact: tickBig.toString(),
-        digest,
-        label,
-        fixed_dt,
-        origin,
-        profile,
-        stats,
-        telemetry: { awake_islands, sleeping_islands, phase_nanos, extensions },
-        bodies,
-        world_positions,
-        shapes,
-        contacts,
-        chunks,
-        lines,
-        delta,
-      },
-    };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-const DELTA_MAGIC = 'BARYXDLT';
-const DELTA_HEADER_LEN = 92;
-const DELTA_HAS_POSITION = 1 << 0;
-const DELTA_POSITION_IS_DELTA = 1 << 1;
-const DELTA_HAS_ROTATION = 1 << 2;
-const DELTA_HAS_LINEAR_VELOCITY = 1 << 3;
-const DELTA_HAS_ANGULAR_VELOCITY = 1 << 4;
-const DELTA_WENT_TO_SLEEP = 1 << 5;
-const DELTA_WOKE_UP = 1 << 6;
-const DELTA_TELEPORTED = 1 << 7;
-
-function readVarintU64(r) {
-  let value = 0n;
-  let shift = 0n;
-  for (let i = 0; i < 10; i++) {
-    const byte = r.u8();
-    if (i === 9 && byte > 1) throw new Error('Overflowing varint in BARYXDLT');
-    if (i > 0 && byte === 0) throw new Error('Non-canonical varint in BARYXDLT');
-    value |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return value;
-    shift += 7n;
-  }
-  throw new Error('Unterminated varint in BARYXDLT');
-}
-
-function readSignedVarint(r) {
-  const z = readVarintU64(r);
-  return (z >> 1n) ^ -(z & 1n);
-}
-
-function dequantDyadic(q, fracBits) {
-  return Number(q) * (2 ** -fracBits);
-}
-
-function unpackRot2ToQuat(bits) {
-  if (bits === 0) return [0, 0, 0, 1];
-  const signed = bits < 32768 ? bits : bits - 65536;
-  const angle = signed * ((Math.PI * 2) / 65536);
-  return [0, 0, Math.sin(angle * 0.5), Math.cos(angle * 0.5)];
-}
-
-function unpackSmallestThreeQuat(bitsBig, fieldBits) {
-  const largest = Number(bitsBig & 3n);
-  const maxCode = (1 << (fieldBits - 1)) - 1;
-  const mask = (1n << BigInt(fieldBits)) - 1n;
-  const signBit = 1n << BigInt(fieldBits - 1);
-  const step = Math.SQRT1_2 / maxCode;
-  const decode = shift => {
-    const raw = (bitsBig >> BigInt(shift)) & mask;
-    let code = Number((raw & signBit) !== 0n ? raw - (1n << BigInt(fieldBits)) : raw);
-    if (code < -maxCode) code = -maxCode;
-    return code * step;
+      new Uint8Array(api.memory.buffer, ptr, encoded.byteLength).set(encoded);
+      const ok = api.live_inspector_encode_command(encoded.byteLength);
+      if (!ok) {
+        const err = readWasmString(api, api.live_inspector_err_ptr, api.live_inspector_err_len);
+        throw new Error(err || 'Failed to encode LiveInspectorCommand');
+      }
+      const outPtr = api.live_inspector_bin_ptr();
+      const outLen = api.live_inspector_bin_len();
+      return new Uint8Array(api.memory.buffer, outPtr, outLen).slice();
+    },
   };
-  let a = decode(2);
-  let b = decode(2 + fieldBits);
-  let c = decode(2 + 2 * fieldBits);
-  const sum = a * a + b * b + c * c;
-  let omitted;
-  if (sum <= 1.0) {
-    omitted = Math.sqrt(1.0 - sum);
-  } else {
-    const inv = 1.0 / Math.sqrt(sum);
-    a *= inv; b *= inv; c *= inv; omitted = 0.0;
-  }
-  const x = largest === 0 ? omitted : a;
-  const y = largest === 1 ? omitted : (largest === 0 ? a : b);
-  const z = largest === 2 ? omitted : (largest === 3 ? c : b);
-  const w = largest === 3 ? omitted : c;
-  return [x, y, z, w];
-}
-
-/**
- * Decodes a `BARYXDLT` v1 incremental body-delta packet embedded in a `BARYXLI1` delta frame.
- */
-export function decodeBaryxDelta(input) {
-  const bytes = input instanceof Uint8Array
-    ? input
-    : input instanceof ArrayBuffer
-      ? new Uint8Array(input)
-      : null;
-  if (!bytes || bytes.byteLength < DELTA_HEADER_LEN) {
-    return { ok: false, error: 'BARYXDLT packet too short' };
-  }
-  try {
-    const r = new BinaryReader(bytes);
-    const magic = textDecoder.decode(r.slice(8));
-    if (magic !== DELTA_MAGIC) return { ok: false, error: `Invalid BARYXDLT magic: ${magic}` };
-    const major = r.view.getUint16(r.pos, true); r.pos += 2;
-    const minor = r.view.getUint16(r.pos, true); r.pos += 2;
-    if (major !== 1 || minor !== 0) return { ok: false, error: `Unsupported BARYXDLT schema ${major}.${minor}` };
-    const worldKind = r.u8();
-    if (worldKind > 3) return { ok: false, error: `Invalid BARYXDLT world kind: ${worldKind}` };
-    const dim = worldKind <= 1 ? 2 : 3;
-    const posFracBits = r.u8();
-    const velFracBits = r.u8();
-    const quatPrecision = r.u8();
-    if (posFracBits > 52 || velFracBits > 30 || quatPrecision > 1 || (dim === 2 && quatPrecision !== 0)) {
-      return { ok: false, error: 'Invalid BARYXDLT quantization config' };
-    }
-    const flags = r.u32();
-    if (flags !== 0) return { ok: false, error: 'Unsupported BARYXDLT flags' };
-    const baseTick = r.u64();
-    const targetTick = r.u64();
-    if (targetTick < baseTick) return { ok: false, error: 'BARYXDLT target_tick < base_tick' };
-    const bodyCountBig = r.u64();
-    const removedCountBig = r.u64();
-    const payloadLenBig = r.u64();
-    r.slice(32); // BLAKE3 checksum (verified by Rust producer; browser validates structure & bounds)
-    if (payloadLenBig !== BigInt(bytes.byteLength - DELTA_HEADER_LEN)) {
-      return { ok: false, error: 'BARYXDLT payload length mismatch' };
-    }
-    if (bodyCountBig > BigInt(MAX_LIVE_OVERLAYS) || removedCountBig > BigInt(MAX_LIVE_OVERLAYS)) {
-      return { ok: false, error: 'BARYXDLT entry count exceeds browser cap' };
-    }
-    const bodyCount = Number(bodyCountBig);
-    const removedCount = Number(removedCountBig);
-    const bodies = [];
-    const seenIds = new Set();
-    let prevId = null;
-    for (let i = 0; i < bodyCount; i++) {
-      const id = r.u64();
-      if (prevId !== null && id <= prevId) return { ok: false, error: 'Unsorted BARYXDLT body IDs' };
-      prevId = id;
-      const idExact = id.toString();
-      seenIds.add(idExact);
-      const ef = r.u8();
-      if ((ef & DELTA_POSITION_IS_DELTA) !== 0 && (ef & DELTA_HAS_POSITION) === 0) {
-        return { ok: false, error: 'BARYXDLT relative position flag without position' };
-      }
-      let position = null;
-      if ((ef & DELTA_HAS_POSITION) !== 0) {
-        const x = dequantDyadic(readSignedVarint(r), posFracBits);
-        const y = dequantDyadic(readSignedVarint(r), posFracBits);
-        const z = dim === 3 ? dequantDyadic(readSignedVarint(r), posFracBits) : 0;
-        position = { relative: (ef & DELTA_POSITION_IS_DELTA) !== 0, value: [x, y, z] };
-      }
-      let rot = null;
-      if ((ef & DELTA_HAS_ROTATION) !== 0) {
-        if (dim === 2) {
-          r.ensure(2);
-          const bits16 = r.view.getUint16(r.pos, true);
-          r.pos += 2;
-          rot = unpackRot2ToQuat(bits16);
-        } else if (quatPrecision === 0) {
-          rot = unpackSmallestThreeQuat(BigInt(r.u32()), 10);
-        } else {
-          const bits64 = r.u64();
-          if ((bits64 >> 62n) !== 0n) return { ok: false, error: 'Invalid BARYXDLT 64-bit quaternion bits' };
-          rot = unpackSmallestThreeQuat(bits64, 20);
-        }
-      }
-      let vel = null;
-      if ((ef & DELTA_HAS_LINEAR_VELOCITY) !== 0) {
-        const vx = dequantDyadic(readSignedVarint(r), velFracBits);
-        const vy = dequantDyadic(readSignedVarint(r), velFracBits);
-        const vz = dim === 3 ? dequantDyadic(readSignedVarint(r), velFracBits) : 0;
-        vel = [vx, vy, vz];
-      }
-      if ((ef & DELTA_HAS_ANGULAR_VELOCITY) !== 0) {
-        readSignedVarint(r);
-        if (dim === 3) {
-          readSignedVarint(r);
-          readSignedVarint(r);
-        }
-      }
-      bodies.push({
-        id: Number(id),
-        id_exact: idExact,
-        position,
-        rot,
-        vel,
-        went_to_sleep: (ef & DELTA_WENT_TO_SLEEP) !== 0,
-        woke_up: (ef & DELTA_WOKE_UP) !== 0,
-        teleported: (ef & DELTA_TELEPORTED) !== 0,
-      });
-    }
-    const removed = [];
-    let prevRemoved = null;
-    for (let i = 0; i < removedCount; i++) {
-      const id = r.u64();
-      if (prevRemoved !== null && id <= prevRemoved) return { ok: false, error: 'Unsorted BARYXDLT removed IDs' };
-      prevRemoved = id;
-      const idExact = id.toString();
-      if (seenIds.has(idExact)) return { ok: false, error: 'Overlapping BARYXDLT body and removed ID' };
-      removed.push(idExact);
-    }
-    if (r.pos !== bytes.byteLength) return { ok: false, error: 'Trailing bytes in BARYXDLT packet' };
-    return {
-      ok: true,
-      delta: { dim, worldKind, baseTick, targetTick, bodies, removed },
-    };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-/**
- * Applies a decoded `BARYXDLT` v1 packet onto a prior live keyframe/delta body list.
- */
-export function applyBaryxDeltaToBodies(prevFrame, nextFrame) {
-  if (!prevFrame || prevFrame.dim !== nextFrame.dim) {
-    return { ok: false, error: 'Delta frame received before matching keyframe' };
-  }
-  const decoded = decodeBaryxDelta(nextFrame.delta);
-  if (!decoded.ok) return decoded;
-  const d = decoded.delta;
-  if (d.dim !== nextFrame.dim) {
-    return { ok: false, error: `BARYXDLT dim (${d.dim}) mismatches frame dim (${nextFrame.dim})` };
-  }
-  const deltaIsF64 = d.worldKind === 1 || d.worldKind === 3;
-  if (deltaIsF64 !== Boolean(nextFrame.is_f64)) {
-    return { ok: false, error: `BARYXDLT precision (${deltaIsF64}) mismatches frame is_f64 (${Boolean(nextFrame.is_f64)})` };
-  }
-  if (prevFrame.is_f64 !== undefined && Boolean(prevFrame.is_f64) !== deltaIsF64) {
-    return { ok: false, error: `BARYXDLT precision (${deltaIsF64}) mismatches previous frame is_f64 (${Boolean(prevFrame.is_f64)})` };
-  }
-  const prevTickRaw = prevFrame.tick_exact ?? prevFrame.tick;
-  const nextTickRaw = nextFrame.tick_exact ?? nextFrame.tick;
-  if (prevTickRaw === undefined || nextTickRaw === undefined) {
-    return { ok: false, error: 'Missing tick metadata on delta frame transition' };
-  }
-  let prevTick;
-  let nextTick;
-  try {
-    prevTick = BigInt(prevTickRaw);
-    nextTick = BigInt(nextTickRaw);
-  } catch {
-    return { ok: false, error: 'Invalid tick metadata on delta frame transition' };
-  }
-  if (d.targetTick !== nextTick) {
-    return { ok: false, error: `BARYXDLT target_tick (${d.targetTick}) mismatches frame tick (${nextTick})` };
-  }
-  if (d.baseTick !== prevTick) {
-    return { ok: false, error: `BARYXDLT base_tick (${d.baseTick}) mismatches previous frame tick (${prevTick})` };
-  }
-  const prevOrigin = prevFrame.origin || [0, 0, 0];
-  const nextOrigin = nextFrame.origin || [0, 0, 0];
-  const originShift = [
-    nextOrigin[0] - prevOrigin[0],
-    nextOrigin[1] - prevOrigin[1],
-    nextOrigin[2] - prevOrigin[2],
-  ];
-  const removedSet = new Set(d.removed);
-  const byId = new Map();
-  const nextBodies = [];
-  for (const b of prevFrame.bodies || []) {
-    const key = b.id_exact ?? String(b.id);
-    if (removedSet.has(key)) continue;
-    const copy = {
-      ...b,
-      pos: [b.pos[0] - originShift[0], b.pos[1] - originShift[1], b.pos[2] - originShift[2]],
-      rot: [...b.rot],
-      vel: [...b.vel],
-      half_extents: [...b.half_extents],
-      center: [b.center[0] - originShift[0], b.center[1] - originShift[1], b.center[2] - originShift[2]],
-      com: [b.com[0] - originShift[0], b.com[1] - originShift[1], b.com[2] - originShift[2]],
-    };
-    byId.set(key, copy);
-    nextBodies.push(copy);
-  }
-  for (const u of d.bodies) {
-    let body = byId.get(u.id_exact);
-    if (!body) {
-      // An unknown body can only be materialized when the delta carries an explicit Absolute position;
-      // missing or Relative positions lack a valid baseline (e.g. truncated past MAX_LIVE_BODIES).
-      if (!u.position || u.position.relative || nextBodies.length >= MAX_LIVE_BODIES) continue;
-      const pos = [
-        u.position.value[0] - nextOrigin[0],
-        u.position.value[1] - nextOrigin[1],
-        u.position.value[2] - nextOrigin[2],
-      ];
-      body = {
-        id: u.id,
-        id_exact: u.id_exact,
-        kind: 2,
-        awake: !u.went_to_sleep,
-        pos,
-        rot: u.rot ? [...u.rot] : [0, 0, 0, 1],
-        vel: u.vel ? [...u.vel] : [0, 0, 0],
-        half_extents: [0.25, 0.25, 0.25],
-        center: [...pos],
-        com: [...pos],
-      };
-      byId.set(u.id_exact, body);
-      nextBodies.push(body);
-      continue;
-    }
-    if (u.position) {
-      const oldPos = body.pos;
-      const newPos = u.position.relative
-        ? [oldPos[0] + u.position.value[0], oldPos[1] + u.position.value[1], oldPos[2] + u.position.value[2]]
-        : [u.position.value[0] - nextOrigin[0], u.position.value[1] - nextOrigin[1], u.position.value[2] - nextOrigin[2]];
-      const dp = [newPos[0] - oldPos[0], newPos[1] - oldPos[1], newPos[2] - oldPos[2]];
-      body.pos = newPos;
-      body.center = [body.center[0] + dp[0], body.center[1] + dp[1], body.center[2] + dp[2]];
-      body.com = [body.com[0] + dp[0], body.com[1] + dp[1], body.com[2] + dp[2]];
-    }
-    if (u.rot) body.rot = [...u.rot];
-    if (u.vel) body.vel = [...u.vel];
-    if (u.went_to_sleep) body.awake = false;
-    if (u.woke_up) body.awake = true;
-  }
-  return { ok: true, bodies: nextBodies };
 }
 
 function toBigUint64(value, name) {
@@ -893,74 +346,6 @@ function toBigUint64(value, name) {
     throw new Error(`${name} out of u64 range`);
   }
   return big;
-}
-
-/**
- * Encodes a `LiveInspectorCommand` to canonical binary bytes (tags 0..5).
- */
-export function encodeLiveInspectorCommandBinary(command) {
-  if (!command || typeof command !== 'object') {
-    throw new Error('Command must be an object');
-  }
-  switch (command.cmd) {
-    case 'pause':
-      return new Uint8Array([0]);
-    case 'resume':
-      return new Uint8Array([1]);
-    case 'step': {
-      const count = Number(command.count ?? 1);
-      if (!Number.isInteger(count) || count < 0 || count > 0xffff_ffff) {
-        throw new Error('Invalid step count');
-      }
-      const buf = new ArrayBuffer(5);
-      const view = new DataView(buf);
-      view.setUint8(0, 2);
-      view.setUint32(1, count, true);
-      return new Uint8Array(buf);
-    }
-    case 'scrub': {
-      const tick = toBigUint64(command.tick, 'tick');
-      const buf = new ArrayBuffer(9);
-      const view = new DataView(buf);
-      view.setUint8(0, 3);
-      view.setBigUint64(1, tick, true);
-      return new Uint8Array(buf);
-    }
-    case 'select': {
-      if (command.body_id === null || command.body_id === undefined) {
-        return new Uint8Array([4, 0]);
-      }
-      const id = toBigUint64(command.body_id, 'body_id');
-      const buf = new ArrayBuffer(10);
-      const view = new DataView(buf);
-      view.setUint8(0, 4);
-      view.setUint8(1, 1);
-      view.setBigUint64(2, id, true);
-      return new Uint8Array(buf);
-    }
-    case 'pick_drag': {
-      const id = toBigUint64(command.body_id, 'body_id');
-      const target = command.target;
-      if (!Array.isArray(target) || target.length !== 3 || !target.every(v => Number.isFinite(Number(v)))) {
-        throw new Error('Invalid pick_drag target');
-      }
-      const buf = new ArrayBuffer(34);
-      const view = new DataView(buf);
-      view.setUint8(0, 5);
-      view.setBigUint64(1, id, true);
-      const canon = v => {
-        const n = Number(v);
-        return n === 0 ? 0 : n;
-      };
-      view.setFloat64(9, canon(target[0]), true);
-      view.setFloat64(17, canon(target[1]), true);
-      view.setFloat64(25, canon(target[2]), true);
-      view.setUint8(33, command.active ? 1 : 0);
-      return new Uint8Array(buf);
-    }
-    default:
-      throw new Error(`Unknown LiveInspectorCommand: ${String(command.cmd)}`);
-  }
 }
 
 /**
@@ -1000,8 +385,6 @@ export function encodeLiveInspectorCommandJson(command) {
       throw new Error(`Unknown LiveInspectorCommand: ${String(command.cmd)}`);
   }
 }
-
-void textEncoder;
 
 function bodyRgb(body, colorMode) {
   if (colorMode === 1) {

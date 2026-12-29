@@ -323,16 +323,17 @@ fn fill_world_2d<P: baryx_2d::WorldPos2>(
             out.world_positions.push([pos.x, pos.y, 0.]);
         }
         let relative = xy(pos.sub_to_f32(origin));
-        let (half_extents, center) = if let Some(Some(b)) = scratch.bounds.get(id.index as usize) {
-            let half = (b.max - b.min) * 0.5;
-            let mid = pos.offset(rotation.rotate((b.min + b.max) * 0.5));
-            (
-                [max_f32(half.x, 0.02), max_f32(half.y, 0.02), 0.1],
-                xy(mid.sub_to_f32(origin)),
-            )
-        } else {
-            ([0.25, 0.25, 0.1], relative)
-        };
+        let (half_extents, local_center) =
+            if let Some(Some(b)) = scratch.bounds.get(id.index as usize) {
+                let half = (b.max - b.min) * 0.5;
+                (
+                    [max_f32(half.x, 0.02), max_f32(half.y, 0.02), 0.1],
+                    xy((b.min + b.max) * 0.5),
+                )
+            } else {
+                ([0.25, 0.25, 0.1], [0.0; 3])
+            };
+        let local_com = xy(rotation.inv_rotate(com.sub_to_f32(pos)));
         let kind = match world.body_type(id).unwrap_or(BodyType::Static) {
             BodyType::Static => 0,
             BodyType::Kinematic => 1,
@@ -346,8 +347,8 @@ fn fill_world_2d<P: baryx_2d::WorldPos2>(
             rot: orientation(rotation),
             vel: xy(world.body_velocity(id).map_or(Vec2::ZERO, |v| v.0)),
             half_extents,
-            center,
-            com: xy(com.sub_to_f32(origin)),
+            local_center,
+            local_com,
         });
     });
     // Both visitors enumerate live slots in ascending raw ID order. Keep the
@@ -544,7 +545,7 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
             out_frame.world_positions.push([pos_d.x, pos_d.y, pos_d.z]);
         }
         let rel_p = pos_d.sub_to_f32(origin);
-        let (half_extents, center) = match scratch
+        let (half_extents, local_center) = match scratch
             .bounds
             .get(id.index as usize)
             .copied()
@@ -552,23 +553,22 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
         {
             (Some(b), _) => {
                 let local_mid = (b.min + b.max) * 0.5;
-                let rel_mid = pos_d.offset(pose.q.rotate(local_mid)).sub_to_f32(origin);
                 (
                     [
                         max_f32((b.max.x - b.min.x) * 0.5, 0.02),
                         max_f32((b.max.y - b.min.y) * 0.5, 0.02),
                         max_f32((b.max.z - b.min.z) * 0.5, 0.02),
                     ],
-                    [rel_mid.x, rel_mid.y, rel_mid.z],
+                    [local_mid.x, local_mid.y, local_mid.z],
                 )
             }
-            (None, true) => ([20.0, 0.1, 20.0], [rel_p.x, rel_p.y, rel_p.z]),
-            (None, false) => ([0.25, 0.25, 0.25], [rel_p.x, rel_p.y, rel_p.z]),
+            (None, true) => ([20.0, 0.1, 20.0], [0.0; 3]),
+            (None, false) => ([0.25, 0.25, 0.25], [0.0; 3]),
         };
         let com_d = world
             .body_mobility_world(id)
             .map_or(pos_d, |(com, _, _)| com.to_dvec3());
-        let rel_com = com_d.sub_to_f32(origin);
+        let local_com = pose.q.inv_rotate(com_d.sub_to_f32(pos_d));
         bodies.push(LiveInspectorBody {
             id: id.raw(),
             kind,
@@ -577,8 +577,8 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
             rot: [pose.q.x, pose.q.y, pose.q.z, pose.q.w],
             vel: [lin.x, lin.y, lin.z],
             half_extents,
-            center,
-            com: [rel_com.x, rel_com.y, rel_com.z],
+            local_center,
+            local_com: [local_com.x, local_com.y, local_com.z],
         });
     });
     // Both visitors enumerate live slots in ascending raw ID order. Keep the
@@ -688,7 +688,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(frame.bodies[0].pos, [-0.25, 2., 0.]);
-        assert_eq!(frame.bodies[0].center, [0.25, 2., 0.]);
+        assert_eq!(frame.bodies[0].local_center, [0.5, 0., 0.]);
+        assert_eq!(frame.bodies[0].center(), [0.25, 2., 0.]);
         assert_eq!(
             capture_live_frame_2d(&world, "zero", 0.01).unwrap(),
             try_capture_live_frame_2d_relative(&world, DVec2::ZERO, "zero", 0.01).unwrap()
@@ -728,12 +729,18 @@ mod tests {
         let b = frame.bodies[0];
         assert!(abs_f32(b.pos[0] - 2.0) < 1e-4);
         assert!(abs_f32(b.pos[1] - 1.0) < 1e-4);
+        assert!(abs_f32(b.local_center[0] - 1.0) < 1e-4);
+        assert!(abs_f32(b.local_center[1]) < 1e-4);
+        assert!(abs_f32(b.local_com[0]) < 1e-4);
+        assert!(abs_f32(b.local_com[1] - 2.0) < 1e-4);
         // Local (1, 0) rotated +90 deg = (0, 1) -> relative center (2, 2, 0).
-        assert!(abs_f32(b.center[0] - 2.0) < 1e-4);
-        assert!(abs_f32(b.center[1] - 2.0) < 1e-4);
+        let center = b.center();
+        assert!(abs_f32(center[0] - 2.0) < 1e-4);
+        assert!(abs_f32(center[1] - 2.0) < 1e-4);
         // Local COM (0, 2) rotated +90 deg = (-2, 0) -> relative com (0, 1, 0).
-        assert!(abs_f32(b.com[0] - 0.0) < 1e-4);
-        assert!(abs_f32(b.com[1] - 1.0) < 1e-4);
+        let com = b.com();
+        assert!(abs_f32(com[0] - 0.0) < 1e-4);
+        assert!(abs_f32(com[1] - 1.0) < 1e-4);
     }
 
     #[cfg(all(feature = "3d", feature = "f64-world"))]
@@ -779,13 +786,21 @@ mod tests {
         assert!(abs_f32(b.pos[0] - 3.0) < 1e-4);
         assert!(abs_f32(b.pos[1] - 4.0) < 1e-4);
         assert!(abs_f32(b.pos[2] - 5.0) < 1e-4);
+        assert!(abs_f32(b.local_center[0] - 1.0) < 1e-4);
+        assert!(abs_f32(b.local_center[1]) < 1e-4);
+        assert!(abs_f32(b.local_center[2]) < 1e-4);
+        assert!(abs_f32(b.local_com[0] - 1.0) < 1e-4);
+        assert!(abs_f32(b.local_com[1] + 0.5) < 1e-4);
+        assert!(abs_f32(b.local_com[2]) < 1e-4);
         // Local (1, 0, 0) rotated +90 deg around Y = (0, 0, -1) -> relative center (3, 4, 4).
-        assert!(abs_f32(b.center[0] - 3.0) < 1e-4);
-        assert!(abs_f32(b.center[1] - 4.0) < 1e-4);
-        assert!(abs_f32(b.center[2] - 4.0) < 1e-4);
+        let center = b.center();
+        assert!(abs_f32(center[0] - 3.0) < 1e-4);
+        assert!(abs_f32(center[1] - 4.0) < 1e-4);
+        assert!(abs_f32(center[2] - 4.0) < 1e-4);
         // True COM includes OffsetCenterOfMass (-0.5 on Y) -> (3, 3.5, 4).
-        assert!(abs_f32(b.com[0] - 3.0) < 1e-4);
-        assert!(abs_f32(b.com[1] - 3.5) < 1e-4);
-        assert!(abs_f32(b.com[2] - 4.0) < 1e-4);
+        let com = b.com();
+        assert!(abs_f32(com[0] - 3.0) < 1e-4);
+        assert!(abs_f32(com[1] - 3.5) < 1e-4);
+        assert!(abs_f32(com[2] - 4.0) < 1e-4);
     }
 }

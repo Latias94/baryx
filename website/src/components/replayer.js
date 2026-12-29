@@ -1,9 +1,7 @@
 import { paintDebugBuffers, renderLegend } from './canvas-renderer.js';
 import {
-  applyBaryxDeltaToBodies,
-  encodeLiveInspectorCommandBinary,
+  createWasmLiveInspector,
   paintLiveInspectorFrame,
-  parseLiveInspectorBinaryFrame,
   parseLiveInspectorFrame,
   validateLiveUrl,
 } from './live-inspector.js';
@@ -140,11 +138,12 @@ class BaryxReplayer extends HTMLElement {
       if (peerSelect) peerSelect.disabled = disabled;
     }
 
+    const liveInspector = createWasmLiveInspector(api);
     let livePaused = false;
     function sendLiveCommand(command) {
       if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) return false;
       try {
-        liveSocket.send(encodeLiveInspectorCommandBinary(command));
+        liveSocket.send(liveInspector.encodeCommandBinary(command));
         return true;
       } catch {
         return false;
@@ -166,6 +165,7 @@ class BaryxReplayer extends HTMLElement {
       liveActive = false;
       livePaused = false;
       liveFrame = null;
+      liveInspector.reset();
       if (ws) {
         ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
         try { ws.close(); } catch { /* ignore */ }
@@ -293,6 +293,7 @@ class BaryxReplayer extends HTMLElement {
       updateLegend();
       ws.onopen = () => {
         if (liveSocket !== ws) return;
+        liveInspector.reset();
         setOfflineControlsDisabled(true);
         setLiveStatus('connected', zh ? '已连接 · 等待首帧…' : 'Connected · Waiting for frame…');
       };
@@ -320,7 +321,7 @@ class BaryxReplayer extends HTMLElement {
             );
             return;
           }
-          parsed = parseLiveInspectorBinaryFrame(event.data);
+          parsed = liveInspector.ingestBinary(event.data);
         } else {
           setLiveStatus(
             'error',
@@ -333,17 +334,6 @@ class BaryxReplayer extends HTMLElement {
         if (!parsed.ok) {
           setLiveStatus('error', zh ? `忽略畸形帧：${parsed.error}` : `Malformed frame: ${parsed.error}`);
           return;
-        }
-        if (parsed.frame.delta) {
-          const applied = applyBaryxDeltaToBodies(liveFrame, parsed.frame);
-          if (!applied.ok) {
-            setLiveStatus(
-              'error',
-              zh ? `增量帧等待关键帧或畸形：${applied.error}` : `Delta frame skipped: ${applied.error}`,
-            );
-            return;
-          }
-          parsed.frame.bodies = applied.bodies;
         }
         syncLiveFrame(parsed.frame);
       };

@@ -1,6 +1,7 @@
 //! Fixed-tick physics sandbox.
 mod car2d;
 mod draw;
+mod live_inspector;
 mod replayer;
 mod scenes;
 mod tumbler;

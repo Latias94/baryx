@@ -9,11 +9,13 @@ use alloc::{string::String, vec::Vec};
 
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod capture;
+mod session;
 mod wire;
 #[cfg(feature = "std")]
 mod ws;
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub use capture::*;
+pub use session::LiveInspectorSession;
 pub use wire::*;
 #[cfg(feature = "std")]
 pub use ws::{LiveInspectorServer, compute_websocket_accept, encode_ws_frame};
@@ -66,10 +68,34 @@ pub struct LiveInspectorBody {
     pub vel: [f32; 3],
     /// Local bounding half-extents `[hx, hy, hz]` in `m` (for 2D: `[hx, hy, 0.1]`).
     pub half_extents: [f32; 3],
-    /// World (or origin-relative) union shape AABB center `[cx, cy, cz]` in `m` (for 2D: `[cx, cy, 0.0]`).
-    pub center: [f32; 3],
-    /// World (or origin-relative) body center of mass `[mx, my, mz]` in `m` (for 2D: `[mx, my, 0.0]`).
-    pub com: [f32; 3],
+    /// Body-local union shape AABB center `[cx, cy, cz]` in `m` relative to `pos` (for 2D: `[cx, cy, 0.0]`).
+    pub local_center: [f32; 3],
+    /// Body-local center of mass `[mx, my, mz]` in `m` relative to `pos` (for 2D: `[mx, my, 0.0]`).
+    pub local_com: [f32; 3],
+}
+
+impl LiveInspectorBody {
+    fn rotate_local(&self, local: [f32; 3]) -> [f32; 3] {
+        use baryx_foundation::math::{Quat, Vec3};
+        let q = Quat::from_xyzw(self.rot[0], self.rot[1], self.rot[2], self.rot[3])
+            .normalize_or_identity_eps(1e-20);
+        let rotated = q.rotate(Vec3::new(local[0], local[1], local[2]));
+        [
+            self.pos[0] + rotated.x,
+            self.pos[1] + rotated.y,
+            self.pos[2] + rotated.z,
+        ]
+    }
+
+    /// World (or origin-relative) union shape AABB center derived from `pos`, `rot`, and `local_center`.
+    pub fn center(&self) -> [f32; 3] {
+        self.rotate_local(self.local_center)
+    }
+
+    /// World (or origin-relative) center of mass derived from `pos`, `rot`, and `local_com`.
+    pub fn com(&self) -> [f32; 3] {
+        self.rotate_local(self.local_com)
+    }
 }
 
 /// A solved contact witness in the camera-relative frame.

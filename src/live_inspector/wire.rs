@@ -84,8 +84,8 @@ impl LiveInspectorFrame {
             for (name, value) in [
                 ("vel", b.vel),
                 ("half_extents", b.half_extents),
-                ("center", b.center),
-                ("com", b.com),
+                ("center", b.center()),
+                ("com", b.com()),
             ] {
                 let _ = write!(out, ",\"{name}\":");
                 write_xyz(out, value);
@@ -117,6 +117,200 @@ impl LiveInspectorFrame {
             let _ = write!(out, ",\"color\":{}}}", line.color);
         });
         out.push('}');
+    }
+
+    /// Appends a complete JSON representation including binary-only metadata (`is_f64`,
+    /// `tick_exact`, `origin`, `world_positions`, `shapes`, and `telemetry`) for WASM/host
+    /// inspector bridges.
+    pub fn write_full_json(&self, out: &mut String) {
+        self.write_json(out);
+        debug_assert!(out.ends_with('}'));
+        out.pop();
+        let _ = write!(
+            out,
+            ",\"is_f64\":{},\"tick_exact\":\"{}\",\"origin\":",
+            self.is_f64, self.tick
+        );
+        write_xyz_f64(out, self.origin);
+        out.push_str(",\"world_positions\":[");
+        for (i, pos) in self.world_positions.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            write_xyz_f64(out, *pos);
+        }
+        out.push_str("],\"shapes\":[");
+        for (i, shape) in self.shapes.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"id\":{},\"id_exact\":\"{}\",\"body_id\":{},\"body_id_exact\":\"{}\",\"pos\":",
+                shape.id, shape.id, shape.body_id, shape.body_id
+            );
+            write_xyz(out, shape.pos);
+            out.push_str(",\"rot\":[");
+            write_json_f32(out, shape.rot[0]);
+            out.push(',');
+            write_json_f32(out, shape.rot[1]);
+            out.push(',');
+            write_json_f32(out, shape.rot[2]);
+            out.push(',');
+            write_json_f32(out, shape.rot[3]);
+            out.push_str("],\"geometry\":");
+            write_geometry_json(out, &shape.geometry);
+            out.push('}');
+        }
+        let _ = write!(
+            out,
+            "],\"telemetry\":{{\"awake_islands\":{},\"sleeping_islands\":{},\"profile\":",
+            self.telemetry.awake_islands, self.telemetry.sleeping_islands
+        );
+        if let Some(phases) = self.telemetry.profile {
+            out.push('[');
+            for (i, ns) in phases.iter().enumerate() {
+                if i != 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "\"{ns}\"");
+            }
+            out.push(']');
+        } else {
+            out.push_str("null");
+        }
+        out.push_str(",\"extensions\":[");
+        for (i, ext) in self.telemetry.extensions.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"id\":{},\"value\":\"{}\"}}", ext.id, ext.value);
+        }
+        out.push_str("]}}");
+    }
+}
+
+fn write_xyz_f64(out: &mut String, [x, y, z]: [f64; 3]) {
+    out.push('[');
+    write_json_f64(out, x);
+    out.push(',');
+    write_json_f64(out, y);
+    out.push(',');
+    write_json_f64(out, z);
+    out.push(']');
+}
+
+fn write_json_f64(out: &mut String, value: f64) {
+    let v = if !value.is_finite() || value == 0.0 {
+        0.0
+    } else {
+        value
+    };
+    let _ = write!(out, "{v}");
+}
+
+fn write_geometry_json(out: &mut String, g: &LiveInspectorGeometry) {
+    use LiveInspectorGeometry::*;
+    match *g {
+        Empty => out.push_str("{\"kind\":\"Empty\"}"),
+        Ball { center, radius } => {
+            out.push_str("{\"kind\":\"Ball\",\"center\":");
+            write_xyz(out, center);
+            out.push_str(",\"radius\":");
+            write_json_f32(out, radius);
+            out.push('}');
+        }
+        Box { half_extents } => {
+            out.push_str("{\"kind\":\"Box\",\"half_extents\":");
+            write_xyz(out, half_extents);
+            out.push('}');
+        }
+        Capsule {
+            a,
+            b,
+            radius_a,
+            radius_b,
+        } => {
+            out.push_str("{\"kind\":\"Capsule\",\"a\":");
+            write_xyz(out, a);
+            out.push_str(",\"b\":");
+            write_xyz(out, b);
+            out.push_str(",\"radius_a\":");
+            write_json_f32(out, radius_a);
+            out.push_str(",\"radius_b\":");
+            write_json_f32(out, radius_b);
+            out.push('}');
+        }
+        Cylinder {
+            half_height,
+            top_radius,
+            bottom_radius,
+        } => {
+            out.push_str("{\"kind\":\"Cylinder\",\"half_height\":");
+            write_json_f32(out, half_height);
+            out.push_str(",\"top_radius\":");
+            write_json_f32(out, top_radius);
+            out.push_str(",\"bottom_radius\":");
+            write_json_f32(out, bottom_radius);
+            out.push('}');
+        }
+        Segment { a, b, chain } => {
+            out.push_str("{\"kind\":\"Segment\",\"a\":");
+            write_xyz(out, a);
+            out.push_str(",\"b\":");
+            write_xyz(out, b);
+            let _ = write!(out, ",\"chain\":{chain}}}");
+        }
+        Convex { vertices } => {
+            let _ = write!(out, "{{\"kind\":\"Convex\",\"vertices\":{vertices}}}");
+        }
+        Mesh {
+            vertices,
+            triangles,
+        } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"Mesh\",\"vertices\":{vertices},\"triangles\":{triangles}}}"
+            );
+        }
+        HeightField { rows, cols } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"HeightField\",\"rows\":{rows},\"cols\":{cols}}}"
+            );
+        }
+        Voxels { dims, voxel_size } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"Voxels\",\"dims\":[{},{},{}],\"voxel_size\":",
+                dims[0], dims[1], dims[2]
+            );
+            write_xyz(out, voxel_size);
+            out.push('}');
+        }
+        HalfSpace { normal, offset } => {
+            out.push_str("{\"kind\":\"HalfSpace\",\"normal\":");
+            write_xyz(out, normal);
+            out.push_str(",\"offset\":");
+            write_json_f32(out, offset);
+            out.push('}');
+        }
+        RoundedTaperedCylinder {
+            half_height,
+            top_radius,
+            bottom_radius,
+            convex_radius,
+        } => {
+            out.push_str("{\"kind\":\"RoundedTaperedCylinder\",\"half_height\":");
+            write_json_f32(out, half_height);
+            out.push_str(",\"top_radius\":");
+            write_json_f32(out, top_radius);
+            out.push_str(",\"bottom_radius\":");
+            write_json_f32(out, bottom_radius);
+            out.push_str(",\"convex_radius\":");
+            write_json_f32(out, convex_radius);
+            out.push('}');
+        }
     }
 }
 
@@ -257,8 +451,8 @@ record!(
     rot,
     vel,
     half_extents,
-    center,
-    com
+    local_center,
+    local_com
 );
 record!(
     LiveInspectorProfile,
@@ -329,8 +523,8 @@ fn validate_body(b: &LiveInspectorBody, err: PhysicsError) -> Result<()> {
         || !all_finite_f32(&b.rot)
         || !all_finite_f32(&b.vel)
         || !all_finite_f32(&b.half_extents)
-        || !all_finite_f32(&b.center)
-        || !all_finite_f32(&b.com)
+        || !all_finite_f32(&b.local_center)
+        || !all_finite_f32(&b.local_com)
     {
         return Err(PhysicsError::NonFinite);
     }
@@ -1179,8 +1373,8 @@ mod tests {
                 rot: [0.0, 0.0, 0.0, 1.0],
                 vel: [0.0; 3],
                 half_extents: [0.5; 3],
-                center: [0.0; 3],
-                com: [0.0; 3],
+                local_center: [0.0; 3],
+                local_com: [0.0; 3],
             });
         }
         let json = frame.to_json();
@@ -1218,8 +1412,8 @@ mod tests {
                 rot: [0.0, 0.0, 0.0, 1.0],
                 vel: [0.0, -2.0, 0.0],
                 half_extents: [0.5, 0.5, 0.5],
-                center: [0.25, 1.5, 0.0],
-                com: [-0.0, 1.25, 0.0],
+                local_center: [0.25, 0.0, 0.0],
+                local_com: [-0.0, -0.25, 0.0],
             }],
             ..Default::default()
         };
@@ -1324,8 +1518,8 @@ mod tests {
             rot,
             vel: zero,
             half_extents: [1.; 3],
-            center: zero,
-            com: zero,
+            local_center: zero,
+            local_com: zero,
         });
         f.stats.bodies = 1;
         for (i, geometry) in [
@@ -1440,8 +1634,8 @@ mod tests {
                 rot,
                 vel: [0.; 3],
                 half_extents: [1.; 3],
-                center: [0.; 3],
-                com: [0.; 3],
+                local_center: [0.; 3],
+                local_com: [0.; 3],
             });
             f.shapes.push(LiveInspectorShape {
                 id,
@@ -1477,8 +1671,8 @@ mod tests {
             rot: [0., 0., 0., 1.],
             vel: [0.; 3],
             half_extents: [0.5; 3],
-            center: [0.; 3],
-            com: [0.; 3],
+            local_center: [0.; 3],
+            local_com: [0.; 3],
         });
         f.shapes.push(LiveInspectorShape {
             id: 1,

@@ -48,8 +48,7 @@ const ENTRY_POSITION_IS_DELTA: u8 = 1 << 1;
 const ENTRY_HAS_ROTATION: u8 = 1 << 2;
 const ENTRY_HAS_LINEAR_VELOCITY: u8 = 1 << 3;
 const ENTRY_HAS_ANGULAR_VELOCITY: u8 = 1 << 4;
-const ENTRY_WENT_TO_SLEEP: u8 = 1 << 5;
-const ENTRY_WOKE_UP: u8 = 1 << 6;
+const ENTRY_SLEEP_SHIFT: u8 = 5;
 const ENTRY_TELEPORTED: u8 = 1 << 7;
 
 /// Minimum wire width of one encoded body entry (`u64 BodyId + u8 flags`).
@@ -176,6 +175,35 @@ pub struct DeltaHeader {
     pub removed_count: u64,
 }
 
+/// Sleep state change encoded in the two lifecycle transition bits of a body delta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SleepTransition {
+    /// Preserve the prior sleep state.
+    Unchanged = 0,
+    /// Enter sleep.
+    Slept = 1,
+    /// Leave sleep.
+    Woke = 2,
+}
+
+impl SleepTransition {
+    /// Decode a standalone two-bit tag, rejecting reserved or extraneous bits.
+    pub const fn from_bits(bits: u8) -> Result<Self, PhysicsError> {
+        match bits {
+            0 => Ok(Self::Unchanged),
+            1 => Ok(Self::Slept),
+            2 => Ok(Self::Woke),
+            _ => Err(PhysicsError::BinaryMalformed),
+        }
+    }
+
+    /// Encode the canonical two-bit tag.
+    pub const fn to_bits(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Lifecycle transition flags carried alongside a body delta.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct BodyDeltaFlags {
@@ -185,6 +213,28 @@ pub struct BodyDeltaFlags {
     pub woke_up: bool,
     /// The body was explicitly teleported by the host.
     pub teleported: bool,
+}
+
+impl BodyDeltaFlags {
+    /// Construct flags from a canonical [`SleepTransition`] and teleport marker.
+    pub const fn from_transition(transition: SleepTransition, teleported: bool) -> Self {
+        Self {
+            went_to_sleep: matches!(transition, SleepTransition::Slept),
+            woke_up: matches!(transition, SleepTransition::Woke),
+            teleported,
+        }
+    }
+
+    /// Validate and return the canonical [`SleepTransition`], rejecting mutually
+    /// exclusive `went_to_sleep && woke_up`.
+    pub const fn sleep_transition(self) -> Result<SleepTransition, PhysicsError> {
+        match (self.went_to_sleep, self.woke_up) {
+            (false, false) => Ok(SleepTransition::Unchanged),
+            (true, false) => Ok(SleepTransition::Slept),
+            (false, true) => Ok(SleepTransition::Woke),
+            (true, true) => Err(PhysicsError::InvalidParameter),
+        }
+    }
 }
 
 /// Exclusive upper magnitude bound (`2^63`) for signed 64-bit dyadic lattice quantization.
@@ -867,7 +917,8 @@ fn entry_flags_byte(
     has_lin_vel: bool,
     has_ang_vel: bool,
     flags: BodyDeltaFlags,
-) -> u8 {
+) -> Result<u8, PhysicsError> {
+    let transition = flags.sleep_transition()?;
     let mut b = 0u8;
     if has_pos {
         b |= ENTRY_HAS_POSITION;
@@ -884,16 +935,11 @@ fn entry_flags_byte(
     if has_ang_vel {
         b |= ENTRY_HAS_ANGULAR_VELOCITY;
     }
-    if flags.went_to_sleep {
-        b |= ENTRY_WENT_TO_SLEEP;
-    }
-    if flags.woke_up {
-        b |= ENTRY_WOKE_UP;
-    }
+    b |= transition.to_bits() << ENTRY_SLEEP_SHIFT;
     if flags.teleported {
         b |= ENTRY_TELEPORTED;
     }
-    b
+    Ok(b)
 }
 
 /// Encodes a [`DeltaFrame2d`] into a BLAKE3-authenticated `BARYXDLT` v1 byte buffer.
@@ -943,7 +989,7 @@ pub fn encode_delta_2d_into(
                 b.linear_velocity.is_some(),
                 b.angular_velocity.is_some(),
                 b.flags,
-            );
+            )?;
             w.u8(ef)?;
             if let Some(pos) = b.position {
                 let coords = match pos {
@@ -1037,6 +1083,7 @@ pub fn decode_delta_2d_into(
         if ef & ENTRY_POSITION_IS_DELTA != 0 && ef & ENTRY_HAS_POSITION == 0 {
             return Err(PhysicsError::BinaryMalformed);
         }
+        let sleep_transition = SleepTransition::from_bits((ef >> ENTRY_SLEEP_SHIFT) & 0b11)?;
         let position = if ef & ENTRY_HAS_POSITION != 0 {
             let x = read_signed_varint(&mut r)?;
             let y = read_signed_varint(&mut r)?;
@@ -1071,11 +1118,7 @@ pub fn decode_delta_2d_into(
             rotation,
             linear_velocity,
             angular_velocity,
-            flags: BodyDeltaFlags {
-                went_to_sleep: ef & ENTRY_WENT_TO_SLEEP != 0,
-                woke_up: ef & ENTRY_WOKE_UP != 0,
-                teleported: ef & ENTRY_TELEPORTED != 0,
-            },
+            flags: BodyDeltaFlags::from_transition(sleep_transition, ef & ENTRY_TELEPORTED != 0),
         });
     }
 
@@ -1149,7 +1192,7 @@ pub fn encode_delta_3d_into(
                 b.linear_velocity.is_some(),
                 b.angular_velocity.is_some(),
                 b.flags,
-            );
+            )?;
             w.u8(ef)?;
             if let Some(pos) = b.position {
                 let coords = match pos {
@@ -1252,6 +1295,7 @@ pub fn decode_delta_3d_into(
         if ef & ENTRY_POSITION_IS_DELTA != 0 && ef & ENTRY_HAS_POSITION == 0 {
             return Err(PhysicsError::BinaryMalformed);
         }
+        let sleep_transition = SleepTransition::from_bits((ef >> ENTRY_SLEEP_SHIFT) & 0b11)?;
         let position = if ef & ENTRY_HAS_POSITION != 0 {
             let x = read_signed_varint(&mut r)?;
             let y = read_signed_varint(&mut r)?;
@@ -1301,11 +1345,7 @@ pub fn decode_delta_3d_into(
             rotation,
             linear_velocity,
             angular_velocity,
-            flags: BodyDeltaFlags {
-                went_to_sleep: ef & ENTRY_WENT_TO_SLEEP != 0,
-                woke_up: ef & ENTRY_WOKE_UP != 0,
-                teleported: ef & ENTRY_TELEPORTED != 0,
-            },
+            flags: BodyDeltaFlags::from_transition(sleep_transition, ef & ENTRY_TELEPORTED != 0),
         });
     }
 
@@ -1838,6 +1878,90 @@ mod tests {
                 Err(PhysicsError::BinaryMalformed),
                 "3D must reject non-canonical velocity varint q={bad_q}"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_sleep_transition_bits_on_encode_and_decode() {
+        let bad_flags = BodyDeltaFlags {
+            went_to_sleep: true,
+            woke_up: true,
+            teleported: false,
+        };
+        let frame_2d = DeltaFrame2d {
+            world_kind: WorldKind::World2d,
+            quant: DeltaQuantConfig::default(),
+            base_tick: 0,
+            target_tick: 1,
+            bodies: vec![BodyDelta2d {
+                body_id: BodyId::from_raw(0, 1),
+                position: None,
+                rotation: None,
+                linear_velocity: None,
+                angular_velocity: None,
+                flags: bad_flags,
+            }],
+            removed_bodies: Vec::new(),
+        };
+        assert_eq!(
+            encode_delta_2d(&frame_2d, &mut Vec::new()),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let frame_3d = DeltaFrame3d {
+            world_kind: WorldKind::World3d,
+            quant: DeltaQuantConfig::default(),
+            base_tick: 0,
+            target_tick: 1,
+            bodies: vec![BodyDelta3d {
+                body_id: BodyId::from_raw(0, 1),
+                position: None,
+                rotation: None,
+                linear_velocity: None,
+                angular_velocity: None,
+                flags: bad_flags,
+            }],
+            removed_bodies: Vec::new(),
+        };
+        assert_eq!(
+            encode_delta_3d(&frame_3d, &mut Vec::new()),
+            Err(PhysicsError::InvalidParameter)
+        );
+
+        let mut payload = Vec::new();
+        {
+            let mut w = BinaryWriter::new(&mut payload);
+            w.u64(BodyId::from_raw(0, 1).raw()).unwrap();
+            w.u8(0b11 << ENTRY_SLEEP_SHIFT).unwrap();
+        }
+        for (kind, is_3d) in [(WorldKind::World2d, false), (WorldKind::World3d, true)] {
+            let mut wire = Vec::new();
+            finalize_delta_frame(
+                &mut wire,
+                DeltaHeader {
+                    schema_major: DELTA_SCHEMA_MAJOR,
+                    schema_minor: DELTA_SCHEMA_MINOR,
+                    world_kind: kind,
+                    quant: DeltaQuantConfig::default(),
+                    flags: 0,
+                    base_tick: 0,
+                    target_tick: 1,
+                    body_count: 1,
+                    removed_count: 0,
+                },
+                &payload,
+            )
+            .unwrap();
+            if is_3d {
+                assert_eq!(
+                    decode_delta_3d(&wire, DeltaLimits::default()),
+                    Err(PhysicsError::BinaryMalformed)
+                );
+            } else {
+                assert_eq!(
+                    decode_delta_2d(&wire, DeltaLimits::default()),
+                    Err(PhysicsError::BinaryMalformed)
+                );
+            }
         }
     }
 }

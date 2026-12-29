@@ -1,19 +1,93 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import {
   DEBUG_FLAGS,
   LIVE_INSPECTOR_BINARY_MAGIC,
-  applyBaryxDeltaToBodies,
-  decodeBaryxDelta,
-  encodeLiveInspectorCommandBinary,
+  createWasmLiveInspector,
   encodeLiveInspectorCommandJson,
   paintLiveInspectorFrame,
-  parseLiveInspectorBinaryFrame,
   parseLiveInspectorFrame,
 } from '../src/components/live-inspector.js';
+
+const wasmBytes = await readFile(new URL('../public/wasm/baryx_demo.wasm', import.meta.url));
+const { instance: { exports: api } } = await WebAssembly.instantiate(wasmBytes, {});
+const live = createWasmLiveInspector(api);
+
+// Compact single-chunk / multi-chunk pure-JS BLAKE3-256 (test helper only, <= 1024 B packets)
+const BLAKE3_IV = new Uint32Array([
+  0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+  0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+]);
+const MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const rotr = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
+function g(state, a, b, c, d, mx, my) {
+  state[a] = (state[a] + state[b] + mx) >>> 0;
+  state[d] = rotr(state[d] ^ state[a], 16);
+  state[c] = (state[c] + state[d]) >>> 0;
+  state[b] = rotr(state[b] ^ state[c], 12);
+  state[a] = (state[a] + state[b] + my) >>> 0;
+  state[d] = rotr(state[d] ^ state[a], 8);
+  state[c] = (state[c] + state[d]) >>> 0;
+  state[b] = rotr(state[b] ^ state[c], 7);
+}
+function compress(cv, blockWords, counter, blockLen, flags) {
+  const s = new Uint32Array([
+    cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+    BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+    counter >>> 0, Math.floor(counter / 0x100000000) >>> 0, blockLen >>> 0, flags >>> 0,
+  ]);
+  let m = Uint32Array.from(blockWords);
+  for (let round = 0; round < 7; round++) {
+    g(s, 0, 4, 8, 12, m[0], m[1]); g(s, 1, 5, 9, 13, m[2], m[3]);
+    g(s, 2, 6, 10, 14, m[4], m[5]); g(s, 3, 7, 11, 15, m[6], m[7]);
+    g(s, 0, 5, 10, 15, m[8], m[9]); g(s, 1, 6, 11, 12, m[10], m[11]);
+    g(s, 2, 7, 8, 13, m[12], m[13]); g(s, 3, 4, 9, 14, m[14], m[15]);
+    if (round < 6) {
+      const next = new Uint32Array(16);
+      for (let i = 0; i < 16; i++) next[i] = m[MSG_PERM[i]];
+      m = next;
+    }
+  }
+  for (let i = 0; i < 8; i++) {
+    s[i] ^= s[i + 8];
+    s[i + 8] ^= cv[i];
+  }
+  return s;
+}
+function blake3SingleChunk(input) {
+  assert(input.byteLength <= 1024, 'test helper supports <= 1024-byte packets');
+  let cv = Uint32Array.from(BLAKE3_IV);
+  const blocks = Math.max(1, Math.ceil(input.byteLength / 64));
+  let out = null;
+  for (let b = 0; b < blocks; b++) {
+    const start = b * 64;
+    const end = Math.min(start + 64, input.byteLength);
+    const block = new Uint8Array(64);
+    block.set(input.subarray(start, end));
+    const view = new DataView(block.buffer);
+    const words = new Uint32Array(16);
+    for (let i = 0; i < 16; i++) words[i] = view.getUint32(i * 4, true);
+    let flags = 0;
+    if (b === 0) flags |= 1; // CHUNK_START
+    if (b === blocks - 1) flags |= 2 | 8; // CHUNK_END | ROOT
+    const state = compress(cv, words, 0, end - start, flags);
+    if (b === blocks - 1) out = state.subarray(0, 8);
+    else cv = state.subarray(0, 8);
+  }
+  const bytes = new Uint8Array(32);
+  const dv = new DataView(bytes.buffer);
+  for (let i = 0; i < 8; i++) dv.setUint32(i * 4, out[i], true);
+  return bytes;
+}
 
 class Writer {
   constructor() { this.chunks = []; }
   u8(v) { this.chunks.push(Uint8Array.of(v & 0xff)); }
+  u16(v) {
+    const b = new ArrayBuffer(2);
+    new DataView(b).setUint16(0, v & 0xffff, true);
+    this.chunks.push(new Uint8Array(b));
+  }
   u32(v) {
     const b = new ArrayBuffer(4);
     new DataView(b).setUint32(0, v >>> 0, true);
@@ -47,79 +121,196 @@ class Writer {
   }
 }
 
-const BIG_BODY_ID = (1n << 53n) + 42n; // 9007199254741034 (> Number.MAX_SAFE_INTEGER)
-const BIG_TICK = (1n << 54n) + 7n;
+function writeSignedVarint(w, vBig) {
+  let z = (vBig << 1n) ^ (vBig < 0n ? -1n : 0n);
+  while (true) {
+    let byte = Number(z & 0x7fn);
+    z >>= 7n;
+    if (z !== 0n) byte |= 0x80;
+    w.u8(byte);
+    if (z === 0n) break;
+  }
+}
 
-// 1. Canonical BARYXLI1 keyframe (payload tag 2: f64 world_positions + overlays + telemetry)
-{
+function buildAuthenticatedDelta({
+  worldKind,
+  posFracBits = 4,
+  velFracBits = 4,
+  quatPrecision = 0,
+  baseTick,
+  targetTick,
+  bodyCount,
+  removedCount,
+  payload,
+}) {
+  const prefix = new Writer();
+  prefix.bytes(new TextEncoder().encode('BARYXDLT'));
+  prefix.u16(1); prefix.u16(0);
+  prefix.u8(worldKind);
+  prefix.u8(posFracBits);
+  prefix.u8(velFracBits);
+  prefix.u8(quatPrecision);
+  prefix.u32(0); // flags
+  prefix.u64(BigInt(baseTick));
+  prefix.u64(BigInt(targetTick));
+  prefix.u64(BigInt(bodyCount));
+  prefix.u64(BigInt(removedCount));
+  prefix.u64(BigInt(payload.byteLength));
+  const prefixBytes = prefix.finish();
+  assert.equal(prefixBytes.byteLength, 60);
+  const hashInput = new Uint8Array(prefixBytes.byteLength + payload.byteLength);
+  hashInput.set(prefixBytes, 0);
+  hashInput.set(payload, prefixBytes.byteLength);
+  const checksum = blake3SingleChunk(hashInput);
+  const full = new Writer();
+  full.bytes(prefixBytes);
+  full.bytes(checksum);
+  full.bytes(payload);
+  return full.finish();
+}
+
+function buildBinaryFrame({
+  dim = 3,
+  isF64 = false,
+  payloadTag = 0,
+  tick = 0n,
+  origin = [0, 0, 0],
+  fixedDt = 1 / 60,
+  label = 'scene',
+  bodies = [],
+  worldPositions = [],
+  delta = null,
+  shapes = [],
+  contacts = [],
+  chunks = [],
+  lines = [],
+  extensions = [],
+  phaseNanos = null,
+}) {
   const w = new Writer();
   w.bytes(new TextEncoder().encode(LIVE_INSPECTOR_BINARY_MAGIC));
-  w.u8(3); // dim
-  w.u8(1); // is_f64
-  w.u8(2); // payload = bodies + world_positions
-  w.u64(BIG_TICK);
+  w.u8(dim);
+  w.u8(isF64 ? 1 : 0);
+  w.u8(payloadTag);
+  w.u64(BigInt(tick));
   const digest = new Uint8Array(32);
   for (let i = 0; i < 32; i++) digest[i] = i;
   w.bytes(digest);
-  w.f64(1000.5); w.f64(-2000.25); w.f64(3000.0); // origin
-  w.f32(1 / 60); // fixed_dt
-  const label = new TextEncoder().encode('contract-scene');
-  w.u32(label.byteLength);
-  w.bytes(label);
+  w.f64(origin[0]); w.f64(origin[1]); w.f64(origin[2]);
+  w.f32(fixedDt);
+  const labelBytes = new TextEncoder().encode(label);
+  w.u32(labelBytes.byteLength);
+  w.bytes(labelBytes);
   w.u64(11); w.u64(22); w.u64(33); w.u64(66); // profile
-  w.u32(1); w.u32(1); w.u32(0); w.u32(1); w.u32(2); // stats
+  w.u32(bodies.length); w.u32(bodies.length); w.u32(0); w.u32(contacts.length); w.u32(0); // stats
   w.u32(1); w.u32(0); // islands
-  w.u8(1); // has phase nanos
-  for (let i = 0; i < 10; i++) w.u64(BigInt(100 + i));
-  // 1 body
-  w.u32(1);
-  w.u64(BIG_BODY_ID);
-  w.u8(2); // dynamic
-  w.u8(1); // awake
-  for (const v of [1, 2, 3, 0, 0, 0, 1, 0.5, -0.5, 0.25, 0.5, 0.5, 0.5, 1, 2, 3, 1, 2, 3]) {
-    w.f32(v);
+  if (phaseNanos) {
+    w.u8(1);
+    for (const ns of phaseNanos) w.u64(ns);
+  } else {
+    w.u8(0);
   }
-  // 1 world_position (f64)
-  w.f64(1001.5); w.f64(-1998.25); w.f64(3003.0);
-  // 12 shapes covering all LiveInspectorGeometry tags 0..=11
-  w.u32(12);
-  const pushShapeHeader = id => {
-    w.u64(id); w.u64(BIG_BODY_ID);
+  if (payloadTag === 1) {
+    w.u32(delta.byteLength);
+    w.bytes(delta);
+  } else {
+    w.u32(bodies.length);
+    for (const b of bodies) {
+      w.u64(BigInt(b.id));
+      w.u8(b.kind ?? 2);
+      w.u8(b.awake === false ? 0 : 1);
+      for (const v of [
+        ...b.pos,
+        ...(b.rot ?? [0, 0, 0, 1]),
+        ...(b.vel ?? [0, 0, 0]),
+        ...(b.half_extents ?? [0.5, 0.5, 0.5]),
+        ...(b.local_center ?? [0, 0, 0]),
+        ...(b.local_com ?? [0, 0, 0]),
+      ]) {
+        w.f32(v);
+      }
+    }
+    if (payloadTag === 2) {
+      for (const wp of worldPositions) {
+        w.f64(wp[0]); w.f64(wp[1]); w.f64(wp[2]);
+      }
+    }
+  }
+  w.u32(shapes.length);
+  for (const writeShape of shapes) writeShape(w);
+  w.u32(contacts.length);
+  for (const c of contacts) {
+    w.f32(c.point[0]); w.f32(c.point[1]); w.f32(c.point[2]);
+    w.f32(c.normal[0]); w.f32(c.normal[1]); w.f32(c.normal[2]);
+    w.f32(c.normal_impulse);
+  }
+  w.u32(chunks.length);
+  for (const ch of chunks) {
+    w.f32(ch.min[0]); w.f32(ch.min[1]); w.f32(ch.min[2]);
+    w.f32(ch.max[0]); w.f32(ch.max[1]); w.f32(ch.max[2]);
+  }
+  w.u32(lines.length);
+  for (const l of lines) {
+    w.f32(l.a[0]); w.f32(l.a[1]); w.f32(l.a[2]);
+    w.f32(l.b[0]); w.f32(l.b[1]); w.f32(l.b[2]);
+    w.u32(l.color);
+  }
+  w.u32(extensions.length);
+  for (const ext of extensions) {
+    w.u32(ext.id); w.u64(ext.value);
+  }
+  return w.finish();
+}
+
+const BIG_BODY_ID = (1n << 53n) + 42n;
+const BIG_TICK = (1n << 54n) + 7n;
+
+// 1. Canonical BARYXLI1 keyframe (payload tag 2: f64 world_positions + all 12 geometries + overlays)
+{
+  const pushShape = (id, bodyId, emitGeom) => w => {
+    w.u64(id); w.u64(bodyId);
     w.f32(0); w.f32(0); w.f32(0);
     w.f32(0); w.f32(0); w.f32(0); w.f32(1);
+    emitGeom(w);
   };
-  pushShapeHeader(90n); w.u8(0); // Empty
-  pushShapeHeader(91n); w.u8(1); w.f32(0); w.f32(0); w.f32(0); w.f32(0.5); // Ball
-  pushShapeHeader(92n); w.u8(2); w.f32(1); w.f32(2); w.f32(3); // Box
-  pushShapeHeader(93n); w.u8(3); w.f32(0); w.f32(0); w.f32(0); w.f32(0); w.f32(1); w.f32(0); w.f32(0.2); w.f32(0.3); // Capsule
-  pushShapeHeader(94n); w.u8(4); w.f32(1); w.f32(0.4); w.f32(0.5); // Cylinder
-  pushShapeHeader(95n); w.u8(5); w.f32(0); w.f32(0); w.f32(0); w.f32(1); w.f32(0); w.f32(0); w.u8(1); // Segment
-  pushShapeHeader(96n); w.u8(6); w.u32(8); // Convex
-  pushShapeHeader(97n); w.u8(7); w.u32(12); w.u32(6); // Mesh
-  pushShapeHeader(98n); w.u8(8); w.u32(4); w.u32(4); // HeightField
-  pushShapeHeader(99n); w.u8(9); w.u32(2); w.u32(2); w.u32(2); w.f32(0.5); w.f32(0.5); w.f32(0.5); // Voxels
-  pushShapeHeader(100n); w.u8(10); w.f32(0); w.f32(1); w.f32(0); w.f32(0); // HalfSpace
-  pushShapeHeader(101n); w.u8(11); w.f32(1); w.f32(0.4); w.f32(0.6); w.f32(0.1); // RoundedTaperedCylinder
-  // 1 contact
-  w.u32(1);
-  w.f32(1); w.f32(0); w.f32(0);
-  w.f32(0); w.f32(1); w.f32(0);
-  w.f32(4.25);
-  // 1 chunk
-  w.u32(1);
-  w.f32(-10); w.f32(0); w.f32(-10);
-  w.f32(10); w.f32(5); w.f32(10);
-  // 1 line
-  w.u32(1);
-  w.f32(0); w.f32(0); w.f32(0);
-  w.f32(1); w.f32(2); w.f32(3);
-  w.u32(0xff8040ff);
-  // 1 extension metric
-  w.u32(1);
-  w.u32(7); w.u64(123456n);
+  const bytes = buildBinaryFrame({
+    dim: 3,
+    isF64: true,
+    payloadTag: 2,
+    tick: BIG_TICK,
+    origin: [1000.5, -2000.25, 3000.0],
+    label: 'contract-scene',
+    phaseNanos: Array.from({ length: 10 }, (_, i) => BigInt(100 + i)),
+    bodies: [{
+      id: BIG_BODY_ID,
+      pos: [1, 2, 3],
+      vel: [0.5, -0.5, 0.25],
+      local_center: [0, 0, 0],
+      local_com: [0, 0, 0],
+    }],
+    worldPositions: [[1001.5, -1998.25, 3003.0]],
+    shapes: [
+      pushShape(90n, BIG_BODY_ID, w => w.u8(0)),
+      pushShape(91n, BIG_BODY_ID, w => { w.u8(1); w.f32(0); w.f32(0); w.f32(0); w.f32(0.5); }),
+      pushShape(92n, BIG_BODY_ID, w => { w.u8(2); w.f32(1); w.f32(2); w.f32(3); }),
+      pushShape(93n, BIG_BODY_ID, w => { w.u8(3); w.f32(0); w.f32(0); w.f32(0); w.f32(0); w.f32(1); w.f32(0); w.f32(0.2); w.f32(0.3); }),
+      pushShape(94n, BIG_BODY_ID, w => { w.u8(4); w.f32(1); w.f32(0.4); w.f32(0.5); }),
+      pushShape(95n, BIG_BODY_ID, w => { w.u8(5); w.f32(0); w.f32(0); w.f32(0); w.f32(1); w.f32(0); w.f32(0); w.u8(1); }),
+      pushShape(96n, BIG_BODY_ID, w => { w.u8(6); w.u32(8); }),
+      pushShape(97n, BIG_BODY_ID, w => { w.u8(7); w.u32(12); w.u32(6); }),
+      pushShape(98n, BIG_BODY_ID, w => { w.u8(8); w.u32(4); w.u32(4); }),
+      pushShape(99n, BIG_BODY_ID, w => { w.u8(9); w.u32(2); w.u32(2); w.u32(2); w.f32(0.5); w.f32(0.5); w.f32(0.5); }),
+      pushShape(100n, BIG_BODY_ID, w => { w.u8(10); w.f32(0); w.f32(1); w.f32(0); w.f32(0); }),
+      pushShape(101n, BIG_BODY_ID, w => { w.u8(11); w.f32(1); w.f32(0.4); w.f32(0.6); w.f32(0.1); }),
+    ],
+    contacts: [{ point: [1, 0, 0], normal: [0, 1, 0], normal_impulse: 4.25 }],
+    chunks: [{ min: [-10, 0, -10], max: [10, 5, 10] }],
+    lines: [{ a: [0, 0, 0], b: [1, 2, 3], color: 0xff8040ff }],
+    extensions: [{ id: 7, value: 123456n }],
+  });
 
-  const bytes = w.finish();
-  const parsed = parseLiveInspectorBinaryFrame(bytes.buffer);
+  live.reset();
+  const parsed = live.ingestBinary(bytes.buffer);
   assert.equal(parsed.ok, true, `decode failed: ${parsed.error}`);
   const f = parsed.frame;
   assert.equal(f.dim, 3);
@@ -138,58 +329,244 @@ const BIG_TICK = (1n << 54n) + 7n;
   assert.equal(f.lines[0].color, 0xff8040ff);
   assert.equal(f.telemetry.extensions[0].value, 123456n);
 
-  // Reject legacy BARYXLI2 magic and trailing bytes.
+  // Reject legacy BARYXLI2 magic, trailing bytes, negative zero origin, and invalid geometry.
   const legacy = bytes.slice();
   legacy[7] = '2'.charCodeAt(0);
-  assert.equal(parseLiveInspectorBinaryFrame(legacy).ok, false);
+  assert.equal(live.ingestBinary(legacy).ok, false);
 
   const trailing = new Uint8Array(bytes.byteLength + 1);
   trailing.set(bytes);
-  assert.equal(parseLiveInspectorBinaryFrame(trailing).ok, false);
+  assert.equal(live.ingestBinary(trailing).ok, false);
 
-  // Reject negative half_extents, negative ball radius, zero voxel_size, and zero HalfSpace normal.
-  const makeBadShapeFrame = (halfExtentX, writeShape) => {
-    const bw = new Writer();
-    bw.bytes(new TextEncoder().encode(LIVE_INSPECTOR_BINARY_MAGIC));
-    bw.u8(3); bw.u8(0); bw.u8(0);
-    bw.u64(1n);
-    bw.bytes(new Uint8Array(32));
-    bw.f64(0); bw.f64(0); bw.f64(0);
-    bw.f32(1 / 60);
-    bw.u32(0);
-    bw.u64(0); bw.u64(0); bw.u64(0); bw.u64(0);
-    bw.u32(1); bw.u32(1); bw.u32(0); bw.u32(0); bw.u32(0);
-    bw.u32(0); bw.u32(0);
-    bw.u8(0);
-    bw.u32(1);
-    bw.u64(1n); bw.u8(2); bw.u8(1);
-    for (const v of [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, halfExtentX, 0.5, 0.5, 0, 0, 0, 0, 0, 0]) bw.f32(v);
-    bw.u32(writeShape ? 1 : 0);
-    if (writeShape) {
-      bw.u64(1n); bw.u64(1n);
-      bw.f32(0); bw.f32(0); bw.f32(0);
-      bw.f32(0); bw.f32(0); bw.f32(0); bw.f32(1);
-      writeShape(bw);
-    }
-    bw.u32(0); bw.u32(0); bw.u32(0); bw.u32(0);
-    return bw.finish();
-  };
-  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(-0.5, null)).ok, false);
-  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(0.5, bw => {
-    bw.u8(1); bw.f32(0); bw.f32(0); bw.f32(0); bw.f32(-0.1);
+  const negZeroOrigin = buildBinaryFrame({ dim: 3, origin: [-0.0, 0, 0], bodies: [] });
+  assert.equal(live.ingestBinary(negZeroOrigin).ok, false, '-0.0 origin must be rejected');
+
+  assert.equal(live.ingestBinary(buildBinaryFrame({
+    bodies: [{ id: 1n, pos: [0, 0, 0], half_extents: [-0.5, 0.5, 0.5] }],
   })).ok, false);
-  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(0.5, bw => {
-    bw.u8(9); bw.u32(1); bw.u32(1); bw.u32(1); bw.f32(0); bw.f32(1); bw.f32(1);
+  assert.equal(live.ingestBinary(buildBinaryFrame({
+    bodies: [{ id: 1n, pos: [0, 0, 0] }],
+    shapes: [pushShape(1n, 1n, w => { w.u8(1); w.f32(0); w.f32(0); w.f32(0); w.f32(-0.1); })],
   })).ok, false);
-  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(0.5, bw => {
-    bw.u8(10); bw.f32(0); bw.f32(0); bw.f32(0); bw.f32(0);
+  assert.equal(live.ingestBinary(buildBinaryFrame({
+    bodies: [{ id: 1n, pos: [0, 0, 0] }],
+    shapes: [pushShape(1n, 1n, w => { w.u8(9); w.u32(1); w.u32(1); w.u32(1); w.f32(0); w.f32(1); w.f32(1); })],
   })).ok, false);
-  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(0.5, bw => {
-    bw.u8(10); bw.f32(1e20); bw.f32(0); bw.f32(0); bw.f32(0);
+  assert.equal(live.ingestBinary(buildBinaryFrame({
+    bodies: [{ id: 1n, pos: [0, 0, 0] }],
+    shapes: [pushShape(1n, 1n, w => { w.u8(10); w.f32(0); w.f32(0); w.f32(0); w.f32(0); })],
   })).ok, false);
 }
 
-// 2. JSON v1 parser preserves id_exact > 2^53 - 1 and overlays
+// 2. f64 origin shift preserves 12.25 m precision & rejects i64 lattice overflow at posFracBits=52
+{
+  live.reset();
+  const kf = buildBinaryFrame({
+    dim: 3,
+    isF64: true,
+    payloadTag: 2,
+    tick: 10n,
+    origin: [0, 0, 0],
+    bodies: [{ id: 1n, pos: [1e9, 0, 0] }],
+    worldPositions: [[1_000_000_012.25, 0, 0]],
+  });
+  assert.equal(live.ingestBinary(kf).ok, true);
+
+  const emptyDelta = buildAuthenticatedDelta({
+    worldKind: 3, // World3dF64
+    baseTick: 10n,
+    targetTick: 11n,
+    bodyCount: 0,
+    removedCount: 0,
+    payload: new Uint8Array(0),
+  });
+  const shifted = buildBinaryFrame({
+    dim: 3,
+    isF64: true,
+    payloadTag: 1,
+    tick: 11n,
+    origin: [1e9, 0, 0],
+    delta: emptyDelta,
+  });
+  const res = live.ingestBinary(shifted);
+  assert.equal(res.ok, true, `origin shift failed: ${res.error}`);
+  assert.equal(res.frame.bodies[0].pos[0], 12.25, 'f64 world_position must survive origin shift');
+
+  // i64 overflow at posFracBits=52 must fail cleanly
+  const kfBig = buildBinaryFrame({
+    dim: 3,
+    isF64: true,
+    payloadTag: 2,
+    tick: 20n,
+    origin: [0, 0, 0],
+    bodies: [{ id: 1n, pos: [2047, 0, 0] }],
+    worldPositions: [[2047, 0, 0]],
+  });
+  assert.equal(live.ingestBinary(kfBig).ok, true);
+  const ovPayload = new Writer();
+  ovPayload.u64(1n);
+  ovPayload.u8((1 << 0) | (1 << 1));
+  writeSignedVarint(ovPayload, (1n << 63n) - 1n);
+  writeSignedVarint(ovPayload, 0n);
+  writeSignedVarint(ovPayload, 0n);
+  const ovDelta = buildAuthenticatedDelta({
+    worldKind: 3,
+    posFracBits: 52,
+    velFracBits: 12,
+    baseTick: 20n,
+    targetTick: 21n,
+    bodyCount: 1,
+    removedCount: 0,
+    payload: ovPayload.finish(),
+  });
+  const ovFrame = buildBinaryFrame({
+    dim: 3,
+    isF64: true,
+    payloadTag: 1,
+    tick: 21n,
+    origin: [0, 0, 0],
+    delta: ovDelta,
+  });
+  assert.equal(live.ingestBinary(ovFrame).ok, false, 'i64 dyadic overflow must be rejected');
+}
+
+// 3. Bits64 quaternion pure PI rotation rotates eccentric local_center & local_com
+{
+  live.reset();
+  const kf = buildBinaryFrame({
+    dim: 3,
+    isF64: false,
+    payloadTag: 0,
+    tick: 0n,
+    bodies: [{
+      id: 1n,
+      pos: [0, 0, 0],
+      rot: [0, 0, 0, 1],
+      local_center: [2, 0, 0],
+      local_com: [1, 0, 0],
+    }],
+  });
+  assert.equal(live.ingestBinary(kf).ok, true);
+  // Quaternion [0, 0, 1, 0] (PI around Z): verim smallest-three packs largest index in low 2 bits (2 = z), others = 0.
+  const rotPayload = new Writer();
+  rotPayload.u64(1n);
+  rotPayload.u8(1 << 2); // ENTRY_HAS_ROTATION
+  rotPayload.u64(2n);
+  const rotDelta = buildAuthenticatedDelta({
+    worldKind: 2, // World3d
+    quatPrecision: 1, // Bits64
+    baseTick: 0n,
+    targetTick: 1n,
+    bodyCount: 1,
+    removedCount: 0,
+    payload: rotPayload.finish(),
+  });
+  const rotFrame = buildBinaryFrame({
+    dim: 3,
+    isF64: false,
+    payloadTag: 1,
+    tick: 1n,
+    delta: rotDelta,
+  });
+  const res = live.ingestBinary(rotFrame);
+  assert.equal(res.ok, true, `Bits64 rotation failed: ${res.error}`);
+  assert(Math.abs(res.frame.bodies[0].center[0] + 2) < 1e-4, `center=${res.frame.bodies[0].center}`);
+  assert(Math.abs(res.frame.bodies[0].com[0] + 1) < 1e-4, `com=${res.frame.bodies[0].com}`);
+}
+
+// 4. 2D keyframe + 2D delta + BLAKE3 tamper + non-canonical vel + conflicting sleep bits rejection
+{
+  live.reset();
+  const kf2 = buildBinaryFrame({
+    dim: 2,
+    isF64: true,
+    payloadTag: 2,
+    tick: 10n,
+    origin: [100, 200, 0],
+    bodies: [
+      { id: 1n, pos: [1, 2, 0], local_center: [1, 0, 0], local_com: [0, 0.5, 0] },
+      { id: 2n, pos: [4, 5, 0] },
+    ],
+    worldPositions: [[101, 202, 0], [104, 205, 0]],
+  });
+  assert.equal(live.ingestBinary(kf2).ok, true);
+
+  const p2 = new Writer();
+  // Body 1: relative (+0.5, -0.25) -> (+8, -4) at fb=4, rot2 +PI/2 (u16 = 16384), vel (2, 0) -> (32, 0), went_to_sleep
+  p2.u64(1n);
+  p2.u8((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5));
+  writeSignedVarint(p2, 8n);
+  writeSignedVarint(p2, -4n);
+  p2.u16(16384);
+  writeSignedVarint(p2, 32n);
+  writeSignedVarint(p2, 0n);
+  // Removed body 2
+  p2.u64(2n);
+  const delta2 = buildAuthenticatedDelta({
+    worldKind: 1, // World2dF64
+    posFracBits: 4,
+    velFracBits: 4,
+    baseTick: 10n,
+    targetTick: 11n,
+    bodyCount: 1,
+    removedCount: 1,
+    payload: p2.finish(),
+  });
+
+  // Tampered BLAKE3 checksum must fail
+  const tamperedDelta = delta2.slice();
+  tamperedDelta[65] ^= 1;
+  assert.equal(live.ingestBinary(buildBinaryFrame({
+    dim: 2, isF64: true, payloadTag: 1, tick: 11n, origin: [100.5, 200, 0], delta: tamperedDelta,
+  })).ok, false, 'tampered BLAKE3 must be rejected');
+
+  // Non-canonical f32 velocity varint (velFracBits=0, q=2^24+1) must fail
+  const badVelPayload = new Writer();
+  badVelPayload.u64(1n);
+  badVelPayload.u8(1 << 3);
+  writeSignedVarint(badVelPayload, (1n << 24n) + 1n);
+  writeSignedVarint(badVelPayload, 0n);
+  const badVelDelta = buildAuthenticatedDelta({
+    worldKind: 1, posFracBits: 4, velFracBits: 0, baseTick: 10n, targetTick: 11n,
+    bodyCount: 1, removedCount: 0, payload: badVelPayload.finish(),
+  });
+  assert.equal(live.ingestBinary(buildBinaryFrame({
+    dim: 2, isF64: true, payloadTag: 1, tick: 11n, origin: [100, 200, 0], delta: badVelDelta,
+  })).ok, false, 'non-canonical velocity varint must be rejected');
+
+  // Simultaneous went_to_sleep | woke_up must fail
+  const badSleepPayload = new Writer();
+  badSleepPayload.u64(1n);
+  badSleepPayload.u8((1 << 5) | (1 << 6));
+  const badSleepDelta = buildAuthenticatedDelta({
+    worldKind: 1, posFracBits: 4, velFracBits: 4, baseTick: 10n, targetTick: 11n,
+    bodyCount: 1, removedCount: 0, payload: badSleepPayload.finish(),
+  });
+  assert.equal(live.ingestBinary(buildBinaryFrame({
+    dim: 2, isF64: true, payloadTag: 1, tick: 11n, origin: [100, 200, 0], delta: badSleepDelta,
+  })).ok, false, 'conflicting sleep transition bits must be rejected');
+
+  // Valid 2D delta succeeds on single pass
+  const res2 = live.ingestBinary(buildBinaryFrame({
+    dim: 2, isF64: true, payloadTag: 1, tick: 11n, origin: [100.5, 200, 0], delta: delta2,
+  }));
+  assert.equal(res2.ok, true, `2D delta failed: ${res2.error}`);
+  assert.equal(res2.frame.bodies.length, 1);
+  assert.equal(res2.frame.bodies[0].id_exact, '1');
+  assert.deepEqual(res2.frame.bodies[0].pos, [1.0, 1.75, 0.0]);
+  assert.deepEqual(res2.frame.bodies[0].vel, [2, 0, 0]);
+  assert.equal(res2.frame.bodies[0].awake, false);
+  assert(Math.abs(res2.frame.bodies[0].center[0] - 1.0) < 1e-3);
+  assert(Math.abs(res2.frame.bodies[0].center[1] - 2.75) < 1e-3);
+
+  // Delta before keyframe fails after reset
+  live.reset();
+  assert.equal(live.ingestBinary(buildBinaryFrame({
+    dim: 2, isF64: true, payloadTag: 1, tick: 11n, origin: [100, 200, 0], delta: delta2,
+  })).ok, false);
+}
+
+// 5. JSON v1 parser preserves id_exact > 2^53 - 1 and overlays
 {
   const parsed = parseLiveInspectorFrame(JSON.stringify({
     v: 1,
@@ -221,15 +598,15 @@ const BIG_TICK = (1n << 54n) + 7n;
   assert.equal(parsed.frame.lines.length, 1);
 }
 
-// 3. Binary & JSON LiveInspectorCommand encoders match Rust layout exactly
+// 6. WASM binary & JSON LiveInspectorCommand encoders match Rust layout exactly
 {
-  assert.deepEqual([...encodeLiveInspectorCommandBinary({ cmd: 'pause' })], [0]);
-  assert.deepEqual([...encodeLiveInspectorCommandBinary({ cmd: 'resume' })], [1]);
-  assert.deepEqual([...encodeLiveInspectorCommandBinary({ cmd: 'step', count: 3 })], [2, 3, 0, 0, 0]);
-  assert.equal(encodeLiveInspectorCommandBinary({ cmd: 'scrub', tick: BIG_TICK }).byteLength, 9);
-  assert.deepEqual([...encodeLiveInspectorCommandBinary({ cmd: 'select', body_id: null })], [4, 0]);
-  assert.equal(encodeLiveInspectorCommandBinary({ cmd: 'select', body_id: BIG_BODY_ID }).byteLength, 10);
-  const dragNegZero = encodeLiveInspectorCommandBinary({
+  assert.deepEqual([...live.encodeCommandBinary({ cmd: 'pause' })], [0]);
+  assert.deepEqual([...live.encodeCommandBinary({ cmd: 'resume' })], [1]);
+  assert.deepEqual([...live.encodeCommandBinary({ cmd: 'step', count: 3 })], [2, 3, 0, 0, 0]);
+  assert.equal(live.encodeCommandBinary({ cmd: 'scrub', tick: BIG_TICK }).byteLength, 9);
+  assert.deepEqual([...live.encodeCommandBinary({ cmd: 'select', body_id: null })], [4, 0]);
+  assert.equal(live.encodeCommandBinary({ cmd: 'select', body_id: BIG_BODY_ID }).byteLength, 10);
+  const dragNegZero = live.encodeCommandBinary({
     cmd: 'pick_drag',
     body_id: BIG_BODY_ID,
     target: [-0.0, -0.0, 3],
@@ -245,120 +622,7 @@ const BIG_TICK = (1n << 54n) + 7n;
   );
 }
 
-// 4. BARYXDLT incremental delta decoding and body application (updates + removals + sleep)
-{
-  const writeSignedVarint = (w, vBig) => {
-    let z = (vBig << 1n) ^ (vBig < 0n ? -1n : 0n);
-    while (true) {
-      let byte = Number(z & 0x7fn);
-      z >>= 7n;
-      if (z !== 0n) byte |= 0x80;
-      w.u8(byte);
-      if (z === 0n) break;
-    }
-  };
-  const payloadW = new Writer();
-  // Body 1: relative pos (+0.5, -0.25, +1.0) at posFracBits=4 -> (+8, -4, +16), linear vel (2, 0, 0) at velFracBits=4 -> (32, 0, 0), went_to_sleep
-  payloadW.u64(1n);
-  payloadW.u8((1 << 0) | (1 << 1) | (1 << 3) | (1 << 5));
-  writeSignedVarint(payloadW, 8n);
-  writeSignedVarint(payloadW, -4n);
-  writeSignedVarint(payloadW, 16n);
-  writeSignedVarint(payloadW, 32n);
-  writeSignedVarint(payloadW, 0n);
-  writeSignedVarint(payloadW, 0n);
-  // Removed body 2
-  payloadW.u64(2n);
-  const payload = payloadW.finish();
-
-  const dw = new Writer();
-  dw.bytes(new TextEncoder().encode('BARYXDLT'));
-  // schema_major=1, schema_minor=0
-  dw.u8(1); dw.u8(0); dw.u8(0); dw.u8(0);
-  dw.u8(2); // World3d
-  dw.u8(4); // posFracBits
-  dw.u8(4); // velFracBits
-  dw.u8(0); // quatPrecision Bits32
-  dw.u32(0); // flags
-  dw.u64(10n); // base_tick
-  dw.u64(11n); // target_tick
-  dw.u64(1n); // body_count
-  dw.u64(1n); // removed_count
-  dw.u64(BigInt(payload.byteLength));
-  dw.bytes(new Uint8Array(32)); // checksum placeholder
-  dw.bytes(payload);
-  const deltaBytes = dw.finish();
-
-  const decoded = decodeBaryxDelta(deltaBytes);
-  assert.equal(decoded.ok, true, `delta decode failed: ${decoded.error}`);
-  assert.equal(decoded.delta.bodies.length, 1);
-  assert.deepEqual(decoded.delta.removed, ['2']);
-
-  const prevFrame = {
-    dim: 3,
-    is_f64: false,
-    tick: 10,
-    tick_exact: '10',
-    origin: [0, 0, 0],
-    bodies: [
-      { id: 1, id_exact: '1', kind: 2, awake: true, pos: [1, 2, 3], rot: [0, 0, 0, 1], vel: [0, 0, 0], half_extents: [0.5, 0.5, 0.5], center: [1, 2, 3], com: [1, 2, 3] },
-      { id: 2, id_exact: '2', kind: 2, awake: true, pos: [4, 5, 6], rot: [0, 0, 0, 1], vel: [0, 0, 0], half_extents: [0.5, 0.5, 0.5], center: [4, 5, 6], com: [4, 5, 6] },
-    ],
-  };
-  const applied = applyBaryxDeltaToBodies(prevFrame, {
-    dim: 3,
-    is_f64: false,
-    tick: 11,
-    tick_exact: '11',
-    origin: [0, 0, 0],
-    delta: deltaBytes,
-  });
-  assert.equal(applied.ok, true, `delta apply failed: ${applied.error}`);
-  assert.equal(applied.bodies.length, 1);
-  assert.equal(applied.bodies[0].id_exact, '1');
-  assert.deepEqual(applied.bodies[0].pos, [1.5, 1.75, 4.0]);
-  assert.deepEqual(applied.bodies[0].center, [1.5, 1.75, 4.0]);
-  assert.deepEqual(applied.bodies[0].vel, [2, 0, 0]);
-  assert.equal(applied.bodies[0].awake, false);
-
-  // Delta before first keyframe, tick continuity gaps, target_tick mismatch, and prev/next worldKind/is_f64 mismatch must all fail.
-  assert.equal(applyBaryxDeltaToBodies(null, { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
-  assert.equal(applyBaryxDeltaToBodies({ ...prevFrame, tick: 9, tick_exact: '9' }, { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
-  assert.equal(applyBaryxDeltaToBodies(prevFrame, { dim: 3, is_f64: false, tick: 12, tick_exact: '12', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
-  assert.equal(applyBaryxDeltaToBodies(prevFrame, { dim: 3, is_f64: true, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
-  assert.equal(applyBaryxDeltaToBodies({ ...prevFrame, is_f64: true }, { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
-
-  // Unknown body receiving a Relative delta or velocity-only delta (no position) must be skipped instead of materialized at origin.
-  const appliedUnknown = applyBaryxDeltaToBodies(
-    { ...prevFrame, bodies: [prevFrame.bodies[1]] },
-    { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [100, 0, 0], delta: deltaBytes },
-  );
-  assert.equal(appliedUnknown.ok, true);
-  assert.equal(appliedUnknown.bodies.length, 0, 'unknown body with relative delta must not materialize');
-
-  const velOnlyPayload = new Writer();
-  velOnlyPayload.u64(99n);
-  velOnlyPayload.u8(1 << 3); // velocity only, no position
-  writeSignedVarint(velOnlyPayload, 16n);
-  writeSignedVarint(velOnlyPayload, 0n);
-  writeSignedVarint(velOnlyPayload, 0n);
-  const velOnlyBodyBytes = velOnlyPayload.finish();
-  const vw = new Writer();
-  vw.bytes(new TextEncoder().encode('BARYXDLT'));
-  vw.u8(1); vw.u8(0); vw.u8(0); vw.u8(0);
-  vw.u8(2); vw.u8(4); vw.u8(4); vw.u8(0); vw.u32(0);
-  vw.u64(10n); vw.u64(11n); vw.u64(1n); vw.u64(0n); vw.u64(BigInt(velOnlyBodyBytes.byteLength));
-  vw.bytes(new Uint8Array(32));
-  vw.bytes(velOnlyBodyBytes);
-  const appliedVelOnly = applyBaryxDeltaToBodies(
-    prevFrame,
-    { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: vw.finish() },
-  );
-  assert.equal(appliedVelOnly.ok, true);
-  assert.equal(appliedVelOnly.bodies.length, 2, 'unknown body with velocity-only delta must not materialize at origin');
-}
-
-// 5. Shared DEBUG_FLAGS bitmask contract: Contacts uses bit 1 (not BVH bit 4)
+// 7. Shared DEBUG_FLAGS bitmask contract: Contacts uses bit 1 (not BVH bit 4)
 {
   const makeMockCanvas = () => {
     const fills = [];
@@ -403,4 +667,4 @@ const BIG_TICK = (1n << 54n) + 7n;
   );
 }
 
-console.log('live-inspector BARYXLI1 + BARYXDLT + command + overlay bitmask contract tests passed');
+console.log('WASM-backed live-inspector BARYXLI1 + BLAKE3 BARYXDLT + command + overlay bitmask contract tests passed');

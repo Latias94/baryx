@@ -1,5 +1,5 @@
 //! Shared comparison and delta values for both dimensions.
-use baryx_foundation::error::PhysicsError;
+pub use baryx_foundation::binary::SleepTransition;
 
 /// Two field values in comparison order. Floating-point values retain their raw bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,38 +41,10 @@ pub enum DiffValue {
     },
 }
 
-/// Sleep state change encoded in a body delta.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SleepTransition {
-    /// Preserve the prior state.
-    Unchanged = 0,
-    /// Enter sleep.
-    Slept = 1,
-    /// Leave sleep.
-    Woke = 2,
-}
-
-impl SleepTransition {
-    /// Decode a standalone tag, rejecting reserved or extraneous bits.
-    pub const fn from_bits(bits: u8) -> Result<Self, PhysicsError> {
-        match bits {
-            0 => Ok(Self::Unchanged),
-            1 => Ok(Self::Slept),
-            2 => Ok(Self::Woke),
-            _ => Err(PhysicsError::BinaryMalformed),
-        }
-    }
-
-    /// Encode the canonical two-bit tag.
-    pub const fn to_bits(self) -> u8 {
-        self as u8
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baryx_foundation::error::PhysicsError;
 
     #[test]
     fn sleep_transition_roundtrips_only_defined_tags() {

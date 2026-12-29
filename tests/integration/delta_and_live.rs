@@ -1280,13 +1280,15 @@ mod inspector_geometry {
         assert_eq!(f2.bodies.len(), 1);
         let body2 = f2.bodies[0];
         // Local (1, 0) rotated +90 deg = (0, 1) -> world center = (2, 2, 0).
-        assert!(abs_f32(body2.center[0] - 2.0) < 1e-4);
-        assert!(abs_f32(body2.center[1] - 2.0) < 1e-4);
-        assert_eq!(body2.center[2], 0.0);
+        let center2 = body2.center();
+        assert!(abs_f32(center2[0] - 2.0) < 1e-4);
+        assert!(abs_f32(center2[1] - 2.0) < 1e-4);
+        assert_eq!(center2[2], 0.0);
         // Local COM (0, 2) rotated +90 deg = (-2, 0) -> world com = (0, 1, 0).
-        assert!(abs_f32(body2.com[0] - 0.0) < 1e-4);
-        assert!(abs_f32(body2.com[1] - 1.0) < 1e-4);
-        assert_eq!(body2.com[2], 0.0);
+        let com2 = body2.com();
+        assert!(abs_f32(com2[0] - 0.0) < 1e-4);
+        assert!(abs_f32(com2[1] - 1.0) < 1e-4);
+        assert_eq!(com2[2], 0.0);
 
         // 3D: OffsetCenterOfMassShape3d + offset local shape transform on rotated body.
         let mut w3 = d3::World3d::new();
@@ -1310,13 +1312,15 @@ mod inspector_geometry {
         assert_eq!(f3.bodies.len(), 1);
         let body3 = f3.bodies[0];
         // Local (1, 0, 0) rotated +90 deg around Y = (0, 0, -1) -> world center = (3, 4, 4).
-        assert!(abs_f32(body3.center[0] - 3.0) < 1e-4);
-        assert!(abs_f32(body3.center[1] - 4.0) < 1e-4);
-        assert!(abs_f32(body3.center[2] - 4.0) < 1e-4);
+        let center3 = body3.center();
+        assert!(abs_f32(center3[0] - 3.0) < 1e-4);
+        assert!(abs_f32(center3[1] - 4.0) < 1e-4);
+        assert!(abs_f32(center3[2] - 4.0) < 1e-4);
         // True world COM includes OffsetCenterOfMass (-0.5 on Y) -> (3, 3.5, 4).
-        assert!(abs_f32(body3.com[0] - 3.0) < 1e-4);
-        assert!(abs_f32(body3.com[1] - 3.5) < 1e-4);
-        assert!(abs_f32(body3.com[2] - 4.0) < 1e-4);
+        let com3 = body3.com();
+        assert!(abs_f32(com3[0] - 3.0) < 1e-4);
+        assert!(abs_f32(com3[1] - 3.5) < 1e-4);
+        assert!(abs_f32(com3[2] - 4.0) < 1e-4);
     }
 }
 
