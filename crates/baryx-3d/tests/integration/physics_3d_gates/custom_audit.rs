@@ -40,7 +40,7 @@ impl UserConstraint for Block {
     }
     fn prepare_step(&mut self, c: &mut ConstraintStageContext<'_>) {
         if self.action == Action::Rebind {
-            *c = ConstraintStageContext::new(0, 0, 0., 0, false, &mut []);
+            *c = ConstraintStageContext::new(0, 0, 1, 0., 0, false, &mut []);
         }
     }
     fn prepare_substep(&mut self, c: &mut ConstraintStageContext<'_>) {
@@ -50,6 +50,7 @@ impl UserConstraint for Block {
                 *c = ConstraintStageContext::new(
                     0,
                     0,
+                    1,
                     0.,
                     0,
                     false,
@@ -65,7 +66,7 @@ impl UserConstraint for Block {
             Action::NoWarm => panic!("warm start disabled"),
             Action::Rebind => {
                 assert_eq!(c.rows()[0].bias, 2.);
-                *c = ConstraintStageContext::new(0, 0, 0., 0, false, &mut []);
+                *c = ConstraintStageContext::new(0, 0, 1, 0., 0, false, &mut []);
             }
             _ => {}
         }
@@ -81,6 +82,7 @@ impl UserConstraint for Block {
                 *c = ConstraintStageContext::new(
                     0,
                     0,
+                    1,
                     0.,
                     0,
                     false,

@@ -834,12 +834,12 @@ impl Custom {
                 &mut ConstraintStageContext::new(
                     s.tick,
                     0,
+                    b.steps,
                     b.h,
                     b.ordinal,
                     false,
                     &mut b.candidate[..b.count],
                 )
-                .with_substeps(b.steps)
                 .with_live_supports(&b.live)
                 .with_sleeping_supports(&b.sleeping_passive),
             );
@@ -914,12 +914,12 @@ impl Custom {
                             &mut ConstraintStageContext::new(
                                 tick,
                                 step,
+                                b.steps,
                                 b.h,
                                 b.ordinal,
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
-                            .with_substeps(b.steps)
                             .with_live_supports(&b.live)
                             .with_sleeping_supports(&b.sleeping_passive),
                         );
@@ -935,12 +935,12 @@ impl Custom {
                             &mut ConstraintStageContext::new(
                                 tick,
                                 step,
+                                b.steps,
                                 b.h,
                                 b.ordinal,
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
-                            .with_substeps(b.steps)
                             .with_live_supports(&b.live)
                             .with_sleeping_supports(&b.sleeping_passive),
                         );
@@ -972,12 +972,12 @@ impl Custom {
                                 &mut ConstraintStageContext::new(
                                     tick,
                                     step,
+                                    b.steps,
                                     b.h,
                                     b.ordinal,
                                     apply_bias,
                                     &mut b.candidate[..count],
                                 )
-                                .with_substeps(b.steps)
                                 .with_live_supports(&b.live)
                                 .with_sleeping_supports(&b.sleeping_passive),
                             );
@@ -1007,12 +1007,12 @@ impl Custom {
                             &mut ConstraintStageContext::new(
                                 tick,
                                 step,
+                                b.steps,
                                 b.h,
                                 b.ordinal,
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
-                            .with_substeps(b.steps)
                             .with_live_supports(&b.live)
                             .with_sleeping_supports(&b.sleeping_passive),
                         );
@@ -1034,12 +1034,12 @@ impl Custom {
                             &ConstraintStageContext::new(
                                 tick,
                                 step,
+                                b.steps,
                                 b.h,
                                 b.ordinal,
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
-                            .with_substeps(b.steps)
                             .with_live_supports(&b.live)
                             .with_sleeping_supports(&b.sleeping_passive),
                         );

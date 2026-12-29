@@ -98,7 +98,7 @@ impl UserConstraint for Rows {
         match self.mode {
             Mode::Take => {
                 c.rows_mut()[0].impulse = 0.1;
-                *c = ConstraintStageContext::new(0, 0, 0., 0, false, &mut []);
+                *c = ConstraintStageContext::new(0, 0, 1, 0., 0, false, &mut []);
             }
             Mode::Timed if c.step == 91 => c.rows_mut()[0].impulse = 0.1,
             Mode::Push => c.rows_mut()[0].impulse = 0.1,

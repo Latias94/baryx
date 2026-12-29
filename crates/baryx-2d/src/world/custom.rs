@@ -183,6 +183,7 @@ struct CustomBlock2d {
     owners: Vec<SolverOwner>,
     ends: Vec<Endpoint2d>,
     h: f32,
+    steps: u32,
 }
 
 impl Clone for CustomBlock2d {
@@ -201,6 +202,7 @@ impl Clone for CustomBlock2d {
             owners: Vec::new(),
             ends: Vec::new(),
             h: 0.0,
+            steps: 1,
         }
     }
     fn clone_from(&mut self, other: &Self) {
@@ -509,6 +511,7 @@ impl Custom2d {
         graph: &mut ConstraintGraph,
         tick: u64,
         h: f32,
+        substeps: u32,
         enable_warm_starting: bool,
     ) -> Result<(), PhysicsError> {
         self.order.clear();
@@ -590,6 +593,7 @@ impl Custom2d {
                 });
             }
             b.h = h;
+            b.steps = substeps.max(1);
             graph.try_reserve_color_owners(&b.owners)?;
             if b.invalid(&scratch.awake_states) {
                 b.clear();
@@ -610,6 +614,7 @@ impl Custom2d {
                 &mut ConstraintStageContext::new(
                     tick,
                     0,
+                    b.steps,
                     b.h,
                     b.ordinal,
                     false,
@@ -673,6 +678,7 @@ impl Custom2d {
                         &mut ConstraintStageContext::new(
                             tick,
                             step,
+                            b.steps,
                             b.h,
                             b.ordinal,
                             apply_bias,
@@ -690,6 +696,7 @@ impl Custom2d {
                         &mut ConstraintStageContext::new(
                             tick,
                             step,
+                            b.steps,
                             b.h,
                             b.ordinal,
                             apply_bias,
@@ -724,6 +731,7 @@ impl Custom2d {
                             &mut ConstraintStageContext::new(
                                 tick,
                                 step,
+                                b.steps,
                                 b.h,
                                 b.ordinal,
                                 apply_bias,
@@ -759,6 +767,7 @@ impl Custom2d {
                         &mut ConstraintStageContext::new(
                             tick,
                             step,
+                            b.steps,
                             b.h,
                             b.ordinal,
                             apply_bias,
@@ -785,6 +794,7 @@ impl Custom2d {
                         &ConstraintStageContext::new(
                             tick,
                             step,
+                            b.steps,
                             b.h,
                             b.ordinal,
                             apply_bias,
@@ -975,6 +985,7 @@ impl Custom2d {
                 owners,
                 ends: Vec::new(),
                 h: 0.0,
+                steps: 1,
             });
         }
         Ok(Self {
@@ -1192,6 +1203,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             owners,
             ends: Vec::new(),
             h: 0.0,
+            steps: 1,
         });
         Ok(id)
     }

@@ -659,6 +659,8 @@ impl ArticulationTree {
 #[derive(Default)]
 pub struct ArticulationPredictScratch {
     model: Option<ArticulationTree>,
+    base_states: Vec<State>,
+    base_soft_twist: Vec<Option<f32>>,
     velocities: Vec<(Vec3, Vec3)>,
 }
 impl ArticulationPredictScratch {
@@ -673,6 +675,8 @@ impl ArticulationPredictScratch {
         let model = self.model.as_mut().ok_or(INVALID)?;
         let old = core::mem::replace(&mut model.links, source.links.clone());
         model.states.clone_from(&source.states);
+        model.drives.clone_from(&source.drives);
+        model.wrenches.clone_from(&source.wrenches);
         model.soft_limits.clone_from(&source.soft_limits);
         model.feedforward_tau.clone_from(&source.feedforward_tau);
         model
@@ -685,6 +689,66 @@ impl ArticulationPredictScratch {
         let result = f(model, &mut self.velocities);
         model.links = old;
         result
+    }
+    fn evaluate_prepared<T>(
+        &mut self,
+        source: &ArticulationTree,
+        f: impl FnOnce(
+            &mut ArticulationTree,
+            &mut Vec<State>,
+            &mut Vec<Option<f32>>,
+            &mut Vec<(Vec3, Vec3)>,
+        ) -> Checked<T>,
+    ) -> Checked<T> {
+        if self.base_states.len() != source.link_count()
+            || self.base_soft_twist.len() != source.link_count()
+        {
+            return Err(INVALID);
+        }
+        if self.model.is_none() {
+            self.model = Some(ArticulationTree::new(Base::Fixed, Transform3::IDENTITY)?);
+        }
+        let model = self.model.as_mut().ok_or(INVALID)?;
+        let old = core::mem::replace(&mut model.links, source.links.clone());
+        model.states.clone_from(&self.base_states);
+        model.drives.clone_from(&source.drives);
+        model.wrenches.clone_from(&source.wrenches);
+        model.soft_limits.clone_from(&source.soft_limits);
+        model.feedforward_tau.clone_from(&source.feedforward_tau);
+        model.soft_twist_branch.clone_from(&self.base_soft_twist);
+        model.gravity_compensation = source.gravity_compensation;
+        model.max_mass = source.max_mass;
+        model.min_mass_moment = source.min_mass_moment;
+        model.reset_binary_scratch();
+        let result = f(
+            model,
+            &mut self.base_states,
+            &mut self.base_soft_twist,
+            &mut self.velocities,
+        );
+        model.links = old;
+        result
+    }
+    fn write_com_velocity_delta(
+        links: &[Link],
+        before: &[State],
+        after: &[State],
+        velocities: &mut Vec<(Vec3, Vec3)>,
+        out: &mut [(Vec3, Vec3)],
+    ) -> Checked<bool> {
+        velocities.clear();
+        let mut changed = false;
+        for (i, l) in links.iter().enumerate() {
+            let b = before[i].v.rotate(before[i].world.q).checked()?;
+            let a = after[i].v.rotate(after[i].world.q).checked()?;
+            let dw = a.angular - b.angular;
+            let arm = before[i].world.q.rotate(l.com);
+            let dv = vector(a.linear - b.linear + dw.cross(arm))?;
+            changed |= dv != Vec3::ZERO || dw != Vec3::ZERO;
+            velocities.push((dv, vector(dw)?));
+        }
+        out[..velocities.len()].copy_from_slice(velocities);
+        Ok(changed)
     }
     pub(crate) fn solve_ik(
         &mut self,
@@ -724,6 +788,198 @@ impl ArticulationPredictScratch {
             Ok(())
         })
     }
+    pub(crate) fn prepare_trial(
+        &mut self,
+        tree: &ArticulationTree,
+        dt: f32,
+        gravity: Vec3,
+        prior: &[(usize, Vec3, Vec3)],
+    ) -> Checked<()> {
+        if !dt.is_finite() || dt < 0. {
+            return Err(INVALID);
+        }
+        vector(gravity)?;
+        for &(i, j, l) in prior {
+            tree.link_world_pose(i)?;
+            vector(j)?;
+            vector(l)?;
+        }
+        if self.model.is_none() {
+            self.model = Some(ArticulationTree::new(Base::Fixed, Transform3::IDENTITY)?);
+        }
+        let model = self.model.as_mut().ok_or(INVALID)?;
+        let old = core::mem::replace(&mut model.links, tree.links.clone());
+        model.states.clone_from(&tree.states);
+        model.drives.clone_from(&tree.drives);
+        model.wrenches.clone_from(&tree.wrenches);
+        model.soft_limits.clone_from(&tree.soft_limits);
+        model.feedforward_tau.clone_from(&tree.feedforward_tau);
+        model.soft_twist_branch.clone_from(&tree.soft_twist_branch);
+        model.gravity_compensation = tree.gravity_compensation;
+        model.max_mass = tree.max_mass;
+        model.min_mass_moment = tree.min_mass_moment;
+        model.reset_binary_scratch();
+        let res = (|| -> Checked<()> {
+            if dt > 0. {
+                model.substep(dt, gravity)?;
+            }
+            for &(i, j, l) in prior {
+                let arm = model.states[i].world.q.rotate(model.links[i].com);
+                ArticulationTree::project_loads(
+                    &model.links,
+                    &model.states,
+                    core::iter::once((i, DVec3::from(arm), j, l)),
+                    &mut model.work,
+                )?;
+                model.solve_impulse()?;
+                model.integrate(1., false)?;
+                model.commit_impulses();
+            }
+            self.base_states.clone_from(&model.states);
+            self.base_soft_twist.clone_from(&model.soft_twist_branch);
+            Ok(())
+        })();
+        model.links = old;
+        res
+    }
+    pub(crate) fn trial_prepared(
+        &mut self,
+        tree: &ArticulationTree,
+        link: usize,
+        linear: Vec3,
+        angular: Vec3,
+        commit_scratch: bool,
+        out: &mut [(Vec3, Vec3)],
+    ) -> Checked<bool> {
+        if out.len() < tree.link_count() {
+            return Err(INVALID);
+        }
+        tree.link_world_pose(link)?;
+        vector(linear)?;
+        vector(angular)?;
+        self.evaluate_prepared(tree, |model, base_states, base_soft_twist, velocities| {
+            let arm = model.states[link].world.q.rotate(model.links[link].com);
+            ArticulationTree::project_loads(
+                &model.links,
+                &model.states,
+                core::iter::once((link, DVec3::from(arm), linear, angular)),
+                &mut model.work,
+            )?;
+            model.solve_impulse()?;
+            model.integrate(1., false)?;
+            model.commit_impulses();
+            let changed = Self::write_com_velocity_delta(
+                &model.links,
+                base_states,
+                &model.states,
+                velocities,
+                out,
+            )?;
+            if commit_scratch && changed {
+                base_states.clone_from(&model.states);
+                base_soft_twist.clone_from(&model.soft_twist_branch);
+            }
+            Ok(changed)
+        })
+    }
+    pub(crate) fn apply_prepared_to_tree(
+        &mut self,
+        tree: &mut ArticulationTree,
+        link: usize,
+        linear: Vec3,
+        angular: Vec3,
+        out: &mut [(Vec3, Vec3)],
+    ) -> Checked<bool> {
+        if out.len() < tree.link_count() {
+            return Err(INVALID);
+        }
+        tree.link_world_pose(link)?;
+        vector(linear)?;
+        vector(angular)?;
+        if self.base_states.len() != tree.link_count()
+            || self.base_soft_twist.len() != tree.link_count()
+        {
+            return Err(INVALID);
+        }
+        if self.model.is_none() {
+            self.model = Some(ArticulationTree::new(Base::Fixed, Transform3::IDENTITY)?);
+        }
+        let model = self.model.as_mut().ok_or(INVALID)?;
+        let old = core::mem::replace(&mut model.links, tree.links.clone());
+        model.states.clone_from(&self.base_states);
+        model.drives.clone_from(&tree.drives);
+        model.wrenches.clone_from(&tree.wrenches);
+        model.soft_limits.clone_from(&tree.soft_limits);
+        model.feedforward_tau.clone_from(&tree.feedforward_tau);
+        model.soft_twist_branch.clone_from(&self.base_soft_twist);
+        model.gravity_compensation = tree.gravity_compensation;
+        model.max_mass = tree.max_mass;
+        model.min_mass_moment = tree.min_mass_moment;
+        model.reset_binary_scratch();
+        let res = (|| -> Checked<bool> {
+            let arm = model.states[link].world.q.rotate(model.links[link].com);
+            ArticulationTree::project_loads(
+                &model.links,
+                &model.states,
+                core::iter::once((link, DVec3::from(arm), linear, angular)),
+                &mut model.work,
+            )?;
+            model.solve_impulse()?;
+            model.integrate(1., false)?;
+            model.commit_impulses();
+            let changed = Self::write_com_velocity_delta(
+                &model.links,
+                &self.base_states,
+                &model.states,
+                &mut self.velocities,
+                out,
+            )?;
+            if !changed {
+                return Ok(false);
+            }
+            // Transfer the momentum-conserving velocity delta from the prepared
+            // configuration onto the live tree atomically before committing scratch.
+            tree.next.copy_from_slice(&tree.states);
+            if tree.is_floating() {
+                let (dv_com_w, dw0_w) = self.velocities[0];
+                let q0_live = tree.next[0].world.q;
+                let arm0_live = q0_live.rotate(tree.links[0].com);
+                let dv_origin_w = vector(dv_com_w - dw0_w.cross(arm0_live))?;
+                let dv_local = q0_live.inv_rotate(dv_origin_w);
+                let dw_local = q0_live.inv_rotate(dw0_w);
+                tree.next[0].v.linear = vector(tree.next[0].v.linear + dv_local)?;
+                tree.next[0].v.angular = vector(tree.next[0].v.angular + dw_local)?;
+            }
+            for i in 1..tree.links.len() {
+                let dqdot = model.states[i].joint.velocity - self.base_states[i].joint.velocity;
+                tree.next[i].joint.velocity = vector(tree.next[i].joint.velocity + dqdot)?;
+                let parent_v = tree.next[tree.links[i].parent].v;
+                tree.next[i].refresh_velocity(&tree.links[i], parent_v)?;
+            }
+            core::mem::swap(&mut tree.states, &mut tree.next);
+            self.base_states.clone_from(&model.states);
+            self.base_soft_twist.clone_from(&model.soft_twist_branch);
+            Ok(true)
+        })();
+        model.links = old;
+        res
+    }
+    pub(crate) fn prepared_velocity_delta(
+        &mut self,
+        tree: &ArticulationTree,
+        out: &mut [(Vec3, Vec3)],
+    ) -> Checked<bool> {
+        if out.len() < tree.link_count() || self.base_states.len() != tree.link_count() {
+            return Err(INVALID);
+        }
+        Self::write_com_velocity_delta(
+            &tree.links,
+            &tree.states,
+            &self.base_states,
+            &mut self.velocities,
+            out,
+        )
+    }
     pub(crate) fn trial(
         &mut self,
         tree: &ArticulationTree,
@@ -747,19 +1003,13 @@ impl ArticulationPredictScratch {
             model.solve_impulse()?;
             model.integrate(1., false)?;
             model.commit_impulses();
-            velocities.clear();
-            let mut changed = false;
-            for (i, l) in tree.links.iter().enumerate() {
-                let before = tree.link_velocity(i)?;
-                let after = model.link_velocity(i)?;
-                let dw = after.angular - before.angular;
-                let arm = tree.states[i].world.q.rotate(l.com);
-                let dv = vector(after.linear - before.linear + dw.cross(arm))?;
-                changed |= dv != Vec3::ZERO || dw != Vec3::ZERO;
-                velocities.push((dv, vector(dw)?));
-            }
-            out[..velocities.len()].copy_from_slice(velocities);
-            Ok(changed)
+            Self::write_com_velocity_delta(
+                &tree.links,
+                &tree.states,
+                &model.states,
+                velocities,
+                out,
+            )
         })
     }
 }

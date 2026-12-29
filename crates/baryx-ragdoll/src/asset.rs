@@ -355,7 +355,7 @@ impl RagdollAsset3d {
         }
         disabled.sort_unstable();
         disabled.dedup();
-        let mut table = baryx_core::GroupFilterTable::new(count);
+        let mut table = baryx_core::GroupFilterTable::try_new(count)?;
         for &(a, b) in &disabled {
             table.disable_collision(a as u32, b as u32);
         }

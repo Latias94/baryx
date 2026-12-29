@@ -91,6 +91,20 @@ impl GroupFilterTable {
             disabled: alloc::vec![0; Self::row(num_sub_groups.into()).div_ceil(64)],
         }
     }
+    /// Fallibly create a table with all collisions enabled, returning
+    /// [`PhysicsError::CapacityExceeded`] if backing storage cannot be reserved.
+    pub fn try_new(num_sub_groups: u16) -> Result<Self, PhysicsError> {
+        let words = Self::row(num_sub_groups.into()).div_ceil(64);
+        let mut disabled = Vec::new();
+        disabled
+            .try_reserve_exact(words)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        disabled.resize(words, 0);
+        Ok(Self {
+            n: num_sub_groups,
+            disabled,
+        })
+    }
     fn bit(&self, a: u32, b: u32) -> Option<(usize, u64)> {
         if a.max(b) >= u32::from(self.n) {
             return None;

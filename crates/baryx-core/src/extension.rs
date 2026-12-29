@@ -67,6 +67,7 @@ impl<'a> ConstraintStageContext<'a> {
     pub fn new(
         step: u64,
         substep: u32,
+        substeps: u32,
         h: f32,
         block_order: u32,
         use_bias: bool,
@@ -75,7 +76,7 @@ impl<'a> ConstraintStageContext<'a> {
         Self {
             step,
             substep,
-            substeps: substep.saturating_add(1),
+            substeps: substeps.max(1),
             h,
             block_order,
             use_bias,
@@ -83,11 +84,6 @@ impl<'a> ConstraintStageContext<'a> {
             sleeping_supports: &[],
             rows,
         }
-    }
-    /// Bind the resolved total substep count for this solver component.
-    pub fn with_substeps(mut self, substeps: u32) -> Self {
-        self.substeps = substeps;
-        self
     }
     /// Bind the awake transient participants in solver order.
     pub fn with_live_supports(mut self, supports: &'a [BodyId]) -> Self {
@@ -190,7 +186,7 @@ mod tests {
         assert_ne!(original, digest(&c));
         c.restore_state(&bytes).unwrap();
         let mut rows = [ConstraintRow::default(); 6];
-        let mut ctx = ConstraintStageContext::new(0, 0, 0.01, 0, true, &mut rows);
+        let mut ctx = ConstraintStageContext::new(0, 0, 1, 0.01, 0, true, &mut rows);
         c.collect_dependencies(&mut Vec::new());
         c.prepare_step(&mut ctx);
         c.prepare_substep(&mut ctx);

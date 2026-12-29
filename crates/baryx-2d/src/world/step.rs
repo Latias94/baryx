@@ -293,6 +293,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             &mut self.graph,
             tick,
             substep_h,
+            total_substeps,
             self.config.enable_warm_starting,
         )?;
         self.profile.awake_bodies = self.solver_scratch.dynamic_awake_bodies.len();
