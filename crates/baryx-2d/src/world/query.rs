@@ -2,9 +2,9 @@
 use super::*;
 use crate::SensorMode;
 use baryx_geom2d::{
-    FeatureId, InternalEdgeRemovingCollector2d, ShapeCastHit2d, ShapeCastStatus2d,
-    cast_relative_2d, cmp_cast_hit_2d, collide_shape_2d, overlap_shape_2d, project_point_2d,
-    target_surface_2d,
+    FeatureId, InternalEdgeRemovingCollector2d, LinearRoundedBoxSweep2d, ShapeCastHit2d,
+    ShapeCastStatus2d, cast_relative_2d, cmp_cast_hit_2d, collide_shape_2d, overlap_shape_2d,
+    project_point_2d, target_surface_2d,
 };
 type Res<T> = Result<T, PhysicsError>;
 
@@ -353,65 +353,104 @@ fn lift<P: Offset>(
         back_face: h.back_face,
     }
 }
-// A translating capsule whose leading endpoint projects inside a box face
-// reaches that support plane in one step. Keep the general cast for corners,
-// initial contact, grazing hits and ambiguous manifold features.
-fn capsule_face_hit(
-    a: &Shape2d,
-    ta: Transform2,
-    d: Vec2,
-    b: &Shape2d,
-    offset: DVec2,
-) -> Option<ShapeCastHit2d> {
-    use baryx_foundation::math::narrow_down_f32;
-    let (Shape2d::Capsule(cap), Shape2d::Box(rect)) = (a.primitive(), b.primitive()) else {
-        return None;
-    };
-    let half = rect.half_extents;
-    let (axis, speed, center, extent, lateral, width) = if d.x == 0. && d.y != 0. {
-        (Vec2::Y, d.y, offset.y, half.y, offset.x, half.x)
-    } else if d.y == 0. && d.x != 0. {
-        (Vec2::X, d.x, offset.x, half.x, offset.y, half.y)
-    } else {
-        return None;
-    };
-    if !offset.is_finite() {
-        return None;
+impl<Pos: WorldPos2> Frame<'_, Pos> {
+    // A strictly earliest hit cannot be hidden by a later patch (see
+    // is_hidden_by_patch). Equal rounded fractions and uncertain features
+    // require the full welded collector. None requests that fallback.
+    fn cast_shape_closest_linear_2d(
+        &self,
+        a: &Shape2d,
+        q: Rot2,
+        d: Vec2,
+        filter: QueryFilter2d<'_>,
+    ) -> Option<Option<(ShapeId, ShapeCastHit2d)>> {
+        let sweep = LinearRoundedBoxSweep2d::new(a, q, d)?;
+        let w = self.world;
+        let layers = [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh];
+        if filter.body_types & !7 != 0 || layers.iter().any(|l| l.has_pending()) {
+            return None;
+        }
+        let raw = sweep.bounds();
+        let end = Aabb2::new(raw.min + d, raw.max + d);
+        let path = raw.union(end);
+        let pad = (self.local.abs() + path.min.abs() + path.max.abs() + Vec2::splat(1.))
+            * (4. * f32::EPSILON);
+        let bounds = Aabb2::new(self.local + raw.min - pad, self.local + raw.max + pad);
+        if !bounds.min.is_finite()
+            || !bounds.max.is_finite()
+            || !(self.local + path.min - pad).is_finite()
+            || !(self.local + path.max + pad).is_finite()
+        {
+            return None;
+        }
+        let unrestricted = filter.unrestricted();
+        let mut best: Option<(ShapeId, ShapeCastHit2d)> = None;
+        let mut limit = 1.;
+        let mut ambiguous = false;
+        for layer in layers {
+            let tree = layer.committed();
+            if tree.node_count() == 0 {
+                continue;
+            }
+            tree.visit_aabb_sweep_closest(
+                bounds,
+                d,
+                limit,
+                filter.collision,
+                w.config.simd_mode,
+                |index| {
+                    let s = &w.shapes[index as usize];
+                    if !unrestricted && !filter.accepts(w, index, s) {
+                        return None;
+                    }
+                    let body = w.bodies[s.body_id.index as usize].transform;
+                    let local = s.local_transform;
+                    let rotation = if local.q == Rot2::IDENTITY {
+                        body.q
+                    } else {
+                        body.q * local.q
+                    };
+                    let sample = if rotation == Rot2::IDENTITY
+                        && let Shape2d::Box(rect) = s.shape.primitive()
+                    {
+                        let offset = if !Pos::DOUBLE && local.p == Vec2::ZERO {
+                            DVec2::from(body.p) - self.anchor
+                        } else {
+                            self.offset(s)
+                        };
+                        sweep.cast_box(*rect, offset)
+                    } else {
+                        None
+                    };
+                    let Some(hit) = sample else {
+                        ambiguous = true;
+                        return Some(0.);
+                    };
+                    let mut hit = hit?;
+                    let id = ShapeId::from_raw(index, w.shape_ids.generation_of(index)?);
+                    hit.target_id = id.raw();
+                    if let Some((_, old)) = best {
+                        if old.fraction == hit.fraction {
+                            ambiguous = true;
+                            return Some(0.);
+                        }
+                        if cmp_cast_hit_2d(&hit, &old).is_ge() {
+                            return None;
+                        }
+                    }
+                    // Directed lower rounding puts all equal fractions below
+                    // the next representable value, even in another layer.
+                    limit = hit.fraction.next_up();
+                    best = Some((id, hit));
+                    Some(limit)
+                },
+            );
+            if ambiguous {
+                return None;
+            }
+        }
+        Some(best)
     }
-    let sign = if speed < 0. { 1. } else { -1. };
-    let n = axis * sign;
-    let (u, v) = (ta.q.rotate(cap.a), ta.q.rotate(cap.b));
-    let lead = if u.dot(n) < v.dot(n) { u } else { v };
-    let side = if d.x == 0. { lead.x } else { lead.y };
-    if (side as f64 - lateral).abs() >= width as f64 {
-        return None;
-    }
-    // Same double-precision support bound and downward rounding as cast_relative_2d.
-    const EPS: f32 = 4.0e-6;
-    let gap = lead.dot(n) as f64 - extent as f64 - center * sign as f64 - cap.radius as f64;
-    if gap <= EPS as f64 + center.abs() * f32::EPSILON as f64 || gap > speed.abs() as f64 {
-        return None;
-    }
-    let t = (gap / speed.abs() as f64).next_down();
-    let shift = DVec2::new(d.x as f64 * t, d.y as f64 * t);
-    let tb = Transform2 {
-        p: offset.sub_to_f32(shift).flush_subnormal(),
-        q: Rot2::IDENTITY,
-    };
-    let m = collide_shapes_2d(a, ta, b, tb, 2. * EPS);
-    if m.point_count != 1 || -m.normal != n || abs_f32(m.points[0].separation) > EPS {
-        return None;
-    }
-    let mut hit = ShapeCastHit2d::from_manifold(&m, 0, ta, tb, 0)?;
-    let translate = |p| shift.offset(p).sub_to_f32(DVec2::ZERO).flush_subnormal();
-    hit.witness_query = translate(hit.witness_query);
-    hit.witness_target = translate(hit.witness_target);
-    if !hit.witness_query.is_finite() || !hit.witness_target.is_finite() {
-        return None;
-    }
-    hit.fraction = flush_subnormal_f32(narrow_down_f32(t));
-    hit.status = ShapeCastStatus2d::Hit;
-    Some(hit)
 }
 
 // Membership needs no clipping or warm-start features. Near a rounding
@@ -742,6 +781,12 @@ macro_rules! queries {
                 d: Vec2,
                 filter: QueryFilter2d<'_>,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
+                let frame = self.frame(tf.p);
+                if let Some(best) = frame.cast_shape_closest_linear_2d(a, tf.q, d, filter) {
+                    return Ok(
+                        best.map(|(id, h)| lift(tf.p, id, &self.shapes[id.index as usize], h))
+                    );
+                }
                 self.cast_shape_with_collector(a, tf, d, filter, |_| true)
             }
             /// Cast with explicit radius inflation, back-face mode, and seam welding options.
@@ -861,14 +906,21 @@ macro_rules! queries {
                 let mut result: Option<WorldShapeCastHit2d<$point>> = None;
                 let mut accepted = InlineSamples::new();
                 let mut grazing_faces = InlineSamples::new();
+                let rounded = if angle == 0. {
+                    LinearRoundedBoxSweep2d::new(query_shape, ta.q, d)
+                } else {
+                    None
+                };
                 frame.visit(Some(bounds), filter, |id, s, tb| {
                     let offset = frame.offset(s);
-                    let face_hit = if angle == 0. && tb.q == Rot2::IDENTITY {
-                        capsule_face_hit(query_shape, ta, d, &s.shape, offset)
+                    let analytic = if tb.q == Rot2::IDENTITY
+                        && let (Some(sweep), Shape2d::Box(rect)) = (&rounded, s.shape.primitive())
+                    {
+                        sweep.cast_box(*rect, offset)
                     } else {
                         None
                     };
-                    if let Some(mut h) = face_hit.or_else(|| {
+                    if let Some(mut h) = analytic.unwrap_or_else(|| {
                         cast_relative_2d(
                             query_shape,
                             ta,

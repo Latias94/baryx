@@ -11,6 +11,9 @@ use baryx_foundation::{
     simd::SimdMode,
 };
 use core::cmp::Ordering;
+mod rounded_box;
+pub use rounded_box::LinearRoundedBoxSweep2d;
+
 /// Outcome at the returned fraction. Separated misses return None.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShapeCastStatus2d {
@@ -647,6 +650,19 @@ pub fn cast_shape_2d(
     end: f32,
     mode: SimdMode,
 ) -> Option<ShapeCastHit2d> {
+    // Use the same rounded-box solution as the world collector. The
+    // iterative angular/CCD API keeps its explicit iteration budget.
+    if let Shape2d::Box(rect) = b.primitive()
+        && tb.q == Rot2::IDENTITY
+        && ta.p.is_finite()
+        && tb.p.is_finite()
+        && (0.0..=1.).contains(&end)
+        && rect.validate().is_ok()
+        && let Some(sweep) = LinearRoundedBoxSweep2d::new(a, ta.q, d)
+        && let Some(hit) = sweep.cast_relative(*rect, wide(tb.p) - wide(ta.p), ta.p, end)
+    {
+        return hit;
+    }
     cast_shape_nonlinear_2d(a, ta, d, 0., b, tb, end, 64, mode)
 }
 /// Conservative advancement with signed counterclockwise rotation in radians
