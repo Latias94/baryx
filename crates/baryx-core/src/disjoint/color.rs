@@ -229,11 +229,13 @@ impl<B> SyncBatchPtr<B> {
 }
 
 // Ownership follows the capped claim, never an untrusted scheduler worker ID.
+use super::gang::Schedule;
+
 fn dense_ranges(
     len: usize,
     width: usize,
     kind: TaskKind,
-    scheduler: &dyn TaskScheduler,
+    schedule: Schedule<'_>,
     f: impl Fn(usize, usize) + Sync,
 ) -> Result<(), PhysicsError> {
     if width == 0 {
@@ -242,6 +244,7 @@ fn dense_ranges(
     if len == 0 {
         return Ok(());
     }
+    let scheduler = schedule.scheduler;
     let workers = scheduler
         .worker_count()
         .clamp(1, MAX_WORKERS)
@@ -250,6 +253,26 @@ fn dense_ranges(
         let _guard = DeterministicFpGuard::enter();
         f(0, len);
         return Ok(());
+    }
+    #[cfg(feature = "std")]
+    if schedule.contiguous
+        && let Some(pool) = schedule.resident
+    {
+        // Each resident ID occurs once. Partition by quotient and remainder
+        // so even a ZST slice of length usize::MAX cannot overflow.
+        let (size, extra) = (len / workers, len % workers);
+        let ok = pool.partition(workers, &|id| {
+            let start = id * size + id.min(extra);
+            let end = start + size + usize::from(id < extra);
+            debug_assert!(id < workers && start < end && end <= len);
+            let _guard = DeterministicFpGuard::enter();
+            f(start, end);
+        });
+        return if ok {
+            Ok(())
+        } else {
+            Err(PhysicsError::InvalidHandle)
+        };
     }
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -317,6 +340,16 @@ pub fn for_each_dense_chunk<A: Send>(
     scheduler: &dyn TaskScheduler,
     f: impl Fn(usize, &mut [A]) + Sync,
 ) -> Result<(), PhysicsError> {
+    dense(a, chunk, kind, Schedule::external(scheduler), f)
+}
+
+pub(super) fn dense<A: Send>(
+    a: &mut [A],
+    chunk: usize,
+    kind: TaskKind,
+    scheduler: Schedule<'_>,
+    f: impl Fn(usize, &mut [A]) + Sync,
+) -> Result<(), PhysicsError> {
     let a = SyncBatchPtr::from_slice(a);
     dense_ranges(a.len, chunk, kind, scheduler, |start, end| {
         // SAFETY: dense_ranges claims each in-bounds interval exactly once,
@@ -334,11 +367,22 @@ pub fn for_each_dense_pair<A: Send, B: Send>(
     scheduler: &dyn TaskScheduler,
     f: impl Fn(usize, &mut [A], &mut [B]) + Sync,
 ) -> Result<(), PhysicsError> {
+    pair(a, b, chunk, kind, Schedule::external(scheduler), f)
+}
+
+pub(super) fn pair<A: Send, B: Send>(
+    a: &mut [A],
+    b: &mut [B],
+    chunk: usize,
+    kind: TaskKind,
+    scheduler: Schedule<'_>,
+    f: impl Fn(usize, &mut [A], &mut [B]) + Sync,
+) -> Result<(), PhysicsError> {
     if a.len() != b.len() {
         return Err(PhysicsError::InvalidHandle);
     }
     let b = SyncBatchPtr::from_slice(b);
-    for_each_dense_chunk(a, chunk, kind, scheduler, |start, a| {
+    dense(a, chunk, kind, scheduler, |start, a| {
         // SAFETY: b is independently exclusively borrowed, has the same length
         // and receives exactly the unique scoped interval assigned to a.
         unsafe { f(start, a, b.subslice_mut(start, start + a.len())) }
@@ -366,11 +410,23 @@ pub(super) fn for_each_dense_triple<A: Send, B: Send, C: Send>(
     scheduler: &dyn TaskScheduler,
     f: impl Fn(usize, &mut [A], &mut [B], &mut [C]) + Sync,
 ) -> Result<(), PhysicsError> {
+    triple(a, b, c, chunk, kind, Schedule::external(scheduler), f)
+}
+
+pub(super) fn triple<A: Send, B: Send, C: Send>(
+    a: &mut [A],
+    b: &mut [B],
+    c: &mut [C],
+    chunk: usize,
+    kind: TaskKind,
+    scheduler: Schedule<'_>,
+    f: impl Fn(usize, &mut [A], &mut [B], &mut [C]) + Sync,
+) -> Result<(), PhysicsError> {
     if a.len() != c.len() {
         return Err(PhysicsError::InvalidHandle);
     }
     let c = SyncBatchPtr::from_slice(c);
-    for_each_dense_pair(a, b, chunk, kind, scheduler, |start, a, b| {
+    pair(a, b, chunk, kind, scheduler, |start, a, b| {
         // SAFETY: c is an independent exclusive slice with the same length.
         // Each pair's unique interval is borrowed only for this invocation.
         unsafe { f(start, a, b, c.subslice_mut(start, start + a.len())) }
@@ -445,6 +501,36 @@ where
     B: Send,
     F: Fn(DisjointColorSlice<'_, T, B, W>) + Send + Sync,
 {
+    color(
+        dynamic,
+        readonly,
+        verified,
+        batches,
+        total_constraints,
+        Schedule::external(scheduler),
+        min_parallel_constraints,
+        grain,
+        worker_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn color<T, B, const W: usize, F>(
+    dynamic: &mut [T],
+    readonly: &[T],
+    verified: &VerifiedColorPairs<'_, W>,
+    batches: &mut [B],
+    total_constraints: usize,
+    scheduler: Schedule<'_>,
+    min_parallel_constraints: usize,
+    grain: usize,
+    worker_stage: F,
+) -> Result<(), PhysicsError>
+where
+    T: Copy + Default + Send + Sync,
+    B: Send,
+    F: Fn(DisjointColorSlice<'_, T, B, W>) + Send + Sync,
+{
     if grain == 0 {
         return Err(PhysicsError::InvalidParameter);
     }
@@ -468,7 +554,7 @@ where
         let per_batch = W.max(total_constraints.div_ceil(batches.len())).max(1);
         grain.div_ceil(per_batch)
     };
-    for_each_dense_chunk(
+    dense(
         batches,
         chunk,
         TaskKind::SolverGang,

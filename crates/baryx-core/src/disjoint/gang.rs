@@ -1,8 +1,8 @@
 //! Caller-owned orchestration of consecutive solver stages.
 
 use super::{
-    DisjointColorSlice, VerifiedColorPairs, color::for_each_dense_triple, for_each_dense_chunk,
-    run_verified_color_stage_with_grain,
+    DisjointColorSlice, VerifiedColorPairs,
+    color::{color, dense, triple},
 };
 use crate::scheduler::{TaskKind, TaskScheduler};
 use baryx_foundation::{error::PhysicsError, fp_guard::DeterministicFpGuard};
@@ -14,8 +14,27 @@ pub struct SolverGang<'a> {
     _not_send_sync: core::marker::PhantomData<*mut ()>,
 }
 
+// The capability is constructed here only from Pool::solve. No host
+// scheduler can assert uniqueness of callback indices on its own behalf.
+#[derive(Clone, Copy)]
+pub(super) struct Schedule<'a> {
+    pub(super) scheduler: &'a dyn TaskScheduler,
+    #[cfg(feature = "std")]
+    pub(super) resident: Option<&'a super::resident::GangShared<'a>>,
+    pub(super) contiguous: bool,
+}
+impl<'a> Schedule<'a> {
+    pub(super) fn external(scheduler: &'a dyn TaskScheduler) -> Self {
+        Self {
+            scheduler,
+            #[cfg(feature = "std")]
+            resident: None,
+            contiguous: false,
+        }
+    }
+}
 struct StageRunner<'a> {
-    scheduler: &'a dyn TaskScheduler,
+    schedule: Schedule<'a>,
     status: Result<(), PhysicsError>,
 }
 
@@ -24,16 +43,22 @@ impl StageRunner<'_> {
     // permanently closes the gang to subsequent serial and parallel stages.
     fn stage(
         &mut self,
-        run: impl FnOnce(&dyn TaskScheduler) -> Result<(), PhysicsError>,
+        run: impl FnOnce(Schedule<'_>) -> Result<(), PhysicsError>,
     ) -> Result<(), PhysicsError> {
         self.status?;
         self.status = Err(PhysicsError::InvalidHandle);
-        self.status = run(self.scheduler);
+        self.status = run(self.schedule);
         self.status
     }
 }
 
 impl SolverGang<'_> {
+    /// Opt into balanced contiguous ranges for this session's resident stages.
+    /// External schedulers always use validated dynamic claiming.
+    pub fn use_contiguous_ranges(&mut self) {
+        self.runner.schedule.contiguous = true;
+    }
+
     /// Runs exclusively on the caller without publishing a stage or waking helpers.
     pub fn serial<F>(&mut self, f: F) -> Result<(), PhysicsError>
     where
@@ -52,9 +77,8 @@ impl SolverGang<'_> {
     where
         F: Fn(usize, &mut [T]) + Sync,
     {
-        self.runner.stage(|scheduler| {
-            for_each_dense_chunk(items, chunk, TaskKind::SolverGang, scheduler, f)
-        })
+        self.runner
+            .stage(|scheduler| dense(items, chunk, TaskKind::SolverGang, scheduler, f))
     }
 
     /// Processes matching chunks, rejecting unequal lengths before dispatch.
@@ -69,9 +93,8 @@ impl SolverGang<'_> {
     where
         F: Fn(usize, &mut [T], &mut [U], &mut [V]) + Sync,
     {
-        self.runner.stage(|scheduler| {
-            for_each_dense_triple(a, b, c, chunk, TaskKind::SolverGang, scheduler, f)
-        })
+        self.runner
+            .stage(|scheduler| triple(a, b, c, chunk, TaskKind::SolverGang, scheduler, f))
     }
 
     /// Runs one verified color over its corresponding batch slice.
@@ -93,7 +116,7 @@ impl SolverGang<'_> {
         F: Fn(DisjointColorSlice<'_, T, B, W>) + Send + Sync,
     {
         self.runner.stage(|scheduler| {
-            run_verified_color_stage_with_grain(
+            color(
                 states,
                 read,
                 verified,
@@ -116,10 +139,10 @@ where
     F: FnOnce(&mut SolverGang<'_>) -> Result<(), PhysicsError>,
 {
     let _fp = DeterministicFpGuard::enter();
-    let run = |scheduler: &dyn TaskScheduler| {
+    let run = |schedule: Schedule<'_>| {
         let mut gang = SolverGang {
             runner: StageRunner {
-                scheduler,
+                schedule,
                 status: Ok(()),
             },
             _not_send_sync: core::marker::PhantomData,
@@ -129,7 +152,13 @@ where
     };
     #[cfg(feature = "std")]
     if let Some(pool) = scheduler.resident_pool() {
-        return pool.0.solve(run);
+        return pool.0.solve(|scheduler, resident| {
+            run(Schedule {
+                scheduler,
+                resident,
+                contiguous: false,
+            })
+        });
     }
-    run(scheduler)
+    run(Schedule::external(scheduler))
 }

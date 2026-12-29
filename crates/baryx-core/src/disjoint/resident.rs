@@ -79,7 +79,7 @@ impl Signal {
 // A sized stack descriptor. The trait object's vtable supplies the erased
 // trampoline. Its closure borrows the single partition and claim cursor.
 struct Stage<'a>(&'a Callback<'a>);
-struct GangShared<'a> {
+pub(super) struct GangShared<'a> {
     workers: usize,
     spins: usize,
     start: &'a [Signal],
@@ -132,6 +132,13 @@ impl Drop for Shutdown<'_> {
     }
 }
 impl GangShared<'_> {
+    // Only the caller owns the publication slot. A helper panic poisons all
+    // subsequent publications, even if the caller catches its own unwind.
+    pub(super) fn partition(&self, count: usize, f: &Callback<'_>) -> bool {
+        self.scope_workers(TaskKind::SolverGang, count, f);
+        !self.aborted.load(Ordering::Acquire)
+    }
+
     fn wake(&self, participants: usize) {
         for signal in &self.start[1..participants] {
             signal.advance();
@@ -354,12 +361,15 @@ impl Pool {
             Err(TryLockError::WouldBlock) => None,
         }
     }
-    pub(super) fn solve<R>(&self, body: impl FnOnce(&dyn TaskScheduler) -> R) -> R {
+    pub(super) fn solve<R>(
+        &self,
+        body: impl FnOnce(&dyn TaskScheduler, Option<&GangShared<'_>>) -> R,
+    ) -> R {
         // The lock and the stack-local gang replace ambient TLS. Neither
         // ordinary jobs nor recursive/contended calls can inherit a gang.
         let workers = self.count();
         let Some(exclusive) = self.try_acquire().filter(|_| workers > 1) else {
-            return body(&crate::scheduler::InlineScheduler);
+            return body(&crate::scheduler::InlineScheduler, None);
         };
         // Exclusive dispatch joins the previous gang before resetting its epochs.
         let start = &self.shared.gang_start[..workers];
@@ -383,7 +393,7 @@ impl Pool {
             &|id| gang.help(id),
             || {
                 let _shutdown = Shutdown(&gang);
-                body(&gang)
+                body(&gang, Some(&gang))
             },
         )
     }
@@ -464,7 +474,7 @@ mod tests {
         let pool = Pool::new(4);
         assert_eq!(pool.count(), 4);
         for _ in 0..2 {
-            pool.solve(|gang| {
+            pool.solve(|gang, _| {
                 let mut epochs = [0; 4];
                 for count in [2, 0, 1, 3, 2, 6, 2] {
                     let calls = [const { AtomicUsize::new(0) }; 6];
@@ -505,5 +515,44 @@ mod tests {
                 assert!(shared.upgrade().is_none());
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn contiguous_only_trusts_resident_indices() {
+    use crate::{disjoint::run_solver_gang, scheduler::ResidentThreadPool};
+    struct Duplicate;
+    impl TaskScheduler for Duplicate {
+        fn worker_count(&self) -> usize {
+            4
+        }
+        fn scope_workers(&self, _: TaskKind, _: usize, f: &Callback<'_>) {
+            f(usize::MAX);
+            f(usize::MAX);
+        }
+    }
+    for scheduler in [
+        &ResidentThreadPool::new(4) as &dyn TaskScheduler,
+        &Duplicate,
+    ] {
+        let mut data = [0; 19];
+        run_solver_gang(scheduler, |gang| {
+            gang.use_contiguous_ranges();
+            for pass in 0..3 {
+                gang.for_each_dense(&mut data, 2, |base, slice| {
+                    if scheduler.resident_pool().is_some() {
+                        assert_eq!(slice.len(), if base == 15 { 4 } else { 5 });
+                    }
+                    for item in slice {
+                        assert_eq!(*item, pass);
+                        *item += 1;
+                    }
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(data, [3; 19]);
     }
 }
