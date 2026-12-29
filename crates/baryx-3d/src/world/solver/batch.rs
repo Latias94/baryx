@@ -71,10 +71,10 @@ pub(super) struct Storage<const W: usize, D> {
     pub(super) items: Vec<Batch<W, D>>,
     pub(super) len: usize,
 }
-struct Refresh<'a, const W: usize, D> {
-    budget: &'a [Budget],
-    batches: &'a mut [Batch<W, D>],
-    rot_epoch: u32,
+pub(super) struct Refresh<'a, const W: usize, D> {
+    pub(super) budget: &'a [Budget],
+    pub(super) batches: &'a mut [Batch<W, D>],
+    pub(super) rot_epoch: u32,
 }
 impl<const W: usize, D: Rows<W>> SimdDispatch for Refresh<'_, W, D> {
     type Output = ();
@@ -755,6 +755,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 batch.rate[i] = Rate::default();
             }
         }
+        let mut endpoint = prep.batch_endpoints();
         for i in 0..batch.len {
             let k = batch.ids[i];
             // The exact topology comparison validated both generations and
@@ -766,13 +767,12 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             };
             let ba = s.sim(sa);
             let bb = s.sim(sb);
-            let pa = prep.endpoint(sa, ba);
-            let pb = prep.endpoint(sb, bb);
+            let (pa, a) = endpoint(sa, ba);
+            let (pb, b) = endpoint(sb, bb);
             if rebuild {
                 batch.states.0[i] = pa.encoded_state;
                 batch.states.1[i] = pb.encoded_state;
             }
-            let (a, b) = (pa.rigid(), pb.rigid());
             batch.static_a &= pa.is_static;
             batch.static_b &= pb.is_static;
             batch.isotropic &= pa.isotropic && pb.isotropic;

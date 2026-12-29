@@ -175,6 +175,7 @@ pub(super) struct PartitionedIslandPlan<const W: usize> {
 #[derive(Default)]
 pub(super) struct IslandGroup<const W: usize> {
     pub(super) global: Vec<usize>,
+    pub(super) modified: bool,
     pub(super) states: Vec<BodyState3d>,
     pub(super) budgets: Vec<Budget>,
     pub(super) free: Vec<(Vec3, Vec3)>,
@@ -452,6 +453,7 @@ where
                 }
             };
         }
+        self.modified = broad.modified_contacts;
         prepare!(contacts);
         prepare!(spherical);
         prepare!(joints);
@@ -695,6 +697,13 @@ pub(super) fn solve_island_group_4(
     paths: &crate::path::PathRegistry,
     sample: bool,
 ) {
+    if !sample && independent_static::eligible(group, cfg) {
+        run_local_w4(
+            level,
+            independent_static::IndependentStaticBatch { group, cfg },
+        );
+        return;
+    }
     solve_prepared(level, group, cfg, paths, sample, run_local_pass_4);
 }
 
@@ -728,5 +737,12 @@ pub(super) fn solve_island_group_8(
     paths: &crate::path::PathRegistry,
     sample: bool,
 ) {
+    if !sample && independent_static::eligible(group, cfg) {
+        run_local_w8(
+            SimdLevel::Avx2,
+            independent_static::IndependentStaticBatch { group, cfg },
+        );
+        return;
+    }
     solve_prepared(SimdLevel::Avx2, group, cfg, paths, sample, run_local_pass_8);
 }

@@ -169,6 +169,63 @@ impl<const W: usize> Patch<W> {
         }
         Ok(())
     }
+    // A static side contributes neither linear nor angular response. Resolve
+    // the side once outside the point loop and retain the shared SPD2 policy.
+    #[inline(always)]
+    fn refresh_static<S: Simd, const STATIC_A: bool>(
+        &mut self,
+        s: S,
+        body: FullMass<S>,
+        mask: S::Mask,
+        changed: &[bool; W],
+    ) {
+        let z = X::splat(s, 0.);
+        let one = X::splat(s, 1.);
+        let n = self.normal.read(s);
+        let linear = n.dot(n.had(body.mass));
+        let count = self.count.read(s);
+        for (k, pt) in self.points[..self.max_points].iter_mut().enumerate() {
+            let arm = if STATIC_A { &pt.rb } else { &pt.ra };
+            let r = arm.read(s).cross(n);
+            let diag = linear + r.dot(body.inertia.mul(r));
+            let valid = diag.gt(z);
+            let value = (one / diag.when(valid, one)).when(valid, z);
+            let live = s.mask_and(mask, count.gt(X::splat(s, k as f32)));
+            pt.mass.store(s, value.when(live, pt.mass.read(s)));
+        }
+        if self.resistance {
+            let diag = n.dot(body.inertia.mul(n));
+            let valid = diag.gt(z);
+            let spin = (one / diag.when(valid, one)).when(valid, z);
+            let live = s.mask_and(mask, count.gt(z));
+            self.spin_mass
+                .store(s, spin.when(live, self.spin_mass.read(s)));
+        }
+        let arm = if STATIC_A {
+            self.center_rb.read(s)
+        } else {
+            self.center_ra.read(s)
+        };
+        let u = self.u.read(s);
+        let v = n.cross(u).flush();
+        let response = |x: V<S>| x.had(body.mass) + body.inertia.mul(arm.cross(x)).cross(arm);
+        let x = response(u);
+        let xx = u.dot(x).lanes::<W>();
+        let xy = v.dot(x).lanes::<W>();
+        let yy = v.dot(response(v)).lanes::<W>();
+        for (i, &update) in changed.iter().enumerate() {
+            if update && self.count.0[i] != 0. {
+                let tm = crate::mass::solve_spd2(SymMat2 {
+                    xx: xx[i],
+                    xy: xy[i],
+                    yy: yy[i],
+                });
+                self.tangent_mass_xx.0[i] = tm.xx;
+                self.tangent_mass_xy.0[i] = tm.xy;
+                self.tangent_mass_yy.0[i] = tm.yy;
+            }
+        }
+    }
     // Keep the scalar response order (linear, A, B). Only the final SPD2
     // factorization needs the shared double-precision singularity policy.
     pub(super) fn refresh_mass<S: Simd>(
@@ -181,6 +238,13 @@ impl<const W: usize> Patch<W> {
     ) {
         if self.max_points == 0 {
             return;
+        }
+        if !self.has_paired && !self.has_rolling && !self.scaled {
+            match (a, b) {
+                (None, Some(m)) => return self.refresh_static::<S, true>(s, m, mask, changed),
+                (Some(m), None) => return self.refresh_static::<S, false>(s, m, mask, changed),
+                _ => {}
+            }
         }
         if self.scaled
             && let Some(cold) = self.cold.as_deref()

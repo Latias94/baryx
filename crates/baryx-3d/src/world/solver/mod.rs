@@ -6,6 +6,7 @@ use ::core::ops::{Add, Div, Mul, Neg, Sub};
 mod batch;
 mod contact;
 mod contact_kernel;
+mod independent_static;
 mod integrate;
 mod island_groups;
 mod joints;
@@ -190,6 +191,28 @@ struct Preparation {
     soft: Vec<Option<[Softness; 2]>>,
 }
 impl Preparation {
+    fn batch_endpoints<P: WorldPos3>(
+        &self,
+    ) -> impl FnMut(BodySlot, &BodySim3d<P>) -> (SlimBody, Rigid) {
+        // Terrain lanes typically share the same body. Keep its immutable
+        // endpoint and rigid together, scoped to this preparation only.
+        let mut terrain = None;
+        move |slot: BodySlot, body: &BodySim3d<P>| {
+            if slot.body_type() == BodyType::Static
+                && let Some((id, pair)) = terrain
+                && id == body.id
+            {
+                return pair;
+            }
+            let p = self.endpoint(slot, body);
+            let pair = (p, p.rigid());
+            if slot.body_type() == BodyType::Static {
+                terrain = Some((body.id, pair));
+            }
+            pair
+        }
+    }
+
     #[inline(always)]
     fn endpoint<P: WorldPos3>(&self, slot: BodySlot, sim: &BodySim3d<P>) -> SlimBody {
         if slot.set_index == SET_AWAKE {
