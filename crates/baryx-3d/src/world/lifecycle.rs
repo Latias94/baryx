@@ -219,6 +219,8 @@ impl StepProfile3d {
     }
 
     pub(super) fn begin(&mut self) {
+        self.links = 0;
+        self.splits = 0;
         self.ccd_nanos = 0;
         self.inactive_touches = 0;
         self.warm_transfers = 0;
@@ -246,6 +248,17 @@ impl<P: WorldPos3> World3dCore<P> {
         self.profile.ccd_nanos += clock().saturating_sub(start);
         result
     }
+}
+
+#[test]
+fn island_counters_start_each_step_at_zero() {
+    let mut profile = StepProfile3d {
+        links: 7,
+        splits: 3,
+        ..Default::default()
+    };
+    profile.begin();
+    assert_eq!((profile.links, profile.splits), (0, 0));
 }
 
 #[test]
