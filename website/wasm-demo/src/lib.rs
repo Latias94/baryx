@@ -135,7 +135,7 @@ impl Demo {
             return Ok(d);
         }
         let bytes = match &self.scene {
-            Scene::Plane(t) => t.world.canonical_digest(DigestMode::ExactInternal)?,
+            Scene::Plane(t) => t.world.state_digest(DigestMode::ExactInternal)?,
             Scene::Car2d(c) => c.digest()?,
             Scene::Space(s) => {
                 let world = s.world.state_digest(DigestMode::ExactInternal)?;
@@ -1112,7 +1112,7 @@ mod tests {
         });
         let d1 = tumbler
             .world
-            .canonical_digest(DigestMode::ExactInternal)
+            .state_digest(DigestMode::ExactInternal)
             .unwrap();
         let mut snap = baryx_2d::World2dSnapshot::default();
         tumbler.world.capture_snapshot(&mut snap);
@@ -1124,7 +1124,7 @@ mod tests {
         }
         let d2 = tumbler
             .world
-            .canonical_digest(DigestMode::ExactInternal)
+            .state_digest(DigestMode::ExactInternal)
             .unwrap();
         tumbler.world.restore_snapshot(&snap).unwrap();
         for _ in 0..60 {
@@ -1135,7 +1135,7 @@ mod tests {
         }
         let d3 = tumbler
             .world
-            .canonical_digest(DigestMode::ExactInternal)
+            .state_digest(DigestMode::ExactInternal)
             .unwrap();
         assert_ne!(d1, d2);
         assert_eq!(d2, d3);

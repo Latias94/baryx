@@ -191,9 +191,9 @@ pub fn capture_live_frame_2d_into<'a>(
     }
     let source = world.into();
     out.digest = match source {
-        LiveInspectorWorld2d::Single(w) => w.canonical_digest(ExactInternal)?,
+        LiveInspectorWorld2d::Single(w) => w.state_digest(ExactInternal)?,
         #[cfg(feature = "f64-world")]
-        LiveInspectorWorld2d::Hybrid(w) => w.canonical_digest(ExactInternal)?,
+        LiveInspectorWorld2d::Hybrid(w) => w.state_digest(ExactInternal)?,
     };
     fill_2d(source, origin, label, fixed_dt, scratch, out);
     Ok(())

@@ -39,7 +39,7 @@ fn bullet_scene(wall_first: bool) -> (World2d, BodyId) {
 fn continuous_only_contact_round_trips_and_ends_once_in_either_shape_order() {
     for wall_first in [false, true] {
         let (mut w, b) = bullet_scene(wall_first);
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.events().contacts.len(), 1);
         assert_eq!(w.events().contacts[0].kind, ContactEventKind::Begin);
         let mut count = 0;
@@ -63,10 +63,10 @@ fn continuous_only_contact_round_trips_and_ends_once_in_either_shape_order() {
         assert_eq!(diff_world_state_2d(&w, &restored), None);
         for peer in [&mut w, &mut restored] {
             peer.set_body_transform(b, at(-Vec2::X)).unwrap();
-            peer.step_default(DT).unwrap();
+            peer.step(DT).unwrap();
             assert_eq!(peer.events().contacts.len(), 1);
             assert_eq!(peer.events().contacts[0].kind, ContactEventKind::End);
-            peer.step_default(DT).unwrap();
+            peer.step(DT).unwrap();
             assert!(peer.events().contacts.is_empty());
         }
         assert_eq!(diff_world_state_2d(&w, &restored), None);
@@ -264,7 +264,7 @@ fn locked_prismatic_row_constrains_translation_without_breaking_on_torque() {
     }
     let j = w.create_joint(joint).unwrap();
     w.set_joint_break_limits(j, None, Some(0.001)).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.joint_desc(j).is_some());
     assert!(w.body_velocity(b).unwrap().0.y.abs() < 0.01);
 }
@@ -299,7 +299,7 @@ fn enormous_inertia_skips_revolute_weld_and_wheel_angular_rows() {
         }
         let j = w.create_joint(desc).unwrap();
         w.set_joint_break_limits(j, None, Some(0.01)).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.joint_desc(j).is_some(), "kind={kind}");
         assert!(w.body_velocity(b).unwrap().1 > 0.99);
     }

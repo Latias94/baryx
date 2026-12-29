@@ -125,7 +125,7 @@ fn m2_01_soft_spring_joints_oscillate_without_relax_velocity_annihilation() {
         let mut max_speed = 0.0f32;
         let mut crossed_rest = false;
         for _ in 0..45 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             let (v, _) = w.body_velocity(bob).unwrap();
             let x = w.body_transform(bob).unwrap().p.x;
             max_speed = baryx_foundation::math::max_f32(max_speed, v.x.abs());
@@ -158,7 +158,7 @@ fn m2_01_soft_spring_joints_oscillate_without_relax_velocity_annihilation() {
         let mut max_w = 0.0f32;
         let mut overshot = false;
         for _ in 0..45 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             let (_, ang_v) = w.body_velocity(rotor).unwrap();
             let q = w.body_transform(rotor).unwrap().q;
             max_w = baryx_foundation::math::max_f32(max_w, ang_v.abs());
@@ -187,7 +187,7 @@ fn m2_01_soft_spring_joints_oscillate_without_relax_velocity_annihilation() {
 
         let mut overshot = false;
         for _ in 0..45 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             if w.body_transform(bob).unwrap().p.x < -0.2 {
                 overshot = true;
             }
@@ -221,7 +221,7 @@ fn m2_08_variable_dt_and_extra_substeps_warm_start_scaling() {
     let mut cfg = *w.config();
     cfg.extra_substeps = 8;
     w.set_config(cfg).unwrap();
-    w.step_default(1.0 / 120.0).unwrap();
+    w.step(1.0 / 120.0).unwrap();
     for &b in &stack {
         let (v, _) = w.body_velocity(b).unwrap();
         assert!(
@@ -235,13 +235,11 @@ fn m2_08_variable_dt_and_extra_substeps_warm_start_scaling() {
     w.encode_binary_state(&mut bytes).unwrap();
     let mut restored = World2d::new();
     restored.decode_binary_state(&bytes).unwrap();
-    w.step_default(1.0 / 30.0).unwrap();
-    restored.step_default(1.0 / 30.0).unwrap();
+    w.step(1.0 / 30.0).unwrap();
+    restored.step(1.0 / 30.0).unwrap();
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        restored
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        restored.state_digest(DigestMode::ExactInternal).unwrap()
     );
 }
 
@@ -253,7 +251,7 @@ fn m2_10_extreme_squeeze_impulse_clamped_without_quarantine() {
     w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
     w.apply_impulse(b, Vec2::new(1.0e9, 0.5e9)).unwrap();
     w.apply_angular_impulse(b, 1.0e7).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
 
     assert!(w.events().quarantined.is_empty());
     let (v, ang) = w.body_velocity(b).unwrap();
@@ -404,7 +402,7 @@ fn m3_p0_5_disable_and_static_conversion_emit_contact_end_and_sensor_exit() {
             .unwrap();
         w.attach_shape(unrelated, box_desc(0.5, 0.5)).unwrap();
 
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(
             w.events()
                 .contacts
@@ -420,7 +418,7 @@ fn m3_p0_5_disable_and_static_conversion_emit_contact_end_and_sensor_exit() {
         }
         // Trigger `park_contacts` via an unrelated body sleep before the next step.
         w.set_body_sleeping(unrelated, true).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
 
         assert!(
             w.events()
@@ -518,7 +516,7 @@ fn m3_p1_4_sleep_respects_delta_pos_and_rotational_max_extent() {
         .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.35)))
         .unwrap();
     w.attach_shape(deep, box_desc(0.5, 0.5)).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(
         w.is_body_awake(deep),
         Some(true),
@@ -560,7 +558,7 @@ fn m3_p1_6_soft_reconcile_wakes_sleeper_on_sensor_exit_and_wall_overlap() {
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.99, 0.0)))
             .unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.events().sensors.iter().any(|e| e.entered));
 
         w.set_body_sleeping(b, true).unwrap();
@@ -569,7 +567,7 @@ fn m3_p1_6_soft_reconcile_wakes_sleeper_on_sensor_exit_and_wall_overlap() {
             .unwrap();
         assert_eq!(out, ReconcileOutcome::SoftReconciled);
         assert_eq!(w.is_body_awake(b), Some(true));
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.events().sensors.iter().any(|e| !e.entered));
     }
 
@@ -583,7 +581,7 @@ fn m3_p1_6_soft_reconcile_wakes_sleeper_on_sensor_exit_and_wall_overlap() {
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(1.01, 0.0)))
             .unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         w.set_body_sleeping(b, true).unwrap();
         let out = w
             .reconcile_body_state(b, at(Vec2::new(0.98, 0.0)), Vec2::ZERO, 0.0, policy)
@@ -668,7 +666,7 @@ fn m3_p1_7_hooks_wake_retry_completes_and_skips_sleeping_contacts() {
     assert_eq!(w.is_body_awake(far_sleeper), Some(false));
 }
 
-/// M3-P1-8: `remove_custom_constraint` wakes sleeping bodies, and `JointKind2d::Motor` prevents sleep.
+/// M3-P1-8: `remove_user_constraint` wakes sleeping bodies, and `JointKind2d::Motor` prevents sleep.
 #[test]
 fn m3_p1_8_remove_custom_constraint_wakes_and_motor_prevents_sleep() {
     #[derive(Clone)]
@@ -690,17 +688,19 @@ fn m3_p1_8_remove_custom_constraint_wakes_and_motor_prevents_sleep() {
         }
     }
 
-    // 1. remove_custom_constraint wakes sleeping body.
+    // 1. remove_user_constraint wakes sleeping body.
     {
         let mut w = World2d::new();
         let b = w
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 5.0)))
             .unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
-        let key = w.add_custom_constraint(DummyConstraint(vec![b])).unwrap();
+        let key = w
+            .register_user_constraint(DummyConstraint(vec![b]))
+            .unwrap();
         w.set_body_sleeping(b, true).unwrap();
         assert_eq!(w.is_body_awake(b), Some(false));
-        w.remove_custom_constraint(key).unwrap();
+        w.remove_user_constraint(key).unwrap();
         assert_eq!(w.is_body_awake(b), Some(true));
         step_n(&mut w, 10);
         assert!(w.body_transform(b).unwrap().p.y < 4.9);
@@ -814,7 +814,7 @@ fn m4_p0_2_bullet_continuous_sensor_ccd_and_wall_occlusion() {
             .unwrap();
         let bs = w.attach_shape(bullet, circle_desc(0.05)).unwrap();
 
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let entered = w
             .events()
             .sensors
@@ -855,7 +855,7 @@ fn m4_p0_2_bullet_continuous_sensor_ccd_and_wall_occlusion() {
             .unwrap();
         w.attach_shape(bullet, circle_desc(0.05)).unwrap();
 
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(
             w.events().sensors.is_empty(),
             "sensor behind blocking wall must not fire"
@@ -876,7 +876,7 @@ fn m4_p0_2_bullet_continuous_sensor_ccd_and_wall_occlusion() {
         sb.is_sensor = true;
         w.attach_shape(b, sb).unwrap();
 
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.events().sensors.len(), 1);
         let event = &w.events().sensors[0];
         assert!(event.entered);
@@ -905,7 +905,7 @@ fn m4_p0_4_non_bullet_spinning_plank_static_ccd() {
         .unwrap();
     w.attach_shape(plank, box_desc(2.0, 0.03)).unwrap();
 
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let q = w.body_transform(plank).unwrap().q;
     let angle = baryx_foundation::math::atan2(q.sin, q.cos);
     // Wall bottom is at y = 0.15 at x = 1.8 -> angle ~ atan2(0.15, 1.8) ~ 0.083 rad.
@@ -959,7 +959,7 @@ fn m4_p1_1_static_wall_crusher_containment_and_distant_bullet() {
         let target_x = -1.5 + step as f32 * 0.10;
         w.set_kinematic_target(piston, Vec2::new(target_x, 0.0), Rot2::IDENTITY)
             .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
 
     for (idx, &b) in boxes.iter().enumerate() {
@@ -1162,7 +1162,7 @@ fn m5_p0_7_command_buffer_2d_ordered_and_atomic() {
     );
 
     // Mid-batch invalid write rolls back the entire batch atomically.
-    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     let mut bad = CommandBuffer2d::new(3, 0, 0);
     bad.create_body(BodyDesc2d::dynamic_at(Vec2::new(9.0, 9.0)));
     bad.push(b, BodyWrite2d::Pose(Vec2::new(99.0, 0.0), Rot2::IDENTITY));
@@ -1171,10 +1171,7 @@ fn m5_p0_7_command_buffer_2d_ordered_and_atomic() {
         w.apply_batch_ordered(&mut [bad]),
         Err(PhysicsError::NonFinite)
     );
-    assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        before
-    );
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
 }
 
 /// Cross-SIMD (`Scalar4 == Wide4 == Auto`) and `1..=16` worker bit-exact determinism across
@@ -1244,7 +1241,7 @@ fn world_2d_cross_simd_and_worker_determinism() {
         for _ in 0..40 {
             w.step_with_scheduler(DT, &pool).unwrap();
         }
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap()
     };
 
     let baseline = run(SimdMode::Scalar4, 1);
@@ -1279,7 +1276,7 @@ fn cpr_p1_3_shallow_angle_sensor_capsule_enters_in_world() {
     ));
     sensor.is_sensor = true;
     w.attach_shape(b, sensor).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(
         w.events().sensors.iter().any(|e| e.entered),
         "shallow intersecting sensor capsule must emit SensorEvent {{ entered: true }}"
@@ -1307,7 +1304,7 @@ fn np_02_degenerate_chain_ghost_dynamic_graze_deflects_cleanly() {
         .unwrap();
     w.attach_shape(b, box_desc(0.25, 0.25)).unwrap();
     for _ in 0..30 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.events().quarantined.is_empty());
     }
     let tf = w.body_transform(b).unwrap();
@@ -1395,14 +1392,14 @@ fn sl_01_fast_rolling_circle_and_capsule_do_not_sink_into_flat_ground() {
 
         let mut min_y = f32::INFINITY;
         for _ in 0..120 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             let y = w.body_transform(ball).unwrap().p.y;
             if y < min_y {
                 min_y = y;
             }
         }
         let (v, _) = w.body_velocity(ball).unwrap();
-        let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
         (min_y, v.x, digest)
     };
 
@@ -1478,7 +1475,7 @@ fn sl_02_joints_solve_before_contacts_preventing_heavy_tunnel_through_light_spri
     }
 
     for tick in 0..180 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         for (idx, &(ball, heavy)) in pairs.iter().enumerate() {
             let by = w.body_transform(ball).unwrap().p.y;
             let hy = w.body_transform(heavy).unwrap().p.y;
@@ -1594,7 +1591,7 @@ fn lc_09_teleport_and_immediate_sleep_retires_contacts_and_sensors() {
         .unwrap();
     w.attach_shape(box_id, box_desc(0.5, 0.5)).unwrap();
 
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(
         w.events()
             .contacts
@@ -1613,7 +1610,7 @@ fn lc_09_teleport_and_immediate_sleep_retires_contacts_and_sensors() {
     let mut saw_end = false;
     let mut saw_exit = false;
     for _ in 0..10 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         saw_end |= w
             .events()
             .contacts
@@ -1642,7 +1639,7 @@ fn lc_09_teleport_and_immediate_sleep_retires_contacts_and_sensors() {
         .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.95, 0.0)))
         .unwrap();
     w2.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
-    w2.step_default(DT).unwrap();
+    w2.step(DT).unwrap();
     assert!(
         w2.events()
             .contacts
@@ -1656,7 +1653,7 @@ fn lc_09_teleport_and_immediate_sleep_retires_contacts_and_sensors() {
     w2.set_body_sleeping(b, true).unwrap();
     assert_eq!(w2.is_body_awake(b), Some(false));
     assert_eq!(w2.is_body_awake(a), Some(true));
-    w2.step_default(DT).unwrap();
+    w2.step(DT).unwrap();
     assert!(
         w2.events()
             .contacts
@@ -1738,7 +1735,7 @@ fn cpr_p1_4_zero_length_slack_distance_joint_is_rotationally_symmetric() {
         max_length: 1.0,
     };
     w.create_joint(jd).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let (vb, _) = w.body_velocity(b).unwrap();
     assert!(
         (vb.x - (-10.0)).abs() < 1.0e-5,
@@ -1752,32 +1749,32 @@ fn cd_06_step_dt_matches_3d_finite_safe_range() {
     let mut w = World2d::new();
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
     w.attach_shape(b, circle_desc(0.5)).unwrap();
-    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
 
     for bad_dt in [0.0f32, -0.016, 1.0e-20, 1.0e-9, 1.0e6] {
         assert_eq!(
-            w.step_default(bad_dt),
+            w.step(bad_dt),
             Err(PhysicsError::InvalidParameter),
             "dt={bad_dt} must return InvalidParameter"
         );
     }
     for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert_eq!(
-            w.step_default(non_finite),
+            w.step(non_finite),
             Err(PhysicsError::NonFinite),
             "dt={non_finite} must return NonFinite"
         );
     }
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
         before,
         "rejected dt must leave world state untouched"
     );
 
     // Valid endpoints `1e-8` and `1e3` are accepted cleanly without NaNs.
-    w.step_default(1.0e-8).unwrap();
+    w.step(1.0e-8).unwrap();
     assert!(w.body_transform(b).unwrap().p.is_finite());
-    w.step_default(1.0e3).unwrap();
+    w.step(1.0e3).unwrap();
     assert!(w.body_transform(b).unwrap().p.is_finite());
 }
 
@@ -1810,21 +1807,18 @@ fn hybrid_parked_branch_replay_matches_all_workers_and_widths() {
         w.step_with_scheduler(DT, &pool).unwrap();
         assert_eq!(w.stats().sleeping_dynamic_body_count, 32);
         let mut snapshot = baryx_2d::World2dF64Snapshot::default();
-        let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
         w.capture_snapshot(&mut snapshot);
         let replay = |w: &mut World2dF64| {
             w.apply_impulse(ids[0], Vec2::X).unwrap();
             for _ in 0..3 {
                 w.step_with_scheduler(DT, &pool).unwrap();
             }
-            w.canonical_digest(DigestMode::ExactInternal).unwrap()
+            w.state_digest(DigestMode::ExactInternal).unwrap()
         };
         let expected = replay(&mut w);
         w.restore_snapshot(&snapshot).unwrap();
-        assert_eq!(
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            before
-        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
         w.capture_snapshot(&mut snapshot);
         w.restore_snapshot(&snapshot).unwrap();
         assert_eq!(replay(&mut w), expected);

@@ -53,7 +53,7 @@ fn box2d_1005_zero_length_capsule_and_replace_shape_2d() {
         .unwrap();
 
     for _ in 0..10 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
     }
 
     // Collapse capsule to zero length (a == b) via replace_shape.
@@ -68,7 +68,7 @@ fn box2d_1005_zero_length_capsule_and_replace_shape_2d() {
         .replace_shape(sid, ShapeDesc2d::new(zero_cap))
         .unwrap();
     for _ in 0..60 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
     }
     world.sync_queries().unwrap();
     let tf = world.body_transform(body).unwrap();
@@ -126,7 +126,7 @@ fn rapier_1089_symmetric_head_on_elastic_boxes_zero_torque_2d_3d() {
         w.attach_shape(b, sd).unwrap();
 
         for _ in 0..30 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         let (va, wa) = w.body_velocity(a).unwrap();
         let (vb, wb) = w.body_velocity(b).unwrap();
@@ -311,11 +311,11 @@ fn rapier_1092_box2d_962_disabled_jointed_body_not_solved_at_origin_2d_3d() {
             .unwrap();
 
         for _ in 0..5 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         w.set_body_enabled(a, false).unwrap();
         for _ in 0..20 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         let pb = w.body_transform(b).unwrap().p;
         assert!(
@@ -336,11 +336,11 @@ fn rapier_1092_box2d_962_disabled_jointed_body_not_solved_at_origin_2d_3d() {
         w.create_joint(JointDesc2d::weld(s, k, Vec2::new(2.0, 0.0), Vec2::ZERO))
             .unwrap();
         w.set_body_enabled(k, false).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         w.set_body_enabled(k, true).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         w.set_body_type(k, BodyType::Dynamic).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.body_transform(k).unwrap().p.is_finite());
     }
 
@@ -439,7 +439,7 @@ fn rapier_754_ccd_respects_ignore_pair_and_filters_2d_3d() {
         w.set_body_type(w3, BodyType::Static).unwrap();
 
         for _ in 0..8 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         let x = w.body_transform(bullet).unwrap().p.x;
         assert!(

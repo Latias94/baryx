@@ -443,7 +443,7 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
             11 => {
                 let mut snap = World2dSnapshot::default();
                 w.capture_snapshot(&mut snap);
-                let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+                let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
                 if history.len() == 4 {
                     history.remove(0);
                 }
@@ -456,15 +456,15 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                     w.restore_snapshot(&snap).unwrap();
                     shadow = saved_shadow;
                     assert_eq!(
-                        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                        w.state_digest(DigestMode::ExactInternal).unwrap(),
                         expected_digest,
                         "2D seed={seed} step={step}: restored digest mismatch"
                     );
-                    w.step_default(DT).unwrap();
-                    let replay_a = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+                    w.step(DT).unwrap();
+                    let replay_a = w.state_digest(DigestMode::ExactInternal).unwrap();
                     w.restore_snapshot(&snap).unwrap();
-                    w.step_default(DT).unwrap();
-                    let replay_b = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+                    w.step(DT).unwrap();
+                    let replay_b = w.state_digest(DigestMode::ExactInternal).unwrap();
                     assert_eq!(
                         replay_a, replay_b,
                         "2D seed={seed} step={step}: post-restore replay diverged"
@@ -473,7 +473,7 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                 }
             }
             _ => {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
                 shadow.apply_events(w.events(), "2D", seed, step);
             }
         }
@@ -481,10 +481,10 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
         assert_invariants_2d(&mut w, &shadow, seed, step);
     }
 
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     shadow.apply_events(w.events(), "2D-final", seed, ops);
     assert_invariants_2d(&mut w, &shadow, seed, ops);
-    let final_digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let final_digest = w.state_digest(DigestMode::ExactInternal).unwrap();
 
     let to_destroy: Vec<BodyId> = shadow
         .live
@@ -496,7 +496,7 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
         w.destroy_body(id).unwrap();
         shadow.live.remove(&id);
     }
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     shadow.apply_events(w.events(), "2D-teardown", seed, ops + 1);
     assert!(
         shadow.active_contacts.is_empty(),

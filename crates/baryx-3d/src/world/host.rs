@@ -575,9 +575,13 @@ impl<P: WorldPos3> World3dCore<P> {
         self.solver.invalidate_plan();
         Ok(())
     }
-    /// Set both failure thresholds in N and N m. None disables that threshold.
+    /// Return the force and torque break limits in N and N m, or `None` for a stale handle.
+    pub fn joint_break_limits(&self, id: JointId) -> Option<(Option<f32>, Option<f32>)> {
+        self.joint_desc(id).map(|d| (d.break_force, d.break_torque))
+    }
+    /// Set both failure limits in N and N m. None disables that limit.
     /// Preserves cached impulses and the current mechanical reference phase.
-    pub fn set_joint_break_thresholds(
+    pub fn set_joint_break_limits(
         &mut self,
         id: JointId,
         force: Option<f32>,

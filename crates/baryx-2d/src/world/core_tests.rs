@@ -96,7 +96,7 @@ fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
         assert_eq!(world.contacts[0].manifold.point_count, 1);
     }
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        fresh.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        fresh.state_digest(DigestMode::ExactInternal).unwrap()
     );
 }

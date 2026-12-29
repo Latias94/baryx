@@ -399,7 +399,7 @@ fn galilean_velocity_boost_invariance_2d_and_3d() {
             ids.extend([b4, b5]);
 
             for _ in 0..ticks {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
             }
             ids.into_iter()
                 .map(|id| {
@@ -658,7 +658,7 @@ fn thermodynamic_passivity_zero_external_work() {
         let e0 = energy(&w);
         let mut max_e = e0;
         for _ in 0..180 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             max_e = max_f32(max_e, energy(&w));
         }
         assert!(

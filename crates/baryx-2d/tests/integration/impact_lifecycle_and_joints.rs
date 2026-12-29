@@ -49,7 +49,7 @@ fn check_recast(kinematics: usize) {
         },
         disk(0.1),
     );
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!((w.body_transform(first).unwrap().p.x + 0.12).abs() < 0.001);
     assert!((w.body_transform(free).unwrap().p.x - 1.4).abs() < 1e-5);
     assert_eq!(w.body_velocity(free).unwrap().0, Vec2::X * 84.);
@@ -88,12 +88,12 @@ fn restored_padding_does_not_wake_a_separated_sleeper() {
         w.capture_snapshot(&mut snap);
         let check = |w: &mut World2d| {
             if moving {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
             } else {
                 w.wake_touching(a).unwrap();
             }
             assert_eq!(w.is_body_awake(b), Some(false));
-            w.canonical_digest(DigestMode::ExactInternal).unwrap()
+            w.state_digest(DigestMode::ExactInternal).unwrap()
         };
         let direct = check(&mut w);
         w.set_config(SolverConfig {
@@ -122,7 +122,7 @@ fn mass_override_does_not_hide_solid_to_sensor_transition() {
     sensor.is_sensor = true;
     w.replace_shape(shape, sensor).unwrap();
     assert_eq!(w.is_body_awake(id), Some(true));
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.body_transform(id).unwrap().p.y < 0.5);
 }
 
@@ -178,7 +178,7 @@ fn compound_recast_after_hook_rollback_matches_clean_step() {
         w.step_with_filter(DT, &InlineScheduler, &RecastFilter(Vec::new()))
             .unwrap();
         assert!((w.body_transform(b).unwrap().p.x + 0.24).abs() < 0.001);
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap()
     };
     let clean = step(&mut w);
     w.restore_snapshot(&snap).unwrap();
@@ -201,7 +201,7 @@ fn lone_bullet_recasts_against_clamped_nonbullet() {
     );
     projectile(&mut w, Vec2::Y, -Vec2::Y * 120., false);
     let b = projectile(&mut w, Vec2::new(-1.8, 0.12), Vec2::X * 132., true);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let x = w.body_transform(b).unwrap().p.x;
     assert!((x + 0.24).abs() < 0.001, "{x}");
 }
@@ -228,7 +228,7 @@ fn ccd_respects_restitution_threshold() {
             },
             s,
         );
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!((w.body_velocity(b).unwrap().0.x - expected).abs() < 1e-4);
     }
 }
@@ -257,7 +257,7 @@ fn diagonal_bullet_enters_floor_from_l_corner() {
         },
         disk(0.5),
     );
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let p = w.body_transform(b).unwrap().p;
     assert!(p.y > 0.37 && p.x.abs() < 0.001, "{p:?}");
 }
@@ -286,7 +286,7 @@ fn kinematic_sweeps_visit_awake_and_sleeping_sensor_pairs() {
                 },
                 k,
             );
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             let events = &w.events().sensors;
             assert_eq!(events.len(), 2, "{sleeping} {sensor}");
             assert_eq!(w.is_body_awake(b), Some(!sleeping));
@@ -324,7 +324,7 @@ fn edits_wake_new_sleepers_even_without_contact_edges() {
         }
         .unwrap();
         assert_eq!(w.is_body_awake(b), Some(true));
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.body_velocity(b).unwrap().0.y < -0.1);
     }
 }
@@ -350,11 +350,11 @@ fn static_sensor_edits_discover_parked_overlaps() {
             s,
         );
         if teleport {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             assert_eq!(w.is_body_awake(b), Some(false));
             w.set_body_transform(fixed, at(Vec2::ZERO)).unwrap();
         }
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.is_body_awake(b), Some(false));
         assert!(
             w.events()
@@ -373,7 +373,7 @@ fn lifted_sleeper_returns_to_support() {
         BodyDesc2d::dynamic_at(Vec2::Y * 0.4),
         rect(0.3, 0.4),
     );
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     w.set_body_sleeping(b, true).unwrap();
     let mut t = w.body_transform(b).unwrap();
     t.p.y += 0.03;
@@ -384,7 +384,7 @@ fn lifted_sleeper_returns_to_support() {
     );
     assert_eq!(w.is_body_awake(b), Some(true));
     for _ in 0..20 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
     assert!((w.body_transform(b).unwrap().p.y - 0.4).abs() < 0.006);
 }
@@ -394,7 +394,7 @@ fn binary_preserves_fixture_attach_sleep_policy_independent_of_tick() {
         for fresh in [false, true] {
             let mut w = world(0.);
             for _ in 0..tick {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
             }
             let b = w
                 .create_body(BodyDesc2d {
@@ -410,8 +410,8 @@ fn binary_preserves_fixture_attach_sleep_policy_independent_of_tick() {
             let mut dst = World2d::new();
             dst.decode_binary_state(&bytes).unwrap();
             assert_eq!(
-                dst.canonical_digest(DigestMode::ExactInternal),
-                w.canonical_digest(DigestMode::ExactInternal)
+                dst.state_digest(DigestMode::ExactInternal),
+                w.state_digest(DigestMode::ExactInternal)
             );
             for x in [&mut dst, &mut w] {
                 x.attach_shape(b, disk(0.27)).unwrap();
@@ -452,7 +452,7 @@ fn elasticity_does_not_raise_successive_apices() {
         let mut up = false;
         let mut peaks = 0;
         for _ in 0..480 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             let v = w.body_velocity(b).unwrap().0.y;
             if up && v <= 0. {
                 let y = w.body_transform(b).unwrap().p.y - radius;
@@ -480,7 +480,7 @@ fn speculative_gap_cannot_finance_rebound() {
             },
             ball,
         );
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let y = w.body_transform(b).unwrap().p.y;
         if v == -0.72 {
             assert!(y > 0.5 && w.body_velocity(b).unwrap().0.y < 0.);
@@ -507,7 +507,7 @@ fn cradle_transmits_across_inelastic_middle_contact() {
                 s,
             ));
         }
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let vs: Vec<_> = balls
             .iter()
             .map(|&b| w.body_velocity(b).unwrap().0.x)
@@ -543,7 +543,7 @@ fn motor_gain_is_per_frame() {
             ..JointDesc2d::weld(a, b, Vec2::ZERO, Vec2::ZERO)
         })
         .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let x = w.body_transform(b).unwrap().p.x;
         assert!((x - 1.78).abs() < 1e-5, "{substeps} {x}");
     }
@@ -571,7 +571,7 @@ fn ranged_distance_drives_rest_length_inside_hard_stops() {
         Err(PhysicsError::InvalidParameter)
     );
     w.create_joint(joint(0.8, 2.4)).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.body_velocity(b).unwrap().0.x < -0.1);
     let mut bytes = Vec::new();
     w.encode_binary_state(&mut bytes).unwrap();
@@ -579,16 +579,16 @@ fn ranged_distance_drives_rest_length_inside_hard_stops() {
     restored.decode_binary_state(&bytes).unwrap();
     for x in [&mut restored, &mut w] {
         for _ in 0..50 {
-            x.step_default(DT).unwrap();
+            x.step(DT).unwrap();
         }
         assert!((x.body_transform(b).unwrap().p.x - 1.4).abs() < 0.001);
         x.set_body_velocity(b, Vec2::X * 170., 0.).unwrap();
-        x.step_default(DT).unwrap();
+        x.step(DT).unwrap();
         assert!(x.body_transform(b).unwrap().p.x <= 2.401);
     }
     assert_eq!(
-        restored.canonical_digest(DigestMode::ExactInternal),
-        w.canonical_digest(DigestMode::ExactInternal)
+        restored.state_digest(DigestMode::ExactInternal),
+        w.state_digest(DigestMode::ExactInternal)
     );
 }
 #[test]
@@ -606,7 +606,7 @@ fn cantilever_slider_resists_sag_and_rotation() {
     ))
     .unwrap();
     for _ in 0..120 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let t = w.body_transform(b).unwrap();
         assert!(t.p.y.abs() < 0.002 && t.q.sin.abs() < 1e-4, "{t:?}");
     }
@@ -634,7 +634,7 @@ fn first_compression_cannot_return_more_energy_than_incident() {
                 + 0.5 * w.body_velocity(b).unwrap().0.length_squared()
         };
         let before = energy(&w);
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let after = energy(&w);
         assert!(
             w.body_velocity(b).unwrap().0.y > 0. && after <= before + 1e-5,
@@ -663,7 +663,7 @@ fn supported_impact_does_not_reapply_the_wall_reaction() {
         },
         ball,
     );
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let x = w.body_velocity(front).unwrap().0.x;
     let y = w.body_velocity(rear).unwrap().0.x;
     assert!(x * x + y * y <= 4.2 * 4.2 + 1e-4, "{x} {y}");
@@ -702,7 +702,7 @@ fn propagation_digest_matches_across_widths_and_all_worker_counts() {
             }
         }
         w.step_with_scheduler(DT, scheduler).unwrap();
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap()
     };
     let baseline = run(SimdMode::Scalar4, &InlineScheduler);
     for workers in 1..=16 {
@@ -725,7 +725,7 @@ fn fast_ordinary_disk_recasts_against_a_parked_bullet() {
     );
     let falling = projectile(&mut w, Vec2::Y, -Vec2::Y * 120., true);
     let runner = projectile(&mut w, Vec2::new(-1.8, 0.12), Vec2::X * 132., false);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!((w.body_transform(falling).unwrap().p.y - 0.12).abs() < 0.001);
     let x = w.body_transform(runner).unwrap().p.x;
     assert!((x + 0.24).abs() < 0.001, "{x}");
@@ -751,7 +751,7 @@ fn segment_sensor_sweeps_keep_original_visitor_identity() {
             s,
         );
         let visitor = add(&mut w, BodyDesc2d::static_at(Vec2::ZERO), disk(0.1));
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(
             w.events()
                 .sensors
@@ -791,7 +791,7 @@ fn carried_disk_sweeps_thin_walls_and_stationary_dynamics_before_reporting_senso
         };
         let near = trigger(0.4);
         trigger(1.6);
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let p = w.body_transform(b).unwrap().p;
         assert!((p.x - 0.87).abs() < 0.006, "{dynamic} {p:?}");
         if dynamic {

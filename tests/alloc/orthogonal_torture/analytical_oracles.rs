@@ -95,7 +95,7 @@ fn critical_static_and_kinetic_friction_angle_2d_and_3d() {
             w.attach_shape(body, bsd).unwrap();
 
             for _ in 0..60 {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
             }
             let down = q.rotate(Vec2::X);
             let slide = (w.body_transform(body).unwrap().p - start).dot(down);
@@ -136,7 +136,7 @@ fn critical_static_and_kinetic_friction_angle_2d_and_3d() {
             let down = q.rotate(Vec2::X);
             let mut v1 = 0.0_f32;
             for tick in 1..=60 {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
                 if tick == 15 {
                     v1 = w.body_velocity(body).unwrap().0.dot(down);
                 }
@@ -399,7 +399,7 @@ fn hooke_spring_natural_frequency_2d_and_3d() {
         let mut peak_v = 0.0_f32;
         let mut second_cycle_peak = 0.0_f32;
         for step in 1..=150 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             let dx = w.body_transform(bob).unwrap().p.x - rest_x;
             let vx = abs_f32(w.body_velocity(bob).unwrap().0.x);
             peak_v = max_f32(peak_v, vx);
@@ -546,7 +546,7 @@ fn heavy_light_1000_to_1_elastic_momentum_transfer_2d_and_3d() {
             .unwrap();
 
         for _ in 0..35 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         let vh = w.body_velocity(heavy).unwrap().0.x;
         let vl = w.body_velocity(light).unwrap().0.x;

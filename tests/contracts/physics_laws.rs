@@ -30,7 +30,7 @@ fn elastic_collision_conserves_momentum_and_respects_energy_bound_2d_and_3d() {
     let p_init = 6.0_f32 + (-2.0_f32);
     let ke_init = 0.5 * (36.0_f32 + 4.0_f32);
     for _ in 0..45 {
-        w2.step_default(DT).unwrap();
+        w2.step(DT).unwrap();
     }
     let (va, _) = w2.body_velocity(a).unwrap();
     let (vb, _) = w2.body_velocity(b).unwrap();
@@ -110,7 +110,7 @@ fn coulomb_friction_stops_sliding_box_2d_and_3d() {
     bsd2.friction = 0.5;
     w2.attach_shape(b2, bsd2).unwrap();
     for _ in 0..90 {
-        w2.step_default(DT).unwrap();
+        w2.step(DT).unwrap();
     }
     let (v2, _) = w2.body_velocity(b2).unwrap();
     let p2 = w2.body_transform(b2).unwrap().p;
@@ -841,7 +841,7 @@ fn translation_invariance_and_cancelling_offset_law() {
         assert_eq!(ray.body_id, wall_body);
         assert!((ray.t - 1.5).abs() <= 1e-4, "ray.t={}", ray.t);
 
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(
             w.is_body_awake(sleeper_id),
             Some(true),
@@ -882,7 +882,7 @@ fn translation_invariance_and_cancelling_offset_law() {
             ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
         )
         .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let bx = w.body_transform(bullet_id).unwrap().p.x;
         assert!(
             bx < 3.0,

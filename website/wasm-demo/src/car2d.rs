@@ -368,7 +368,7 @@ impl Car2d {
     }
 
     pub fn digest(&self) -> Res<[u8; 32]> {
-        let world = self.world.canonical_digest(DigestMode::ExactInternal)?;
+        let world = self.world.state_digest(DigestMode::ExactInternal)?;
         let mut h = CanonicalHasher::new("baryx.playground.car2d.v1");
         for chunk in world.as_chunks::<4>().0 {
             h.push_u32(u32::from_le_bytes(*chunk));

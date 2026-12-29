@@ -166,7 +166,7 @@ fn rolling_bullet_under_gravity_matches_analytical_rolling_2d_and_3d() {
             .unwrap();
 
             for _ in 0..150 {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
             }
             let p_mid = w.body_transform(ball).unwrap().p;
             let (v_mid, w_mid) = w.body_velocity(ball).unwrap();
@@ -187,7 +187,7 @@ fn rolling_bullet_under_gravity_matches_analytical_rolling_2d_and_3d() {
             );
 
             for _ in 0..180 {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
             }
             assert!(
                 w.body_transform(ball).unwrap().p.x < 22.0,
@@ -246,7 +246,7 @@ fn bullet_sliding_box_under_gravity_follows_coulomb_stopping_distance_2d_and_3d(
     b2_sh.friction = mu;
     w2.attach_shape(b2, b2_sh).unwrap();
     for _ in 0..120 {
-        w2.step_default(DT).unwrap();
+        w2.step(DT).unwrap();
     }
     let p2 = w2.body_transform(b2).unwrap().p;
     let (v2, _) = w2.body_velocity(b2).unwrap();
@@ -410,7 +410,7 @@ fn bullet_rolls_smoothly_down_inclined_ramp_2d_and_3d() {
     b2_sh.friction = 0.8;
     w2.attach_shape(b2, b2_sh).unwrap();
     for _ in 0..steps {
-        w2.step_default(DT).unwrap();
+        w2.step(DT).unwrap();
     }
     let travel2 = (w2.body_transform(b2).unwrap().p - start2).dot(tangent2);
     let expected2 = 0.5 * (2.0 / 3.0) * 9.81 * s * t_sim * t_sim;
@@ -473,7 +473,7 @@ fn high_speed_bullets_never_tunnel_thin_walls_or_floors_under_gravity_2d_and_3d(
         )
         .unwrap();
         for tick in 0..5 {
-            w2.step_default(DT).unwrap();
+            w2.step(DT).unwrap();
             let p = w2.body_transform(id2).unwrap().p;
             assert!(
                 p.is_finite() && p.x <= -0.1025,

@@ -119,7 +119,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 let breakable = desc.break_force.is_some() || desc.break_torque.is_some();
                 world.reset_joint_warm_start(jid)?;
                 if breakable {
-                    world.set_joint_break_thresholds(jid, None, None)?;
+                    world.set_joint_break_limits(jid, None, None)?;
                 }
             }
             let clamped = instance.sync_motors(
@@ -361,7 +361,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .state
             .live_joint(bone_index - 1)
             .ok_or(PhysicsError::InvalidHandle)?;
-        world.set_joint_break_thresholds(jid, break_force, break_torque)
+        world.set_joint_break_limits(jid, break_force, break_torque)
     }
 
     /// Cleanly detaches the limb rooted at `bone_index` (`> 0`), removing its inboard constraint

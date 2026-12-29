@@ -21,22 +21,12 @@ only_2d = [
     "detach_chain",
     "set_chain_all_materials",
     "set_chain_segment_material",
-    # 2D pull-step hooks & default step convenience alias
-    "begin_step_with_hooks",
-    "step_default",
-    # 2D legacy/convenience aliases, predicates & distance-bounded point projection
-    "canonical_digest",
+    # 2D velocity-driven kinematic helper, predicates & distance-bounded point projection
     "cast_ray_with_predicate",
     "project_point_within",
     "set_body_target_transform",
-    # 2D custom constraint & breakable/spring joint APIs (3D uses user_constraint / set_joint_break_thresholds)
-    "custom_constraint",
-    "custom_constraint_mut",
-    "joint_break_limits",
+    # 2D spring joint APIs
     "joint_spring",
-    "add_custom_constraint",
-    "remove_custom_constraint",
-    "set_joint_break_limits",
     "set_joint_spring",
     "set_joint_spring_limits",
     "set_joint_spring_target",
@@ -139,7 +129,7 @@ only_3d = [
     "unload_cell",
     "unmount_static_chunk",
     "visit_static_chunks",
-    # 3D analytical cable, path constraint, swing-twist, pulley & break thresholds
+    # 3D analytical cable, path constraint, swing-twist & pulley APIs
     "cable_handle",
     "create_cable",
     "update_cable_wrapping",
@@ -147,7 +137,6 @@ only_3d = [
     "path_joint_fraction",
     "register_path",
     "remove_cable",
-    "set_joint_break_thresholds",
     "set_joint_swing_twist_limits",
     "set_joint_swing_twist_motor",
     "set_path_motor",
@@ -178,16 +167,10 @@ only_3d = [
     "overlap_point_all_targets",
     "cast_shape_nonlinear_with_scratch",
     "cast_shape_with_scratch",
-    # 3D point-velocity / combiner / digest / user-constraint naming
-    "register_user_constraint",
-    "remove_user_constraint",
+    # 3D point-velocity & relative contact iteration
     "try_free_velocity_at_point",
     "try_inverse_mass_at_point",
-    "try_set_friction_combiner",
-    "try_set_restitution_combiner",
     "try_velocity_at_point",
-    "user_constraint",
-    "user_constraint_mut",
     "visit_relative_contacts",
 ]
 

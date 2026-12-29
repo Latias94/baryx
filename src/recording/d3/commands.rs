@@ -41,7 +41,7 @@ recording_ops! {
         /// New world orientation.
         rotation: Rotation => read_rotation, write_rotation;
     }
-    break_limits: set_joint_break_thresholds;
+    break_limits: set_joint_break_limits;
 }
 
 /// Hybrid double-precision (`DVec3`) 3D recorded command alias.

@@ -346,11 +346,11 @@ mod d2_tests {
 
         let inject_tick = 12u64;
         for tick in 1..=25u64 {
-            world_sparse.step_default(dt).unwrap();
+            world_sparse.step(dt).unwrap();
             sparse.record_frame(&world_sparse, None).unwrap();
 
-            world_a.step_default(dt).unwrap();
-            world_b.step_default(dt).unwrap();
+            world_a.step(dt).unwrap();
+            world_b.step(dt).unwrap();
             if tick == inject_tick {
                 let mut tf = world_b.body_transform(target_b).unwrap();
                 let base = 1.0_f32;
@@ -371,7 +371,7 @@ mod d2_tests {
         let mut probe = d2::World2d::new();
         assert_eq!(sparse_replayer.restore_frame(17, &mut probe).unwrap(), 17);
         assert_eq!(
-            probe.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            probe.state_digest(DigestMode::ExactInternal).unwrap(),
             sparse_replayer.frame(17).unwrap().digest
         );
 
@@ -419,8 +419,8 @@ mod d2_tests {
             .with_keyframe_interval(10);
         rec_a.record_frame(&wa, Some("init-a")).unwrap();
         rec_b.record_frame(&wb, Some("init-b")).unwrap();
-        wa.step_default(dt).unwrap();
-        wb.step_default(dt).unwrap();
+        wa.step(dt).unwrap();
+        wb.step(dt).unwrap();
         wb.set_body_velocity(target_b, d2::Vec2::new(2.0, 0.0), 0.0)
             .unwrap();
         rec_a.record_frame(&wa, Some("tick1-a")).unwrap();
@@ -432,14 +432,14 @@ mod d2_tests {
         assert_eq!(&bytes_b[..8], RECORDING_MAGIC);
 
         // Caller world remains untouched on failed sparse restore.
-        let before_digest = wa.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let before_digest = wa.state_digest(DigestMode::ExactInternal).unwrap();
         let rep_b = WorldReplayer2d::from_bytes(&bytes_b).unwrap();
         assert_eq!(
             rep_b.restore_frame(1, &mut wa),
             Err(PhysicsError::BinaryChecksum)
         );
         assert_eq!(
-            wa.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            wa.state_digest(DigestMode::ExactInternal).unwrap(),
             before_digest
         );
         let _ = target_a;
@@ -650,7 +650,7 @@ mod command_stream_recording_2d_tests {
         recorder.record_frame(&world, Some("t0")).unwrap();
 
         let mut expected_digests = Vec::with_capacity(1000);
-        expected_digests.push(world.canonical_digest(DigestMode::ExactInternal).unwrap());
+        expected_digests.push(world.state_digest(DigestMode::ExactInternal).unwrap());
 
         let mut spawned: Vec<d2::BodyId> = Vec::new();
         let mut custom_count = 0usize;
@@ -757,7 +757,7 @@ mod command_stream_recording_2d_tests {
                     spawned.push(id);
                 }
             }
-            expected_digests.push(world.canonical_digest(DigestMode::ExactInternal).unwrap());
+            expected_digests.push(world.state_digest(DigestMode::ExactInternal).unwrap());
         }
 
         assert_eq!(recorder.frame_count(), 1000);
@@ -831,7 +831,7 @@ mod command_stream_recording_2d_tests {
                     })
                     .unwrap();
                 assert_eq!(tick, idx as u64, "replayer {rep_idx} tick mismatch");
-                let actual = probe.canonical_digest(DigestMode::ExactInternal).unwrap();
+                let actual = probe.state_digest(DigestMode::ExactInternal).unwrap();
                 assert_eq!(
                     actual, expected_digests[idx],
                     "0-bit ExactInternal parity mismatch at frame {idx} (replayer {rep_idx})"
@@ -907,7 +907,7 @@ mod command_stream_recording_2d_tests {
 
         // Chaos & atomicity: hostile inputs must fail cleanly and leave target world 0-bit unchanged.
         let mut target = wa.clone();
-        let before_digest = target.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let before_digest = target.state_digest(DigestMode::ExactInternal).unwrap();
 
         // Bad magic
         let mut bad_magic = bytes_a.clone();
@@ -962,7 +962,7 @@ mod command_stream_recording_2d_tests {
             Err(PhysicsError::BinaryMalformed)
         );
         assert_eq!(
-            target.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            target.state_digest(DigestMode::ExactInternal).unwrap(),
             before_digest
         );
 
@@ -1331,7 +1331,7 @@ mod audit_regression_2d_tests {
         let mut w = d2::World2d::new();
         let mut kf_blob = Vec::new();
         w.encode_binary_state(&mut kf_blob).unwrap();
-        let d0 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let d0 = w.state_digest(DigestMode::ExactInternal).unwrap();
 
         let archive = RecordingArchive {
             world_kind: baryx::foundation::binary::WorldKind::World2d,
@@ -1352,7 +1352,7 @@ mod audit_regression_2d_tests {
         let mut bytes = Vec::new();
         encode_recording(&archive, &mut bytes).unwrap();
         let replayer = WorldReplayer2d::from_bytes(&bytes).unwrap();
-        let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
         assert_eq!(
             replayer.restore_frame(1, &mut w),
             Err(PhysicsError::BinaryLimitExceeded {
@@ -1361,10 +1361,7 @@ mod audit_regression_2d_tests {
                 requested: usize::MAX
             })
         );
-        assert_eq!(
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            before
-        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
     }
 
     #[test]
@@ -1411,7 +1408,7 @@ mod audit_regression_2d_tests {
             .unwrap(),
         ));
 
-        let mut digests = vec![world.canonical_digest(DigestMode::ExactInternal).unwrap()];
+        let mut digests = vec![world.state_digest(DigestMode::ExactInternal).unwrap()];
         for tick in 1..=20u64 {
             let cmds = match tick {
                 2 => vec![RecordedCommand2d::CreateBody {
@@ -1425,7 +1422,7 @@ mod audit_regression_2d_tests {
                 _ => vec![],
             };
             rec.step_and_record(&mut world, &cmds, None).unwrap();
-            digests.push(world.canonical_digest(DigestMode::ExactInternal).unwrap());
+            digests.push(world.state_digest(DigestMode::ExactInternal).unwrap());
         }
 
         let bytes = rec.to_bytes().unwrap();
@@ -1435,7 +1432,7 @@ mod audit_regression_2d_tests {
         let mut probe = d2::World2d::new();
         assert_eq!(rep.restore_frame(20, &mut probe).unwrap(), 20);
         assert_eq!(
-            probe.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            probe.state_digest(DigestMode::ExactInternal).unwrap(),
             digests[20]
         );
         // Verify Shape2d::Scaled survived command encode/decode intact.
@@ -1461,7 +1458,7 @@ mod audit_regression_2d_tests {
                 d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
             )
             .unwrap();
-        let snap_digest = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let snap_digest = world.state_digest(DigestMode::ExactInternal).unwrap();
 
         // 1. apply_commands_2d rolls back partial CreateBody + second failing command.
         let bad_cmds = vec![
@@ -1481,7 +1478,7 @@ mod audit_regression_2d_tests {
         );
         assert_eq!(world.body_count(), 1);
         assert_eq!(
-            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
             snap_digest
         );
 
@@ -1495,7 +1492,7 @@ mod audit_regression_2d_tests {
         assert_eq!(world.step_index(), 0);
         assert_eq!(rec.frame_count(), 0);
         assert_eq!(
-            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
             snap_digest
         );
 
@@ -1506,7 +1503,7 @@ mod audit_regression_2d_tests {
         assert_eq!(world.step_index(), 0);
         assert_eq!(rec.frame_count(), 0);
         assert_eq!(
-            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
             snap_digest
         );
 
@@ -1547,7 +1544,7 @@ mod audit_regression_2d_tests {
             assert!(sw.step_and_record(&mut world, &[], None).is_err());
             assert_eq!(world.step_index(), 0);
             assert_eq!(
-                world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                world.state_digest(DigestMode::ExactInternal).unwrap(),
                 snap_digest
             );
         }
@@ -1887,12 +1884,12 @@ mod i4b_closure_tests {
         };
 
         let mut world = d2::World2d::new();
-        assert_eq!(world.custom_constraint_count(), 0);
+        assert_eq!(world.user_constraint_count(), 0);
         assert_eq!(capture_step_profile_2d(&world).custom_constraint_count, 0);
 
         let body = world.create_body(d2::BodyDesc2d::default()).unwrap();
-        let key = world.add_custom_constraint(Counter([body])).unwrap();
-        assert_eq!(world.custom_constraint_count(), 1);
+        let key = world.register_user_constraint(Counter([body])).unwrap();
+        assert_eq!(world.user_constraint_count(), 1);
         assert_eq!(capture_step_profile_2d(&world).custom_constraint_count, 1);
 
         // Attach & replace shape with explicit combine rules.
@@ -1945,8 +1942,8 @@ mod i4b_closure_tests {
             Some((CoefficientCombineRule::Max, CoefficientCombineRule::Average))
         );
 
-        world.remove_custom_constraint(key).unwrap();
-        assert_eq!(world.custom_constraint_count(), 0);
+        world.remove_user_constraint(key).unwrap();
+        assert_eq!(world.user_constraint_count(), 0);
         assert_eq!(capture_step_profile_2d(&world).custom_constraint_count, 0);
     }
 
@@ -1957,12 +1954,12 @@ mod i4b_closure_tests {
         use baryx::recording::capture_step_profile_3d;
 
         let mut world = d3::World3d::new();
-        assert_eq!(world.custom_constraint_count(), 0);
+        assert_eq!(world.user_constraint_count(), 0);
         assert_eq!(capture_step_profile_3d(&world).custom_constraint_count, 0);
 
         let body = world.create_body(d3::BodyDesc3d::default()).unwrap();
         world.register_user_constraint(Counter([body])).unwrap();
-        assert_eq!(world.custom_constraint_count(), 1);
+        assert_eq!(world.user_constraint_count(), 1);
         assert_eq!(capture_step_profile_3d(&world).custom_constraint_count, 1);
     }
 
@@ -2089,7 +2086,7 @@ mod i4b_closure_tests {
             .unwrap();
             w.set_body_velocity(b, d2::Vec2::new(4.0, 0.0), 0.0)
                 .unwrap();
-            w.add_custom_constraint(DragConstraint2d {
+            w.register_user_constraint(DragConstraint2d {
                 bodies: [b],
                 max_impulse: drag,
             })
@@ -2116,7 +2113,7 @@ mod i4b_closure_tests {
             rec_a
                 .step_and_record_with_registry(&mut wa, &reg, &[], None)
                 .unwrap();
-            wb.step_default(dt).unwrap();
+            wb.step(dt).unwrap();
             if tick == 5 {
                 let mut v = wb.body_velocity(bb).unwrap().0;
                 v.x = f32::from_bits(v.x.to_bits() + 1);
@@ -2145,7 +2142,7 @@ mod i4b_closure_tests {
             6
         );
         assert_eq!(
-            dst.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            dst.state_digest(DigestMode::ExactInternal).unwrap(),
             replayer.frame(6).unwrap().digest
         );
 
@@ -2169,10 +2166,8 @@ mod i4b_closure_tests {
             wa.step_index()
         );
         assert_eq!(
-            forced_dst
-                .canonical_digest(DigestMode::ExactInternal)
-                .unwrap(),
-            wa.canonical_digest(DigestMode::ExactInternal).unwrap()
+            forced_dst.state_digest(DigestMode::ExactInternal).unwrap(),
+            wa.state_digest(DigestMode::ExactInternal).unwrap()
         );
         // With registry + custom stepper, seeking to non-keyframe 4 also succeeds.
         let mut stepped = 0u32;
@@ -2180,7 +2175,7 @@ mod i4b_closure_tests {
             replayer
                 .restore_frame_with_registry_and_stepper(4, &mut dst, &reg, |w, _tick, step_dt| {
                     stepped += 1;
-                    w.step_default(step_dt)
+                    w.step(step_dt)
                 })
                 .unwrap(),
             4
@@ -2276,7 +2271,7 @@ mod i4b_closure_tests {
             rec_a.step_and_record(&mut wa, &[], None).unwrap();
             stream_a.record_frame(&wa, &[], None).unwrap();
 
-            wb.step_default(dt).unwrap();
+            wb.step(dt).unwrap();
             if tick == 6 {
                 let mut tf = wb.body_transform_f64(bb).unwrap();
                 tf.p.x = f64::from_bits(tf.p.x.to_bits() + 1);
@@ -2303,7 +2298,7 @@ mod i4b_closure_tests {
             let mut dst = d2::World2dF64::new();
             assert_eq!(rep.restore_frame(8, &mut dst).unwrap(), 8);
             assert_eq!(
-                dst.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                dst.state_digest(DigestMode::ExactInternal).unwrap(),
                 rep.frame(8).unwrap().digest
             );
             assert_eq!(dst.origin(), origin);

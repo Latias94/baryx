@@ -1252,8 +1252,8 @@ fn golden_2d_v1_decode_reencode_and_simd_parity() {
                 "2D canonical re-encode mismatch under {mode:?}"
             );
             assert_eq!(
-                w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-                fresh.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                w.state_digest(DigestMode::ExactInternal).unwrap(),
+                fresh.state_digest(DigestMode::ExactInternal).unwrap(),
                 "2D initial digest mismatch under {mode:?}"
             );
             (mode, w)
@@ -1262,11 +1262,11 @@ fn golden_2d_v1_decode_reencode_and_simd_parity() {
 
     for tick in 1..=10 {
         fresh.step_with_scheduler(DT, &InlineScheduler).unwrap();
-        let expected = fresh.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let expected = fresh.state_digest(DigestMode::ExactInternal).unwrap();
         for (mode, w) in &mut decoded_worlds {
             w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             assert_eq!(
-                w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                w.state_digest(DigestMode::ExactInternal).unwrap(),
                 expected,
                 "2D golden diverged under {mode:?} at tick {tick}"
             );
@@ -1312,8 +1312,8 @@ fn golden_2d_f64_v1_decode_reencode_and_simd_parity() {
                 "2D f64 canonical re-encode mismatch under {mode:?}"
             );
             assert_eq!(
-                w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-                fresh.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                w.state_digest(DigestMode::ExactInternal).unwrap(),
+                fresh.state_digest(DigestMode::ExactInternal).unwrap(),
                 "2D f64 initial digest mismatch under {mode:?}"
             );
             (mode, w)
@@ -1322,11 +1322,11 @@ fn golden_2d_f64_v1_decode_reencode_and_simd_parity() {
 
     for tick in 1..=10 {
         fresh.step_with_scheduler(DT, &InlineScheduler).unwrap();
-        let expected = fresh.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let expected = fresh.state_digest(DigestMode::ExactInternal).unwrap();
         for (mode, w) in &mut decoded_worlds {
             w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             assert_eq!(
-                w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                w.state_digest(DigestMode::ExactInternal).unwrap(),
                 expected,
                 "2D f64 golden diverged under {mode:?} at tick {tick}"
             );
@@ -1602,7 +1602,7 @@ fn assert_2d_rejects_atomically(
     expected: Option<PhysicsError>,
     label: &str,
 ) {
-    let digest_before = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let digest_before = world.state_digest(DigestMode::ExactInternal).unwrap();
     let bytes_before = encode_2d(world);
     let res = world.decode_binary_state_with_limits(bytes, limits);
     match expected {
@@ -1613,7 +1613,7 @@ fn assert_2d_rejects_atomically(
         ),
     }
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
         digest_before,
         "2D framing case `{label}` mutated world digest"
     );
@@ -1815,14 +1815,14 @@ fn header_and_section_framing_boundary_matrix() {
         );
 
         let mut w2_64 = build_2d_f64_golden_world(SimdMode::Scalar4);
-        let d2_64 = w2_64.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let d2_64 = w2_64.state_digest(DigestMode::ExactInternal).unwrap();
         for cross in [GOLDEN_2D, GOLDEN_3D, GOLDEN_3D_F64] {
             assert_eq!(
                 w2_64.decode_binary_state(cross),
                 Err(PhysicsError::BinarySchema)
             );
             assert_eq!(
-                w2_64.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                w2_64.state_digest(DigestMode::ExactInternal).unwrap(),
                 d2_64
             );
         }
@@ -2797,7 +2797,7 @@ fn hostile_mutation_fuzzer_2d_and_3d() {
         let base_secs = split_sections(f2.payload);
         let mut rng = SplitMix64(0x2D2D_B479_574C_4401);
         let mut target = build_prepopulated_2d();
-        let mut expected_digest = target.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let mut expected_digest = target.state_digest(DigestMode::ExactInternal).unwrap();
 
         for iter in 0..iters {
             let mutated = mutate_and_reframe(
@@ -2809,7 +2809,7 @@ fn hostile_mutation_fuzzer_2d_and_3d() {
             match target.decode_binary_state_with_limits(&mutated, limits) {
                 Err(_) => {
                     assert_eq!(
-                        target.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                        target.state_digest(DigestMode::ExactInternal).unwrap(),
                         expected_digest,
                         "2D fuzz iter {iter}: rejected frame mutated world digest"
                     );
@@ -2829,7 +2829,7 @@ fn hostile_mutation_fuzzer_2d_and_3d() {
                         .unwrap_or_else(|e| panic!("2D fuzz iter {iter} re-encode failed: {e:?}"));
                     // Reset pre-populated receiver for subsequent atomicity checks.
                     target = build_prepopulated_2d();
-                    expected_digest = target.canonical_digest(DigestMode::ExactInternal).unwrap();
+                    expected_digest = target.state_digest(DigestMode::ExactInternal).unwrap();
                 }
             }
         }

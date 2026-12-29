@@ -44,7 +44,7 @@ fn policy() -> Option<OneWaySurface2d> {
     })
 }
 fn exact(w: &World2d) -> [u8; 32] {
-    w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    w.state_digest(DigestMode::ExactInternal).unwrap()
 }
 macro_rules! query_suite {
     ($world:expr,$pose:expr,$snap:ty) => {{
@@ -155,11 +155,11 @@ macro_rules! query_suite {
         );
         let mut snapshot = <$snap>::default();
         w.capture_snapshot(&mut snapshot);
-        let hash = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let hash = w.state_digest(DigestMode::ExactInternal).unwrap();
         w.detach_shape(floor).unwrap();
         w.restore_snapshot(&snapshot).unwrap();
         assert!(w.query_view().unwrap().epoch > epoch);
-        assert_eq!(hash, w.canonical_digest(DigestMode::ExactInternal).unwrap());
+        assert_eq!(hash, w.state_digest(DigestMode::ExactInternal).unwrap());
     }};
 }
 #[test]
@@ -355,8 +355,8 @@ fn module(id: u32, b: BodyId) -> Module {
 #[test]
 fn atomic_failure_and_constraint_replay() {
     let (mut w, b, _) = scene(3., 0., false);
-    w.add_custom_constraint(module(1, b)).unwrap();
-    w.add_custom_constraint(Module {
+    w.register_user_constraint(module(1, b)).unwrap();
+    w.register_user_constraint(Module {
         fail: true,
         ..module(2, b)
     })
@@ -373,11 +373,11 @@ fn atomic_failure_and_constraint_replay() {
     assert_ne!(hash, exact(&w));
     assert_eq!(before, exact(&w));
     let (mut w, b, _) = scene(3., 0., false);
-    let id = w.add_custom_constraint(module(2, b)).unwrap();
+    let id = w.register_user_constraint(module(2, b)).unwrap();
     advance(&mut w, 1);
     assert!(w.body_velocity(b).unwrap().0.x > 0.);
     let expected = 1 + (2 + 4 + 8 + 16) * w.config().substeps + 32;
-    assert_eq!(w.custom_constraint::<Module>(id).unwrap().state, expected);
+    assert_eq!(w.user_constraint::<Module>(id).unwrap().state, expected);
     w.capture_snapshot(&mut snap);
     advance(&mut w, 2);
     let end = exact(&w);
@@ -385,8 +385,8 @@ fn atomic_failure_and_constraint_replay() {
     w.restore_snapshot(&snap).unwrap();
     advance(&mut w, 2);
     assert_eq!(end, exact(&w));
-    w.remove_custom_constraint(id).unwrap();
-    assert!(w.custom_constraint::<Module>(id).is_none());
+    w.remove_user_constraint(id).unwrap();
+    assert!(w.user_constraint::<Module>(id).is_none());
     assert_ne!(end, exact(&w));
 }
 #[cfg(feature = "std")]
@@ -419,7 +419,7 @@ fn parity_across_widths_and_workers() {
                     .unwrap();
                 w.attach_shape(ball_id, ShapeDesc2d::new(ball())).unwrap();
             }
-            w.add_custom_constraint(module(4, b)).unwrap();
+            w.register_user_constraint(module(4, b)).unwrap();
             for i in 0..12 {
                 if i == 4 {
                     w.request_drop_through(b, s).unwrap()
@@ -483,7 +483,7 @@ fn hybrid_platform_extension_and_constraint_replay() {
         })
         .unwrap();
     w.attach_shape(b, ShapeDesc2d::new(ball())).unwrap();
-    w.add_custom_constraint(module(2, b)).unwrap();
+    w.register_user_constraint(module(2, b)).unwrap();
     w.step_with_hooks(DT, &InlineScheduler, &Belt).unwrap();
     w.request_drop_through(b, s).unwrap();
     for _ in 0..10 {
@@ -497,17 +497,14 @@ fn hybrid_platform_extension_and_constraint_replay() {
             w.step_with_scheduler(DT, &InlineScheduler).unwrap()
         }
         assert!(w.body_transform(b).unwrap().p.y < origin.y - 1.);
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap()
     };
     let hash = replay(&mut w);
     w.restore_snapshot(&snap).unwrap();
     assert_eq!(hash, replay(&mut w));
-    let state = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let state = w.state_digest(DigestMode::ExactInternal).unwrap();
     assert!(w.restore_snapshot(&World2dF64Snapshot::default()).is_err());
-    assert_eq!(
-        state,
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
-    );
+    assert_eq!(state, w.state_digest(DigestMode::ExactInternal).unwrap());
 }
 
 #[test]
@@ -738,9 +735,9 @@ fn configured_color_cutoff_dispatches_and_matches_one_worker() {
 fn custom_constraint_diff() {
     let (mut w, b, _) = scene(3., 0., false);
     let mut other = w.clone();
-    w.add_custom_constraint(module(1, b)).unwrap();
-    let id = other.add_custom_constraint(module(1, b)).unwrap();
-    other.custom_constraint_mut::<Module>(id).unwrap().state += 1;
+    w.register_user_constraint(module(1, b)).unwrap();
+    let id = other.register_user_constraint(module(1, b)).unwrap();
+    other.user_constraint_mut::<Module>(id).unwrap().state += 1;
     assert_ne!(exact(&w), exact(&other));
     assert!(matches!(
         diff_world_state_2d(&w, &other),

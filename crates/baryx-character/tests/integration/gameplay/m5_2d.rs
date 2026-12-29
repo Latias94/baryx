@@ -874,7 +874,7 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity_2d() {
         player.capture_state(&mut checkpoint);
         let mut binary = Vec::new();
         world.encode_binary_state(&mut binary).unwrap();
-        let digest_a = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let digest_a = world.state_digest(DigestMode::ExactInternal).unwrap();
 
         for _ in 0..20 {
             world.sync_queries().unwrap();
@@ -889,7 +889,7 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity_2d() {
         assert!(player.can_walk_stairs(Vec2::X));
         assert_eq!(player.active_contacts(), saved.as_slice());
         assert_eq!(
-            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
             digest_a
         );
 
@@ -909,7 +909,7 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity_2d() {
         assert!(fresh_player.can_walk_stairs(Vec2::X));
         assert_eq!(fresh_player.active_contacts(), saved.as_slice());
         assert_eq!(
-            fresh.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            fresh.state_digest(DigestMode::ExactInternal).unwrap(),
             digest_a
         );
 

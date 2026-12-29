@@ -192,7 +192,7 @@ fn main() -> Result<(), PhysicsError> {
     }
     w2.create_joint(JointDesc2d::distance(a2, b2, Vec2::ZERO, Vec2::ZERO, 2.0))?;
     for _ in 0..15 {
-        w2.step_default(dt)?;
+        w2.step(dt)?;
     }
     let stats2 = w2.stats();
     let prof2 = w2.step_profile();

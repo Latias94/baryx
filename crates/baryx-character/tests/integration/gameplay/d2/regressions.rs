@@ -62,7 +62,7 @@ fn digest(world: &World2d, player: &CharacterVirtual2d) -> ([u8; 32], [u8; 32]) 
     let mut hasher = CanonicalHasher::new("character.2d.platform.replay");
     player.encode_deterministic(&mut hasher);
     (
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
         hasher.finalize(),
     )
 }

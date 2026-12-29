@@ -749,10 +749,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 }
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    /// Advance on the calling thread.
-    pub fn step_default(&mut self, dt: f32) -> Res {
-        self.step(dt)
-    }
     /// Advance one fixed tick on the calling thread.
     pub fn step(&mut self, dt: f32) -> Result<(), PhysicsError> {
         self.step_with_scheduler(dt, &baryx_core::scheduler::InlineScheduler)

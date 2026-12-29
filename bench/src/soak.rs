@@ -1114,7 +1114,7 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             let d3_first = digest(&w3);
             #[cfg(feature = "extensions")]
             let d3_first = (d3_first, ext.digest());
-            let d2_first = w2.canonical_digest(DigestMode::ExactInternal).unwrap();
+            let d2_first = w2.state_digest(DigestMode::ExactInternal).unwrap();
 
             w3.restore_snapshot(ring_3d.find_step(cap_tick).unwrap())
                 .unwrap();
@@ -1137,7 +1137,7 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             let d3_second = digest(&w3);
             #[cfg(feature = "extensions")]
             let d3_second = (d3_second, ext.digest());
-            let d2_second = w2.canonical_digest(DigestMode::ExactInternal).unwrap();
+            let d2_second = w2.state_digest(DigestMode::ExactInternal).unwrap();
             if d3_first != d3_second || d2_first != d2_second {
                 rollback_mismatches += 1;
             }

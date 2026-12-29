@@ -337,7 +337,7 @@ fn step_arena_2d(w: &mut World2d, player: BodyId2d, plat: BodyId2d, tick: u64, i
     if input != Vec2::ZERO {
         w.apply_impulse(player, input).unwrap();
     }
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
 }
 
 #[test]
@@ -448,12 +448,8 @@ fn client_server_240_tick_rollback_and_late_join_2d() {
             let mut joined = World2d::new();
             joined.decode_binary_state(&wire).unwrap();
             assert_eq!(
-                joined
-                    .canonical_digest(DigestMode2d::ExactInternal)
-                    .unwrap(),
-                server
-                    .canonical_digest(DigestMode2d::ExactInternal)
-                    .unwrap()
+                joined.state_digest(DigestMode2d::ExactInternal).unwrap(),
+                server.state_digest(DigestMode2d::ExactInternal).unwrap()
             );
             late_join = Some(joined);
         } else if let Some(ref mut joined) = late_join {
@@ -462,22 +458,16 @@ fn client_server_240_tick_rollback_and_late_join_2d() {
     }
 
     assert_eq!(
-        client
-            .canonical_digest(DigestMode2d::ExactInternal)
-            .unwrap(),
-        server
-            .canonical_digest(DigestMode2d::ExactInternal)
-            .unwrap(),
+        client.state_digest(DigestMode2d::ExactInternal).unwrap(),
+        server.state_digest(DigestMode2d::ExactInternal).unwrap(),
         "2D rollback client diverged from authoritative server"
     );
     assert_eq!(
         late_join
             .unwrap()
-            .canonical_digest(DigestMode2d::ExactInternal)
+            .state_digest(DigestMode2d::ExactInternal)
             .unwrap(),
-        server
-            .canonical_digest(DigestMode2d::ExactInternal)
-            .unwrap(),
+        server.state_digest(DigestMode2d::ExactInternal).unwrap(),
         "2D late-join client diverged from authoritative server"
     );
 }

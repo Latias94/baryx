@@ -14,7 +14,7 @@ fn solid_kinematic_static_pairs_are_silent_in_both_orders() {
         }
         for p in [Vec2::X * 0.5, Vec2::X * 3.] {
             w.set_body_transform(b, at(p)).unwrap();
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             assert!(w.events().contacts.is_empty());
             w.visit_contact_manifolds(|_, _, _| panic!("unexpected solid manifold"));
         }
@@ -28,7 +28,7 @@ fn sleeping_spawn_enters_once_and_sensor_edits_do_not_wake() {
     let mut sensor = rect(0.6, 0.5);
     sensor.is_sensor = true;
     let id = w.attach_shape(a, sensor.clone()).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let b = add(
         &mut w,
         BodyDesc2d {
@@ -37,22 +37,22 @@ fn sleeping_spawn_enters_once_and_sensor_edits_do_not_wake() {
         },
         disk(0.1),
     );
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.events().sensors.len(), 1);
     assert!(w.events().sensors[0].entered);
     assert_eq!(w.is_body_awake(b), Some(false));
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.events().sensors.is_empty());
     w.replace_shape(id, sensor.clone()).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
     w.detach_shape(id).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.events().sensors.len(), 1);
     assert!(!w.events().sensors[0].entered);
     assert_eq!(w.is_body_awake(b), Some(false));
     w.attach_shape(a, sensor.clone()).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     w.destroy_body(a).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
     let own = w.attach_shape(b, sensor).unwrap();
@@ -114,7 +114,7 @@ fn door_carry_stops_at_static_corner_without_one_way_fixtures() {
         rect(0.05, 1.),
     );
     add(&mut w, BodyDesc2d::static_at(Vec2::X), rect(0.05, 1.));
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let p = w.body_transform(b).unwrap().p;
     assert!((p.x - 0.83).abs() < 0.006, "{p:?}");
 }
@@ -125,7 +125,7 @@ fn grazing_target_recasts_its_retained_translation_against_wall() {
     let b = projectile(&mut w, Vec2::ZERO, Vec2::X * 120., false);
     let a = projectile(&mut w, Vec2::new(-0.15, 0.23995), Vec2::X * 150., true);
     add(&mut w, BodyDesc2d::static_at(Vec2::X), rect(0.05, 0.1));
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let x = w.body_transform(b).unwrap().p.x;
     assert!(
         (x - 0.83).abs() < 0.006,
@@ -239,7 +239,7 @@ fn floor_tiles_weld_for_discrete_and_continuous_slides_but_keep_steps() {
                 },
                 slider,
             );
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             let p = w.body_transform(b).unwrap().p;
             assert!(
                 (p.x - 0.49 - speed * DT).abs() < 1e-4,
@@ -252,7 +252,7 @@ fn floor_tiles_weld_for_discrete_and_continuous_slides_but_keep_steps() {
                 rect(0.5, 0.5),
             );
             w.set_body_velocity(b, Vec2::X * 300., 0.).unwrap();
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             assert!(w.body_transform(b).unwrap().p.x < 4.);
         }
     }
@@ -291,7 +291,7 @@ fn active_buoyancy_and_wind_keep_quiet_bodies_awake_only_when_requested() {
                     1 => w.apply_wind(s, wind).unwrap(),
                     _ => w.apply_wind_to_body(b, wind).unwrap(),
                 }
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
                 if wake {
                     assert_eq!(w.is_body_awake(b), Some(true), "mode {mode}");
                 }
@@ -323,7 +323,7 @@ fn compressed_wheel_and_pogo_stay_awake_at_low_speed() {
         };
         w.create_joint(joint).unwrap();
         for _ in 0..60 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         assert_eq!(w.is_body_awake(b), Some(true), "pogo {pogo}");
         let v = w.body_velocity(b).unwrap().0.y;
@@ -356,7 +356,7 @@ fn motor_gain_composes_over_equal_elapsed_time() {
         })
         .unwrap();
         for _ in 0..frames {
-            w.step_default(2. * DT / frames as f32).unwrap();
+            w.step(2. * DT / frames as f32).unwrap();
         }
         let x = w.body_transform(b).unwrap().p.x;
         assert!((x - 0.64 * 0.64).abs() < 2e-5, "{frames} {substeps} {x}");
@@ -429,7 +429,7 @@ fn independent_soft_stops_push_only_outside_the_range() {
                     d = d.with_limit_spring(LimitSpring2d::new(1., 0.5));
                 }
                 w.create_joint(d).unwrap();
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
                 let (v, omega) = w.body_velocity(b).unwrap();
                 if kind == 0 { omega } else { v.x }
             };
@@ -488,7 +488,7 @@ fn joint_options_survive_snapshot_and_wire_then_break_on_impulse() {
         w.restore_snapshot(&snapshot).unwrap();
         assert_eq!(diff_world_state_2d(&w, &decoded), None);
         for peer in [&mut w, &mut decoded] {
-            peer.step_default(DT).unwrap();
+            peer.step(DT).unwrap();
             assert!(peer.broken_joints().is_empty());
             peer.set_body_velocity(
                 b,
@@ -500,7 +500,7 @@ fn joint_options_survive_snapshot_and_wire_then_break_on_impulse() {
                 0.,
             )
             .unwrap();
-            peer.step_default(DT).unwrap();
+            peer.step(DT).unwrap();
             assert_eq!(peer.broken_joints().len(), 1, "kind {kind}");
             assert_eq!(peer.broken_joints()[0].joint_id, j);
             assert!(peer.joint_desc(j).is_none());
@@ -524,7 +524,7 @@ fn solid_filter_edits_still_wake_supported_bodies() {
         },
         disk(0.2),
     );
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
     w.set_shape_filter(id, CollisionFilter::NONE).unwrap();
     assert_eq!(w.is_body_awake(b), Some(true));
@@ -571,7 +571,7 @@ fn jam_and_compliant_stop_replay_identically_across_widths_and_workers() {
             for _ in 0..2 {
                 w.restore_snapshot(&snapshot).unwrap();
                 w.step_with_scheduler(DT, &pool).unwrap();
-                let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+                let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
                 assert_eq!(
                     *reference.get_or_insert(digest),
                     digest,

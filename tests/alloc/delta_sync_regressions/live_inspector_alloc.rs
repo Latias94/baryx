@@ -145,7 +145,7 @@ fn warmed_2d_capture_contacts_and_binary_reuse() {
                     )
                     .unwrap();
             }
-            world.step_default(0.01).unwrap();
+            world.step(0.01).unwrap();
             let mut frame = LiveInspectorFrame::default();
             let mut scratch = LiveInspectorScratch2d::default();
             for i in 0..16 {

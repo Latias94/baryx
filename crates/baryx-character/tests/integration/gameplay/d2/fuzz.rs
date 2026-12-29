@@ -40,7 +40,7 @@ fn restore(w: &mut World, s: &Snapshot) {
 }
 
 fn digest(w: &World) -> [u8; 32] {
-    w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    w.state_digest(DigestMode::ExactInternal).unwrap()
 }
 
 include!("../sequence.rs");

@@ -67,7 +67,7 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
     );
     w.attach_shape(b, ShapeDesc2d::new(ball.clone())).unwrap();
     w.request_drop_through(b, s).unwrap();
-    w.add_custom_constraint(Block([b], Vec2::X)).unwrap();
+    w.register_user_constraint(Block([b], Vec2::X)).unwrap();
     let mut snap = World2dSnapshot::default();
     let mut collector = InternalEdgeRemovingCollector2d::new();
     let mut contacts = Vec::new();
@@ -133,7 +133,7 @@ fn alternating_schema_capture_does_not_allocate() {
             ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
         )
         .unwrap();
-        w.add_custom_constraint(Block([b], axis)).unwrap();
+        w.register_user_constraint(Block([b], axis)).unwrap();
         w
     };
     let mut a = make(Vec2::X);
@@ -209,27 +209,21 @@ fn pending_removal_reads_do_not_allocate() {
         w.attach_shape(body, shape).unwrap();
         bodies.push(body);
     }
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     for &id in bodies.iter().rev().step_by(3) {
         w.destroy_body(id).unwrap();
     }
     let mut snap = World2dSnapshot::default();
     w.capture_snapshot(&mut snap);
-    let expected = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let expected = w.state_digest(DigestMode::ExactInternal).unwrap();
     let before = crate::ALLOC.counts();
     for _ in 0..8 {
         w.capture_snapshot(&mut snap);
-        assert_eq!(
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            expected
-        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), expected);
     }
     assert_eq!(before, crate::ALLOC.counts());
     w.restore_snapshot(&snap).unwrap();
-    assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        expected
-    );
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), expected);
 }
 
 fn warmed_joint_colors_do_not_allocate() {

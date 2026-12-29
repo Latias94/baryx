@@ -216,7 +216,7 @@ fn hybrid_keyframes_seed_exact_delta_baselines() {
     let mut pose = a.body_transform_f64(i).unwrap();
     pose.p = DVec2::X;
     a.set_body_transform_f64(i, pose).unwrap();
-    a.step_default(DT).unwrap();
+    a.step(DT).unwrap();
     enc2.encode_delta(&a, &mut packet).unwrap();
     capture2(&a).write_binary(Some(&packet), &mut wire).unwrap();
     let delta = dst.decode_binary_into(&wire).unwrap().unwrap();

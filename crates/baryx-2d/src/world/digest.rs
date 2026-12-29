@@ -336,10 +336,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 impl World2d {
     /// Hashes public kinematics or the full simulation state for deterministic replay.
     pub fn state_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
-        self.canonical_digest(mode)
-    }
-    /// Compatibility alias for the canonical state digest.
-    pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.v1",
             DigestMode::ExactInternal => "baryx.world2d.exact.v4",
@@ -353,10 +349,6 @@ impl World2d {
 impl World2dF64 {
     /// Hashes authoritative world positions. Exact replay also includes origin and local state.
     pub fn state_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
-        self.canonical_digest(mode)
-    }
-    /// Compatibility alias for the canonical state digest.
-    pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.f64.v1",
             DigestMode::ExactInternal => "baryx.world2d.f64.exact.v3",
@@ -699,8 +691,8 @@ fn hash_joint_kind(h: &mut CanonicalHasher, kind: JointKind2d) -> Result<(), Phy
 #[test]
 fn pending_ends_affect_only_exact_replay() {
     let mut world = World2d::new();
-    let semantic = world.canonical_digest(DigestMode::Semantic).unwrap();
-    let empty = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let semantic = world.state_digest(DigestMode::Semantic).unwrap();
+    let empty = world.state_digest(DigestMode::ExactInternal).unwrap();
     let shape_a = ShapeId::from_raw(0, 1);
     let shape_b = ShapeId::from_raw(1, 1);
     let body_a = BodyId::from_raw(0, 1);
@@ -708,17 +700,14 @@ fn pending_ends_affect_only_exact_replay() {
     world
         .pending_lifecycle_events
         .push_contact_end(shape_a, shape_b, body_a, body_b);
-    let contact = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let contact = world.state_digest(DigestMode::ExactInternal).unwrap();
     assert_ne!(contact, empty);
     world
         .pending_lifecycle_events
         .push_sensor_exit(shape_a, shape_b, body_a, body_b);
     assert_ne!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
         contact
     );
-    assert_eq!(
-        world.canonical_digest(DigestMode::Semantic).unwrap(),
-        semantic
-    );
+    assert_eq!(world.state_digest(DigestMode::Semantic).unwrap(), semantic);
 }

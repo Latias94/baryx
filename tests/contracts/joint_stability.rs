@@ -369,7 +369,7 @@ fn catenary_bridge_2d_wide_pin_kernel_and_scalar_both_settle_with_simd_parity() 
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for t in 0..480 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             if t >= 360 {
                 let y = w.body_transform(planks[4]).unwrap().p.y;
                 min_y = min_f32(min_y, y);
@@ -378,7 +378,7 @@ fn catenary_bridge_2d_wide_pin_kernel_and_scalar_both_settle_with_simd_parity() 
         }
         (
             max_y - min_y,
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
         )
     };
 
@@ -560,7 +560,7 @@ fn undamped_multi_link_swinging_chain_stays_energy_passive_2d_and_3d() {
     let e2_0 = total_e2(&w2);
     let mut max_e2 = e2_0;
     for _ in 0..240 {
-        w2.step_default(DT).unwrap();
+        w2.step(DT).unwrap();
         max_e2 = max_f32(max_e2, total_e2(&w2));
     }
     assert!(

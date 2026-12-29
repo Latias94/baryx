@@ -21,7 +21,7 @@ use baryx_foundation::math::{abs_f32, max_f32};
 use commands::CommandPosition2d;
 
 /// Captures a [`RecordingStepProfile`] from `world.step_profile()`, `world.stats()`,
-/// `world.custom_constraint_count()`, and active/sleeping contact manifolds.
+/// `world.user_constraint_count()`, and active/sleeping contact manifolds.
 pub fn capture_step_profile_2d(
     world: &baryx_2d::World2dCore<impl baryx_2d::WorldPos2>,
 ) -> RecordingStepProfile {
@@ -54,7 +54,7 @@ pub fn capture_step_profile_2d(
         sleeping_count: stats.sleeping_dynamic_body_count.min(u32::MAX as usize) as u32,
         contact_count: stats.contact_point_count.min(u32::MAX as usize) as u32,
         joint_count: stats.joint_count.min(u32::MAX as usize) as u32,
-        custom_constraint_count: world.custom_constraint_count().min(u32::MAX as usize) as u32,
+        custom_constraint_count: world.user_constraint_count().min(u32::MAX as usize) as u32,
         max_penetration_m,
         max_contact_impulse: max_impulse,
     }
@@ -278,11 +278,11 @@ mod tests {
         );
         apply_commands_2d_f64(&mut world, &first).unwrap();
         assert_eq!(world.body_transform_f64(body_id).unwrap().p, transform.p);
-        world.step_default(dt).unwrap();
+        world.step(dt).unwrap();
         recorder
             .record_frame_with_commands(&world, &first, None)
             .unwrap();
-        let digest = |w: &World2dF64| w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let digest = |w: &World2dF64| w.state_digest(DigestMode::ExactInternal).unwrap();
         let after_first = digest(&world);
 
         let second = [

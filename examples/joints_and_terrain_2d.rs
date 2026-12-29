@@ -126,7 +126,7 @@ fn main() -> Result<(), PhysicsError> {
             &world.query_view()?,
             &mut commands,
         )?;
-        world.step_default(dt)?;
+        world.step(dt)?;
     }
 
     let wheel_x = world.body_transform(wheel).unwrap().p.x;

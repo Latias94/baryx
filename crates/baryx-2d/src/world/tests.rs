@@ -117,7 +117,7 @@ fn exhausted_pools_preserve_slot_zero_and_all_existing_state() {
     w.attach_shape(a, circle()).unwrap();
     w.create_joint(JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.0))
         .unwrap();
-    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     w.body_ids.exhausted = true;
     w.shape_ids.exhausted = true;
     w.joint_ids.exhausted = true;
@@ -133,10 +133,7 @@ fn exhausted_pools_preserve_slot_zero_and_all_existing_state() {
         w.create_joint(JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO)),
         Err(PhysicsError::CapacityExceeded)
     );
-    assert_eq!(
-        before,
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
-    );
+    assert_eq!(before, w.state_digest(DigestMode::ExactInternal).unwrap());
 }
 
 #[test]
@@ -294,7 +291,7 @@ fn parked_contacts_and_dense_indices_survive_replay_and_slot_reuse() {
         assert_eq!(w.awake_dynamic_body_count(), 65);
         assert_eq!(w.contacts.len(), 63);
         assert!(w.events.contacts.is_empty());
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap()
     };
     let expected = replay(&mut world);
     world.restore_snapshot(&snap).unwrap();
@@ -398,8 +395,7 @@ fn hybrid_sleeping_queries_tie_break_and_replay_through_rebase() {
         );
         w.apply_impulse(ids[0].0, Vec2::X).unwrap();
         w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
-        [DigestMode::ExactInternal, DigestMode::Semantic]
-            .map(|mode| w.canonical_digest(mode).unwrap())
+        [DigestMode::ExactInternal, DigestMode::Semantic].map(|mode| w.state_digest(mode).unwrap())
     };
     let expected = run(&mut world);
     world.restore_snapshot(&snap).unwrap();
@@ -419,7 +415,7 @@ fn batch_removal_hides_retired_edges_and_replays_ends_once() {
         w.attach_shape(id, desc).unwrap();
         ids.push(id);
     }
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     let joint = |a, b| JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.);
     let j1 = w.create_joint(joint(ids[5], ids[4])).unwrap();
     let j2 = w.create_joint(joint(ids[4], ids[7])).unwrap();
@@ -436,14 +432,14 @@ fn batch_removal_hides_retired_edges_and_replays_ends_once() {
     let mut snap = World2dSnapshot::default();
     w.capture_snapshot(&mut snap);
     assert_eq!(snap.contacts.len(), 1);
-    let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
     let replay = |w: &mut World2d| {
         let new = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y * 8.)).unwrap();
         w.attach_shape(new, circle()).unwrap();
         assert_eq!(new.index, ids[1].index);
         assert_ne!(new, ids[1]);
         w.destroy_body(new).unwrap();
-        w.step_default(1. / 60.).unwrap();
+        w.step(1. / 60.).unwrap();
         assert_eq!(
             w.events
                 .contacts
@@ -459,14 +455,11 @@ fn batch_removal_hides_retired_edges_and_replays_ends_once() {
                 .iter()
                 .all(|e| !e.entered && e.sensor_body == ids[2])
         );
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap()
     };
     let expected = replay(&mut w);
     w.restore_snapshot(&snap).unwrap();
-    assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        digest
-    );
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), digest);
     assert_eq!(replay(&mut w), expected);
 }
 
@@ -477,7 +470,7 @@ fn destroying_static_support_retires_parked_contacts_before_reuse() {
     let old = w.attach_shape(support, circle()).unwrap();
     let ball = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
     w.attach_shape(ball, circle()).unwrap();
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     w.set_body_sleeping(ball, true).unwrap();
     assert_eq!(w.sleeping_contacts.len(), 1);
     w.destroy_body(support).unwrap();
@@ -485,7 +478,7 @@ fn destroying_static_support_retires_parked_contacts_before_reuse() {
     let new = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
     let shape = w.attach_shape(new, circle()).unwrap();
     assert_eq!(old.index, shape.index);
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     assert!(
         w.events
             .contacts
@@ -569,26 +562,23 @@ fn joint_graph_reuse_tracks_edits_and_restore() {
     let j = w.create_joint(pin).unwrap();
     let mut snap = World2dSnapshot::default();
     for _ in 0..2 {
-        w.step_default(1. / 60.).unwrap();
+        w.step(1. / 60.).unwrap();
     }
     assert!(w.solver_scratch.reuse_joint_graph);
     assert_eq!(w.awake_bvh.committed().leaf_count(), 0);
     w.capture_snapshot(&mut snap);
-    w.step_default(1. / 60.).unwrap();
-    let expected = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    w.step(1. / 60.).unwrap();
+    let expected = w.state_digest(DigestMode::ExactInternal).unwrap();
     w.set_joint_softness(j, 5., 1.).unwrap();
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     assert!(!w.solver_scratch.reuse_joint_graph);
     w.replace_shape(fixture, circle()).unwrap();
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     assert_eq!(w.awake_bvh.committed().leaf_count(), 1);
     assert_eq!(w.contacts.len(), 1);
     w.restore_snapshot(&snap).unwrap();
-    w.step_default(1. / 60.).unwrap();
-    assert_eq!(
-        expected,
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
-    );
+    w.step(1. / 60.).unwrap();
+    assert_eq!(expected, w.state_digest(DigestMode::ExactInternal).unwrap());
 }
 
 #[test]
@@ -629,11 +619,11 @@ fn shifted_manifolds_and_moves_round_trip_in_both_frames() {
         }
     };
     let mode = DigestMode::ExactInternal;
-    let before = w.canonical_digest(mode).unwrap();
+    let before = w.state_digest(mode).unwrap();
     w.shift_origin(delta).unwrap();
     verify(&w);
     w.shift_origin(-delta).unwrap();
-    assert_eq!(w.canonical_digest(mode).unwrap(), before);
+    assert_eq!(w.state_digest(mode).unwrap(), before);
     #[cfg(feature = "f64-world")]
     {
         let mut hybrid = World2dF64::try_with_config(Vec2::ZERO, w.config).unwrap();
@@ -647,7 +637,7 @@ fn shifted_manifolds_and_moves_round_trip_in_both_frames() {
         }
         hybrid.step(1. / 60.).unwrap();
         assert_eq!(hybrid.moved_bodies().len(), moves.len());
-        let before = hybrid.canonical_digest(mode).unwrap();
+        let before = hybrid.state_digest(mode).unwrap();
         hybrid.set_origin(DVec2::ZERO.offset(delta)).unwrap();
         assert_eq!(
             hybrid.contacts[0].manifold.points()[0].point,
@@ -662,15 +652,15 @@ fn shifted_manifolds_and_moves_round_trip_in_both_frames() {
             assert_eq!(new.transform.p, old.transform.p - delta);
         }
         hybrid.set_origin(DVec2::ZERO).unwrap();
-        assert_eq!(hybrid.canonical_digest(mode).unwrap(), before);
+        assert_eq!(hybrid.state_digest(mode).unwrap(), before);
     }
     w.sleeping_contacts[0].manifold.points_mut()[0].point.x = f32::MAX;
-    let before = w.canonical_digest(mode).unwrap();
+    let before = w.state_digest(mode).unwrap();
     assert_eq!(
         w.shift_origin(-Vec2::X * f32::MAX),
         Err(PhysicsError::NonFinite)
     );
-    assert_eq!(w.canonical_digest(mode).unwrap(), before);
+    assert_eq!(w.state_digest(mode).unwrap(), before);
     assert_eq!(w.moved_bodies(), moves);
 }
 
@@ -720,13 +710,10 @@ fn derived_load_overflow_does_not_modify_the_body() {
     w.attach_shape(b, circle()).unwrap();
     let max = Vec2::X * f32::MAX;
     w.apply_force(b, max).unwrap();
-    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(w.apply_force(b, max), Err(PhysicsError::NonFinite));
     assert_eq!(w.apply_impulse(b, max), Err(PhysicsError::NonFinite));
-    assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        before
-    );
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
 }
 
 #[test]
@@ -938,8 +925,8 @@ fn lc_11_moving_disabled_body_does_not_dirty_bvh() {
     w.set_body_enabled(disabled_static, false).unwrap();
 
     // Stabilize BVH trees.
-    w.step_default(1.0 / 60.0).unwrap();
-    w.step_default(1.0 / 60.0).unwrap();
+    w.step(1.0 / 60.0).unwrap();
+    w.step(1.0 / 60.0).unwrap();
     assert!(!w.awake_bvh_dirty && !w.static_bvh_dirty);
 
     for tick in 0..60 {
@@ -963,7 +950,7 @@ fn lc_11_moving_disabled_body_does_not_dirty_bvh() {
             !w.awake_bvh_dirty && !w.static_bvh_dirty && w.changed_statics.is_empty(),
             "moving disabled bodies must not dirty BVH on tick {tick}"
         );
-        w.step_default(1.0 / 60.0).unwrap();
+        w.step(1.0 / 60.0).unwrap();
     }
 }
 
@@ -1017,7 +1004,7 @@ fn lc_09_teleport_sleep_leaves_zero_stranded_sleeping_contacts() {
         )),
     )
     .unwrap();
-    w.step_default(1.0 / 60.0).unwrap();
+    w.step(1.0 / 60.0).unwrap();
     assert_eq!(w.contacts.len(), 1);
 
     w.set_body_transform(
@@ -1034,7 +1021,7 @@ fn lc_09_teleport_sleep_leaves_zero_stranded_sleeping_contacts() {
         w.sleeping_contacts.is_empty(),
         "teleported+slept contact must not be stranded in sleeping_contacts"
     );
-    w.step_default(1.0 / 60.0).unwrap();
+    w.step(1.0 / 60.0).unwrap();
     assert_eq!(w.events().contacts.len(), 1);
     assert_eq!(w.events().contacts[0].kind, ContactEventKind::End);
 }
@@ -1137,8 +1124,8 @@ fn exact_state_differences() {
             _ => other.changed_statics.push(0),
         }
         assert_ne!(
-            a.canonical_digest(DigestMode::ExactInternal),
-            other.canonical_digest(DigestMode::ExactInternal)
+            a.state_digest(DigestMode::ExactInternal),
+            other.state_digest(DigestMode::ExactInternal)
         );
         let field = match diff_world_state_2d(&a, &other).expect("missing exact difference") {
             WorldStateDiff2d::GlobalField { field, .. }
@@ -1171,15 +1158,15 @@ fn digest_fallback_detects_contact_partition() {
         let b = a.create_body(desc).unwrap();
         a.attach_shape(b, circle()).unwrap();
     }
-    a.step_default(1. / 60.).unwrap();
+    a.step(1. / 60.).unwrap();
     let mut b = a.clone();
     // The detailed comparison merges the two streams by key, while the
     // exact digest also records which stream owns the contact.
     assert_eq!(b.contacts.len(), 1);
     b.sleeping_contacts.append(&mut b.contacts);
     assert_ne!(
-        a.canonical_digest(DigestMode::ExactInternal),
-        b.canonical_digest(DigestMode::ExactInternal)
+        a.state_digest(DigestMode::ExactInternal),
+        b.state_digest(DigestMode::ExactInternal)
     );
     assert!(matches!(
         diff_world_state_2d(&a, &b),
@@ -1203,7 +1190,7 @@ fn rollback_restages_reparked_sleepers_and_shares_unchanged_sets() {
     world.capture_snapshot(&mut before);
     assert!(world.bodies.same_sleepers(&before.bodies));
     assert!(world.bodies.same_fixed_sets(&before.bodies));
-    let digest = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let digest = world.state_digest(DigestMode::ExactInternal).unwrap();
     let ray = |w: &World2d| {
         w.cast_ray(
             baryx_foundation::bvh::Ray2d {
@@ -1235,7 +1222,7 @@ fn rollback_restages_reparked_sleepers_and_shares_unchanged_sets() {
     assert!(after.bodies.same_sleepers(&before.bodies));
     world.restore_snapshot(&after).unwrap();
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
         digest
     );
 }

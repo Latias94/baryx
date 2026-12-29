@@ -470,14 +470,10 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Install or clear a world-level custom friction combiner callback.
     ///
-    /// Returns false without changing the rule if waking fails.
     /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
-    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees.
-    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> bool {
-        self.try_set_friction_combiner(combiner).is_ok()
-    }
-    /// Install the friction rule only after all required islands can wake.
-    pub fn try_set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> Res {
+    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees,
+    /// leaving the existing rule untouched if waking fails.
+    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> Res {
         self.wake_for_material_change()?;
         self.combiners.friction = combiner;
         Ok(())
@@ -488,14 +484,10 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Install or clear a world-level custom restitution combiner callback.
     ///
-    /// Returns false without changing the rule if waking fails.
     /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
-    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees.
-    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> bool {
-        self.try_set_restitution_combiner(combiner).is_ok()
-    }
-    /// Install the restitution rule only after all required islands can wake.
-    pub fn try_set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> Res {
+    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees,
+    /// leaving the existing rule untouched if waking fails.
+    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> Res {
         self.wake_for_material_change()?;
         self.combiners.restitution = combiner;
         Ok(())

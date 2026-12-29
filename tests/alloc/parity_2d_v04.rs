@@ -17,7 +17,7 @@ fn block(w: &mut World2d, p: Vec2) -> BodyId {
     b
 }
 fn digest(w: &World2d) -> [u8; 32] {
-    w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    w.state_digest(DigestMode::ExactInternal).unwrap()
 }
 
 macro_rules! check_joint_edits {
@@ -98,7 +98,7 @@ fn huge_finite_pin_impulse_breaks_without_overflow() {
                 JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO).with_break_force(limit),
             )
             .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.events().quarantined.is_empty());
         let [event] = w.broken_joints() else {
             panic!("missing fracture at mass {mass}")
@@ -207,7 +207,7 @@ fn chain_fracture_wakes_and_replays() {
     w.create_joint(JointDesc2d::weld(a, b, -Vec2::Y, Vec2::Y))
         .unwrap();
     for _ in 0..90 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.broken_joints().is_empty());
     }
     assert_eq!(w.is_body_awake(b), Some(false));
@@ -221,7 +221,7 @@ fn chain_fracture_wakes_and_replays() {
     w.capture_snapshot(&mut snap);
     let mut copy = roundtrip(&w);
     let run = |w: &mut World2d| {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let [e] = w.broken_joints() else {
             panic!("expected fracture on tick 91")
         };
@@ -236,7 +236,7 @@ fn chain_fracture_wakes_and_replays() {
         roundtrip(w);
         let y = w.body_transform(b).unwrap().p.y;
         for _ in 0..10 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             assert!(w.broken_joints().is_empty());
         }
         assert!(w.body_transform(b).unwrap().p.y < y - 0.05);
@@ -274,7 +274,7 @@ fn torque_overflow_and_limit_diff() {
         })
     ));
     assert_ne!(digest(&w), digest(&copy));
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let events = w.broken_joints();
     assert_eq!(events.len(), 40);
     for (e, j) in events.iter().zip(links) {
@@ -390,11 +390,11 @@ fn compound_transform_preserves_one_way_passage_across_restore() {
         w.set_body_transform(b, at(Vec2::new(x, -1.5))).unwrap();
         w.set_body_velocity(b, Vec2::Y * 9., 0.).unwrap();
         for _ in 0..24 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         assert!(w.body_transform(b).unwrap().p.y > 1.);
         for _ in 0..120 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         assert!((w.body_transform(b).unwrap().p.y - 1.).abs() < 0.02);
         w.request_drop_through(b, s).unwrap();
@@ -450,7 +450,7 @@ fn fixture_bindings_survive_detach_reuse_and_rollback() {
     let id = w.compound_child_shape_id(h, left).unwrap();
     assert_eq!(id.index, hole.index);
     assert_ne!(hole, id);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.inverse_mass_at_point(b, Vec2::ZERO, Vec2::Y), Some(0.5));
     let old = roundtrip(&w);
     let mut snap = World2dSnapshot::default();
@@ -469,7 +469,7 @@ fn fixture_bindings_survive_detach_reuse_and_rollback() {
     assert_ne!(fresh, left);
     assert_eq!(w.inverse_mass_at_point(b, Vec2::ZERO, Vec2::Y), Some(0.25));
     w.remove_compound_child(h, right).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let mut copy = roundtrip(&w);
     assert!(copy.compound_child_shape_id(h, fresh).is_ok());
     copy.attach_mutable_compound(b, &MutableCompoundShape2d::new())
@@ -537,7 +537,7 @@ fn floating_draft_and_sleep_policy() {
     s.linear_drag = 6.;
     for _ in 0..480 {
         w.apply_buoyancy_impulse(b, &s, DT).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
     let y = w.body_transform(b).unwrap().p.y;
     assert!(y.abs() < 1e-4, "{y}");
@@ -675,7 +675,7 @@ fn warmed_fluid_and_fracture_replay_allocate_nothing() {
     let mut replay = || {
         w.capture_snapshot(&mut snap);
         w.apply_buoyancy_impulse(b, &s, DT).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.broken_joints().len(), 1);
         w.restore_snapshot(&snap).unwrap();
     };
@@ -700,14 +700,14 @@ fn only_last_broken_link_releases_collision_suppression() {
     let pin = JointDesc2d::revolute(ground, b, p, Vec2::ZERO);
     let first = w.create_joint(pin.with_break_force(0.1)).unwrap();
     let last = w.create_joint(pin).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.broken_joints()[0].joint_id, first);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.events().contacts.is_empty());
     w.set_joint_break_limits(last, Some(0.1), None).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.broken_joints()[0].joint_id, last);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(
         w.events()
             .contacts
@@ -757,7 +757,7 @@ fn first_substep_peak_survives_cleared_impulses() {
         .create_joint(pin.with_break_force(100.).with_break_torque(1.))
         .unwrap();
     w.apply_impulse(b, Vec2::X).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let [e] = w.broken_joints() else {
         panic!("the first substep must exceed the force limit")
     };

@@ -187,7 +187,7 @@ fn sparse_replay_step_gap_exceeding_limit_is_rejected_for_2d_and_3d() {
     let w2 = World2d::new();
     let mut blob2 = Vec::new();
     w2.encode_binary_state(&mut blob2).unwrap();
-    let d2 = w2.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let d2 = w2.state_digest(DigestMode::ExactInternal).unwrap();
     let archive2 = RecordingArchive {
         world_kind: WorldKind::World2d,
         fixed_dt: dt,

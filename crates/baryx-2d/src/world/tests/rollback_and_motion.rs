@@ -55,7 +55,7 @@ fn stale_bullet_predictions_leave_the_other_body_in_free_flight() {
         )
         .unwrap();
     }
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.sweep_hits.len(), 66 - 64);
     assert!(touching(&w, wall, b));
     assert!((w.body_transform(b).unwrap().p.x - 1.).abs() < 0.001);
@@ -106,7 +106,7 @@ fn exhausted_tick_rejects_all_step_entries_without_mutation() {
     let mut bytes = Vec::new();
     w.encode_binary_state(&mut bytes).unwrap();
     w.decode_binary_state(&bytes).unwrap();
-    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(w.step(DT), Err(PhysicsError::InvalidParameter));
     assert_eq!(
         w.step_with_hooks(DT, &InlineScheduler, &Hooks),
@@ -117,10 +117,7 @@ fn exhausted_tick_rejects_all_step_entries_without_mutation() {
     let mut after = Vec::new();
     w.encode_binary_state(&mut after).unwrap();
     assert_eq!(after, bytes);
-    assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        before
-    );
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
 }
 
 #[test]
@@ -151,10 +148,10 @@ fn restoring_awake_over_disabled_republishes_queries_contacts_and_ccd() {
     assert_eq!(found, [hit.shape_id]);
     let mut discrete = w.clone();
     let wall = disk(&mut discrete, BodyDesc2d::static_at(Vec2::Y * 0.19));
-    discrete.step_default(DT).unwrap();
+    discrete.step(DT).unwrap();
     assert!(touching(&discrete, body, wall));
     let c = bullet(&mut w, -Vec2::X * 2., Vec2::X * 240.);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(touching(&w, body, c));
     assert!(w.body_transform(c).unwrap().p.x < 0.);
 }
@@ -274,7 +271,7 @@ fn third_bullet_hits_circle_stopped_during_slide() {
     let (a, _) = slide(&mut w);
     let b = bullet(&mut w, Vec2::new(1., 2.), Vec2::Y * 60.);
     let c = bullet(&mut w, Vec2::new(-2.6, 2.65), Vec2::X * 240.);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let pos = |id| w.body_transform(id).unwrap().p;
     assert!((pos(a).x - 1.).abs() < 0.01, "{:?}", pos(a));
     assert!((pos(b).y - 2.6).abs() < 0.01, "{:?}", pos(b));
@@ -300,7 +297,7 @@ fn slide_sensor_passes_exclude_discarded_free_and_blocked_travel() {
     let pass = sensor(Vec2::new(1., 2.));
     sensor(Vec2::new(1., 3.5));
     sensor(Vec2::new(2., 2.));
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.events.sensors.len(), 2, "{:?}", w.events.sensors);
     for (event, entered) in w.events.sensors.iter().zip([true, false]) {
         assert_eq!(
@@ -320,13 +317,13 @@ fn identical_proxy_rebinds_owner_when_restoring_reused_slot() {
     let mut s = circle();
     s.is_sensor = true;
     let first = w.attach_shape(a, s.clone()).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let mut snapshot = World2dSnapshot::default();
     w.capture_snapshot(&mut snapshot);
     w.detach_shape(first).unwrap();
     let second = w.attach_shape(b, s).unwrap();
     assert_eq!(first.index, second.index);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(touching(&w, b, visitor));
     w.restore_snapshot(&snapshot).unwrap();
     w.refresh_pairs().unwrap();
@@ -336,7 +333,7 @@ fn identical_proxy_rebinds_owner_when_restoring_reused_slot() {
     w.pair_table
         .visit_body_pairs(b.index, |_| panic!("stale owner"));
     w.set_body_enabled(b, false).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.events.sensors.is_empty(), "{:?}", w.events.sensors);
     assert!(touching(&w, a, visitor));
 }
@@ -351,7 +348,7 @@ fn variable_steps_preserve_unsolved_filter_and_sensor_history() {
     s.is_sensor = true;
     w.attach_shape(sensor, s).unwrap();
     let filter = w.create_joint(JointDesc2d::filter(a, b)).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(touching(&w, a, sensor));
     let mut bytes = Vec::new();
     w.encode_binary_state(&mut bytes).unwrap();
@@ -360,14 +357,12 @@ fn variable_steps_preserve_unsolved_filter_and_sensor_history() {
     assert_eq!(restored.joints[filter.index as usize].last_h.to_bits(), 0);
     assert_eq!(restored.contacts[0].last_h.to_bits(), 0);
     for dt in [1. / 90., 1. / 30., 1. / 120.] {
-        w.step_default(dt).unwrap();
-        restored.step_default(dt).unwrap();
+        w.step(dt).unwrap();
+        restored.step(dt).unwrap();
         assert_eq!(diff_world_state_2d(&w, &restored), None);
         assert_eq!(
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            restored
-                .canonical_digest(DigestMode::ExactInternal)
-                .unwrap()
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            restored.state_digest(DigestMode::ExactInternal).unwrap()
         );
         let mut replay = Vec::new();
         restored.encode_binary_state(&mut replay).unwrap();
@@ -402,7 +397,7 @@ fn saturated_diagonal_motor_breaks_only_below_force_cap() {
                 ..JointDesc2d::weld(a, b, Vec2::ZERO, Vec2::ZERO)
             })
             .unwrap();
-        w.step_default(1. / 64.).unwrap();
+        w.step(1. / 64.).unwrap();
         assert_eq!(w.broken_joints().len(), usize::from(limit < 64.));
         if limit == 64. {
             let impulse = w.joints[id.index as usize].linear_impulse;
@@ -430,7 +425,7 @@ fn stretched_implicit_distance_drive_keeps_island_awake() {
         desc.hertz = hertz;
         w.create_joint(desc).unwrap();
         for _ in 0..120 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         assert_eq!(w.is_body_awake(b), Some(hertz > 0.));
     }
@@ -498,7 +493,7 @@ fn filtered_kinematic_sweep_does_not_wake_sleeper() {
     assert_eq!(w.is_body_awake(b), Some(false));
     let mut allowed = w.clone();
     w.step_with_filter(DT, &InlineScheduler, &Deny).unwrap();
-    allowed.step_default(DT).unwrap();
+    allowed.step(DT).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
     assert_eq!(allowed.is_body_awake(b), Some(true));
 }
@@ -563,7 +558,7 @@ fn authoritative_previous_pose_survives_rebase_diff_and_binary() {
             },
         )
         .unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let initial = w.clone();
     w.set_origin(DVec2::new(50_000., 0.)).unwrap();
     w.set_origin(DVec2::ZERO).unwrap();
@@ -579,8 +574,8 @@ fn authoritative_previous_pose_survives_rebase_diff_and_binary() {
         })
     ));
     assert_ne!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        other.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        other.state_digest(DigestMode::ExactInternal).unwrap()
     );
     let mut bytes = Vec::new();
     w.encode_binary_state(&mut bytes).unwrap();
@@ -1170,7 +1165,7 @@ mod fixture_precision {
             .unwrap();
         let before = w.clone();
         let point = w.contacts[0].manifold.points()[0].point;
-        let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
         let delta = DVec2::new(100_000_000., 0.);
         w.shift_origin(delta).unwrap();
         let mut bytes = Vec::new();
@@ -1189,10 +1184,7 @@ mod fixture_precision {
             assert_eq!(original.transform.p, shifted.transform.p);
             assert_eq!(original.prev_transform.p, shifted.prev_transform.p);
         }
-        assert_eq!(
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            digest
-        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), digest);
     }
 }
 
@@ -1216,7 +1208,7 @@ fn distant_anchors_preserve_implicit_distance_spring_sleep_decision() {
         desc.hertz = 0.001;
         w.create_joint(desc).unwrap();
         for _ in 0..120 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         assert_eq!(w.is_body_awake(b), Some(awake));
     }
@@ -1353,7 +1345,7 @@ fn probe_world() -> (World2d, UserConstraintId) {
     .unwrap();
     let b = disk(&mut w, BodyDesc2d::dynamic_at(Vec2::ZERO));
     let id = w
-        .add_custom_constraint(StageProbe {
+        .register_user_constraint(StageProbe {
             body: [b],
             seen: [0; 5],
         })
@@ -1365,7 +1357,7 @@ fn substep_context_covers_every_custom_constraint_stage() {
     let (mut w, id) = probe_world();
     w.step(DT).unwrap();
     assert_eq!(
-        w.custom_constraint::<StageProbe>(id).unwrap().seen,
+        w.user_constraint::<StageProbe>(id).unwrap().seen,
         [1, 15, 15, 15, 8]
     );
 }
@@ -1374,7 +1366,7 @@ fn unavailable_digests_do_not_imply_equal_worlds() {
     let (a, _) = probe_world();
     let (b, _) = probe_world();
     for w in [&a, &b] {
-        assert!(w.canonical_digest(DigestMode::ExactInternal).is_err());
+        assert!(w.state_digest(DigestMode::ExactInternal).is_err());
     }
     assert_eq!(
         diff_world_state_2d(&a, &b),
@@ -1407,8 +1399,8 @@ fn reverse_destruction_preserves_canonical_contact_and_sensor_ends() {
     let mut sorted = w.clone();
     sorted.pending_lifecycle_events.sort_canonical();
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        sorted.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        sorted.state_digest(DigestMode::ExactInternal).unwrap()
     );
     assert_eq!(diff_world_state_2d(&w, &sorted), None);
 }

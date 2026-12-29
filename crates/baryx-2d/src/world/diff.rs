@@ -373,8 +373,8 @@ pub fn diff_world_state_2d(a: &World2d, b: &World2d) -> Option<WorldStateDiff2d>
     diff_world_2d_core(a, b).or_else(|| {
         diff_hash(
             "ExactInternal",
-            a.canonical_digest(DigestMode::ExactInternal),
-            b.canonical_digest(DigestMode::ExactInternal),
+            a.state_digest(DigestMode::ExactInternal),
+            b.state_digest(DigestMode::ExactInternal),
         )
     })
 }
@@ -397,8 +397,8 @@ pub fn diff_world_state_2d_f64(a: &World2dF64, b: &World2dF64) -> Option<WorldSt
     diff_world_2d_core(a, b).or_else(|| {
         diff_hash(
             "ExactInternal",
-            a.canonical_digest(DigestMode::ExactInternal),
-            b.canonical_digest(DigestMode::ExactInternal),
+            a.state_digest(DigestMode::ExactInternal),
+            b.state_digest(DigestMode::ExactInternal),
         )
     })
 }

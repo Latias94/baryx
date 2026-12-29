@@ -266,7 +266,7 @@ fn trial_budget_exhaustion_restores_publication_and_resets_next_tick() {
     world
         .step_with_scheduler(1. / 60., &baryx_core::scheduler::InlineScheduler)
         .unwrap();
-    let before = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = world.state_digest(DigestMode::ExactInternal).unwrap();
     world.begin_trial_capture();
     for _ in 0..World2d::MAX_TRIAL_ATTEMPTS {
         world.begin_trial_attempt().unwrap();
@@ -276,7 +276,7 @@ fn trial_budget_exhaustion_restores_publication_and_resets_next_tick() {
     assert_eq!(world.begin_trial_attempt(), Err(PhysicsError::NonFinite));
     world.restore_trial_outputs();
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
         before
     );
     world.begin_trial_capture();

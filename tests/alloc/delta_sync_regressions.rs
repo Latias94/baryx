@@ -143,10 +143,10 @@ mod two {
                 let mut enc = <$encoder>::new();
                 enc.sync_baseline(&src);
                 src.set_body_sleeping(id, true).unwrap();
-                src.step_default(1. / 60.).unwrap();
+                src.step(1. / 60.).unwrap();
                 dst.set_body_sleeping(id, true).unwrap();
                 src.wake_body(id).unwrap();
-                src.step_default(1. / 60.).unwrap();
+                src.step(1. / 60.).unwrap();
                 let mut bytes = Vec::new();
                 for encoder in [&mut <$encoder>::new(), &mut enc] {
                     let frame = encoder.encode_delta(&src, &mut bytes).unwrap();
@@ -242,7 +242,7 @@ mod two {
                 ));
 
                 let mode = baryx::core::rollback::DigestMode::ExactInternal;
-                let prior = dst.canonical_digest(mode).unwrap();
+                let prior = dst.state_digest(mode).unwrap();
                 bytes[DELTA_HEADER_LEN] ^= 1;
                 assert_eq!(
                     dec.apply_delta_with_checkpoint_into(
@@ -253,7 +253,7 @@ mod two {
                     ),
                     Err(PhysicsError::BinaryChecksum)
                 );
-                assert_eq!(dst.canonical_digest(mode).unwrap(), prior);
+                assert_eq!(dst.state_digest(mode).unwrap(), prior);
                 bytes[DELTA_HEADER_LEN] ^= 1;
                 dec.apply_delta_with_checkpoint_into(&mut dst, &bytes, &mut checkpoint, &mut frame)
                     .unwrap();
@@ -319,12 +319,12 @@ mod two {
                 src.create_body(BodyDesc2d::default()).unwrap();
                 enc.encode_delta(&src, &mut bytes).unwrap();
                 let mode = baryx::core::rollback::DigestMode::ExactInternal;
-                let prior = dst.canonical_digest(mode).unwrap();
+                let prior = dst.state_digest(mode).unwrap();
                 assert_eq!(
                     dec.apply_delta_with_checkpoint(&mut dst, &bytes, &mut checkpoint),
                     Err(PhysicsError::InvalidHandle)
                 );
-                assert_eq!(dst.canonical_digest(mode).unwrap(), prior);
+                assert_eq!(dst.state_digest(mode).unwrap(), prior);
                 assert_eq!(
                     dec.apply_delta_with_checkpoint_into(
                         &mut dst,
@@ -334,7 +334,7 @@ mod two {
                     ),
                     Err(PhysicsError::InvalidHandle)
                 );
-                assert_eq!(dst.canonical_digest(mode).unwrap(), prior);
+                assert_eq!(dst.state_digest(mode).unwrap(), prior);
             }
         };
     }
@@ -391,7 +391,7 @@ mod two {
             },
         )
         .unwrap();
-        src.step_default(1. / 60.).unwrap();
+        src.step(1. / 60.).unwrap();
         let frame = enc.encode_delta(&src, &mut packet).unwrap();
         assert!(frame.bodies[0].flags.teleported);
         DeltaDecoder2d::new()
@@ -468,7 +468,7 @@ mod two {
             },
         )
         .unwrap();
-        src.step_default(1. / 60.).unwrap();
+        src.step(1. / 60.).unwrap();
         let mut packet = Vec::new();
         let first = enc.encode_delta(&src, &mut packet).unwrap();
         assert!(first.bodies[0].flags.teleported);

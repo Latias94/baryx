@@ -27,7 +27,7 @@
 //! let mut world = World2d::new();
 //! let id = world.create_body(BodyDesc2d::dynamic_at(Vec2::Y))?;
 //! world.attach_shape(id, ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5)?)))?;
-//! world.step_default(1.0 / 60.0)?;
+//! world.step(1.0 / 60.0)?;
 //! let center = world.body_transform(id).unwrap().p;
 //! let ray = Ray2d { origin: center, dir: Vec2::X, max_t: 2.0 };
 //! let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap();

@@ -629,7 +629,7 @@ fn f2_material_combiner_journal_wake_binary_overflow_and_canonical_order() {
             ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
         )
         .unwrap();
-        w.set_friction_combiner(Some(nan_combiner));
+        w.set_friction_combiner(Some(nan_combiner)).unwrap();
         let before = w.state_digest(DigestMode::ExactInternal).unwrap();
         assert_eq!(w.step(DT), Err(PhysicsError::NonFinite));
         assert_eq!(
@@ -663,12 +663,12 @@ fn f2_material_combiner_journal_wake_binary_overflow_and_canonical_order() {
         .unwrap();
         w.set_body_sleeping(b, true).unwrap();
         assert_eq!(w.is_body_awake(b), Some(false));
-        w.set_friction_combiner(Some(fixed_half));
+        w.set_friction_combiner(Some(fixed_half)).unwrap();
         assert_eq!(w.is_body_awake(b), Some(true));
 
         w.set_body_sleeping(b, true).unwrap();
         assert_eq!(w.is_body_awake(b), Some(false));
-        w.set_restitution_combiner(Some(fixed_half));
+        w.set_restitution_combiner(Some(fixed_half)).unwrap();
         assert_eq!(w.is_body_awake(b), Some(true));
     }
 
@@ -693,7 +693,7 @@ fn f2_material_combiner_journal_wake_binary_overflow_and_canonical_order() {
         let bytes = encode_bytes(&src);
 
         let mut dst = World3d::new();
-        dst.set_friction_combiner(Some(zero_fric));
+        dst.set_friction_combiner(Some(zero_fric)).unwrap();
         dst.decode_binary_state(&bytes).unwrap();
         assert!(
             dst.friction_combiner().is_some(),
@@ -752,8 +752,10 @@ fn f2_material_combiner_journal_wake_binary_overflow_and_canonical_order() {
                 ..Default::default()
             };
             let mut w = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
-            w.set_friction_combiner(Some(assert_canonical_order));
-            w.set_restitution_combiner(Some(assert_canonical_order));
+            w.set_friction_combiner(Some(assert_canonical_order))
+                .unwrap();
+            w.set_restitution_combiner(Some(assert_canonical_order))
+                .unwrap();
 
             let sdesc = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.3).unwrap()));
             let mut next_rigid_idx = 0u32;

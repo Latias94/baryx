@@ -129,7 +129,7 @@ delta_contract!(
     Vec2::X,
     0.,
     moved_bodies,
-    canonical_digest
+    state_digest
 );
 #[cfg(feature = "f64-world")]
 delta_contract!(
@@ -151,7 +151,7 @@ delta_contract!(
     Vec2::X,
     0.,
     moved_bodies_f64,
-    canonical_digest
+    state_digest
 );
 delta_contract!(
     delta_lifecycle_3d,
@@ -500,7 +500,7 @@ recording_contract!(
     apply_commands_2d,
     DeltaEncoder2d,
     DeltaDecoder2d,
-    canonical_digest,
+    state_digest,
     |w: &mut d2::World2d| w.step_with_scheduler(DT, &InlineScheduler).unwrap(),
     |r: &WorldReplayer2d<'_>, w: &mut d2::World2d, id| {
         r.restore_frame_with_stepper(1, w, |w, _, dt| {
@@ -687,7 +687,7 @@ fn command_variants_round_trip_and_update_live_worlds() {
     encode_commands_2d(&force, &mut wire).unwrap();
     assert_eq!(decode_commands_2d(&wire).unwrap(), force);
     apply_commands_2d(&mut two, &force).unwrap();
-    two.step_default(DT).unwrap();
+    two.step(DT).unwrap();
     assert!(two.body_velocity(body_id).unwrap().1 > 0.);
     let (mut three, a) = scene_3d(true);
     let b = three

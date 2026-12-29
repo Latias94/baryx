@@ -338,7 +338,7 @@ mod delta_2d_tests {
 
         let mut bytes = Vec::new();
         for _ in 0..25 {
-            server.step_default(dt).unwrap();
+            server.step(dt).unwrap();
             encoder.encode_delta(&server, &mut bytes).unwrap();
             decoder.apply_delta(&mut client, &bytes).unwrap();
 
@@ -381,7 +381,7 @@ mod delta_2d_tests {
                 },
             )
             .unwrap();
-        server.step_default(dt).unwrap();
+        server.step(dt).unwrap();
 
         let frame = encoder.encode_delta(&server, &mut bytes).unwrap();
         assert_eq!(frame.removed_bodies, vec![removed_id]);
@@ -393,10 +393,10 @@ mod delta_2d_tests {
 
         // Let the remaining scene sleep and verify O(1) header-only packet (exact 92 bytes <= 128).
         for _ in 0..360 {
-            server.step_default(dt).unwrap();
+            server.step(dt).unwrap();
         }
         encoder.sync_baseline(&server);
-        server.step_default(dt).unwrap();
+        server.step(dt).unwrap();
         let sleep_frame = encoder.encode_delta(&server, &mut bytes).unwrap();
         assert!(sleep_frame.bodies.is_empty());
         assert!(sleep_frame.removed_bodies.is_empty());
@@ -404,7 +404,7 @@ mod delta_2d_tests {
         assert!(bytes.len() <= 128);
 
         // Atomic error rejection: corrupt checksum, tight limits, and unknown handle leave client untouched.
-        let client_before = client.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let client_before = client.state_digest(DigestMode::ExactInternal).unwrap();
 
         let mut bad_crc = bytes.clone();
         bad_crc[70] ^= 0x01;
@@ -413,7 +413,7 @@ mod delta_2d_tests {
             Err(PhysicsError::BinaryChecksum)
         );
         assert_eq!(
-            client.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            client.state_digest(DigestMode::ExactInternal).unwrap(),
             client_before
         );
 
@@ -456,7 +456,7 @@ mod delta_2d_tests {
             Err(PhysicsError::InvalidHandle)
         );
         assert_eq!(
-            client.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            client.state_digest(DigestMode::ExactInternal).unwrap(),
             client_before
         );
     }
@@ -999,7 +999,7 @@ mod live_inspector_tests {
             )),
         )
         .unwrap();
-        w2.step_default(dt).unwrap();
+        w2.step(dt).unwrap();
 
         let label_2d = "scene-2d \"quoted\" \\path";
         let frame_2d = capture_live_frame_2d(&w2, label_2d, dt).unwrap();

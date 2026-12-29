@@ -336,7 +336,7 @@ fn inclined_plane_static_and_kinetic_friction_threshold_2d_and_3d() {
         w2.attach_shape(b2, b2s).unwrap();
 
         for _ in 0..90 {
-            w2.step_default(DT).unwrap();
+            w2.step(DT).unwrap();
         }
         let travel2 = (w2.body_transform(b2).unwrap().p - start2).dot(t2);
         if should_slide {
@@ -445,7 +445,7 @@ fn tall_stack_and_heavy_on_light_stack_settle_stably_2d_and_3d() {
         heavy2.push(b);
     }
     for _ in 0..240 {
-        w2.step_default(DT).unwrap();
+        w2.step(DT).unwrap();
     }
     for (i, &b) in tower2.iter().enumerate() {
         let p = w2.body_transform(b).unwrap().p;
@@ -538,7 +538,7 @@ fn bouncing_ball_obeys_restitution_height_law_and_passivity_2d_and_3d() {
         let mut touched2 = false;
         let mut peak2 = 0.0_f32;
         for _ in 0..180 {
-            w2.step_default(DT).unwrap();
+            w2.step(DT).unwrap();
             let h = w2.body_transform(b2).unwrap().p.y - r;
             if h < 0.08 {
                 touched2 = true;

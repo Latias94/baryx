@@ -137,7 +137,7 @@ impl UserConstraint2d for Rows {
 #[test]
 fn replacing_context_preserves_host_rows() {
     let (mut w, a, _) = pair();
-    w.add_custom_constraint(rows(&[a], Mode::Take)).unwrap();
+    w.register_user_constraint(rows(&[a], Mode::Take)).unwrap();
     advance(&mut w, 1);
     assert!(w.body_velocity(a).unwrap().0.x > 0.);
 }
@@ -146,7 +146,7 @@ fn registration_snapshots_bodies_once() {
     let (mut w, a, _) = pair();
     let r = rows(&[a], Mode::Change);
     let calls = r.calls.clone();
-    w.add_custom_constraint(r).unwrap();
+    w.register_user_constraint(r).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         w.step_with_scheduler(DT, &InlineScheduler),
@@ -155,14 +155,14 @@ fn registration_snapshots_bodies_once() {
     let bad = BodyId::from_raw(u32::MAX, 1);
     let mut other = empty();
     assert_eq!(
-        other.add_custom_constraint(rows(&[bad], Mode::Change)),
+        other.register_user_constraint(rows(&[bad], Mode::Change)),
         Err(PhysicsError::InvalidHandle)
     );
 }
 #[test]
 fn cold_impulses_reset_per_substep_frame_and_toggle() {
     let (mut w, a, _) = pair();
-    w.add_custom_constraint(rows(&[a], Mode::Push)).unwrap();
+    w.register_user_constraint(rows(&[a], Mode::Push)).unwrap();
     let dv = w.inverse_mass_at_point(a, V::ZERO, V::X).unwrap() * 0.1;
     let mut expected = 0.;
     for enable_warm_starting in [false, false, true, false, true] {
@@ -181,14 +181,14 @@ fn cold_impulses_reset_per_substep_frame_and_toggle() {
 fn invalid_row_rolls_back_and_round_trips() {
     for mode in [Mode::BadPrepare, Mode::BadSolve] {
         let (mut w, a, _) = pair();
-        let id = w.add_custom_constraint(rows(&[a], mode)).unwrap();
+        let id = w.register_user_constraint(rows(&[a], mode)).unwrap();
         let hash = exact(&w);
         assert_eq!(
             w.step_with_scheduler(DT, &InlineScheduler),
             Err(PhysicsError::NonFinite)
         );
         assert_eq!(exact(&w), hash);
-        assert_eq!(w.custom_constraint::<Rows>(id).unwrap().ticks, 0);
+        assert_eq!(w.user_constraint::<Rows>(id).unwrap().ticks, 0);
         let mut s = World2dSnapshot::default();
         w.capture_snapshot(&mut s);
         w.restore_snapshot(&s).unwrap();
@@ -203,7 +203,9 @@ fn quarantine_cancels_whole_block() {
         let mut w = empty();
         let a = add(&mut w, BodyDesc2d::default(), disk(0.01)).0;
         let b = add(&mut w, BodyDesc2d::dynamic_at(V::X * 2.), disk(0.5)).0;
-        let id = w.add_custom_constraint(rows(&[a, b], Mode::Push)).unwrap();
+        let id = w
+            .register_user_constraint(rows(&[a, b], Mode::Push))
+            .unwrap();
         w.apply_force(a, V::Y * force).unwrap();
         advance(&mut w, 1);
         assert_eq!(w.events().quarantined[0].body_id, a);
@@ -211,14 +213,14 @@ fn quarantine_cancels_whole_block() {
         advance(&mut w, 2);
         assert_eq!(w.body_velocity(b).unwrap().0, V::ZERO);
         let _ = exact(&w);
-        assert_eq!(w.custom_constraint::<Rows>(id).unwrap().ticks, 0);
+        assert_eq!(w.user_constraint::<Rows>(id).unwrap().ticks, 0);
     }
 }
 #[test]
 fn undeclared_rigid_rejected_across_reuse() {
     let (mut w, a, b) = pair();
     assert_eq!(
-        w.add_custom_constraint(rows(&[a], Mode::Extra(b.index))),
+        w.register_user_constraint(rows(&[a], Mode::Extra(b.index))),
         Err(PhysicsError::InvalidHandle)
     );
     w.destroy_body(b).unwrap();
@@ -226,7 +228,7 @@ fn undeclared_rigid_rejected_across_reuse() {
     assert_eq!(b.index, c.index);
     assert_ne!(b, c);
     assert_eq!(
-        w.add_custom_constraint(rows(&[a], Mode::Extra(b.index))),
+        w.register_user_constraint(rows(&[a], Mode::Extra(b.index))),
         Err(PhysicsError::InvalidHandle)
     );
 }
@@ -241,7 +243,8 @@ fn live_motor_converges_with_cumulative_limits() {
             ..Default::default()
         })
         .unwrap();
-        w.add_custom_constraint(rows(&[a, b], Mode::Motor)).unwrap();
+        w.register_user_constraint(rows(&[a, b], Mode::Motor))
+            .unwrap();
         advance(&mut w, 1);
         let v = w.body_velocity(b).unwrap().0.x;
         assert!((v - 0.2 * w.inverse_mass_at_point(b, V::ZERO, V::X).unwrap()).abs() < 1e-5);
@@ -253,7 +256,8 @@ fn live_motor_converges_with_cumulative_limits() {
 #[test]
 fn quiet_constraints_sleep_and_wake_as_one() {
     let (mut w, a, b) = pair();
-    w.add_custom_constraint(rows(&[a, b], Mode::Quiet)).unwrap();
+    w.register_user_constraint(rows(&[a, b], Mode::Quiet))
+        .unwrap();
     w.set_body_velocity(a, V::Y, 0.).unwrap();
     advance(&mut w, 60);
     assert_eq!(w.is_body_awake(b), Some(true));
@@ -271,10 +275,10 @@ fn rejects_articulation_dependencies_and_rebuilds_rigid_blocks() {
     let run = |i| {
         let (mut w, a, _) = pair();
         assert_eq!(
-            w.add_custom_constraint(rows(&[a], Mode::Tree(i))),
+            w.register_user_constraint(rows(&[a], Mode::Tree(i))),
             Err(PhysicsError::InvalidParameter)
         );
-        w.add_custom_constraint(rows(&[a], Mode::Push)).unwrap();
+        w.register_user_constraint(rows(&[a], Mode::Push)).unwrap();
         advance(&mut w, 1);
         let mut s = World2dSnapshot::default();
         w.capture_snapshot(&mut s);
@@ -821,15 +825,17 @@ fn nonlinear_collector_skips_nearer_surface() {
 #[test]
 fn sleeping_block_actuates_on_requested_tick() {
     let (mut w, a, b) = pair();
-    let id = w.add_custom_constraint(rows(&[a, b], Mode::Timed)).unwrap();
+    let id = w
+        .register_user_constraint(rows(&[a, b], Mode::Timed))
+        .unwrap();
     advance(&mut w, 90);
     assert_eq!(w.is_body_awake(a), Some(false));
-    let prior = w.custom_constraint::<Rows>(id).unwrap().ticks;
-    w.custom_constraint_mut::<Rows>(id).unwrap();
+    let prior = w.user_constraint::<Rows>(id).unwrap().ticks;
+    w.user_constraint_mut::<Rows>(id).unwrap();
     advance(&mut w, 1);
     assert!(w.body_velocity(a).unwrap().0.x < 0.);
     assert!(w.body_velocity(b).unwrap().0.x > 0.);
-    assert_eq!(w.custom_constraint::<Rows>(id).unwrap().ticks, prior + 1);
+    assert_eq!(w.user_constraint::<Rows>(id).unwrap().ticks, prior + 1);
 }
 #[cfg(feature = "f64-world")]
 #[test]
@@ -850,7 +856,7 @@ fn hybrid_continuous_failure_restores_earlier_body() {
         })
         .unwrap();
     w.attach_shape(b, disk(0.5)).unwrap();
-    let h = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let h = w.state_digest(DigestMode::ExactInternal).unwrap();
     let pos = w.body_transform(first).unwrap();
     assert_eq!(
         w.step_with_hooks(
@@ -865,7 +871,7 @@ fn hybrid_continuous_failure_restores_earlier_body() {
         Err(PhysicsError::NonFinite)
     );
     assert_eq!(w.body_transform(first).unwrap(), pos);
-    assert_eq!(h, w.canonical_digest(DigestMode::ExactInternal).unwrap());
+    assert_eq!(h, w.state_digest(DigestMode::ExactInternal).unwrap());
 }
 
 #[cfg(feature = "std")]
@@ -886,7 +892,8 @@ fn solved_motor_replays_across_widths_and_workers() {
                 ..Default::default()
             })
             .unwrap();
-            w.add_custom_constraint(rows(&[a, b], Mode::Motor)).unwrap();
+            w.register_user_constraint(rows(&[a, b], Mode::Motor))
+                .unwrap();
             w.step_with_scheduler(DT, &scheduler).unwrap();
             let mut snap = World2dSnapshot::default();
             w.capture_snapshot(&mut snap);
@@ -903,7 +910,9 @@ fn solved_motor_replays_across_widths_and_workers() {
 #[test]
 fn manual_sleep_honors_active_custom_constraints_across_the_island() {
     let (mut w, a, b) = pair();
-    let key = w.add_custom_constraint(rows(&[a, b], Mode::Push)).unwrap();
+    let key = w
+        .register_user_constraint(rows(&[a, b], Mode::Push))
+        .unwrap();
     for id in [a, b] {
         assert_eq!(
             w.set_body_sleeping(id, true),
@@ -911,6 +920,6 @@ fn manual_sleep_honors_active_custom_constraints_across_the_island() {
         );
         assert_eq!(w.is_body_awake(id), Some(true));
     }
-    w.remove_custom_constraint(key).unwrap();
+    w.remove_user_constraint(key).unwrap();
     w.set_body_sleeping(a, true).unwrap();
 }

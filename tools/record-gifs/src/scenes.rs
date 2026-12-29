@@ -287,7 +287,7 @@ pub fn tumbler(f: &mut Frame) -> Result {
             Vec2::ZERO,
             Rot2::from_radians((tick + 1) as f32 * std::f32::consts::TAU / 240.0),
         )?;
-        w.step_default(DT)?;
+        w.step(DT)?;
     }
     Ok(())
 }

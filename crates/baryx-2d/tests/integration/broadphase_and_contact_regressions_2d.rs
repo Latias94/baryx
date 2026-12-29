@@ -285,7 +285,7 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         ))
         .unwrap();
     let _cid = w
-        .add_custom_constraint(SimplePushCustom {
+        .register_user_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 1.0,
@@ -299,9 +299,9 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         .unwrap();
 
     // Advance one tick so previous events/moves exist.
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
 
-    let pre_digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let pre_digest = w.state_digest(DigestMode::ExactInternal).unwrap();
     let pre_moves = w.moved_bodies().to_vec();
     let cloned = w.clone();
 
@@ -321,7 +321,7 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         assert!(!step.is_complete() && !step.is_aborted());
     }
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
         pre_digest
     );
     assert_eq!(w.moved_bodies(), pre_moves.as_slice());
@@ -335,7 +335,7 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         assert_eq!(step.current_stage(), step.stage_count());
     }
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
         pre_digest
     );
     assert_eq!(w.moved_bodies(), pre_moves.as_slice());
@@ -356,7 +356,7 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         assert_eq!(step.finish_step(), Err(PhysicsError::InvalidParameter));
     }
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
         pre_digest
     );
 
@@ -374,13 +374,13 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         assert_eq!(step.finish_step(), Err(PhysicsError::InvalidParameter));
     }
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
         pre_digest
     );
 
     // 5. After drop-rollback, `split()` + `execute_batch` + `finish_step` produces 0-bit parity.
     let mut expected = cloned.clone();
-    expected.step_default(DT).unwrap();
+    expected.step(DT).unwrap();
     {
         let mut step = w.begin_step(DT).unwrap();
         {
@@ -399,10 +399,8 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         step.finish_step().unwrap();
     }
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        expected
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        expected.state_digest(DigestMode::ExactInternal).unwrap()
     );
     assert_eq!(w.moved_bodies(), expected.moved_bodies());
 
@@ -422,9 +420,9 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         wf.attach_shape(fb, circle_desc(0.4)).unwrap();
         wf.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let pre_pos = wf.body_transform_f64(fb).unwrap();
-        let pre_f64_digest = wf.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let pre_f64_digest = wf.state_digest(DigestMode::ExactInternal).unwrap();
         let mut wf_ref = wf.clone();
-        wf_ref.step_default(DT).unwrap();
+        wf_ref.step(DT).unwrap();
 
         {
             let mut step = wf.begin_step(DT).unwrap();
@@ -436,7 +434,7 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         }
         assert_eq!(wf.body_transform_f64(fb).unwrap(), pre_pos);
         assert_eq!(
-            wf.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            wf.state_digest(DigestMode::ExactInternal).unwrap(),
             pre_f64_digest
         );
 
@@ -459,8 +457,8 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
             step.finish_step().unwrap();
         }
         assert_eq!(
-            wf.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            wf_ref.canonical_digest(DigestMode::ExactInternal).unwrap()
+            wf.state_digest(DigestMode::ExactInternal).unwrap(),
+            wf_ref.state_digest(DigestMode::ExactInternal).unwrap()
         );
         assert_eq!(wf.moved_bodies_f64(), wf_ref.moved_bodies_f64());
     }
@@ -485,7 +483,7 @@ fn w2_01_pull_step_matches_step_on_timed_wake_quarantine_retry_and_error_rollbac
             .unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
         let key = w
-            .add_custom_constraint(TimedWake {
+            .register_user_constraint(TimedWake {
                 ids: vec![a, b],
                 wake_step: 91,
                 ticks: 0,
@@ -497,20 +495,20 @@ fn w2_01_pull_step_matches_step_on_timed_wake_quarantine_retry_and_error_rollbac
     let (mut ref_w, ref_a, _ref_b) = make_timed_world();
     let (mut pull_w, pull_a, _pull_b) = make_timed_world();
     for _ in 0..90 {
-        ref_w.step_default(DT).unwrap();
-        pull_w.step_default(DT).unwrap();
+        ref_w.step(DT).unwrap();
+        pull_w.step(DT).unwrap();
     }
     assert!(!ref_w.is_body_awake(ref_a).unwrap());
     assert!(!pull_w.is_body_awake(pull_a).unwrap());
 
-    ref_w.custom_constraint_mut::<TimedWake>(_ref_b).unwrap();
-    pull_w.custom_constraint_mut::<TimedWake>(_pull_b).unwrap();
+    ref_w.user_constraint_mut::<TimedWake>(_ref_b).unwrap();
+    pull_w.user_constraint_mut::<TimedWake>(_pull_b).unwrap();
     for _ in 91..=96 {
-        ref_w.step_default(DT).unwrap();
+        ref_w.step(DT).unwrap();
         step_pull(&mut pull_w, DT, 1).unwrap();
         assert_eq!(
-            ref_w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            pull_w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            ref_w.state_digest(DigestMode::ExactInternal).unwrap(),
+            pull_w.state_digest(DigestMode::ExactInternal).unwrap(),
             "timed wake retry diverged between step and pull_step at tick {}",
             ref_w.step_index()
         );
@@ -534,7 +532,7 @@ fn w2_01_pull_step_matches_step_on_timed_wake_quarantine_retry_and_error_rollbac
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(3.0, 0.0)))
             .unwrap();
         w.attach_shape(b, circle_desc(0.5)).unwrap();
-        w.add_custom_constraint(QuarantineTriggerCustom {
+        w.register_user_constraint(QuarantineTriggerCustom {
             bodies: [a, b],
             explode_step: 1,
             fail_with_nan_row: fail_nan,
@@ -546,11 +544,11 @@ fn w2_01_pull_step_matches_step_on_timed_wake_quarantine_retry_and_error_rollbac
     let (mut ref_q, ref_qa, ref_qb) = make_quarantine_world(false);
     let (mut pull_q, pull_qa, pull_qb) = make_quarantine_world(false);
     for _ in 0..3 {
-        ref_q.step_default(1.0).unwrap();
+        ref_q.step(1.0).unwrap();
         step_pull(&mut pull_q, 1.0, 1).unwrap();
         assert_eq!(
-            ref_q.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            pull_q.canonical_digest(DigestMode::ExactInternal).unwrap()
+            ref_q.state_digest(DigestMode::ExactInternal).unwrap(),
+            pull_q.state_digest(DigestMode::ExactInternal).unwrap()
         );
         assert_eq!(ref_q.events().quarantined, pull_q.events().quarantined);
     }
@@ -564,11 +562,11 @@ fn w2_01_pull_step_matches_step_on_timed_wake_quarantine_retry_and_error_rollbac
 
     // 3. Error rollback in pull-step leaves exact pre-step committed state.
     let (mut err_w, _, _) = make_quarantine_world(true);
-    let before_digest = err_w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before_digest = err_w.state_digest(DigestMode::ExactInternal).unwrap();
     let err = step_pull(&mut err_w, DT, 1).unwrap_err();
     assert_eq!(err, PhysicsError::NonFinite);
     assert_eq!(
-        err_w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        err_w.state_digest(DigestMode::ExactInternal).unwrap(),
         before_digest
     );
 }
@@ -599,17 +597,17 @@ fn w2_02_step_trial_does_not_resurrect_removed_custom_constraint() {
 
     // Register a custom constraint and step so `self.trial.custom` caches `id0`.
     let id0 = w
-        .add_custom_constraint(SimplePushCustom {
+        .register_user_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 2.0,
         })
         .unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
 
     // Remove the custom constraint so `self.custom` is empty (`next == 1`).
-    w.remove_custom_constraint(id0).unwrap();
-    assert!(w.custom_constraint::<SimplePushCustom>(id0).is_none());
+    w.remove_user_constraint(id0).unwrap();
+    assert!(w.user_constraint::<SimplePushCustom>(id0).is_none());
 
     // Trigger a trial abort via failing PhysicsHooks2d (`out.friction = NAN`).
     let res = w.step_with_hooks(DT, &InlineScheduler, &NanContactHook);
@@ -617,11 +615,11 @@ fn w2_02_step_trial_does_not_resurrect_removed_custom_constraint() {
 
     // `id0` MUST NOT be resurrected, and `next` MUST NOT regress to 0!
     assert!(
-        w.custom_constraint::<SimplePushCustom>(id0).is_none(),
+        w.user_constraint::<SimplePushCustom>(id0).is_none(),
         "removed custom constraint was resurrected by StepTrial abort"
     );
     let id1 = w
-        .add_custom_constraint(SimplePushCustom {
+        .register_user_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 0.0,
@@ -654,13 +652,13 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
     let mut w = World2d::new();
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
     let id0 = w
-        .add_custom_constraint(SimplePushCustom {
+        .register_user_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 0.0,
         })
         .unwrap();
-    w.remove_custom_constraint(id0).unwrap();
+    w.remove_user_constraint(id0).unwrap();
 
     let mut reg = CustomConstraintRegistry2d::new();
     reg.register(SimplePushCodec).unwrap();
@@ -685,11 +683,11 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         .decode_binary_state_with_registry(&encoded, &reg)
         .unwrap();
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        decoded.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        decoded.state_digest(DigestMode::ExactInternal).unwrap()
     );
     let next_id = decoded
-        .add_custom_constraint(SimplePushCustom {
+        .register_user_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 0.0,
@@ -700,7 +698,7 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         "deleted custom constraint next ID was lost across binary decode: id0={id0:?}, next_id={next_id:?}"
     );
     let orig_next_id = w
-        .add_custom_constraint(SimplePushCustom {
+        .register_user_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 0.0,
@@ -709,7 +707,7 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
     assert_eq!(next_id.raw(), orig_next_id.raw());
     assert_ne!(next_id, orig_next_id);
     assert_eq!(
-        w.remove_custom_constraint(next_id),
+        w.remove_user_constraint(next_id),
         Err(PhysicsError::InvalidHandle)
     );
 
@@ -724,13 +722,13 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         .create_body(BodyDesc2d::dynamic_at(Vec2::new(5.0, 0.0)))
         .unwrap();
     ws.attach_shape(sup, circle_desc(0.4)).unwrap();
-    ws.add_custom_constraint(SimplePushCustom {
+    ws.register_user_constraint(SimplePushCustom {
         bodies: [a],
         support: Some(sup),
         force_y: 0.0,
     })
     .unwrap();
-    ws.step_default(DT).unwrap();
+    ws.step(DT).unwrap();
 
     let mut snap = World2dSnapshot::default();
     ws.capture_snapshot(&mut snap);
@@ -745,12 +743,8 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         .decode_binary_state_with_registry(&sup_bytes, &reg)
         .unwrap();
     assert_eq!(
-        from_snap
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap(),
-        from_bin
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap()
+        from_snap.state_digest(DigestMode::ExactInternal).unwrap(),
+        from_bin.state_digest(DigestMode::ExactInternal).unwrap()
     );
 
     from_snap.set_body_sleeping(a, true).unwrap();
@@ -761,12 +755,8 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         "dynamic support sleep coupling diverged after binary decode"
     );
     assert_eq!(
-        from_snap
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap(),
-        from_bin
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap()
+        from_snap.state_digest(DigestMode::ExactInternal).unwrap(),
+        from_bin.state_digest(DigestMode::ExactInternal).unwrap()
     );
 
     // Part C: `decode_binary_state` preserves receiver's installed friction & restitution combiners
@@ -804,7 +794,7 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
     })));
     dst.decode_binary_state(&src_bytes).unwrap();
     for _ in 0..8 {
-        dst.step_default(DT).unwrap();
+        dst.step(DT).unwrap();
     }
     assert!(
         calls_f.load(Ordering::Relaxed) > 0 && calls_r.load(Ordering::Relaxed) > 0,
@@ -895,7 +885,7 @@ fn w2_04_restitution_propagation_cradle_passivity_and_oblique_friction() {
             balls.push(b);
         }
         for _ in 0..10 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         let v_end = w.body_velocity(balls[4]).unwrap().0.x;
         assert!(
@@ -931,13 +921,13 @@ fn w2_04_restitution_propagation_cradle_passivity_and_oblique_friction() {
         w.attach_shape(heavy, heavy_s).unwrap();
 
         for _ in 0..30 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         // Remove heavy load — warm-start cache on `base <-> floor` is huge, but propagation
         // must run BEFORE warm-start on real incoming velocity so NO spurious jump occurs!
         w.destroy_body(heavy).unwrap();
         for _ in 0..10 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             let (v, _) = w.body_velocity(base).unwrap();
             assert!(
                 v.y < 0.05,
@@ -971,7 +961,7 @@ fn w2_04_restitution_propagation_cradle_passivity_and_oblique_friction() {
         w.attach_shape(ball, bs).unwrap();
 
         for _ in 0..6 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         let (v, ang) = w.body_velocity(ball).unwrap();
         assert!(v.y > 3.5, "ball failed to bounce elastically: v={v:?}");
@@ -1029,12 +1019,12 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         )
         .unwrap();
         for _ in 0..5 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         // Now zero velocity and clamp effort tightly to 0.5 N / N*m.
         w.set_body_velocity(b, Vec2::ZERO, 0.0).unwrap();
         w.set_joint_spring_limits(j, Some(0.5)).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let (v, ang) = w.body_velocity(b).unwrap();
         let mass = std::f32::consts::PI * 0.25;
         let inertia = 0.5 * mass * 0.25;
@@ -1083,11 +1073,11 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         }
         w.set_joint_spring(j, Some(JointSpring2d::new(10.0, 0.5, 4.0)))
             .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         w.set_body_velocity(b, Vec2::ZERO, 0.0).unwrap();
         w.set_joint_spring(j, Some(JointSpring2d::new(0.0, 0.5, 4.0)))
             .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let (v, ang) = w.body_velocity(b).unwrap();
         assert!(
             v.length() < 1.0e-6 && ang.abs() < 1.0e-6,
@@ -1108,7 +1098,7 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         w.set_joint_limits(j, Some((0.0, 5.0))).unwrap();
         w.set_joint_spring(j, Some(JointSpring2d::new(8.0, 0.5, 2.0)))
             .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let pos = w.body_transform(b).unwrap().p;
         assert!(
             pos.x > 1.0e-3 && pos.y.abs() < 1.0e-5,
@@ -1134,11 +1124,11 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         )
         .unwrap();
         for _ in 0..3 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         w.set_body_velocity(b, Vec2::ZERO, 0.0).unwrap();
         w.set_joint_drive(j, None).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let (_, ang) = w.body_velocity(b).unwrap();
         assert!(
             ang.abs() < 1.0e-6,
@@ -1171,14 +1161,14 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         jd.break_force = Some(6.0);
         let jm = wm.create_joint(jd).unwrap();
         for _ in 0..5 {
-            wm.step_default(dt).unwrap();
+            wm.step(dt).unwrap();
         }
         assert!(
             wm.events().broken_joints.is_empty(),
             "Mover false-broke at exact max_force == break_force == 6.0 (dt={dt}, sub={substeps})"
         );
         wm.set_joint_break_limits(jm, Some(5.99), None).unwrap();
-        wm.step_default(dt).unwrap();
+        wm.step(dt).unwrap();
         assert_eq!(wm.events().broken_joints.len(), 1);
 
         // 2. Wheel motor saturated at exact max_motor_torque == break_torque == 6.0.
@@ -1198,14 +1188,14 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         )
         .unwrap();
         for _ in 0..5 {
-            ww.step_default(dt).unwrap();
+            ww.step(dt).unwrap();
         }
         assert!(
             ww.events().broken_joints.is_empty(),
             "Wheel false-broke at exact max_torque == break_torque == 6.0 (dt={dt}, sub={substeps})"
         );
         ww.set_joint_break_limits(jw, None, Some(5.99)).unwrap();
-        ww.step_default(dt).unwrap();
+        ww.step(dt).unwrap();
         assert_eq!(ww.events().broken_joints.len(), 1);
 
         // 3. Prismatic spring saturated at exact max_effort == break_force == 6.0.
@@ -1222,14 +1212,14 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         )
         .unwrap();
         for _ in 0..5 {
-            ws.step_default(dt).unwrap();
+            ws.step(dt).unwrap();
         }
         assert!(
             ws.events().broken_joints.is_empty(),
             "Prismatic spring false-broke at exact max_effort == break_force == 6.0 (dt={dt}, sub={substeps})"
         );
         ws.set_joint_break_limits(js, Some(5.99), None).unwrap();
-        ws.step_default(dt).unwrap();
+        ws.step(dt).unwrap();
         assert_eq!(ws.events().broken_joints.len(), 1);
     }
 }
@@ -1427,11 +1417,11 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 3.0)))
             .unwrap();
         w.attach_shape(upper, box_desc(0.5, 0.5)).unwrap();
-        w.add_custom_constraint(DownwardPairPush {
+        w.register_user_constraint(DownwardPairPush {
             bodies: [lower, upper],
         })
         .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let (v_lower, _) = w.body_velocity(lower).unwrap();
         assert!(
             v_lower.y >= -0.05,
@@ -1450,9 +1440,9 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
         let mut w = World2d::try_with_config(Vec2::ZERO, cfg).unwrap();
         let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap(); // area = 1.0 => mass = 1.0
-        w.add_custom_constraint(ClampAndZeroMassCustom { bodies: [b] })
+        w.register_user_constraint(ClampAndZeroMassCustom { bodies: [b] })
             .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let (v, _) = w.body_velocity(b).unwrap();
         assert!(
             (v.x - 1.0).abs() < 1.0e-5,
@@ -1489,13 +1479,13 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
             w.attach_shape(body, circle_desc(0.4)).unwrap();
         }
         // Register B->C BEFORE A->B to guarantee fixed-point closure is order-independent.
-        w.add_custom_constraint(SimplePushCustom {
+        w.register_user_constraint(SimplePushCustom {
             bodies: [b],
             support: Some(c),
             force_y: 0.0,
         })
         .unwrap();
-        w.add_custom_constraint(SimplePushCustom {
+        w.register_user_constraint(SimplePushCustom {
             bodies: [a],
             support: Some(b),
             force_y: 0.0,
@@ -1505,14 +1495,14 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
         for body in [a, b, c] {
             w.set_body_sleeping(body, true).unwrap();
         }
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(!w.is_body_awake(a).unwrap());
         assert!(!w.is_body_awake(b).unwrap());
         assert!(!w.is_body_awake(c).unwrap());
 
         // Now wake A only — B and C MUST both wake transitively on the very next tick!
         w.wake_body(a).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.is_body_awake(b).unwrap(), "B did not wake from A -> B");
         assert!(
             w.is_body_awake(c).unwrap(),
@@ -1529,14 +1519,14 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
             .unwrap();
         w.attach_shape(a, box_desc(0.5, 0.5)).unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
-        w.add_custom_constraint(PairLinkCustom {
+        w.register_user_constraint(PairLinkCustom {
             bodies: [a, b],
             body0_is_dynamic: true,
             push_x: 5.0,
         })
         .unwrap();
         w.set_body_enabled(a, false).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let (vb, _) = w.body_velocity(b).unwrap();
         assert!(
             vb.length() < 1.0e-6,
@@ -1544,7 +1534,7 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
         );
         // Sleeping B must stay asleep while A is disabled.
         w.set_body_sleeping(b, true).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(!w.is_body_awake(b).unwrap());
     }
 
@@ -1561,7 +1551,7 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
             })
             .unwrap();
         w.attach_shape(dyn_b, box_desc(0.5, 0.5)).unwrap();
-        w.add_custom_constraint(PairLinkCustom {
+        w.register_user_constraint(PairLinkCustom {
             bodies: [kin, dyn_b],
             body0_is_dynamic: false,
             push_x: 0.0,
@@ -1570,7 +1560,7 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
         w.set_body_sleeping(dyn_b, true).unwrap();
 
         // Stationary kinematic must NOT wake sleeping dynamic partner.
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(
             !w.is_body_awake(dyn_b).unwrap(),
             "stationary kinematic woke sleeping dynamic custom partner"
@@ -1578,7 +1568,7 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
 
         // Moving kinematic MUST wake sleeping dynamic partner.
         w.set_body_velocity(kin, Vec2::new(1.0, 0.0), 0.0).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(
             w.is_body_awake(dyn_b).unwrap(),
             "moving kinematic failed to wake sleeping dynamic custom partner"
@@ -1616,7 +1606,7 @@ fn w2_07_set_body_target_transform_90_deg_exact_1_and_4_substeps() {
         };
         w.set_body_target_transform(k, target, DT).unwrap();
         let predicted = w.predicted_step_pose(k, DT).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let actual = w.body_transform(k).unwrap();
 
         assert_eq!(
@@ -1658,10 +1648,10 @@ fn w2_09_wind_clamps_drag_lift_angular_and_compound_once() {
     let s = w.attach_shape(b, box_desc(1.0, 0.1)).unwrap();
     // Establish an actual step dt of 0.1s (6x larger than default 1/60) to verify wind uses
     // the world's actual step dt rather than hardcoded 1/60!
-    w.step_default(0.1).unwrap();
+    w.step(0.1).unwrap();
     w.apply_wind(s, WindDesc2d::new(Vec2::new(10.0, 0.0), 0.0, 50.0))
         .unwrap();
-    w.step_default(0.1).unwrap();
+    w.step(0.1).unwrap();
     let (v, _) = w.body_velocity(b).unwrap();
     assert!(
         v.length() <= 10.05,
@@ -1680,10 +1670,10 @@ fn w2_09_wind_clamps_drag_lift_angular_and_compound_once() {
         sd.local_transform.p = Vec2::new((i as f32 - 1.5) * 1.2, 0.0);
         wc.attach_shape(comp, sd).unwrap();
     }
-    wc.step_default(DT).unwrap();
+    wc.step(DT).unwrap();
     wc.apply_wind_to_body(comp, WindDesc2d::new(Vec2::new(5.0, 0.0), 500.0, 500.0))
         .unwrap();
-    wc.step_default(DT).unwrap();
+    wc.step(DT).unwrap();
     let (vc, ang_c) = wc.body_velocity(comp).unwrap();
     assert!(
         vc.length() <= 5.05 && ang_c.abs() < 20.0,
@@ -1706,10 +1696,10 @@ fn w2_09_wind_clamps_drag_lift_angular_and_compound_once() {
     off.local_transform.p = Vec2::new(2.0, 0.0);
     off.density = 0.5;
     let ss = ws.attach_shape(spin, off).unwrap();
-    ws.step_default(DT).unwrap();
+    ws.step(DT).unwrap();
     ws.apply_wind(ss, WindDesc2d::new(Vec2::ZERO, 200.0, 0.0))
         .unwrap();
-    ws.step_default(DT).unwrap();
+    ws.step(DT).unwrap();
     let (_, ang_after) = ws.body_velocity(spin).unwrap();
     assert!(
         ang_after > -0.5 && ang_after < 19.5,
@@ -1885,7 +1875,7 @@ fn w2_09_chain_prevalidation_atomic_and_multiply_friction_finite() {
             .unwrap();
         w.set_body_velocity(kin, Vec2::new(2.5e38, 0.0), 0.0)
             .unwrap();
-        w.step_default(1.0).unwrap();
+        w.step(1.0).unwrap();
         assert!(
             !w.events().quarantined.is_empty(),
             "expected kinematic body to be quarantined"
@@ -1942,7 +1932,7 @@ fn w2_09_chain_prevalidation_atomic_and_multiply_friction_finite() {
         .unwrap();
 
         for _ in 0..5 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             assert!(
                 w.events().quarantined.is_empty(),
                 "Multiply 1e20 * 1e20 friction triggered quarantine"
@@ -1954,10 +1944,8 @@ fn w2_09_chain_prevalidation_atomic_and_multiply_friction_finite() {
         let mut roundtrip = World2d::new();
         roundtrip.decode_binary_state(&bytes).unwrap();
         assert_eq!(
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            roundtrip
-                .canonical_digest(DigestMode::ExactInternal)
-                .unwrap()
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            roundtrip.state_digest(DigestMode::ExactInternal).unwrap()
         );
     }
 }
@@ -1975,7 +1963,7 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
     let _: baryx_2d::UserConstraintId = baryx_2d::core::UserConstraintId::from_raw(7);
 
     // 2. World2d::shift_origin auto-syncs queries; World2d::body_mobility_world matches
-    // inverse_mass_at_point; debug_draw_relative_to / _in_bounds & remove_custom_constraint work.
+    // inverse_mass_at_point; debug_draw_relative_to / _in_bounds & remove_user_constraint work.
     #[derive(Clone)]
     struct ShiftCounter([BodyId; 1], u32);
     impl UserConstraint for ShiftCounter {
@@ -2006,9 +1994,11 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
     let shape_id = w.attach_shape(dyn_b, off_shape).unwrap();
     let static_b = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
 
-    let key = w.add_custom_constraint(ShiftCounter([dyn_b], 0)).unwrap();
+    let key = w
+        .register_user_constraint(ShiftCounter([dyn_b], 0))
+        .unwrap();
     w.shift_origin(Vec2::new(4.0, 1.0)).unwrap();
-    assert_eq!(w.custom_constraint::<ShiftCounter>(key).unwrap().1, 1);
+    assert_eq!(w.user_constraint::<ShiftCounter>(key).unwrap().1, 1);
     let ray = Ray2d {
         origin: Vec2::new(4.0, 0.85),
         dir: Vec2::X,
@@ -2073,17 +2063,17 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
     );
     assert!(culled.points.is_empty() && culled.lines == 0);
 
-    // Verify remove_custom_constraint removes the extension and rejects double removal.
-    assert!(w.custom_constraint::<ShiftCounter>(key).is_some());
-    w.remove_custom_constraint(key).unwrap();
-    assert!(w.custom_constraint::<ShiftCounter>(key).is_none());
+    // Verify remove_user_constraint removes the extension and rejects double removal.
+    assert!(w.user_constraint::<ShiftCounter>(key).is_some());
+    w.remove_user_constraint(key).unwrap();
+    assert!(w.user_constraint::<ShiftCounter>(key).is_none());
     assert_eq!(
-        w.remove_custom_constraint(key),
+        w.remove_user_constraint(key),
         Err(PhysicsError::InvalidHandle)
     );
 
     // 3. World2dF64 forwarded mutators, visit_bodies_f64, body_mobility_world,
-    // remove_custom_constraint, and set_origin/shift_origin NOT firing constraint rebasing.
+    // remove_user_constraint, and set_origin/shift_origin NOT firing constraint rebasing.
     #[cfg(feature = "f64-world")]
     {
         let origin = DVec2::new(1.0e6, -5.0e5);
@@ -2105,7 +2095,7 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
             .unwrap();
         wf.attach_shape(b1, circle_desc(0.5)).unwrap();
         wf.attach_shape(b2, circle_desc(0.5)).unwrap();
-        let key = wf.add_custom_constraint(ShiftCounter([b1], 0)).unwrap();
+        let key = wf.register_user_constraint(ShiftCounter([b1], 0)).unwrap();
         wf.ignore_body_pair(b1, b2).unwrap();
         assert!(wf.is_body_pair_ignored(b1, b2));
         wf.remove_ignored_body_pair(b1, b2).unwrap();
@@ -2137,15 +2127,15 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
         let pos_before = wf.body_transform_f64(b1).unwrap().p;
         wf.rebase_local_origin(DVec2::new(128.0, -64.0)).unwrap();
         wf.set_origin(origin).unwrap();
-        assert_eq!(wf.custom_constraint::<ShiftCounter>(key).unwrap().1, 0);
+        assert_eq!(wf.user_constraint::<ShiftCounter>(key).unwrap().1, 0);
         assert_eq!(wf.body_transform_f64(b1).unwrap().p, pos_before);
 
-        wf.step_default(DT).unwrap();
+        wf.step(DT).unwrap();
         assert!(wf.body_transform_f64(b1).unwrap().p.y < pos_before.y);
 
-        wf.remove_custom_constraint(key).unwrap();
+        wf.remove_user_constraint(key).unwrap();
         assert_eq!(
-            wf.remove_custom_constraint(key),
+            wf.remove_user_constraint(key),
             Err(PhysicsError::InvalidHandle)
         );
     }

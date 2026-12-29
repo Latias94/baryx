@@ -412,7 +412,7 @@ fn replay_pushes(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
             let mut digest = CanonicalHasher::new("character.2d.replay");
             player.encode_deterministic(&mut digest);
             hashes.push((
-                world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                world.state_digest(DigestMode::ExactInternal).unwrap(),
                 digest.finalize(),
             ));
         }
@@ -551,7 +551,7 @@ fn participant_character2d_rollback_shift_and_binary_roundtrip() {
     world.encode_binary_state(&mut binary).unwrap();
     let saved_pos = player.position();
     let saved_support = player.ground_position();
-    let saved_digest = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let saved_digest = world.state_digest(DigestMode::ExactInternal).unwrap();
 
     let run = |world: &mut World2d, player: &mut CharacterVirtual2d| {
         let mut hashes = Vec::new();
@@ -577,7 +577,7 @@ fn participant_character2d_rollback_shift_and_binary_roundtrip() {
             let mut digest = CanonicalHasher::new("character.2d.participant");
             player.encode_deterministic(&mut digest);
             hashes.push((
-                world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                world.state_digest(DigestMode::ExactInternal).unwrap(),
                 digest.finalize(),
             ));
         }
@@ -595,7 +595,7 @@ fn participant_character2d_rollback_shift_and_binary_roundtrip() {
     assert_eq!(player.ground_body(), Some(floor_id));
     assert_eq!(player.shape_id(), standing);
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
         saved_digest
     );
     assert_eq!(run(&mut world, &mut player), expected);
@@ -617,7 +617,7 @@ fn participant_character2d_rollback_shift_and_binary_roundtrip() {
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_body(), Some(floor_id));
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
         saved_digest
     );
     assert_eq!(run(&mut world, &mut player), expected);
@@ -633,9 +633,7 @@ fn participant_character2d_rollback_shift_and_binary_roundtrip() {
     assert_eq!(fresh_player.position(), saved_pos);
     assert_eq!(fresh_player.ground_body(), Some(floor_id));
     assert_eq!(
-        fresh_world
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap(),
+        fresh_world.state_digest(DigestMode::ExactInternal).unwrap(),
         saved_digest
     );
     assert_eq!(run(&mut fresh_world, &mut fresh_player), expected);

@@ -906,17 +906,17 @@ fn axiom4_dirty_slot_cross_history_restore_and_error_atomicity() {
         .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
         .unwrap();
     reused2.attach_shape(body_c, box2).unwrap();
-    reused2.step_default(DT).unwrap();
+    reused2.step(DT).unwrap();
 
     let mut fresh2 = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
     fresh2.restore_snapshot(&snap_awake).unwrap();
     reused2.restore_snapshot(&snap_awake).unwrap();
     for step_dt in [DT, DT * 0.5, DT] {
-        fresh2.step_default(step_dt).unwrap();
-        reused2.step_default(step_dt).unwrap();
+        fresh2.step(step_dt).unwrap();
+        reused2.step(step_dt).unwrap();
         assert_eq!(
-            fresh2.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            reused2.canonical_digest(DigestMode::ExactInternal).unwrap()
+            fresh2.state_digest(DigestMode::ExactInternal).unwrap(),
+            reused2.state_digest(DigestMode::ExactInternal).unwrap()
         );
         assert_eq!(
             fresh2.cast_ray(ray2, QueryFilter2d::ALL).map(|h| h.body_id),

@@ -71,8 +71,8 @@ fn empty_state_roundtrips_canonically() {
     let mut b = World2d::new();
     b.decode_binary_state(&bytes).unwrap();
     assert_eq!(
-        a.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        b.canonical_digest(DigestMode::ExactInternal).unwrap()
+        a.state_digest(DigestMode::ExactInternal).unwrap(),
+        b.state_digest(DigestMode::ExactInternal).unwrap()
     );
     let mut reencoded = Vec::new();
     b.encode_binary_state(&mut reencoded).unwrap();
@@ -99,15 +99,15 @@ fn non_empty_state_roundtrips_canonically() {
     )
     .unwrap();
     for _ in 0..5 {
-        a.step_default(1.0 / 60.0).unwrap();
+        a.step(1.0 / 60.0).unwrap();
     }
     let mut bytes = Vec::new();
     a.encode_binary_state(&mut bytes).unwrap();
     let mut b = World2d::new();
     b.decode_binary_state(&bytes).unwrap();
     assert_eq!(
-        a.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        b.canonical_digest(DigestMode::ExactInternal).unwrap()
+        a.state_digest(DigestMode::ExactInternal).unwrap(),
+        b.state_digest(DigestMode::ExactInternal).unwrap()
     );
     let mut reencoded = Vec::new();
     b.encode_binary_state(&mut reencoded).unwrap();
@@ -117,8 +117,8 @@ fn non_empty_state_roundtrips_canonically() {
         a.step_with_scheduler(1.0 / 60.0, &scheduler).unwrap();
         b.step_with_scheduler(1.0 / 60.0, &scheduler).unwrap();
         assert_eq!(
-            a.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            b.canonical_digest(DigestMode::ExactInternal).unwrap()
+            a.state_digest(DigestMode::ExactInternal).unwrap(),
+            b.state_digest(DigestMode::ExactInternal).unwrap()
         );
     }
 }
@@ -126,7 +126,7 @@ fn non_empty_state_roundtrips_canonically() {
 #[test]
 fn malformed_frames_are_rejected_without_mutation() {
     let mut world = World2d::new();
-    let before = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = world.state_digest(DigestMode::ExactInternal).unwrap();
     let mut bytes = Vec::new();
     world.encode_binary_state(&mut bytes).unwrap();
     bytes[25] ^= 1;
@@ -136,7 +136,7 @@ fn malformed_frames_are_rejected_without_mutation() {
     );
     assert_eq!(
         before,
-        world.canonical_digest(DigestMode::ExactInternal).unwrap()
+        world.state_digest(DigestMode::ExactInternal).unwrap()
     );
     assert_eq!(
         world.decode_binary_state_with_limits(
@@ -186,8 +186,8 @@ fn f64_origin_is_part_of_the_authenticated_state() {
     let mut b = World2dF64::new();
     b.decode_binary_state(&bytes).unwrap();
     assert_eq!(
-        a.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        b.canonical_digest(DigestMode::ExactInternal).unwrap()
+        a.state_digest(DigestMode::ExactInternal).unwrap(),
+        b.state_digest(DigestMode::ExactInternal).unwrap()
     );
 }
 
@@ -391,8 +391,8 @@ macro_rules! bytes {
 macro_rules! compare {
     ($a:ident,$b:ident,$ray:expr,$tick:expr) => {{
         assert_eq!(
-            $a.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            $b.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            $a.state_digest(DigestMode::ExactInternal).unwrap(),
+            $b.state_digest(DigestMode::ExactInternal).unwrap(),
             "tick {}",
             $tick
         );
@@ -541,12 +541,9 @@ fn corrupt(bytes: &[u8], kind: WorldKind, tag: &[u8; 4], edit: impl FnOnce(&mut 
 macro_rules! reject {
     ($w:ident,$result:expr,$err:expr) => {{
         let before = bytes!($w);
-        let digest = $w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let digest = $w.state_digest(DigestMode::ExactInternal).unwrap();
         assert_eq!($result, Err($err));
-        assert_eq!(
-            $w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            digest
-        );
+        assert_eq!($w.state_digest(DigestMode::ExactInternal).unwrap(), digest);
         assert_eq!(bytes!($w), before);
     }};
 }
@@ -606,15 +603,12 @@ fn nonempty_failures_are_atomic() {
         ),
     ] {
         let before = bytes!(w);
-        let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
         assert!(
             matches!(w.decode_binary_state_with_limits(&bytes, limits), Err(PhysicsError::BinaryLimitExceeded { kind: k, limit: l, requested }) if k == kind && l == limit && requested > l),
             "{kind:?}"
         );
-        assert_eq!(
-            digest,
-            w.canonical_digest(DigestMode::ExactInternal).unwrap()
-        );
+        assert_eq!(digest, w.state_digest(DigestMode::ExactInternal).unwrap());
         assert_eq!(bytes!(w), before);
     }
     macro_rules! check {
@@ -706,7 +700,7 @@ fn pending_exits_keep_the_retired_generation() {
     sensor.is_sensor = true;
     a.attach_shape(floor, sensor).unwrap();
     let old = a.attach_shape(visitor, ball()).unwrap();
-    a.step_default(DT).unwrap();
+    a.step(DT).unwrap();
     assert_eq!(a.events().contacts.len(), 1);
     assert_eq!(a.events().sensors.len(), 1);
     // No joints. Skip the joint and contact counts, retired bit and pair key.
@@ -723,8 +717,8 @@ fn pending_exits_keep_the_retired_generation() {
     b.decode_binary_state(&bytes!(a)).unwrap();
     assert_eq!(bytes!(a), bytes!(b));
     for expected in [1, 0] {
-        a.step_default(DT).unwrap();
-        b.step_default(DT).unwrap();
+        a.step(DT).unwrap();
+        b.step(DT).unwrap();
         assert_eq!(bytes!(a), bytes!(b));
         assert_eq!(b.events().contacts.len(), expected);
         assert_eq!(b.events().sensors.len(), expected);
@@ -777,7 +771,7 @@ fn quarantine_disabled_and_unsorted_active_edits_roundtrip() {
     ))
     .unwrap();
     a.apply_force(id, Vec2::X * f32::MAX).unwrap();
-    a.step_default(16.).unwrap();
+    a.step(16.).unwrap();
     assert_eq!(a.events().quarantined[0].body_id, id);
     let early = a.create_body(BodyDesc2d::dynamic_at(Vec2::X * 3.)).unwrap();
     a.create_body(BodyDesc2d::dynamic_at(Vec2::X * 4.)).unwrap();
@@ -790,8 +784,8 @@ fn quarantine_disabled_and_unsorted_active_edits_roundtrip() {
     let mut b = World2d::new();
     b.decode_binary_state(&bytes!(a)).unwrap();
     assert_eq!(bytes!(a), bytes!(b));
-    a.step_default(DT).unwrap();
-    b.step_default(DT).unwrap();
+    a.step(DT).unwrap();
+    b.step(DT).unwrap();
     assert_eq!(bytes!(a), bytes!(b));
 }
 
@@ -873,14 +867,14 @@ fn registered_constraint_restores_rows_and_inactive_state() {
     let make = || {
         let mut w = World2d::new();
         let id = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
-        let key = w.add_custom_constraint(Block([id], 0)).unwrap();
+        let key = w.register_user_constraint(Block([id], 0)).unwrap();
         (w, key)
     };
     let (mut a, key) = make();
     let (mut b, foreign) = make();
-    assert!(a.custom_constraint::<Block>(foreign).is_none());
+    assert!(a.user_constraint::<Block>(foreign).is_none());
     for _ in 0..10 {
-        a.step_default(DT).unwrap();
+        a.step(DT).unwrap();
     }
     let live = encoded!(a);
     assert_eq!(
@@ -889,14 +883,14 @@ fn registered_constraint_restores_rows_and_inactive_state() {
     );
     b.decode_binary_state_with_registry(&live, &reg).unwrap();
     assert_eq!(live, encoded!(b));
-    a.step_default(DT).unwrap();
-    b.step_default(DT).unwrap();
+    a.step(DT).unwrap();
+    b.step(DT).unwrap();
     assert_eq!(encoded!(a), encoded!(b));
-    a.remove_custom_constraint(key).unwrap();
+    a.remove_user_constraint(key).unwrap();
     let (mut c, _) = make();
     c.decode_binary_state_with_registry(&encoded!(a), &reg)
         .unwrap();
-    assert_eq!(c.custom_constraint_count(), 0);
+    assert_eq!(c.user_constraint_count(), 0);
     assert_eq!(encoded!(a), encoded!(c));
     c.decode_binary_state_with_registry(&live, &reg).unwrap();
     assert_eq!(live, encoded!(c));
@@ -909,7 +903,7 @@ fn worker_counts_preserve_bytes_after_restore() {
     let (mut a, _) = scene(SimdMode::Scalar4);
     let saved = bytes!(a);
     for _ in 0..4 {
-        a.step_default(DT).unwrap();
+        a.step(DT).unwrap();
     }
     let expected = bytes!(a);
     for workers in 1..=16 {
@@ -929,7 +923,7 @@ fn reject_obsolete_two_section_frames_transactionally() {
     let plain = World2d::new();
     let mut meta = Vec::new();
     let mut w = BinaryWriter::new(&mut meta);
-    w.bytes(&plain.canonical_digest(DigestMode::ExactInternal).unwrap())
+    w.bytes(&plain.state_digest(DigestMode::ExactInternal).unwrap())
         .unwrap();
     w.u64(0).unwrap();
     w.finite_f32(plain.gravity().x).unwrap();
@@ -1001,8 +995,8 @@ fn min_thickness_scaled_shapes_and_negative_zero_round_trip() {
     let mut b = World2d::new();
     b.decode_binary_state(&saved_neg_zero).unwrap();
     assert_eq!(
-        a.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        b.canonical_digest(DigestMode::ExactInternal).unwrap()
+        a.state_digest(DigestMode::ExactInternal).unwrap(),
+        b.state_digest(DigestMode::ExactInternal).unwrap()
     );
     assert_eq!(saved_neg_zero, bytes!(b));
 

@@ -283,7 +283,7 @@ fn checked_poses_and_sleep() {
     }
     world.apply_force_at_point(body, Vec2::Y, Vec2::X).unwrap();
     world.clear_body_forces(body).unwrap();
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
     assert!(world.moved_bodies()[0].woke_up);
     assert_eq!(world.body_velocity(body), Some((Vec2::ZERO, 0.)));
     let frozen = bytes(&world);
@@ -291,7 +291,7 @@ fn checked_poses_and_sleep() {
     restored.decode_binary_state(&frozen).unwrap();
     assert_eq!(bytes(&restored), frozen);
     assert!(restored.moved_bodies()[0].woke_up);
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
     assert!(!world.moved_bodies()[0].woke_up);
 }
 #[derive(Clone)]
@@ -349,10 +349,10 @@ fn wake_sources() {
             }),
         )
         .unwrap();
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
     assert_eq!(world.is_body_awake(body), Some(true));
     world.set_joint_spring_limits(joint, Some(0.)).unwrap();
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
     assert_eq!(world.is_body_awake(body), Some(false));
     world
         .sync_body_transform(anchor, pose(Vec2::Y), false)
@@ -363,14 +363,14 @@ fn wake_sources() {
     assert_eq!(world.is_body_awake(body), Some(true));
     let support = world.create_body(BodyDesc2d::default()).unwrap();
     let custom = world
-        .add_custom_constraint(Support {
+        .register_user_constraint(Support {
             owners: [body],
             support,
         })
         .unwrap();
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
     world.set_body_sleeping(support, true).unwrap();
-    world.remove_custom_constraint(custom).unwrap();
+    world.remove_user_constraint(custom).unwrap();
     assert_eq!(world.is_body_awake(support), Some(true));
 }
 fn warm_digest(parked_dt: f32, joint: bool) -> [u8; 32] {
@@ -394,17 +394,17 @@ fn warm_digest(parked_dt: f32, joint: bool) -> [u8; 32] {
             .unwrap();
     }
     for _ in 0..3 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
     }
     world.set_body_sleeping(body, true).unwrap();
-    world.step_default(parked_dt).unwrap();
+    world.step(parked_dt).unwrap();
     assert_eq!(world.is_body_awake(body), Some(false));
     if !joint {
         assert_eq!(world.manifold_count(ball, ground), 1);
         assert!(world.contact_impulse(ground, ball, 0).unwrap().load > 0.);
     }
     world.wake_body(body).unwrap();
-    world.step_default(DT * 0.75).unwrap();
+    world.step(DT * 0.75).unwrap();
     world
         .last_determinism_log()
         .entries()
@@ -535,7 +535,7 @@ fn checkpoints_and_blast() {
     let mut world = empty();
     let body = world.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
     let shape = world.attach_shape(body, disk()).unwrap();
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
     let original = bytes(&world);
     let epoch = world.query_view().unwrap().epoch;
     let mut backup = World2dCoreCheckpoint::default();
@@ -556,7 +556,7 @@ fn checkpoints_and_blast() {
             let sample = scratch.damage_samples()[0];
             assert_eq!((sample.body, sample.shape), (body, shape));
             assert!(sample.impulse.x > 0.);
-            trial.step_default(DT)?;
+            trial.step(DT)?;
             Err(PhysicsError::InvalidParameter)
         });
         assert_eq!(result, Err(PhysicsError::InvalidParameter));

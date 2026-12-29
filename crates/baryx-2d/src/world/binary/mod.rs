@@ -550,7 +550,7 @@ impl World2d {
             None,
             #[cfg(feature = "f64-world")]
             None,
-            self.canonical_digest(DigestMode::ExactInternal)?,
+            self.state_digest(DigestMode::ExactInternal)?,
             registry,
         )
     }
@@ -604,7 +604,7 @@ impl World2d {
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
         let staged = decode_into(self, bytes, limits, WorldKind::World2d, registry)?;
-        if staged.world.canonical_digest(DigestMode::ExactInternal)? != staged.digest {
+        if staged.world.state_digest(DigestMode::ExactInternal)? != staged.digest {
             return Err(PhysicsError::BinaryMalformed);
         }
         *self = staged.world;
@@ -630,7 +630,7 @@ impl World2dF64 {
             out,
             Some(self.origin),
             Some(self),
-            self.canonical_digest(DigestMode::ExactInternal)?,
+            self.state_digest(DigestMode::ExactInternal)?,
             registry,
         )
     }
@@ -704,7 +704,7 @@ impl World2dF64 {
             }
         }
         staged.refresh_all_proxies();
-        if staged.canonical_digest(DigestMode::ExactInternal)? != decoded.digest {
+        if staged.state_digest(DigestMode::ExactInternal)? != decoded.digest {
             return Err(PhysicsError::BinaryMalformed);
         }
         *self = staged;
@@ -752,12 +752,9 @@ mod flat_v1_tests {
             .unwrap();
         let awake = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
         let fixed = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
-        let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
         w.unstepped_start_asleep.clear();
-        assert_ne!(
-            digest,
-            w.canonical_digest(DigestMode::ExactInternal).unwrap()
-        );
+        assert_ne!(digest, w.state_digest(DigestMode::ExactInternal).unwrap());
         for list in [
             alloc::vec![sleeping.index, sleeping.index],
             alloc::vec![awake.index],
@@ -885,7 +882,7 @@ mod flat_v1_tests {
                 Some(JointSpring2d::new(5.0, 0.7, 0.25).with_max_effort(12.0)),
             )
             .unwrap();
-        w_custom.step_default(1.0 / 60.0).unwrap();
+        w_custom.step(1.0 / 60.0).unwrap();
         let mut bytes_spring = Vec::new();
         w_custom.encode_binary_state(&mut bytes_spring).unwrap();
         assert!(extract_section(&bytes_spring, CUSTOM).is_none());
@@ -894,12 +891,8 @@ mod flat_v1_tests {
         let mut restored = World2d::new();
         restored.decode_binary_state(&bytes_spring).unwrap();
         assert_eq!(
-            w_custom
-                .canonical_digest(DigestMode::ExactInternal)
-                .unwrap(),
-            restored
-                .canonical_digest(DigestMode::ExactInternal)
-                .unwrap()
+            w_custom.state_digest(DigestMode::ExactInternal).unwrap(),
+            restored.state_digest(DigestMode::ExactInternal).unwrap()
         );
         assert_eq!(
             restored.shape_combine_rules(s1),

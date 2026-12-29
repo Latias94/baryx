@@ -69,7 +69,7 @@ fn rapier_1070_rolling_circle_and_capsule_zero_sink_2d() {
     let mut min_circle_y = f32::MAX;
     let mut min_cap_y = f32::MAX;
     for _ in 0..120 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         min_circle_y = min_f32(min_circle_y, world.body_transform(circle_body).unwrap().p.y);
         min_cap_y = min_f32(min_cap_y, world.body_transform(cap_body).unwrap().p.y);
     }
@@ -131,7 +131,7 @@ fn rapier_joint_contact_solve_order_heavy_on_light_spring_2d() {
     }
 
     for step in 0..180 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         for (idx, &(ball, heavy)) in pairs.iter().enumerate() {
             let by = world.body_transform(ball).unwrap().p.y;
             let hy = world.body_transform(heavy).unwrap().p.y;
@@ -181,7 +181,7 @@ fn box2d_1009_rapier_967_empty_and_sensor_only_dynamic_gravity_2d() {
         .unwrap();
 
     for _ in 0..90 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
     }
 
     let pos_a = world.body_transform(body).unwrap().p;
@@ -234,16 +234,16 @@ fn rapier_813_sensor_detach_and_replace_preserves_custom_mass_2d() {
     sensor_sd.is_sensor = true;
     sensor_sd.density = 0.0;
     let sid = world.attach_shape(subject, sensor_sd.clone()).unwrap();
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
 
     let mut sensor_sd2 = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.5).unwrap()));
     sensor_sd2.is_sensor = true;
     sensor_sd2.density = 0.0;
     world.replace_shape(sid, sensor_sd2).unwrap();
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
 
     world.detach_shape(sid).unwrap();
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
 
     // Apply identical off-center impulse at body origin (moment arm = (0, +0.3) from custom CoM).
     world
@@ -253,7 +253,7 @@ fn rapier_813_sensor_detach_and_replace_preserves_custom_mass_2d() {
         .apply_impulse_at_point(subject, Vec2::new(20.0, 0.0), Vec2::new(5.0, 0.0))
         .unwrap();
     for _ in 0..10 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
     }
 
     let (vc, wc) = world.body_velocity(control).unwrap();
@@ -289,7 +289,7 @@ fn rapier_448_box2d_828_teleport_and_immediate_sleep_retires_contacts_2d() {
     let mut active_contacts = BTreeSet::new();
     let mut active_sensors = BTreeSet::new();
     for _ in 0..5 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         for e in &world.events().contacts {
             match e.kind {
                 ContactEventKind::Begin => {
@@ -329,7 +329,7 @@ fn rapier_448_box2d_828_teleport_and_immediate_sleep_retires_contacts_2d() {
     world.set_body_sleeping(box_id, true).unwrap();
 
     for _ in 0..10 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         for e in &world.events().contacts {
             match e.kind {
                 ContactEventKind::Begin => {
@@ -473,7 +473,7 @@ fn box2d_868_aligned_box_two_point_landing_stability_2d() {
         world.attach_shape(dyn_b, sd).unwrap();
 
         for _ in 0..60 {
-            world.step_default(DT).unwrap();
+            world.step(DT).unwrap();
         }
         let tf = world.body_transform(dyn_b).unwrap();
         let (_, ang_vel) = world.body_velocity(dyn_b).unwrap();
@@ -726,7 +726,7 @@ fn cpr_p1_4_zero_length_slack_distance_joint_symmetry_2d() {
 
         // Step while strictly inside the [0, 2.0] slack interior (distance = 6 * 0.1 = 0.6 m).
         for _ in 0..6 {
-            world.step_default(DT).unwrap();
+            world.step(DT).unwrap();
         }
         let (v, _) = world.body_velocity(mover).unwrap();
         let along = v.dot(dir);
@@ -783,7 +783,7 @@ fn box2d_rapier_669_643_ghost_free_chain_floor_and_corner_2d() {
 
         let ticks = if seg_len < 1.0 { 2 } else { 60 };
         for _ in 0..ticks {
-            world.step_default(DT).unwrap();
+            world.step(DT).unwrap();
             let p = world.body_transform(box_id).unwrap().p;
             let (v, _) = world.body_velocity(box_id).unwrap();
             assert!(
@@ -838,7 +838,7 @@ fn box2d_rapier_669_643_ghost_free_chain_floor_and_corner_2d() {
 
     for _ in 0..150 {
         world.apply_force(walker, Vec2::new(10.0, 0.0)).unwrap();
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         let (v, _) = world.body_velocity(walker).unwrap();
         assert!(
             v.x >= -1e-3,
@@ -901,7 +901,7 @@ fn box2d_828_sensor_begin_end_lifecycle_teardown_2d() {
         };
 
         for _ in 0..2 {
-            world.step_default(DT).unwrap();
+            world.step(DT).unwrap();
             drain(&world, &mut contacts, &mut sensors);
         }
         assert!(!contacts.is_empty() && !sensors.is_empty(), "mode={mode}");
@@ -928,7 +928,7 @@ fn box2d_828_sensor_begin_end_lifecycle_teardown_2d() {
         }
 
         for _ in 0..3 {
-            world.step_default(DT).unwrap();
+            world.step(DT).unwrap();
             drain(&world, &mut contacts, &mut sensors);
         }
         assert!(
@@ -977,7 +977,7 @@ fn jolt_1564_kinematic_crusher_isolation_2d() {
         world
             .set_kinematic_target(anvil, Vec2::new(0.0, target_y), Rot2::IDENTITY)
             .unwrap();
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         for &b in &stack {
             let tf = world.body_transform(b).unwrap();
             let (v, w) = world.body_velocity(b).unwrap();
@@ -1145,7 +1145,7 @@ fn rapier_1097_moving_disabled_body_and_dt_bounds_2d() {
         .unwrap();
     world.set_body_enabled(disabled, false).unwrap();
 
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
     world.sync_queries().unwrap();
     for tick in 0..30 {
         world
@@ -1157,7 +1157,7 @@ fn rapier_1097_moving_disabled_body_and_dt_bounds_2d() {
                 },
             )
             .unwrap();
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
     }
     world.sync_queries().unwrap();
     // Disabled body remains invisible to spatial queries at its moved location.
@@ -1172,7 +1172,7 @@ fn rapier_1097_moving_disabled_body_and_dt_bounds_2d() {
     // CD-06: Consistent finite dt bounds [1e-8, 1e3] rejecting 0.0, negative, 1e-20, 1e6, NaN.
     let step_before = world.step_index();
     for bad_dt in [0.0_f32, -DT, 1e-20, 1e6, f32::NAN, f32::INFINITY] {
-        let res = world.step_default(bad_dt);
+        let res = world.step(bad_dt);
         assert!(
             matches!(
                 res,
@@ -1183,7 +1183,7 @@ fn rapier_1097_moving_disabled_body_and_dt_bounds_2d() {
     }
     assert_eq!(world.step_index(), step_before);
     // Boundary legal small dt=1e-6 succeeds with finite state.
-    world.step_default(1e-6).unwrap();
+    world.step(1e-6).unwrap();
     let _ = sqrt_f32(1.0);
 }
 
@@ -1209,7 +1209,7 @@ fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_2d() {
     let mut begin_count = 0usize;
     let mut end_count = 0usize;
     for _ in 0..90 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         for e in &world.events().contacts {
             match e.kind {
                 ContactEventKind::Begin => begin_count += 1,
@@ -1237,7 +1237,7 @@ fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_2d() {
         world
             .set_shape_material(crate_shape, 0.7 + 0.05 * ((tick % 3) as f32), 0.0, 0.0, 0.0)
             .unwrap();
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         for e in &world.events().contacts {
             assert!(
                 !matches!(e.kind, ContactEventKind::Begin | ContactEventKind::End),
@@ -1297,7 +1297,7 @@ fn box2d_1046_rapier_866_set_joint_collide_connected_runtime_toggle_2d() {
     let joint = world.create_joint(jd).unwrap();
 
     for _ in 0..10 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         assert!(
             world.events().contacts.is_empty(),
             "collide_connected=false must suppress contacts"
@@ -1315,7 +1315,7 @@ fn box2d_1046_rapier_866_set_joint_collide_connected_runtime_toggle_2d() {
     assert!(world.joint_desc(joint).unwrap().collide_connected);
     let mut saw_begin = false;
     for _ in 0..20 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         if world
             .events()
             .contacts
@@ -1343,10 +1343,8 @@ fn box2d_1046_rapier_866_set_joint_collide_connected_runtime_toggle_2d() {
     let mut roundtrip = World2d::new();
     roundtrip.decode_binary_state(&bytes_true).unwrap();
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        roundtrip
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap()
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        roundtrip.state_digest(DigestMode::ExactInternal).unwrap()
     );
 
     // Push them back into overlap, step once to guarantee live contact, then suppress again.
@@ -1368,12 +1366,12 @@ fn box2d_1046_rapier_866_set_joint_collide_connected_runtime_toggle_2d() {
             },
         )
         .unwrap();
-    world.step_default(DT).unwrap();
+    world.step(DT).unwrap();
     world.set_joint_collide_connected(joint, false).unwrap();
     assert!(!world.joint_desc(joint).unwrap().collide_connected);
     let mut saw_end = false;
     for _ in 0..5 {
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         if world
             .events()
             .contacts
@@ -1392,9 +1390,7 @@ fn box2d_1046_rapier_866_set_joint_collide_connected_runtime_toggle_2d() {
     let mut roundtrip2 = World2d::new();
     roundtrip2.decode_binary_state(&bytes_false).unwrap();
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        roundtrip2
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap()
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        roundtrip2.state_digest(DigestMode::ExactInternal).unwrap()
     );
 }

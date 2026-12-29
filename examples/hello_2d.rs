@@ -39,7 +39,7 @@ fn main() -> Result<(), PhysicsError> {
 
     let mut contacts = 0;
     for tick in 1..=120 {
-        world.step_default(1.0 / 60.0)?;
+        world.step(1.0 / 60.0)?;
         // Read events before the next step replaces them.
         contacts += world.events().contacts.len();
         if tick % 30 == 0 {

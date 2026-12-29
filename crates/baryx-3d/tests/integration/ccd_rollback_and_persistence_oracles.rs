@@ -880,11 +880,11 @@ fn c5_p2_2_combiner_capacity() {
     w.capture_snapshot(&mut snap);
     let f: MaterialCombiner3d = |_, _, _, _| 0.3;
     assert_eq!(
-        w.try_set_friction_combiner(Some(f)),
+        w.set_friction_combiner(Some(f)),
         Err(PhysicsError::CapacityExceeded)
     );
     assert_eq!(
-        w.try_set_restitution_combiner(Some(f)),
+        w.set_restitution_combiner(Some(f)),
         Err(PhysicsError::CapacityExceeded)
     );
     assert!(w.friction_combiner().is_none() && w.restitution_combiner().is_none());

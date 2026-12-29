@@ -173,7 +173,7 @@ mod d2 {
                     c.capture_state(&mut checkpoint);
                 }
             }
-            let d1 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+            let d1 = w.state_digest(DigestMode::ExactInternal).unwrap();
             w.restore_snapshot(&snap).unwrap();
             c.restore_state(&checkpoint).unwrap();
             assert!(c.enhanced_internal_edge_removal());
@@ -193,7 +193,7 @@ mod d2 {
                     .unwrap();
                 w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             }
-            let d2 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+            let d2 = w.state_digest(DigestMode::ExactInternal).unwrap();
             assert_eq!(d1, d2, "2D rollback diverged");
             let mut h = CanonicalHasher::new("baryx.character.2d.matrix");
             for word in d1.as_chunks::<4>().0 {

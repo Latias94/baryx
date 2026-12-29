@@ -809,8 +809,8 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
             w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         }
         assert_eq!(
-            fork.canonical_digest(DigestMode2d::ExactInternal).unwrap(),
-            world.canonical_digest(DigestMode2d::ExactInternal).unwrap(),
+            fork.state_digest(DigestMode2d::ExactInternal).unwrap(),
+            world.state_digest(DigestMode2d::ExactInternal).unwrap(),
             "2D BARYXWLD fork diverged at tick {tick}"
         );
         assert_eq!(fork_player.position(), player.position());
@@ -984,10 +984,8 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
                 w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
             }
             assert_eq!(
-                fork64
-                    .canonical_digest(DigestMode2d::ExactInternal)
-                    .unwrap(),
-                w64.canonical_digest(DigestMode2d::ExactInternal).unwrap(),
+                fork64.state_digest(DigestMode2d::ExactInternal).unwrap(),
+                w64.state_digest(DigestMode2d::ExactInternal).unwrap(),
                 "World2dF64 BARYXWLD fork diverged at tick {tick}"
             );
             assert_eq!(fork_p64.position(), p64.position());

@@ -479,6 +479,17 @@ impl<P: WorldPos3> World3dCore<P> {
         self.begin_step_with_options(dt, &InlineScheduler, &AllowAllContactFilter, None)
     }
 
+    /// Starts a pull-model fixed tick (`dt` in `s`, `1e-8..=1e3`) with an explicit host scheduler
+    /// and ordered per-manifold physics hooks.
+    pub fn begin_step_with_hooks<'a>(
+        &'a mut self,
+        dt: f32,
+        scheduler: &'a dyn TaskScheduler,
+        hooks: &'a dyn PhysicsHooks3d,
+    ) -> Res<WorldStep3d<'a, P>> {
+        self.begin_step_with_options(dt, scheduler, &AllowAllContactFilter, Some(hooks))
+    }
+
     /// Starts a pull-model fixed tick (`dt` in `s`, `1e-8..=1e3`) with an explicit host scheduler,
     /// parallel pair filter, and optional ordered physics hooks.
     ///

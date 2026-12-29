@@ -50,7 +50,7 @@ fn buoyancy_light_cork_dt_convergence() {
                     );
                     wet = true;
                 }
-                w.step_default(dt).unwrap();
+                w.step(dt).unwrap();
                 if i > hz / 5 {
                     apex =
                         baryx_2d::foundation::math::max_f32(apex, w.body_transform(b).unwrap().p.y);
@@ -97,7 +97,7 @@ fn mutable_compound_heavy_detach_zero_hop_and_se3_ramp_and_empty_arrest() {
         steel.local_transform.p = Vec2::Y * 0.8;
         let heavy = w.add_compound_child(h, steel).unwrap();
         for _ in 0..120 {
-            w.step_default(1. / 60.).unwrap();
+            w.step(1. / 60.).unwrap();
         }
         let rest = w.body_transform(b).unwrap().p;
         assert!(((rest - origin).dot(n) - 0.4).abs() < 0.01);
@@ -120,7 +120,7 @@ fn mutable_compound_heavy_detach_zero_hop_and_se3_ramp_and_empty_arrest() {
         w.remove_compound_child(h, heavy).unwrap();
         assert_eq!(load(&w), 0.);
         for i in 0..60 {
-            w.step_default(1. / 60.).unwrap();
+            w.step(1. / 60.).unwrap();
             let hop = (w.body_transform(b).unwrap().p - rest).dot(n);
             let speed = w.body_velocity(b).unwrap().0.dot(n);
             assert!(
@@ -142,7 +142,7 @@ fn mutable_compound_heavy_detach_zero_hop_and_se3_ramp_and_empty_arrest() {
     w.remove_compound_child(h, child).unwrap();
     for _ in 0..4 {
         assert_eq!(w.body_velocity(b), Some((Vec2::ZERO, 0.)));
-        w.step_default(1. / 60.).unwrap();
+        w.step(1. / 60.).unwrap();
     }
     assert_eq!(w.body_transform(b).unwrap().p, Vec2::ZERO);
 }
@@ -162,12 +162,12 @@ fn suspended_cable_heavy_detach() {
     w.create_joint(JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 3.))
         .unwrap();
     for _ in 0..120 {
-        w.step_default(1. / 60.).unwrap();
+        w.step(1. / 60.).unwrap();
     }
     let rest = w.body_transform(b).unwrap().p.y;
     w.remove_compound_child(h, steel).unwrap();
     for _ in 0..60 {
-        w.step_default(1. / 60.).unwrap();
+        w.step(1. / 60.).unwrap();
         assert!((w.body_transform(b).unwrap().p.y - rest).abs() < 0.002);
         assert!(w.body_velocity(b).unwrap().0.y.abs() < 0.02);
     }
@@ -207,7 +207,7 @@ fn wheel_joint_2d_dt_and_se2_invariance() {
         let mut times = Vec::new();
         let mut y = 0.;
         for i in 0..4 * hz {
-            w.step_default(dt).unwrap();
+            w.step(dt).unwrap();
             let pos = q.inv_rotate(w.body_transform(b).unwrap().p - p);
             assert!(pos.x.abs() < 1e-4);
             y = pos.y;
@@ -271,7 +271,7 @@ fn breakable_joint_2d_extra_iters_no_false_overshoot_break() {
         a = b;
     }
     for _ in 0..120 {
-        w.step_default(1. / 60.).unwrap();
+        w.step(1. / 60.).unwrap();
     }
     w.set_gravity(-Vec2::Y * 9.81).unwrap();
     let load = 4. * 15. * 9.81;
@@ -281,17 +281,17 @@ fn breakable_joint_2d_extra_iters_no_false_overshoot_break() {
     w.capture_snapshot(&mut snap);
     let replay = |w: &mut World2d| {
         for _ in 0..60 {
-            w.step_default(1. / 60.).unwrap();
+            w.step(1. / 60.).unwrap();
             assert!(w.broken_joints().is_empty(), "{:?}", w.broken_joints());
         }
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap()
     };
     let digest = replay(&mut w);
     w.restore_snapshot(&snap).unwrap();
     assert_eq!(digest, replay(&mut w));
     w.set_joint_break_limits(links[0], Some(0.99 * load), None)
         .unwrap();
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     assert_eq!(w.broken_joints().len(), 1);
     assert!((w.broken_joints()[0].force - load).abs() < 1.);
 }
@@ -344,7 +344,7 @@ fn breakage_wake_updates_sleep_profile_and_queries() {
             assert!((0..8).any(|_| !step.continue_step_batched(128).unwrap()));
             step.finish_step().unwrap();
         } else {
-            w.step_default(1. / 60.).unwrap();
+            w.step(1. / 60.).unwrap();
         }
         assert_eq!(w.broken_joints().len(), 1);
         assert_eq!(w.is_body_awake(b), Some(true));

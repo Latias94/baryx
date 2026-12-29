@@ -8,7 +8,7 @@ use baryx_2d::foundation::id::BodyId;
 const DT: f32 = 1.0 / 60.0;
 
 fn exact(world: &World2d) -> [u8; 32] {
-    world.canonical_digest(DigestMode::ExactInternal).unwrap()
+    world.state_digest(DigestMode::ExactInternal).unwrap()
 }
 
 fn circle(radius: f32) -> ShapeDesc2d {
@@ -169,8 +169,8 @@ fn exact_internal_distinguishes_descriptors_and_free_generations() {
     let base = build(body, shape.clone(), 1.0);
     let check = |other: &World2d| {
         assert_eq!(
-            base.canonical_digest(DigestMode::Semantic),
-            other.canonical_digest(DigestMode::Semantic)
+            base.state_digest(DigestMode::Semantic),
+            other.state_digest(DigestMode::Semantic)
         );
         assert_ne!(exact(&base), exact(other));
     };
@@ -273,13 +273,13 @@ fn hybrid_digest_preserves_world_precision_and_pending_exits() {
     );
     for mode in [DigestMode::Semantic, DigestMode::ExactInternal] {
         assert_ne!(
-            w.canonical_digest(mode).unwrap(),
-            other.canonical_digest(mode).unwrap()
+            w.state_digest(mode).unwrap(),
+            other.state_digest(mode).unwrap()
         );
     }
-    let semantic = w.canonical_digest(DigestMode::Semantic).unwrap();
+    let semantic = w.state_digest(DigestMode::Semantic).unwrap();
     w.set_origin(p).unwrap();
-    assert_eq!(semantic, w.canonical_digest(DigestMode::Semantic).unwrap());
+    assert_eq!(semantic, w.state_digest(DigestMode::Semantic).unwrap());
     w.attach_shape(visitor, circle(0.5)).unwrap();
     let sensor = w
         .create_body_f64(p, BodyDesc2d::static_at(Vec2::ZERO))
@@ -296,9 +296,9 @@ fn hybrid_digest_preserves_world_precision_and_pending_exits() {
     w.destroy_body(sensor).unwrap();
     let mut saved = World2dF64Snapshot::default();
     w.capture_snapshot(&mut saved);
-    let hash = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let hash = w.state_digest(DigestMode::ExactInternal).unwrap();
     for _ in 0..2 {
-        assert_eq!(hash, w.canonical_digest(DigestMode::ExactInternal).unwrap());
+        assert_eq!(hash, w.state_digest(DigestMode::ExactInternal).unwrap());
         w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         assert_eq!(w.events().sensors.len(), 1);
         assert!(!w.events().sensors[0].entered);

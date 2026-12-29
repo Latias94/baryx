@@ -1136,14 +1136,14 @@ fn validate_custom_rows(rows: &[ConstraintRow]) -> Result<(), PhysicsError> {
 }
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    /// Number of active world-owned constraint blocks.
-    pub fn custom_constraint_count(&self) -> usize {
+    /// Number of active world-owned user constraint blocks.
+    pub fn user_constraint_count(&self) -> usize {
         self.custom.blocks.len()
     }
 
     /// Registers a registry-serializable K-body [`UserConstraint2d`] block.
     /// At least one declared body must be dynamic.
-    pub fn add_custom_constraint<T: UserConstraint2d + Clone + 'static>(
+    pub fn register_user_constraint<T: UserConstraint2d + Clone + 'static>(
         &mut self,
         object: T,
     ) -> Result<UserConstraintId, PhysicsError> {
@@ -1209,7 +1209,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 
     /// Removes a previously registered [`UserConstraint2d`] block and invokes `on_removed`.
-    pub fn remove_custom_constraint(&mut self, id: UserConstraintId) -> Result<(), PhysicsError> {
+    pub fn remove_user_constraint(&mut self, id: UserConstraintId) -> Result<(), PhysicsError> {
         let pos = self
             .custom
             .blocks
@@ -1234,7 +1234,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .map(|i| blocks[i].id)
     }
     /// Borrows a live registered [`UserConstraint2d`] by ID and concrete type.
-    pub fn custom_constraint<T: UserConstraint2d + 'static>(
+    pub fn user_constraint<T: UserConstraint2d + 'static>(
         &self,
         id: UserConstraintId,
     ) -> Option<&T> {
@@ -1248,7 +1248,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 
     /// Mutably borrows a live registered [`UserConstraint2d`] by ID and concrete type.
-    pub fn custom_constraint_mut<T: UserConstraint2d + 'static>(
+    pub fn user_constraint_mut<T: UserConstraint2d + 'static>(
         &mut self,
         id: UserConstraintId,
     ) -> Option<&mut T> {

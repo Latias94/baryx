@@ -1053,7 +1053,7 @@ fn coefficient_combine_rules_custom_combiners_and_pull_step_parity() {
         ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
     )
     .unwrap();
-    w_cb.set_restitution_combiner(Some(always_bouncy));
+    w_cb.set_restitution_combiner(Some(always_bouncy)).unwrap();
     assert!(w_cb.restitution_combiner().is_some());
     let mut max_up_vy = 0.0_f32;
     for _ in 0..60 {
@@ -1069,7 +1069,8 @@ fn coefficient_combine_rules_custom_combiners_and_pull_step_parity() {
     );
 
     // Out-of-range custom combiner fails cleanly.
-    w_cb.set_restitution_combiner(Some(invalid_restitution));
+    w_cb.set_restitution_combiner(Some(invalid_restitution))
+        .unwrap();
     w_cb.set_body_transform(cball, Vec3::new(0.0, 0.5, 0.0), Quat::IDENTITY)
         .unwrap();
     assert!(w_cb.step(DT).is_err());

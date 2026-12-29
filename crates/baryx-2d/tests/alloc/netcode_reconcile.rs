@@ -17,7 +17,7 @@ fn netcode_reconcile() {
         )
         .unwrap();
     }
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     let mut snap = World2dSnapshot::default();
     w.capture_snapshot(&mut snap);
     assert_eq!(snap.tick(), 1);
@@ -66,7 +66,7 @@ fn netcode_reconcile() {
         Ok(ReconcileOutcome::Teleported)
     );
     assert_eq!(load(&forced), None);
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     assert!(w.moved_bodies().iter().all(|m| !m.teleported));
     w.set_body_sleeping(id, true).unwrap();
     let p = w.body_transform(id).unwrap();

@@ -109,7 +109,7 @@ fn oracle_wheel_joint_suspension_frequency_and_car_ramp_climbing() {
     let mut prev_y = w.body_transform(wheel).unwrap().p.y;
     let mut max_lateral_err = 0.0f32;
     for step in 1..=240 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let p = w.body_transform(wheel).unwrap().p;
         max_lateral_err = max_f32(max_lateral_err, abs_f32(p.x));
         if prev_y < 0.0 && p.y >= 0.0 {
@@ -212,7 +212,7 @@ fn oracle_wheel_joint_suspension_frequency_and_car_ramp_climbing() {
 
     let mut worst_axle_err = 0.0f32;
     for _ in 0..240 {
-        car_w.step_default(DT).unwrap();
+        car_w.step(DT).unwrap();
         let tf_c = car_w.body_transform(body).unwrap();
         let lateral = tf_c.q.rotate(Vec2::X);
         for &(wh, x_off) in &wheels {
@@ -235,7 +235,7 @@ fn oracle_wheel_joint_suspension_frequency_and_car_ramp_climbing() {
     // returns to < 1e-3 m.
     let mut steady_axle_err = 0.0f32;
     for _ in 0..30 {
-        car_w.step_default(DT).unwrap();
+        car_w.step(DT).unwrap();
         let tf_c = car_w.body_transform(body).unwrap();
         let lateral = tf_c.q.rotate(Vec2::X);
         for &(wh, x_off) in &wheels {
@@ -298,12 +298,12 @@ fn oracle_chain_2d_200_segments_zero_ghost_bumps_and_material_editing() {
     // Let settle for 2 ticks, then slide across >100 segments checking zero upward bounce and
     // monotonic horizontal deceleration.
     for _ in 0..2 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
     let mut prev_vc = w.body_velocity(circle).unwrap().0.x;
     let mut prev_vb = w.body_velocity(slider).unwrap().0.x;
     for step in 0..160 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let (vc, _) = w.body_velocity(circle).unwrap();
         let (vb, _) = w.body_velocity(slider).unwrap();
         assert!(
@@ -378,7 +378,7 @@ fn oracle_apply_wind_2d_drag_lift_and_stability_clamp() {
         wake: true,
     };
     w.apply_wind(s_air, wind).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
 
     let (vel, _) = w.body_velocity(airfoil).unwrap();
     let mass = 10.0 * (2.0 * hx) * (2.0 * hy);
@@ -413,7 +413,7 @@ fn oracle_apply_wind_2d_drag_lift_and_stability_clamp() {
     let s_light = w.attach_shape(light, ls).unwrap();
     let hurricane = WindDesc2d::new(Vec2::new(5_000.0, 0.0), 2.0, 0.0);
     w.apply_wind(s_light, hurricane).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let (v_light, _) = w.body_velocity(light).unwrap();
     assert!(
         v_light.x > 0.0 && v_light.x <= hurricane.velocity.x * 1.05,
@@ -547,7 +547,7 @@ fn oracle_restitution_propagation_5_ball_newtons_cradle() {
     }
 
     for _ in 0..10 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
 
     let v_end = w.body_velocity(balls[4]).unwrap().0.x;
@@ -603,7 +603,7 @@ fn oracle_hit_event_speed_threshold_and_approach_speed() {
     let mut low_hits = 0usize;
     let mut high_approach: Option<f32> = None;
     for _ in 0..90 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         for ev in &w.events().contacts {
             if let ContactEventKind::Hit { approach_speed, .. } = ev.kind {
                 if ev.body_a == low_ball || ev.body_b == low_ball {
@@ -664,7 +664,7 @@ fn oracle_kinematic_set_body_target_transform_elevator_lift_and_sleep() {
             DT,
         )
         .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let elev_y = w.body_transform(elev).unwrap().p.y;
         let rider_y = w.body_transform(rider).unwrap().p.y;
         assert!(
@@ -677,7 +677,7 @@ fn oracle_kinematic_set_body_target_transform_elevator_lift_and_sleep() {
     let stop_tf = w.body_transform(elev).unwrap();
     for _ in 0..120 {
         w.set_body_target_transform(elev, stop_tf, DT).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
     assert!(
         !w.is_body_awake(rider).unwrap(),
@@ -784,7 +784,7 @@ fn oracle_decompose_polygon_2d_concave_shapes_area_winding_and_world_simulation(
             .unwrap();
     }
     for _ in 0..90 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
     let y = w.body_transform(star_body).unwrap().p.y;
     assert!(y > 0.5 && y < 2.0, "decomposed star resting y = {y}");
@@ -927,8 +927,8 @@ fn oracle_filter_mover_pogo_and_unified_joint_springs() {
         .unwrap();
 
     for _ in 0..90 {
-        w.step_default(DT).unwrap();
-        w_z.step_default(DT).unwrap();
+        w.step(DT).unwrap();
+        w_z.step(DT).unwrap();
     }
 
     // Filter bodies never separated horizontally due to overlap contact.
@@ -1000,7 +1000,7 @@ fn oracle_combine_rules_custom_combiners_and_dynamic_ccd() {
         w.set_restitution_combiner(custom_rest);
 
         for _ in 0..5 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         w.body_velocity(ball).unwrap().0.y / 4.0
     };
@@ -1087,7 +1087,7 @@ fn oracle_combine_rules_custom_combiners_and_dynamic_ccd() {
         .unwrap();
 
         for _ in 0..3 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         (
             w.body_transform(bullet).unwrap().p.x,
@@ -1377,7 +1377,7 @@ fn build_rich_v04_world(simd_mode: SimdMode) -> (World2d, BodyId, ShapeId) {
         ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
     )
     .unwrap();
-    w.add_custom_constraint(VelocityServo2d {
+    w.register_user_constraint(VelocityServo2d {
         bodies: [servo_body],
         target_vx: 3.0,
         max_impulse: 5.0,
@@ -1414,9 +1414,7 @@ fn layer2_pull_step_0bit_parity_and_simd_worker_invariance() {
         baseline.apply_wind(wheel_shape, wind).unwrap();
         baseline.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
-    let ref_digest = baseline
-        .canonical_digest(DigestMode::ExactInternal)
-        .unwrap();
+    let ref_digest = baseline.state_digest(DigestMode::ExactInternal).unwrap();
     // Verify UserConstraint2d actually drove servo_body velocity toward +3.0 m/s.
     let servo_vx = baseline.body_velocity(servo_body).unwrap().0.x;
     assert!(
@@ -1441,7 +1439,7 @@ fn layer2_pull_step_0bit_parity_and_simd_worker_invariance() {
             step.finish_step().unwrap();
         }
         assert_eq!(
-            pw.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            pw.state_digest(DigestMode::ExactInternal).unwrap(),
             ref_digest,
             "pull-model step (batch_size={batch_size}) diverged from step()"
         );
@@ -1457,7 +1455,7 @@ fn layer2_pull_step_0bit_parity_and_simd_worker_invariance() {
                 w.step_with_scheduler(DT, &sched).unwrap();
             }
             assert_eq!(
-                w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                w.state_digest(DigestMode::ExactInternal).unwrap(),
                 ref_digest,
                 "divergence for {mode:?} with {workers} workers"
             );
@@ -1476,7 +1474,7 @@ fn layer2_pull_step_0bit_parity_and_simd_worker_invariance() {
         step.finish_step().unwrap();
     }
     assert_eq!(
-        mpw.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        mpw.state_digest(DigestMode::ExactInternal).unwrap(),
         ref_digest,
         "multi-worker pull-step diverged"
     );
@@ -1638,7 +1636,7 @@ fn layer4_rollback_and_binary_roundtrip_with_custom_registry_and_v04_state() {
 
     for _ in 0..15 {
         world.apply_wind(wheel_shape, wind).unwrap();
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
     }
 
     // 1. Rollback snapshot capture -> advance -> restore -> replay must be 0-bit identical.
@@ -1646,9 +1644,9 @@ fn layer4_rollback_and_binary_roundtrip_with_custom_registry_and_v04_state() {
     world.capture_snapshot(&mut snap);
     for _ in 0..15 {
         world.apply_wind(wheel_shape, wind).unwrap();
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
     }
-    let expected_after = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let expected_after = world.state_digest(DigestMode::ExactInternal).unwrap();
 
     world.restore_snapshot(&snap).unwrap();
 
@@ -1681,24 +1679,24 @@ fn layer4_rollback_and_binary_roundtrip_with_custom_registry_and_v04_state() {
         .unwrap();
     assert_eq!(diff_world_state_2d(&world, &decoded), None);
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        decoded.canonical_digest(DigestMode::ExactInternal).unwrap()
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        decoded.state_digest(DigestMode::ExactInternal).unwrap()
     );
 
     // Advance both restored and binary-decoded worlds 15 more ticks -> 0-bit match!
     for _ in 0..15 {
         world.apply_wind(wheel_shape, wind).unwrap();
-        world.step_default(DT).unwrap();
+        world.step(DT).unwrap();
         decoded.apply_wind(wheel_shape, wind).unwrap();
-        decoded.step_default(DT).unwrap();
+        decoded.step(DT).unwrap();
     }
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
         expected_after,
         "rollback replay diverged"
     );
     assert_eq!(
-        decoded.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        decoded.state_digest(DigestMode::ExactInternal).unwrap(),
         expected_after,
         "BARYXWLD decoded world diverged on subsequent steps"
     );
@@ -1759,7 +1757,7 @@ fn layer4_world2d_f64_binary_roundtrip_with_v04_features() {
         Some(JointSpring2d::new(2.0, 0.5, 0.3).with_max_effort(10.0)),
     )
     .unwrap();
-    w.add_custom_constraint(VelocityServo2d {
+    w.register_user_constraint(VelocityServo2d {
         bodies: [dyn_b],
         target_vx: 1.5,
         max_impulse: 4.0,
@@ -1783,10 +1781,8 @@ fn layer4_world2d_f64_binary_roundtrip_with_v04_features() {
         .unwrap();
     assert_eq!(diff_world_state_2d_f64(&w, &restored), None);
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        restored
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        restored.state_digest(DigestMode::ExactInternal).unwrap()
     );
     assert!(restored.config().enable_restitution_propagation);
     assert_eq!(restored.config().restitution_iterations, 6);
@@ -1798,9 +1794,7 @@ fn layer4_world2d_f64_binary_roundtrip_with_v04_features() {
         restored.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        restored
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        restored.state_digest(DigestMode::ExactInternal).unwrap()
     );
 }

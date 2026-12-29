@@ -84,7 +84,7 @@ fn locked_gravity_axis_sleeps() {
         rect(0.5, 0.5),
     );
     for _ in 0..90 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
     assert_eq!(w.is_body_awake(b), Some(false));
 }
@@ -127,7 +127,7 @@ fn traverse(ccd: bool, wall: bool) {
         rect(0.5, 0.5),
     );
     for _ in 0..if ccd { 1 } else { 150 } {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
     let x = w.body_transform(b).unwrap().p.x;
     let v = w.body_velocity(b).unwrap().0.x;
@@ -166,7 +166,7 @@ fn static_sensors_are_silent() {
     for _ in 0..2 {
         add(&mut w, BodyDesc2d::static_at(Vec2::ZERO), sensor());
     }
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.events().sensors.is_empty());
 }
 
@@ -184,14 +184,14 @@ fn older_sensor_keeps_role_after_recycling() {
     w.destroy_body(dummy).unwrap();
     let (_, b) = add(&mut w, d, sensor());
     assert!(b.index < a.index && b.generation < a.generation);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let [e] = w.events().sensors.as_slice() else {
         panic!()
     };
     assert_eq!((e.sensor_shape, e.visitor_shape), (a, b));
     let mut restored = round_trip(&w);
     restored.destroy_body(e.visitor_body).unwrap();
-    restored.step_default(DT).unwrap();
+    restored.step(DT).unwrap();
     let exit = &restored.events().sensors[0];
     assert!(!exit.entered);
     assert_eq!((exit.sensor_shape, exit.visitor_shape), (a, b));
@@ -214,7 +214,7 @@ fn sweep_sensor(kin: bool) {
         (m, s)
     };
     w.set_body_velocity(m, Vec2::X * 240., 0.).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(
         w.events()
             .sensors
@@ -251,13 +251,10 @@ fn disabled_batch_preserves_sleep_and_atomicity() {
     let mut out = vec![];
     let mut bad = item;
     bad.body.position.x = f32::NAN;
-    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     assert!(w.create_bodies_batch(&[item, bad, item], &mut out).is_err());
     assert!(out.is_empty());
-    assert_eq!(
-        before,
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
-    );
+    assert_eq!(before, w.state_digest(DigestMode::ExactInternal).unwrap());
     w.create_bodies_batch(&[item], &mut out).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
 }
@@ -281,7 +278,7 @@ fn elastic_hit_matches_contact_load() {
         },
         ball,
     );
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let impulse = w
         .events()
         .contacts
@@ -337,7 +334,7 @@ fn locked_vertical_drag_excludes_gravity() {
     water.linear_drag = 10.;
     let result = w.apply_buoyancy_impulse(b, &water, DT).unwrap();
     assert_eq!(result.linear_drag_impulse.y, 0.);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.body_velocity(b).unwrap().0.y, 0.);
 }
 
@@ -361,7 +358,7 @@ fn carried_bullet_hits_dynamic_box() {
         rect(0.05, 1.),
     );
     let (obstacle, _) = add(&mut w, BodyDesc2d::dynamic_at(Vec2::X), rect(0.05, 1.));
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     let p = w.body_transform(b).unwrap().p;
     assert!((p.x - 0.83).abs() < 0.006, "{p:?}");
     assert!(w.body_velocity(obstacle).unwrap().0.x > 0.);
@@ -386,7 +383,7 @@ fn island_impact(graze: bool) {
         rect(0.5, 0.5),
     );
     for _ in 0..60 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
     for b in [j, k] {
         assert_eq!(w.is_body_awake(b), Some(false));
@@ -402,7 +399,7 @@ fn island_impact(graze: bool) {
         },
         shot,
     );
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     for b in [j, k] {
         assert!(
             w.moved_bodies().iter().any(|m| m.body_id == b && m.woke_up),
@@ -418,7 +415,7 @@ fn island_impact(graze: bool) {
     };
     assert!(hit(j));
     assert_eq!(hit(k), graze, "{:?}", w.events().contacts);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(!w.moved_bodies().iter().any(|m| m.woke_up));
 }
 
@@ -431,7 +428,7 @@ fn recycled_sweep_preserves_sensor_owner() {
     let (m, b) = add(&mut w, BodyDesc2d::kinematic_at(-Vec2::X * 2.), sensor());
     assert!(b.index < a.index);
     w.set_body_velocity(m, Vec2::X * 240., 0.).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(
         w.events()
             .sensors

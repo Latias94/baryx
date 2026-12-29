@@ -181,7 +181,7 @@ fn ordered_2d() {
                     joint,
                 });
                 if let Some(old) = b.retire {
-                    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+                    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
                     if b.invalid {
                         assert_eq!(
                             w.apply_impulse(old.body, b.impulse),
@@ -193,15 +193,12 @@ fn ordered_2d() {
                             Err(PhysicsError::NonFinite)
                         );
                     }
-                    assert_eq!(
-                        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-                        before
-                    );
+                    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
                 }
             }
             w.step_with_scheduler(DT, pool).unwrap();
             let frame = (
-                w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                w.state_digest(DigestMode::ExactInternal).unwrap(),
                 w.events().clone(),
             );
             if index >= 4 {

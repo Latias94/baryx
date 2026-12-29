@@ -56,7 +56,7 @@ fn alternating_captures_reuse_filtered_sleeping_contacts() {
         a.attach_shape(ball, disk()).unwrap();
         supports.push((support, ball));
     }
-    a.step_default(DT).unwrap();
+    a.step(DT).unwrap();
     for &(_, ball) in &supports {
         a.set_body_sleeping(ball, true).unwrap();
     }
@@ -84,7 +84,7 @@ fn failed_world_replacement_preserves_constraint_handles() {
     crate::measure();
     let mut w = world();
     let id = w.create_body(BodyDesc2d::default()).unwrap();
-    let key = w.add_custom_constraint(Counter([id], 7)).unwrap();
+    let key = w.register_user_constraint(Counter([id], 7)).unwrap();
     let mut empty = Vec::new();
     world().encode_binary_state(&mut empty).unwrap();
     let result: Result<(), _> = w.try_sync_transaction(|trial| {
@@ -92,7 +92,7 @@ fn failed_world_replacement_preserves_constraint_handles() {
         Err(PhysicsError::InvalidParameter)
     });
     assert_eq!(result, Err(PhysicsError::InvalidParameter));
-    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 7);
+    assert_eq!(w.user_constraint::<Counter>(key).unwrap().1, 7);
 }
 
 #[test]
@@ -129,23 +129,23 @@ fn dropped_trial_restores_owned_constraint_payload() {
     let mut w = world();
     let id = w.create_body(BodyDesc2d::default()).unwrap();
     w.attach_shape(id, disk()).unwrap();
-    let key = w.add_custom_constraint(Counter([id], 7)).unwrap();
+    let key = w.register_user_constraint(Counter([id], 7)).unwrap();
     {
         let mut step = w.begin_step(DT).unwrap();
         while step.continue_step().unwrap() {}
     }
-    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 7);
-    w.step_default(DT).unwrap();
-    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 8);
+    assert_eq!(w.user_constraint::<Counter>(key).unwrap().1, 7);
+    w.step(DT).unwrap();
+    assert_eq!(w.user_constraint::<Counter>(key).unwrap().1, 8);
 
     w.set_body_sleeping(id, true).unwrap();
     let mut snap = World2dSnapshot::default();
     w.capture_snapshot(&mut snap);
-    w.custom_constraint_mut::<Counter>(key).unwrap();
-    w.step_default(DT).unwrap();
-    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 9);
+    w.user_constraint_mut::<Counter>(key).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.user_constraint::<Counter>(key).unwrap().1, 9);
     w.restore_snapshot(&snap).unwrap();
-    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 8);
+    assert_eq!(w.user_constraint::<Counter>(key).unwrap().1, 8);
     assert_eq!(w.is_body_awake(id), Some(false));
 }
 
@@ -162,7 +162,7 @@ fn failed_sleep_preserves_teleported_contacts_and_events() {
         for body in [ground, id] {
             w.attach_shape(body, disk()).unwrap();
         }
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.events().contacts[0].kind, ContactEventKind::Begin);
         w.set_body_transform(id, at(4.)).unwrap();
         if blocked_by_neighbor {
@@ -183,7 +183,7 @@ fn failed_sleep_preserves_teleported_contacts_and_events() {
         let mut after = Vec::new();
         w.encode_binary_state(&mut after).unwrap();
         assert!(before == after, "failed sleep changed world state");
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.events().contacts.len(), 1);
         assert_eq!(w.events().contacts[0].kind, ContactEventKind::End);
     }
@@ -240,7 +240,7 @@ mod hybrid {
             .unwrap();
         w.attach_shape(id, disk()).unwrap();
         w.set_body_velocity(id, Vec2::X, 0.).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.moved_bodies_f64().len(), 1);
         w
     }
@@ -252,7 +252,7 @@ mod hybrid {
         let id = w
             .create_body_f64(p, BodyDesc2d::static_at(Vec2::ZERO))
             .unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let encoded = bytes(&w);
         w.decode_binary_state(&encoded).unwrap();
         assert_eq!(bytes(&w), encoded);
@@ -275,7 +275,7 @@ mod hybrid {
         assert_ne!(prev.p, w.body_transform_f64(id).unwrap().p);
         let mut snapshot = World2dF64Snapshot::default();
         w.capture_snapshot(&mut snapshot);
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         w.restore_snapshot(&snapshot).unwrap();
         assert!(w.moved_bodies_f64().is_empty());
         assert_eq!(w.body_prev_transform(id), Some(prev));
@@ -289,7 +289,7 @@ mod hybrid {
         let mut w = moving_world();
         let before = bytes(&w);
         let result: Result<(), _> = w.try_sync_transaction(|trial| {
-            trial.step_default(DT)?;
+            trial.step(DT)?;
             Err(PhysicsError::InvalidParameter)
         });
         assert_eq!(result, Err(PhysicsError::InvalidParameter));
@@ -349,7 +349,7 @@ fn static_teleport_replay_reuses_retired_snapshot_pages() {
     let mut replay = || {
         for slot in &mut ring {
             w.restore_snapshot(&anchor).unwrap();
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             assert!(
                 w.moved_bodies()
                     .iter()
@@ -386,7 +386,7 @@ fn recycled_shape_order_and_mixed_contact_diff_need_no_warmup() {
         w.attach_shape(b, disk()).unwrap();
         balls.push(b);
     }
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     for &id in balls.iter().step_by(2) {
         w.set_body_sleeping(id, true).unwrap();
     }

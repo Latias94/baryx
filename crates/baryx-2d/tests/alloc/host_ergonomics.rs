@@ -12,7 +12,7 @@ fn ray() -> Ray2d {
     }
 }
 fn digest(w: &World2d) -> [u8; 32] {
-    w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    w.state_digest(DigestMode::ExactInternal).unwrap()
 }
 #[derive(Default)]
 struct Sink {
@@ -94,10 +94,10 @@ fn contacts_and_rollback() {
     let initial = digest(&w);
     assert!(w.is_body_pair_ignored(b, a));
     assert!(w.ignore_body_pair(a, a).is_err());
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.events().contacts.is_empty());
     w.remove_ignored_body_pair(b, a).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(!w.events().contacts.is_empty());
     let mut count = [0; 4];
     w.visit_bodies(|_, _| count[0] += 1);
@@ -130,7 +130,7 @@ fn properties_and_joints() {
     assert_eq!(w.body_user_data(a), Some(42));
     assert!(w.shape(shape).is_some());
     assert_eq!(w.is_body_awake(a), Some(false));
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.moved_bodies().is_empty());
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
     w.attach_shape(b, ShapeDesc2d::new(sphere())).unwrap();
@@ -194,7 +194,7 @@ fn properties_and_joints() {
     w.set_body_mass_properties(a, 2., Vec2::ZERO, 2.).unwrap();
     w.apply_impulse_at_point(a, Vec2::Y * 2., Vec2::X).unwrap();
     assert_eq!(w.body_velocity(a).unwrap(), (Vec2::Y, 1.));
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_ne!(digest(&w), before);
     w.restore_snapshot(&snap).unwrap();
     assert_eq!(w.joint_desc(j), Some(&original));
@@ -242,7 +242,7 @@ fn steady_state() {
     let mut snapshot = World2dSnapshot::default();
     let mut run = || {
         w.capture_snapshot(&mut snapshot);
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert!(w.cast_ray(ray(), QueryFilter2d::ALL).is_some());
         w.restore_snapshot(&snapshot).unwrap();
     };
@@ -289,10 +289,10 @@ fn dimension_specific() {
     w.capture_snapshot(&mut snap);
     let hash = digest(&w);
     assert!(w.cast_ray(ray(), QueryFilter2d::ALL).is_none());
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.body_transform(id).unwrap().p, Vec2::ZERO);
     w.set_body_enabled(id, true).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert!(w.body_transform(id).unwrap().p.y < 0.);
     w.set_body_type(id, BodyType::Static).unwrap();
     assert_eq!(w.awake_dynamic_body_count(), 0);
@@ -326,12 +326,12 @@ fn static_floor_then_start_asleep_stays_asleep() {
     let mut snap = World2dSnapshot::default();
     w.capture_snapshot(&mut snap);
     let d0 = digest(&w);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.is_body_awake(sleeper), Some(false));
     assert_eq!(w.awake_dynamic_body_count(), 0);
     w.restore_snapshot(&snap).unwrap();
     assert_eq!(digest(&w), d0);
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.is_body_awake(sleeper), Some(false));
 }
 
@@ -589,7 +589,7 @@ fn debug_draw_stats_profile_and_diff_2d() {
     }
     w.set_profile_clock(Some(fake_clock));
     for _ in 0..4 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
 
     // Verify StepProfile2d populated non-zero counts

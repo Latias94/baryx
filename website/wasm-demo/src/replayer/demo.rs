@@ -159,8 +159,8 @@ pub(super) fn build_demo_2d_desync() -> Option<(Vec<u8>, Vec<u8>)> {
 
     let inject_tick = 16u64;
     for tick in 1..=120u64 {
-        wa.step_default(dt).ok()?;
-        wb.step_default(dt).ok()?;
+        wa.step(dt).ok()?;
+        wb.step(dt).ok()?;
         let mut note_a = None;
         let mut note_b = None;
         if tick == inject_tick {

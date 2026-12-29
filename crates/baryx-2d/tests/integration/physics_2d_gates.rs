@@ -210,7 +210,7 @@ fn simd_w8_w4_scalar_are_bit_exact_over_120_chaotic_frames() {
         for _ in 0..120 {
             world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         }
-        digests.push(world.canonical_digest(DigestMode::ExactInternal).unwrap());
+        digests.push(world.state_digest(DigestMode::ExactInternal).unwrap());
         logs.push(world.last_determinism_log().clone());
     }
 
@@ -281,14 +281,14 @@ fn worker_count_invariance_all_integers_1_to_16_is_bit_exact() {
             .unwrap();
         world.step_with_scheduler(1.0 / 60.0, sched).unwrap();
         assert_eq!(world.events().contacts.len(), 513);
-        world.canonical_digest(DigestMode::ExactInternal).unwrap()
+        world.state_digest(DigestMode::ExactInternal).unwrap()
     };
     let wide_expected = wide_digest(&InlineScheduler, SimdMode::Scalar4);
     let run = |sched: &dyn TaskScheduler| {
         let mut world = build_chaotic_scene(SimdMode::Auto, 1);
         core::array::from_fn::<_, 80, _>(|_| {
             world.step_with_scheduler(1.0 / 60.0, sched).unwrap();
-            world.canonical_digest(DigestMode::ExactInternal).unwrap()
+            world.state_digest(DigestMode::ExactInternal).unwrap()
         })
     };
     let expected = run(&InlineScheduler);
@@ -326,7 +326,7 @@ fn ggpo_cow_rollback_replays_bit_identically() {
             world.capture_snapshot(ring.next_capture_slot());
         }
     }
-    let expected_hash = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let expected_hash = world.state_digest(DigestMode::ExactInternal).unwrap();
 
     // Roll back 65 frames to frame 35 and replay to frame 100.
     let snap35 = ring
@@ -338,7 +338,7 @@ fn ggpo_cow_rollback_replays_bit_identically() {
     for _ in 36..=100 {
         world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
     }
-    let replayed_hash = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let replayed_hash = world.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(
         replayed_hash, expected_hash,
         "GGPO rollback replay diverged from original timeline"
@@ -874,7 +874,7 @@ fn inactive_custom_row_keeps_dynamic_and_ground_spills_in_order() {
     }
     let (mut plain, hub) = build_overflow_hub(SimdMode::Wide4);
     let mut custom = plain.clone();
-    custom.add_custom_constraint(Passive([hub])).unwrap();
+    custom.register_user_constraint(Passive([hub])).unwrap();
     for _ in 0..4 {
         for w in [&mut plain, &mut custom] {
             w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
@@ -894,7 +894,7 @@ fn overflow_color_31_and_1_to_16_workers_are_bit_exact() {
         for _ in 0..30 {
             w.step_with_scheduler(1.0 / 60.0, sched).unwrap();
         }
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap()
     };
 
     let ref_scalar = run(SimdMode::Scalar4, &InlineScheduler);
@@ -1086,8 +1086,8 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
     reverse.destroy_body(ids[1]).unwrap();
     reverse.destroy_body(ids[0]).unwrap();
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        reverse.canonical_digest(DigestMode::ExactInternal).unwrap()
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        reverse.state_digest(DigestMode::ExactInternal).unwrap()
     );
     // 57 remaining contacts span eight batches on the resident scheduler.
     world
@@ -1270,8 +1270,8 @@ fn pyramid_dispatch_respects_configured_cutoff() {
         assert!(pool.2.load(Ordering::Relaxed));
         serial.set_config(*w.config()).unwrap();
         assert_eq!(
-            serial.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            w.canonical_digest(DigestMode::ExactInternal).unwrap()
+            serial.state_digest(DigestMode::ExactInternal).unwrap(),
+            w.state_digest(DigestMode::ExactInternal).unwrap()
         );
     }
 }
@@ -1331,7 +1331,7 @@ fn pin_batches_and_mixed_joint_tails_match_across_workers() {
             w.step_with_scheduler(1. / 60., scheduler).unwrap();
         }
         assert!(w.events().quarantined.is_empty());
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        w.state_digest(DigestMode::ExactInternal).unwrap()
     };
     let expected = run(SimdMode::Scalar4, &InlineScheduler);
     for workers in 1..=16 {

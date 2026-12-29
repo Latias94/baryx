@@ -368,7 +368,7 @@ mod articulated {
         w.destroy_articulation(link.articulation()).unwrap();
         let other = insert(&mut w, tree());
         w.step(DT).unwrap();
-        assert_eq!(w.custom_constraint_count(), 1);
+        assert_eq!(w.user_constraint_count(), 1);
         assert_eq!(
             w.point_velocity_target(Link(other), Vec3::ZERO),
             Ok(Vec3::ZERO)

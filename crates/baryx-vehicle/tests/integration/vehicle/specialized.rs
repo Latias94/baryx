@@ -964,7 +964,7 @@ fn vehicle_codec_rejects_opposite_position_precision_before_rebind() {
             peer.decode_binary_state_with_registry(&bytes, &wrong)
                 .is_err()
         );
-        assert_eq!(peer.custom_constraint_count(), 0);
+        assert_eq!(peer.user_constraint_count(), 0);
         peer.decode_binary_state_with_registry(&bytes, &reg)
             .unwrap();
     }

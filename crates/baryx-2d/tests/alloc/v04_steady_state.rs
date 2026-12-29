@@ -234,7 +234,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
         .unwrap();
 
     let damper_id = world
-        .add_custom_constraint(SteadyDamper2d {
+        .register_user_constraint(SteadyDamper2d {
             bodies: [mover_body],
             damping: 5.0,
         })
@@ -250,9 +250,9 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
         world.step_with_scheduler(dt, &InlineScheduler).unwrap();
     }
     world.capture_snapshot(&mut snap);
-    world.remove_custom_constraint(damper_id).unwrap();
+    world.remove_user_constraint(damper_id).unwrap();
     world
-        .add_custom_constraint(SteadySpring2d {
+        .register_user_constraint(SteadySpring2d {
             bodies: [mover_body],
             stiffness: 4.0,
         })

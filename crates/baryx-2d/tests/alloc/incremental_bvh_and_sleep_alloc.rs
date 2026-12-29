@@ -16,7 +16,7 @@ fn disk(sensor: bool) -> ShapeDesc2d {
     d
 }
 fn digest(w: &World2d) -> [u8; 32] {
-    w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    w.state_digest(DigestMode::ExactInternal).unwrap()
 }
 fn forks(w: &World2d) -> [World2d; 2] {
     let mut snap = World2dSnapshot::default();
@@ -75,14 +75,14 @@ fn static_churn() {
         for &id in &movers {
             w.wake_body(id).unwrap();
         }
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.awake_dynamic_body_count(), 500);
         w.capture_snapshot(&mut snapshot);
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.stats().sleeping_dynamic_body_count, 500);
         w.restore_snapshot(&snapshot).unwrap();
         assert_eq!(w.awake_dynamic_body_count(), 500);
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         assert_eq!(w.stats().sleeping_dynamic_body_count, 500);
         assert_eq!(
             w.cast_ray(ray, QueryFilter2d::ALL).unwrap().shape_id,
@@ -123,17 +123,17 @@ fn drift_and_settling() {
     )
     .unwrap();
     for _ in 0..7 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
     assert!(w.body_sleep_time(linear).unwrap() > 0.);
     let mut copies = forks(&w);
     for _ in 0..60 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         for id in [linear, spin] {
             assert_eq!(w.is_body_awake(id), Some(true));
         }
         for copy in &mut copies {
-            copy.step_default(DT).unwrap();
+            copy.step(DT).unwrap();
             assert_eq!(digest(&w), digest(copy));
         }
     }
@@ -159,7 +159,7 @@ fn drift_and_settling() {
         ))
         .unwrap();
     for _ in 0..60 {
-        spring.step_default(DT).unwrap();
+        spring.step(DT).unwrap();
         assert_eq!(spring.is_body_awake(load), Some(true));
         assert_eq!(spring.body_sleep_time(load), Some(0.));
     }
@@ -260,7 +260,7 @@ fn sensors() {
         .create_body(BodyDesc2d::kinematic_at(-Vec2::X * 2.))
         .unwrap();
     let trigger = w.attach_shape(mover, disk(true)).unwrap();
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     assert_eq!(w.events().sensors.len(), 1);
     let enter = w.events().sensors[0];
     assert!(enter.entered);
@@ -270,7 +270,7 @@ fn sensors() {
     let mut cross = || {
         for speed in [360., -360.] {
             sweep.set_body_velocity(mover, Vec2::X * speed, 0.).unwrap();
-            sweep.step_default(DT).unwrap();
+            sweep.step(DT).unwrap();
             assert_eq!(sweep.events().sensors.len(), 6);
             assert_eq!(sweep.is_body_awake(sleeper), Some(false));
         }
@@ -296,7 +296,7 @@ fn sensors() {
                 5 => w.destroy_body(zone).unwrap(),
                 _ => (),
             }
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             assert_eq!(w.is_body_awake(sleeper), Some(false));
             let events = &w.events().sensors;
             if tick == 0 {

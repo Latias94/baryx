@@ -827,10 +827,10 @@ pub(super) fn core_v04_showcase(scale: Scale) -> ExtensionRecord {
     let mut m = Meter::default();
     for _ in 0..total_ticks {
         w3.step(DT).unwrap();
-        w2.step_default(DT).unwrap();
+        w2.step(DT).unwrap();
         m.check(w3.events().quarantined.is_empty() && w2.events().quarantined.is_empty());
         history3.push(digest(&w3));
-        history2.push(w2.canonical_digest(DigestMode::ExactInternal).unwrap());
+        history2.push(w2.state_digest(DigestMode::ExactInternal).unwrap());
     }
 
     w3.restore_snapshot(&snap3).unwrap();
@@ -859,11 +859,11 @@ pub(super) fn core_v04_showcase(scale: Scale) -> ExtensionRecord {
     for (i, (exp3, exp2)) in history3.into_iter().zip(history2).enumerate() {
         m.frame(&mut w3, i, |w3| {
             w3.step(DT).unwrap();
-            w2.step_default(DT).unwrap();
+            w2.step(DT).unwrap();
         });
         m.check(w2.events().quarantined.is_empty());
         mismatches += usize::from(digest(&w3) != exp3);
-        mismatches += usize::from(w2.canonical_digest(DigestMode::ExactInternal).unwrap() != exp2);
+        mismatches += usize::from(w2.state_digest(DigestMode::ExactInternal).unwrap() != exp2);
 
         if i + 1 == 10 {
             let v_end = w3.body_velocity(cradle_balls[4]).unwrap().0.x;

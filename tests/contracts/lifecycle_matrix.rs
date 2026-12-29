@@ -77,14 +77,14 @@ fn eval_cell_2d(order: SetupOrder, placement: Placement, action: MidAction) -> (
         MidAction::SnapshotRoundTrip => {
             let mut snap = World2dSnapshot::default();
             w.capture_snapshot(&mut snap);
-            let d0 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
-            w.step_default(DT).unwrap();
-            let d1 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+            let d0 = w.state_digest(DigestMode::ExactInternal).unwrap();
+            w.step(DT).unwrap();
+            let d1 = w.state_digest(DigestMode::ExactInternal).unwrap();
             let a1 = w.is_body_awake(sleeper).unwrap();
             w.restore_snapshot(&snap).unwrap();
-            assert_eq!(w.canonical_digest(DigestMode::ExactInternal).unwrap(), d0);
-            w.step_default(DT).unwrap();
-            assert_eq!(w.canonical_digest(DigestMode::ExactInternal).unwrap(), d1);
+            assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), d0);
+            w.step(DT).unwrap();
+            assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), d1);
             assert_eq!(w.is_body_awake(sleeper).unwrap(), a1);
             return (awake_before, a1);
         }
@@ -92,7 +92,7 @@ fn eval_cell_2d(order: SetupOrder, placement: Placement, action: MidAction) -> (
             w.shift_origin(Vec2::new(128.0, -64.0)).unwrap();
         }
         MidAction::TeleportStaticIntoSleeper => {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             w.set_body_sleeping(sleeper, true).unwrap();
             w.set_body_transform(
                 floor,
@@ -104,7 +104,7 @@ fn eval_cell_2d(order: SetupOrder, placement: Placement, action: MidAction) -> (
             .unwrap();
         }
         MidAction::AttachOverlappingStatic => {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             w.set_body_sleeping(sleeper, true).unwrap();
             let blocker = w
                 .create_body(BodyDesc2d::static_at(Vec2::new(0.4, sleeper_y)))
@@ -114,7 +114,7 @@ fn eval_cell_2d(order: SetupOrder, placement: Placement, action: MidAction) -> (
         }
     }
 
-    w.step_default(DT).unwrap();
+    w.step(DT).unwrap();
     (awake_before, w.is_body_awake(sleeper).unwrap())
 }
 
@@ -348,7 +348,7 @@ fn editing_touching_body_preserves_contact_event_continuity_2d_and_3d() {
         ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
     )
     .unwrap();
-    w2.step_default(DT).unwrap();
+    w2.step(DT).unwrap();
     assert_eq!(
         w2.events()
             .contacts
@@ -365,7 +365,7 @@ fn editing_touching_body_preserves_contact_event_continuity_2d_and_3d() {
         },
     )
     .unwrap();
-    w2.step_default(DT).unwrap();
+    w2.step(DT).unwrap();
     assert!(
         w2.events()
             .contacts
@@ -382,7 +382,7 @@ fn editing_touching_body_preserves_contact_event_continuity_2d_and_3d() {
         },
     )
     .unwrap();
-    w2.step_default(DT).unwrap();
+    w2.step(DT).unwrap();
     assert_eq!(
         w2.events()
             .contacts

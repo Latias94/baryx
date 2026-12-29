@@ -158,7 +158,7 @@ impl core::fmt::Debug for Combiner2d {
 /// Owns the bodies, shapes and contacts of a simulation in position precision P.
 ///
 /// Keep body handles between ticks. Apply edits, advance by a fixed duration
-/// with [Self::step_default] or a host scheduler via [Self::step], then read
+/// with [Self::step] or a host scheduler via [Self::step_with_scheduler], then read
 /// [Self::events] before the next tick. Spatial queries also see edits
 /// before stepping. The `f64-world` feature adds a separate `World2dF64`.
 ///
@@ -167,7 +167,7 @@ impl core::fmt::Debug for Combiner2d {
 /// # fn main() -> Result<(), PhysicsError> {
 /// let mut world = World2d::new();
 /// let body = world.create_body(BodyDesc2d::dynamic_at(Vec2::Y))?;
-/// world.step_default(1.0 / 60.0)?;
+/// world.step(1.0 / 60.0)?;
 /// assert!(world.body_transform(body).unwrap().p.y < 1.0);
 /// # Ok(()) }
 /// ```

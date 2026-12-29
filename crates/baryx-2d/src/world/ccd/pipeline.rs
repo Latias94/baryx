@@ -559,7 +559,7 @@ fn mid_sweep_wake_resets_recast_history_for_the_sleeping_component() {
     .unwrap();
     w.set_body_sleeping(sleeper, true).unwrap();
     w.recasts.counts.resize(w.bodies.len(), RECAST_BUDGET + 1);
-    w.step_default(1. / 60.).unwrap();
+    w.step(1. / 60.).unwrap();
     for id in [sleeper, sibling] {
         let i = id.index as usize;
         assert!(w.recasts.woken.contains(&i));

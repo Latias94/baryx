@@ -633,7 +633,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
             w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
             rec.record_frame(&w, None).unwrap();
         }
-        let expected = w.canonical_digest(DigestMode2d::ExactInternal).unwrap();
+        let expected = w.state_digest(DigestMode2d::ExactInternal).unwrap();
         let bytes = rec.to_bytes().unwrap();
         let rep = WorldReplayer2d::from_bytes(&bytes).unwrap();
         let mut replay = World2d::new();
@@ -645,9 +645,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
         .unwrap();
         assert_eq!(stepped, 5);
         assert_eq!(
-            replay
-                .canonical_digest(DigestMode2d::ExactInternal)
-                .unwrap(),
+            replay.state_digest(DigestMode2d::ExactInternal).unwrap(),
             expected
         );
     }
@@ -674,7 +672,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
             w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
             rec.record_frame(&w, None).unwrap();
         }
-        let expected = w.canonical_digest(DigestMode2d::ExactInternal).unwrap();
+        let expected = w.state_digest(DigestMode2d::ExactInternal).unwrap();
         let bytes = rec.to_bytes().unwrap();
         let rep = WorldReplayer2dF64::from_bytes(&bytes).unwrap();
         let mut replay = World2dF64::new();
@@ -686,9 +684,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
         .unwrap();
         assert_eq!(stepped, 5);
         assert_eq!(
-            replay
-                .canonical_digest(DigestMode2d::ExactInternal)
-                .unwrap(),
+            replay.state_digest(DigestMode2d::ExactInternal).unwrap(),
             expected
         );
     }
@@ -871,10 +867,8 @@ fn binary_2d_preserves_per_contact_last_h_and_woke_up_flag() {
     let mut restored = World2d::new();
     restored.decode_binary_state(&blob).unwrap();
     assert_eq!(
-        restored
-            .canonical_digest(DigestMode2d::ExactInternal)
-            .unwrap(),
-        w.canonical_digest(DigestMode2d::ExactInternal).unwrap()
+        restored.state_digest(DigestMode2d::ExactInternal).unwrap(),
+        w.state_digest(DigestMode2d::ExactInternal).unwrap()
     );
 
     // Wake A on both worlds and step at dt2: bit-identical warm-start scaling must hold.
@@ -886,10 +880,8 @@ fn binary_2d_preserves_per_contact_last_h_and_woke_up_flag() {
         .step_with_scheduler(1.0 / 30.0, &InlineScheduler2d)
         .unwrap();
     assert_eq!(
-        restored
-            .canonical_digest(DigestMode2d::ExactInternal)
-            .unwrap(),
-        w.canonical_digest(DigestMode2d::ExactInternal).unwrap()
+        restored.state_digest(DigestMode2d::ExactInternal).unwrap(),
+        w.state_digest(DigestMode2d::ExactInternal).unwrap()
     );
 
     // Verify woke_up flag on moved_bodies survives binary round-trip too.
@@ -969,16 +961,14 @@ fn delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() 
     }];
     stream.step_and_record(&mut wf, &cmds, None).unwrap();
     let stream_bytes = stream.finish().unwrap();
-    let expected = wf.canonical_digest(DigestMode2d::ExactInternal).unwrap();
+    let expected = wf.state_digest(DigestMode2d::ExactInternal).unwrap();
 
     let rep = WorldReplayer2dF64::from_bytes(&stream_bytes).unwrap();
     let mut replay = World2dF64::new();
     rep.restore_frame(rep.frame_count() - 1, &mut replay)
         .unwrap();
     assert_eq!(
-        replay
-            .canonical_digest(DigestMode2d::ExactInternal)
-            .unwrap(),
+        replay.state_digest(DigestMode2d::ExactInternal).unwrap(),
         expected
     );
 
@@ -1244,13 +1234,13 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
     let b2a = w2a.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
     let b2b = w2b.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
     let c2 = w2a
-        .add_custom_constraint(SubstepProbe2d {
+        .register_user_constraint(SubstepProbe2d {
             body: [b2a],
             max_seen_substeps: 0,
             stages: 0,
         })
         .unwrap();
-    w2b.add_custom_constraint(SubstepProbe2d {
+    w2b.register_user_constraint(SubstepProbe2d {
         body: [b2b],
         max_seen_substeps: 0,
         stages: 0,
@@ -1258,7 +1248,7 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
     .unwrap();
     w2a.step(DT).unwrap();
     w2b.step(DT).unwrap();
-    let p2 = w2a.custom_constraint::<SubstepProbe2d>(c2).unwrap();
+    let p2 = w2a.user_constraint::<SubstepProbe2d>(c2).unwrap();
     assert_eq!((p2.max_seen_substeps, p2.stages), (4, 0b11111));
     assert_eq!(
         diff_world_state_2d(&w2a, &w2b),
@@ -1310,4 +1300,106 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
     );
     assert_eq!(WorldStateDiff2d::DigestUnavailable.value(), None);
     assert_eq!(WorldStateDiff3d::<Vec3>::DigestUnavailable.value(), None);
+}
+
+#[test]
+fn unified_break_limits_and_pull_step_hooks_parity_2d_3d() {
+    use baryx::core::scheduler::InlineScheduler;
+    use baryx::d2::{Box2d, ContactContext2d, JointDesc2d, PhysicsHooks2d, SolverContact2d};
+    use baryx::d3::{Box3d, JointDesc3d, JointFrame3d, PhysicsHooks3d, SolverContact3d};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountHooks2d(AtomicUsize);
+    impl PhysicsHooks2d for CountHooks2d {
+        fn modify_solver_contacts(&self, _pair: ContactContext2d, _out: &mut SolverContact2d) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct CountHooks3d(AtomicUsize);
+    impl PhysicsHooks3d for CountHooks3d {
+        fn modify_solver_contacts(&self, _contact: &mut SolverContact3d) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let mut w2 = World2d::new();
+    let a2 = w2.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let b2 = w2
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.5)))
+        .unwrap();
+    w2.attach_shape(
+        a2,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(5.0, 0.5)).unwrap())),
+    )
+    .unwrap();
+    w2.attach_shape(
+        b2,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    let c2 = w2
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(2.0, 0.95)))
+        .unwrap();
+    w2.attach_shape(
+        c2,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    let j2 = w2
+        .create_joint(JointDesc2d::weld(a2, b2, Vec2::ZERO, Vec2::ZERO))
+        .unwrap();
+    assert_eq!(w2.joint_break_limits(j2), Some((None, None)));
+    w2.set_joint_break_limits(j2, Some(120.0), Some(45.0))
+        .unwrap();
+    assert_eq!(w2.joint_break_limits(j2), Some((Some(120.0), Some(45.0))));
+    let hooks2 = CountHooks2d(AtomicUsize::new(0));
+    let mut step2 = w2
+        .begin_step_with_hooks(DT, &InlineScheduler, &hooks2)
+        .unwrap();
+    while step2.continue_step().unwrap() {}
+    step2.finish_step().unwrap();
+    assert!(hooks2.0.load(Ordering::Relaxed) > 0);
+    assert_eq!(w2.user_constraint_count(), 0);
+
+    let mut w3 = World3d::new();
+    let a3 = w3.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let b3 = w3
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5, 0.0)))
+        .unwrap();
+    w3.attach_shape(
+        a3,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(5.0, 0.5, 5.0)).unwrap(),
+        )),
+    )
+    .unwrap();
+    w3.attach_shape(
+        b3,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    let c3 = w3
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(2.0, 0.95, 0.0)))
+        .unwrap();
+    w3.attach_shape(
+        c3,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    let j3 = w3
+        .create_joint(JointDesc3d::fixed(a3, b3, JointFrame3d::default()))
+        .unwrap();
+    assert_eq!(w3.joint_break_limits(j3), Some((None, None)));
+    w3.set_joint_break_limits(j3, Some(120.0), Some(45.0))
+        .unwrap();
+    assert_eq!(w3.joint_break_limits(j3), Some((Some(120.0), Some(45.0))));
+    let hooks3 = CountHooks3d(AtomicUsize::new(0));
+    let mut step3 = w3
+        .begin_step_with_hooks(DT, &InlineScheduler, &hooks3)
+        .unwrap();
+    while step3.continue_step().unwrap() {}
+    step3.finish_step().unwrap();
+    assert!(hooks3.0.load(Ordering::Relaxed) > 0);
+    assert_eq!(w3.user_constraint_count(), 0);
 }

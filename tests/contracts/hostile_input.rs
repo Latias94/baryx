@@ -25,10 +25,10 @@ fn hostile_invalid_inputs_are_atomically_rejected_2d_and_3d() {
         let j = w
             .create_joint(JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO))
             .unwrap();
-        let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
 
         for bad in bads {
-            assert!(w.step_default(bad).is_err());
+            assert!(w.step(bad).is_err());
             assert!(w.shift_origin(Vec2::new(bad, 0.0)).is_err());
             assert!(
                 w.create_body(BodyDesc2d::dynamic_at(Vec2::new(bad, 0.0)))
@@ -53,7 +53,7 @@ fn hostile_invalid_inputs_are_atomically_rejected_2d_and_3d() {
             assert!(w.apply_force(a, Vec2::new(bad, 0.0)).is_err());
             assert!(w.apply_impulse(a, Vec2::new(bad, 0.0)).is_err());
         }
-        assert!(w.step_default(-0.01).is_err());
+        assert!(w.step(-0.01).is_err());
         assert!(w.set_body_damping(a, -0.1, 0.0).is_err());
         assert!(
             w.set_body_mass_properties(a, -1.0, Vec2::ZERO, 1.0)
@@ -86,7 +86,7 @@ fn hostile_invalid_inputs_are_atomically_rejected_2d_and_3d() {
         assert!(w.attach_shape(a, bad_shape).is_err());
 
         assert_eq!(
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
             before,
             "2D rejected invalid inputs mutated world state"
         );

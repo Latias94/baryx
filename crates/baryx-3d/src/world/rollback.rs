@@ -1223,11 +1223,10 @@ mod tests {
     #[test]
     fn failed_core_transaction_restores_material_combiners() {
         let mut w = World3d::new();
-        w.try_set_friction_combiner(Some(|a, _, b, _| a + b))
-            .unwrap();
+        w.set_friction_combiner(Some(|a, _, b, _| a + b)).unwrap();
         let result = w.try_core_transaction(&mut World3dCoreCheckpoint::default(), |w| {
-            w.try_set_friction_combiner(None)?;
-            w.try_set_restitution_combiner(Some(|a, _, _, _| a))?;
+            w.set_friction_combiner(None)?;
+            w.set_restitution_combiner(Some(|a, _, _, _| a))?;
             Err::<(), _>(BAD)
         });
         assert_eq!(result, Err(BAD));

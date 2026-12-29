@@ -30,7 +30,7 @@ trait Scene {
 }
 impl Scene for World2d {
     fn advance(&mut self, dt: f32) {
-        self.step_default(dt).unwrap();
+        self.step(dt).unwrap();
         assert!(self.events().quarantined.is_empty());
     }
     fn visit(&self, mut f: impl FnMut(BodyId, Sample)) {
@@ -732,7 +732,7 @@ fn centered_spin_and_tangent_do_not_spend_normal_budget() {
     let v = Vec2::new(30., -0.033 / DT);
     w2.set_body_velocity(a, v, 120.).unwrap();
     w3.set_body_velocity(b, xy(v), Vec3::Z * 120.).unwrap();
-    w2.step_default(DT).unwrap();
+    w2.step(DT).unwrap();
     w3.step(DT).unwrap();
     for p in [
         xy(w2.body_transform(a).unwrap().p),
@@ -766,7 +766,7 @@ fn fast_bullets_stop_at_zero_thickness_surfaces() {
         .unwrap();
     let [a, b] = balls(&mut w2, &mut w3, -Vec2::X * 1.5, 240., 0.1, 0.);
     for _ in 0..5 {
-        w2.step_default(DT).unwrap();
+        w2.step(DT).unwrap();
         w3.step(DT).unwrap();
         for x in [
             w2.body_transform(a).unwrap().p.x,

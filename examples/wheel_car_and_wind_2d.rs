@@ -167,7 +167,7 @@ fn main() -> Result<(), PhysicsError> {
                     ExplosionDesc2d::new(debris_pos + Vec2::new(-0.8, -0.4), 2.5, 3.0, 18.0);
                 blast_affected = world.explode(blast)?;
             }
-            world.step_default(DT)?;
+            world.step(DT)?;
 
             let py = world.body_transform(plate).unwrap().p.y;
             if py > peak_plate_y {
@@ -186,7 +186,7 @@ fn main() -> Result<(), PhysicsError> {
         let car_x = world.body_transform(chassis).unwrap().p.x;
         let plate_x = world.body_transform(plate).unwrap().p.x;
         Ok(RunMetrics {
-            digest: world.canonical_digest(DigestMode::ExactInternal)?,
+            digest: world.state_digest(DigestMode::ExactInternal)?,
             car_x,
             plate_x,
             peak_plate_y,

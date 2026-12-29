@@ -52,10 +52,8 @@ fn character_2d_inner_proxy_skips_unchanged_pose_and_matches_3d_parity() {
         )
         .unwrap();
     assert_eq!(
-        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        reference
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap()
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        reference.state_digest(DigestMode::ExactInternal).unwrap()
     );
     world.apply_batch_ordered(&mut [ordered]).unwrap();
     assert_eq!(world.body_transform(proxy).unwrap().p, Vec2::X);
@@ -134,7 +132,7 @@ fn character_2d_command_buffer_apply_is_atomic_on_bad_impulse_or_pose() {
         .attach_shape(proxy, ShapeDesc2d::new(circle(0.25)))
         .unwrap();
     let mut commands = baryx_2d::CommandBuffer2d::default();
-    let before = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = world.state_digest(DigestMode::ExactInternal).unwrap();
     for case in 0..6 {
         commands.clear(0);
         commands.push(
@@ -174,7 +172,7 @@ fn character_2d_command_buffer_apply_is_atomic_on_bad_impulse_or_pose() {
             "case {case}"
         );
         assert_eq!(
-            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
             before
         );
         assert_eq!(world.body_transform(proxy).unwrap().p, Vec2::ZERO);

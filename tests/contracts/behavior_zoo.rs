@@ -643,7 +643,7 @@ fn all_2d_shapes_and_all_2d_joint_kinds_behave_stably_under_gravity() {
                 }
             }
             for _ in 0..240 {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
             }
             let p = w.body_transform(id).unwrap().p;
             let (v, omega) = w.body_velocity(id).unwrap();
@@ -820,7 +820,7 @@ fn all_2d_shapes_and_all_2d_joint_kinds_behave_stably_under_gravity() {
     .unwrap();
 
     for _ in 0..240 {
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
     }
 
     assert!(
@@ -930,7 +930,7 @@ fn conveyor_belt_and_kinematic_platform_carry_boxes_2d_and_3d() {
     )
     .unwrap();
     for _ in 0..90 {
-        w2.step_default(DT).unwrap();
+        w2.step(DT).unwrap();
     }
     let cargo2_v = w2.body_velocity(cargo2).unwrap().0;
     assert!(
@@ -1619,13 +1619,13 @@ fn randomized_zero_gravity_collisions_stay_finite_passive_and_simd_exact_2d_and_
             let e0 = ke(&w);
             let mut max_e = e0;
             for _ in 0..40 {
-                w.step_default(DT).unwrap();
+                w.step(DT).unwrap();
                 max_e = max_f32(max_e, ke(&w));
             }
             (
                 e0,
                 max_e,
-                w.canonical_digest(DigestMode2d::ExactInternal).unwrap(),
+                w.state_digest(DigestMode2d::ExactInternal).unwrap(),
             )
         };
         let (e0, max_e, d_scalar) = run(SimdMode::Scalar4);

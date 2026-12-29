@@ -326,7 +326,7 @@ fn v04_oracle_newtons_cradle_2d_and_3d_restitution_propagation() {
         let p_in = v0;
         let ke_in = 0.5 * v0 * v0;
         for _ in 0..10 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
         }
         let states: Vec<(Vec2, f32)> = balls.iter().map(|&b| w.body_velocity(b).unwrap()).collect();
         let vxs: Vec<f32> = states.iter().map(|(v, _)| v.x).collect();
@@ -608,7 +608,7 @@ fn v04_oracle_wheel_joint_2d_natural_frequency_and_zero_lateral_drift() {
         let mut prev_y = w.body_transform(wheel).unwrap().p.y;
         let mut max_lat = 0.0_f32;
         for step in 1..=240 {
-            w.step_default(DT).unwrap();
+            w.step(DT).unwrap();
             let p = w.body_transform(wheel).unwrap().p;
             max_lat = max_f32(max_lat, abs_f32(p.x));
             if prev_y < 0.0 && p.y >= 0.0 {
@@ -666,7 +666,7 @@ fn v04_oracle_wheel_joint_2d_natural_frequency_and_zero_lateral_drift() {
     wg.create_joint(make_wheel(ch, wh, sag_hz, 1.0)).unwrap();
     let mut max_lat_g = 0.0_f32;
     for _ in 0..180 {
-        wg.step_default(DT).unwrap();
+        wg.step(DT).unwrap();
         max_lat_g = max_f32(max_lat_g, abs_f32(wg.body_transform(wh).unwrap().p.x));
     }
     let settled_sag = -wg.body_transform(wh).unwrap().p.y;
@@ -719,7 +719,7 @@ fn v04_oracle_wheel_joint_2d_natural_frequency_and_zero_lateral_drift() {
         } else if step == 75 {
             wl.apply_impulse(wh_l, Vec2::new(1.5, 0.0)).unwrap();
         }
-        wl.step_default(DT).unwrap();
+        wl.step(DT).unwrap();
         let p = wl.body_transform(wh_l).unwrap().p;
         let (v, _) = wl.body_velocity(wh_l).unwrap();
         max_lat_loaded = max_f32(max_lat_loaded, abs_f32(p.x));
@@ -779,7 +779,7 @@ fn v04_oracle_aerodynamic_wind_2d_drag_and_lift_ratios() {
             wake: true,
         };
         w.apply_wind(shape, wind).unwrap();
-        w.step_default(DT).unwrap();
+        w.step(DT).unwrap();
         let (vel, _) = w.body_velocity(plate).unwrap();
         vel * (mass / DT)
     };

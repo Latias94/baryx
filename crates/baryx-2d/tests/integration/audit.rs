@@ -279,7 +279,7 @@ fn kinematic_half_turn_is_committed() {
 fn extreme_density_fails_atomically() {
     let mut w = world();
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
-    let old = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let old = w.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(
         w.attach_shape(
             b,
@@ -290,7 +290,7 @@ fn extreme_density_fails_atomically() {
         ),
         Err(PhysicsError::NonFinite)
     );
-    assert_eq!(old, w.canonical_digest(DigestMode::ExactInternal).unwrap());
+    assert_eq!(old, w.state_digest(DigestMode::ExactInternal).unwrap());
     assert_eq!(w.attach_shape(b, circle(1.0)).unwrap().index, 0);
 }
 
@@ -312,7 +312,7 @@ fn high_friction_remains_encodable() {
         .unwrap();
     }
     w.step_with_scheduler(DT, &InlineScheduler).unwrap();
-    w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    w.state_digest(DigestMode::ExactInternal).unwrap();
     assert!(w.events().quarantined.is_empty());
 }
 
@@ -484,7 +484,7 @@ fn quarantined_body_and_joint_remain_encodable() {
     w.apply_force(b, Vec2::X * f32::MAX).unwrap();
     w.step_with_scheduler(16.0, &InlineScheduler).unwrap();
     assert_eq!(w.events().quarantined[0].body_id, b);
-    w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    w.state_digest(DigestMode::ExactInternal).unwrap();
 }
 
 #[cfg(feature = "f64-world")]
@@ -517,16 +517,13 @@ fn rebase_rejects_previous_position_or_center_overflow_atomically() {
             s.local_transform.p = Vec2::X * 2e38;
             w.attach_shape(b, s).unwrap();
         }
-        let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
         assert_eq!(
             w.set_origin(DVec2::new(-2e38, 0.0)),
             Err(PhysicsError::NonFinite)
         );
         assert_eq!(w.origin(), DVec2::ZERO);
-        assert_eq!(
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            before
-        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
     }
 }
 
@@ -586,19 +583,19 @@ fn quarantined_contact_does_not_poison_future_snapshots() {
     w.apply_force(b, -Vec2::X * f32::MAX).unwrap();
     w.step_with_scheduler(16.0, &InlineScheduler).unwrap();
     assert_eq!(w.events().quarantined[0].body_id, b);
-    w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    w.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(w.events().contacts.len(), 1);
     assert_eq!(w.events().contacts[0].kind, ContactEventKind::End);
     w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert!(w.events().contacts.is_empty());
-    w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    w.state_digest(DigestMode::ExactInternal).unwrap();
 }
 
 #[test]
 fn rejected_zero_mass_and_overflowing_compound_leave_body_intact() {
     let mut w = world();
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
-    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     for density in [0.0, f32::from_bits(1)] {
         assert!(
             w.attach_shape(
@@ -610,20 +607,14 @@ fn rejected_zero_mass_and_overflowing_compound_leave_body_intact() {
             )
             .is_err()
         );
-        assert_eq!(
-            before,
-            w.canonical_digest(DigestMode::ExactInternal).unwrap()
-        );
+        assert_eq!(before, w.state_digest(DigestMode::ExactInternal).unwrap());
     }
     w.attach_shape(b, circle(1.0)).unwrap();
-    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     let mut offset = circle(1.0);
     offset.local_transform.p = Vec2::X * 1e30;
     assert_eq!(w.attach_shape(b, offset), Err(PhysicsError::NonFinite));
-    assert_eq!(
-        before,
-        w.canonical_digest(DigestMode::ExactInternal).unwrap()
-    );
+    assert_eq!(before, w.state_digest(DigestMode::ExactInternal).unwrap());
 }
 
 #[test]
@@ -705,7 +696,7 @@ fn extra_solver_work_and_stage_logs_are_width_invariant() {
             w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         (
-            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
             w.last_determinism_log().entries().to_vec(),
         )
     };

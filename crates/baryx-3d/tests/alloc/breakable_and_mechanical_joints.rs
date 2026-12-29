@@ -38,7 +38,7 @@ fn validate_descriptors_and_thresholds() {
     let before = digest(&w);
     for v in [0., -1., f32::NAN, f32::INFINITY] {
         assert!(w.create_joint(d.with_break_force(v)).is_err());
-        assert!(w.set_joint_break_thresholds(id, None, Some(v)).is_err());
+        assert!(w.set_joint_break_limits(id, None, Some(v)).is_err());
         assert!(
             w.create_joint(JointDesc3d::rack_and_pinion(a, b, Vec3::X, Vec3::Y, v))
                 .is_err()
@@ -76,9 +76,9 @@ fn validate_descriptors_and_thresholds() {
         assert!(w.create_joint(d).is_err());
     }
     assert_eq!(before, digest(&w));
-    w.set_joint_break_thresholds(id, None, Some(1.)).unwrap();
+    w.set_joint_break_limits(id, None, Some(1.)).unwrap();
     assert_ne!(before, digest(&w));
-    w.set_joint_break_thresholds(id, None, None).unwrap();
+    w.set_joint_break_limits(id, None, None).unwrap();
     assert_eq!(before, digest(&w));
 }
 
