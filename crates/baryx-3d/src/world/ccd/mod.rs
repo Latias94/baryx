@@ -42,11 +42,14 @@ pub(super) struct CcdScratch {
     order: BinaryHeap<Reverse<SweepOrder>>,
     clamped: Vec<bool>,
     solid_time: Vec<f32>,
+    bends: Vec<Option<pipeline::Bend>>,
     moving_sensors: Vec<Bvh4Leaf3d>,
     sensor_tree: Bvh4Tree3d,
     sensor_build: Bvh4BuildScratch3d,
     sensor_candidates: Vec<ShapeId>,
     versions: Vec<u32>,
+    #[cfg(feature = "articulation")]
+    tree_versions: Vec<u32>,
     recasts: Vec<usize>,
     recast_count: Vec<u8>,
     pushes: Vec<Option<SweepHit>>,
@@ -122,6 +125,14 @@ fn sweep_frame<P: WorldPos3>(body: &BodySim3d<P>, shape: &ShapeDesc3d) -> (DVec3
 // both endpoints bounds the chord of every point. For a point at radius r,
 // the sagitta is at most r * sin(half_angle)^2 for angles up to pi.
 fn swept_shape(shape: &Shape3d, start: Transform3, arm: Vec3, path: &[(Vec3, Quat)]) -> SweptShape {
+    swept_points(shape, start, arm, path.iter().copied())
+}
+fn swept_points(
+    shape: &Shape3d,
+    start: Transform3,
+    arm: Vec3,
+    path: impl Iterator<Item = Pose>,
+) -> SweptShape {
     let base = shape.compute_aabb(start);
     let mut out = SweptShape {
         bounds: base,
@@ -131,7 +142,7 @@ fn swept_shape(shape: &Shape3d, start: Transform3, arm: Vec3, path: &[(Vec3, Qua
     let mut local = base;
     let sphere_at_pivot = sphere_at_pivot(shape, arm);
     let mut radius = None;
-    for &(next, rotation) in path {
+    for (next, rotation) in path {
         let mut pad = 0.;
         if !sphere_at_pivot && rotation != q {
             let r = *radius.get_or_insert_with(|| {
@@ -208,6 +219,7 @@ impl CcdScratch {
         reserve(&mut self.static_impacts, bodies)?;
         reserve(&mut self.clamped, bodies)?;
         reserve(&mut self.solid_time, bodies)?;
+        reserve(&mut self.bends, bodies)?;
         reserve(&mut self.versions, bodies)?;
         reserve(&mut self.recasts, shapes)?;
         reserve(&mut self.recast_count, bodies)?;
@@ -256,6 +268,10 @@ impl MovingShapes {
         let awake = &s.sets.awake_set;
         let committed = committed.filter(|tree| tree.leaf_count() > LINEAR_TARGETS);
         let mut inflation = SweepInflation::default();
+        if committed.is_some() {
+            self.by_shape.clear();
+            self.by_shape.resize(s.shapes.len(), usize::MAX);
+        }
         for (i, b) in awake.sims.iter().enumerate() {
             let kinematic = s.slot(b.id)?.body_type() == BodyType::Kinematic;
             if awake.states[i].flags != 0 {
@@ -294,7 +310,9 @@ impl MovingShapes {
                         ),
                     });
                 }
-                if committed.is_some() && (!kinematic || solver.tracks.bullets) {
+                if committed.is_some() && !kinematic {
+                    // Prescribed motion always has its own swept leaves.
+                    self.by_shape[id.index as usize] = self.targets.len();
                     inflation.include(s.bounds(sh), bounds);
                 }
                 let leaf = Bvh4Leaf3d {
@@ -315,11 +333,6 @@ impl MovingShapes {
         }
         if self.leaves.len() > LINEAR_TARGETS {
             if committed.is_some_and(|tree| !solver.tracks.bullets || inflation.fits_tree(tree)) {
-                self.by_shape.clear();
-                self.by_shape.resize(s.shapes.len(), usize::MAX);
-                for (i, &(shape, _)) in self.targets.iter().enumerate() {
-                    self.by_shape[shape as usize] = i;
-                }
                 self.reuse = Some(inflation);
             } else if solver.tracks.bullets {
                 self.tree
@@ -339,17 +352,23 @@ impl MovingShapes {
         dynamic: bool,
         mut visit: impl FnMut(u32, f32),
     ) {
-        if !dynamic {
+        let query = self
+            .reuse
+            .as_ref()
+            .map(|r| r.search_area(area))
+            .filter(|a| a.min.is_finite() && a.max.is_finite());
+        if !dynamic || query.is_some() {
             for leaf in &self.kinematic_leaves {
                 if leaf.bounds.intersects(area) && leaf.filter.matches(filter) {
                     let (shape, travel) = self.targets[leaf.leaf_id as usize];
                     visit(shape, travel);
                 }
             }
-            return;
+            if !dynamic {
+                return;
+            }
         }
-        let expanded = self.reuse.as_ref().map(|r| r.search_area(area));
-        if let Some(query) = expanded.filter(|a| a.min.is_finite() && a.max.is_finite()) {
+        if let Some(query) = query {
             awake.query_aabb_with(query, filter, mode, |shape| {
                 let i = self.by_shape[shape as usize];
                 if let Some(leaf) = self.leaves.get(i)
@@ -358,7 +377,7 @@ impl MovingShapes {
                     visit(shape, self.targets[i].1);
                 }
             });
-        } else if expanded.is_none() && self.leaves.len() > LINEAR_TARGETS && self.tree_ready {
+        } else if self.tree_ready {
             self.tree.query_aabb_with(area, filter, mode, |i| {
                 let (shape, travel) = self.targets[i as usize];
                 visit(shape, travel);

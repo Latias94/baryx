@@ -525,23 +525,21 @@ impl Custom {
                 members.clone().zip(members.skip(1)).map(|(a, b)| [a, b])
             })
     }
+    // Enabled dynamic members are joined by edges(), so each block belongs
+    // to at most one of the islands being parked in this batch.
     pub(super) fn slab_supports<'a, P: WorldPos3>(
         &'a self,
         s: &'a State<P>,
-        slab: &'a SleepingIslandSlab3d<P>,
-    ) -> impl Iterator<Item = BodyId> + 'a {
+        mut key_for: impl FnMut(BodyId) -> Option<BodyId> + 'a,
+    ) -> impl Iterator<Item = (BodyId, BodyId)> + 'a {
         self.blocks
             .iter()
-            .filter(move |block| {
-                block.enabled(s)
-                    && block
-                        .object
-                        .bodies()
-                        .iter()
-                        .chain(&block.supports)
-                        .any(|id| slab.bodies.iter().any(|b| b.id == *id))
+            .filter(move |b| b.enabled(s))
+            .flat_map(move |b| {
+                let members = b.object.bodies().iter().chain(&b.supports).copied();
+                let key = members.clone().find_map(&mut key_for);
+                members.filter_map(move |id| Some((key?, id)))
             })
-            .flat_map(|block| block.object.bodies().iter().chain(&block.supports).copied())
     }
     pub(super) fn has_active<P: WorldPos3>(&self, s: &State<P>) -> bool {
         self.blocks.iter().any(|b| b.eligible(s))

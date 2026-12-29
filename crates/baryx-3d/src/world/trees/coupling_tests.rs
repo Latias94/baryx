@@ -123,6 +123,13 @@ fn unchanged_and_sleeping_links_share_the_published_bvh() {
 
 #[test]
 fn midstep_tree_failure_restores_rigid_and_remains_isolated() {
+    check_midstep_rollback(false);
+}
+#[test]
+fn translation_locked_rotor_rolls_back_eccentric_link_impulse() {
+    check_midstep_rollback(true);
+}
+fn check_midstep_rollback(rotor: bool) {
     let mut w = world();
     let id = floating_tree(&mut w);
     let link = w.articulation_link(id, 0).unwrap();
@@ -133,6 +140,14 @@ fn midstep_tree_failure_restores_rigid_and_remains_isolated() {
     body.linear_velocity = -Vec3::X * 2.;
     let b = w.create_body(body).unwrap();
     w.attach_shape(b, ball(0.5)).unwrap();
+    if rotor {
+        w.set_body_mass_properties(b, 1., Vec3::Y, SymMat3::from_diagonal(Vec3::ONE))
+            .unwrap();
+        w.set_body_locked_axes(b, LockedAxes3d::TRANSLATION_LOCKED)
+            .unwrap();
+        w.apply_articulation_link_impulse(link, Vec3::ZERO, Vec3::X * 2., Vec3::ZERO)
+            .unwrap();
+    }
     w.step(0.01).unwrap();
     assert!(
         w.events
@@ -157,7 +172,12 @@ fn midstep_tree_failure_restores_rigid_and_remains_isolated() {
         &mut w.events,
     )
     .unwrap();
-    assert_ne!(states[0].lin_vel, Vec3::ZERO);
+    if rotor {
+        assert_eq!(states[0].lin_vel, Vec3::ZERO);
+        assert_ne!(states[0].ang_vel, Vec3::ZERO);
+    } else {
+        assert_ne!(states[0].lin_vel, Vec3::ZERO);
+    }
     // A later response fails after successful rigid scatter in the same substep.
     for end in &mut t.rows[0].ends {
         if let End::Link { arm, .. } = end {
@@ -176,6 +196,7 @@ fn midstep_tree_failure_restores_rigid_and_remains_isolated() {
     .unwrap();
     assert!(t.entries[0].quarantined);
     assert_eq!(states[0].lin_vel, Vec3::ZERO);
+    assert_eq!(states[0].ang_vel, Vec3::ZERO);
     t.dedup_hits(w.s.config, &mut w.events);
     t.finish_tick(0.01, cfg, Vec3::ZERO, &mut w.events, &mut states)
         .unwrap();
@@ -648,7 +669,7 @@ fn hit_threshold_applies_to_peak_speed_after_summing_substep_loads() {
         row.hit.as_mut().unwrap().1 = speed;
         row.cache.lambda = load;
         row.extra_load = 0.;
-        t.commit_substep(&mut events).unwrap();
+        t.commit_substep(0, 1, &mut events).unwrap();
     }
     t.dedup_hits(w.s.config, &mut events);
     assert_eq!(events.contacts.len(), 1);
@@ -1567,4 +1588,166 @@ fn failed_second_tree_stage_does_not_publish_first_impulse() {
     for e in v.entries.iter() {
         assert_eq!(e.tree.link_velocity(0).unwrap().linear, Vec3::ZERO);
     }
+}
+
+#[test]
+fn stopped_floating_link_invalidates_old_hits_and_intercepts_later_crossing_bullet() {
+    for (x, expected) in [(2., -0.5), (8., 2.)] {
+        let mut w = world();
+        let link = moving_link(&mut w, Vec3::ZERO, Vec3::X * 100., Vec3::ZERO, ball(0.4));
+        // The head-on impact stops the root at x=2, t=0.2. The crossing is at t=0.8.
+        // The small bullets have disjoint swept boxes after the first stop.
+        bullet(&mut w, Vec3::X * 4.5, -Vec3::X * 100., 0.1);
+        let later = bullet(&mut w, Vec3::new(x, -8., 0.), Vec3::Y * 100., 0.1);
+        w.step(0.1).unwrap();
+        assert!(w.events.quarantined.is_empty());
+        let root = w.articulation_link_pose(link).unwrap().p;
+        assert!((root.x - 2.).abs() < 1e-3, "{root:?}");
+        let p = w.body_transform(later).unwrap().p;
+        assert!((p.y - expected).abs() < 1e-3, "{p:?}");
+    }
+}
+
+#[test]
+fn bullet_stop_restores_continuous_spherical_twist_for_binary_replay() {
+    for initial in [0., 3.05] {
+        let mut w = world();
+        let body = LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE);
+        let mut tree = ArticulationTree::new(Base::Floating(body), Transform3::IDENTITY).unwrap();
+        tree.add_link(
+            0,
+            Transform3::IDENTITY,
+            body,
+            ArticulationJoint::Spherical {
+                swing_limit: None,
+                twist_limit: Some((-1., 3.13)),
+                drive: None,
+            },
+            JointState {
+                orientation: Quat::from_axis_angle(Vec3::X, initial),
+                velocity: Vec3::X * 4.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tree.set_joint_soft_limit(1, crate::ArticulationSoftLimit::new(0.001, 0.))
+            .unwrap();
+        let id = w.create_articulation(tree).unwrap();
+        let root = w.articulation_link(id, 0).unwrap();
+        w.attach_articulation_shape(root, ball(0.25)).unwrap();
+        bullet(&mut w, -Vec3::X * 2.5, Vec3::X * 40., 0.25);
+        w.step(0.1).unwrap();
+        assert!(w.events.quarantined.is_empty());
+        let t = &w.s.trees.entries[0].tree;
+        let angle = t.soft_twist_branch[1].unwrap();
+        assert!((angle - (initial + 0.2)).abs() < 1e-3, "{angle}");
+        assert!(crate::articulation::verify_soft_twist_branch_matches(
+            t.states[1].joint.orientation,
+            angle
+        ));
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut copy = world();
+        copy.decode_binary_state(&bytes).unwrap();
+        assert_eq!(
+            copy.state_digest(DigestMode::ExactInternal).unwrap(),
+            w.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+}
+
+#[test]
+fn oversized_link_sensor_cannot_hold_one_way_passage_open() {
+    let mut w = world();
+    let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let platform = w
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::HalfSpace(
+                HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
+            )),
+        )
+        .unwrap();
+    w.set_one_way_surface(platform, Some(OneWaySurface3d { normal: Vec3::Y }))
+        .unwrap();
+    let link = moving_link(&mut w, Vec3::Y, Vec3::ZERO, Vec3::ZERO, ball(0.5));
+    let mut sensor = ball(2.);
+    sensor.is_sensor = true;
+    w.attach_articulation_shape(link, sensor).unwrap();
+    w.request_articulation_drop_through(link, platform).unwrap();
+    w.step(0.01).unwrap();
+    assert!(w.s.passage.links.is_empty());
+}
+
+#[test]
+fn unrelated_extra_substeps_preserve_finished_link_warm_start() {
+    let run = |extra| {
+        let mut w = world();
+        let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y)).unwrap();
+        w.attach_shape(floor, ball(0.5)).unwrap();
+        moving_link(&mut w, Vec3::ZERO, -Vec3::Y * 2., Vec3::ZERO, ball(0.5));
+        let mut d = BodyDesc3d::dynamic_at(Vec3::X * 10.);
+        d.extra_substeps = extra;
+        let other = w.create_body(d).unwrap();
+        w.attach_shape(other, ball(0.5)).unwrap();
+        w.step(0.01).unwrap();
+        assert_eq!(w.s.trees.entries[0].steps, 1);
+        assert_eq!(w.s.trees.cache.len(), 1);
+        let c = w.s.trees.cache[0];
+        assert!(c.lambda > 0.);
+        (c.lambda, c.last_h, c.tangent, c.angular)
+    };
+    assert_eq!(run(0), run(4));
+}
+
+#[test]
+fn late_link_bounds_failure_discards_only_rolled_back_solved_callbacks() {
+    #[derive(Default)]
+    struct Hook(::core::cell::RefCell<Vec<[BodyId; 2]>>);
+    impl PhysicsHooks3d for Hook {
+        fn modify_solver_contacts(&self, _: &mut SolverContact3d) {}
+        fn on_contact_solved(&self, pair: ContactContext3d, _: ContactImpulse3d) {
+            self.0.borrow_mut().push([pair.a.1, pair.b.1]);
+        }
+    }
+    let hook = Hook::default();
+    let mut w = world();
+    let links = [0., 5.].map(|x| {
+        let floor = w
+            .create_body(BodyDesc3d::static_at(Vec3::X * x - Vec3::Y))
+            .unwrap();
+        w.attach_shape(floor, ball(0.5)).unwrap();
+        moving_link(&mut w, Vec3::X * x, -Vec3::Y * 2., Vec3::ZERO, ball(0.5))
+    });
+    let dt = 0.01;
+    w.prepare_step_stages(dt).unwrap();
+    for stage in [
+        TaskKind::BroadPhasePairs,
+        TaskKind::NarrowPhaseCollide,
+        TaskKind::SolverGang,
+    ] {
+        w.execute_step_stage(
+            stage,
+            dt,
+            &InlineScheduler,
+            &AllowAllContactFilter,
+            Some(&hook),
+        )
+        .unwrap();
+    }
+    assert_eq!(w.s.trees.solved.len(), 2);
+    w.s.trees.entries[0].tree.states[0].world.p.x = f32::NAN;
+    w.execute_step_stage(
+        TaskKind::FinalizeBodies,
+        dt,
+        &InlineScheduler,
+        &AllowAllContactFilter,
+        Some(&hook),
+    )
+    .unwrap();
+    w.commit_step_stages(Some(&hook)).unwrap();
+    assert_eq!(w.events.quarantined[0].body_id, links[0].0.body());
+    let calls = hook.0.borrow();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains(&links[1].0.body()));
 }

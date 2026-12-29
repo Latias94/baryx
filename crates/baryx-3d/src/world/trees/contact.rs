@@ -462,7 +462,7 @@ impl<P: WorldPos3> Trees<P> {
             awake_trees += 1;
             any_self_collision |= e.tree.self_collision();
             for (j, c) in e.shapes.iter().enumerate() {
-                if c.desc.is_sensor || c.desc.shape.is_empty() {
+                if !c.is_solid() {
                     continue;
                 }
                 let bounds = e.collider_bounds(c, pad.x)?;
@@ -783,7 +783,7 @@ impl<P: WorldPos3> Trees<P> {
             let (platform, id) = passage.links[i];
             let e = self.get(id.0)?;
             let mut overlap = false;
-            for c in e.shapes.iter().filter(|c| c.link == id.1) {
+            for c in e.shapes.iter().filter(|c| c.link == id.1 && c.is_solid()) {
                 if self.pair_overlaps_with(rigid, awake_states, [platform, c.id])? {
                     overlap = true;
                     break;
@@ -965,7 +965,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let sleeper = &self.s.trees.entries[i];
                 let mut touched = false;
                 for collider in sleeper.shapes.iter() {
-                    if collider.desc.is_sensor || collider.desc.shape.is_empty() {
+                    if !collider.is_solid() {
                         continue;
                     }
                     let area = sleeper.collider_bounds(collider, pad)?;
@@ -1022,7 +1022,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 continue;
             }
             for c in e.shapes.iter() {
-                if c.desc.is_sensor || c.desc.shape.is_empty() {
+                if !c.is_solid() {
                     continue;
                 }
                 let motion = e.tree.link_velocity(c.link).and_then(|v| {
@@ -1210,7 +1210,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.preflight_wakes()?;
         self.commit_wakes()
     }
-    /// Ignore this platform until the last collider of the link separates.
+    /// Ignore this platform until the last solid collider of the link separates.
     pub fn request_articulation_drop_through(
         &mut self,
         link: ArticulationLinkId,

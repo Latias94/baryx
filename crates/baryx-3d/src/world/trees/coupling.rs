@@ -708,6 +708,7 @@ impl<P: WorldPos3> Trees<P> {
         let t = self;
         if step == 0 {
             t.hit_start = events.contacts.len();
+            t.completed.clear();
         }
         for e in &mut t.entries {
             if !e.sleeping && !e.quarantined && step < e.steps {
@@ -981,12 +982,8 @@ impl<P: WorldPos3> Trees<P> {
                 continue;
             }
             for end in row.ends {
-                if let End::Body {
-                    index: Some(i),
-                    mass,
-                    ..
-                } = end
-                    && mass != Vec3::ZERO
+                if let End::Body { index: Some(i), .. } = end
+                    && end.is_movable()
                 {
                     self.transaction.rigid[i].get_or_insert(*v.state(i));
                 }
@@ -1008,12 +1005,8 @@ impl<P: WorldPos3> Trees<P> {
                         continue;
                     } else {
                         for end in row.ends {
-                            if let End::Body {
-                                index: Some(i),
-                                mass,
-                                ..
-                            } = end
-                                && mass != Vec3::ZERO
+                            if let End::Body { index: Some(i), .. } = end
+                                && end.is_movable()
                             {
                                 *v.state(i) = BodyState3d {
                                     flags: 1,
@@ -1121,16 +1114,37 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
-    pub(in crate::world) fn commit_substep(&mut self, events: &mut StepEvents) -> Res {
+    // Later islands can regather a finished manifold with zero loads. Only
+    // rows prepared for this substep have a clock and can publish a result.
+    fn can_publish(&self, row: &Row) -> bool {
+        row.cache.last_h > 0.
+            && row.ends.iter().all(|end| match end {
+                End::Link { tree, .. } => {
+                    !self.entries[*tree].quarantined && !self.transaction.blocked(*tree)
+                }
+                End::Body { .. } => true,
+            })
+    }
+    pub(in crate::world) fn commit_substep(
+        &mut self,
+        step: u32,
+        steps: u32,
+        events: &mut StepEvents,
+    ) -> Res {
         self.cache.clear();
         for r in &self.rows {
-            if r.ends
-                .iter()
-                .any(|end| matches!(end, End::Link { tree, .. } if self.entries[*tree].quarantined || self.transaction.blocked(*tree)))
-            {
+            if !self.can_publish(r) {
                 continue;
             }
-            self.cache.push(r.cache);
+            if step + 1 < steps && step + 1 == r.step_budget(&self.entries).0 {
+                // Keep finished rows apart from the warm starts for the next substep.
+                self.completed
+                    .try_reserve(1)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                self.completed.push(r.cache);
+            } else {
+                self.cache.push(r.cache);
+            }
             let normal_impulse = r.cache.lambda + r.extra_load;
             if let Some(([body_a, body_b], approach_speed)) = r.hit
                 && normal_impulse > 0.
@@ -1148,9 +1162,15 @@ impl<P: WorldPos3> Trees<P> {
                 });
             }
         }
+        if step + 1 == steps && !self.completed.is_empty() {
+            let total = self.cache.len() + self.completed.len();
+            reserve(&mut self.cache, total)?;
+            self.cache.append(&mut self.completed);
+            self.cache.sort_unstable_by_key(|c| c.key);
+        }
         Ok(())
     }
-    fn failed_pair(&self, bodies: [BodyId; 2]) -> bool {
+    pub(in crate::world) fn failed_pair(&self, bodies: [BodyId; 2]) -> bool {
         bodies.into_iter().any(|id| {
             id.generation & 1 == 0
                 && self
@@ -1176,11 +1196,7 @@ impl<P: WorldPos3> Trees<P> {
             .chunk_by(|a, b| a.cache.key.0 == b.cache.key.0 && a.cache.key.1 == b.cache.key.1)
         {
             let first = &group[0];
-            if first
-                .ends
-                .iter()
-                .any(|end| matches!(end, End::Link { tree, .. } if self.entries[*tree].quarantined || self.transaction.blocked(*tree)))
-            {
+            if !self.can_publish(first) {
                 continue;
             }
             let bodies = first.ends.map(|end| match end {

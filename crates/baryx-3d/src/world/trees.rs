@@ -47,6 +47,11 @@ struct Collider {
     link: usize,
     desc: ShapeDesc3d,
 }
+impl Collider {
+    fn is_solid(&self) -> bool {
+        !self.desc.is_sensor && !self.desc.shape.is_empty()
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) struct Policy<'a> {
     pub filter: &'a dyn PureParallelContactFilter,
@@ -193,6 +198,14 @@ enum End {
         inertia: SymMat3,
     },
 }
+impl End {
+    fn is_movable(self) -> bool {
+        match self {
+            Self::Link { .. } => true,
+            Self::Body { mass, inertia, .. } => mass != Vec3::ZERO || inertia != SymMat3::ZERO,
+        }
+    }
+}
 struct Row {
     point_index: usize,
     extra_load: f32,
@@ -235,6 +248,9 @@ pub(super) struct LinkPath<'a> {
     parts: usize,
 }
 impl LinkPath<'_> {
+    pub(super) fn stop(&self) -> Option<f32> {
+        self.motion.stop
+    }
     pub(super) fn len(&self) -> usize {
         self.motion.steps().max(1) * self.parts
     }
@@ -267,6 +283,7 @@ pub(super) struct Trees<P> {
     spare: Vec<Entry<P>>,
     empty: EmptyTopology,
     cache: Vec<Impulse>,
+    completed: Vec<Impulse>,
     // Validity is tick-local. Both storage arrays retain their high-water capacity.
     sampling: bool,
     sweeps: Vec<LinkSweep>,
@@ -517,7 +534,7 @@ impl<P: WorldPos3> Trees<P> {
         }
         for (e, motion) in self.entries.iter().zip(&self.motions) {
             for c in e.shapes.iter() {
-                if c.desc.is_sensor || c.desc.shape.is_empty() {
+                if !c.is_solid() {
                     continue;
                 }
                 let sample = self.sweeps.get(c.id.index as usize).ok_or(BAD)?;
@@ -665,7 +682,22 @@ impl<P: WorldPos3> Trees<P> {
         e.tree.commit_impulses();
         e.wake();
     }
-    fn index(&self, id: ArticulationId) -> Res<usize> {
+    pub(super) fn sweep_stop(&self, index: usize) -> Option<f32> {
+        self.motions.get(index)?.stop
+    }
+    pub(super) fn visit_stopped_shapes(
+        &self,
+        index: usize,
+        pad: f32,
+        mut visit: impl FnMut(Aabb3, CollisionFilter),
+    ) -> Res {
+        let e = &self.entries[index];
+        for c in e.shapes.iter().filter(|c| c.is_solid()) {
+            visit(e.collider_bounds(c, pad)?, c.desc.filter);
+        }
+        Ok(())
+    }
+    pub(super) fn index(&self, id: ArticulationId) -> Res<usize> {
         self.entries
             .binary_search_by_key(&id, |e| e.id)
             .map_err(|_| BAD)
@@ -857,10 +889,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let origin = entry.origin;
         let pad = self.s.config.speculative_distance;
         self.broad.wakes.clear();
-        for c in shapes
-            .iter()
-            .filter(|c| !c.desc.is_sensor && !c.desc.shape.is_empty())
-        {
+        for c in shapes.iter().filter(|c| c.is_solid()) {
             let shape = ::core::slice::from_ref(c);
             let old = Entry::bounds(&self.s.trees.entries[index].tree, shape, origin, pad)?;
             self.collect_aabb(old, c.desc.filter);

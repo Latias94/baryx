@@ -12,6 +12,8 @@ pub(super) struct SweepScene<'a, P> {
     pub(super) static_tree: &'a Bvh4Tree3d,
     pub(super) awake: &'a Bvh4Tree3d,
     pub(super) moving: &'a MovingShapes,
+    #[cfg(feature = "articulation")]
+    pub(super) tree_versions: &'a [u32],
     pub(super) versions: &'a [u32],
     pub(super) cutoffs: &'a [f32],
     pub(super) finals: &'a [BodyState3d],

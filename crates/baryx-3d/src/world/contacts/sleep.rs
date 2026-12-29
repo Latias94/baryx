@@ -220,6 +220,12 @@ impl<P: WorldPos3> World3dCore<P> {
         })
     }
 
+    pub(in crate::world) fn finalize_ccd_contacts(&mut self, prev_contacts: usize) {
+        if self.s.contacts.pairs.len() != prev_contacts && self.s.contacts.sort_by_key() {
+            self.broad.contact_index.reset();
+        }
+    }
+
     pub(in crate::world) fn finalize(
         &mut self,
         dt: f32,
@@ -442,6 +448,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let has_serial = any_serial.load(::core::sync::atomic::Ordering::Relaxed);
             if has_serial {
+                let prev_contacts = self.s.contacts.pairs.len();
                 for i in 0..len {
                     if self.broad.finalize_proxy[i].flags & FIN_SERIAL == 0 {
                         continue;
@@ -494,6 +501,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         self.broad.finalize_proxy[i].flags |= FIN_QUARANTINED;
                     }
                 }
+                self.finalize_ccd_contacts(prev_contacts);
             }
             if sleeping {
                 let _ = self.refresh_islands()?;
@@ -637,12 +645,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 self.finalized[i] = Some(self.finalize_compound(b, v, slot, dt, sleeping)?);
             }
-            if self.s.contacts.pairs.len() != prev_contacts && self.s.contacts.sort_by_key() {
-                self.broad.contact_index.reset();
-            }
+            self.finalize_ccd_contacts(prev_contacts);
             self.time_ccd(|world| world.sensor_sweeps(filter, staged))?;
             #[cfg(feature = "articulation")]
             if !self.s.trees.is_empty() {
+                let before = self.events.quarantined.len();
                 self.s.trees.finish_tick(
                     dt,
                     self.s.config,
@@ -650,6 +657,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     &mut self.events,
                     &mut self.s.sets.awake_set.states,
                 )?;
+                if self.events.quarantined.len() != before {
+                    self.broad.hook_cache.discard_failed(&self.s.trees);
+                }
                 // Rebuild any staged publication invalidated by a late tree fault.
                 for &i in self.s.trees.restored_rigids() {
                     let awake = &self.s.sets.awake_set;
@@ -920,8 +930,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 true
             }
         });
+        let custom = self
+            .s
+            .custom
+            .slab_supports(&self.s, |id| job(id).map(|i| jobs[i].bodies[0].id));
+        Self::index_supports(&self.s, &mut self.broad.supports, custom, true);
         jobs.sort_unstable_by_key(|s| ::core::cmp::Reverse(s.bodies[0].id));
         while let Some(slab) = self.pools.freezing.pop() {
+            self.index_slab_edges(&slab, true);
             self.install_slab(slab)?;
         }
         Ok(())
@@ -937,10 +953,10 @@ impl<P: WorldPos3> World3dCore<P> {
             sleep_drift: Default::default(),
             ..*self.s.sim(self.s.slot(id)?)
         });
+        self.index_slab(&slab, true);
         self.install_slab(slab)
     }
     fn install_slab(&mut self, slab: Arc<SleepingIslandSlab3d<P>>) -> Res {
-        self.index_slab(&slab, true);
         members_for_slab(&slab, &mut self.broad.members);
         for b in &slab.bodies {
             let s = self.s.slot(b.id)?;
@@ -1054,5 +1070,52 @@ fn reserves_finalize_and_pair_buffers() {
 impl Broad {
     pub(in crate::world) fn reserve_finalize(&mut self, bodies: usize) -> Res {
         rollback::reserve(&mut self.finalize_proxy, bodies)
+    }
+}
+
+#[test]
+fn batch_sleep_indexes_static_anchors_with_linear_custom_member_visits() {
+    use ::core::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Clone)]
+    struct Anchor([BodyId; 2], Arc<AtomicUsize>);
+    impl UserConstraint for Anchor {
+        fn bodies(&self) -> &[BodyId] {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            &self.0
+        }
+    }
+    impl UserConstraint3d for Anchor {
+        fn prevents_sleep(&self) -> bool {
+            false
+        }
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+            (Vec3::ZERO, Vec3::ZERO)
+        }
+        fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Res {
+            Ok(())
+        }
+    }
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let visits = Arc::new(AtomicUsize::new(0));
+    let mut pairs = Vec::new();
+    for i in 0..64 {
+        let p = Vec3::X * i as f32;
+        let b = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+        let a = w.create_body(BodyDesc3d::static_at(p)).unwrap();
+        w.register_user_constraint(Anchor([b, a], visits.clone()))
+            .unwrap();
+        pairs.push((b, a));
+    }
+    w.step(0.01).unwrap();
+    w.broad.sleep.clear();
+    for &(body, _) in &pairs {
+        w.broad.sleep.push(w.islands.island_of(body.index).unwrap());
+    }
+    visits.store(0, Ordering::Relaxed);
+    w.freeze_ready().unwrap();
+    assert!(visits.load(Ordering::Relaxed) <= 3 * pairs.len());
+    for (body, anchor) in pairs {
+        assert_eq!(w.is_body_awake(body), Some(false));
+        assert_eq!(w.broad.supports[anchor.index as usize], [body]);
     }
 }

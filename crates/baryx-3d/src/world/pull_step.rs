@@ -452,6 +452,13 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(h) = hooks {
             self.broad.hook_cache.publish_solved(h);
         }
+        debug_assert!(
+            self.s
+                .contacts
+                .live_pairs()
+                .is_sorted_by(|a, b| a.key < b.key)
+        );
+        debug_assert!(self.s.links.iter().is_sorted_by(|a, b| a.id < b.id));
         self.profile.mark(9);
         Ok(())
     }

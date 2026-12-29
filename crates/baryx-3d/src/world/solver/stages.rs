@@ -582,7 +582,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 #[cfg(feature = "articulation")]
                 if TREES {
                     gang.serial(|| {
-                        trees.commit_substep(events)?;
+                        trees.commit_substep(step, steps, events)?;
                         if self.policy.hooks.is_some() {
                             trees.capture_solved();
                         }

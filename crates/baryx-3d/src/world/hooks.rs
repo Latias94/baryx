@@ -901,6 +901,11 @@ impl HookCache {
             }
         }
     }
+    #[cfg(feature = "articulation")]
+    pub(super) fn discard_failed(&mut self, trees: &Trees<impl WorldPos3>) {
+        self.solved
+            .retain(|(pair, _)| !trees.failed_pair([pair.a.1, pair.b.1]));
+    }
     pub(super) fn publish_solved(&mut self, h: &dyn PhysicsHooks3d) {
         self.solved
             .sort_unstable_by_key(|(c, _)| (c.a.0, c.b.0, c.continuous, c.patch));

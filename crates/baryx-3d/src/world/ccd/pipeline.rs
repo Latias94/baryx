@@ -1,8 +1,59 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct Bend {
+    time: f32,
+    pose: Pose,
+    until: f32,
+}
+
+// Both sides of a sensor cast follow their own solver grid up to impact,
+// then translate to the published endpoint (possibly stopped a second time).
+#[derive(Clone, Copy)]
+struct SensorPath<'a> {
+    grid: &'a [Pose],
+    bend: Bend,
+    end: Pose,
+}
+impl SensorPath<'_> {
+    fn points(self) -> impl Iterator<Item = Pose> {
+        self.grid
+            .iter()
+            .copied()
+            .enumerate()
+            .take_while(move |(i, _)| (i + 1) as f32 / (self.grid.len() as f32) < self.bend.time)
+            .map(|(_, pose)| pose)
+            .chain([self.bend.pose, self.end])
+    }
+    fn next(self, i: usize, t: f32) -> f32 {
+        if t < self.bend.time {
+            min_f32(self.bend.time, i as f32 / self.grid.len().max(1) as f32)
+        } else if t < self.bend.until {
+            self.bend.until
+        } else {
+            1.
+        }
+    }
+    fn sample(self, i: usize, t: f32) -> Pose {
+        let Bend { time, pose, until } = self.bend;
+        if t >= until {
+            return self.end;
+        }
+        if t >= time {
+            return (
+                pose.0 + (self.end.0 - pose.0) * ((t - time) / (until - time)),
+                pose.1,
+            );
+        }
+        if self.grid.is_empty() {
+            return sample_stopped(self.grid, i, t, time, pose.0, pose.1);
+        }
+        sample_path(self.grid, i, t, pose.0, pose.1)
+    }
+}
+
 impl<P: WorldPos3> World3dCore<P> {
-    // The discrete table owns endpoint overlaps. Only publish complete passes
-    // through a sensor on the open interval preceding the first solid impact.
+    // The discrete table owns endpoint overlaps. Sweeps publish complete passes.
     pub(in crate::world) fn sensor_sweeps(
         &mut self,
         filter: &dyn PureParallelContactFilter,
@@ -82,6 +133,29 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let mode = self.s.config.simd_mode;
         let limit = self.limits.map_or(baryx_core::MAX_DENSE_SLOTS, |v| v.2);
+        let path_for = |i: usize| -> Res<_> {
+            let b = &self.s.sets.awake_set.sims[i];
+            let v = self.s.sets.awake_set.states[i];
+            let stop = self.broad.ccd.solid_time[i];
+            let grid = self.solver.path(i);
+            let end = if stop < 1. && !staged {
+                let final_sim = &self.finalized[i].as_ref().ok_or(BAD)?.sim;
+                (
+                    final_sim.com_delta(b),
+                    final_sim.rotation * b.rotation.conjugate(),
+                )
+            } else if stop < 1. {
+                (v.delta_pos, v.delta_rot)
+            } else {
+                grid.last().copied().unwrap_or((v.delta_pos, v.delta_rot))
+            };
+            let bend = self.broad.ccd.bends[i].unwrap_or(Bend {
+                time: stop,
+                pose: end,
+                until: stop,
+            });
+            Ok(SensorPath { grid, bend, end })
+        };
         let moving = &mut self.broad.ccd.moving_sensors;
         moving.clear();
         // A visitor can cross a sensor that starts and ends outside its own
@@ -95,17 +169,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 if !d.is_sensor || d.shape.is_empty() {
                     continue;
                 }
-                let v = if staged {
-                    self.broad.ccd.states[i]
-                } else {
-                    self.s.sets.awake_set.states[i]
-                };
-                let end = [(v.delta_pos, v.delta_rot)];
-                let path = self.solver.path(i);
-                let path = if path.is_empty() { &end[..] } else { path };
+                let path = path_for(i)?;
                 let (origin, start) = sweep_frame(b, d);
                 let arm = b.rotation.rotate(d.local_transform.p - b.center);
-                let swept = swept_shape(&d.shape, start, arm, path);
+                let swept = swept_points(&d.shape, start, arm, path.points());
                 let bounds = Aabb3::from_f64_offset(swept.bounds, origin);
                 if bounds.min.is_finite() && bounds.max.is_finite() {
                     moving.push(Bvh4Leaf3d {
@@ -130,9 +197,8 @@ impl<P: WorldPos3> World3dCore<P> {
             } else {
                 self.s.state(slot)
             };
-            let path = self.solver.path(i);
-            let cutoff = self.broad.ccd.solid_time[i];
-            if cutoff <= 0. || v.flags != 0 {
+            let path = path_for(i)?;
+            if v.flags != 0 {
                 continue;
             }
             let mut cursor = b.head;
@@ -145,9 +211,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let arm = b.rotation.rotate(da.local_transform.p - b.center);
                 let (origin, initial) = sweep_frame(b, da);
-                let end = [(v.delta_pos, v.delta_rot)];
-                let path = if path.is_empty() { &end[..] } else { path };
-                let swept = swept_shape(&da.shape, initial, arm, path);
+                let swept = swept_points(&da.shape, initial, arm, path.points());
                 let scan_static = da.is_sensor
                     || slot.flags() & body_flags::IS_BULLET != 0
                     || swept.travel >= sweep_threshold(&da.shape, self.s.config);
@@ -267,29 +331,31 @@ impl<P: WorldPos3> World3dCore<P> {
                         continue;
                     }
                     let other_arm = target.rotation.rotate(ds.local_transform.p - target.center);
-                    let delta = final_target.com_delta(target);
-                    let spin = final_target.rotation * target.rotation.conjugate();
-                    let stop = if ss.set_index == SET_AWAKE {
-                        self.broad.ccd.solid_time[ss.local_index as usize]
+                    let zero = (Vec3::ZERO, Quat::IDENTITY);
+                    let target_path = if ss.set_index == SET_AWAKE {
+                        path_for(ss.local_index as usize)?
                     } else {
-                        1.
+                        SensorPath {
+                            grid: &[],
+                            bend: Bend {
+                                time: 1.,
+                                pose: zero,
+                                until: 1.,
+                            },
+                            end: zero,
+                        }
                     };
-                    let target_path = if ss.set_index == SET_AWAKE && stop >= 1. {
-                        self.solver.path(ss.local_index as usize)
-                    } else {
-                        &[]
-                    };
-                    let mut prev = (Vec3::ZERO, Quat::IDENTITY);
-                    let mut other_prev = prev;
-                    let mut time = cutoff;
+                    let mut prev = zero;
+                    let mut other_prev = zero;
+                    let mut time = 1.;
                     let mut t = 0.;
                     let (mut vi, mut si) = (1, 1);
                     while t < time {
-                        let vt = vi as f32 / path.len() as f32;
-                        let st = si as f32 / target_path.len().max(1) as f32;
-                        let next = min_f32(min_f32(vt, st), if t < stop { stop } else { 1. });
-                        let (p, q) = sample_path(path, vi, next, v.delta_pos, v.delta_rot);
-                        let target_next = sample_stopped(target_path, si, next, stop, delta, spin);
+                        let vt = path.next(vi, t);
+                        let st = target_path.next(si, t);
+                        let next = min_f32(vt, st);
+                        let (p, q) = path.sample(vi, next);
+                        let target_next = target_path.sample(si, next);
                         let dt = next - t;
                         let r = prev.1.rotate(arm);
                         let start = Transform3 {
@@ -333,7 +399,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         visitor_body: visitor.owner,
                         entered: true,
                     };
-                    if time < cutoff {
+                    if time < 1. {
                         if self.s.sensors.passes.len() >= limit {
                             return Err(PhysicsError::CapacityExceeded);
                         }
@@ -349,6 +415,7 @@ impl<P: WorldPos3> World3dCore<P> {
     fn reschedule_bullets(
         &mut self,
         index: usize,
+        #[cfg(feature = "articulation")] stopped_tree: Option<usize>,
         frontier: f32,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
@@ -357,19 +424,11 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut target = self.s.sets.awake_set.sims[index];
         (target.position, target.rotation) = target.integrated_pose(c.states[index]);
         c.recasts.clear();
-        let mut cursor = target.head;
-        while let Some(id) = cursor {
-            let shape = self.s.shape(id)?;
-            cursor = shape.next;
-            let d = shape.data();
-            if d.is_sensor || d.shape.is_empty() {
-                continue;
-            }
-            let bounds = proxy_bounds(&target, d, self.s.config.speculative_distance);
+        let mut collect = |bounds, shape_filter| {
             c.moving.visit(
                 self.layers.awake.committed(),
                 bounds,
-                d.filter,
+                shape_filter,
                 self.s.config.simd_mode,
                 true,
                 |i, _| {
@@ -381,6 +440,24 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                 },
             );
+        };
+        let mut cursor = target.head;
+        while let Some(id) = cursor {
+            let shape = self.s.shape(id)?;
+            cursor = shape.next;
+            let d = shape.data();
+            if !d.is_sensor && !d.shape.is_empty() {
+                collect(
+                    proxy_bounds(&target, d, self.s.config.speculative_distance),
+                    d.filter,
+                );
+            }
+        }
+        #[cfg(feature = "articulation")]
+        if let Some(tree) = stopped_tree {
+            self.s
+                .trees
+                .visit_stopped_shapes(tree, self.s.config.speculative_distance, collect)?;
         }
         c.recasts.sort_unstable();
         c.recasts.dedup();
@@ -426,6 +503,8 @@ impl<P: WorldPos3> World3dCore<P> {
             static_tree: self.layers.static_tree.committed(),
             awake: self.layers.awake.committed(),
             moving: &scratch.moving,
+            #[cfg(feature = "articulation")]
+            tree_versions: &scratch.tree_versions,
             versions: &[],
             cutoffs: &[],
             finals: &[],
@@ -465,10 +544,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 );
             }
         }
-        if self.s.contacts.pairs.len() != prev_contacts && self.s.contacts.sort_by_key() {
-            self.broad.contact_index.reset();
-        }
         ::core::mem::swap(&mut self.s.sets.awake_set.states, &mut scratch.states);
+        self.finalize_ccd_contacts(prev_contacts);
         Ok(())
     }
 
@@ -481,8 +558,15 @@ impl<P: WorldPos3> World3dCore<P> {
         self.broad.ccd.moving.clear();
         let n = self.s.sets.awake_set.sims.len();
         let scratch = &mut self.broad.ccd;
+        #[cfg(feature = "articulation")]
+        {
+            scratch.tree_versions.clear();
+            scratch.tree_versions.resize(self.s.trees.len(), 0);
+        }
         scratch.versions.clear();
         scratch.versions.resize(n, 0);
+        scratch.bends.clear();
+        scratch.bends.resize(n, None);
         scratch.solid_time.clear();
         scratch.solid_time.resize(n, 1.);
 
@@ -523,6 +607,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 static_tree: self.layers.static_tree.committed(),
                 awake: self.layers.awake.committed(),
                 moving: &b.ccd.moving,
+                #[cfg(feature = "articulation")]
+                tree_versions: &b.ccd.tree_versions,
                 versions: &[],
                 cutoffs: &[],
                 finals: &[],
@@ -567,6 +653,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 scratch.order.push(hit.order(i, false, 0));
             }
         }
+        let prev_contacts = self.s.contacts.pairs.len();
         let mut frontier = 0.0;
         let max_pops = len.saturating_mul(4).max(64);
         for _ in 0..max_pops {
@@ -587,17 +674,35 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let b = self.s.sets.awake_set.sims[i];
             let mut v = self.broad.ccd.states[i];
-            if let Ok(sh) = self.s.shape(hit.key.1)
-                && let target = self.s.slot(sh.owner)?
-                && target.set_index == SET_AWAKE
-                && self.broad.ccd.versions[target.local_index as usize] != hit.target_version
-            {
+            let stale = if let Ok(shape) = self.s.shape(hit.key.1) {
+                let target = self.s.slot(shape.owner)?;
+                target.set_index == SET_AWAKE
+                    && self.broad.ccd.versions[target.local_index as usize] != hit.target_version
+            } else {
+                false
+            };
+            #[cfg(feature = "articulation")]
+            let tree = hit
+                .link
+                .map(|link| self.s.trees.index(link.0))
+                .transpose()?;
+            #[cfg(feature = "articulation")]
+            let stale = stale
+                || tree.is_some_and(|j| self.broad.ccd.tree_versions[j] != hit.target_version);
+            if stale {
                 if !self.broad.ccd.allow_recast(i) {
                     self.broad
                         .ccd
                         .stop_recasts(i, frontier, self.solver.path(i));
                     if self.s.config.enable_dynamic_ccd && self.solver.tracks.bullets {
-                        self.reschedule_bullets(i, frontier, filter, hooks)?;
+                        self.reschedule_bullets(
+                            i,
+                            #[cfg(feature = "articulation")]
+                            None,
+                            frontier,
+                            filter,
+                            hooks,
+                        )?;
                     }
                     continue;
                 }
@@ -686,14 +791,38 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             if self.s.config.enable_dynamic_ccd && self.solver.tracks.bullets {
-                self.reschedule_bullets(i, frontier, filter, hooks)?;
+                // Only the first committed impulse truncates a tree's trajectory.
+                #[cfg(feature = "articulation")]
+                let stopped_tree = tree.filter(|&j| {
+                    self.broad.ccd.tree_versions[j] == 0
+                        && self.s.trees.sweep_stop(j).is_some_and(|stop| stop < 1.)
+                });
+                #[cfg(feature = "articulation")]
+                if let Some(j) = stopped_tree {
+                    self.broad.ccd.tree_versions[j] += 1;
+                }
+                self.reschedule_bullets(
+                    i,
+                    #[cfg(feature = "articulation")]
+                    stopped_tree,
+                    frontier,
+                    filter,
+                    hooks,
+                )?;
                 if let Ok(shape) = self.s.shape(hit.key.1)
                     && let slot = self.s.slot(shape.owner)?
                     && slot.body_type() == BodyType::Dynamic
                     && slot.set_index == SET_AWAKE
                     && hit.target_version == 0
                 {
-                    self.reschedule_bullets(slot.local_index as usize, frontier, filter, hooks)?;
+                    self.reschedule_bullets(
+                        slot.local_index as usize,
+                        #[cfg(feature = "articulation")]
+                        None,
+                        frontier,
+                        filter,
+                        hooks,
+                    )?;
                 }
             }
         }
@@ -711,9 +840,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.solver.tracks.kinematic {
             self.limit_carried_pairs(filter, hooks)?;
         }
-        if self.s.contacts.sort_by_key() {
-            self.broad.contact_index.reset();
-        }
+        self.finalize_ccd_contacts(prev_contacts);
         ::core::mem::swap(
             &mut self.broad.ccd.states,
             &mut self.s.sets.awake_set.states,
@@ -842,6 +969,16 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             return Ok(());
         }
+        let i = self.s.slot(b.id)?.local_index as usize;
+        if let Some(bend) = &mut self.broad.ccd.bends[i] {
+            bend.until = hit.time;
+        } else if hit.carry != Vec3::ZERO && hit.time < 1. {
+            self.broad.ccd.bends[i] = Some(Bend {
+                time: hit.time,
+                pose: hit.motion,
+                until: 1.,
+            });
+        }
         let target = self.s.shape(hit.key.1)?.owner;
         let mut slot = self.s.slot(target)?;
         let other = if slot.body_type() == BodyType::Dynamic {
@@ -856,6 +993,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.broad.ccd.recast_count.resize(n, 0);
                 self.broad.ccd.versions.resize(n, 0);
                 self.broad.ccd.solid_time.resize(n, 1.);
+                self.broad.ccd.bends.resize(n, None);
                 self.broad.ccd.pushes.resize(n, None);
             }
             let j = slot.local_index as usize;
@@ -866,6 +1004,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.broad.ccd.clamped[j] = true;
                 self.broad.ccd.versions[j] += 1;
                 self.broad.ccd.solid_time[j] = hit.time;
+                if hit.target_carry != Vec3::ZERO && hit.time < 1. {
+                    self.broad.ccd.bends[j] = Some(Bend {
+                        time: hit.time,
+                        pose: hit.target_motion,
+                        until: 1.,
+                    });
+                }
                 Some(&mut self.broad.ccd.states[j])
             }
         } else {
@@ -929,6 +1074,8 @@ impl<P: WorldPos3> World3dCore<P> {
             static_tree: self.layers.static_tree.committed(),
             awake: self.layers.awake.committed(),
             moving: &self.broad.ccd.moving,
+            #[cfg(feature = "articulation")]
+            tree_versions: &self.broad.ccd.tree_versions,
             versions: &self.broad.ccd.versions,
             cutoffs: &self.broad.ccd.solid_time,
             finals: &self.broad.ccd.states,

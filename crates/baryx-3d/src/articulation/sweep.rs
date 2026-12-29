@@ -7,7 +7,7 @@ pub(crate) struct ArticulationSweep {
     roots: Vec<Transform3>,
     centers: Vec<DVec3>,
     root_error: f32,
-    joints: Vec<JointState>,
+    joints: Vec<(JointState, Option<f32>)>,
     frames: Vec<Transform3>,
     grid: Vec<Transform3>,
     parts: usize,
@@ -82,7 +82,12 @@ impl ArticulationSweep {
                 .push(com_offset(&tree.links, &tree.states).offset(tree.states[0].world.p));
         }
         self.roots.push(tree.states[0].world);
-        self.joints.extend(tree.states.iter().map(|s| s.joint));
+        self.joints.extend(
+            tree.states
+                .iter()
+                .map(|s| s.joint)
+                .zip(tree.soft_twist_branch.iter().copied()),
+        );
         self.frames.extend(tree.states.iter().map(|s| s.world));
         if !first {
             let n = tree.link_count();
@@ -94,7 +99,7 @@ impl ArticulationSweep {
                         Ok(self.roots[j])
                     } else {
                         State {
-                            joint: self.joints[j * n + i],
+                            joint: self.joints[j * n + i].0,
                             ..Default::default()
                         }
                         .local_pose(l)
@@ -158,7 +163,7 @@ impl ArticulationSweep {
             };
         } else {
             let n = tree.states.len();
-            let (a, b) = (self.joints[k * n + i], self.joints[(k + 1) * n + i]);
+            let (a, b) = (self.joints[k * n + i].0, self.joints[(k + 1) * n + i].0);
             s.joint.position = if t == 1. {
                 b.position
             } else {
@@ -267,6 +272,8 @@ impl ArticulationSweep {
         if self.steps() == 0 || self.stop.is_some() {
             return Ok(());
         }
+        let u = time * self.steps() as f32;
+        let k = (u as usize).min(self.steps() - 1);
         for (i, link) in tree.links.iter().enumerate() {
             let mut s = self.frame(tree, i, time)?;
             if i == 0 {
@@ -279,11 +286,24 @@ impl ArticulationSweep {
                 s.joint.velocity = tree.states[i].joint.velocity;
                 s.refresh(link, tree.next[link.parent])?;
             }
+            // Unwrap the interpolated orientation against the preceding sample.
+            let sample = u as usize * tree.link_count() + i;
+            let branch = self.joints[sample].1;
+            tree.next_soft_twist_branch[i] =
+                if u == (u as usize) as f32 {
+                    branch
+                } else {
+                    init_soft_twist_branch(link.joint, s.joint.orientation, tree.soft_limits[i])
+                        .map(|raw| {
+                            finite(branch.map_or(raw, |prev| {
+                                unwrap_twist_f64(prev.into(), raw.into()) as f32
+                            }))
+                        })
+                        .transpose()?
+                };
             tree.next[i] = s;
         }
         let offset = if tree.is_floating() {
-            let u = time * self.steps() as f32;
-            let k = (u as usize).min(self.steps() - 1);
             let center =
                 self.centers[k] + (self.centers[k + 1] - self.centers[k]) * f64::from(u - k as f32);
             vector(center.sub_to_f32(com_offset(&tree.links, &tree.next)))?
@@ -303,6 +323,10 @@ impl ArticulationSweep {
             tree.balance_about_root(target, None)?;
         }
         core::mem::swap(&mut tree.states, &mut tree.next);
+        core::mem::swap(
+            &mut tree.soft_twist_branch,
+            &mut tree.next_soft_twist_branch,
+        );
         tree.ab_cache_valid = false;
         Ok(())
     }

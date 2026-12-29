@@ -78,11 +78,7 @@ impl CouplingTransaction {
         for &(_, row) in order {
             let ids = rows[row].ends.map(|end| match end {
                 End::Link { tree, .. } => Some(tree),
-                End::Body {
-                    index: Some(i),
-                    mass,
-                    ..
-                } if mass != Vec3::ZERO => Some(trees + i),
+                End::Body { index: Some(i), .. } if end.is_movable() => Some(trees + i),
                 _ => None,
             });
             if let [Some(a), Some(b)] = ids {

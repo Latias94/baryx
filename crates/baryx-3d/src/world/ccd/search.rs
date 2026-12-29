@@ -883,7 +883,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         while i <= path.len().max(1) && j <= target_path.len() && t < fraction {
                             let a_end = i as f32 / path.len().max(1) as f32;
                             let b_end = j as f32 / target_path.len() as f32;
-                            let next = min_f32(a_end, b_end);
+                            let mut next = min_f32(a_end, b_end);
+                            if let Some(stop) = target_path.stop()
+                                && stop > t
+                            {
+                                next = min_f32(next, stop);
+                            }
                             let (p, q) = sample_path(path, i, next, d, v.delta_rot);
                             let target_end = target_path.at(next)?;
                             let target_spin = turn(pivot.q, target_end.q);
@@ -1009,7 +1014,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                                 -edit.normal
                                             },
                                             link: Some(link),
-                                            target_version: 0,
+                                            target_version: self.tree_versions
+                                                [self.s.trees.index(link.0)?],
                                             capped: h.status == ShapeCastStatus::IterationCap,
                                             lever,
                                             carry: Vec3::ZERO,

@@ -1596,3 +1596,124 @@ fn kinematic_carry_sweeps_non_bullet_dynamic_target() {
     assert!(gap >= 0.49, "{gap}");
     assert!(vel(&w, target).x > 0.);
 }
+
+#[test]
+fn serial_non_bullet_impact_precedes_resting_pair_in_binary_state() {
+    let mut w = world();
+    // A stationary kinematic keeps the serial finalizer active without a moving track.
+    let (fast, fast_shape) = add(&mut w, BodyDesc3d::dynamic_at(-X * 2.), sphere(0.25));
+    let (_, wall) = add(&mut w, BodyDesc3d::static_at(O), sphere(0.25));
+    let (_, floor) = add(&mut w, BodyDesc3d::kinematic_at(Y * 5.), sphere(0.5));
+    let (_, resting) = add(&mut w, BodyDesc3d::dynamic_at(Y * 6.), sphere(0.5));
+    w.step(DT).unwrap();
+    assert!(w.manifold_count(floor, resting) > 0);
+    w.set_body_linear_velocity(fast, X * (4. / DT)).unwrap();
+    w.step(DT).unwrap();
+    assert!(
+        w.events()
+            .contacts
+            .iter()
+            .any(|e| e.shape_a == fast_shape && e.shape_b == wall)
+    );
+    assert!(w.manifold_count(floor, resting) > 0);
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    let mut copy = world();
+    copy.decode_binary_state(&bytes).unwrap();
+    assert_eq!(
+        copy.state_digest(DigestMode::ExactInternal).unwrap(),
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+}
+
+#[test]
+fn crossing_kinematic_blocks_carry_with_linear_and_reused_awake_tree() {
+    let run = |padding| {
+        let mut w = ccd();
+        let (plate, _) = add(
+            &mut w,
+            BodyDesc3d::kinematic_at(-X * 2.),
+            cuboid(Vec3::new(0.1, 1., 1.)),
+        );
+        let (carried, _) = add(&mut w, BodyDesc3d::dynamic_at(O), sphere(0.25));
+        let (blocker, obstacle) = add(
+            &mut w,
+            BodyDesc3d::kinematic_at(X * 1.5 - Y * 3.15),
+            sphere(0.25),
+        );
+        for i in 0..padding {
+            add(
+                &mut w,
+                BodyDesc3d::dynamic_at(Y * (10. + i as f32)),
+                sphere(0.1),
+            );
+        }
+        w.set_kinematic_target(plate, X * 3., Quat::IDENTITY)
+            .unwrap();
+        w.set_kinematic_target(blocker, X * 1.5 + Y * 1.85, Quat::IDENTITY)
+            .unwrap();
+        w.step(DT).unwrap();
+        assert!(
+            w.events()
+                .contacts
+                .iter()
+                .any(|e| [e.shape_a, e.shape_b].contains(&obstacle)),
+            "{:?}",
+            pos(&w, carried)
+        );
+        (pos(&w, carried), vel(&w, carried))
+    };
+    assert_eq!(run(0), run(20));
+}
+
+#[test]
+fn offset_sensor_follows_wall_slide_and_rejects_endpoint_chord() {
+    for awake in [false, true] {
+        let mut w = ccd();
+        let mut body = BodyDesc3d::dynamic_at(-X);
+        body.linear_velocity = (X + Y) * (4. / DT);
+        body.is_bullet = true;
+        let (carrier, _) = add(&mut w, body, sphere(0.1));
+        let mut sensor = sphere(0.05);
+        sensor.is_sensor = true;
+        sensor.local_transform.p = Z * 2.;
+        let sid = w.attach_shape(carrier, sensor).unwrap();
+        add(
+            &mut w,
+            BodyDesc3d::static_at(X * 0.2),
+            cuboid(Vec3::new(0.1, 5., 0.5)),
+        );
+        let visitors = [(-0.5, 0.5), (0., 2.), (-0.5, 2.)].map(|(x, y)| {
+            let p = Vec3::new(x, y, 2.);
+            add(
+                &mut w,
+                if awake {
+                    BodyDesc3d::dynamic_at(p)
+                } else {
+                    BodyDesc3d::static_at(p)
+                },
+                sphere(0.05),
+            )
+            .1
+        });
+        w.step(DT).unwrap();
+        assert!(
+            (pos(&w, carrier) - Y * 4.).length() < 0.01,
+            "{:?}",
+            pos(&w, carrier)
+        );
+        let passes = visitors.map(|v| {
+            w.events()
+                .sensors
+                .iter()
+                .filter(|e| e.sensor_shape == sid && e.visitor_shape == v)
+                .map(|e| e.entered)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            passes,
+            [vec![true, false], vec![true, false], vec![]],
+            "awake={awake}"
+        );
+    }
+}

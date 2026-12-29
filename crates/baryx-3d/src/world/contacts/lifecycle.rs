@@ -33,7 +33,18 @@ impl<P: WorldPos3> World3dCore<P> {
     // either shape. Geometry additions query the sleeping layer separately.
     pub(in crate::world) fn index_slab(&mut self, slab: &SleepingIslandSlab3d<P>, insert: bool) {
         let key = slab.bodies[0].id;
-        for id in slab
+        let custom = self.s.custom.slab_supports(&self.s, |id| {
+            slab.bodies
+                .binary_search_by_key(&id, |b| b.id)
+                .ok()
+                .map(|_| key)
+        });
+        Self::index_supports(&self.s, &mut self.broad.supports, custom, insert);
+        self.index_slab_edges(slab, insert);
+    }
+    pub(super) fn index_slab_edges(&mut self, slab: &SleepingIslandSlab3d<P>, insert: bool) {
+        let key = slab.bodies[0].id;
+        let edges = slab
             .contacts
             .pairs
             .iter()
@@ -43,17 +54,22 @@ impl<P: WorldPos3> World3dCore<P> {
                     .iter()
                     .flat_map(|j| [j.desc.body_a, j.desc.body_b]),
             )
-            .chain(self.s.custom.slab_supports(&self.s, slab))
-        {
-            if self
-                .s
-                .slot(id)
+            .map(|id| (key, id));
+        Self::index_supports(&self.s, &mut self.broad.supports, edges, insert);
+    }
+    pub(super) fn index_supports(
+        s: &State<P>,
+        lists: &mut Vec<Vec<BodyId>>,
+        edges: impl Iterator<Item = (BodyId, BodyId)>,
+        insert: bool,
+    ) {
+        for (key, id) in edges {
+            if s.slot(id)
                 .is_ok_and(|s| s.body_type() == BodyType::Dynamic && s.set_index != SET_DISABLED)
             {
                 continue;
             }
             let i = id.index as usize;
-            let lists = &mut self.broad.supports;
             if i >= lists.len() {
                 lists.resize_with(i + 1, Vec::new);
             }
