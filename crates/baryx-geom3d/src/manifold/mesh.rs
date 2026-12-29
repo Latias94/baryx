@@ -218,6 +218,16 @@ impl MeshContactScratch3d {
     }
 }
 
+// A hot result is valid only for identical geometric inputs, including signed
+// zero. Material overrides and sidedness may differ on clones sharing a QBVH.
+pub(crate) struct BoxMeshContact {
+    tree: alloc::sync::Weak<crate::trimesh::qbvh::Accel>,
+    materials: alloc::sync::Weak<Vec<u16>>,
+    side: BackFaceMode,
+    key: [u32; 18],
+    patch: Manifold3d,
+}
+
 /// Visit cached mesh patches using caller-owned reduction and welding buffers.
 #[allow(clippy::too_many_arguments)]
 pub fn visit_cached_trimesh_3d_with_scratch(
@@ -231,8 +241,42 @@ pub fn visit_cached_trimesh_3d_with_scratch(
     scratch: &mut MeshContactScratch3d,
     emit: impl FnMut(Manifold3d),
 ) {
+    use alloc::sync::Arc;
+    let a = a.baked();
+    let Shape3d::Box(cube) = a else {
+        return visit_clustered_with_options(
+            a,
+            ta,
+            mesh,
+            tb,
+            limit,
+            mode,
+            ShapeQueryOptions3d::default(),
+            Some(cache),
+            scratch,
+            emit,
+        );
+    };
+    let h = cube.half_extents;
+    let key = [
+        h.x, h.y, h.z, limit, ta.p.x, ta.p.y, ta.p.z, ta.q.x, ta.q.y, ta.q.z, ta.q.w, tb.p.x,
+        tb.p.y, tb.p.z, tb.q.x, tb.q.y, tb.q.z, tb.q.w,
+    ]
+    .map(f32::to_bits);
+    let mut emit = emit;
+    if let Some(saved) = &cache.contact
+        && saved.key == key
+        && saved.side == mesh.back_face_mode()
+        && saved.tree.as_ptr() == Arc::as_ptr(&mesh.accel)
+        && saved.materials.as_ptr() == Arc::as_ptr(&mesh.material_ids)
+    {
+        emit(saved.patch);
+        return;
+    }
+    let mut first = None;
+    let mut count = 0;
     visit_clustered_with_options(
-        a.baked(),
+        a,
         ta,
         mesh,
         tb,
@@ -241,8 +285,34 @@ pub fn visit_cached_trimesh_3d_with_scratch(
         ShapeQueryOptions3d::default(),
         Some(cache),
         scratch,
-        emit,
+        |m| {
+            count += 1;
+            if count == 1 {
+                first = Some(m);
+            }
+            emit(m);
+        },
     );
+    if let Some(patch) = first
+        && count == 1
+    {
+        if let Some(saved) = &mut cache.contact
+            && saved.tree.as_ptr() == Arc::as_ptr(&mesh.accel)
+            && saved.materials.as_ptr() == Arc::as_ptr(&mesh.material_ids)
+        {
+            saved.key = key;
+            saved.patch = patch;
+            saved.side = mesh.back_face_mode();
+        } else {
+            cache.contact = Some(BoxMeshContact {
+                tree: Arc::downgrade(&mesh.accel),
+                materials: Arc::downgrade(&mesh.material_ids),
+                side: mesh.back_face_mode(),
+                key,
+                patch,
+            });
+        }
+    }
 }
 // Round the speculative skin and query bounds outwards before packet culling.
 fn padded(bounds: Aabb3, limit: f32, extra: f32) -> Aabb3 {
@@ -960,6 +1030,59 @@ mod tests {
             }
         }
         assert!(hits > 50 && misses > 50);
+    }
+
+    #[test]
+    fn cold_and_hot_box_mesh_contacts_are_bit_exact() {
+        let mesh = TriMesh3d::try_new(
+            alloc::vec![
+                Vec3::new(-2., -0.125, -2.),
+                Vec3::new(-2., -0.125, 2.),
+                Vec3::new(2., 0.125, -2.),
+                Vec3::new(2., 0.125, 2.)
+            ],
+            alloc::vec![[0, 1, 2], [2, 1, 3]],
+        )
+        .unwrap();
+        let other = mesh
+            .clone()
+            .with_triangle_materials(alloc::vec![4, 7])
+            .unwrap();
+        let shape = Shape3d::Box(crate::Box3d::try_new(Vec3::splat(0.2)).unwrap());
+        let mut scratch = MeshContactScratch3d::default();
+        let mut hot = MeshCandidateCache3d::default();
+        for surface in [&mesh, &other, &mesh] {
+            for x in [0., 0., f32::EPSILON, 0.013, -0.01] {
+                let pose = Transform3 {
+                    p: Vec3::new(x, 0.2, 0.),
+                    ..Transform3::IDENTITY
+                };
+                let mut run = |cache: &mut MeshCandidateCache3d| {
+                    let mut out = Vec::new();
+                    visit_cached_trimesh_3d_with_scratch(
+                        &shape,
+                        pose,
+                        surface,
+                        Transform3::IDENTITY,
+                        0.02,
+                        SimdMode::Scalar4,
+                        cache,
+                        &mut scratch,
+                        |m| out.push(m),
+                    );
+                    out
+                };
+                let cold = run(&mut MeshCandidateCache3d::default());
+                assert!(!cold.is_empty());
+                for _ in 0..2 {
+                    let actual = run(&mut hot);
+                    assert_eq!(actual.len(), cold.len());
+                    for (a, b) in actual.iter().zip(&cold) {
+                        assert_patch_bits(a, b);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

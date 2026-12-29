@@ -51,6 +51,24 @@ pub(super) fn clip_faces<const N: usize>(
     face: FaceAxis,
     limit: f32,
 ) -> Manifold3d {
+    clip_prepared::<N>(a, b, face, limit, None)
+}
+
+pub(super) fn clip_prepared<const N: usize>(
+    a: Poly<'_>,
+    b: Poly<'_>,
+    face: FaceAxis,
+    limit: f32,
+    corners: Option<&[Vec3; 8]>,
+) -> Manifold3d {
+    let vertex = |poly: Poly<'_>, face: usize, i: usize| {
+        if let Some(corners) = corners
+            && matches!(poly.core, Core::Box(_))
+        {
+            return corners[BOX_FACES[face][i]];
+        }
+        poly.vertex(face, i)
+    };
     // Only FastSimdSat hulls enter Poly. One owner bit and seven edge
     // bits are sufficient here. Larger hulls use the support-map path.
     const {
@@ -63,10 +81,10 @@ pub(super) fn clip_faces<const N: usize>(
     let mut reference = SupportingFace::<N>::EMPTY;
     let mut subject = SupportingFace::<N>::EMPTY;
     for i in 0..a.sides(index) {
-        reference.push(a.vertex(index, i));
+        reference.push(vertex(a, index, i));
     }
     for i in 0..b.sides(incident) {
-        subject.push(b.vertex(incident, i));
+        subject.push(vertex(b, incident, i));
     }
     let mut src = [ClipVertex::default(); N];
     let mut dst = src;
@@ -91,7 +109,7 @@ pub(super) fn clip_faces<const N: usize>(
     };
     let mut points = [ManifoldPoint3d::default(); N];
     let mut count = 0;
-    let origin = a.vertex(index, 0);
+    let origin = reference.slice()[0];
     let mut m = Manifold3d::with_normal(n);
     for (i, c) in polygon.iter().enumerate() {
         let p = crate::precision::narrow(c.p);

@@ -61,6 +61,82 @@ fn static_floor_3d(world: &mut World3d, half: f32, y_top: f32, friction: f32) ->
     id
 }
 
+#[test]
+fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for z in 0..=8 {
+        for x in 0..=8 {
+            vertices.push(Vec3::new(x as f32, (x as f32 - 4.).abs() / 16., z as f32));
+            if x < 8 && z < 8 {
+                let a = z * 9 + x;
+                let b = a + 9;
+                faces.extend(if (x + z) % 2 == 0 {
+                    [[a, b, a + 1], [a + 1, b, b + 1]]
+                } else {
+                    [[a, b, b + 1], [a, b + 1, a + 1]]
+                });
+            }
+        }
+    }
+    let mesh = Arc::new(TriMesh3d::try_new(vertices, faces).unwrap());
+    let run = |mode, workers| {
+        let mut world = World3d::try_with_config(
+            GRAVITY_3D,
+            SolverConfig {
+                enable_sleeping: false,
+                simd_mode: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = world
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        world
+            .attach_shape(floor, ShapeDesc3d::new(Shape3d::TriMesh(mesh.clone())))
+            .unwrap();
+        for i in 0..16 {
+            let p = Vec3::new((1 + 2 * (i % 4)) as f32, 3., (1 + 2 * (i / 4)) as f32);
+            let id = world.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+            world.attach_shape(id, box_sd(0.18, 0.65, 0.18)).unwrap();
+        }
+        let scheduler = ScopedThreadScheduler::new(workers);
+        let step = |w: &mut World3d| {
+            w.step_with_scheduler(1. / 60., &scheduler).unwrap();
+            assert!(w.events().quarantined.is_empty());
+        };
+        let mut snapshot = World3dSnapshot::default();
+        let mut branch = Vec::new();
+        let mut tick = 0;
+        for start in [39, 110] {
+            while tick < start {
+                step(&mut world);
+                tick += 1;
+            }
+            world.capture_snapshot(&mut snapshot);
+            let advance = |w: &mut World3d| {
+                (0..12)
+                    .map(|_| {
+                        step(w);
+                        w.state_digest(DigestMode::ExactInternal).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let expected = advance(&mut world);
+            world.restore_snapshot(&snapshot).unwrap();
+            assert_eq!(expected, advance(&mut world));
+            branch.extend(expected);
+            tick += 12;
+        }
+        branch
+    };
+    let reference = run(SimdMode::Scalar4, 1);
+    for &mode in SIMD_MODES {
+        assert_eq!(run(mode, 8), reference);
+    }
+}
+
 // 17. Upstream: Rapier #1070 (S1)
 #[test]
 fn rapier_1070_rolling_3d_sphere_and_capsule_zero_sink() {

@@ -51,6 +51,7 @@ impl Packet {
         let mut scale = near;
         let mut edge1 = near;
         let mut edge2 = near;
+        // Reject disjoint packet lanes before any plane projections.
         for k in 0..3 {
             let [a, v, c] = self.v.each_ref().map(|v| s.load_f32s(&v[k]));
             let low = s.splat_f32(xyz(b.min)[k]);
@@ -62,7 +63,12 @@ impl Packet {
             if keep == 0 {
                 return 0;
             }
-            if plane {
+        }
+        if plane {
+            for k in 0..3 {
+                let [a, v, c] = self.v.each_ref().map(|v| s.load_f32s(&v[k]));
+                let low = s.splat_f32(xyz(b.min)[k]);
+                let high = s.splat_f32(xyz(b.max)[k]);
                 // Project the padded query interval relative to vertex zero.
                 let n = s.load_f32s(&self.normal[k]);
                 let x = s.mul(n, s.sub(low, a));
@@ -517,6 +523,7 @@ impl Accel {
 #[derive(Default)]
 pub struct MeshCandidateCache3d {
     asset: Weak<Accel>,
+    pub(crate) contact: Option<crate::manifold::BoxMeshContact>,
     bounds: Aabb3,
     packets: [u32; 16],
     // Replay exact masks only for an identical padded query. Movement inside

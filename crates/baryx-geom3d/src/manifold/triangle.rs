@@ -5,7 +5,7 @@ use super::{
     },
     cylinder::enrich_poly_cylinder_face,
     poly::{AXES, Core, Poly},
-    sat::{FaceAxis, box_witness, clip_faces, coords, polys},
+    sat::{FaceAxis, box_witness, clip_faces, clip_prepared, coords, polys},
     types::{FeatureId3d, Manifold3d, edge_axis_bias},
 };
 use crate::{
@@ -212,8 +212,7 @@ impl MeshBox {
         } else {
             max_f32(fa.gap, fb.gap)
         };
-        let edge_bias = edge_axis_bias(a.ball().1, b.ball().1);
-        let strong_edge_threshold = min_f32(gap + edge_bias, max_gap);
+
         let mut highest = min_f32(gap + 1e-5, max_gap);
         let mut winner = None;
         for (j, &start) in p.iter().enumerate() {
@@ -310,15 +309,15 @@ impl MeshBox {
             patch
         };
         if let Some((i, j, n, edge_sep)) = winner
-            && edge_sep > strong_edge_threshold
+            && edge_sep > min_f32(gap + edge_axis_bias(a.ball().1, b.ball().1), max_gap)
             && !(one_sided && n.dot(normal) > 0.25)
         {
             return emit_edge(i, j, n);
         }
         let patch = if use_fb {
-            clip_faces::<8>(b, a, fb, limit).flip()
+            clip_prepared::<8>(b, a, fb, limit, Some(&self.corners)).flip()
         } else {
-            clip_faces::<8>(a, b, fa, limit)
+            clip_prepared::<8>(a, b, fa, limit, Some(&self.corners))
         };
         if patch.point_count == 0
             && let Some((i, j, n, _)) = winner
@@ -729,8 +728,8 @@ pub(super) fn prepared_triangle_patch(
                     n: -n,
                     gap: 0.,
                 };
-                fixed = if prepared.is_some() {
-                    clip_faces::<8>(tri, poly, axis, limit)
+                fixed = if let Some(box_geometry) = prepared {
+                    clip_prepared::<8>(tri, poly, axis, limit, Some(&box_geometry.corners))
                 } else {
                     clip_faces::<256>(tri, poly, axis, limit)
                 }

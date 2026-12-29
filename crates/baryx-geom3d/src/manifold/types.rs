@@ -235,6 +235,54 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
     }
     let normal = wide(n).normalize_or_zero();
     let tangent = |d: DVec3| d - normal * d.dot(normal);
+    // A triangle or quad keeps input order unless it merges or collapses.
+    // Compute each unordered pair once. Reverse the difference when the
+    // eligible endpoint is second, preserving the original (i,j) tie order.
+    if (3..=4).contains(&count) {
+        let input = &mut pts[..count];
+        let deepest = input.iter().fold(f32::MAX, |d, q| min_f32(d, q.separation));
+        let clustered = input
+            .iter()
+            .any(|p| p.subshape_a != input[0].subshape_a || p.subshape_b != input[0].subshape_b);
+        let cutoff = deepest + if clustered { LINEAR_SLOP } else { 0. };
+        let mut best = (0, 0);
+        let mut longest = 0.;
+        let mut dir = DVec3::ZERO;
+        let mut distinct = true;
+        'pairs: for i in 0..count {
+            for j in i + 1..count {
+                let delta = tangent(wide(input[j].point) - wide(input[i].point));
+                let d = delta.length_squared();
+                if d < f64::from(CONTACT_DEDUP_SQ) {
+                    distinct = false;
+                    break 'pairs;
+                }
+                let pair = if input[i].separation <= cutoff {
+                    (i, j)
+                } else if input[j].separation <= cutoff {
+                    (j, i)
+                } else {
+                    continue;
+                };
+                if d > longest || (d == longest && pair < best) {
+                    best = pair;
+                    longest = d;
+                    dir = if best.0 == i { delta } else { -delta };
+                }
+            }
+        }
+        if distinct {
+            let p = wide(input[best.0].point);
+            let side = normal.cross(dir);
+            for q in input.iter() {
+                let h = side.dot(tangent(wide(q.point) - p));
+                if h * h > f64::from(CONTACT_DEDUP_SQ) * longest {
+                    return count;
+                }
+            }
+            return reduce_collinear_points(input, best.0, p, dir);
+        }
+    }
     // Deduplicate near-coincident points (< 1 mm), keeping the deeper sample (tie by feature ID).
     let mut unique = 0usize;
     for i in 0..count {
@@ -302,22 +350,33 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
     let mut triangle = [first; 3];
     let mut triangle_area = 0.;
     let mut max_score = 0.;
+    // Cache the exact tangent projections shared by both area passes.
+    let mut deltas = [DVec3::ZERO; 16];
+    for (out, q) in deltas.iter_mut().zip(pts.iter()) {
+        *out = tangent(wide(q.point) - p);
+    }
+    let projected = |i: usize| {
+        deltas
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| tangent(wide(pts[i].point) - p))
+    };
     // Pass 1: find the global maximum projected quadrilateral area and the
     // largest witness triangle across all candidate diagonals from `first`.
     // Strict opposite signs keep exact triangle/quad areas without pulling in
     // a same-side point.
-    for (i, q) in pts.iter().enumerate() {
+    for i in 0..unique {
         if i == first {
             continue;
         }
-        let dx = tangent(wide(q.point) - p);
+        let dx = projected(i);
         let side = normal.cross(dx);
         let (mut lo, mut hi) = (0., 0.);
-        for (j, r) in pts.iter().enumerate() {
+        for j in 0..unique {
             if i == j || j == first {
                 continue;
             }
-            let signed = side.dot(tangent(wide(r.point) - p));
+            let signed = side.dot(projected(j));
             if signed > triangle_area {
                 triangle_area = signed;
                 triangle = [first, i, j];
@@ -366,19 +425,19 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
     let mut best_quad = false;
     let mut best_span = -1.;
     let mut best_length = 0.;
-    for (i, q) in pts.iter().enumerate() {
+    for i in 0..unique {
         if i == first {
             continue;
         }
-        let dx = tangent(wide(q.point) - p);
+        let dx = projected(i);
         let side = normal.cross(dx);
         let (mut lo, mut hi) = (0., 0.);
         let (mut l_ext, mut h_ext) = (first, first);
-        for (j, r) in pts.iter().enumerate() {
+        for j in 0..unique {
             if i == j || j == first {
                 continue;
             }
-            let signed = side.dot(tangent(wide(r.point) - p));
+            let signed = side.dot(projected(j));
             if signed < lo {
                 lo = signed;
                 l_ext = j;
@@ -397,11 +456,11 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
         let (mut l_min_proj, mut l_max_proj) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut h_lo, mut h_hi) = ((first, 0.), (first, 0.));
         let (mut h_min_proj, mut h_max_proj) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (j, r) in pts.iter().enumerate() {
+        for j in 0..unique {
             if i == j || j == first {
                 continue;
             }
-            let dp = tangent(wide(r.point) - p);
+            let dp = projected(j);
             let signed = side.dot(dp);
             if lo < 0. && signed < 0. && signed <= lo_bound {
                 let proj = dx.dot(dp);

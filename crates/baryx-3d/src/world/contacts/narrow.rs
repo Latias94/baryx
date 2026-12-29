@@ -215,14 +215,15 @@ impl NarrowBlock {
                 s.config.speculative_distance
             };
             // The box SAT starts with three face tests in the relative frame.
+            // A mesh also tests the tighter mesh-local bounds in its QBVH.
             // Recomputing both world AABBs first duplicates the candidate test.
             let (left, right) = (da.shape.baked(), dc.shape.baked());
             if left.is_empty() || right.is_empty() {
                 continue;
             }
-            let boxes = matches!((left, right), (Shape3d::Box(_), Shape3d::Box(_)));
-            if !boxes
-                && !matches!(left, Shape3d::HalfSpace(_))
+            let local_bounds = matches!((left, right), (Shape3d::Box(_), Shape3d::Box(_)));
+            if !local_bounds
+                && !matches!(left, Shape3d::HalfSpace(_) | Shape3d::TriMesh(_))
                 && !matches!(right, Shape3d::HalfSpace(_))
             {
                 // Work in the same rebased coordinates as geometry (including f64 worlds).
