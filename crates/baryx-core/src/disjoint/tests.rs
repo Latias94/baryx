@@ -550,64 +550,78 @@ fn gang_panics_join_every_chunk_and_poison_serial() {
     let proof = DisjointVerifier::default()
         .verify_into_batch_view(3, 4, &pairs)
         .unwrap();
-    for color in [false, true] {
-        for panic_on_owner in [false, true] {
-            let entered = Barrier::new(3);
-            let failed = AtomicBool::new(false);
-            let finished = AtomicUsize::new(0);
-            let mut checked = false;
-            let work = |slot: &mut u32| {
-                entered.wait();
-                if (caller == thread::current().id()) == panic_on_owner
-                    && !failed.swap(true, Ordering::AcqRel)
-                {
-                    panic!("stage failure");
-                }
-                thread::yield_now();
-                *slot += 1;
-                finished.fetch_add(1, Ordering::Release);
-            };
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                run_solver_gang(&pool, |gang| {
-                    let stage = catch_unwind(AssertUnwindSafe(|| {
-                        if color {
-                            gang.for_each_color(
-                                &mut [0u32; 3],
-                                &[0; 4],
-                                &proof,
-                                &mut [0u32; 3],
-                                3,
-                                1,
-                                1,
-                                |mut view| {
-                                    view.for_each_batch_b_only_io(|slot, _| work(slot));
-                                },
-                            )
-                        } else {
-                            gang.for_each_dense_triple(
-                                &mut [0u32; 3],
-                                &mut [(); 3],
-                                &mut [(); 3],
-                                1,
-                                |_, s, _, _| work(&mut s[0]),
-                            )
+    for contiguous in [false, true] {
+        for color in [false, true] {
+            for panic_on_owner in [false, true] {
+                let entered = Barrier::new(3);
+                let failed = AtomicBool::new(false);
+                let finished = AtomicUsize::new(0);
+                let mut checked = false;
+                let work = |slot: &mut u32| {
+                    entered.wait();
+                    if (caller == thread::current().id()) == panic_on_owner
+                        && !failed.swap(true, Ordering::AcqRel)
+                    {
+                        panic!("stage failure");
+                    }
+                    thread::yield_now();
+                    *slot += 1;
+                    finished.fetch_add(1, Ordering::Release);
+                };
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    run_solver_gang(&pool, |gang| {
+                        if contiguous {
+                            gang.use_contiguous_ranges();
                         }
-                    }));
-                    assert_eq!(stage.is_err(), panic_on_owner);
-                    assert!(!matches!(stage, Ok(Ok(()))));
-                    assert_eq!(finished.load(Ordering::Acquire), 2);
-                    assert!(gang.serial(|| panic!("entered serial")).is_err());
-                    assert!(
-                        gang.for_each_dense(&mut [0u32; 3], 1, |_, _| panic!("entered dense"))
-                            .is_err()
-                    );
-                    checked = true;
-                    Ok(())
+                        let stage = catch_unwind(AssertUnwindSafe(|| {
+                            if color {
+                                gang.for_each_color(
+                                    &mut [0u32; 3],
+                                    &[0; 4],
+                                    &proof,
+                                    &mut [0u32; 3],
+                                    3,
+                                    1,
+                                    1,
+                                    |mut view| {
+                                        view.for_each_batch_b_only_io(|slot, _| work(slot));
+                                    },
+                                )
+                            } else {
+                                gang.for_each_dense_triple(
+                                    &mut [0u32; 3],
+                                    &mut [(); 3],
+                                    &mut [(); 3],
+                                    1,
+                                    |_, s, _, _| work(&mut s[0]),
+                                )
+                            }
+                        }));
+                        assert_eq!(stage.is_err(), panic_on_owner);
+                        assert!(!matches!(stage, Ok(Ok(()))));
+                        assert_eq!(finished.load(Ordering::Acquire), 2);
+                        assert!(gang.serial(|| panic!("entered serial")).is_err());
+                        assert!(
+                            gang.for_each_dense(&mut [0u32; 3], 1, |_, _| panic!("entered dense"))
+                                .is_err()
+                        );
+                        checked = true;
+                        Ok(())
+                    })
+                }));
+                assert!(checked);
+                assert_eq!(result.is_err(), !panic_on_owner);
+                assert!(!matches!(result, Ok(Ok(()))));
+                let mut slots = [0; 3];
+                run_solver_gang(&pool, |gang| {
+                    if contiguous {
+                        gang.use_contiguous_ranges();
+                    }
+                    gang.for_each_dense(&mut slots, 1, |_, chunk| chunk[0] += 1)
                 })
-            }));
-            assert!(checked);
-            assert_eq!(result.is_err(), !panic_on_owner);
-            assert!(!matches!(result, Ok(Ok(()))));
+                .unwrap();
+                assert_eq!(slots, [1; 3]);
+            }
         }
     }
 }

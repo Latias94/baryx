@@ -65,10 +65,10 @@ fn static_floor_3d(world: &mut World3d, half: f32, y_top: f32, friction: f32) ->
 fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
-    for z in 0..=8 {
+    for z in 0..=66 {
         for x in 0..=8 {
             vertices.push(Vec3::new(x as f32, (x as f32 - 4.).abs() / 16., z as f32));
-            if x < 8 && z < 8 {
+            if x < 8 && z < 66 {
                 let a = z * 9 + x;
                 let b = a + 9;
                 faces.extend(if (x + z) % 2 == 0 {
@@ -80,13 +80,13 @@ fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
         }
     }
     let mesh = Arc::new(TriMesh3d::try_new(vertices, faces).unwrap());
-    let run = |mode, workers, logged, reverse: bool| {
+    let checkpoints = |reverse: bool| {
         let mut world = World3d::try_with_config(
             GRAVITY_3D,
             SolverConfig {
                 enable_sleeping: false,
-                enable_determinism_log: logged,
-                simd_mode: mode,
+                enable_determinism_log: true,
+                simd_mode: SimdMode::Scalar4,
                 ..Default::default()
             },
         )
@@ -102,7 +102,7 @@ fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
         if !reverse {
             add_floor(&mut world);
         }
-        for i in 0..16 {
+        for i in 0..132 {
             let p = Vec3::new((1 + 2 * (i % 4)) as f32, 3., (1 + 2 * (i / 4)) as f32);
             let id = world.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
             world.attach_shape(id, box_sd(0.18, 0.65, 0.18)).unwrap();
@@ -110,49 +110,61 @@ fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
         if reverse {
             add_floor(&mut world);
         }
-        let scheduler = ScopedThreadScheduler::new(workers);
-        let step = |w: &mut World3d| {
-            w.step_with_scheduler(1. / 60., &scheduler).unwrap();
-            assert!(w.events().quarantined.is_empty());
-        };
-        let mut snapshot = World3dSnapshot::default();
-        let mut branch = Vec::new();
+        // The logged scalar solve disables fusion. Save one independent oracle
+        // for each phase so the worker matrix need not repeat the free fall.
         let mut tick = 0;
-        for start in [39, 80, 110] {
+        [39, 80, 110].map(|start| {
             while tick < start {
-                step(&mut world);
+                world.step(1. / 60.).unwrap();
                 tick += 1;
             }
+            let mut snapshot = World3dSnapshot::default();
             world.capture_snapshot(&mut snapshot);
-            let advance = |w: &mut World3d| {
-                (0..12)
-                    .map(|_| {
-                        step(w);
-                        w.state_digest(DigestMode::ExactInternal).unwrap()
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let expected = advance(&mut world);
-            world.restore_snapshot(&snapshot).unwrap();
-            assert_eq!(expected, advance(&mut world));
-            branch.extend(expected);
+            let expected = (0..12)
+                .map(|_| {
+                    world.step(1. / 60.).unwrap();
+                    assert!(world.events().quarantined.is_empty());
+                    world.state_digest(DigestMode::ExactInternal).unwrap()
+                })
+                .collect::<Vec<_>>();
             tick += 12;
-        }
-        branch
+            (snapshot, expected)
+        })
     };
-    // Logging also forces the unfused pass traversal as an independent oracle.
-    let reference = run(SimdMode::Scalar4, 1, true, false);
-    for workers in 1..=16 {
-        let mode = SIMD_MODES[(workers - 1) % SIMD_MODES.len()];
-        assert_eq!(
-            run(mode, workers, false, false),
-            reference,
-            "{mode:?} {workers}"
-        );
-    }
-    let reversed = run(SimdMode::Scalar4, 1, true, true);
-    for &mode in SIMD_MODES {
-        assert_eq!(run(mode, 8, false, true), reversed, "{mode:?} reversed");
+    for reverse in [false, true] {
+        let phases = checkpoints(reverse);
+        for workers in 1..=16 {
+            if reverse && workers != 8 {
+                continue;
+            }
+            let scheduler = baryx::core::scheduler::ResidentThreadPool::new(workers);
+            for &mode in SIMD_MODES {
+                for (snapshot, expected) in &phases {
+                    let mut world = World3d::new();
+                    // Repeat on a warm world as well as a cold restore at 8T.
+                    for _ in 0..if workers == 8 { 2 } else { 1 } {
+                        world.restore_snapshot(snapshot).unwrap();
+                        world
+                            .set_config(SolverConfig {
+                                enable_determinism_log: false,
+                                simd_mode: mode,
+                                ..*world.config()
+                            })
+                            .unwrap();
+                        for digest in expected {
+                            world.step_with_scheduler(1. / 60., &scheduler).unwrap();
+                            assert!(world.events().quarantined.is_empty());
+                            assert!(world.step_profile().island_groups > 1);
+                            assert_eq!(
+                                &world.state_digest(DigestMode::ExactInternal).unwrap(),
+                                digest,
+                                "{mode:?} {workers} workers, reversed={reverse}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
