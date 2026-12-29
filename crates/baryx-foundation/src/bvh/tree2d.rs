@@ -109,8 +109,11 @@ include!("tree.rs");
 
 const DIM: usize = 2;
 #[inline(always)]
-fn node_axes(node: &Node) -> [(&[f32; 4], &[f32; 4]); DIM] {
-    [(&node.min_x, &node.max_x), (&node.min_y, &node.max_y)]
+fn node_axis(node: &Node, axis: usize) -> (&[f32; 4], &[f32; 4]) {
+    match axis {
+        0 => (&node.min_x, &node.max_x),
+        _ => (&node.min_y, &node.max_y),
+    }
 }
 #[inline(always)]
 fn components(v: Vec2) -> [f32; DIM] {

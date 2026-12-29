@@ -68,11 +68,12 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for Axial<'_, F> {
                 }
             } else {
                 let node = &self.tree.nodes[i];
-                let bounds = node_axes(node);
+
                 let overlaps = |k: usize| {
+                    let (min, max) = node_axis(node, k);
                     s.mask_and(
-                        s.cmp_le(s.load_f32s(bounds[k].0), high[k]),
-                        s.cmp_ge(s.load_f32s(bounds[k].1), low[k]),
+                        s.cmp_le(s.load_f32s(min), high[k]),
+                        s.cmp_ge(s.load_f32s(max), low[k]),
                     )
                 };
                 let mut hit = overlaps(0);
@@ -99,11 +100,8 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for Axial<'_, F> {
                         current = node.child_id[k];
                         continue;
                     }
-                    let keys = if positive {
-                        bounds[axis].0
-                    } else {
-                        bounds[axis].1
-                    };
+                    let (min, max) = node_axis(node, axis);
+                    let keys = if positive { min } else { max };
                     let farther = |a: f32, b: f32| if positive { a > b } else { a < b };
                     if rest & (rest - 1) == 0 {
                         let l = rest.trailing_zeros() as usize;
@@ -126,7 +124,8 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for Axial<'_, F> {
             }
             loop {
                 let Some((id, key)) = stack.pop() else { return };
-                if if positive { key <= end } else { key >= end } {
+                let in_range = if positive { key <= end } else { key >= end };
+                if in_range {
                     current = id;
                     break;
                 }

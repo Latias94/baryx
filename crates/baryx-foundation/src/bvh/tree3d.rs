@@ -115,12 +115,12 @@ include!("tree.rs");
 
 const DIM: usize = 3;
 #[inline(always)]
-fn node_axes(node: &Node) -> [(&[f32; 4], &[f32; 4]); DIM] {
-    [
-        (&node.min_x, &node.max_x),
-        (&node.min_y, &node.max_y),
-        (&node.min_z, &node.max_z),
-    ]
+fn node_axis(node: &Node, axis: usize) -> (&[f32; 4], &[f32; 4]) {
+    match axis {
+        0 => (&node.min_x, &node.max_x),
+        1 => (&node.min_y, &node.max_y),
+        _ => (&node.min_z, &node.max_z),
+    }
 }
 #[inline(always)]
 fn components(v: Vec3) -> [f32; DIM] {
