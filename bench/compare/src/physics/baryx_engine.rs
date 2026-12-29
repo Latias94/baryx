@@ -47,7 +47,36 @@ trait ProfileHook {
     fn enable_profile(&mut self) {}
     fn log_profile(&self, _step: u64) {}
 }
-impl ProfileHook for World2d {}
+impl ProfileHook for World2d {
+    fn enable_profile(&mut self) {
+        self.set_profile_clock(Some(profile_clock));
+    }
+    fn log_profile(&self, step: u64) {
+        let p = self.step_profile();
+        let total_ns: u64 = p.nanos.iter().sum();
+        if step == 60 || step == 100 || step == 179 {
+            eprintln!(
+                "[BARYX2D_PROFILE step={step} total_ms={:.3} pairs={} man={} joints={} sub={} awake={} isl={} sleep={}] bp={:.3} narrow={:.3} isl={:.3} graph={:.3} solve={:.3} fin={:.3} ccd={:.3} repub={:.3}",
+                total_ns as f64 / 1e6,
+                p.broadphase_pairs,
+                p.narrowphase_manifolds,
+                p.active_joints,
+                p.substeps,
+                p.awake_bodies,
+                p.islands,
+                p.sleeping_bodies,
+                p.nanos[0] as f64 / 1e6,
+                p.nanos[1] as f64 / 1e6,
+                p.nanos[2] as f64 / 1e6,
+                p.nanos[3] as f64 / 1e6,
+                p.nanos[4] as f64 / 1e6,
+                p.nanos[5] as f64 / 1e6,
+                p.ccd_us() as f64 / 1e3,
+                p.nanos[6] as f64 / 1e6,
+            );
+        }
+    }
+}
 impl ProfileHook for World3d {
     fn enable_profile(&mut self) {
         self.set_profile_clock(Some(profile_clock));
@@ -57,7 +86,7 @@ impl ProfileHook for World3d {
         let total_ns: u64 = p.nanos.iter().sum();
         if total_ns >= 30_000_000 || step == 60 || step == 100 || step == 179 {
             eprintln!(
-                "[BARYX_PROFILE step={step} total_ms={:.3} cand={} tight={} active={} splits={} links={} ovf={} reused={}] publish={:.3} narrow={:.3} merge={:.3} graph={:.3} prep={:.3} solve={:.3} store={:.3} fin={:.3} repub={:.3} ev={:.3}",
+                "[BARYX_PROFILE step={step} total_ms={:.3} cand={} tight={} active={} splits={} links={} ovf={} reused={}] publish={:.3} narrow={:.3} merge={:.3} graph={:.3} prep={:.3} solve={:.3} store={:.3} fin={:.3} ccd={:.3} repub={:.3} ev={:.3}",
                 total_ns as f64 / 1e6,
                 p.candidates,
                 p.tight,
@@ -74,6 +103,7 @@ impl ProfileHook for World3d {
                 p.nanos[5] as f64 / 1e6,
                 p.nanos[6] as f64 / 1e6,
                 p.nanos[7] as f64 / 1e6,
+                p.ccd_us() as f64 / 1e3,
                 p.nanos[8] as f64 / 1e6,
                 p.nanos[9] as f64 / 1e6,
             );
