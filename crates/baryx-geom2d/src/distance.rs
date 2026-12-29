@@ -510,6 +510,16 @@ impl PlacedCore {
 }
 /// Bounds for validated query geometry. Round only after placing the core and skin.
 pub(crate) fn query_bounds(shape: &Shape2d, t: Transform2) -> Aabb2 {
+    if let Shape2d::Box(b) = shape {
+        // The maximizing corner chooses each sign independently. Sum the
+        // products before translation, just as in PlacedCore::new.
+        let h = wide(b.half_extents);
+        let c = f64::from(t.q.cos).abs();
+        let s = f64::from(t.q.sin).abs();
+        let extent = DVec2::new(c * h.x + s * h.y, s * h.x + c * h.y);
+        let center = wide(t.p);
+        return outward(center - extent, center + extent, 0., 0.);
+    }
     PlacedCore::new(shape, t, DVec2::ZERO).bounds(DVec2::ZERO)
 }
 fn contains(v: &[DVec2], p: DVec2) -> bool {
@@ -694,4 +704,31 @@ pub fn intersection_test_2d(
     tb: Transform2,
 ) -> bool {
     search(a, ta, b, tb, true).is_some()
+}
+
+#[test]
+fn analytic_box_matches_placed_corners_bitwise() {
+    let bits = |b: Aabb2| [b.min.x, b.min.y, b.max.x, b.max.y].map(f32::to_bits);
+    for half_extents in [
+        Vec2::new(0.0125, 432.),
+        Vec2::splat(0.5),
+        Vec2::new(1.25, 2.5),
+    ] {
+        let shape = Shape2d::Box(crate::Box2d { half_extents });
+        for i in -256..=256 {
+            for p in [
+                Vec2::ZERO,
+                half_extents,
+                Vec2::new(100_000., -100_000.),
+                Vec2::new(-0., 0.001),
+            ] {
+                let t = Transform2 {
+                    p,
+                    q: baryx_foundation::math::Rot2::from_radians(i as f32 * 0.025),
+                };
+                let expected = PlacedCore::new(&shape, t, DVec2::ZERO).bounds(DVec2::ZERO);
+                assert_eq!(bits(shape.compute_aabb(t)), bits(expected));
+            }
+        }
+    }
 }
