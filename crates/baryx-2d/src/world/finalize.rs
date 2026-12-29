@@ -158,13 +158,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     };
                 }
                 if let Some(dst) = update {
-                    *dst = contacts::classify_motion(
-                        b,
-                        &self.shapes,
-                        &self.shape_proxies,
-                        &self.awake_bvh,
-                        &self.config,
-                    );
+                    *dst = contacts::classify_motion(b, &self.shapes, &self.shape_proxies);
                 }
                 b.teleported = false;
                 b.woke_up = false;

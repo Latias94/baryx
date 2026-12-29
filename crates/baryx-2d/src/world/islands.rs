@@ -32,7 +32,8 @@ impl From<&ContactRecord2d> for ContactEdge {
 #[derive(Clone, Default, Debug)]
 pub(super) struct ActiveIslands {
     // Transient pair and contact ordinals, deliberately excluded by copy_into.
-    pub(super) boxes: Vec<Option<boxes::Memo>>,
+    pub(super) raw_pairs: Vec<(u32, u32)>,
+    pub(super) boxes: Vec<Option<boxes::Fixture>>,
     pub(super) contact_edges: Vec<ContactEdge>,
     pub(super) same_edges: bool,
     pub(super) active_slots: Vec<usize>,
@@ -183,6 +184,7 @@ impl ActiveIslands {
     // Only the canonical last solve is observable. Keep each destination's graph
     // and edge cache together. The next solve reconciles them with its own input.
     pub(super) fn copy_into(&self, dst: &mut Self) {
+        dst.raw_pairs.clear();
         dst.boxes.clear();
         dst.contact_edges.clear();
         dst.active_slots.clear();

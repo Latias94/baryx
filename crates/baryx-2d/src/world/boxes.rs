@@ -3,42 +3,18 @@
 use super::*;
 use baryx_geom2d::{FeatureId, Manifold2d, ManifoldPoint2d};
 
-/// Pure geometry only. Anchors, hooks and impulses are applied to a copy.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Memo {
-    key: [[u32; 6]; 2],
-    limit: u32,
-    patch: Manifold2d,
-}
+use baryx_foundation::simd::{Simd, SimdDispatch, SimdLevel, dispatch_simd};
 
-pub(super) fn cached(
-    slot: &mut Option<Memo>,
-    a: &Shape2d,
-    ta: Transform2,
-    b: &Shape2d,
-    tb: Transform2,
-    limit: f32,
-) -> Manifold2d {
-    let (Shape2d::Box(left), Shape2d::Box(right)) = (a, b) else {
-        return collide_shapes_2d(a, ta, b, tb, limit);
-    };
-    let bits = |half: Vec2, t: Transform2| {
-        [half.x, half.y, t.p.x, t.p.y, t.q.cos, t.q.sin].map(f32::to_bits)
-    };
-    let key = [bits(left.half_extents, ta), bits(right.half_extents, tb)];
-    if let Some(saved) = slot
-        && saved.key == key
-        && saved.limit == limit.to_bits()
-    {
-        return saved.patch;
-    }
-    let patch = collide(a, ta, b, tb, limit);
-    *slot = Some(Memo {
-        key,
-        limit: limit.to_bits(),
-        patch,
-    });
-    patch
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fixture {
+    pub tf: Transform2,
+    pub half: Vec2,
+    pub id: ShapeId,
+    pub owner: BodyId,
+    pub filter: CollisionFilter,
+    pub dynamic: bool,
+    pub fixed: bool,
+    pub teleported: bool,
 }
 
 struct Rect {
@@ -226,4 +202,403 @@ pub(super) fn collide(
         }
     }
     m
+}
+// Only a complete group of ordinary boxes reaches the wide kernel. Other
+// shapes and speculative or degenerate lanes retain the scalar oracle.
+pub(super) fn batch(
+    fixtures: &[Option<Fixture>],
+    pairs: &[(u32, u32)],
+    margin: f32,
+    level: SimdLevel,
+    out: &mut [Option<Manifold2d>; 8],
+) {
+    out.fill(None);
+    let Some(pairs) = pairs.first_chunk::<8>() else {
+        return;
+    };
+    let mut a = [Input::default(); 8];
+    let mut b = a;
+    for (i, &(left, right)) in pairs.iter().enumerate() {
+        let (Some(left), Some(right)) = (&fixtures[left as usize], &fixtures[right as usize])
+        else {
+            return;
+        };
+        a[i] = Input {
+            tf: left.tf,
+            half: left.half,
+        };
+        b[i] = Input {
+            tf: right.tf,
+            half: right.half,
+        };
+    }
+    dispatch_simd(
+        level,
+        BoxKernel {
+            a: &a,
+            b: &b,
+            margin,
+            out,
+        },
+    );
+}
+#[derive(Clone, Copy, Default)]
+struct Input {
+    tf: Transform2,
+    half: Vec2,
+}
+struct BoxKernel<'a> {
+    a: &'a [Input; 8],
+    b: &'a [Input; 8],
+    margin: f32,
+    out: &'a mut [Option<Manifold2d>; 8],
+}
+type Pair<F> = [F; 2];
+#[derive(Clone, Copy)]
+struct WideRect<F> {
+    p: Pair<F>,
+    q: Pair<F>,
+    h: Pair<F>,
+    corners: [Pair<F>; 4],
+    normals: [Pair<F>; 4],
+}
+#[inline(always)]
+fn choose<S: Simd>(s: S, m: S::Mask, a: Pair<S::F32s>, b: Pair<S::F32s>) -> Pair<S::F32s> {
+    [s.select(m, a[0], b[0]), s.select(m, a[1], b[1])]
+}
+#[inline(always)]
+fn dot<S: Simd>(s: S, a: Pair<S::F32s>, b: Pair<S::F32s>) -> S::F32s {
+    s.add(s.mul(a[0], b[0]), s.mul(a[1], b[1]))
+}
+#[inline(always)]
+fn diff<S: Simd>(s: S, a: Pair<S::F32s>, b: Pair<S::F32s>) -> Pair<S::F32s> {
+    [s.sub(a[0], b[0]), s.sub(a[1], b[1])]
+}
+#[inline(always)]
+fn inverse<S: Simd>(s: S, q: Pair<S::F32s>, p: Pair<S::F32s>) -> Pair<S::F32s> {
+    [dot(s, q, p), dot(s, [s.neg(q[1]), q[0]], p)]
+}
+#[inline(always)]
+fn wide_support<S: Simd>(
+    s: S,
+    b: &WideRect<S::F32s>,
+    n: Pair<S::F32s>,
+) -> (Pair<S::F32s>, Pair<S::F32s>) {
+    let d = inverse(s, b.q, n);
+    let x = s.mul(d[0], b.h[0]);
+    let y = s.mul(d[1], b.h[1]);
+    let p = s.add(x, y);
+    let q = s.sub(x, y);
+    let left = s.cmp_lt(q, s.neg(p));
+    let right = s.cmp_gt(q, s.neg(p));
+    let [u, v, w, z] = b.corners;
+    (
+        choose(
+            s,
+            s.cmp_lt(p, q),
+            choose(s, right, z, w),
+            choose(s, left, v, u),
+        ),
+        choose(
+            s,
+            s.cmp_gt(p, q),
+            choose(s, left, z, w),
+            choose(s, right, v, u),
+        ),
+    )
+}
+#[inline(always)]
+fn wide_face<S: Simd>(s: S, a: &WideRect<S::F32s>, b: &WideRect<S::F32s>) -> (S::F32s, S::F32s) {
+    let (bottom, top) = wide_support(s, b, a.normals[0]);
+    let (right, left) = wide_support(s, b, a.normals[1]);
+    let mut face = s.splat_f32(0.);
+    let mut gap = s.splat_f32(f32::NEG_INFINITY);
+    for (i, p) in [bottom, right, top, left].into_iter().enumerate() {
+        let d = dot(s, a.normals[i], diff(s, p, a.corners[i]));
+        let better = s.cmp_gt(d, gap);
+        gap = s.select(better, d, gap);
+        face = s.select(better, s.splat_f32(i as f32), face);
+    }
+    (face, gap)
+}
+// Keep every operation inside dispatch_avx2's target-feature boundary.
+// In particular, generic array::map may outline its closure without AVX2.
+macro_rules! load {
+    ($a:expr,$off:expr,$s:expr,$($field:ident).+) => {{
+        let mut values=[0.;8];
+        for i in 0..S::LANES {values[i]=$a[$off+i].$($field).+;}
+        $s.load_f32s(&values)
+    }}
+}
+#[inline(always)]
+fn wide_rect<S: Simd>(
+    s: S,
+    v: &[Input; 8],
+    off: usize,
+    origin: Pair<S::F32s>,
+    rebased: S::Mask,
+) -> WideRect<S::F32s> {
+    let zero = s.splat_f32(0.);
+
+    let pos = [load!(v, off, s, tf.p.x), load!(v, off, s, tf.p.y)];
+    let p = choose(s, rebased, diff(s, pos, origin), pos);
+    let c = load!(v, off, s, tf.q.cos);
+    let sn = load!(v, off, s, tf.q.sin);
+    let hx = load!(v, off, s, half.x);
+    let hy = load!(v, off, s, half.y);
+    let rotate = |x| {
+        [
+            s.sub(s.mul(c, x), s.mul(sn, hy)),
+            s.add(s.mul(sn, x), s.mul(c, hy)),
+        ]
+    };
+    let r = rotate(hx);
+    let l = rotate(s.neg(hx));
+    let plus = |v: Pair<S::F32s>| [s.add(p[0], v[0]), s.add(p[1], v[1])];
+    let x = [s.sub(c, s.mul(sn, zero)), s.add(sn, s.mul(c, zero))];
+    let y = [s.sub(s.mul(c, zero), sn), s.add(s.mul(sn, zero), c)];
+    WideRect {
+        p,
+        q: [c, sn],
+        h: [hx, hy],
+        corners: [diff(s, p, r), diff(s, p, l), plus(r), plus(l)],
+        normals: [[s.neg(y[0]), s.neg(y[1])], x, y, [s.neg(x[0]), s.neg(x[1])]],
+    }
+}
+impl SimdDispatch for BoxKernel<'_> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        let zero = s.splat_f32(0.);
+        let one = s.splat_f32(1.);
+        for off in (0..8).step_by(S::LANES) {
+            let origin = [load!(self.a, off, s, tf.p.x), load!(self.a, off, s, tf.p.y)];
+            let rebased =
+                s.mask_not(s.mask_and(s.cmp_eq(origin[0], zero), s.cmp_eq(origin[1], zero)));
+            let a = wide_rect(s, self.a, off, origin, rebased);
+            let b = wide_rect(s, self.b, off, origin, rebased);
+            let (ia, da) = wide_face(s, &a, &b);
+            let (ib, db) = wide_face(s, &b, &a);
+            let flip = s.cmp_gt(db, s.add(s.mul(s.splat_f32(0.98), da), s.splat_f32(0.001)));
+            let face = s.select(flip, ib, ia);
+            let reference = |a, b| choose(s, flip, b, a);
+            let incident = |a, b| choose(s, flip, a, b);
+            let mut n = [zero; 2];
+            let mut start = n;
+            let mut end = n;
+            for i in 0..4 {
+                let m = s.cmp_eq(face, s.splat_f32(i as f32));
+                let k = (i + 1) & 3;
+                n = choose(s, m, reference(a.normals[i], b.normals[i]), n);
+                start = choose(s, m, reference(a.corners[i], b.corners[i]), start);
+                end = choose(s, m, reference(a.corners[k], b.corners[k]), end);
+            }
+            let mut best = s.splat_f32(f32::INFINITY);
+            let mut edge = [[zero; 2]; 2];
+            let mut ids = [zero; 2];
+            for j in 0..4 {
+                let d = dot(s, n, incident(a.normals[j], b.normals[j]));
+                let m = s.cmp_lt(d, best);
+                best = s.select(m, d, best);
+                for t in 0..2 {
+                    let k = (j + t) & 3;
+                    edge[t] = choose(s, m, incident(a.corners[k], b.corners[k]), edge[t]);
+                    ids[t] = s.select(m, s.splat_f32(k as f32), ids[t]);
+                }
+            }
+            let v = diff(s, end, start);
+            let sq = dot(s, v, v);
+            let inv = s.div(one, s.sqrt(sq));
+            let tangent = [
+                s.flush_subnormal(s.mul(v[0], inv)),
+                s.flush_subnormal(s.mul(v[1], inv)),
+            ];
+            let mut ok = s.mask_and(
+                s.cmp_gt(sq, s.splat_f32(1e-20)),
+                s.cmp_lt(sq, s.splat_f32(f32::INFINITY)),
+            );
+            let tol = s.splat_f32(SIDE_CLIP_TOL);
+            for (axis, limit) in [
+                (
+                    [s.neg(tangent[0]), s.neg(tangent[1])],
+                    s.neg(dot(s, tangent, start)),
+                ),
+                (tangent, dot(s, tangent, end)),
+            ] {
+                let [x, y] = [
+                    s.sub(dot(s, axis, edge[0]), limit),
+                    s.sub(dot(s, axis, edge[1]), limit),
+                ];
+                let u = s.cmp_gt(x, tol);
+                let v = s.cmp_gt(y, tol);
+                let cut = s.mask_or(u, v);
+                ok = s.mask_and(ok, s.mask_not(s.mask_and(u, v)));
+                if s.any_true(cut) {
+                    let den = s.sub(x, y);
+                    let t = s.select(
+                        s.cmp_gt(s.abs(den), s.splat_f32(1e-20)),
+                        s.min(one, s.max(zero, s.div(x, s.select(cut, den, one)))),
+                        s.splat_f32(0.5),
+                    );
+                    let delta = diff(s, edge[1], edge[0]);
+                    let hit = [
+                        s.add(edge[0][0], s.mul(delta[0], t)),
+                        s.add(edge[0][1], s.mul(delta[1], t)),
+                    ];
+                    edge = [choose(s, u, edge[1], edge[0]), choose(s, cut, hit, edge[1])];
+                    ids = [s.select(u, ids[1], ids[0]), s.select(u, ids[0], ids[1])];
+                }
+            }
+            let plane = dot(s, n, start);
+            let store = |x| {
+                let mut values = [0.; 8];
+                s.store_f32s(x, &mut values);
+                values
+            };
+            let vectors = |p: Pair<S::F32s>| [store(p[0]), store(p[1])];
+            macro_rules! point {
+                ($j:literal) => {{
+                    let p = edge[$j];
+                    let sep = s.sub(dot(s, n, p), plane);
+                    let proj = diff(s, p, [s.mul(n[0], sep), s.mul(n[1], sep)]);
+                    let half = s.splat_f32(0.5);
+                    let mid = [
+                        s.mul(s.add(proj[0], p[0]), half),
+                        s.mul(s.add(proj[1], p[1]), half),
+                    ];
+                    let point = choose(
+                        s,
+                        rebased,
+                        [s.add(mid[0], origin[0]), s.add(mid[1], origin[1])],
+                        mid,
+                    );
+                    (
+                        store(sep),
+                        store(ids[$j]),
+                        vectors(point),
+                        vectors(inverse(
+                            s,
+                            reference(a.q, b.q),
+                            diff(s, proj, reference(a.p, b.p)),
+                        )),
+                        vectors(inverse(
+                            s,
+                            incident(a.q, b.q),
+                            diff(s, p, incident(a.p, b.p)),
+                        )),
+                    )
+                }};
+            }
+            let outputs = [point!(0), point!(1)];
+            let normal = vectors(n);
+            let faces = store(face);
+            let flips = s.bitmask(flip);
+            let gaps = store(s.max(da, db));
+            let valid = s.bitmask(ok);
+            for lane in 0..S::LANES {
+                let gap = gaps[lane];
+                if gap.is_finite() && gap > self.margin {
+                    self.out[off + lane] = Some(Manifold2d::default());
+                    continue;
+                }
+                if valid & (1 << lane) == 0 || !gap.is_finite() || gap > 0.0005 {
+                    continue;
+                }
+                let vec = |p: &[[f32; 8]; 2]| Vec2::new(p[0][lane], p[1][lane]);
+                let mut m = Manifold2d::default();
+                for (sep, id, point, ra, rb) in &outputs {
+                    if sep[lane] <= self.margin {
+                        m.points[m.point_count as usize] = ManifoldPoint2d {
+                            point: vec(point),
+                            local_anchor_a: vec(ra),
+                            local_anchor_b: vec(rb),
+                            separation: sep[lane],
+                            feature_id: FeatureId::new(faces[lane] as u8, id[lane] as u8, false),
+                            ..Default::default()
+                        };
+                        m.point_count += 1;
+                    }
+                }
+                if m.point_count != 0 {
+                    m.normal = vec(&normal);
+                    self.out[off + lane] = Some(if flips & (1 << lane) != 0 {
+                        m.flip()
+                    } else {
+                        m
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_sat_clip_matches_scalar_bits() {
+    use baryx_foundation::simd::SimdMode;
+    let half = Vec2::splat(0.5);
+    let shape = Shape2d::Box(baryx_geom2d::Box2d { half_extents: half });
+    let bits = |p: Vec2| [p.x.to_bits(), p.y.to_bits()];
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        let mut fast = 0;
+        for i in -100..=100 {
+            let angle = i as f32 * 0.007;
+            let origin = if i % 3 == 0 {
+                Vec2::ZERO
+            } else {
+                Vec2::new(4., -2.)
+            };
+            let a = [Input {
+                tf: Transform2 {
+                    p: origin,
+                    q: Rot2::from_radians(angle),
+                },
+                half,
+            }; 8];
+            let b = core::array::from_fn(|j| {
+                let delta = [
+                    Vec2::ZERO,
+                    Vec2::new(0.5, 0.5),
+                    Vec2::new(SIDE_CLIP_TOL, 0.99),
+                    Vec2::new(-SIDE_CLIP_TOL, 1.),
+                    Vec2::new(1.00051, 0.),
+                    Vec2::new(0., 1.00049),
+                    Vec2::new(0.999, 0.999),
+                    Vec2::new(0.8, 0.05),
+                ][j];
+                Input {
+                    tf: Transform2 {
+                        p: origin + delta,
+                        q: Rot2::from_radians(-angle * j as f32),
+                    },
+                    half,
+                }
+            });
+            let mut out = [None; 8];
+            dispatch_simd(
+                SimdLevel::resolve(mode),
+                BoxKernel {
+                    a: &a,
+                    b: &b,
+                    margin: 0.02,
+                    out: &mut out,
+                },
+            );
+            for j in 0..8 {
+                let expected = collide(&shape, a[j].tf, &shape, b[j].tf, 0.02);
+                if out[j].is_some() {
+                    fast += 1;
+                }
+                let got = out[j].unwrap_or_else(|| collide(&shape, a[j].tf, &shape, b[j].tf, 0.02));
+                assert_eq!(got, expected, "{mode:?} i={i} j={j}");
+                assert_eq!(bits(got.normal), bits(expected.normal));
+                for (x, y) in got.points().iter().zip(expected.points()) {
+                    assert_eq!(bits(x.point), bits(y.point));
+                    assert_eq!(bits(x.local_anchor_a), bits(y.local_anchor_a));
+                    assert_eq!(bits(x.local_anchor_b), bits(y.local_anchor_b));
+                    assert_eq!(x.separation.to_bits(), y.separation.to_bits());
+                }
+            }
+        }
+        assert!(fast > 500);
+    }
 }

@@ -671,17 +671,48 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &self,
         key: ContactKey2d,
         prev_rec: Option<&ContactRecord2d>,
-        memo: &mut Option<boxes::Memo>,
+        fixtures: &[Option<boxes::Fixture>],
+        patch: Option<baryx_geom2d::Manifold2d>,
         filter: &dyn PureParallelContactFilter,
         passage: &mut Option<(BodyId, ShapeId, ShapeId)>,
     ) -> Option<ContactRecord2d> {
         let sa = &self.shapes[key.shape_a as usize];
         let sb = &self.shapes[key.shape_b as usize];
-        let (sid_a, sid_b) = self.allowed_pair(key, filter)?;
         let ba_idx = sa.body_id.index as usize;
         let bb_idx = sb.body_id.index as usize;
-        let tf_a = self.fixture_transform(sa);
-        let tf_b = self.fixture_transform(sb);
+        let (sid_a, sid_b, tf_a, tf_b, static_a, static_b, teleported) = if let (Some(a), Some(b)) = (
+            fixtures[key.shape_a as usize],
+            fixtures[key.shape_b as usize],
+        ) {
+            if a.owner == b.owner
+                || !(a.dynamic || b.dynamic)
+                || !a.filter.matches(b.filter)
+                || self.ignored.contains(a.owner, b.owner)
+                || !filter.should_collide(a.id, a.owner, sa.user_data, b.id, b.owner, sb.user_data)
+            {
+                return None;
+            }
+            (
+                a.id,
+                b.id,
+                a.tf,
+                b.tf,
+                a.fixed,
+                b.fixed,
+                a.teleported || b.teleported,
+            )
+        } else {
+            let (a, b) = self.allowed_pair(key, filter)?;
+            (
+                a,
+                b,
+                self.fixture_transform(sa),
+                self.fixture_transform(sb),
+                self.body_slots.get(ba_idx)?.body_type() == BodyType::Static,
+                self.body_slots.get(bb_idx)?.body_type() == BodyType::Static,
+                self.bodies[ba_idx].teleported || self.bodies[bb_idx].teleported,
+            )
+        };
         let is_sensor = sa.is_sensor || sb.is_sensor;
         let sensor_is_b = self.sensor_is_b(key);
         let spec = if is_sensor {
@@ -724,15 +755,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 .contact_manifold(sa, sb, self.local_origin(), spec)
         } else {
             (
-                boxes::cached(memo, &sa.shape, tf_a, &sb.shape, tf_b, spec),
+                patch.unwrap_or_else(|| boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec)),
                 [DVec2::ZERO; 2],
             )
         };
         if manifold.point_count == 0 {
             return None;
         }
-        let static_a = self.body_slots.get(ba_idx)?.body_type() == BodyType::Static;
-        let static_b = self.body_slots.get(bb_idx)?.body_type() == BodyType::Static;
         if !is_sensor && (static_a ^ static_b) && self.static_bvh.committed().leaf_count() > 1 {
             let (moving, tm, tile, ts, m) = if static_a {
                 (key.shape_b, tf_b, key.shape_a, tf_a, manifold.flip())
@@ -767,8 +796,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
         if let Some(prev) = prev_rec
-            && !self.bodies[ba_idx].teleported
-            && !self.bodies[bb_idx].teleported
+            && !teleported
         {
             manifold.match_warm_start(&prev.manifold);
         }
@@ -826,7 +854,57 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<(), PhysicsError> {
         // Only one-way latches require serial evaluation in key order.
         let mut boxes = core::mem::take(&mut self.islands.boxes);
-        boxes.resize(self.candidate_pairs.len(), None);
+        if !self.candidate_pairs.is_empty() {
+            if boxes.len() < self.shapes.len() {
+                boxes.resize(self.shapes.len(), None);
+            }
+            // Clear only touched indices. Sparse awake sets need no world scan.
+            for &(a, b) in &self.candidate_pairs {
+                boxes[a as usize] = None;
+                boxes[b as usize] = None;
+            }
+            if !Pos::DOUBLE {
+                for &(a, b) in &self.candidate_pairs {
+                    for id in [a, b] {
+                        let index = id as usize;
+                        if boxes[index].is_some() {
+                            continue;
+                        }
+                        let shape = &self.shapes[index];
+                        let Shape2d::Box(rect) = &shape.shape else {
+                            continue;
+                        };
+                        if !shape.alive || shape.one_way.is_some() || shape.is_sensor {
+                            continue;
+                        }
+                        let owner = shape.body_id;
+                        let body = &self.bodies[owner.index as usize];
+                        if body.disabled || body.quarantined || body.non_colliding_joint_count != 0
+                        {
+                            continue;
+                        }
+                        let Some(slot) = self.body_slots.get(owner.index as usize) else {
+                            continue;
+                        };
+                        let Some(generation) = self.shape_ids.generation_of(id) else {
+                            continue;
+                        };
+                        boxes[index] = Some(boxes::Fixture {
+                            tf: self.fixture_transform(shape),
+                            half: rect.half_extents,
+                            id: ShapeId::from_raw(id, generation),
+                            owner,
+                            filter: shape.filter,
+                            dynamic: slot.body_type() == BodyType::Dynamic,
+                            fixed: slot.body_type() == BodyType::Static,
+                            teleported: body.teleported,
+                        });
+                    }
+                }
+            }
+        }
+        let limit = max_f32(self.config.speculative_distance, self.config.linear_slop);
+        let level = baryx_foundation::simd::SimdLevel::resolve(self.config.simd_mode);
         let distribute = scheduler.worker_count() > 1
             && self.candidate_pairs.len() >= self.config.min_parallel_color_constraints.max(512);
         let one_way = |shapes: &[ShapeRecord2d], a: u32, b: u32| {
@@ -845,14 +923,29 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !distribute {
             self.next_contacts.clear();
             let mut old = 0;
-            for (i, memo) in boxes.iter_mut().enumerate() {
+            let mut patches = [None; 8];
+            for i in 0..self.candidate_pairs.len() {
+                if i % 8 == 0 {
+                    boxes::batch(
+                        &boxes,
+                        &self.candidate_pairs[i..],
+                        limit,
+                        level,
+                        &mut patches,
+                    );
+                }
                 let (a, b) = self.candidate_pairs[i];
                 let key = ContactKey2d::new(a, b);
                 let index = previous(&mut old, key, &self.contacts);
                 let mut passage = None;
-                if let Some(c) =
-                    self.contact_for_pair(key, self.contacts.get(index), memo, filter, &mut passage)
-                {
+                if let Some(c) = self.contact_for_pair(
+                    key,
+                    self.contacts.get(index),
+                    &boxes,
+                    patches[i % 8].take(),
+                    filter,
+                    &mut passage,
+                ) {
                     self.next_contacts.push(c);
                 }
                 if let Some((body, surface, trigger)) = passage {
@@ -865,21 +958,30 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             deferred.resize(pairs.len(), usize::MAX);
             let mut results = core::mem::take(&mut self.next_contacts);
             results.resize_with(pairs.len(), ContactRecord2d::default);
-            let status = baryx_core::disjoint::for_each_dense_indexed(
-                &mut boxes,
+            let status = baryx_core::disjoint::for_each_dense_pair(
                 &mut deferred,
                 &mut results,
+                128,
                 baryx_core::scheduler::TaskKind::NarrowPhaseCollide,
                 scheduler,
-                |base, memos, indices, out| {
+                |base, indices, out| {
                     // Seek once per contiguous task, then merge locally. Only deferred
                     // latch work needs to publish the previous ordinal to the caller.
                     let (a, b) = pairs[base];
                     let first = ContactKey2d::new(a, b);
                     let mut old = self.contacts.partition_point(|c| c.key < first);
-                    for (i, ((memo, deferred), slot)) in
-                        memos.iter_mut().zip(indices).zip(out).enumerate()
-                    {
+                    let out_len = out.len();
+                    let mut patches = [None; 8];
+                    for (i, (deferred, slot)) in indices.iter_mut().zip(out).enumerate() {
+                        if i % 8 == 0 {
+                            boxes::batch(
+                                &boxes,
+                                &pairs[base + i..base + out_len],
+                                limit,
+                                level,
+                                &mut patches,
+                            );
+                        }
                         let (a, b) = pairs[base + i];
                         let key = ContactKey2d::new(a, b);
                         let index = previous(&mut old, key, &self.contacts);
@@ -890,7 +992,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         if let Some(c) = self.contact_for_pair(
                             key,
                             self.contacts.get(index),
-                            memo,
+                            &boxes,
+                            patches[i % 8].take(),
                             filter,
                             &mut None,
                         ) {
@@ -907,7 +1010,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             status?;
             // Only latch-dependent pairs need a serial replay in canonical key order.
             if self.one_way_count != 0 {
-                for (i, memo) in boxes.iter_mut().enumerate() {
+                for i in 0..self.candidate_pairs.len() {
                     let (a, b) = self.candidate_pairs[i];
                     if !one_way(&self.shapes, a, b) {
                         continue;
@@ -916,7 +1019,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     if let Some(c) = self.contact_for_pair(
                         ContactKey2d::new(a, b),
                         self.contacts.get(self.previous_indices[i]),
-                        memo,
+                        &boxes,
+                        None,
                         filter,
                         &mut passage,
                     ) {
@@ -997,8 +1101,6 @@ pub(super) fn classify_motion(
     b: &BodyData2d,
     shapes: &[ShapeRecord2d],
     proxies: &[Option<ShapeProxy>],
-    tree: &DynamicBvh4_2d,
-    config: &SolverConfig,
 ) -> crate::solver::MotionBounds {
     use crate::solver::MotionBounds::*;
     let id = b.first_shape;
@@ -1019,10 +1121,8 @@ pub(super) fn classify_motion(
         .compute_aabb(compose_transform_2d(b.transform, s.local_transform));
     if a == s.aabb {
         Unchanged
-    } else if a.min.is_finite()
-        && a.max.is_finite()
-        && tree.proxy_contains(p.handle, padded_bounds(a, config))
-    {
+    } else if a.min.is_finite() && a.max.is_finite() {
+        // Check containment once, at publication, against the live proxy.
         TightOnly(id, a)
     } else {
         Restage

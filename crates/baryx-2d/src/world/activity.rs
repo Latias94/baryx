@@ -271,8 +271,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
     pub(super) fn gather_pairs(&mut self) -> Result<(), PhysicsError> {
         self.refresh_pairs()?;
-        self.candidate_pairs.clear();
         if self.pair_table.is_empty() {
+            self.candidate_pairs.clear();
+            self.islands.raw_pairs.clear();
             return Ok(());
         }
         // The tree's extra margin is historical. Only exact padded overlaps may
@@ -285,12 +286,29 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let a = self.shapes[i as usize].aabb;
             Aabb2::new(a.min - pad, a.max + pad)
         };
+        // Reuse sorted order only after exact comparison of the entire
+        // freshly filtered stream. No historical fat bounds decide membership.
+        let raw = &mut self.islands.raw_pairs;
+        let mut count = 0;
+        let mut same = true;
+        let mut emit = |pair| {
+            if let Some(old) = raw.get_mut(count) {
+                if *old != pair {
+                    same = false;
+                    *old = pair;
+                }
+            } else {
+                same = false;
+                raw.push(pair);
+            }
+            count += 1;
+        };
         for &i in &self.active {
             self.pair_table.visit_body_pairs(i as u32, |key| {
                 let (a, b) = key.shapes();
                 let first = self.shapes[a as usize].body_id.index as usize;
                 if (first == i || !self.bodies[first].awake) && padded(a).intersects(padded(b)) {
-                    self.candidate_pairs.push((a, b));
+                    emit((a, b));
                 }
             });
         }
@@ -305,11 +323,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     && !self.bodies[sb.body_id.index as usize].awake
                     && padded(a).intersects(padded(b))
                 {
-                    self.candidate_pairs.push((a, b));
+                    emit((a, b));
                 }
             });
         }
-        self.candidate_pairs.sort_unstable();
+        if !same || count != raw.len() || count != self.candidate_pairs.len() {
+            raw.truncate(count);
+            self.candidate_pairs.clone_from(raw);
+            self.candidate_pairs.sort_unstable();
+        }
         Ok(())
     }
 

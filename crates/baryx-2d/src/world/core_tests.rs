@@ -91,3 +91,57 @@ fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
         fresh.state_digest(DigestMode::ExactInternal).unwrap()
     );
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn rotated_pyramid_replays_across_resident_widths_and_simd_modes() {
+    use baryx_core::scheduler::ResidentThreadPool;
+    use baryx_foundation::simd::SimdMode;
+    let mut w = World2d::try_with_config(
+        -Vec2::Y * 10.,
+        SolverConfig {
+            enable_sleeping: false,
+            min_parallel_color_constraints: 32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rect = |x| {
+        ShapeDesc2d::new(Shape2d::Box(
+            baryx_geom2d::Box2d::try_new(Vec2::new(x, 0.5)).unwrap(),
+        ))
+    };
+    let floor = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(0., -0.5)))
+        .unwrap();
+    w.attach_shape(floor, rect(20.)).unwrap();
+    for y in 0..20 {
+        for x in 0..20 - y {
+            let mut desc = BodyDesc2d::dynamic_at(Vec2::new(
+                x as f32 + (y as f32 - 19.) * 0.5,
+                y as f32 + 0.495,
+            ));
+            desc.rotation = Rot2::from_radians(((x * 5 + y * 3) % 7) as f32 * 0.0005);
+            let id = w.create_body(desc).unwrap();
+            w.attach_shape(id, rect(0.499)).unwrap();
+        }
+    }
+    w.step(1. / 60.).unwrap();
+    assert!(w.contacts.len() > 256);
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let mut expected = None;
+    for workers in 1..=16 {
+        let pool = ResidentThreadPool::new(workers);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            w.restore_snapshot(&snap).unwrap();
+            w.config.simd_mode = mode;
+            let mut trace = [[0; 32]; 2];
+            for digest in &mut trace {
+                w.step_with_scheduler(1. / 60., &pool).unwrap();
+                *digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+            }
+            assert_eq!(*expected.get_or_insert(trace), trace, "{workers} {mode:?}");
+        }
+    }
+}
