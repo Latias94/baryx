@@ -70,7 +70,7 @@ disallowed_types = "deny"
 
 [workspace.dependencies]
 serde = { version = "1.0", default-features = false }
-verim = { version = "0.4.1", path = "crates/verim", default-features = false }
+verim = { version = "0.4.2", path = "crates/verim", default-features = false }
 baryx-foundation = { version = "0.6.0", path = "crates/baryx-foundation", default-features = false }
 baryx-core = { version = "0.6.0", path = "crates/baryx-core", default-features = false }
 baryx-geom2d = { version = "0.6.0", path = "crates/baryx-geom2d", default-features = false }

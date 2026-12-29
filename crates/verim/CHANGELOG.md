@@ -6,6 +6,21 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.4.2]
+
+### Added
+
+- **Width-specific SIMD dispatch (`verim::simd`)**: Added `dispatch_simd_w4` and `dispatch_simd_w8` so 4-lane callers never monomorphize AVX2 and 8-lane x86-64 kernels never monomorphize 4-lane backends or non-`x86_64` codegen while preserving bit-exact `W8 == W4 == Scalar4` parity.
+
+### Changed
+
+- **Unified hardware `f64` square root, gated `Mat4` NaN canonicalization & math cleanup**: Unified `sqrt_f64` and `sqrt_f64_nonneg` across `std`, `wasm32`, and exact portable integer rounding (bit-exact across all binary64 exponent boundaries and 65,536 pseudo-random samples); gated `Mat4` column and vector-product canonical NaN writes to NaN lanes only; unified `SymMat3::inverse_or_zero` and `SymMat3::is_positive_definite_f64` around a shared scaled adjugate; routed `DVec*::normalize_or_zero` through `normalize_or_zero_eps(0.0)`; and simplified scalar trig helpers.
+
+### Fixed
+
+- **Small-vector `normalize_or_zero` threshold & subnormal flush consistency**: Flushed fast-path output components strictly below `SUBNORMAL_FLUSH_THRESHOLD` (`1e-20`) on `Vec2`, `Vec3`, and `Vec4` to match the rescaled path, and aligned zero-threshold comparisons with `length()` across all axis permutations.
+- **Canonical NaN bits in parity digests**: Cleared raw NaN sign and payload bits in `parity_digest` and `parity_digest_f64` so cross-ISA checks never diverge on hardware NaN payload conventions.
+
 ## [0.4.1]
 
 ### Added
@@ -63,7 +78,8 @@ Initial standalone release of `verim` (`#![no_std]`, zero mandatory dependencies
 - **5-backend bit-exact `Simd` abstraction**: Added `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128` backends with zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`, software subnormal flush at `1e-20`, transcendental kernels (`sin_cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `exp2`, `ln`, `log2`, `powf`), `DeterministicFpGuard`, and `parity_digest`.
 - **Network quantization**: Added smallest-three quaternion packing (`pack_quat_smallest_three_u32` / `u64`), bounded uniform grids (`quantize_u16`, `quantize_u32`, `quantize_unit_i16`), and `pack_vec3_u16`.
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/verim-v0.4.1...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/verim-v0.4.2...HEAD
+[0.4.2]: https://github.com/Latias94/baryx/compare/verim-v0.4.1...verim-v0.4.2
 [0.4.1]: https://github.com/Latias94/baryx/compare/v0.4.0...verim-v0.4.1
 [0.4.0]: https://github.com/Latias94/baryx/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Latias94/baryx/compare/v0.2.0...v0.3.0
