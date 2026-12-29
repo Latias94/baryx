@@ -1425,3 +1425,48 @@ fn quarantine_rebuild_commits_zero_duration_sleep_in_slot_order() {
     assert!(w.moved_bodies[0].fell_asleep);
     assert!(!w.bodies[b.index as usize].awake);
 }
+
+#[cfg(test)]
+#[test]
+fn static_overlap_rebinds_edits_reuse_and_restore() {
+    let mut w = World2d::new();
+    let rect = |r| Shape2d::Box(baryx_geom2d::Box2d::try_new(Vec2::splat(r)).unwrap());
+    let position = Vec2::X * 1.5;
+    let b = w.create_body(BodyDesc2d::static_at(position)).unwrap();
+    let id = w.attach_shape(b, ShapeDesc2d::new(rect(1.))).unwrap();
+    let check = |w: &World2d, expected: &[ShapeId]| {
+        let mut hits = Vec::new();
+        w.overlap_shape(
+            &rect(0.75),
+            Transform2::IDENTITY,
+            QueryFilter2d::ALL,
+            &mut hits,
+        )
+        .unwrap();
+        assert_eq!(hits, expected);
+    };
+    w.sync_queries().unwrap();
+    check(&w, &[id]);
+    let mut snapshot = World2dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    w.replace_shape(id, ShapeDesc2d::new(rect(0.25))).unwrap();
+    check(&w, &[]);
+    w.sync_queries().unwrap();
+    check(&w, &[]);
+    w.destroy_body(b).unwrap();
+    w.sync_queries().unwrap();
+    check(&w, &[]);
+    let b = w.create_body(BodyDesc2d::static_at(position)).unwrap();
+    let other = w.attach_shape(b, ShapeDesc2d::new(rect(1.))).unwrap();
+    assert_eq!(id.index, other.index);
+    assert_ne!(id, other);
+    w.sync_queries().unwrap();
+    check(&w, &[other]);
+    w.restore_snapshot(&snapshot).unwrap();
+    check(&w, &[id]);
+    w.sync_queries().unwrap();
+    check(&w, &[id]);
+    w.set_shape_filter(id, CollisionFilter::NONE).unwrap();
+    w.sync_queries().unwrap();
+    check(&w, &[]);
+}

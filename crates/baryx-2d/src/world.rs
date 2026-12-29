@@ -242,6 +242,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     epoch: u64,
     epoch_kind: QueryEpoch2d,
     /// Published immediately on edits. Dirty flags track simulation bookkeeping.
+    static_leaves: Vec<Option<query::StaticQueryLeaf2d>>,
     static_bvh: Box<DynamicBvh4_2d>,
     awake_bvh: Box<DynamicBvh4_2d>,
     sleeping_bvh: Box<DynamicBvh4_2d>,
@@ -459,6 +460,7 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
             one_way_count: self.one_way_count,
             epoch: self.epoch,
             epoch_kind: self.epoch_kind,
+            static_leaves: self.static_leaves.clone(),
             static_bvh: self.static_bvh.clone(),
             awake_bvh: self.awake_bvh.clone(),
             sleeping_bvh: self.sleeping_bvh.clone(),
@@ -565,6 +567,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             blocked_slots: Vec::new(),
             sweep_sensor_hits: Vec::new(),
             final_solid_time: Vec::new(),
+            static_leaves: Vec::new(),
             static_bvh: Box::default(),
             awake_bvh: Box::new(DynamicBvh4_2d::new(config.speculative_distance)),
             static_bvh_dirty: true,

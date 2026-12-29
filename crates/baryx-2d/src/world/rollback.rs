@@ -502,6 +502,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.sleeping_contacts.reserve_spares()?;
         self.rank_cache.0.try_reserve(shapes)?;
         reserve(&mut self.shapes, shapes)?;
+        reserve(&mut self.static_leaves, shapes)?;
         reserve(&mut self.shape_proxies, shapes)?;
         reserve(&mut self.changed_shapes, shapes)?;
         reserve(&mut self.moved_mask, shapes)?;

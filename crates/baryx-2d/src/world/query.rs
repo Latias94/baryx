@@ -287,6 +287,29 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
         filter: QueryFilter2d<'_>,
         mut f: impl FnMut(ShapeId, &ShapeRecord2d, Transform2),
     ) -> Res<()> {
+        let w = self.world;
+        let unrestricted = filter.unrestricted();
+        self.visit_indices(bounds, filter, |index| {
+            let s = &w.shapes[index as usize];
+            if !unrestricted && !filter.accepts(w, index, s) {
+                return;
+            }
+            if let Some(generation) = w.shape_ids.generation_of(index) {
+                f(
+                    ShapeId::from_raw(index, generation),
+                    s,
+                    self.fixture_transform(s),
+                );
+            }
+        })
+    }
+    #[inline(always)]
+    fn visit_indices(
+        &self,
+        bounds: Option<Aabb2>,
+        filter: QueryFilter2d<'_>,
+        mut test: impl FnMut(u32),
+    ) -> Res<()> {
         self.validate_origin()?;
         if filter.body_types & !7 != 0 {
             return Err(PhysicsError::InvalidParameter);
@@ -303,19 +326,6 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
             b
         } else {
             Aabb2::new(Vec2::splat(-f32::MAX), Vec2::splat(f32::MAX))
-        };
-        // Published leaves already exclude disabled bodies and test both
-        // collision masks. Avoid chasing body metadata for unrestricted queries.
-        let unrestricted = filter.unrestricted();
-        let mut test = |index: u32| {
-            let s = &w.shapes[index as usize];
-            if !unrestricted && !filter.accepts(w, index, s) {
-                return;
-            }
-            if let Some(generation) = w.shape_ids.generation_of(index) {
-                let tf = self.fixture_transform(s);
-                f(ShapeId::from_raw(index, generation), s, tf);
-            }
         };
         w.visit_aabb_layers(contacts::LAYER_ALL, area, filter.collision, &mut test);
         Ok(())
@@ -455,6 +465,63 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
 
 // Membership needs no clipping or warm-start features. Near a rounding
 // boundary, defer to the manifold path so touching keeps its exact semantics.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StaticQueryLeaf2d {
+    id: ShapeId,
+    position: Vec2,
+    half: Vec2,
+    radius: f32,
+}
+impl<Pos: WorldPos2> World2dCore<Pos> {
+    pub(super) fn static_query_leaf(&self, index: u32) -> Option<StaticQueryLeaf2d> {
+        let s = &self.shapes[index as usize];
+        let tf = self.bodies[s.body_id.index as usize].transform;
+        if s.local_transform != Transform2::IDENTITY || tf.q != Rot2::IDENTITY {
+            return None;
+        }
+        let (half, radius) = match s.shape.primitive() {
+            Shape2d::Box(b) => (b.half_extents, 0.),
+            Shape2d::Circle(c) if c.center == Vec2::ZERO => (Vec2::ZERO, c.radius),
+            _ => return None,
+        };
+        Some(StaticQueryLeaf2d {
+            id: ShapeId::from_raw(index, self.shape_ids.generation_of(index)?),
+            position: tf.p,
+            half,
+            radius,
+        })
+    }
+}
+impl StaticQueryLeaf2d {
+    #[inline(always)]
+    fn overlap(&self, h: Vec2, origin: Vec2) -> Option<bool> {
+        let p = self.position - origin;
+        if !p.is_finite() {
+            return None;
+        }
+        if self.radius == 0. {
+            return axis_boxes(p, h, self.half);
+        }
+        let gap = p.abs() - h;
+        if gap.x <= 0. || gap.y <= 0. {
+            return None;
+        }
+        Some(
+            gap.x <= self.radius
+                && gap.y <= self.radius
+                && gap.length_squared() <= self.radius * self.radius,
+        )
+    }
+}
+#[inline(always)]
+fn axis_boxes(p: Vec2, h: Vec2, other: Vec2) -> Option<bool> {
+    let gap = p.abs() - other - h;
+    let pad = (p.abs() + h + other) * (4. * f32::EPSILON);
+    if gap.x.abs() <= pad.x || gap.y.abs() <= pad.y {
+        return None;
+    }
+    Some(gap.x < 0. && gap.y < 0.)
+}
 fn aligned_overlap(a: &Shape2d, ta: Transform2, b: &Shape2d, tb: Transform2) -> Option<bool> {
     let Shape2d::Box(rect) = a.primitive() else {
         return None;
@@ -464,14 +531,7 @@ fn aligned_overlap(a: &Shape2d, ta: Transform2, b: &Shape2d, tb: Transform2) -> 
     }
     let h = rect.half_extents;
     match b.primitive() {
-        Shape2d::Box(other) => {
-            let gap = tb.p.abs() - other.half_extents - h;
-            let pad = (tb.p.abs() + h + other.half_extents) * (4. * f32::EPSILON);
-            if gap.x.abs() <= pad.x || gap.y.abs() <= pad.y {
-                return None;
-            }
-            Some(gap.x < 0. && gap.y < 0.)
-        }
+        Shape2d::Box(other) => axis_boxes(tb.p, h, other.half_extents),
         Shape2d::Circle(c) => {
             let gap = (tb.p + c.center).abs() - h;
             if gap.x <= 0. || gap.y <= 0. {
@@ -1186,14 +1246,41 @@ macro_rules! queries {
                     }
                     _ => a.compute_aabb(ta),
                 };
-                frame.visit(Some(bounds), filter, |id, s, tb| {
+                let w = frame.world;
+                let unrestricted = filter.unrestricted();
+                let cached = unrestricted
+                    && ta.q == Rot2::IDENTITY
+                    && matches!(a.primitive(), Shape2d::Box(_))
+                    && !w.static_bvh.has_pending()
+                    && !w.static_leaves.is_empty();
+                frame.visit_indices(Some(bounds), filter, |index| {
+                    if cached
+                        && let Some(Some(leaf)) = w.static_leaves.get(index as usize)
+                        && let Some(hit) = leaf.overlap(bounds.max, frame.local)
+                    {
+                        if hit {
+                            out.push(leaf.id);
+                        }
+                        return;
+                    }
+                    let s = &w.shapes[index as usize];
+                    if !unrestricted && !filter.accepts(w, index, s) {
+                        return;
+                    }
+                    let Some(generation) = w.shape_ids.generation_of(index) else {
+                        return;
+                    };
+                    let id = ShapeId::from_raw(index, generation);
+                    let tb = frame.fixture_transform(s);
                     if aligned_overlap(a, ta, &s.shape, tb).unwrap_or_else(|| {
                         overlap_shape_2d(a, ta, &s.shape, tb, frame.world.config.simd_mode)
                     }) {
                         out.push(id)
                     }
                 })?;
-                out.sort_unstable_by_key(|id| id.raw());
+                if out.len() > 1 {
+                    out.sort_unstable_by_key(|id| id.raw());
+                }
                 Ok(())
             }
             /// Nearest boundary across all matching shapes using bounded best-first BVH pruning.

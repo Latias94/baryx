@@ -84,6 +84,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         let next = self.leaf(id);
         let old = self.shape_proxies[i];
+        // Rebind even when the new geometry fits an unchanged fat proxy.
+        if !Pos::DOUBLE && next.is_some_and(|(layer, _, _)| layer == Layer::Static) {
+            if self.static_leaves.len() <= i {
+                self.static_leaves.resize(i + 1, None);
+            }
+            self.static_leaves[i] = self.static_query_leaf(id);
+        } else if old.is_some_and(|p| p.layer == Layer::Static)
+            && let Some(slot) = self.static_leaves.get_mut(i)
+        {
+            *slot = None;
+        }
         if old.is_none() && next.is_none() {
             return;
         }
