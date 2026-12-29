@@ -264,6 +264,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         dt: f32,
         scheduler: &dyn TaskScheduler,
     ) -> Result<(bool, crate::solver::PreparedStep2d), PhysicsError> {
+        let cacheable = self.stage_islands(tick, dt, scheduler)?;
+        let prep = self.prepare_solver(tick, dt, scheduler, None)?;
+        Ok((cacheable, prep))
+    }
+    fn stage_islands(
+        &mut self,
+        tick: u64,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+    ) -> Result<bool, PhysicsError> {
         // Stage 3: Persistent island connectivity & wake propagation across touching contacts/joints.
         self.refresh_joints();
         if self.awake_bvh_dirty {
@@ -323,7 +333,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.undo.joints.push((ji, self.joints[ji]));
             }
         }
-        let prep = crate::solver::prepare_2d_step(
+        Ok(cacheable)
+    }
+    fn prepare_solver(
+        &mut self,
+        tick: u64,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        session: Option<&mut baryx_core::disjoint::SolverGang<'_>>,
+    ) -> Result<crate::solver::PreparedStep2d, PhysicsError> {
+        crate::solver::prepare_2d_step(
             tick,
             dt,
             self.prev_substep_h,
@@ -337,8 +356,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             &mut self.solver_scratch,
             &mut self.pairs_by_color,
             scheduler,
-        )?;
-        Ok((cacheable, prep))
+            session,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -400,37 +419,58 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let filter = filter.unwrap_or(&AllowAllContactFilter);
         self.step_stage_broadphase(tick, dt, filter, isolated, scheduler)?;
         self.step_stage_narrowphase(tick, filter, hooks, scheduler)?;
-        let (cacheable, mut prep) = self.step_stage_islands_and_prepare(tick, dt, scheduler)?;
-
-        // Stage 5: TGS Soft wide-SIMD substep solver.
-        let substeps = prep.substeps;
-        crate::solver::solve_2d_substep_range(
-            &mut prep,
-            0..substeps,
-            &self.config,
-            &mut self.bodies,
-            &self.graph,
-            &mut self.solver_scratch,
-            &self.pairs_by_color,
-            &mut self.custom,
-            scheduler,
-        )?;
-        let post_warm_digest = crate::solver::finish_2d_step(
-            &prep,
-            &self.config,
-            &mut self.bodies,
-            &mut self.contacts,
-            if self.active_joints.is_empty() {
-                &mut []
-            } else {
-                &mut self.joints
-            },
-            &self.graph,
-            &mut self.solver_scratch,
-            &self.pairs_by_color,
-            &mut self.custom,
-            scheduler,
-        )?;
+        let cacheable = self.stage_islands(tick, dt, scheduler)?;
+        // Pull steps retain their independent scopes. Keep joint-specific
+        // scheduling outside an exclusive resident session.
+        let shared = self.active_joints.is_empty()
+            && self.contacts.len() >= self.config.min_parallel_color_constraints.max(256)
+            && scheduler.worker_count() > 1;
+        let mut digest = None;
+        let mut solve = |mut session: Option<&mut baryx_core::disjoint::SolverGang<'_>>| {
+            let mut prep = self.prepare_solver(tick, dt, scheduler, session.as_deref_mut())?;
+            // Stage 5: TGS Soft wide-SIMD substep solver.
+            let substeps = prep.substeps;
+            crate::solver::solve_2d_substep_range_in(
+                &mut prep,
+                0..substeps,
+                &self.config,
+                &mut self.bodies,
+                &self.graph,
+                &mut self.solver_scratch,
+                &self.pairs_by_color,
+                &mut self.custom,
+                scheduler,
+                session.as_deref_mut(),
+            )?;
+            let post_warm_digest = crate::solver::finish_2d_step_in(
+                &prep,
+                &self.config,
+                &mut self.bodies,
+                &mut self.contacts,
+                if self.active_joints.is_empty() {
+                    &mut []
+                } else {
+                    &mut self.joints
+                },
+                &self.graph,
+                &mut self.solver_scratch,
+                &self.pairs_by_color,
+                &mut self.custom,
+                scheduler,
+                session,
+            )?;
+            digest = Some(post_warm_digest);
+            Ok(())
+        };
+        if shared {
+            baryx_core::disjoint::run_solver_gang(scheduler, |gang| {
+                gang.use_contiguous_ranges();
+                solve(Some(gang))
+            })?;
+        } else {
+            solve(None)?;
+        }
+        let post_warm_digest = digest.ok_or(PhysicsError::InvalidHandle)?;
         self.step_stage_finalize_and_republish(
             tick,
             dt,

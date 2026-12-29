@@ -5,6 +5,7 @@ use super::*;
 /// Apply the previous substep's normal, tangent and rolling impulses together.
 pub(super) struct WarmStart2dKernel<'a> {
     pub(super) static_a: bool,
+    pub(super) static_b: bool,
     pub(super) slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
 }
 
@@ -13,9 +14,10 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
 
     #[inline(always)]
     fn call<S: Simd>(mut self, s: S) {
-        visit_wide(
+        visit_contacts(
             &mut self.slice,
             self.static_a,
+            self.static_b,
             #[inline(always)]
             |batch, sa, sb| {
                 let UnpackedStates8 {
@@ -29,7 +31,7 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
                     vy: mut vby,
                     w: mut wb,
                     ..
-                } = gather(Some(&sb), false, false);
+                } = gather(sb.as_ref(), false, false);
 
                 let mut off = 0usize;
                 while off < WIDE {
@@ -90,7 +92,7 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
                     off += S::LANES;
                 }
                 scatter(sa, &vax, &vay, &wa);
-                scatter(Some(sb), &vbx, &vby, &wb);
+                scatter(sb, &vbx, &vby, &wb);
             },
         );
     }
@@ -194,6 +196,7 @@ pub(super) fn solve_block_lcp_2x2_scalar(
 
 pub(super) struct PushContacts2dKernel<'a> {
     pub(super) static_a: bool,
+    pub(super) static_b: bool,
     pub(super) slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
     pub(super) inv_h: f32,
     pub(super) max_push_speed: f32,
@@ -209,9 +212,10 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
         let zero = s.splat_f32(0.0);
         let one = s.splat_f32(1.0);
 
-        visit_wide(
+        visit_contacts(
             &mut self.slice,
             self.static_a,
+            self.static_b,
             #[inline(always)]
             |batch, sa, sb| {
                 let UnpackedStates8 {
@@ -225,7 +229,7 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     vy: mut vby,
                     w: mut wb,
                     ..
-                } = gather(Some(&sb), false, false);
+                } = gather(sb.as_ref(), false, false);
 
                 let mut off = 0usize;
                 while off < WIDE {
@@ -316,7 +320,7 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     let blk_d1 = s.sub(blk_x1, old1);
 
                     // Sequential 1-point fallback for 1-point or ill-conditioned lanes.
-                    let (imp0, imp1) = if s.any_true(s.mask_not(use_block)) {
+                    let (imp0, imp1) = if !batch.simple_block && s.any_true(s.mask_not(use_block)) {
                         let seq_d0 = s.max(
                             s.sub(
                                 s.mul(s.neg(n_mass0), s.add(s.mul(ms0, vn0), vb0)),
@@ -385,7 +389,7 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     off += S::LANES;
                 }
                 scatter(sa, &vax, &vay, &wa);
-                scatter(Some(sb), &vbx, &vby, &wb);
+                scatter(sb, &vbx, &vby, &wb);
             },
         );
     }
@@ -393,6 +397,7 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
 
 pub(super) struct SolveContacts2dKernel<'a> {
     pub(super) static_a: bool,
+    pub(super) static_b: bool,
     pub(super) slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
     pub(super) inv_h: f32,
 }
@@ -405,9 +410,10 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
         let inv_h_v = s.splat_f32(self.inv_h);
         let zero = s.splat_f32(0.0);
 
-        visit_wide(
+        visit_contacts(
             &mut self.slice,
             self.static_a,
+            self.static_b,
             #[inline(always)]
             |batch, sa, sb| {
                 let UnpackedStates8 {
@@ -427,7 +433,7 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     dpy: dpby,
                     drc: dqbc,
                     drs: dqbs,
-                } = gather(Some(&sb), true, true);
+                } = gather(sb.as_ref(), true, true);
 
                 let mut off = 0usize;
                 while off < WIDE {
@@ -537,7 +543,7 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     let blk_d0 = s.sub(blk_x0, old0);
                     let blk_d1 = s.sub(blk_x1, old1);
 
-                    let (imp0, imp1) = if s.any_true(s.mask_not(use_block)) {
+                    let (imp0, imp1) = if !batch.simple_block && s.any_true(s.mask_not(use_block)) {
                         let seq_d0 = s.max(s.mul(s.neg(n_mass0), s.add(vn0, sb0)), s.neg(old0));
                         let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
                         let seq_d1 =
@@ -639,8 +645,32 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     off += S::LANES;
                 }
                 scatter(sa, &vax, &vay, &wa);
-                scatter(Some(sb), &vbx, &vby, &wb);
+                scatter(sb, &vbx, &vby, &wb);
             },
+        );
+    }
+}
+
+// Specialize both orientations without swapping normals, arm order, or the
+// block complementarity problem. Kinematic endpoints are never dummy lanes.
+#[inline(always)]
+fn visit_contacts(
+    slice: &mut DisjointColorSlice<'_, BodyState2d, SimdContactBatch2d, WIDE>,
+    static_a: bool,
+    static_b: bool,
+    mut kernel: impl FnMut(&mut SimdContactBatch2d, Option<StateIo<'_>>, Option<StateIo<'_>>),
+) {
+    if static_b {
+        slice.for_each_batch_io(
+            #[inline(always)]
+            |batch, a, _| kernel(batch, Some(a), None),
+        );
+    } else {
+        visit_wide(
+            slice,
+            static_a,
+            #[inline(always)]
+            |batch, a, b| kernel(batch, a, Some(b)),
         );
     }
 }

@@ -48,7 +48,9 @@ mod tests;
 
 pub(crate) use integrate::{apply_limits, integrate_position_2d, integrate_velocity_2d};
 pub(crate) use prepare::{PreparedStep2d, prepare_2d_step};
-pub(crate) use step::{finish_2d_step, solve_2d_substep_range};
+pub(crate) use step::{
+    finish_2d_step, finish_2d_step_in, solve_2d_substep_range, solve_2d_substep_range_in,
+};
 
 use joints::{JointColor, JointPairs, JointStage, Pass};
 const WIDE: usize = 8;
@@ -117,6 +119,7 @@ pub(crate) struct SimdContactBatch2d {
     pub contact_indices: [u32; WIDE],
     pub lane_count: u8,
     needs_rolling: bool,
+    simple_block: bool,
     pub normal_x: [f32; WIDE],
     pub normal_y: [f32; WIDE],
     pub inv_mass_ax: [f32; WIDE],
@@ -148,6 +151,7 @@ impl Default for SimdContactBatch2d {
             contact_indices: [u32::MAX; WIDE],
             lane_count: 0,
             needs_rolling: false,
+            simple_block: false,
             normal_x: [0.0; WIDE],
             normal_y: [0.0; WIDE],
             inv_mass_ax: [0.0; WIDE],
@@ -253,6 +257,7 @@ struct ContactPlan {
     spans: [core::ops::Range<usize>; STAGES],
     proof_start: [usize; STAGES],
     static_a: [bool; STAGES],
+    static_b: [bool; STAGES],
     // Contact ordinal to packed lane, with holes for sensors and inert pairs.
     reverse: Vec<usize>,
 }
@@ -262,6 +267,7 @@ impl Default for ContactPlan {
             spans: core::array::from_fn(|_| 0..0),
             proof_start: [0; STAGES],
             static_a: [false; STAGES],
+            static_b: [false; STAGES],
             reverse: Vec::new(),
         }
     }
@@ -280,6 +286,7 @@ pub(crate) enum MotionBounds {
 /// Pre-allocated solver scratch workspace reused across steps (zero steady-state heap allocations).
 #[derive(Clone, Debug)]
 pub(crate) struct ScratchSolver2d {
+    invariants: Vec<prepare::BodyInfo>,
     pub motion_bounds: Vec<MotionBounds>,
     pub dynamic_awake_bodies: Vec<u32>,
     pub awake_states: Vec<BodyState2d>,
@@ -315,6 +322,7 @@ impl Default for ScratchSolver2d {
         let mut joint_colors = Vec::with_capacity(OVERFLOW_COLOR_INDEX);
         joint_colors.resize_with(OVERFLOW_COLOR_INDEX, JointColor::default);
         Self {
+            invariants: Vec::new(),
             motion_bounds: Vec::new(),
             dynamic_awake_bodies: Vec::new(),
             awake_states: Vec::new(),

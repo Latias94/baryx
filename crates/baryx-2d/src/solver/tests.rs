@@ -78,6 +78,7 @@ struct BlockLcpSimdHarness {
 
 impl SimdDispatch for BlockLcpSimdHarness {
     type Output = (f32, f32);
+    #[inline(always)]
     fn call<S: Simd>(self, s: S) -> (f32, f32) {
         let det = self.k00 * self.k11 - self.k01 * self.k01;
         let inv_det = 1.0 / det;
@@ -137,5 +138,59 @@ fn m2_02_block_lcp_2x2_never_drops_nonzero_impulse_on_scalar_and_simd() {
         );
         assert_eq!(vx0.to_bits(), sx0.to_bits(), "mode={mode:?}");
         assert_eq!(vx1.to_bits(), sx1.to_bits(), "mode={mode:?}");
+    }
+}
+
+#[test]
+fn position_and_sweep_match_scalar_bits() {
+    let h = 0.004;
+    let fast = [false; 35];
+    let bits = |v: BodyState2d| {
+        [
+            v.lin_vel.x,
+            v.lin_vel.y,
+            v.ang_vel,
+            v.delta_pos.x,
+            v.delta_pos.y,
+            v.delta_rot.cos,
+            v.delta_rot.sin,
+            v.signed_angle,
+        ]
+        .map(f32::to_bits)
+    };
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        let mut states = core::array::from_fn::<_, 35, _>(|i| BodyState2d {
+            lin_vel: Vec2::new(i as f32, -0.25),
+            ang_vel: match i {
+                0 => -0.,
+                1 => 1e-22,
+                24 => f32::MAX,
+                25 => f32::INFINITY,
+                _ => (i as f32 - 12.) * 36.,
+            },
+            signed_angle: -0.,
+            ..Default::default()
+        });
+        let mut reference = states;
+        let mut path = [0.; 35];
+        let mut expected = path;
+        for _ in 0..4 {
+            dispatch_simd(
+                SimdLevel::resolve(mode),
+                integrate::PositionKernel {
+                    states: &mut states,
+                    travel: &mut path,
+                    fast: &fast,
+                    h,
+                    normal: 500.,
+                    bullet: 1000.,
+                },
+            );
+            for (st, t) in reference.iter_mut().zip(&mut expected) {
+                integrate::integrate_dynamic_position_2d(st, t, h, 500.);
+            }
+            assert_eq!(states.map(bits), reference.map(bits));
+            assert_eq!(path.map(f32::to_bits), expected.map(f32::to_bits));
+        }
     }
 }

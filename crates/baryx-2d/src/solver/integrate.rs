@@ -111,9 +111,13 @@ pub(crate) fn integrate_velocity_2d(st: &mut BodyState2d, b: &BodyData2d, gravit
 
 #[inline]
 pub(crate) fn apply_limits(st: &mut BodyState2d, b: &BodyData2d) {
-    if b.velocity_limits != BodyData2d::UNLIMITED {
-        st.lin_vel = clamp_linear_speed_2d(st.lin_vel, b.velocity_limits.0).flush_subnormal();
-        st.ang_vel = flush_subnormal_f32(clamp_angular_speed_2d(st.ang_vel, b.velocity_limits.1));
+    limit_velocity(st, b.velocity_limits);
+}
+#[inline(always)]
+pub(super) fn limit_velocity(st: &mut BodyState2d, limits: (f32, f32)) {
+    if limits != BodyData2d::UNLIMITED {
+        st.lin_vel = clamp_linear_speed_2d(st.lin_vel, limits.0).flush_subnormal();
+        st.ang_vel = flush_subnormal_f32(clamp_angular_speed_2d(st.ang_vel, limits.1));
     }
 }
 
@@ -144,5 +148,88 @@ pub(super) fn integrate_sweep_2d(st: &mut BodyState2d, travel: &mut f32, h: f32)
         let arc = baryx_foundation::math::atan2(dw, 1.);
         *travel += abs_f32(arc);
         st.signed_angle += arc;
+    }
+}
+
+/// Limits specific to a body have already been applied by the caller.
+pub(super) struct PositionKernel<'a> {
+    pub states: &'a mut [BodyState2d],
+    pub travel: &'a mut [f32],
+    pub fast: &'a [bool],
+    pub h: f32,
+    pub normal: f32,
+    pub bullet: f32,
+}
+impl SimdDispatch for PositionKernel<'_> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        let h = s.splat_f32(self.h);
+        let one = s.splat_f32(1.);
+        for (k, states) in self.states.chunks_mut(S::LANES).enumerate() {
+            let start = k * S::LANES;
+            let travel = &mut self.travel[start..][..states.len()];
+            let limit = |i: usize| {
+                if self.fast[start + i] {
+                    self.bullet
+                } else {
+                    self.normal
+                }
+            };
+            // Preserve the scalar scaling, clamp and quarantine paths. The
+            // ordinary branch never changes either velocity.
+            if states.len() == S::LANES
+                && states.iter().enumerate().all(|(i, v)| {
+                    let bound = MAX_LINEAR_SPEED_2D * 0.707_106_77;
+                    abs_f32(v.lin_vel.x) <= bound
+                        && abs_f32(v.lin_vel.y) <= bound
+                        && abs_f32(v.ang_vel) <= limit(i)
+                        && v.ang_vel.is_finite()
+                })
+            {
+                macro_rules! gather { ($($field:ident).+) => {{
+                    let mut a = [0.; WIDE];
+                    for i in 0..S::LANES { a[i]=states[i].$($field).+; }
+                    s.load_f32s(&a)
+                }} }
+                let dw = s.mul(h, gather!(ang_vel));
+                let c = gather!(delta_rot.cos);
+                let sn = gather!(delta_rot.sin);
+                let x = s.sub(c, s.mul(dw, sn));
+                let y = s.add(sn, s.mul(dw, c));
+                let len = s.sqrt(s.add(s.mul(x, x), s.mul(y, y)));
+                let regular = s.mask_and(
+                    s.cmp_gt(len, s.splat_f32(1e-20)),
+                    s.cmp_le(len, s.splat_f32(1e15)),
+                );
+                if !s.any_true(s.mask_not(regular)) {
+                    let inv = s.div(one, len);
+                    let arc = baryx_foundation::math::atan2_simd(s, dw, one);
+                    let idle = s.cmp_eq(dw, s.splat_f32(0.));
+                    let angle = gather!(signed_angle);
+                    let path = s.load_f32s(travel);
+                    s.store_f32s(s.select(idle, path, s.add(path, s.abs(arc))), travel);
+                    macro_rules! scatter { ($v:expr,$($field:ident).+) => {{
+                        let mut a = [0.; WIDE]; s.store_f32s($v,&mut a);
+                        for i in 0..S::LANES { states[i].$($field).+ = a[i]; }
+                    }} }
+                    scatter!(s.select(idle, angle, s.add(angle, arc)), signed_angle);
+                    scatter!(s.mul(x, inv), delta_rot.cos);
+                    scatter!(s.mul(y, inv), delta_rot.sin);
+                    scatter!(
+                        s.add(gather!(delta_pos.x), s.mul(gather!(lin_vel.x), h)),
+                        delta_pos.x
+                    );
+                    scatter!(
+                        s.add(gather!(delta_pos.y), s.mul(gather!(lin_vel.y), h)),
+                        delta_pos.y
+                    );
+                    continue;
+                }
+            }
+            for (i, st) in states.iter_mut().enumerate() {
+                integrate_dynamic_position_2d(st, &mut travel[i], self.h, limit(i));
+            }
+        }
     }
 }

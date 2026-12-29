@@ -1,7 +1,7 @@
 //! Substep execution loop and post-substep finalization for the 2D TGS Soft solver.
 
 use super::contact::{PushContacts2dKernel, SolveContacts2dKernel, WarmStart2dKernel};
-use super::integrate::{integrate_dynamic_position_2d, integrate_sweep_2d};
+use super::integrate::{PositionKernel, integrate_sweep_2d};
 use super::restitution::{CONTACT_EPS, Restitution2dKernel, RestitutionPass, prepare_impact_wave};
 use super::*;
 
@@ -32,6 +32,7 @@ impl ContactStages<'_> {
         }
         let batches = &mut scratch.batches[scratch.plan.spans[index].clone()];
         let static_a = scratch.plan.static_a[index];
+        let static_b = scratch.plan.static_b[index];
         let serial = matches!(
             stage,
             ColorStage::DynamicOverflow | ColorStage::StaticOverflow
@@ -56,14 +57,20 @@ impl ContactStages<'_> {
                 self.config.min_parallel_color_constraints.max(COLOR_INLINE),
                 CONTACT_GRAIN,
                 |slice| match pass {
-                    ContactPass::Solve(Pass::Warm) => {
-                        dispatch_simd(prep.simd_level, WarmStart2dKernel { slice, static_a })
-                    }
+                    ContactPass::Solve(Pass::Warm) => dispatch_simd(
+                        prep.simd_level,
+                        WarmStart2dKernel {
+                            slice,
+                            static_a,
+                            static_b,
+                        },
+                    ),
                     ContactPass::Solve(Pass::Push) => dispatch_simd(
                         prep.simd_level,
                         PushContacts2dKernel {
                             slice,
                             static_a,
+                            static_b,
                             inv_h: prep.inv_h,
                             max_push_speed: self.config.max_contact_push_speed,
                         },
@@ -73,6 +80,7 @@ impl ContactStages<'_> {
                         SolveContacts2dKernel {
                             slice,
                             static_a,
+                            static_b,
                             inv_h: prep.inv_h,
                         },
                     ),
@@ -99,6 +107,32 @@ pub(crate) fn solve_2d_substep_range(
     pairs_by_color: &ColorPairs,
     custom: &mut crate::world::custom::Custom2d,
     scheduler: &dyn TaskScheduler,
+) -> Result<(), PhysicsError> {
+    solve_2d_substep_range_in(
+        prep,
+        range,
+        config,
+        bodies,
+        graph,
+        scratch,
+        pairs_by_color,
+        custom,
+        scheduler,
+        None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_2d_substep_range_in(
+    prep: &mut PreparedStep2d,
+    range: core::ops::Range<u32>,
+    config: &SolverConfig,
+    bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
+    graph: &ConstraintGraph,
+    scratch: &mut ScratchSolver2d,
+    pairs_by_color: &ColorPairs,
+    custom: &mut crate::world::custom::Custom2d,
+    scheduler: &dyn TaskScheduler,
+    session: Option<&mut SolverGang<'_>>,
 ) -> Result<(), PhysicsError> {
     if range.is_empty() {
         return Ok(());
@@ -128,7 +162,10 @@ pub(crate) fn solve_2d_substep_range(
         } else {
             scheduler
         };
-    run_solver_gang(scheduler, |gang| {
+    let run = |gang: &mut SolverGang<'_>| {
+        if !scratch.batches.is_empty() {
+            gang.use_contiguous_ranges();
+        }
         for substep in range {
             if !config.enable_warm_starting {
                 for batch in &mut scratch.batches {
@@ -234,21 +271,28 @@ pub(crate) fn solve_2d_substep_range(
                 &mut scratch.awake_allow_fast_rot,
                 grain,
                 |base, states, travel, fast_rot| {
-                    for (offset, ((st, path), &allow_fast)) in states
-                        .iter_mut()
-                        .zip(travel)
-                        .zip(fast_rot.iter())
-                        .enumerate()
-                    {
-                        let max_ang = if allow_fast {
-                            max_ang_bullet
-                        } else {
-                            max_ang_normal
-                        };
-                        let b = &bodies[scratch.dynamic_awake_bodies[base + offset] as usize];
-                        apply_limits(st, b);
-                        integrate_dynamic_position_2d(st, path, h, max_ang);
+                    if scratch.invariants.is_empty() {
+                        for (st, &id) in
+                            states.iter_mut().zip(&scratch.dynamic_awake_bodies[base..])
+                        {
+                            apply_limits(st, &bodies[id as usize]);
+                        }
+                    } else {
+                        for (st, info) in states.iter_mut().zip(&scratch.invariants[base..]) {
+                            integrate::limit_velocity(st, info.limits);
+                        }
                     }
+                    dispatch_simd(
+                        prep.simd_level,
+                        PositionKernel {
+                            states,
+                            travel,
+                            fast: fast_rot,
+                            h,
+                            normal: max_ang_normal,
+                            bullet: max_ang_bullet,
+                        },
+                    );
                 },
             )?;
             let mut start = 1;
@@ -293,7 +337,11 @@ pub(crate) fn solve_2d_substep_range(
             }
         }
         Ok(())
-    })
+    };
+    match session {
+        Some(gang) => run(gang),
+        None => run_solver_gang(scheduler, run),
+    }
 }
 
 /// Finalizes post-substep restitution, custom impulse storage,
@@ -310,6 +358,34 @@ pub(crate) fn finish_2d_step(
     pairs_by_color: &ColorPairs,
     custom: &mut crate::world::custom::Custom2d,
     scheduler: &dyn TaskScheduler,
+) -> Result<[u8; 32], PhysicsError> {
+    finish_2d_step_in(
+        prep,
+        config,
+        bodies,
+        contacts,
+        joints,
+        graph,
+        scratch,
+        pairs_by_color,
+        custom,
+        scheduler,
+        None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_2d_step_in(
+    prep: &PreparedStep2d,
+    config: &SolverConfig,
+    bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
+    contacts: &mut [ContactRecord2d],
+    joints: &mut [JointRecord2d],
+    graph: &ConstraintGraph,
+    scratch: &mut ScratchSolver2d,
+    pairs_by_color: &ColorPairs,
+    custom: &mut crate::world::custom::Custom2d,
+    scheduler: &dyn TaskScheduler,
+    mut session: Option<&mut SolverGang<'_>>,
 ) -> Result<[u8; 32], PhysicsError> {
     use crate::world::custom::CustomStage;
     custom.run(
@@ -360,7 +436,7 @@ pub(crate) fn finish_2d_step(
             } else {
                 scheduler
             };
-        run_solver_gang(scheduler, |gang| {
+        let mut rebound = |gang: &mut SolverGang<'_>| {
             for pass in 0..(passes + u32::from(wave)) {
                 let pass = RestitutionPass {
                     threshold: config.restitution_threshold,
@@ -381,7 +457,11 @@ pub(crate) fn finish_2d_step(
                 }
             }
             Ok(())
-        })?;
+        };
+        match session.as_deref_mut() {
+            Some(gang) => rebound(gang)?,
+            None => run_solver_gang(scheduler, rebound)?,
+        }
     }
 
     // 3. Store converged warm-start impulses back with software subnormal flush & `+0.0` canon.
@@ -390,35 +470,40 @@ pub(crate) fn finish_2d_step(
     } else {
         128
     };
-    baryx_core::disjoint::for_each_dense_chunk(
-        contacts,
-        grain,
-        baryx_core::scheduler::TaskKind::SolverGang,
-        scheduler,
-        |base, records| {
-            for (contact, &address) in records.iter_mut().zip(&scratch.plan.reverse[base..]) {
-                if address == usize::MAX {
-                    continue;
-                }
-                let batch = &scratch.batches[address / WIDE];
-                let lane = address % WIDE;
-                contact.last_h = prep.h;
-                contact.manifold.rolling_impulse = flush_subnormal_f32(batch.rolling_impulse[lane]);
-                let mut total_n = 0.0f32;
-                let mut max_app = 0.0f32;
-                for p_idx in 0..(contact.manifold.point_count as usize).min(2) {
-                    let pt = &batch.points[p_idx];
-                    let mp = &mut contact.manifold.points[p_idx];
-                    mp.normal_impulse = flush_subnormal_f32(pt.normal_impulse[lane]);
-                    mp.tangent_impulse = flush_subnormal_f32(pt.tangent_impulse[lane]);
-                    total_n += pt.total_normal_impulse[lane];
-                    max_app = max_f32(max_app, -pt.rel_vel[lane]);
-                }
-                contact.total_normal_impulse = flush_subnormal_f32(total_n);
-                contact.max_approach_speed = flush_subnormal_f32(max_app);
+    let store = |base: usize, records: &mut [ContactRecord2d]| {
+        for (contact, &address) in records.iter_mut().zip(&scratch.plan.reverse[base..]) {
+            if address == usize::MAX {
+                continue;
             }
-        },
-    )?;
+            let batch = &scratch.batches[address / WIDE];
+            let lane = address % WIDE;
+            contact.last_h = prep.h;
+            contact.manifold.rolling_impulse = flush_subnormal_f32(batch.rolling_impulse[lane]);
+            let mut total_n = 0.0f32;
+            let mut max_app = 0.0f32;
+            for p_idx in 0..(contact.manifold.point_count as usize).min(2) {
+                let pt = &batch.points[p_idx];
+                let mp = &mut contact.manifold.points[p_idx];
+                mp.normal_impulse = flush_subnormal_f32(pt.normal_impulse[lane]);
+                mp.tangent_impulse = flush_subnormal_f32(pt.tangent_impulse[lane]);
+                total_n += pt.total_normal_impulse[lane];
+                max_app = max_f32(max_app, -pt.rel_vel[lane]);
+            }
+            contact.total_normal_impulse = flush_subnormal_f32(total_n);
+            contact.max_approach_speed = flush_subnormal_f32(max_app);
+        }
+    };
+    if let Some(gang) = session {
+        gang.for_each_dense(contacts, grain, store)?;
+    } else {
+        baryx_core::disjoint::for_each_dense_chunk(
+            contacts,
+            grain,
+            baryx_core::scheduler::TaskKind::SolverGang,
+            scheduler,
+            store,
+        )?;
+    }
     scratch.pins.store(
         joints,
         scheduler,
