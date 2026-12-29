@@ -274,3 +274,87 @@ pub(super) fn first_crossing(
     first_crossing(at, budget, lo, mid, error * 0.25, depth - 1)
         .or_else(|| first_crossing(at, budget, mid, hi, error * 0.25, depth - 1))
 }
+
+// A triangle's projection on any axis is enclosed by its three vertex
+// projections. Only an interior, consistently oriented planar neighborhood
+// may use the face budget. A lip, edge, fold or material seam keeps the cast.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn smooth_support_within_budget(
+    mesh: &geom::TriMesh3d,
+    bounds: Aabb3,
+    start: Transform3,
+    origin: Vec3,
+    half: Vec3,
+    path: &[(Vec3, Quat)],
+    budget: f32,
+    mode: SimdMode,
+) -> bool {
+    let radius = half.length();
+    let scale = (bounds.min - origin)
+        .abs()
+        .max((bounds.max - origin).abs())
+        .length();
+    let pad = 16. * f32::EPSILON * (1. + scale + radius);
+    if !pad.is_finite() || pad >= budget {
+        return false;
+    }
+    let e = Vec3::splat(pad);
+    let area = Aabb3::new(bounds.min - origin - e, bounds.max - origin + e);
+    let mut plane = None;
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    let mut smooth = true;
+    mesh.query_aabb_triangles(area, mode, |id| {
+        if !smooth {
+            return;
+        }
+        let i = id as usize;
+        let n = mesh.normals()[i];
+        let material = mesh
+            .original_subshape_id(id)
+            .map(|k| mesh.triangle_material(k));
+        if mesh.edge_angles()[i] != [-1; 3] || *plane.get_or_insert((n, material)) != (n, material)
+        {
+            smooth = false;
+            return;
+        }
+        for k in mesh.indices()[i] {
+            let v = mesh.vertices()[k as usize] + origin - start.p;
+            let d = n.dot(v);
+            let error = 8. * f32::EPSILON * v.abs().dot(n.abs());
+            lo = min_f32(lo, d - error);
+            hi = max_f32(hi, d + error);
+        }
+    });
+    let Some((n, _)) = plane else {
+        return false;
+    };
+    if !smooth || hi - lo > pad || hi >= 0. || !hi.is_finite() || !lo.is_finite() {
+        return false;
+    }
+    let gap = |p: Vec3, q: Quat| n.dot(p) - hi - (q * start.q).inv_rotate(n).abs().dot(half);
+    let mut prev = gap(Vec3::ZERO, Quat::IDENTITY);
+    // A non-unit starting pose can renormalize at the first arc sample.
+    if (start.q.dot(start.q) - 1.).abs() > 4. * f32::EPSILON {
+        return false;
+    }
+    let mut last = Quat::IDENTITY;
+    for &(p, q) in path {
+        let angle = turn(last, q).length();
+        let next = gap(p, q);
+        // Every vertex lies above its endpoint chord minus this sagitta,
+        // including when the supporting corner changes within the arc.
+        let error =
+            angle * angle * radius * 0.125 + pad + 64. * f32::EPSILON * (1. + radius + p.length());
+        if !(angle < 0.25
+            && (q.dot(q) - 1.).abs() <= 4. * f32::EPSILON
+            && prev > error - budget
+            && next > error - budget)
+        {
+            return false;
+        }
+        last = q;
+        prev = next;
+    }
+    true
+}

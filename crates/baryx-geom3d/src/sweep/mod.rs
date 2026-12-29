@@ -42,6 +42,29 @@ impl MeshSweepContext {
         end: f32,
         options: ShapeQueryOptions3d,
         mode: SimdMode,
+        emit: impl FnMut(ShapeCastHit3d, Option<&mut crate::trimesh::MeshCandidateCache3d>),
+    ) {
+        self.visit_filtered(
+            a, start, d, angular, arm, mesh, target, end, options, mode, false, emit,
+        );
+    }
+
+    /// As in [Self::visit], with optional suppression of certified initial
+    /// penetration for a solver that has already budgeted that overlap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_filtered(
+        &mut self,
+        a: &Shape3d,
+        start: Transform3,
+        d: Vec3,
+        angular: Vec3,
+        arm: Vec3,
+        mesh: &crate::TriMesh3d,
+        target: Transform3,
+        end: f32,
+        options: ShapeQueryOptions3d,
+        mode: SimdMode,
+        ignore_initial_penetration: bool,
         mut emit: impl FnMut(ShapeCastHit3d, Option<&mut crate::trimesh::MeshCandidateCache3d>),
     ) {
         let Some(mut motion) =
@@ -64,13 +87,16 @@ impl MeshSweepContext {
         // complete. On overflow stream the prefix and remainder in visit order.
         let mut pending = [None; 8];
         let mut count = 0;
+        let mut planes = motion::BoxArcPlanes::default();
         mesh.visit_packets(
             motion.bounds(),
             mode,
             true,
             Some(&mut self.candidates),
             |face| {
-                if let Some(hit) = motion.cast_face(face, side) {
+                if let Some(hit) =
+                    motion.cast_mesh_face(face, side, &mut planes, ignore_initial_penetration)
+                {
                     if let Some(slot) = pending.get_mut(count) {
                         *slot = Some(hit);
                     } else {

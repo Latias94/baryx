@@ -150,3 +150,46 @@ fn seam_occluder_must_block_the_sweep_at_tick_start() {
         assert_eq!(hook.2.get(), usize::from(!one_way));
     }
 }
+
+#[test]
+fn planar_budget_checks_the_whole_arc_and_keeps_exposed_edges() {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for z in 0..5 {
+        for x in 0..5 {
+            vertices.push(Vec3::new(x as f32 - 2., 0., z as f32 - 2.));
+            if x < 4 && z < 4 {
+                let i = 5 * z + x;
+                indices.extend([[i, i + 5, i + 1], [i + 1, i + 5, i + 6]]);
+            }
+        }
+    }
+    let mesh = geom::TriMesh3d::try_new(vertices, indices).unwrap();
+    let half = Vec3::new(0.25, 0.1, 0.2);
+    let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
+    let check = |x, angle, drop| {
+        let start = Transform3 {
+            p: Vec3::new(x, 0.1, 0.),
+            q: Quat::IDENTITY,
+        };
+        let path = [
+            (-Vec3::Y * drop, Quat::from_axis_angle(Vec3::Z, angle)),
+            (Vec3::ZERO, Quat::IDENTITY),
+        ];
+        let swept = swept_shape(&shape, start, Vec3::ZERO, &path);
+        smooth_support_within_budget(
+            &mesh,
+            swept.bounds,
+            start,
+            Vec3::ZERO,
+            half,
+            &path,
+            0.005,
+            SimdMode::Scalar4,
+        )
+    };
+    assert!(check(0., 0.01, 0.));
+    assert!(!check(0., 0.04, 0.));
+    assert!(!check(0., 0., 0.006));
+    assert!(!check(1.9, 0.01, 0.));
+}

@@ -96,6 +96,57 @@ impl Motion<'_> {
     }
 }
 
+// A swept interval belongs to an axis, not to a triangle. Keep it local
+// to this substep, and project all three vertices even on rounded planes.
+#[derive(Default)]
+pub(super) struct BoxArcPlanes {
+    end_pose: Option<(Quat, Vec3)>,
+    spans: [Option<(Vec3, DVec3, f64, f64)>; 3],
+    next: usize,
+}
+impl BoxArcPlanes {
+    fn separated(
+        &mut self,
+        motion: &Motion<'_>,
+        half: Vec3,
+        normal: Vec3,
+        tri: [DVec3; 3],
+    ) -> bool {
+        let (_, axis, lo, hi) =
+            if let Some(&span) = self.spans.iter().flatten().find(|s| s.0 == normal) {
+                span
+            } else {
+                let angle = motion.angular.length();
+                let end = f64::from(motion.end);
+                let phi = f64::from(angle) * end;
+                let axis = rotate(motion.target.q, wide(normal));
+                let first = motion.box_span(half, axis, 0., (motion.start.q, motion.arm));
+                let pose = *self
+                    .end_pose
+                    .get_or_insert_with(|| motion.rotation_at(angle, end));
+                let last = motion.box_span(half, axis, end, pose);
+                let radius = f64::from(motion.radius);
+                let norm_error = f64::from((motion.start.q.dot(motion.start.q) - 1.).abs());
+                let pad = (phi * phi * 0.125 * radius
+                    + 2. * norm_error * radius
+                    + 32. * f64::from(f32::EPSILON) * (1. + radius)
+                    + f64::from(4. * EPS))
+                    * axis.length();
+                let span = (
+                    normal,
+                    axis,
+                    min_f64(first.0, last.0) - pad,
+                    max_f64(first.1, last.1) + pad,
+                );
+                self.spans[self.next] = Some(span);
+                self.next = (self.next + 1) % self.spans.len();
+                span
+            };
+        let [x, y, z] = tri.map(|v| v.dot(axis));
+        (x < lo && y < lo && z < lo) || (x > hi && y > hi && z > hi)
+    }
+}
+
 const EPS: f32 = 2.0e-6;
 pub(super) struct Motion<'a> {
     pub(super) mesh: Option<&'a crate::TriMesh3d>,
@@ -461,6 +512,36 @@ impl<'a> Motion<'a> {
         (center - r, center + r)
     }
 
+    // Separating-axis lower bound for a box and a finite triangle. Work in
+    // the current box frame so the nine cross axes each have one zero
+    // component. The direction is only a proposal. Advancement uses a fresh
+    // world support-plane query and keeps GJK for numerical ties.
+    fn box_separator(half: Vec3, q: Quat, tri: [DVec3; 3]) -> Option<Vec3> {
+        let p = tri.map(|v| rotate(q.conjugate(), v));
+        let h = wide(half);
+        let edges = [p[1] - p[0], p[2] - p[1], p[0] - p[2]];
+        let mut best = f64::from(4. * EPS) * f64::from(4. * EPS);
+        let mut axis = DVec3::ZERO;
+        let mut test = |n: DVec3| {
+            let [a, b, c] = p.map(|v| v.dot(n));
+            let lo = min_f64(a, min_f64(b, c));
+            let hi = max_f64(a, max_f64(b, c));
+            let gap = max_f64(lo, -hi) - (h.x * n.x.abs() + h.y * n.y.abs() + h.z * n.z.abs());
+            if gap > 0. && gap * gap > best * n.length_squared() {
+                best = gap * gap / n.length_squared();
+                axis = if lo > 0. { -n } else { n };
+            }
+        };
+        test(edges[0].cross(edges[1]));
+        for a in [DVec3::X, DVec3::Y, DVec3::Z] {
+            test(a);
+            for e in edges {
+                test(a.cross(e));
+            }
+        }
+        (axis != DVec3::ZERO).then(|| narrow(rotate(q, axis.normalize_or_zero())))
+    }
+
     // Walk the dyadic intervals from left to right without recursion or a pose
     // stack. None means every interval had a separating plane. Otherwise the
     // returned time is a safe lower bound, never an assumed contact.
@@ -571,6 +652,16 @@ impl<'a> Motion<'a> {
         f: SurfaceTriangle,
         back_face_mode: BackFaceMode,
     ) -> Option<ShapeCastHit3d> {
+        self.cast_mesh_face(f, back_face_mode, &mut BoxArcPlanes::default(), false)
+    }
+
+    pub(super) fn cast_mesh_face(
+        &self,
+        f: SurfaceTriangle,
+        back_face_mode: BackFaceMode,
+        planes: &mut BoxArcPlanes,
+        ignore_initial_penetration: bool,
+    ) -> Option<ShapeCastHit3d> {
         if !f.normal.is_finite() || f.normal == Vec3::ZERO {
             return None;
         }
@@ -589,7 +680,18 @@ impl<'a> Motion<'a> {
             if self.angular == Vec3::ZERO && self.options.extra_convex_radius == 0. {
                 initial_time = Some((self.linear_box_time(cube.half_extents, tri)?, true));
             } else if self.angular != Vec3::ZERO {
+                if planes.separated(self, cube.half_extents, f.normal, tri) {
+                    return None;
+                }
                 let (t, interior) = self.box_arc_prefix(cube.half_extents, &tri, f.normal)?;
+                // Strict overlap on every SAT axis (including the true face
+                // plane) is required. A back entry can re-arm later in the arc.
+                if interior
+                    && ignore_initial_penetration
+                    && back_face_mode != BackFaceMode::IgnoreBackFaces
+                {
+                    return None;
+                }
                 initial_time = Some((
                     t,
                     interior && back_face_mode != BackFaceMode::IgnoreBackFaces,
@@ -638,6 +740,16 @@ impl<'a> Motion<'a> {
         let end = self.end as f64;
         let linear_toi = initial_time.is_some() && self.angular == Vec3::ZERO;
         let (mut time, direct_patch) = initial_time.unwrap_or((0., false));
+        let box_face = match (self.shape, face) {
+            (Shape3d::Box(cube), Some(f))
+                if angle > 0. && target_angle == 0. && self.options.extra_convex_radius == 0. =>
+            {
+                let tri = f.vertices.map(|v| rotate(self.target.q, wide(v)));
+                let axis = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
+                Some((cube, tri, axis))
+            }
+            _ => None,
+        };
         let mut last = None;
         // Preserve the last-safe-pose contract of axial box-on-box casts.
         // A spin about the translation axis can change the tied face witnesses
@@ -650,7 +762,7 @@ impl<'a> Motion<'a> {
         let mut endpoint = None;
         let mut passing_back = false;
         let mut cache = CastCache::default();
-        for _ in 0..self.iterations {
+        for iteration in 0..self.iterations {
             let (q, arm) = self.rotation_at(angle, time);
             let qa = Transform3 { p: Vec3::ZERO, q };
             let shift = motion * time + (wide(arm) - wide(self.arm));
@@ -671,6 +783,23 @@ impl<'a> Motion<'a> {
             };
             // Keep the moving origins separate from the rotated support points.
             let support_plane = |n: Vec3, q: Quat, relative: DVec3| {
+                if let Some((cube, tri, _)) = box_face {
+                    // Keep cancellation out of the advancement bound, even
+                    // when the triangle is far from the mesh origin.
+                    let axis = wide(n);
+                    let local = rotate(q.conjugate(), axis);
+                    let h = wide(cube.half_extents);
+                    let radius = local.abs().dot(h);
+                    let mut far = tri[0] + relative;
+                    for v in &tri[1..] {
+                        let candidate = *v + relative;
+                        if candidate.dot(axis) > far.dot(axis) {
+                            far = candidate;
+                        }
+                    }
+                    let near = rotate(q, wide(cube.support(narrow(-local))));
+                    return (-radius - far.dot(axis), narrow(near), narrow(far));
+                }
                 let axis = wide(n);
                 let near = wide(q.rotate(a.support(q.inv_rotate(-n))));
                 let far = wide(tb.q.rotate(b.support(tb.q.inv_rotate(n))));
@@ -682,12 +811,50 @@ impl<'a> Motion<'a> {
             let plane = |n| support_plane(n, qa.q, relative);
             // SAT already found the first common instant. Go straight to the
             // shared contact patch for feature IDs, seam filtering and witnesses.
-            let (delta, core_a, core_b) =
-                if linear_toi || (direct_patch && time == 0. && !passing_back) {
-                    (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
-                } else {
-                    cache.project(a.inner, qa, *b, tb)?
-                };
+            let (delta, core_a, core_b) = if linear_toi
+                || (direct_patch && time == 0. && !passing_back)
+            {
+                (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
+            } else {
+                // A support vertex projecting inside the finite face is
+                // the exact closest pair. Edge and vertex regions can still
+                // provide a separating axis before falling back to GJK.
+                let witness = box_face.and_then(|(cube, tri, axis)| {
+                    let dist = -(tri[0] + relative).dot(axis);
+                    let dir = if dist < 0. { -axis } else { axis };
+                    let local = rotate(q.conjugate(), -dir);
+                    let corner = cube.support(narrow(local));
+                    let near = rotate(q, wide(corner));
+                    let gap = dist.abs() + near.dot(dir);
+                    if gap <= 0. || !gap.is_finite() {
+                        return None;
+                    }
+                    let far = near - dir * gap;
+                    let point = far - relative;
+                    if (0..3)
+                        .all(|k| (tri[(k + 1) % 3] - tri[k]).cross(point - tri[k]).dot(axis) > 0.)
+                    {
+                        Some((narrow(dir * gap), narrow(near), narrow(far)))
+                    } else {
+                        None
+                    }
+                });
+                let witness = witness.or_else(|| {
+                    // At the iteration cap return closest witnesses, not
+                    // just the endpoints of the separating projections.
+                    if iteration + 1 == self.iterations {
+                        return None;
+                    }
+                    let (cube, tri, _) = box_face?;
+                    let n = Self::box_separator(cube.half_extents, q, tri.map(|p| p + relative))?;
+                    let (distance, near, far) = plane(n);
+                    (distance > f64::from(4. * EPS)).then_some((n * (distance as f32), near, far))
+                });
+                match witness {
+                    Some(pair) => pair,
+                    None => cache.project(a.inner, qa, *b, tb)?,
+                }
+            };
             let mut gap = delta.length() - a.radius() - b.radius();
             if !gap.is_finite() {
                 return None;
@@ -922,6 +1089,7 @@ impl<'a> Motion<'a> {
                 break;
             }
             let axis = wide(n);
+            let mut chord_step = 0.;
             let projected = if target_angle == 0. && angle > 0. {
                 let omega = wide(self.angular);
                 let transverse = omega.cross(axis).length() / omega.length();
@@ -940,6 +1108,17 @@ impl<'a> Motion<'a> {
                 if min_f64(lower, lower_end) - sagitta > f64::from(EPS) {
                     return None;
                 }
+                if box_face.is_some() {
+                    // At normalized time u the support gap is at least
+                    // (1-u)*lower + u*lower_end - 4*sag*u*(1-u).
+                    // Use the lower tangent of this parabola, with both
+                    // endpoint roundoff allowances subtracted first.
+                    let error = 32. * f64::from(f32::EPSILON) * (1. + radius);
+                    let drop = lower - lower_end + 4. * sagitta;
+                    if lower > error && drop > 0. {
+                        chord_step = ((end - time) * ((lower - error) / drop)).next_down();
+                    }
+                }
                 if axial_boxes {
                     spin * (1. + axis.length_squared()) * 0.5
                 } else {
@@ -955,7 +1134,7 @@ impl<'a> Motion<'a> {
             if speed <= 0. || time >= end || lower > (end - time) * speed + EPS as f64 {
                 return None;
             }
-            let next = min_f64((time + lower / speed).next_down(), end);
+            let next = min_f64((time + max_f64(lower / speed, chord_step)).next_down(), end);
             if next <= time {
                 break;
             }
@@ -1018,6 +1197,47 @@ mod tests {
                 .unwrap();
             assert_eq!(oracle.status, ShapeCastStatus::InitialOverlap);
             assert_eq!(cast.cast_face(face, side), Some(oracle));
+        }
+    }
+
+    #[test]
+    fn filtered_arc_only_suppresses_strict_initial_overlap() {
+        let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.2, 0.6, 0.15)).unwrap());
+        let mesh = crate::TriMesh3d::try_new(
+            alloc::vec![
+                Vec3::new(-2., 0., -2.),
+                Vec3::Z * 2.,
+                Vec3::new(2., 0., -2.)
+            ],
+            alloc::vec![[0, 1, 2]],
+        )
+        .unwrap();
+        let face = mesh.surface_face(0);
+        for height in [0.59, 0.6, 0.605, 0.65] {
+            let cast = Motion::new(
+                &shape,
+                Transform3 {
+                    p: Vec3::Y * height,
+                    ..Transform3::IDENTITY
+                },
+                -Vec3::Y * 0.02,
+                Vec3::Z * 0.03,
+                Transform3::IDENTITY,
+                1.,
+                128,
+                SimdMode::Scalar4,
+            )
+            .unwrap();
+            let side = BackFaceMode::DoubleSided;
+            let full = cast.cast_face(face, side);
+            let filtered = cast.cast_mesh_face(face, side, &mut BoxArcPlanes::default(), true);
+            if height < 0.6 {
+                assert_eq!(full.unwrap().status, ShapeCastStatus::InitialOverlap);
+                assert!(filtered.is_none());
+            } else {
+                assert_eq!(filtered, full);
+                assert_eq!(filtered.is_some(), height <= 0.605);
+            }
         }
     }
 

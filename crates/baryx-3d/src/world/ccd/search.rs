@@ -406,6 +406,30 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     }
                     Some((t1, pose, other))
                 });
+                // For smooth supporting terrain, certify the entire sampled
+                // path against the existing penetration budget in one query.
+                if !bullet
+                    && !ordered
+                    && !b.motion.enhanced_edges
+                    && s.body_type() == BodyType::Static
+                    && !path.is_empty()
+                    && arm == Vec3::ZERO
+                    && tb.q == Quat::IDENTITY
+                    && let Shape3d::Box(cube) = da.shape.baked()
+                    && let Shape3d::TriMesh(mesh) = frame.shape(dc).baked()
+                    && smooth_support_within_budget(
+                        mesh,
+                        swept.bounds,
+                        ta,
+                        tb.p,
+                        cube.half_extents,
+                        path,
+                        budget,
+                        mode,
+                    )
+                {
+                    return;
+                }
                 // Retain the ordered packet neighborhood across substeps.
                 let mut mesh_context = None;
                 while t0 < 1. && t0 <= fraction {
@@ -833,9 +857,41 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     .then_some(relative),
                                 ..Default::default()
                             };
-                            context.visit(
-                                &da.shape, start, relative, angular, arm0, mesh, other, bound,
-                                options, mode, visit,
+                            // The callback already ignores an initial overlap
+                            // on interior grid boundaries. At the start, bound
+                            // *all* remaining material-point travel, including
+                            // every sampled arc, before eliding that witness.
+                            let ignore_initial = (t0 > 0. && push.is_none())
+                                || if !bullet && let Shape3d::Box(cube) = da.shape.baked() {
+                                    let radius = cube.half_extents.length() + arm.length();
+                                    let cap = max_f32(budget, 0.25 * width(&da.shape));
+                                    let mut last = (p, q);
+                                    let mut travel = 0.;
+                                    ::core::iter::once(sample).chain(grid.clone()).all(
+                                        |(_, next, _)| {
+                                            let angle = turn(last.1, next.1).length();
+                                            travel += (next.0 - last.0).length() + angle * radius;
+                                            travel += 128. * f32::EPSILON * (1. + radius + travel);
+                                            last = next;
+                                            angle < 0.25 && travel < cap
+                                        },
+                                    )
+                                } else {
+                                    false
+                                };
+                            context.visit_filtered(
+                                &da.shape,
+                                start,
+                                relative,
+                                angular,
+                                arm0,
+                                mesh,
+                                other,
+                                bound,
+                                options,
+                                mode,
+                                ignore_initial,
+                                visit,
                             );
                         } else if enhanced
                             && target_spin == Vec3::ZERO

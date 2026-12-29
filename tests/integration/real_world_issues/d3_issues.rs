@@ -118,7 +118,7 @@ fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
         let mut snapshot = World3dSnapshot::default();
         let mut branch = Vec::new();
         let mut tick = 0;
-        for start in [39, 110] {
+        for start in [39, 80, 110] {
             while tick < start {
                 step(&mut world);
                 tick += 1;
