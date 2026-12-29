@@ -6,7 +6,8 @@ use baryx_foundation::math::{Aabb2, sqrt_f64};
 /// leading cap of the capsule against the radius-expanded target rectangle.
 #[derive(Clone, Copy, Debug)]
 pub struct LinearRoundedBoxSweep2d {
-    lead: Vec2,
+    lead: DVec2,
+    rotation_error: f64,
     endpoint: u8,
     radius: f32,
     motion: Vec2,
@@ -31,7 +32,14 @@ impl LinearRoundedBoxSweep2d {
         let vertical = d.x == 0.;
         let axis = if vertical { Vec2::Y } else { Vec2::X };
         let outward = if d.dot(axis) < 0. { axis } else { -axis };
-        let (a, b) = (q.rotate(cap.a), q.rotate(cap.b));
+        // A rounded endpoint can shift a grazing corner across the entire
+        // contact interval. Widen before multiplying, including for the axis test.
+        let rotate = |p: Vec2| {
+            let p = wide(p);
+            let (c, s) = (f64::from(q.cos), f64::from(q.sin));
+            DVec2::new(c * p.x - s * p.y, s * p.x + c * p.y)
+        };
+        let (a, b) = (rotate(cap.a), rotate(cap.b));
         if !a.is_finite()
             || !b.is_finite()
             || (if vertical { a.x != b.x } else { a.y != b.y })
@@ -39,20 +47,27 @@ impl LinearRoundedBoxSweep2d {
         {
             return None;
         }
-        let (lead, endpoint) = if a.dot(outward) < b.dot(outward) {
+        let (lead, endpoint) = if a.dot(wide(outward)) < b.dot(wide(outward)) {
             (a, 0)
         } else {
             (b, 1)
         };
-        let r = Vec2::splat(cap.radius);
+        let scale = cap.a.abs().max(cap.b.abs());
+        let rotation_error = 4. * f64::EPSILON * (f64::from(scale.x) + f64::from(scale.y));
+        let r = f64::from(cap.radius) + rotation_error;
+        let bounds = crate::precision::outward(a.min(b), a.max(b), r, r);
+        if !bounds.min.is_finite() || !bounds.max.is_finite() {
+            return None;
+        }
         Some(Self {
             lead,
+            rotation_error,
             endpoint,
             radius: cap.radius,
             motion: d,
             vertical,
             outward,
-            bounds: Aabb2::new(a.min(b) - r, a.max(b) + r),
+            bounds,
         })
     }
     /// Local bounds at fraction zero, before broadphase rounding padding.
@@ -82,7 +97,7 @@ impl LinearRoundedBoxSweep2d {
                 self.motion.y.abs(),
                 offset.y,
                 h.y,
-                f64::from(self.lead.x) - offset.x,
+                self.lead.x - offset.x,
                 h.x,
                 n.y,
                 if n.y > 0. { 2 } else { 0 },
@@ -92,7 +107,7 @@ impl LinearRoundedBoxSweep2d {
                 self.motion.x.abs(),
                 offset.x,
                 h.x,
-                f64::from(self.lead.y) - offset.y,
+                self.lead.y - offset.y,
                 h.y,
                 n.x,
                 if n.x > 0. { 1 } else { 3 },
@@ -100,7 +115,8 @@ impl LinearRoundedBoxSweep2d {
         };
         let r = f64::from(self.radius);
         let lateral = side.abs() - f64::from(width);
-        let pad = f64::from(EPS)
+        let pad = self.rotation_error
+            + f64::from(EPS)
             + f64::from(f32::EPSILON)
                 * (center.abs() + side.abs() + f64::from(width) + f64::from(extent) + r);
         if !offset.is_finite() || !h.is_finite() || h.x <= 0. || h.y <= 0. {
@@ -117,8 +133,7 @@ impl LinearRoundedBoxSweep2d {
         } else {
             sqrt_f64(max_f64(0., r * r - lateral * lateral))
         };
-        let gap =
-            f64::from(self.lead.dot(n)) - f64::from(extent) - center * f64::from(sign) - reach;
+        let gap = self.lead.dot(wide(n)) - f64::from(extent) - center * f64::from(sign) - reach;
         if gap <= pad {
             return None;
         }
@@ -128,16 +143,16 @@ impl LinearRoundedBoxSweep2d {
         }
         let t = (gap / f64::from(speed)).next_down();
         let shift = wide(self.motion) * t;
-        let target = narrow(offset - shift);
+        let target = offset - shift;
         // Construct the same local anchor pair as the polygon/capsule
         // manifold. The lower numbered adjacent edge owns a corner tie.
         let (normal, feature, separation, anchor) = if lateral < 0. {
-            let sep = self.lead.dot(n) - (target + n * extent).dot(n) - self.radius;
+            let sep = ((self.lead - target).dot(wide(n)) - f64::from(extent) - r) as f32;
             (
                 n,
                 FeatureId::new(face, self.endpoint, true),
                 sep,
-                self.lead - n * (sep + self.radius) - target,
+                self.lead - wide(n) * (f64::from(sep) + r) - target,
             )
         } else {
             let side_sign = if side < 0. { -1. } else { 1. };
@@ -153,7 +168,7 @@ impl LinearRoundedBoxSweep2d {
             } else {
                 2
             };
-            let diff = self.lead - (target + corner);
+            let diff = narrow(self.lead - target - wide(corner));
             let distance = diff.length();
             if distance <= EPS {
                 return None;
@@ -162,14 +177,14 @@ impl LinearRoundedBoxSweep2d {
                 diff * (1. / distance),
                 FeatureId::new(edge, 2, true),
                 distance - self.radius,
-                corner,
+                wide(corner),
             )
         };
         if !separation.is_finite() || separation.abs() > EPS {
             return None;
         }
-        let translate = |p: Vec2| narrow(wide(origin) + shift + wide(p.flush_subnormal()));
-        let witness_query = translate(self.lead - normal * self.radius);
+        let translate = |p: DVec2| narrow(wide(origin) + shift + p);
+        let witness_query = translate(self.lead - wide(normal) * r);
         let witness_target = translate(target + anchor);
         if !witness_query.is_finite() || !witness_target.is_finite() {
             return None;

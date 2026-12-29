@@ -251,7 +251,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.prev_substep_h = snapshot.prev_substep_h;
         self.gravity = snapshot.gravity;
         let same_shapes = Arc::ptr_eq(&self.shape_revision, &snapshot.shape_revision);
-        let same_layout = same_shapes
+        let same_layout = !self.has_unplaced_awake_proxies
+            && same_shapes
             && same_origin
             && self.bodies.len() == snapshot.bodies.len()
             && self.config.linear_slop == snapshot.config.linear_slop

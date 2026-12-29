@@ -1470,3 +1470,95 @@ fn static_overlap_rebinds_edits_reuse_and_restore() {
     w.sync_queries().unwrap();
     check(&w, &[]);
 }
+
+#[test]
+fn unplaced_awake_proxy_returns_after_kinematic_overflow() {
+    let mut w = World2d::new();
+    let b = w.create_body(BodyDesc2d::kinematic_at(Vec2::ZERO)).unwrap();
+    let id = w
+        .attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.5e38).unwrap())),
+        )
+        .unwrap();
+    w.set_kinematic_target(b, Vec2::new(2e38, 0.), Rot2::IDENTITY)
+        .unwrap();
+    w.step_with_scheduler(1., &InlineScheduler).unwrap();
+    assert_eq!(w.awake_bvh.active_count(), 0);
+    let mut snapshot = World2dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    for replay in [false, true] {
+        if replay {
+            w.restore_snapshot(&snapshot).unwrap();
+        }
+        w.set_kinematic_target(b, Vec2::ZERO, Rot2::IDENTITY)
+            .unwrap();
+        w.step_with_scheduler(1., &InlineScheduler).unwrap();
+        assert_eq!(w.awake_bvh.active_count(), 1);
+        assert!(!w.has_unplaced_awake_proxies);
+        let mut hits = Vec::new();
+        w.query_aabb(
+            Aabb2::new(-Vec2::ONE, Vec2::ONE),
+            QueryFilter2d::ALL,
+            &mut hits,
+        );
+        assert_eq!(hits, [id]);
+    }
+}
+
+#[test]
+fn rotated_offset_capsule_matches_corner_oracle() {
+    use baryx_geom2d::{Box2d, Capsule2d, LinearRoundedBoxSweep2d};
+    let q = Rot2 {
+        cos: core::f32::consts::FRAC_1_SQRT_2,
+        sin: core::f32::consts::FRAC_1_SQRT_2,
+    };
+    let cap = Shape2d::Capsule(
+        Capsule2d::try_from_segment(
+            Vec2::new(100000., -100000.),
+            Vec2::new(100002., -99998.),
+            0.498,
+        )
+        .unwrap(),
+    );
+    let d = -Vec2::Y * 8.;
+    let sweep = LinearRoundedBoxSweep2d::new(&cap, q, d).unwrap();
+    // The lower cap travels down x = 200000 cos(45°) from y = 0.
+    // Intersect its center line with the circle around the top right corner.
+    let x = 200000. * f64::from(q.cos);
+    let r = f64::from(0.498_f32);
+    let rect = Box2d::try_new(Vec2::ONE).unwrap();
+    assert!(f64::from(sweep.bounds().min.x) <= x - r);
+    assert!(f64::from(sweep.bounds().max.x) >= x + r);
+    let center = Vec2::new(141_419.86, -4.);
+    let side = x - f64::from(center.x) - 1.;
+    let expected = (3. - baryx_foundation::math::sqrt_f64(r * r - side * side)) / 8.;
+    let mut w = World2d::new();
+    let b = w.create_body(BodyDesc2d::static_at(center)).unwrap();
+    w.attach_shape(b, ShapeDesc2d::new(Shape2d::Box(rect)))
+        .unwrap();
+    for synced in [false, true] {
+        if synced {
+            w.sync_queries().unwrap();
+        }
+        let hit = w
+            .cast_shape(&cap, Transform2 { p: Vec2::ZERO, q }, d, QueryFilter2d::ALL)
+            .unwrap()
+            .unwrap();
+        assert!((f64::from(hit.fraction) - expected).abs() < 1.0e-7);
+        assert!((f64::from(hit.contact_normal.x) - side / r).abs() < 1.0e-6);
+    }
+    for margin in [-1e-4, -1e-8, 0., 1e-8, 1e-4] {
+        let offset = DVec2::new(x - 1. - r + margin, -4.);
+        let result = sweep.cast_box(rect, offset);
+        if margin.abs() < 1e-6 {
+            assert!(result.is_none());
+        } else if margin < 0. {
+            assert_eq!(result, Some(None));
+        } else {
+            let reach = baryx_foundation::math::sqrt_f64(r * r - (r - margin) * (r - margin));
+            let hit = result.unwrap().unwrap();
+            assert!((f64::from(hit.fraction) - (3. - reach) / 8.).abs() < 1e-7);
+        }
+    }
+}

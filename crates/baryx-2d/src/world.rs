@@ -254,6 +254,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     wake_queue: Vec<usize>,
     static_bvh_dirty: bool,
     awake_bvh_dirty: bool,
+    has_unplaced_awake_proxies: bool,
     /// Pre-allocated scratch buffers keeping `step()` allocation-free in steady state.
     sweep_leaves: Vec<Bvh4Leaf2d>,
     shape_proxies: Vec<Option<ShapeProxy>>,
@@ -472,6 +473,7 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
             wake_queue: self.wake_queue.clone(),
             static_bvh_dirty: self.static_bvh_dirty,
             awake_bvh_dirty: self.awake_bvh_dirty,
+            has_unplaced_awake_proxies: self.has_unplaced_awake_proxies,
             sweep_leaves: self.sweep_leaves.clone(),
             shape_proxies: self.shape_proxies.clone(),
             inactive_sensors: self.inactive_sensors.clone(),
@@ -572,6 +574,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             awake_bvh: Box::new(DynamicBvh4_2d::new(config.speculative_distance)),
             static_bvh_dirty: true,
             awake_bvh_dirty: true,
+            has_unplaced_awake_proxies: false,
             dense: Vec::new(),
             active_joints: Vec::new(),
             excluded_joints: Vec::new(),

@@ -60,6 +60,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let s = &mut self.shapes[id as usize];
         s.aabb = a;
         if !a.min.is_finite() || !a.max.is_finite() {
+            self.has_unplaced_awake_proxies |= layer == Layer::Awake;
             return None;
         }
         let bounds = padded_bounds(a, &self.config);
@@ -167,14 +168,23 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
     pub(super) fn refresh_all_proxies(&mut self) {
+        self.has_unplaced_awake_proxies = false;
         for i in 0..self.shape_proxies.len().max(self.shapes.len()) {
             self.stage_shape(i as u32);
         }
         self.publish_edits();
     }
     pub(super) fn update_awake_bounds(&mut self) {
-        // Every edit, migration and restore maintains the live directory,
-        // including unpublished insertions and removals.
+        if self.has_unplaced_awake_proxies {
+            // Retry all awake fixtures, including unchanged poses. Only a full
+            // scan can establish that every finite proxy has been placed.
+            self.has_unplaced_awake_proxies = false;
+            for i in 0..self.active.len() {
+                self.stage_body(self.active[i]);
+            }
+            self.awake_bvh.commit_updates(1.0);
+            return;
+        }
         if self.awake_bvh.active_count() == 0 && !self.awake_bvh.has_pending() {
             return;
         }

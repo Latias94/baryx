@@ -954,7 +954,15 @@ macro_rules! queries {
                 } else {
                     a
                 };
-                let mut bounds = query_shape.compute_aabb(ta);
+                let rounded = if angle == 0. {
+                    LinearRoundedBoxSweep2d::new(query_shape, ta.q, d)
+                } else {
+                    None
+                };
+                let mut bounds = rounded.as_ref().map_or_else(
+                    || query_shape.compute_aabb(ta),
+                    LinearRoundedBoxSweep2d::bounds,
+                );
                 if angle != 0. {
                     let r = Vec2::splat((bounds.min.abs() + bounds.max.abs()).length());
                     bounds = Aabb2::new(-r, r)
@@ -966,11 +974,6 @@ macro_rules! queries {
                 let mut result: Option<WorldShapeCastHit2d<$point>> = None;
                 let mut accepted = InlineSamples::new();
                 let mut grazing_faces = InlineSamples::new();
-                let rounded = if angle == 0. {
-                    LinearRoundedBoxSweep2d::new(query_shape, ta.q, d)
-                } else {
-                    None
-                };
                 frame.visit(Some(bounds), filter, |id, s, tb| {
                     let offset = frame.offset(s);
                     let analytic = if tb.q == Rot2::IDENTITY
