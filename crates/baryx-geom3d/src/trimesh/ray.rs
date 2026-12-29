@@ -339,25 +339,38 @@ impl Threshold {
 }
 impl Simd4Dispatch for Cast<'_> {
     type Output = Option<(f64, u32)>;
-    fn call<S: Simd4>(mut self, s: S) -> Self::Output {
+    fn call<S: Simd4>(self, s: S) -> Self::Output {
         if self.accurate {
             return self.call_accurate(s);
         }
         let tree = &self.mesh.accel;
-        let fast_quant = tree.fast_quant_params().map(|(base, step)| {
-            (
-                [
-                    s.splat_f32(base[0]),
-                    s.splat_f32(base[1]),
-                    s.splat_f32(base[2]),
-                ],
-                [
-                    s.splat_f32(step[0]),
-                    s.splat_f32(step[1]),
-                    s.splat_f32(step[2]),
-                ],
-            )
-        });
+        let [a1, a2] = self.transverse;
+        let axis = self.axis;
+        let dir = [self.dir.x, self.dir.y, self.dir.z];
+        if dir[a1] == 0.
+            && dir[a2] == 0.
+            && let Some((base, step)) = tree.fast_quant_params()
+        {
+            let o = [self.origin.x, self.origin.y, self.origin.z];
+            let threshold = |k: usize| Threshold::new(base[k], step[k], o[k] as f32);
+            let (u, v) = (threshold(a1)?, threshold(a2)?);
+            let origin = s.splat_f32(o[axis] as f32);
+            let pad = s.splat_f32(self.pad[axis]);
+            let inv = s.splat_f32(self.reciprocal[axis]);
+            let base = s.splat_f32(base[axis]);
+            let step = s.splat_f32(step[axis]);
+            let decode = |q: [u16; 4]| s.add(base, s.mul(step, s.load_f32s(&q.map(f32::from))));
+            return self.walk_fast(s, |node, limit| {
+                let inside = s.mask_and(u.mask(s, node, a1), v.mask(s, node, a2));
+                let a = s.mul(s.sub(s.sub(decode(node.lo[axis]), origin), pad), inv);
+                let b = s.mul(s.add(s.sub(decode(node.hi[axis]), origin), pad), inv);
+                let (near, far) = if dir[axis] < 0. { (b, a) } else { (a, b) };
+                let segment = s.mask_and(s.cmp_ge(far, s.splat_f32(0.)), s.cmp_le(near, limit));
+                let mut times = [0.; 4];
+                s.store_f32s(near, &mut times);
+                (s.bitmask(s.mask_and(inside, segment)), times)
+            });
+        }
         let d = [self.dir.x, self.dir.y, self.dir.z];
         let o_v = [
             s.splat_f32(self.origin.x as f32),
@@ -375,17 +388,35 @@ impl Simd4Dispatch for Cast<'_> {
             s.splat_f32(self.pad[2]),
         ];
         let zero_v = s.splat_f32(0.);
-        let [a1, a2] = self.transverse;
-        let axial = d[a1] == 0. && d[a2] == 0.;
-        let axis = self.axis;
-        let axis_neg = d[axis] < 0.;
-        let thresholds = if axial && let Some((base, step)) = tree.fast_quant_params() {
-            let o = [self.origin.x, self.origin.y, self.origin.z];
-            let threshold = |k: usize| Threshold::new(base[k], step[k], o[k] as f32);
-            Some([threshold(a1)?, threshold(a2)?])
-        } else {
-            None
-        };
+        self.walk_fast(s, |node, limit_v| {
+            let mut near = zero_v;
+            let mut far = limit_v;
+            let mut mask = 15u32;
+            for k in 0..3 {
+                let (lo, hi) = tree.slab(s, node, k);
+                if d[k] == 0. {
+                    mask &= s.bitmask(s.mask_and(s.cmp_le(lo, o_v[k]), s.cmp_ge(hi, o_v[k])));
+                } else {
+                    let a = s.mul(s.sub(s.sub(lo, o_v[k]), pad_v[k]), inv_v[k]);
+                    let b = s.mul(s.add(s.sub(hi, o_v[k]), pad_v[k]), inv_v[k]);
+                    near = s.max(near, s.min(a, b));
+                    far = s.min(far, s.max(a, b));
+                }
+            }
+            let mut times = [0.0_f32; 4];
+            s.store_f32s(near, &mut times);
+            (mask & s.bitmask(s.cmp_le(near, far)), times)
+        })
+    }
+}
+impl Cast<'_> {
+    #[inline(always)]
+    fn walk_fast<S: Simd4>(
+        mut self,
+        s: S,
+        children: impl Fn(&Node, S::F32s) -> (u32, [f32; 4]),
+    ) -> Option<(f64, u32)> {
+        let tree = &self.mesh.accel;
         // Three deferred siblings per level fit even at maximum build depth.
         let mut stack = [(0.0_f32, 0u32); STACK];
         let mut len = 0usize;
@@ -405,59 +436,7 @@ impl Simd4Dispatch for Cast<'_> {
                 }
             } else {
                 let node = &tree.nodes[id as usize];
-                let decode_slab = |k: usize| -> (S::F32s, S::F32s) {
-                    if let Some((ref base_v, ref step_v)) = fast_quant {
-                        let lo = s.add(
-                            base_v[k],
-                            s.mul(step_v[k], s.load_f32s(&node.lo[k].map(f32::from))),
-                        );
-                        let hi = s.add(
-                            base_v[k],
-                            s.mul(step_v[k], s.load_f32s(&node.hi[k].map(f32::from))),
-                        );
-                        (lo, hi)
-                    } else {
-                        tree.slab(s, node, k)
-                    }
-                };
-                let (mut mask, times) = if axial {
-                    let inside = if let Some([u, v]) = thresholds {
-                        s.mask_and(u.mask(s, node, a1), v.mask(s, node, a2))
-                    } else {
-                        let inside = |k: usize| {
-                            let (lo, hi) = decode_slab(k);
-                            s.mask_and(s.cmp_le(lo, o_v[k]), s.cmp_ge(hi, o_v[k]))
-                        };
-                        s.mask_and(inside(a1), inside(a2))
-                    };
-                    let (lo, hi) = decode_slab(axis);
-                    let a = s.mul(s.sub(s.sub(lo, o_v[axis]), pad_v[axis]), inv_v[axis]);
-                    let b = s.mul(s.add(s.sub(hi, o_v[axis]), pad_v[axis]), inv_v[axis]);
-                    let (near, far) = if axis_neg { (b, a) } else { (a, b) };
-                    let segment = s.mask_and(s.cmp_ge(far, zero_v), s.cmp_le(near, limit_v));
-                    let mut times = [0.0_f32; 4];
-                    s.store_f32s(near, &mut times);
-                    (s.bitmask(s.mask_and(inside, segment)), times)
-                } else {
-                    let mut near = zero_v;
-                    let mut far = limit_v;
-                    let mut mask = 15u32;
-                    for k in 0..3 {
-                        let (lo, hi) = decode_slab(k);
-                        if d[k] == 0. {
-                            mask &=
-                                s.bitmask(s.mask_and(s.cmp_le(lo, o_v[k]), s.cmp_ge(hi, o_v[k])));
-                        } else {
-                            let a = s.mul(s.sub(s.sub(lo, o_v[k]), pad_v[k]), inv_v[k]);
-                            let b = s.mul(s.add(s.sub(hi, o_v[k]), pad_v[k]), inv_v[k]);
-                            near = s.max(near, s.min(a, b));
-                            far = s.min(far, s.max(a, b));
-                        }
-                    }
-                    let mut times = [0.0_f32; 4];
-                    s.store_f32s(near, &mut times);
-                    (mask & s.bitmask(s.cmp_le(near, far)), times)
-                };
+                let (mut mask, times) = children(node, limit_v);
                 // Some unused quantized slots can intersect a zero coordinate.
                 // Never descend through the EMPTY sentinel.
                 if mask != 0 {
