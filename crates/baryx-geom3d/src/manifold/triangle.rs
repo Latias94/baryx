@@ -29,10 +29,12 @@ pub(crate) struct WeldPlane {
     indices: [u32; 12],
     len: usize,
     min_edge_sq: f32,
+    second: u16,
 }
 impl WeldPlane {
     fn accepts(&self, faces: &[SurfaceTriangle], width_sq: f32) -> Option<bool> {
-        (self.len == faces.len()
+        (self.second == 0
+            && self.len == faces.len()
             && faces
                 .iter()
                 .zip(&self.indices)
@@ -148,6 +150,7 @@ impl MeshBox {
                 && let Some(cert) = certificate
                 && faces.len() <= cert.indices.len()
             {
+                cert.second = 0;
                 cert.len = faces.len();
                 cert.min_edge_sq = shortest;
                 for (out, f) in cert.indices.iter_mut().zip(faces) {
@@ -175,6 +178,155 @@ impl MeshBox {
             }
         }
         (patch.point_count == 4).then_some(patch)
+    }
+
+    // On the front of a shallow valley the surface is the upper envelope
+    // of two planes. Along the incident face normal the first intersection
+    // is the minimum of two affine distances. Its minimum over the quad is
+    // attained at a corner. A ridge does not have this property.
+    pub(super) fn crease_face(
+        &self,
+        faces: &[SurfaceTriangle],
+        ta: Transform3,
+        tb: Transform3,
+        limit: f32,
+        certificate: Option<&mut WeldPlane>,
+    ) -> Option<Manifold3d> {
+        if !(2..=12).contains(&faces.len()) {
+            return None;
+        }
+        let first = &faces[0];
+        let n = first.normal;
+        let (axis, dot) = self
+            .axes
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (i, a.dot(-n)))
+            .max_by(|a, b| abs_f32(a.1).total_cmp(&abs_f32(b.1)))?;
+        if abs_f32(dot) <= 0.996 {
+            return None;
+        }
+        let incident = 2 * axis + usize::from(dot > 0.);
+        let dir = if dot > 0. {
+            self.axes[axis]
+        } else {
+            -self.axes[axis]
+        };
+        let verts = BOX_FACES[incident].map(|i| self.corners[i]);
+        let width2 = min_f32(
+            (verts[0] - verts[1]).length_squared(),
+            (verts[0] - verts[3]).length_squared(),
+        );
+        // Only immutable mesh data can be reused. Recheck the current pose,
+        // speculative limit, material and owner for every new query.
+        let (second, shortest) = if let Some(c) = certificate.as_deref()
+            && c.second != 0
+            && c.len == faces.len()
+            && faces.iter().zip(c.indices).all(|(f, i)| f.tri_idx == i)
+        {
+            (c.second, c.min_edge_sq)
+        } else {
+            let other = faces.iter().find(|f| f.normal.dot(n) < 0.99999)?;
+            let m = other.normal;
+            if n.dot(m) <= 0.996 {
+                return None;
+            }
+            let mut bits = 0u16;
+            let mut shortest = f32::INFINITY;
+            let mut shared = false;
+            for (i, f) in faces.iter().enumerate() {
+                if f.angles != [-1; 3] {
+                    return None;
+                }
+                let right = f.normal == m;
+                if !right && f.normal != n {
+                    return None;
+                }
+                if right {
+                    bits |= 1 << i;
+                }
+                let (own, opposite) = if right {
+                    (other, first)
+                } else {
+                    (first, other)
+                };
+                for (j, &v) in f.vertices.iter().enumerate() {
+                    let w = f.vertices[(j + 1) % 3];
+                    shortest = min_f32(shortest, (w - v).length_squared());
+                    if (wide(v) - wide(own.vertices[0]))
+                        .dot(wide(own.normal))
+                        .abs()
+                        > 1e-6
+                        || (wide(v) - wide(opposite.vertices[0])).dot(wide(opposite.normal)) < -1e-6
+                    {
+                        return None;
+                    }
+                    if !shared && right {
+                        shared = faces.iter().any(|p| {
+                            p.normal == n
+                                && (0..3)
+                                    .any(|k| p.vertices[k] == w && p.vertices[(k + 1) % 3] == v)
+                        });
+                    }
+                }
+            }
+            if !shared {
+                return None;
+            }
+            if let Some(c) = certificate {
+                c.len = faces.len();
+                c.min_edge_sq = shortest;
+                c.second = bits;
+                for (idx, f) in c.indices.iter_mut().zip(faces) {
+                    *idx = f.tri_idx;
+                }
+            }
+            (bits, shortest)
+        };
+        if shortest <= 4. * width2 {
+            return None;
+        }
+        let other = &faces[second.trailing_zeros() as usize];
+        let m = other.normal;
+        let p = first.vertices[0] + tb.p;
+        let q = other.vertices[0] + tb.p;
+        if dir.dot(m) >= -0.996 || p.dot(n) >= 0. || q.dot(m) >= 0. {
+            return None;
+        }
+        // Keep the reaction inside the cone generated by the two support
+        // normals. In particular, a slight roll along the crease must not
+        // produce a lateral impulse parallel to it.
+        let span = m - n;
+        let blend = (-dir - n).dot(span) / span.length_squared();
+        let dir = -(n + span * min_f32(1., max_f32(0., blend))).normalize_or_zero();
+        let depth = min_f32(limit, coords(self.half)[axis] * 0.01);
+        let mut patch = Manifold3d::with_normal(dir);
+        let mut sides = 0;
+        for (j, a) in verts.into_iter().enumerate() {
+            let x = (p - a).dot(n) / dir.dot(n);
+            let y = (q - a).dot(m) / dir.dot(m);
+            let gap = min_f32(x, y);
+            if gap > limit || gap < -depth {
+                return None;
+            }
+            let right = y < x;
+            sides |= 1 << usize::from(right);
+            let b = a + dir * gap;
+            let local = b - tb.p;
+            let (_, owner) = faces
+                .iter()
+                .enumerate()
+                .find(|(k, f)| (second & (1 << k) != 0) == right && f.contains_projection(local))?;
+            let mut key = FeatureId3d::new(1, 255, j as u8, true);
+            key.0 |= (incident as u32) << 17;
+            patch.add(ta, tb, a, b, key, limit);
+            if patch.point_count as usize != j + 1 {
+                return None;
+            }
+            patch.points[j].subshape_b = owner.id;
+        }
+        // On a single flank, the plane normal must still drive sliding.
+        (sides == 3).then_some(patch)
     }
     fn collide(
         &self,

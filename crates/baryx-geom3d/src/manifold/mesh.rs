@@ -844,18 +844,30 @@ pub(super) fn visit_clustered_with_options(
         if let Some(group) = faces.get(..count) {
             // Welded corner IDs persist while sliding, but a material boundary
             // needs independent friction constraints on each side.
-            if let Some(mut patch) = b.welded_face(
-                group,
-                query,
-                at,
-                bt,
-                limit,
-                one_sided,
-                cache.map(|c| &mut c.plane),
-            ) && patch
-                .points()
-                .iter()
-                .all(|p| mesh.material(p.subshape_b) == mesh.material(patch.points[0].subshape_b))
+            if let Some(mut patch) = b
+                .welded_face(
+                    group,
+                    query,
+                    at,
+                    bt,
+                    limit,
+                    one_sided,
+                    cache.as_deref_mut().map(|c| &mut c.plane),
+                )
+                .or_else(|| {
+                    if local_move.is_some()
+                        || group.is_empty()
+                        || group
+                            .iter()
+                            .any(|f| mesh.material(f.id) != mesh.material(group[0].id))
+                    {
+                        return None;
+                    }
+                    b.crease_face(group, at, bt, limit, cache.map(|c| &mut c.plane))
+                })
+                && patch.points().iter().all(|p| {
+                    mesh.material(p.subshape_b) == mesh.material(patch.points[0].subshape_b)
+                })
             {
                 patch.subshape_materials[1] = mesh.material(patch.points[0].subshape_b);
                 // All points already share one normal and material. Apply
@@ -1101,6 +1113,74 @@ mod tests {
                     let actual = run(&mut hot);
                     assert_eq!(actual.len(), cold.len());
                     for (a, b) in actual.iter().zip(&cold) {
+                        assert_patch_bits(a, b);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shallow_valley_uses_both_planes_and_preserves_materials_across_cache_hits() {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        use baryx_foundation::math::max_f32;
+        let mut materials = Vec::new();
+        for z in 0..5 {
+            for x in 0..5 {
+                let dx = x as f32 - 2.;
+                vertices.push(Vec3::new(dx, max_f32(dx, 0.) / 32., z as f32 - 2.));
+                if x < 4 && z < 4 {
+                    let i = 5 * z + x;
+                    indices.extend([[i, i + 5, i + 1], [i + 1, i + 5, i + 6]]);
+                    materials.extend([if x < 2 { 3 } else { 7 }; 2]);
+                }
+            }
+        }
+        let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
+        let split = mesh.clone().with_triangle_materials(materials).unwrap();
+        let shape = Shape3d::Box(crate::Box3d::try_new(Vec3::new(0.12, 0.4, 0.14)).unwrap());
+        let mut scratch = MeshContactScratch3d::default();
+        let mut cache = MeshCandidateCache3d::default();
+        for surface in [&mesh, &split, &mesh] {
+            for x in [0., 0.005, -0.01, 0.005] {
+                let pose = Transform3 {
+                    p: Vec3::new(x, 0.402, 0.),
+                    ..Transform3::IDENTITY
+                };
+                let mut run = |mode, cache: &mut MeshCandidateCache3d| {
+                    let mut out = Vec::new();
+                    visit_cached_trimesh_3d_with_scratch(
+                        &shape,
+                        pose,
+                        surface,
+                        Transform3::IDENTITY,
+                        0.01,
+                        mode,
+                        cache,
+                        &mut scratch,
+                        |m| out.push(m),
+                    );
+                    out
+                };
+                let cold = run(SimdMode::Scalar4, &mut MeshCandidateCache3d::default());
+                if surface.triangle_materials().is_empty() {
+                    assert_eq!(cold.len(), 1);
+                    assert_eq!(cold[0].point_count, 4);
+                    for p in cold[0].points() {
+                        let b = p.local_anchor_b;
+                        assert!((b.y - max_f32(b.x, 0.) / 32.).abs() < 1e-6);
+                        assert!(surface.surface_face(p.subshape_b).contains_projection(b));
+                        assert_eq!(p.feature_id.0 & 0xff00, 0xff00);
+                    }
+                } else {
+                    assert_eq!(cold.len(), 2);
+                    assert_ne!(cold[0].subshape_materials[1], cold[1].subshape_materials[1]);
+                }
+                for mode in [SimdMode::Wide4, SimdMode::Auto, SimdMode::Scalar4] {
+                    let hot = run(mode, &mut cache);
+                    assert_eq!(hot.len(), cold.len());
+                    for (a, b) in hot.iter().zip(&cold) {
                         assert_patch_bits(a, b);
                     }
                 }

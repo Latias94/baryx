@@ -130,7 +130,22 @@ pub(super) fn clip_prepared<const N: usize>(
             count += 1;
         }
     }
-    let kept = reduce_cluster_points(&mut points, count, n);
+    // A non-degenerate triangle already fits. If all three altitudes
+    // exceed the merge band, no projected pair can merge and no choice
+    // of deepest point can yield a collinear reduction.
+    let kept = if count == 3 && {
+        use crate::precision::wide;
+        let a = wide(points[1].point) - wide(points[0].point);
+        let b = wide(points[2].point) - wide(points[0].point);
+        let normal = wide(n);
+        let area = a.cross(b).dot(normal);
+        let sum = a.length_squared() + b.length_squared();
+        area * area > 4. * f64::from(super::types::CONTACT_DEDUP_SQ) * sum * normal.length_squared()
+    } {
+        3
+    } else {
+        reduce_cluster_points(&mut points, count, n)
+    };
     m.points = Default::default();
     m.points[..kept].copy_from_slice(&points[..kept]);
     m.point_count = kept as u8;

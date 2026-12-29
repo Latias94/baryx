@@ -233,6 +233,9 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
     if count == 0 {
         return 0;
     }
+    if count == 1 {
+        return 1;
+    }
     let normal = wide(n).normalize_or_zero();
     let tangent = |d: DVec3| d - normal * d.dot(normal);
     // A triangle or quad keeps input order unless it merges or collapses.

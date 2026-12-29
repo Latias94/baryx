@@ -44,6 +44,7 @@ impl Packet {
     pub(super) fn normal(&self, l: usize) -> Vec3 {
         Vec3::new(self.normal[0][l], self.normal[1][l], self.normal[2][l])
     }
+    #[inline(always)]
     fn overlaps<S: Simd4>(&self, s: S, b: Aabb3, plane: bool) -> u32 {
         let mut keep = self.valid;
         let mut near = s.splat_f32(0.);
@@ -394,7 +395,7 @@ impl Accel {
             None
         }
     }
-    #[inline]
+    #[inline(always)]
     pub fn slab<S: Simd4>(&self, s: S, node: &Node, k: usize) -> (S::F32s, S::F32s) {
         let decode = |q: [u16; 4]| {
             if self.step[k] > WIDE_STEP {
@@ -486,6 +487,7 @@ impl Accel {
         }
         true
     }
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn visit<S: Simd4>(&self, s: S, b: Aabb3, mut visit: impl FnMut(u32)) {
         let mut stack = [0; STACK];
         stack[0] = (self.nodes.len() - 1) as u32;
@@ -530,6 +532,7 @@ pub struct MeshCandidateCache3d {
     last_query: Aabb3,
     last_plane: bool,
     masks: [u8; 16],
+    active: u16,
     len: usize,
 }
 struct Query<'a, F> {
@@ -541,6 +544,7 @@ struct Query<'a, F> {
 }
 impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
     type Output = ();
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Simd4>(self, s: S) {
         let Self {
             mesh,
@@ -571,12 +575,23 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
         };
         // Weak keeps the allocation identity unique without pinning mesh data.
         if cache.asset.as_ptr() == Arc::as_ptr(tree) && cache.bounds.union(b) == cache.bounds {
-            let reuse = cache.last_query == b && cache.last_plane == plane;
-            for (i, &id) in cache.packets[..cache.len].iter().enumerate() {
-                if !reuse {
-                    cache.masks[i] = tree.packets[id as usize].overlaps(s, b, plane) as u8;
+            if cache.last_query == b && cache.last_plane == plane {
+                let mut active = cache.active;
+                while active != 0 {
+                    let i = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    packet(cache.packets[i], u32::from(cache.masks[i]));
                 }
-                packet(id, u32::from(cache.masks[i]));
+                return;
+            }
+            cache.active = 0;
+            for (i, &id) in cache.packets[..cache.len].iter().enumerate() {
+                let mask = tree.packets[id as usize].overlaps(s, b, plane);
+                if mask != 0 {
+                    cache.active |= 1 << i;
+                    cache.masks[i] = mask as u8;
+                    packet(id, mask);
+                }
             }
             cache.last_query = b;
             cache.last_plane = plane;
@@ -586,6 +601,7 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
         let pad = Vec3::splat(0.05);
         cache.bounds = Aabb3::new(b.min - pad, b.max + pad);
         cache.len = 0;
+        cache.active = 0;
         cache.last_query = b;
         cache.last_plane = plane;
         tree.visit(s, cache.bounds, |id| {
@@ -593,6 +609,9 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
             if let Some(slot) = cache.packets.get_mut(cache.len) {
                 *slot = id;
                 cache.masks[cache.len] = mask as u8;
+                if mask != 0 {
+                    cache.active |= 1 << cache.len;
+                }
             }
             cache.len += 1;
             packet(id, mask);
@@ -612,6 +631,7 @@ struct Nearest<'a, F> {
 }
 impl<F: FnMut(&Packet, &mut f64)> Simd4Dispatch for Nearest<'_, F> {
     type Output = ();
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Simd4>(mut self, s: S) {
         let tree = self.tree;
         let [lo, hi] = self.area;
