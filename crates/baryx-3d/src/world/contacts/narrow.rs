@@ -224,7 +224,7 @@ impl NarrowBlock {
             let local_bounds = matches!((left, right), (Shape3d::Box(_), Shape3d::Box(_)));
             if !local_bounds
                 && !matches!(left, Shape3d::HalfSpace(_) | Shape3d::TriMesh(_))
-                && !matches!(right, Shape3d::HalfSpace(_))
+                && !matches!(right, Shape3d::HalfSpace(_) | Shape3d::TriMesh(_))
             {
                 // Work in the same rebased coordinates as geometry (including f64 worlds).
                 let aabb = left.compute_aabb(ta);

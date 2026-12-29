@@ -737,7 +737,9 @@ pub(super) fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
             )
         };
         if matches!(a.core, Core::Box(_)) {
-            poly_sat::<64>(a, b, limit, edges)
+            // A clipped quad against a triangle has at most seven vertices.
+            // clip_prepared retries at full capacity on numerical overflow.
+            poly_sat::<8>(a, b, limit, edges)
         } else {
             poly_sat::<256>(a, b, limit, edges)
         }

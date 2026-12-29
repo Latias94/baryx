@@ -827,7 +827,8 @@ pub(super) fn visit_clustered_with_options(
         // entire original sequence through SAT, including the saved prefix.
 
         let mut count = 0;
-        mesh.visit_packets(query, mode, true, cache, |face| {
+        let mut cache = cache;
+        mesh.visit_packets(query, mode, true, cache.as_deref_mut(), |face| {
             if count < faces.len() {
                 faces[count] = face;
             } else {
@@ -843,14 +844,26 @@ pub(super) fn visit_clustered_with_options(
         if let Some(group) = faces.get(..count) {
             // Welded corner IDs persist while sliding, but a material boundary
             // needs independent friction constraints on each side.
-            if let Some(mut patch) = b.welded_face(group, query, at, bt, limit, one_sided)
-                && patch.points().iter().all(|p| {
-                    mesh.material(p.subshape_b) == mesh.material(patch.points[0].subshape_b)
-                })
+            if let Some(mut patch) = b.welded_face(
+                group,
+                query,
+                at,
+                bt,
+                limit,
+                one_sided,
+                cache.map(|c| &mut c.plane),
+            ) && patch
+                .points()
+                .iter()
+                .all(|p| mesh.material(p.subshape_b) == mesh.material(patch.points[0].subshape_b))
             {
                 patch.subshape_materials[1] = mesh.material(patch.points[0].subshape_b);
-                clusters[0].reset(patch);
-                len = 1;
+                // All points already share one normal and material. Apply
+                // canonical deduplication without a second cluster copy.
+                patch.point_count = reduce_cluster_points(&mut patch.points, 4, patch.normal) as u8;
+                patch.points[patch.point_count as usize..].fill(ManifoldPoint3d::default());
+                publish_patch(patch, tb, origin, true, &mut visit);
+                return;
             } else {
                 for &f in group {
                     collect(f);
@@ -864,18 +877,28 @@ pub(super) fn visit_clustered_with_options(
     }
     let single_point = matches!(a, Shape3d::Sphere(_));
     for cluster in &mut clusters[..len] {
-        let mut m = cluster.finalize(single_point);
+        let m = cluster.finalize(single_point);
         if m.point_count == 0 {
             continue;
         }
-        if triangles.is_some() && tb.q != Transform3::IDENTITY.q {
-            m.normal = tb.q.rotate(m.normal).flush_subnormal();
-            for point in m.points_mut() {
-                point.point = tb.q.rotate(point.point);
-            }
-        }
-        visit(m.translated(origin))
+        publish_patch(m, tb, origin, triangles.is_some(), &mut visit);
     }
+}
+
+fn publish_patch(
+    mut m: Manifold3d,
+    tb: Transform3,
+    origin: Vec3,
+    local: bool,
+    visit: &mut impl FnMut(Manifold3d),
+) {
+    if local && tb.q != Transform3::IDENTITY.q {
+        m.normal = tb.q.rotate(m.normal).flush_subnormal();
+        for point in m.points_mut() {
+            point.point = tb.q.rotate(point.point);
+        }
+    }
+    visit(m.translated(origin))
 }
 
 #[cfg(test)]

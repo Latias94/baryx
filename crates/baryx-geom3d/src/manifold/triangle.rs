@@ -22,6 +22,25 @@ use baryx_foundation::{
     simd::SimdMode,
 };
 
+// For an unchanged ordered set of interior faces, coplanarity and the
+// shortest edge are mesh invariants. Coverage and gaps are pose-dependent.
+#[derive(Default)]
+pub(crate) struct WeldPlane {
+    indices: [u32; 12],
+    len: usize,
+    min_edge_sq: f32,
+}
+impl WeldPlane {
+    fn accepts(&self, faces: &[SurfaceTriangle], width_sq: f32) -> Option<bool> {
+        (self.len == faces.len()
+            && faces
+                .iter()
+                .zip(&self.indices)
+                .all(|(f, &i)| f.tri_idx == i))
+        .then_some(self.min_edge_sq > 4. * width_sq)
+    }
+}
+
 // The box axes and corners live in mesh coordinates rebased at the box center.
 // Only a winning edge needs a segment witness. The axes are shared by all faces.
 pub(super) struct MeshBox {
@@ -47,6 +66,7 @@ impl MeshBox {
     // A shared plane can support the entire incident quad. Use its four
     // corners only when every projected witness has a real owning triangle.
     // Folds, exposed edges, partial coverage and deep contacts stay on SAT.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn welded_face(
         &self,
         faces: &[SurfaceTriangle],
@@ -55,6 +75,7 @@ impl MeshBox {
         tb: Transform3,
         limit: f32,
         one_sided: bool,
+        certificate: Option<&mut WeldPlane>,
     ) -> Option<Manifold3d> {
         let first = faces.first()?;
         let origin = first.vertices[0];
@@ -93,19 +114,44 @@ impl MeshBox {
         if gaps.iter().any(|&g| g > limit || g < -depth) {
             return None;
         }
-        for f in faces {
-            if f.normal.dot(normal) < 0.99999 {
+        if let Some(ok) = certificate
+            .as_deref()
+            .and_then(|c| c.accepts(faces, width2))
+        {
+            if !ok {
                 return None;
             }
-            for (i, &v) in f.vertices.iter().enumerate() {
-                let w = f.vertices[(i + 1) % 3];
-                if (w - v).length_squared() <= 4. * width2
-                    || (wide(v) - wide(origin)).dot(wide(normal)).abs() > 1.0e-5
-                {
+        } else {
+            let mut shortest = f32::INFINITY;
+            let mut interior = true;
+            for f in faces {
+                if f.normal.dot(normal) < 0.99999 {
                     return None;
                 }
-                if f.angles[i] != -1 && bounds.intersects(Aabb3::new(v.min(w), v.max(w))) {
-                    return None;
+                for (i, &v) in f.vertices.iter().enumerate() {
+                    let w = f.vertices[(i + 1) % 3];
+                    shortest = min_f32(shortest, (w - v).length_squared());
+                    if shortest <= 4. * width2
+                        || (wide(v) - wide(origin)).dot(wide(normal)).abs() > 1.0e-5
+                    {
+                        return None;
+                    }
+                    if f.angles[i] != -1 {
+                        interior = false;
+                        if bounds.intersects(Aabb3::new(v.min(w), v.max(w))) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            if interior
+                && let Some(cert) = certificate
+                && faces.len() <= cert.indices.len()
+            {
+                cert.len = faces.len();
+                cert.min_edge_sq = shortest;
+                for (out, f) in cert.indices.iter_mut().zip(faces) {
+                    *out = f.tri_idx;
                 }
             }
         }
@@ -730,6 +776,8 @@ pub(super) fn prepared_triangle_patch(
                 };
                 fixed = if let Some(box_geometry) = prepared {
                     clip_prepared::<8>(tri, poly, axis, limit, Some(&box_geometry.corners))
+                } else if matches!(poly.core, Core::Box(_)) {
+                    clip_faces::<8>(tri, poly, axis, limit)
                 } else {
                     clip_faces::<256>(tri, poly, axis, limit)
                 }

@@ -86,8 +86,6 @@ impl Packet {
                     s.max(s.max(s.abs(x), s.abs(y)), s.max(s.abs(u), s.abs(w))),
                 );
             }
-        }
-        if plane {
             let eps = s.add(
                 s.splat_f32(1e-20),
                 s.mul(scale, s.splat_f32(32. * f32::EPSILON)),
@@ -524,6 +522,7 @@ impl Accel {
 pub struct MeshCandidateCache3d {
     asset: Weak<Accel>,
     pub(crate) contact: Option<crate::manifold::BoxMeshContact>,
+    pub(crate) plane: crate::manifold::WeldPlane,
     bounds: Aabb3,
     packets: [u32; 16],
     // Replay exact masks only for an identical padded query. Movement inside
@@ -583,6 +582,7 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
             cache.last_plane = plane;
             return;
         }
+        cache.plane = Default::default();
         let pad = Vec3::splat(0.05);
         cache.bounds = Aabb3::new(b.min - pad, b.max + pad);
         cache.len = 0;
