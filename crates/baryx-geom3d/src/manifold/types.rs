@@ -361,36 +361,44 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
             .copied()
             .unwrap_or_else(|| tangent(wide(pts[i].point) - p))
     };
-    // Pass 1: find the global maximum projected quadrilateral area and the
-    // largest witness triangle across all candidate diagonals from `first`.
-    // Strict opposite signs keep exact triangle/quad areas without pulling in
-    // a same-side point.
-    for i in 0..unique {
-        if i == first {
-            continue;
-        }
-        let dx = projected(i);
-        let side = normal.cross(dx);
+    // Preserve the first extrema on ties. Small clusters can reuse them
+    // directly in pass two, larger clusters recompute only the spill.
+    let mut extrema = [(0., 0., first, first); 16];
+    let scan = |i: usize| {
+        let side = normal.cross(projected(i));
         let (mut lo, mut hi) = (0., 0.);
+        let (mut l_ext, mut h_ext) = (first, first);
         for j in 0..unique {
             if i == j || j == first {
                 continue;
             }
             let signed = side.dot(projected(j));
-            if signed > triangle_area {
-                triangle_area = signed;
-                triangle = [first, i, j];
-            }
             if signed < lo {
                 lo = signed;
+                l_ext = j;
             }
             if signed > hi {
                 hi = signed;
+                h_ext = j;
             }
         }
-        let score = hi - lo;
-        if score > max_score {
-            max_score = score;
+        (lo, hi, l_ext, h_ext)
+    };
+    // Find the largest triangle and global maximum quad area.
+    for i in 0..unique {
+        if i == first {
+            continue;
+        }
+        let e @ (lo, hi, _, j) = scan(i);
+        if let Some(slot) = extrema.get_mut(i) {
+            *slot = e;
+        }
+        if hi > triangle_area {
+            triangle_area = hi;
+            triangle = [first, i, j];
+        }
+        if hi - lo > max_score {
+            max_score = hi - lo;
         }
     }
     // A jittered edge sample can increase quad area by a few ulps, or
@@ -431,22 +439,7 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
         }
         let dx = projected(i);
         let side = normal.cross(dx);
-        let (mut lo, mut hi) = (0., 0.);
-        let (mut l_ext, mut h_ext) = (first, first);
-        for j in 0..unique {
-            if i == j || j == first {
-                continue;
-            }
-            let signed = side.dot(projected(j));
-            if signed < lo {
-                lo = signed;
-                l_ext = j;
-            }
-            if signed > hi {
-                hi = signed;
-                h_ext = j;
-            }
-        }
+        let (lo, hi, l_ext, h_ext) = extrema.get(i).copied().unwrap_or_else(|| scan(i));
         if hi - lo < score_floor {
             continue;
         }
