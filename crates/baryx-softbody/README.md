@@ -90,7 +90,7 @@ preparation for the same tick fails. For group rollback, capture the world and e
 participant before the first preparation. Validate all payloads before restoring the
 world, then restore each participant in order. Clear and reuse the payload buffers.
 
-## Geometry, materials, and v0.4 capabilities
+## Geometry, materials, and secondary motion
 
 - **Isotropic & anisotropic cloth**: `cloth_grid` and `cloth_grid_with_options` count
   **particles** (row zero pinned, columns along `+X`, rows along `-Y`, index `y * nx + x`).

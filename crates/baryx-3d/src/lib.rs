@@ -8,9 +8,13 @@
 //! - Use identical fixed inputs for bit-exact replay across supported SIMD backends and
 //!   worker counts. Reuse scratch and snapshot slots for allocation-free steady-state
 //!   stepping, capture, restore and ray casts after warm-up.
-//! - Synchronize queries after editing topology. A ray starting inside a solid or on its
-//!   boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()` and
-//!   `events()` after each step to update the host incrementally.
+//! - Batch scene or wave topology edits (`create_bodies_batch` / `destroy_bodies_batch`) and call
+//!   `sync_queries()` once before read-only queries so the static BVH builds a single optimal SAH
+//!   tree; uncommitted `&self` queries still observe pending edits via fallback. Capture a detached
+//!   [ReadOnlyQuerySnapshot3d] before stepping for lock-free concurrent queries while the live
+//!   world steps. A ray starting inside a solid or on its boundary returns `t = 0` with
+//!   `started_inside` set. Read `moved_bodies()` and `events()` (including `quarantined`) after
+//!   each step to update the host incrementally.
 //! - [World3d] always uses f32. `f64-world` adds `World3dF64` for precise positions.
 //!   `shift_origin` subtracts a displacement in world precision and preserves velocities.
 //!
@@ -35,21 +39,27 @@
 //! # Ok(()) }
 //! ```
 //!
-//! ## Pull-model stepping & v0.4 capabilities
+//! ## Capabilities & pull-model stepping
 //!
-//! - **Pull-model step execution**: [World3dCore::begin_step] / [WorldStep3d] drive the fixed
-//!   tick stage-by-stage with bit-exact parity to [World3dCore::step] and transactional rollback
-//!   on drop or error.
-//! - **Joints & paths**: 12 joint families including [SwingTwistJoint3d], [PathConstraint3d]
-//!   over cubic Hermite splines ([PathConstraintPathHermite3d]), and custom [UserConstraint3d]
-//!   blocks.
-//! - **Terrain, explosions & hydrostatics**: localized CoW [World3dCore::modify_heightfield_samples]
-//!   and [World3dCore::modify_voxel_cells], occluded radial [ExplosionDesc3d] blasts,
+//! - **Pull-model stepping & hooks**: [World3dCore::begin_step], [World3dCore::begin_step_with_hooks],
+//!   and [WorldStep3d] drive the fixed tick stage-by-stage with bit-exact parity to
+//!   [World3dCore::step] and transactional rollback on drop or error, alongside composable
+//!   `PureParallelContactFilter` combinators (`FilterAnd`, `AllFilters`, `GroupFilterTable`) and
+//!   `PhysicsHooks3d::on_contact_solved`.
+//! - **Joints, cables & custom constraints**: 12 joint families including [SwingTwistJoint3d],
+//!   breakable limits (`set_joint_break_limits` / `joint_break_limits`), cubic Hermite
+//!   [PathConstraint3d] ([PathConstraintPathHermite3d]), obstacle-wrapping [Cable3d] winches, and
+//!   world-owned [UserConstraint3d] blocks (`register_user_constraint`).
+//! - **Terrain, streaming, areas & hydrostatics**: localized CoW
+//!   [World3dCore::modify_heightfield_samples] and [World3dCore::modify_voxel_cells], off-thread
+//!   halo-patched static chunk streaming (`commit_static_chunks_with_halos`), [OneWaySurface3d],
+//!   priority [PhysicsAreaSystem3d] force/gravity fields, occluded radial [ExplosionDesc3d] blasts,
 //!   [BuoyancySurface3d] / [submerged_volume_3d], and in-place [World3dCore::set_shape_tangent_speed].
-//! - **Articulations (`articulation` feature)**: Featherstone ABA with soft limits, RNEA
+//! - **Articulations (`articulation` feature)**: Featherstone ABA trees with soft limits, RNEA
 //!   [ArticulationTree::compute_inverse_dynamics], and DLS [ArticulationTree::solve_ik_target].
-//! - **Bounded binary state & telemetry**: cumulative [BinaryLimits] decoding, [WorldStats3d],
-//!   and [ReconcilePolicy] rollback diagnostics.
+//! - **Lock-free queries, bounded binary state & telemetry**: detached [ReadOnlyQuerySnapshot3d],
+//!   borrowed slice exclusions on [QueryFilter3d], cumulative [BinaryLimits] `BARYXWLD` v1 codecs,
+//!   [WorldStats3d], and [ReconcilePolicy] rollback diagnostics.
 //!
 //! ```rust
 //! use baryx_3d::{

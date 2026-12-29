@@ -24,7 +24,7 @@ characters, and `f64-world` for double-precision world positions. The crate is
 4. Read `is_crushed()` after the update or implement `on_crushed` on the contact
    listener. An unresolved pinch produces one notification per committed tick.
 
-## v0.4 locomotion, contact hooks, and environment assists
+## Locomotion, contact hooks, and environment assists
 
 - **Contact policy hooks**: Implement `CharacterContactListener` to filter contacts
   (`validate`), customize surface velocity and angular spin (`on_adjust_body_velocity`),

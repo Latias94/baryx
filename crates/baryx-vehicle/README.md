@@ -5,7 +5,7 @@ Deterministic 3D wheeled, motorcycle, and tracked vehicle physics for a host-own
 meshes and heightfields while respecting live gravity, axis locks, and pending kinematic
 platform motion. The crate is `#![no_std]` with `alloc` and `#![forbid(unsafe_code)]`.
 
-## Controllers and v0.4 capabilities
+## Controllers and capabilities
 
 - **Three chassis archetypes**: `VehicleController3d` (multi-axle wheeled cars/trucks
   with differentials and anti-roll bars), `MotorcycleController3d` (rear-driven two-wheel

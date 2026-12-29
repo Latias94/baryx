@@ -8,9 +8,11 @@
 //! - Use identical fixed inputs for bit-exact replay across supported SIMD backends and
 //!   worker counts. Reuse scratch and snapshot slots for allocation-free steady-state
 //!   stepping, pull-stepping ([WorldStep2d]), capture, restore, and ray casts after warm-up.
-//! - Direct queries see edits immediately. Synchronize to publish a new query view. A ray starting inside a solid or on its
-//!   boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()` and
-//!   `events()` after each step to update the host incrementally.
+//! - Batch scene or wave topology edits (`create_bodies_batch` / `destroy_bodies_batch`) and call
+//!   `sync_queries()` once before read-only queries so the static BVH builds a single optimal SAH
+//!   tree; direct `&self` queries still observe pending edits via fallback. A ray starting inside
+//!   a solid or on its boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()`
+//!   and `events()` (including `quarantined`) after each step to update the host incrementally.
 //! - [World2d] always uses f32. Both precisions translate authoritative positions with
 //!   `shift_origin`. The optional double-precision world also provides `rebase_local_origin`
 //!   and `set_origin` to move only the local solver frame.

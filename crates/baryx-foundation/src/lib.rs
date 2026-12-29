@@ -2,9 +2,10 @@
 //!
 //! Depend directly on this crate to build an index or snapshot store without a solver.
 //! It layers [binary] (`BARYXWLD`, `BARYXDLT`, `BARYXREC`, `BARYXSTR`, `BXLZ` compression,
-//! and cumulative [binary::BinaryBudget] limits), [bvh], [cow], generational [id] handles,
-//! and BLAKE3 [hash] utilities over `verim`. The geometry crates and `baryx-core` share this
-//! layer.
+//! and cumulative [binary::BinaryBudget] limits), 4-wide SoA & incremental dynamic [bvh] trees
+//! (`Bvh4Tree2d`, `Bvh4Tree3d`, `DynamicBvh4_2d`, `DynamicBvh4_3d`), heap-backed [cow] pages,
+//! generational [id] handles, and BLAKE3 [hash] utilities over `verim`. The geometry crates and
+//! `baryx-core` share this layer.
 //!
 //! ## Storage, binary framing, and arithmetic
 //!

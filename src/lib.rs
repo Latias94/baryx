@@ -1,25 +1,50 @@
 //! Deterministic 2D and 3D rigid bodies, rollback and gameplay controllers.
 //!
 //! Use this facade for one set of imports across dimensions. It always exposes [crate::core],
-//! [foundation], [math], [delta] (`BARYXDLT` quantized incremental snapshots), [recording]
-//! (`BARYXREC` / `BARYXSTR` offline & streaming recording, command replay, and 1-ULP dual-peer
-//! diffing), and [live_inspector] (JSON v1 wire protocol and `std`-gated zero-dependency RFC 6455
-//! WebSocket broadcaster). Select `d2` or `d3` with Cargo features, or depend directly
-//! on `baryx-2d` or `baryx-3d` to ship a single engine. All libraries are `no_std`.
-//! Physics needs an allocator. The underlying `verim` math crate works without one.
+//! [foundation], [math], [delta] (`BARYXDLT` v1 quantized incremental snapshots), [recording]
+//! (`BARYXREC` / `BARYXSTR` v1 offline & streaming recording, command replay, and 1-ULP dual-peer
+//! diffing), and [live_inspector] (two-way binary `BARYXLI1` v1 + JSON debug export and `std`-gated
+//! zero-dependency RFC 6455 WebSocket broadcaster), alongside top-level [RollbackParticipant],
+//! [PureParallelContactFilter], [GroupFilterTable], [GroupFilterTag], [FilterAnd], and
+//! [AllFilters]. Select `d2` or `d3` with Cargo features, or depend directly on `baryx-2d` or
+//! `baryx-3d` to ship a single engine. All libraries are `#![no_std]`; physics crates use `alloc`,
+//! while `verim` works without an allocator.
+//!
+//! ## Module map
+//!
+//! | Need | Module / Re-export | Feature |
+//! | --- | --- | --- |
+//! | 2D & 3D worlds, joints, queries, pull-step | `d2`, `d3` | `2d`, `3d` *(default)* |
+//! | World-free geometry, picking & meshes | `geom2d`, `geom3d` | `2d`, `3d` *(default)* |
+//! | Kinematic character controller | `character` | `character` |
+//! | Wheeled, motorcycle & tracked vehicles | `vehicle` | `vehicle` |
+//! | Pooled & Featherstone articulated ragdolls | `ragdoll` | `ragdoll` (+ `articulation`) |
+//! | XPBD cloth, Cosserat hair & Neo-Hookean FEM | `softbody` | `softbody` |
+//! | Offline pure-Rust convex decomposition | `vhacd` | `vhacd` |
+//! | Rollback, schedulers & contact filters | [crate::core], [RollbackParticipant], [GroupFilterTable], [FilterAnd], [AllFilters] | always |
+//! | Network deltas, recording & live inspector | [delta], [recording], [live_inspector] | always |
+//! | Deterministic math, BVH4, CoW & binary limits | [math], [foundation] | always |
 //!
 //! ## A tick in a rollback game
 //!
-//! 1. Submit stable, ordered input and advance by a fixed duration. Supported SIMD widths
-//!    and worker counts from 1 through 16 preserve the same result bits.
-//! 2. Read `moved_bodies()` and events before stepping again. A solid ray starting within
-//!    a collider or on its boundary reports `started_inside` at `t = 0`.
-//! 3. Reuse snapshot slots and restore before replaying corrected inputs. With warmed
-//!    scratch and sufficient pool capacity, steps, snapshot capture and restore, and ray
-//!    casts allocate nothing in steady state.
+//! 1. Batch scene or wave topology edits (`create_bodies_batch` / `destroy_bodies_batch`) and
+//!    call `sync_queries()` once before parallel read-only queries so static and dynamic BVHs
+//!    publish in one optimal SAH pass. In 3D, capture a detached `ReadOnlyQuerySnapshot3d`
+//!    before stepping if readers run concurrently with `step()`.
+//! 2. Submit stable, ordered input (`CommandBuffer`) and advance by a fixed duration (`step`
+//!    or RAII pull-model `begin_step`). Supported SIMD widths and worker counts from 1 through
+//!    16 preserve the same result bits.
+//! 3. Read `moved_bodies()` and `events()` (including `quarantined` `QuarantineEvent` records)
+//!    before stepping again. A solid ray starting within a collider or on its boundary reports
+//!    `started_inside` at `t = 0`.
+//! 4. Capture and restore host-owned controllers (`CharacterVirtual`, `RagdollPool3d`,
+//!    `ArticulatedRagdoll3d`, `SoftBodyController3d`) alongside world snapshots via zero-lock
+//!    [RollbackParticipant], and persist world-owned vehicles via `VehicleCodec3d` + `rebind`.
+//!    With warmed scratch and `reserve_rollback_capacity`, steps, snapshot capture/restore,
+//!    and ray casts allocate nothing in steady state.
 //!
 //! Keep local coordinates small with `shift_origin` or select `f64-world` for large
-//! absolute positions. Both approaches keep local solver arithmetic in f32.
+//! absolute positions. Both approaches keep local solver arithmetic in `f32`.
 //!
 //! ## First steps
 //!
@@ -172,7 +197,8 @@ pub use baryx_foundation as foundation;
 /// Incremental quantized delta snapshots (`BARYXDLT` v1) wired to 2D and 3D worlds.
 pub mod delta;
 
-/// Live Inspector deterministic JSON frame protocol and `std`-gated zero-dep WebSocket bridge.
+/// Live Inspector two-way binary `BARYXLI1` v1 (plus JSON debug export) protocol and `std`-gated
+/// zero-dependency WebSocket bridge.
 pub mod live_inspector;
 
 /// Offline deterministic `BARYXREC` v1 & streaming `BARYXSTR` v1 recording, command-stream
