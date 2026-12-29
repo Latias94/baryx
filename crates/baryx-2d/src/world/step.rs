@@ -118,7 +118,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let (ids, rows) = self.bodies.awake_rows_mut();
         baryx_core::disjoint::for_each_dense_chunk(
             rows,
-            512,
+            self.config.min_parallel_color_constraints.max(768),
             baryx_core::scheduler::TaskKind::BroadPhasePairs,
             scheduler,
             |base, rows| {
@@ -351,6 +351,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &mut self,
         tick: u64,
         dt: f32,
+        scheduler: &dyn TaskScheduler,
         cacheable: bool,
         post_warm_digest: [u8; 32],
         filter: &dyn PureParallelContactFilter,
@@ -371,7 +372,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
 
         // Stage 6: Finalize transforms, CCD, output quarantine, sleep timers, events, MovedBodies.
-        self.finalize_step(tick, dt, filter, hooks)?;
+        self.finalize_step(tick, scheduler, dt, filter, hooks)?;
         self.prune_passages(false);
         self.prune_latches();
         self.pending_lifecycle_events.clear_preserving_capacity();
@@ -435,7 +436,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             &mut self.custom,
             scheduler,
         )?;
-        self.step_stage_finalize_and_republish(tick, dt, cacheable, post_warm_digest, filter, hooks)
+        self.step_stage_finalize_and_republish(
+            tick,
+            dt,
+            scheduler,
+            cacheable,
+            post_warm_digest,
+            filter,
+            hooks,
+        )
     }
 
     pub(super) fn build_constraint_graph_and_states(

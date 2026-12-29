@@ -221,6 +221,7 @@ impl<'a> PullStepCore<'a> {
                         world.step_stage_finalize_and_republish(
                             self.tick,
                             self.dt,
+                            self.scheduler,
                             self.cacheable,
                             post_warm_digest,
                             self.filter,

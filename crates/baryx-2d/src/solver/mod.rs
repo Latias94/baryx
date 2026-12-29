@@ -262,9 +262,20 @@ pub(crate) const MAX_ANGULAR_ROTATION_PER_STEP_2D: f32 = core::f32::consts::FRAC
 /// Maximum per-step angular rotation for fast-rotating bullet 2D bodies (`IS_BULLET`).
 pub(crate) const MAX_BULLET_ROTATION_PER_STEP_2D: f32 = core::f32::consts::TAU;
 
+/// Single-fixture output of dense motion integration. Compound fixtures and
+/// membership changes go through the regular lifecycle publication path.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum MotionBounds {
+    #[default]
+    Unchanged,
+    TightOnly(u32, baryx_foundation::math::Aabb2),
+    Restage,
+}
+
 /// Pre-allocated solver scratch workspace reused across steps (zero steady-state heap allocations).
 #[derive(Clone, Debug)]
 pub(crate) struct ScratchSolver2d {
+    pub motion_bounds: Vec<MotionBounds>,
     pub dynamic_awake_bodies: Vec<u32>,
     pub awake_states: Vec<BodyState2d>,
     impact_roots: Vec<bool>,
@@ -299,6 +310,7 @@ impl Default for ScratchSolver2d {
         let mut joint_colors = Vec::with_capacity(OVERFLOW_COLOR_INDEX);
         joint_colors.resize_with(OVERFLOW_COLOR_INDEX, JointColor::default);
         Self {
+            motion_bounds: Vec::new(),
             dynamic_awake_bodies: Vec::new(),
             awake_states: Vec::new(),
             impact_roots: Vec::new(),

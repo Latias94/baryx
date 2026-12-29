@@ -489,6 +489,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.blocked_slots, bodies)?;
         reserve(&mut self.final_solid_time, bodies)?;
         reserve(&mut self.events.quarantined, bodies)?;
+        reserve(&mut self.solver_scratch.motion_bounds, bodies)?;
         reserve(&mut self.solver_scratch.dynamic_awake_bodies, bodies)?;
         reserve(&mut self.solver_scratch.awake_states, bodies)?;
         reserve(&mut self.solver_scratch.readonly_states, bodies)?;

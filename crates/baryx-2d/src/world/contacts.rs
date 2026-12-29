@@ -167,7 +167,34 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if self.awake_bvh.active_count() == 0 && !self.awake_bvh.has_pending() {
             return;
         }
+        use crate::solver::MotionBounds;
+        let bounds = &self.solver_scratch.motion_bounds;
+        // Dense order may change on a wake, quarantine, or swap removal.
+        let staged = bounds.len() == self.active.len()
+            && self
+                .bodies
+                .awake()
+                .iter()
+                .map(|&i| i as usize)
+                .eq(self.active.iter().copied());
         for i in 0..self.active.len() {
+            if staged {
+                match self.solver_scratch.motion_bounds[i] {
+                    MotionBounds::Unchanged => continue,
+                    MotionBounds::TightOnly(id, a) => {
+                        let tight = padded_bounds(a, &self.config);
+                        if let Some(p) = self.shape_proxies[id as usize]
+                            && self
+                                .awake_bvh
+                                .try_update_proxy_tight_contained(p.handle, tight)
+                        {
+                            self.shapes[id as usize].aabb = a;
+                            continue;
+                        }
+                    }
+                    MotionBounds::Restage => {}
+                }
+            }
             self.stage_body(self.active[i]);
         }
         // Allow foundation's cost watchdog on motion-only frames.
@@ -930,5 +957,42 @@ impl<Pos: WorldPos2> BodyStore<Pos> {
             *error = wide.relative(DVec2::from(pt.point).into());
         }
         (patch, errors)
+    }
+}
+
+// Classify against the exact published bounds, never a motion tolerance.
+pub(super) fn classify_motion(
+    b: &BodyData2d,
+    shapes: &[ShapeRecord2d],
+    proxies: &[Option<ShapeProxy>],
+    tree: &DynamicBvh4_2d,
+    config: &SolverConfig,
+) -> crate::solver::MotionBounds {
+    use crate::solver::MotionBounds::*;
+    let id = b.first_shape;
+    let Some(s) = shapes.get(id as usize) else {
+        return Unchanged;
+    };
+    if (s.next_body_shape as usize) < shapes.len() {
+        return Restage;
+    }
+    let Some(p) = proxies.get(id as usize).copied().flatten() else {
+        return Restage;
+    };
+    if p.layer != Layer::Awake || p.owner != s.body_id {
+        return Restage;
+    }
+    let a = s
+        .shape
+        .compute_aabb(compose_transform_2d(b.transform, s.local_transform));
+    if a == s.aabb {
+        Unchanged
+    } else if a.min.is_finite()
+        && a.max.is_finite()
+        && tree.proxy_contains(p.handle, padded_bounds(a, config))
+    {
+        TightOnly(id, a)
+    } else {
+        Restage
     }
 }

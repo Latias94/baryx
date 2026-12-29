@@ -7,6 +7,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn finalize_step(
         &mut self,
         tick: u64,
+        scheduler: &dyn TaskScheduler,
         dt: f32,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks2d>,
@@ -43,77 +44,188 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if self.config.enable_sleeping {
             self.classify_sleep();
         }
-        let mut any_eligible = false;
-        // 1. Write back awake dynamic transforms and velocities,
-        // clear forces, check output quarantine, and update rest timers.
-        for slot_i in 0..self.solver_scratch.dynamic_awake_bodies.len() {
-            let body_idx = self.solver_scratch.dynamic_awake_bodies[slot_i];
-            let idx = body_idx as usize;
-            let mut st = self.solver_scratch.awake_states[slot_i];
-            crate::solver::apply_limits(&mut st, &self.bodies[idx]);
-            let slot = self.body_slots.get(idx).copied().unwrap_or_default();
+        // Write movement output beside the dense rows. Only exceptional
+        // transitions require a second visit to body storage. Generation zero
+        // marks holes (kinematics have their own target-aware commit below).
+        use core::sync::atomic::{AtomicBool, Ordering};
+        let eligible = AtomicBool::new(false);
+        let failed = AtomicBool::new(false);
+        let (ids, rows) = self.bodies.awake_rows_mut();
+        self.moved_bodies.resize(
+            rows.len(),
+            BodyMoveRecord2d {
+                body_id: BodyId::from_raw(0, 0),
+                user_data: 0,
+                transform: Transform2::default(),
+                prev_transform: Transform2::default(),
+                linear_velocity: Vec2::ZERO,
+                angular_velocity: 0.,
+                fell_asleep: false,
+                teleported: false,
+                woke_up: false,
+            },
+        );
+        use crate::solver::MotionBounds;
+        let stage_bounds = !Pos::DOUBLE && self.awake_bvh.active_count() != 0;
+        self.solver_scratch.motion_bounds.resize(
+            if stage_bounds { rows.len() } else { 0 },
+            MotionBounds::Restage,
+        );
+        let integrate = |base: usize,
+                         rows: &mut [(BodyData2d, Pos::History)],
+                         moves: &mut [BodyMoveRecord2d],
+                         bounds: &mut [MotionBounds]| {
+            let mut bounds = bounds.iter_mut();
+            let mut any = false;
+            for ((&body_idx, (b, history)), movement) in ids[base..].iter().zip(rows).zip(moves) {
+                let idx = body_idx as usize;
+                let mut update = bounds.next();
+                if let Some(dst) = update.as_deref_mut() {
+                    *dst = MotionBounds::Restage;
+                }
+                let encoded = self.solver_scratch.body_to_encoded[idx];
+                if !is_dynamic_state(encoded) {
+                    continue;
+                }
+                let mut st = self.solver_scratch.awake_states[decode_state_index(encoded)];
+                crate::solver::apply_limits(&mut st, b);
+                let delta_pos = b.linear_locks.mask(st.delta_pos);
+                let delta_rot = st.delta_rot;
+                let next_v = b.linear_locks.mask(st.lin_vel.flush_subnormal());
+                let next_w = flush_subnormal_f32(st.ang_vel);
 
-            let delta_pos = self.bodies[idx].linear_locks.mask(st.delta_pos);
-            let delta_rot = st.delta_rot;
-            let next_v = self.bodies[idx]
-                .linear_locks
-                .mask(st.lin_vel.flush_subnormal());
-            let next_w = flush_subnormal_f32(st.ang_vel);
-            let (b, history) = self.bodies.row_mut(idx);
-            let history = history.as_mut().first_mut();
-            b.prev_transform = b.transform;
-            if !next_v.is_finite()
-                || !next_w.is_finite()
-                || !commit_motion(b, delta_pos, delta_rot, history, self.origin.to_dvec2())
-            {
-                b.lin_vel = Vec2::ZERO;
-                b.ang_vel = 0.0;
+                let history = history.as_mut().first_mut();
+                b.prev_transform = b.transform;
+                if !next_v.is_finite()
+                    || !next_w.is_finite()
+                    || !commit_motion(b, delta_pos, delta_rot, history, self.origin.to_dvec2())
+                {
+                    b.lin_vel = Vec2::ZERO;
+                    b.ang_vel = 0.0;
+                    b.force = Vec2::ZERO;
+                    b.torque = 0.0;
+                    b.awake = false;
+                    b.quarantined = true;
+                    b.reset_sleep();
+                    failed.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let mut ready = false;
+                b.lin_vel = next_v;
+                b.ang_vel = next_w;
                 b.force = Vec2::ZERO;
                 b.torque = 0.0;
-                b.awake = false;
-                b.quarantined = true;
-                b.reset_sleep();
-                if let Some(gen_val) = self.body_ids.generation_of(body_idx) {
+
+                // CCD can wake a body after the discrete islands were built.
+                let allow_sleep = self.config.enable_sleeping
+                    && self.dense[idx] != u32::MAX
+                    && self
+                        .body_slots
+                        .get(idx)
+                        .is_some_and(|slot| slot.flags() & body_flags::ENABLE_SLEEP != 0);
+                if allow_sleep
+                    && resting(b, delta_pos, delta_rot)
+                    && b.within_sleep_window(delta_pos, &self.config, dt)
+                    && {
+                        let flags =
+                            self.sleep_flags[self.islands.island_root(self.dense[idx]) as usize];
+                        !flags.driven
+                            && (flags.supported
+                                || b.linear_locks.mask(self.gravity) == Vec2::ZERO
+                                || b.gravity_scale == 0.
+                                || b.inv_mass == 0.)
+                    }
+                {
+                    b.sleep_time = min_f32(b.sleep_time + dt, f32::MAX);
+                    if b.sleep_time >= self.config.sleep_time_threshold {
+                        ready = true;
+                        any = true;
+                    }
+                } else {
+                    b.reset_sleep();
+                }
+                if let Some(generation) = self.body_ids.generation_of(body_idx) {
+                    *movement = BodyMoveRecord2d {
+                        body_id: BodyId::from_raw(body_idx, generation),
+                        user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
+                        prev_transform: b.prev_transform,
+                        transform: b.transform,
+                        linear_velocity: b.lin_vel,
+                        angular_velocity: b.ang_vel,
+                        fell_asleep: ready,
+                        teleported: b.teleported,
+                        woke_up: b.woke_up,
+                    };
+                }
+                if let Some(dst) = update {
+                    *dst = contacts::classify_motion(
+                        b,
+                        &self.shapes,
+                        &self.shape_proxies,
+                        &self.awake_bvh,
+                        &self.config,
+                    );
+                }
+                b.teleported = false;
+                b.woke_up = false;
+            }
+            if any {
+                eligible.store(true, Ordering::Relaxed);
+            }
+        };
+        let kind = baryx_core::scheduler::TaskKind::FinalizeBodies;
+        let scheduler: &dyn TaskScheduler =
+            if rows.len() < self.config.min_parallel_color_constraints {
+                &crate::InlineScheduler
+            } else {
+                scheduler
+            };
+        if stage_bounds {
+            baryx_core::disjoint::for_each_dense_indexed(
+                rows,
+                &mut self.moved_bodies,
+                &mut self.solver_scratch.motion_bounds,
+                kind,
+                scheduler,
+                integrate,
+            )?;
+        } else {
+            baryx_core::disjoint::for_each_dense_pair(
+                rows,
+                &mut self.moved_bodies,
+                128,
+                kind,
+                scheduler,
+                |base, rows, moves| integrate(base, rows, moves, &mut []),
+            )?;
+        }
+        if failed.into_inner() {
+            for &id in &self.solver_scratch.dynamic_awake_bodies {
+                if self.bodies[id as usize].quarantined
+                    && let Some(generation) = self.body_ids.generation_of(id)
+                {
                     self.events.quarantined.push(QuarantineEvent {
-                        body_id: BodyId::from_raw(body_idx, gen_val),
+                        body_id: BodyId::from_raw(id, generation),
                         reason: PhysicsError::NonFinite,
                     });
                 }
-                continue;
             }
-
-            b.lin_vel = next_v;
-            b.ang_vel = next_w;
-            b.force = Vec2::ZERO;
-            b.torque = 0.0;
-
-            // CCD can wake a body after the discrete islands were built.
-            let allow_sleep = self.config.enable_sleeping
-                && self.dense[idx] != u32::MAX
-                && (slot.flags() & body_flags::ENABLE_SLEEP) != 0;
-            if allow_sleep
-                && resting(b, delta_pos, delta_rot)
-                && b.within_sleep_window(delta_pos, &self.config, dt)
-                && {
-                    let flags =
-                        self.sleep_flags[self.islands.island_root(self.dense[idx]) as usize];
-                    !flags.driven
-                        && (flags.supported
-                            || b.linear_locks.mask(self.gravity) == Vec2::ZERO
-                            || b.gravity_scale == 0.
-                            || b.inv_mass == 0.)
+        }
+        if self.moved_bodies.len() != self.solver_scratch.dynamic_awake_bodies.len()
+            || !self.events.quarantined.is_empty()
+        {
+            self.moved_bodies.retain(|m| m.body_id.generation != 0);
+        }
+        let any_eligible = eligible.into_inner();
+        if any_eligible {
+            for m in &self.moved_bodies {
+                if m.fell_asleep {
+                    self.islands.try_register_dynamic(
+                        self.dense[m.body_id.index as usize],
+                        true,
+                        true,
+                    )?;
                 }
-            {
-                b.sleep_time = min_f32(b.sleep_time + dt, f32::MAX);
-                if b.sleep_time >= self.config.sleep_time_threshold {
-                    // All eligibility bits were reset before the solve. Registering
-                    // a member updates its flags without resetting its parent.
-                    self.islands
-                        .try_register_dynamic(self.dense[idx], true, true)?;
-                    any_eligible = true;
-                }
-            } else {
-                b.reset_sleep();
             }
         }
 
@@ -268,38 +380,29 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.finalize_islands(any_eligible, merged);
         }
 
-        // 3. Emit `MovedBodies` (skipping quarantined bodies) and apply sleep transitions.
-        for &body_idx in &self.solver_scratch.dynamic_awake_bodies {
-            let idx = body_idx as usize;
-            if self.bodies[idx].quarantined {
-                continue;
-            }
-            let b = &mut self.bodies[idx];
-            let fell_asleep = self.config.enable_sleeping
-                && self.dense[idx] != u32::MAX
-                && !self.islands.is_island_awake(self.dense[idx]);
-            if fell_asleep {
+        if !self.moved_bodies.is_sorted_by_key(|r| r.body_id.raw()) {
+            self.moved_bodies.sort_unstable_by_key(|r| r.body_id.raw());
+        }
+        if any_eligible {
+            // Link sleeping lists in solver ordinal order, independent of dense swaps.
+
+            for m in &mut self.moved_bodies {
+                if !m.fell_asleep {
+                    continue;
+                }
+                let body_idx = m.body_id.index;
+                let idx = body_idx as usize;
+                m.fell_asleep = !self.islands.is_island_awake(self.dense[idx]);
+                if !m.fell_asleep {
+                    continue;
+                }
+                let b = &mut self.bodies[idx];
                 b.awake = false;
                 b.lin_vel = Vec2::ZERO;
-                b.ang_vel = 0.0;
+                b.ang_vel = 0.;
                 b.reset_sleep();
-            }
-            if let Some(gen_val) = self.body_ids.generation_of(body_idx) {
-                self.moved_bodies.push(BodyMoveRecord2d {
-                    body_id: BodyId::from_raw(body_idx, gen_val),
-                    user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
-                    prev_transform: b.prev_transform,
-                    transform: b.transform,
-                    linear_velocity: b.lin_vel,
-                    angular_velocity: b.ang_vel,
-                    fell_asleep,
-                    teleported: b.teleported,
-                    woke_up: b.woke_up,
-                });
-            }
-            b.teleported = false;
-            b.woke_up = false;
-            if fell_asleep {
+                m.linear_velocity = Vec2::ZERO;
+                m.angular_velocity = 0.;
                 let root = b.island_root as usize;
                 b.sleep_next = body_idx;
                 if root != idx {
@@ -311,13 +414,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.joints_dirty = true;
             }
         }
-        self.moved_bodies.sort_unstable_by_key(|r| r.body_id.raw());
-
         self.emit_step_events();
         self.changed_statics.clear();
-        for &i in &self.active {
-            self.dense[i] = u32::MAX;
-            self.solver_scratch.body_to_encoded[i] = STATIC_DUMMY_ENCODED;
+        if self.active.len() >= self.dense.len() / 2 {
+            self.dense.fill(u32::MAX);
+            self.solver_scratch
+                .body_to_encoded
+                .fill(STATIC_DUMMY_ENCODED);
+        } else {
+            for &i in &self.active {
+                self.dense[i] = u32::MAX;
+                self.solver_scratch.body_to_encoded[i] = STATIC_DUMMY_ENCODED;
+            }
         }
         if self.sleeping_bvh_dirty || !self.events.quarantined.is_empty() {
             self.active.retain(|&i| self.bodies[i].awake);
