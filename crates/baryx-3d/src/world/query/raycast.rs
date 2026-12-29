@@ -6,6 +6,31 @@ pub(super) fn end(o: DVec3, d: Vec3, t: f64) -> DVec3 {
         o.z + d.z as f64 * t,
     )
 }
+#[derive(Clone, Copy)]
+struct RaySample {
+    t: f64,
+    shape_id: ShapeId,
+    subshape_id: u32,
+    normal: Vec3,
+    back_face: bool,
+    started_inside: bool,
+}
+impl RaySample {
+    fn finish<P: WorldPos3>(self, sh: &ShapeSlot3d, o: DVec3, dir: Vec3) -> WorldRayHit3d<P> {
+        WorldRayHit3d {
+            t: self.t,
+            point: P::from_dvec3(end(o, dir, self.t)),
+            started_inside: self.started_inside,
+            back_face: self.back_face,
+            normal: self.normal,
+            shape_id: self.shape_id,
+            body_id: sh.owner,
+            subshape_id: self.subshape_id,
+            material: subshape_material(sh.data(), self.subshape_id),
+            user_data: sh.data().user_data,
+        }
+    }
+}
 impl<P: WorldPos3> QueryContext3d<'_, P> {
     /// Cast a single-precision world ray.
     pub fn cast_ray<'a>(
@@ -23,16 +48,16 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         max_t: f64,
         f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldRayHit3d<P>>> {
-        let mut best: Option<WorldRayHit3d<P>> = None;
-        self.cast_ray_impl::<true, _>(o, dir, max_t, f.into(), |hit| {
+        let mut best: Option<RaySample> = None;
+        self.cast_ray_impl::<true, _>(o, dir, max_t, f.into(), |hit, _| {
             if best.as_ref().is_none_or(|b| {
                 (hit.t, hit.shape_id, hit.subshape_id) < (b.t, b.shape_id, b.subshape_id)
             }) {
-                best = Some(*hit);
+                best = Some(hit);
             }
             CastControl3d::Clip(hit.t)
         })?;
-        Ok(best)
+        Ok(best.map(|h| h.finish(self.s.by_index(h.shape_id.index), o, dir)))
     }
     /// Reject individual ray hits, including primitives of the same instance.
     pub fn cast_ray_with_collector<'a>(
@@ -59,13 +84,14 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         mut accept: impl FnMut(&WorldRayHit3d<P>) -> bool,
     ) -> Res<Option<WorldRayHit3d<P>>> {
         let mut best: Option<WorldRayHit3d<P>> = None;
-        self.cast_ray_impl::<false, _>(o, dir, max_t, f.into(), |hit| {
-            if accept(hit)
+        self.cast_ray_impl::<false, _>(o, dir, max_t, f.into(), |sample, sh| {
+            let hit = sample.finish(sh, o, dir);
+            if accept(&hit)
                 && best.as_ref().is_none_or(|b| {
                     (hit.t, hit.shape_id, hit.subshape_id) < (b.t, b.shape_id, b.subshape_id)
                 })
             {
-                best = Some(*hit);
+                best = Some(hit);
             }
             CastControl3d::Continue
         })?;
@@ -87,9 +113,11 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         dir: Vec3,
         max_t: f64,
         f: impl Into<QueryFilter3d<'a>>,
-        on_hit: impl FnMut(&WorldRayHit3d<P>) -> CastControl3d,
+        mut on_hit: impl FnMut(&WorldRayHit3d<P>) -> CastControl3d,
     ) -> Res {
-        self.cast_ray_impl::<false, _>(o, dir, max_t, f.into(), on_hit)
+        self.cast_ray_impl::<false, _>(o, dir, max_t, f.into(), |h, sh| {
+            on_hit(&h.finish(sh, o, dir))
+        })
     }
     fn cast_ray_impl<const CLOSEST: bool, F>(
         &self,
@@ -100,7 +128,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         mut on_hit: F,
     ) -> Res
     where
-        F: FnMut(&WorldRayHit3d<P>) -> CastControl3d,
+        F: FnMut(RaySample, &ShapeSlot3d) -> CastControl3d,
     {
         finite(o.is_finite() && dir.is_finite() && max_t.is_finite())?;
         check(dir != Vec3::ZERO && max_t >= 0.0 && max_t <= f32::MAX as f64)?;
@@ -130,19 +158,15 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             if *stop || t > *limit {
                 return;
             }
-            let hit = WorldRayHit3d {
+            let hit = RaySample {
                 t,
-                point: P::from_dvec3(end(o, dir, t)),
                 started_inside,
                 back_face,
                 normal,
                 shape_id: sh.id,
-                body_id: sh.owner,
                 subshape_id,
-                material: subshape_material(sh.data(), subshape_id),
-                user_data: sh.data().user_data,
             };
-            match on_hit(&hit) {
+            match on_hit(hit, sh) {
                 CastControl3d::Continue => {}
                 CastControl3d::Clip(next) => {
                     if next.is_finite() && next < *limit {
@@ -204,7 +228,11 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             let local = -instance_offset(b, d, o);
             let tf = Transform3 {
                 p: Vec3::ZERO,
-                q: b.rotation * d.local_transform.q,
+                q: if d.local_transform.q == Quat::IDENTITY {
+                    b.rotation
+                } else {
+                    b.rotation * d.local_transform.q
+                },
             };
             if d.shape.is_concave() {
                 if CLOSEST && let Shape3d::TriMesh(mesh) = d.shape.baked() {
@@ -372,38 +400,61 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 }
             }
         }
-        {
-            for tree in self.trees(f) {
-                if stopped {
-                    return Ok(());
+        let origin = ray_bounds(o);
+        let axial = CLOSEST && (dir.x != 0.) as u8 + (dir.y != 0.) as u8 + (dir.z != 0.) as u8 == 1;
+        let all = !self.dirty && f.unrestricted();
+        for tree in self.trees(f) {
+            if stopped {
+                return Ok(());
+            }
+            let mut test = |i, limit: &mut f64, stop: &mut bool| {
+                let Some(sh) = self.committed_shape(i) else {
+                    return;
+                };
+                let Some(&slot) = self.s.slots.get(sh.owner.index as usize) else {
+                    return;
+                };
+                if if all {
+                    slot.set_index != SET_DISABLED
+                } else {
+                    f.accepts(sh, slot)
+                } {
+                    refine(&mut on_hit, sh, self.s.sim(slot), true, limit, stop);
                 }
-                visit_bvh4_ray_f64(
+            };
+            if axial {
+                // A point for exactly representable origins, otherwise the
+                // outward f32 enclosure. Every leaf still refines in f64.
+                tree.visit_aabb_sweep_closest(
+                    origin,
+                    dir,
+                    narrow_up_f32(limit_f64),
+                    f.collision,
+                    mode,
+                    |i| {
+                        let old = limit_f64;
+                        test(i, &mut limit_f64, &mut stopped);
+                        (limit_f64 < old).then(|| narrow_up_f32(limit_f64))
+                    },
+                );
+            } else {
+                visit_prepared_ray(
                     tree,
-                    o,
+                    origin,
                     dir,
                     f.collision,
                     mode,
                     &mut limit_f64,
                     &mut stopped,
-                    |leaf, _entry_t, limit, stop| {
-                        let Some(sh) = self.committed_shape(leaf.leaf_id) else {
-                            return;
-                        };
-                        let Some(&slot) = self.s.slots.get(sh.owner.index as usize) else {
-                            return;
-                        };
-                        if f.accepts(sh, slot) {
-                            refine(&mut on_hit, sh, self.s.sim(slot), true, limit, stop);
-                        }
-                    },
+                    |leaf, _, limit, stop| test(leaf.leaf_id, limit, stop),
                 );
             }
         }
 
         if !stopped && f.body_types & 1 != 0 && !self.s.chunks.entries.is_empty() {
-            visit_bvh4_ray_f64(
+            visit_prepared_ray(
                 &self.s.chunks.tree,
-                o,
+                origin,
                 dir,
                 f.collision,
                 mode,
@@ -545,12 +596,28 @@ pub(in crate::world) fn visit_bvh4_ray_f64<F>(
     mode: SimdMode,
     limit_f64: &mut f64,
     stopped: &mut bool,
-    mut visit_leaf: F,
+    visit_leaf: F,
 ) where
     F: FnMut(&Bvh4Leaf3d, f64, &mut f64, &mut bool),
 {
-    if *stopped {
-        return;
+    if !*stopped && tree.node_count() != 0 {
+        visit_prepared_ray(
+            tree,
+            ray_bounds(origin),
+            dir,
+            filter,
+            mode,
+            limit_f64,
+            stopped,
+            visit_leaf,
+        );
+    }
+}
+
+fn ray_bounds(origin: DVec3) -> Aabb3 {
+    let exact = origin.sub_to_f32(DVec3::ZERO);
+    if exact.to_dvec3() == origin {
+        return Aabb3::new(exact, exact);
     }
     let lo = Vec3::new(
         narrow_down_f32(origin.x),
@@ -562,6 +629,21 @@ pub(in crate::world) fn visit_bvh4_ray_f64<F>(
         narrow_up_f32(origin.y),
         narrow_up_f32(origin.z),
     );
+    Aabb3::new(lo, hi)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_prepared_ray(
+    tree: &Bvh4Tree3d,
+    bounds: Aabb3,
+    dir: Vec3,
+    filter: CollisionFilter,
+    mode: SimdMode,
+    limit_f64: &mut f64,
+    stopped: &mut bool,
+    mut visit_leaf: impl FnMut(&Bvh4Leaf3d, f64, &mut f64, &mut bool),
+) {
+    let (lo, hi) = (bounds.min, bounds.max);
     let max_t = narrow_up_f32(*limit_f64);
     let mut refine = |leaf: &Bvh4Leaf3d, entry: f32, current: f32| {
         if !*stopped {

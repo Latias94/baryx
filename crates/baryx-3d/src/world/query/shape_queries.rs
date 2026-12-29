@@ -333,12 +333,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         finite(
             q0.min.is_finite() && q0.max.is_finite() && q1.min.is_finite() && q1.max.is_finite(),
         )?;
-        let fast_all = f.exclude_body.is_none()
-            && f.excluded_bodies.is_empty()
-            && f.exclude_shape.is_none()
-            && matches!(f.sensor_mode, SensorMode::Include)
-            && f.body_types == QueryFilter3d::ALL.body_types
-            && f.collision == CollisionFilter::ALL;
+        let fast_all = f.unrestricted();
         let simd_mode = self.s.config.simd_mode;
         let mut acc = ClosestLinearAcc {
             best: None,
@@ -945,21 +940,36 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         let f = f.into().validated()?;
 
         out.clear();
-        self.visit(
-            t.p.conservative_world_aabb(a.compute_aabb(ta)),
-            f,
-            true,
-            |sh, b| {
-                let desc = sh.data();
-                let plane = planes::relative(b, desc, t.p.to_dvec3());
-                let (shape, tb) = relative_shape(b, t.p, desc, plane.as_ref());
-                if primitive_overlap(a, ta, shape, tb).unwrap_or_else(|| {
-                    geom::overlap_shape_3d(a, ta, shape, tb, self.s.config.simd_mode)
-                }) {
-                    out.push(map(b.id, sh.id))
-                }
-            },
-        );
+        let bounds = match a.baked() {
+            Shape3d::Box(b) if ta.q == Quat::IDENTITY => {
+                Aabb3::new(-b.half_extents, b.half_extents)
+            }
+            _ => a.compute_aabb(ta),
+        };
+        let origin = t.p.to_dvec3();
+        self.visit(t.p.conservative_world_aabb(bounds), f, true, |sh, b| {
+            let desc = sh.data();
+            let plane;
+            let (shape, tb) = if desc.local_transform == Transform3::IDENTITY
+                && matches!(desc.shape.baked(), Shape3d::Box(_) | Shape3d::Sphere(_))
+            {
+                (
+                    &desc.shape,
+                    Transform3 {
+                        p: b.position.to_dvec3().sub_to_f32(origin),
+                        q: b.rotation,
+                    },
+                )
+            } else {
+                plane = planes::relative(b, desc, origin);
+                relative_shape(b, t.p, desc, plane.as_ref())
+            };
+            if primitive_overlap(a, ta, shape, tb).unwrap_or_else(|| {
+                geom::overlap_shape_3d(a, ta, shape, tb, self.s.config.simd_mode)
+            }) {
+                out.push(map(b.id, sh.id))
+            }
+        });
 
         Ok(())
     }

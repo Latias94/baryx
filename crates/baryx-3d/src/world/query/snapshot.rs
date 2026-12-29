@@ -89,7 +89,9 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         self.layers
             .into_iter()
             .zip([6, 4, 1])
-            .filter_map(move |(tree, mask)| (f.body_types & mask != 0).then_some(tree))
+            .filter_map(move |(tree, mask)| {
+                (f.body_types & mask != 0 && tree.node_count() != 0).then_some(tree)
+            })
     }
     pub(super) fn planes(&self, f: QueryFilter3d<'_>) -> &[ShapeId] {
         if f.body_types & 1 == 0 {

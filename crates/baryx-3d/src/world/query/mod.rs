@@ -84,6 +84,14 @@ impl<'a> QueryFilter3d<'a> {
         check(self.body_types & !Self::ALL.body_types == 0)?;
         Ok(self)
     }
+    fn unrestricted(self) -> bool {
+        self.exclude_body.is_none()
+            && self.excluded_bodies.is_empty()
+            && self.exclude_shape.is_none()
+            && self.sensor_mode == SensorMode::Include
+            && self.body_types == Self::ALL.body_types
+            && self.collision == CollisionFilter::ALL
+    }
     fn accepts(self, sh: &ShapeSlot3d, s: BodySlot) -> bool {
         s.set_index != SET_DISABLED
             && self.exclude_body != Some(sh.owner)
@@ -197,8 +205,13 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         mut cb: impl FnMut(&ShapeSlot3d, &BodySim3d<P>),
     ) {
         let mode = self.s.config.simd_mode;
-        let mut refine = |sh: &ShapeSlot3d, s| {
-            if f.accepts(sh, s) {
+        let published_all = !self.dirty && f.unrestricted();
+        let mut refine = |sh: &ShapeSlot3d, s: BodySlot, published: bool| {
+            if if published && published_all {
+                s.set_index != SET_DISABLED
+            } else {
+                f.accepts(sh, s)
+            } {
                 cb(sh, self.s.sim(s));
             }
         };
@@ -209,7 +222,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     && self.s.bounds(sh).intersects(a)
                     && let Ok(slot) = self.s.slot(sh.owner)
                 {
-                    refine(sh, slot);
+                    refine(sh, slot, false);
                 }
             }
         }
@@ -221,7 +234,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     };
                     // Committed rigid proxies belong to live shape and body slots.
                     if let Some(&slot) = self.s.slots.get(sh.owner.index as usize) {
-                        refine(sh, slot);
+                        refine(sh, slot, true);
                     }
                 });
             }
@@ -229,14 +242,14 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         for &id in self.planes(f) {
             let sh = self.s.by_index(id.index);
             if let Ok(slot) = self.s.slot(sh.owner) {
-                refine(sh, slot)
+                refine(sh, slot, false)
             }
         }
         if chunks && f.body_types & 1 != 0 {
             self.s.chunks.visit(a, f.collision, mode, |i| {
                 let sh = self.s.by_index(i);
                 if let Ok(slot) = self.s.slot(sh.owner) {
-                    refine(sh, slot);
+                    refine(sh, slot, false);
                 }
             });
         }
