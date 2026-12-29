@@ -64,8 +64,8 @@ pub(crate) fn atan_tail(t2: f64) -> f64 {
 // preserve zero edge functions for rays aimed directly at a vertex.
 pub(crate) struct TriangleRay {
     origin: DVec3,
-    dir: DVec3,
-    axis: usize,
+    direction: [f64; 3],
+    axes: [usize; 3],
     limit: f64,
 }
 impl TriangleRay {
@@ -82,23 +82,23 @@ impl TriangleRay {
     }
     #[inline(always)]
     pub(crate) fn with_axis(origin: DVec3, dir: DVec3, axis: usize, limit: f64) -> Self {
+        let d = [dir.x, dir.y, dir.z];
+        let axes = [(axis + 1) % 3, (axis + 2) % 3, axis];
         Self {
             origin,
-            dir,
-            axis,
+            direction: axes.map(|i| d[i]),
+            axes,
             limit,
         }
     }
     #[inline(always)]
     pub(crate) fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
-        let k = self.axis;
-        let i = (k + 1) % 3;
-        let j = (k + 2) % 3;
-        let d = [self.dir.x, self.dir.y, self.dir.z];
+        let [i, j, k] = self.axes;
+        let [di, dj, dk] = self.direction;
         let [a, b, c] = vertices.map(|v| {
             let v = wide(v) - self.origin;
             let p = [v.x, v.y, v.z];
-            [p[i] * d[k] - p[k] * d[i], p[j] * d[k] - p[k] * d[j], p[k]]
+            [p[i] * dk - p[k] * di, p[j] * dk - p[k] * dj, p[k]]
         });
         let edge = |a: [f64; 3], b: [f64; 3]| a[0] * b[1] - a[1] * b[0];
         let (u, v, w) = (edge(b, c), edge(c, a), edge(a, b));
@@ -112,11 +112,11 @@ impl TriangleRay {
         // Cancel the opposite area at a vertex so all incident triangles
         // produce exactly the same time for the packed-ID tie break.
         let t = match (u == 0., v == 0., w == 0.) {
-            _ if a[2] == b[2] && b[2] == c[2] => a[2] / d[k],
-            (_, true, true) => a[2] / d[k],
-            (true, _, true) => b[2] / d[k],
-            (true, true, _) => c[2] / d[k],
-            _ => (u * a[2] + v * b[2] + w * c[2]) / (det * d[k]),
+            _ if a[2] == b[2] && b[2] == c[2] => a[2] / dk,
+            (_, true, true) => a[2] / dk,
+            (true, _, true) => b[2] / dk,
+            (true, true, _) => c[2] / dk,
+            _ => (u * a[2] + v * b[2] + w * c[2]) / (det * dk),
         };
         (t >= 0. && t <= self.limit).then_some(t)
     }

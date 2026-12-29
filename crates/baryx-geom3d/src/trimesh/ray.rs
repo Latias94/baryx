@@ -18,6 +18,10 @@ struct Cast<'a> {
     origin: DVec3,
     dir: DVec3,
     axis: usize,
+    ray: crate::precision::TriangleRay,
+    transverse: [usize; 2],
+    shear: [f32; 3],
+    exact_axial: bool,
     limit: f64,
     pad: [f32; 3],
     reciprocal: [f32; 3],
@@ -110,6 +114,7 @@ impl TriMesh3d {
         let pad = core::array::from_fn(|k| {
             (extent[k] + o[k].abs() as f32) * (16. * f32::EPSILON) + 1e-20
         });
+        let transverse = [(axis + 1) % 3, (axis + 2) % 3];
         let (t, i) = dispatch_simd4(
             mode,
             Cast {
@@ -117,6 +122,12 @@ impl TriMesh3d {
                 origin,
                 dir,
                 axis,
+                ray: crate::precision::TriangleRay::with_axis(origin, dir, axis, limit),
+                transverse,
+                shear: d.map(|v| (v / d[axis]) as f32),
+                exact_axial: transverse
+                    .iter()
+                    .all(|&k| d[k] == 0. && o[k] as f32 as f64 == o[k]),
                 limit,
                 pad,
                 reciprocal: d.map(|v| if v == 0. { 0. } else { (1. / v) as f32 }),
@@ -130,12 +141,6 @@ impl TriMesh3d {
     }
 }
 impl Cast<'_> {
-    #[inline(always)]
-    fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
-        crate::precision::TriangleRay::with_axis(self.origin, self.dir, self.axis, self.limit)
-            .triangle(vertices)
-    }
-
     #[cold]
     fn precise_children<S: Simd4>(&self, s: S, tree: &Accel, node: &Node) -> (u32, [f64; 4]) {
         let o = [self.origin.x, self.origin.y, self.origin.z];
@@ -171,8 +176,7 @@ impl Cast<'_> {
             return p.valid;
         }
         let k = self.axis;
-        let i = (k + 1) % 3;
-        let j = (k + 2) % 3;
+        let [i, j] = self.transverse;
         let d = [self.dir.x, self.dir.y, self.dir.z];
         let o = [self.origin.x, self.origin.y, self.origin.z];
         let [a, b, c] = p.v.each_ref().map(|v| {
@@ -181,10 +185,7 @@ impl Cast<'_> {
                 if d[r] == 0. {
                     relative(r)
                 } else {
-                    s.sub(
-                        relative(r),
-                        s.mul(relative(k), s.splat_f32((d[r] / d[k]) as f32)),
-                    )
+                    s.sub(relative(r), s.mul(relative(k), s.splat_f32(self.shear[r])))
                 }
             };
             [project(i), project(j)]
@@ -194,18 +195,16 @@ impl Cast<'_> {
         // Bound determinant roundoff with local coordinates for exactly
         // representable axial origins. General shears can cancel, so bound
         // their inputs before subtraction using the whole mesh extents.
-        let eps =
-            if d[i] == 0. && d[j] == 0. && o[i] as f32 as f64 == o[i] && o[j] as f32 as f64 == o[j]
-            {
-                let extent = |r: usize| s.max(s.abs(a[r]), s.max(s.abs(b[r]), s.abs(c[r])));
-                s.add(
-                    s.splat_f32(1e-20),
-                    s.mul(s.splat_f32(16. * f32::EPSILON), s.mul(extent(0), extent(1))),
-                )
-            } else {
-                let scale = (self.pad[0] + self.pad[1] + self.pad[2]) / (16. * f32::EPSILON);
-                s.splat_f32(scale * scale * (64. * f32::EPSILON) + 1e-20)
-            };
+        let eps = if self.exact_axial {
+            let extent = |r: usize| s.max(s.abs(a[r]), s.max(s.abs(b[r]), s.abs(c[r])));
+            s.add(
+                s.splat_f32(1e-20),
+                s.mul(s.splat_f32(16. * f32::EPSILON), s.mul(extent(0), extent(1))),
+            )
+        } else {
+            let scale = (self.pad[0] + self.pad[1] + self.pad[2]) / (16. * f32::EPSILON);
+            s.splat_f32(scale * scale * (64. * f32::EPSILON) + 1e-20)
+        };
         let mixed = s.mask_and(
             s.cmp_gt(s.max(x, s.max(y, z)), eps),
             s.cmp_lt(s.min(x, s.min(y, z)), s.neg(eps)),
@@ -225,7 +224,8 @@ impl Cast<'_> {
                 continue;
             }
             let i = p.ids[l];
-            if let Some(t) = self.triangle(p.vertices(l))
+            if let Some(t) = self.ray.triangle(p.vertices(l))
+                && t <= self.limit
                 && best.is_none_or(|(_, old)| {
                     t < self.limit
                         || self.mesh.originals[i as usize] < self.mesh.originals[old as usize]
@@ -276,6 +276,67 @@ impl Cast<'_> {
         best
     }
 }
+// Invert the actual monotone two-rounding decoder, including plateaus.
+// For a nonempty interval [lo, hi], decode(lo) <= x <= decode(hi) iff
+// lo <= last_le and hi >= first_ge. Division only proposes a bracket:
+// strict comparisons prove both inequalities. On equality or cancellation
+// find the two outward ends by bounded binary search (at most 16 steps).
+#[derive(Clone, Copy)]
+struct Threshold {
+    last_le: u16,
+    first_ge: u16,
+}
+impl Threshold {
+    #[inline]
+    fn new(base: f32, step: f32, x: f32) -> Option<Self> {
+        let decode = |q: u16| base + step * f32::from(q);
+        if x < base || x > decode(u16::MAX) {
+            return None;
+        }
+        if step == 0. {
+            return Some(Self {
+                last_le: u16::MAX,
+                first_ge: 0,
+            });
+        }
+        let q = ((x - base) / step) as u16;
+        if q < u16::MAX && decode(q) < x && x < decode(q + 1) {
+            return Some(Self {
+                last_le: q,
+                first_ge: q + 1,
+            });
+        }
+        let mut first = 0u16;
+        let mut last = 0u16;
+        for bit in (0..16).rev() {
+            let inc = 1 << bit;
+            if decode((first | inc) - 1) < x {
+                first |= inc;
+            }
+            if decode(last | inc) <= x {
+                last |= inc;
+            }
+        }
+        Some(Self {
+            last_le: last,
+            first_ge: first,
+        })
+    }
+    #[inline(always)]
+    fn mask<S: Simd4>(self, s: S, n: &Node, k: usize) -> S::Mask {
+        // Every u16 is exactly representable in f32, including both endpoints.
+        s.mask_and(
+            s.cmp_le(
+                s.load_f32s(&n.lo[k].map(f32::from)),
+                s.splat_f32(f32::from(self.last_le)),
+            ),
+            s.cmp_ge(
+                s.load_f32s(&n.hi[k].map(f32::from)),
+                s.splat_f32(f32::from(self.first_ge)),
+            ),
+        )
+    }
+}
 impl Simd4Dispatch for Cast<'_> {
     type Output = Option<(f64, u32)>;
     fn call<S: Simd4>(mut self, s: S) -> Self::Output {
@@ -314,33 +375,26 @@ impl Simd4Dispatch for Cast<'_> {
             s.splat_f32(self.pad[2]),
         ];
         let zero_v = s.splat_f32(0.);
-        let axial = d[(self.axis + 1) % 3] == 0. && d[(self.axis + 2) % 3] == 0.;
+        let [a1, a2] = self.transverse;
+        let axial = d[a1] == 0. && d[a2] == 0.;
         let axis = self.axis;
         let axis_neg = d[axis] < 0.;
-        let a1 = (axis + 1) % 3;
-        let a2 = (axis + 2) % 3;
-
-        // Compact 8-byte (f32, u32) entries with 64 inline slots (512 B vs 1,552 B);
-        // depth > 21 spills lazily into a fallback Vec.
-        const FAST_STACK: usize = 64;
-        let mut stack = [(0.0_f32, 0u32); FAST_STACK];
-        let mut spill = alloc::vec::Vec::new();
-        stack[0] = (0.0_f32, (tree.nodes.len() - 1) as u32);
-        let mut len = 1usize;
+        let thresholds = if axial && let Some((base, step)) = tree.fast_quant_params() {
+            let o = [self.origin.x, self.origin.y, self.origin.z];
+            let threshold = |k: usize| Threshold::new(base[k], step[k], o[k] as f32);
+            Some([threshold(a1)?, threshold(a2)?])
+        } else {
+            None
+        };
+        // Three deferred siblings per level fit even at maximum build depth.
+        let mut stack = [(0.0_f32, 0u32); STACK];
+        let mut len = 0usize;
+        let mut id = (tree.nodes.len() - 1) as u32;
         let mut best = None;
         let mut limit_f32 = narrow_up_f32(self.limit);
         let mut limit_v = s.splat_f32(limit_f32);
 
-        while len != 0 {
-            len -= 1;
-            let (entry, id) = if len < FAST_STACK {
-                stack[len]
-            } else {
-                spill.pop().unwrap()
-            };
-            if f64::from(entry) > self.limit {
-                continue;
-            }
+        loop {
             if id & LEAF != 0 {
                 let p = &tree.packets[(id & !LEAF) as usize];
                 let old_limit = self.limit;
@@ -367,11 +421,15 @@ impl Simd4Dispatch for Cast<'_> {
                     }
                 };
                 let (mut mask, times) = if axial {
-                    let (lo1, hi1) = decode_slab(a1);
-                    let in1 = s.mask_and(s.cmp_le(lo1, o_v[a1]), s.cmp_ge(hi1, o_v[a1]));
-                    let (lo2, hi2) = decode_slab(a2);
-                    let in2 = s.mask_and(s.cmp_le(lo2, o_v[a2]), s.cmp_ge(hi2, o_v[a2]));
-                    let inside = s.mask_and(in1, in2);
+                    let inside = if let Some([u, v]) = thresholds {
+                        s.mask_and(u.mask(s, node, a1), v.mask(s, node, a2))
+                    } else {
+                        let inside = |k: usize| {
+                            let (lo, hi) = decode_slab(k);
+                            s.mask_and(s.cmp_le(lo, o_v[k]), s.cmp_ge(hi, o_v[k]))
+                        };
+                        s.mask_and(inside(a1), inside(a2))
+                    };
                     let (lo, hi) = decode_slab(axis);
                     let a = s.mul(s.sub(s.sub(lo, o_v[axis]), pad_v[axis]), inv_v[axis]);
                     let b = s.mul(s.add(s.sub(hi, o_v[axis]), pad_v[axis]), inv_v[axis]);
@@ -400,53 +458,56 @@ impl Simd4Dispatch for Cast<'_> {
                     s.store_f32s(near, &mut times);
                     (mask & s.bitmask(s.cmp_le(near, far)), times)
                 };
-                // Insertion sort at most four siblings, nearest at the top.
-                let base = len;
-                while mask != 0 {
+                // Some unused quantized slots can intersect a zero coordinate.
+                // Never descend through the EMPTY sentinel.
+                if mask != 0 {
                     let l = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let child = node.child[l];
-                    if child == EMPTY {
+                    let rest = mask & (mask - 1);
+                    if rest == 0 && node.child[l] != EMPTY {
+                        id = node.child[l];
                         continue;
                     }
-                    let entry = (times[l], child);
-                    if len < FAST_STACK {
+                    if rest.is_power_of_two() {
+                        let r = rest.trailing_zeros() as usize;
+                        let (near, far) = if times[l] < times[r] { (l, r) } else { (r, l) };
+                        if node.child[near] != EMPTY {
+                            if node.child[far] != EMPTY {
+                                stack[len] = (times[far], node.child[far]);
+                                len += 1;
+                            }
+                            id = node.child[near];
+                            continue;
+                        }
+                    }
+                    let base = len;
+                    while mask != 0 {
+                        let l = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let child = node.child[l];
+                        if child == EMPTY {
+                            continue;
+                        }
                         let mut pos = len;
-                        while pos > base && stack[pos - 1].0 <= entry.0 {
+                        while pos > base && stack[pos - 1].0 <= times[l] {
                             stack[pos] = stack[pos - 1];
                             pos -= 1;
                         }
-                        stack[pos] = entry;
-                    } else {
-                        spill.push(entry);
-                        let mut pos = len;
-                        while pos > base {
-                            let prev = if pos - 1 < FAST_STACK {
-                                stack[pos - 1]
-                            } else {
-                                spill[pos - 1 - FAST_STACK]
-                            };
-                            if prev.0 <= entry.0 {
-                                if pos < FAST_STACK {
-                                    stack[pos] = prev;
-                                } else {
-                                    spill[pos - FAST_STACK] = prev;
-                                }
-                                pos -= 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if pos < FAST_STACK {
-                            stack[pos] = entry;
-                        } else {
-                            spill[pos - FAST_STACK] = entry;
-                        }
+                        stack[pos] = (times[l], child);
+                        len += 1;
                     }
-                    len += 1;
+                }
+            }
+            loop {
+                if len == 0 {
+                    return best;
+                }
+                len -= 1;
+                let (entry, child) = stack[len];
+                if f64::from(entry) <= self.limit {
+                    id = child;
+                    break;
                 }
             }
         }
-        best
     }
 }
