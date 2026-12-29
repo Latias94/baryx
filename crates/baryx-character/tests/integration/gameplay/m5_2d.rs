@@ -787,7 +787,7 @@ fn cpr_p1_11_excluded_platform_does_not_weld_adjacent_edge_2d() {
 
     let mut s = CharacterSettings2d::new(Shape2d::Circle(Circle2d::try_new(0.20).unwrap()));
     s.enable_inner_body = Some(proxy);
-    s.filter.excluded_bodies[0] = Some(platform_a);
+    s.excluded_bodies.push(platform_a);
     let mut player = CharacterVirtual2d::new(s, Vec2::new(-0.10, 0.15)).unwrap();
     let big = player
         .register_shape(Shape2d::Circle(Circle2d::try_new(0.30).unwrap()))

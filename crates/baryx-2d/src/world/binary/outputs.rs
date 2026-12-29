@@ -87,7 +87,6 @@ pub(super) fn encode(
             write_dvec2(&mut w, m.transform.p)?;
         }
         // Sparse low parts in body, target, active and sleeping contact order.
-        // Worlds that never changed frame retain their original v1 payload.
         let bodies = (0..h.bodies.len()).map(|i| {
             let row = h.bodies.history(i);
             row.errors()
@@ -99,17 +98,17 @@ pub(super) fn encode(
             .chain(&h.sleeping_contacts)
             .filter(|c| !c.retired)
             .map(|c| c.point_error);
-        for (i, errors) in bodies
+        let records = bodies
             .chain(targets)
             .chain(contacts)
             .chain(h.move_errors.iter().copied())
             .enumerate()
-        {
-            if errors != [DVec2::ZERO; 2] {
-                write_len(&mut w, i)?;
-                for e in errors {
-                    write_dvec2(&mut w, e)?;
-                }
+            .filter(|(_, errors)| *errors != [DVec2::ZERO; 2]);
+        write_len(&mut w, records.clone().count())?;
+        for (i, errors) in records {
+            write_len(&mut w, i)?;
+            for e in errors {
+                write_dvec2(&mut w, e)?;
             }
         }
     }
@@ -264,7 +263,7 @@ pub(super) fn decode(
             .move_errors
             .resize(hybrid.moves.len(), [DVec2::ZERO; 2]);
         let mut next = 0;
-        while r.remaining() != 0 {
+        for _ in 0..count(&mut r, limit, 40)? {
             let i = read_len(&mut r, limit)?;
             let errors = [read_dvec2(&mut r)?, read_dvec2(&mut r)?];
             if i < next || errors == [DVec2::ZERO; 2] {
@@ -333,12 +332,12 @@ fn hybrid_history_requires_one_position_per_slot() {
     let decoded = decode(&bytes, &mut w, true, &budget).unwrap();
     assert_eq!(decoded.previous, [p]);
     // No moves. Replace just the length-prefixed position array with a valid
-    // shorter or longer array, retaining the trailing zero move count.
-    let start = bytes.len() - 8 - 16 - 8;
+    // shorter or longer array, retaining the zero move and error counts.
+    let start = bytes.len() - 8 - 16 - 16;
     for count in [0u64, 2] {
         bytes.truncate(start);
         bytes.extend_from_slice(&count.to_le_bytes());
-        bytes.resize(bytes.len() + 16 * count as usize + 8, 0);
+        bytes.resize(bytes.len() + 16 * count as usize + 16, 0);
         assert!(matches!(
             decode(&bytes, &mut w, true, &budget),
             Err(PhysicsError::BinaryMalformed)

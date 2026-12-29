@@ -56,6 +56,8 @@ When verifying unsafe SIMD or parallel primitives, run
   `restore_snapshot()`, and `cast_ray()` allocation-free in steady state. Prototype new solver or
   joint math in `tools/solver-lab` against analytical oracles and `Joint Grid` before porting to
   wide SIMD.
+- **Durable-only extension persistence.** Persist only gameplay and warm-start state. Derive transient
+  solver caches in `prepare_step`. Never serialize mobility or response matrices or ephemeral shadow worlds.
 - **Zero-lock ownership (ADR-0021).** Host-owned gameplay controllers implement
   `RollbackParticipant<P>`. Keep solver rows in the world and `SpinLock`, `WorldExtension`, and
   `EEXT` out of production. Extensions resolve shape hits with O(1) `shape_owner`. Never scan

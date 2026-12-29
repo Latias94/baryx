@@ -44,6 +44,7 @@ pub(super) fn encode<P: WorldPos3>(s: &State<P>, payload: &mut Vec<u8>) -> Res {
     }
     let mut bytes = Vec::new();
     let w = &mut BinaryWriter::new(&mut bytes);
+    w.u8(u8::from(surface_count != 0))?;
     for n in counts {
         w.u64(n as u64)?;
     }
@@ -95,8 +96,9 @@ fn next_offset(r: &mut BinaryReader<'_>, previous: &mut usize) -> Res<usize> {
 
 pub(super) fn decode<P: WorldPos3>(bytes: &[u8], s: &mut State<P>) -> Res {
     let r = &mut BinaryReader::new(bytes);
+    let has_surfaces = flag(r)?;
     let counts = [r.u64()?, r.u64()?, r.u64()?];
-    check(counts != [0; 3] || r.remaining() > 0)?;
+    check(counts != [0; 3] || has_surfaces)?;
     let static_set = Arc::make_mut(&mut s.cold.static_set);
     let disabled_set = Arc::make_mut(&mut s.cold.disabled_set);
     // Take the directory to borrow awake and sleeping storage independently.
@@ -183,8 +185,8 @@ pub(super) fn decode<P: WorldPos3>(bytes: &[u8], s: &mut State<P>) -> Res {
             }
         }
         check(next.is_none())?;
-        if r.remaining() == 0 {
-            return Ok(());
+        if !has_surfaces {
+            return check(r.remaining() == 0);
         }
         let mut remaining = r.u64()?;
         check(remaining > 0)?;

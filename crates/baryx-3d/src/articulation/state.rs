@@ -692,6 +692,26 @@ impl ArticulationPredictScratch {
         model.links = old;
         result
     }
+    pub(crate) fn solve_ik(
+        &mut self,
+        tree: &ArticulationTree,
+        target: IkTarget3d,
+        mut settings: IkSettings3d,
+        out: &mut [Transform3],
+    ) -> Checked<IkResult3d> {
+        if out.len() < tree.link_count() {
+            return Err(INVALID);
+        }
+        self.evaluate(tree, |model, _| {
+            // Commit only to scratch to refresh FK on branches off the target chain.
+            settings.apply_to_tree = true;
+            let result = model.solve_ik_target(target, settings, None)?;
+            for (pose, state) in out.iter_mut().zip(&model.states) {
+                *pose = state.world;
+            }
+            Ok(result)
+        })
+    }
     pub(crate) fn predict(
         &mut self,
         tree: &ArticulationTree,

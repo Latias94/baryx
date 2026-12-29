@@ -52,7 +52,7 @@ Four subtle query behaviors routinely trip up host adapters if left unhandled:
 | --- | --- | --- |
 | **Ray starting inside a solid** | `cast_ray` / `cast_ray_f64` returns `started_inside == true`, `t == 0.0`, `point == origin`, and fallback normal `-dir`. | For foot-IK or slope probes that may start slightly embedded on a stair edge, check `hit.started_inside` and call `view.project_point(origin, radius, filter)?` to recover the true outward surface point and normal. |
 | **Shape sweep fraction & status** | `cast_shape` takes displacement `d = unit_dir * max_dist` and returns `precise_fraction` in `[0, 1]` with one of 5 `ShapeCastStatus` variants. | Guard `max_dist == 0.0`. Treat `Hit`, `InitialOverlap`, and `ZeroMotion` as blocking hits; treat `Separating` as a miss; handle `IterationCap` conservatively. Prefer `hit.surface_normal` over `hit.contact_normal` for slope alignment so stair lips do not kick feet sideways, and check `hit.back_face` on thin double-sided geometry. |
-| **Excluding multi-body self rigs** | `QueryFilter3d` supports 1 `exclude_body` plus up to 4 inline `excluded_bodies` via `.exclude_bodies(&ids)?`. | For characters with an inner body plus a 12–20 bone ragdoll/hitbox rig, isolate hitboxes on a dedicated `CollisionFilter` layer bit for BVH pruning, or use `cast_ray_f64_with_collector` / `cast_shape_with_collector` to reject only the character's own `body_ids()` while still hitting other characters. Reuse `ShapeCastScratch3d` via `cast_shape_with_scratch` in dense scenes (> 16 accepted hits) for steady-state zero allocations. |
+| **Excluding multi-body self rigs** | `QueryFilter3d<'a>` supports 1 `exclude_body` plus an arbitrarily long borrowed `excluded_bodies: &'a [BodyId]` slice via infallible `.exclude_bodies(&ids)`. | Pass the character's own `body_ids()` slice directly to `.exclude_bodies(&ids)` without hitting a 4-body cap. For dense rigs, also isolate hitboxes on a dedicated `CollisionFilter` layer bit for BVH pruning, and reuse `ShapeCastScratch3d` via `cast_shape_with_scratch` in dense scenes (> 16 accepted hits) for steady-state zero allocations. |
 | **Rigid bodies vs `ArticulationTree`** | `cast_ray` and `cast_shape` query rigid bodies only; reduced-coordinate articulations live on a separate query channel. | Default queries automatically ignore `ArticulatedRagdoll3d` links. When rays or sweeps must hit articulated bridges, cranes, or ragdoll links too, use `cast_ray_articulation` / `cast_shape_articulation` or the unified `cast_ray_all_targets` / `cast_shape_all_targets` APIs (`QueryTarget3d`). |
 
 The following self-contained adapter combines a `256 m` power-of-two `render_origin`, `started_inside` projection fallback, `ShapeCastStatus` triage, and reusable sweep scratch storage:
@@ -88,7 +88,7 @@ impl RenderOriginBridge {
         max_dist: f32,
         exclude: &[BodyId],
     ) -> Result<Option<(Vec3, Vec3)>, PhysicsError> {
-        let filter = QueryFilter3d::ALL.exclude_bodies(exclude)?;
+        let filter = QueryFilter3d::ALL.exclude_bodies(exclude);
         let world_origin = self.origin + local_origin.to_dvec3();
         let Some(hit) = view.cast_ray_f64(world_origin, -Vec3::Y, max_dist as f64, filter)? else {
             return Ok(None);
@@ -113,7 +113,7 @@ impl RenderOriginBridge {
     ) -> Result<Option<(f32, Vec3)>, PhysicsError> {
         let shape = Shape3d::Sphere(Sphere3d::try_new(radius)?);
         let world_origin = self.origin + local_origin.to_dvec3();
-        let filter = QueryFilter3d::ALL.exclude_bodies(exclude)?;
+        let filter = QueryFilter3d::ALL.exclude_bodies(exclude);
         let hit = view.cast_shape_with_scratch(
             &shape,
             BodyPose3d::new(world_origin, Quat::IDENTITY),

@@ -452,7 +452,7 @@ fn occluder_exclusions_and_mounted_chunk_damage() {
         blast.filter = QueryFilter3d::ALL;
         match i {
             0 => blast.filter.exclude_body = Some(wall),
-            1 => blast.filter.excluded_bodies[3] = Some(wall),
+            1 => blast.filter.excluded_bodies = ::core::slice::from_ref(&wall),
             _ => blast.filter.exclude_shape = Some(shape),
         }
         assert_eq!(w.explode(blast).unwrap(), 1);

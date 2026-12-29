@@ -604,7 +604,6 @@ fn cast_segment<P: WorldPos3>(
         QueryFilter3d {
             collision: filter,
             exclude_body: start.exclude(),
-            excluded_bodies: [end.exclude(), None, None, None],
             sensor_mode: SensorMode::Exclude,
             ..QueryFilter3d::ALL
         },

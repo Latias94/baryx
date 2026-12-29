@@ -1,4 +1,4 @@
-//! Optional v1 tail. Worlds without these records retain their original frame.
+//! Joint options, compound bindings and break events in JCP2 v1.
 use super::*;
 use PhysicsError::{BinaryMalformed, InvalidHandle};
 use baryx_core::events::JointBrokenEvent;
@@ -46,7 +46,7 @@ pub(super) fn encode(
         w.finite_f32(e.force)?;
         w.finite_f32(e.torque)?;
     }
-    // Optional, strictly slot-ordered suffix. Unconfigured worlds keep their bytes.
+    w.u8(u8::from(extra != 0))?;
     if extra != 0 {
         write_len(&mut w, extra)?;
         for (i, j) in options {
@@ -140,9 +140,6 @@ pub(super) fn decode(
         });
     }
     let events = count(&mut r, world.joints.len(), 32)?;
-    if n == 0 && bindings == 0 && events == 0 && r.remaining() == 0 {
-        return Err(BinaryMalformed);
-    }
     for _ in 0..events {
         let bits = r.u64()?;
         let joint_id = JointId::from_raw((bits >> 32) as u32, bits as u32);
@@ -176,7 +173,11 @@ pub(super) fn decode(
             torque,
         });
     }
-    if r.remaining() != 0 {
+    let has_options = read_bool(&mut r)?;
+    if n == 0 && bindings == 0 && events == 0 && !has_options {
+        return Err(BinaryMalformed);
+    }
+    if has_options {
         let extra = count(&mut r, world.joint_ids.live_count(), 9)?;
         if extra == 0 {
             return Err(BinaryMalformed);

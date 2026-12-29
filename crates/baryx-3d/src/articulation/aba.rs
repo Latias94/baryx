@@ -624,8 +624,43 @@ impl ArticulationTree {
         include_velocity: bool,
         out_tau: &mut [f32],
     ) -> Checked<()> {
+        Self::rnea_into(
+            &self.links,
+            &self.states,
+            gravity,
+            qdd,
+            include_velocity,
+            out_tau,
+            (&mut self.rnea_a, &mut self.rnea_f),
+        )
+    }
+
+    pub(crate) fn read_bias(&self, gravity: Vec3, velocity: bool, out: &mut [f32]) -> Checked<()> {
+        with_bias_scratch(self.link_count(), |work| {
+            let (a, f) = work.split_at_mut(self.link_count());
+            Self::rnea_into(
+                &self.links,
+                &self.states,
+                gravity,
+                None,
+                velocity,
+                out,
+                (a, f),
+            )
+        })
+    }
+
+    fn rnea_into(
+        links: &[Link],
+        states: &[State],
+        gravity: Vec3,
+        qdd: Option<&[f32]>,
+        include_velocity: bool,
+        out_tau: &mut [f32],
+        (accelerations, forces): (&mut [Six], &mut [Six]),
+    ) -> Checked<()> {
         let gravity = vector(gravity)?;
-        let total_dofs = self.dof_count();
+        let total_dofs = links.iter().map(|l| l.n).sum::<usize>();
         if out_tau.len() != total_dofs {
             return Err(INVALID);
         }
@@ -638,17 +673,17 @@ impl ArticulationTree {
             }
         }
         let mut dof_offset = 0usize;
-        for (i, (&link, &s)) in self.links.iter().zip(&self.states).enumerate() {
+        for (i, (&link, &s)) in links.iter().zip(states).enumerate() {
             let mut qdd_i = ZERO;
             if let Some(acc) = qdd {
                 for r in 0..link.n {
                     qdd_i[r] = acc[dof_offset + r] as f64;
                 }
             }
-            let mut a_i = if i == 0 {
+            let a_i = if i == 0 {
                 if link.n == 6 { qdd_i } else { ZERO }
             } else {
-                let mut a = s.x.mul(self.rnea_a[link.parent]);
+                let mut a = s.x.mul(accelerations[link.parent]);
                 add_scaled(&mut a, link.st.transpose_mul(qdd_i), 1.);
                 if include_velocity {
                     let v_i = s.v.wide();
@@ -660,7 +695,7 @@ impl ArticulationTree {
             if !a_i.iter().all(|x| x.is_finite()) {
                 return Err(PhysicsError::NonFinite);
             }
-            self.rnea_a[i] = a_i;
+            accelerations[i] = a_i;
 
             let mut f_i = link.inertia.mul(a_i);
             if include_velocity {
@@ -678,15 +713,13 @@ impl ArticulationTree {
             if !f_i.iter().all(|x| x.is_finite()) {
                 return Err(PhysicsError::NonFinite);
             }
-            self.rnea_f[i] = f_i;
-            a_i = ZERO;
-            let _ = a_i;
+            forces[i] = f_i;
             dof_offset += link.n;
         }
-        for i in (0..self.links.len()).rev() {
-            let link = &self.links[i];
+        for i in (0..links.len()).rev() {
+            let link = &links[i];
             dof_offset -= link.n;
-            let f_i = self.rnea_f[i];
+            let f_i = forces[i];
             for r in 0..link.n {
                 let mut tau = dot(link.st.0[r], f_i);
                 if i > 0
@@ -697,11 +730,7 @@ impl ArticulationTree {
                 out_tau[dof_offset + r] = finite(tau as f32)?;
             }
             if i > 0 {
-                add_scaled(
-                    &mut self.rnea_f[link.parent],
-                    self.states[i].x.transpose_mul(f_i),
-                    1.,
-                );
+                add_scaled(&mut forces[link.parent], states[i].x.transpose_mul(f_i), 1.);
             }
         }
         Ok(())
@@ -752,4 +781,27 @@ impl ArticulationTree {
         }
         total
     }
+}
+
+// Most rigs fit on the stack. Larger models reuse a per-thread buffer so
+// simultaneous read-only queries never contend for live ABA scratch.
+fn with_bias_scratch(n: usize, solve: impl FnOnce(&mut [Six]) -> Checked<()>) -> Checked<()> {
+    const INLINE: usize = 128;
+    if n <= INLINE {
+        return solve(&mut [ZERO; INLINE * 2]);
+    }
+    let run = |work: &mut Vec<Six>| {
+        work.try_reserve((2 * n).saturating_sub(work.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        work.resize(2 * n, ZERO);
+        solve(work)
+    };
+    #[cfg(feature = "std")]
+    {
+        extern crate std;
+        std::thread_local! { static WORK: core::cell::RefCell<Vec<Six>> = const {core::cell::RefCell::new(Vec::new())}; }
+        WORK.with_borrow_mut(run)
+    }
+    #[cfg(not(feature = "std"))]
+    run(&mut Vec::new())
 }

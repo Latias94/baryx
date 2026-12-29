@@ -44,10 +44,10 @@ pub struct WorldRayHit2dF64 {
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Queries all shapes whose exact AABB overlaps `aabb` and matches `filter` (**0 allocations**
     /// once caller's `out` buffer has capacity).
-    pub(super) fn local_query_aabb(
+    pub(super) fn local_query_aabb<'a>(
         &self,
         aabb: Aabb2,
-        filter: impl Into<QueryFilter2d>,
+        filter: impl Into<QueryFilter2d<'a>>,
         out: &mut Vec<ShapeId>,
     ) {
         out.clear();
@@ -100,10 +100,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     /// Returns all shapes containing `point` and matching `filter` (**0 allocations** once `out`
     /// has capacity).
-    pub(super) fn local_overlap_point(
+    pub(super) fn local_overlap_point<'a>(
         &self,
         point: Vec2,
-        filter: impl Into<QueryFilter2d>,
+        filter: impl Into<QueryFilter2d<'a>>,
         out: &mut Vec<ShapeId>,
     ) {
         out.clear();
@@ -123,15 +123,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 }
 impl World2d {
     /// Deterministic nearest 2D raycast across all three trees (**0 allocations**).
-    pub fn cast_ray(&self, ray: Ray2d, filter: impl Into<QueryFilter2d>) -> Option<WorldRayHit2d> {
+    pub fn cast_ray<'a>(
+        &self,
+        ray: Ray2d,
+        filter: impl Into<QueryFilter2d<'a>>,
+    ) -> Option<WorldRayHit2d> {
         self.cast_ray_impl::<true>(ray, filter.into(), |_, _| true)
     }
 
     /// Deterministic nearest 2D raycast with a read-only filter predicate.
-    pub fn cast_ray_with_predicate<P>(
+    pub fn cast_ray_with_predicate<'a, P>(
         &self,
         ray: Ray2d,
-        filter: impl Into<QueryFilter2d>,
+        filter: impl Into<QueryFilter2d<'a>>,
         predicate: P,
     ) -> Option<WorldRayHit2d>
     where
@@ -142,10 +146,10 @@ impl World2d {
 
     /// Queries all shapes whose exact AABB overlaps `aabb` and matches `filter` (**0 allocations**
     /// once caller's `out` buffer has capacity).
-    pub fn query_aabb(
+    pub fn query_aabb<'a>(
         &self,
         aabb: Aabb2,
-        filter: impl Into<QueryFilter2d>,
+        filter: impl Into<QueryFilter2d<'a>>,
         out: &mut Vec<ShapeId>,
     ) {
         self.local_query_aabb(aabb, filter, out)
@@ -153,10 +157,10 @@ impl World2d {
 
     /// Returns all shapes containing `point` and matching `filter` (**0 allocations** once `out`
     /// has capacity).
-    pub fn overlap_point(
+    pub fn overlap_point<'a>(
         &self,
         point: Vec2,
-        filter: impl Into<QueryFilter2d>,
+        filter: impl Into<QueryFilter2d<'a>>,
         out: &mut Vec<ShapeId>,
     ) {
         self.local_overlap_point(point, filter, out)
@@ -206,10 +210,10 @@ impl From<Aabb2> for WorldAabb2F64 {
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
     /// Query a local Aabb2 or absolute (min, max) double-precision corners.
-    pub fn query_aabb(
+    pub fn query_aabb<'a>(
         &self,
         bounds: impl Into<WorldAabb2F64>,
-        filter: impl Into<QueryFilter2d>,
+        filter: impl Into<QueryFilter2d<'a>>,
         out: &mut Vec<ShapeId>,
     ) {
         out.clear();
@@ -287,10 +291,10 @@ impl World2dF64 {
         out.sort_unstable_by_key(|id| id.index);
     }
     /// Collect fixtures containing a local Vec2 or an absolute DVec2.
-    pub fn overlap_point(
+    pub fn overlap_point<'a>(
         &self,
         point: impl Into<QueryPoint2dF64>,
-        filter: impl Into<QueryFilter2d>,
+        filter: impl Into<QueryFilter2d<'a>>,
         out: &mut Vec<ShapeId>,
     ) {
         let p = match point.into() {
@@ -310,24 +314,24 @@ impl World2dF64 {
 impl World2dF64 {
     /// Raycast relative to each authoritative fixture position using conservative `f64`-slab
     /// BVH traversal with dynamic `limit` tightening and `f64` maximum distance.
-    pub fn cast_ray_f64(
+    pub fn cast_ray_f64<'a>(
         &self,
         world_origin: DVec2,
         dir: Vec2,
         max_t: f64,
-        filter: impl Into<QueryFilter2d>,
+        filter: impl Into<QueryFilter2d<'a>>,
     ) -> Option<WorldRayHit2dF64> {
         self.cast_ray_f64_impl::<true>(world_origin, dir, max_t, filter.into(), |_, _| true)
     }
 
     /// Raycast relative to each authoritative fixture position with a read-only predicate
     /// and `f64` maximum distance.
-    pub fn cast_ray_f64_with_predicate<P>(
+    pub fn cast_ray_f64_with_predicate<'a, P>(
         &self,
         world_origin: DVec2,
         dir: Vec2,
         max_t: f64,
-        filter: impl Into<QueryFilter2d>,
+        filter: impl Into<QueryFilter2d<'a>>,
         predicate: P,
     ) -> Option<WorldRayHit2dF64>
     where
@@ -341,7 +345,7 @@ impl World2dF64 {
         world_origin: DVec2,
         dir: Vec2,
         max_t: f64,
-        filter: QueryFilter2d,
+        filter: QueryFilter2d<'_>,
         mut predicate: impl FnMut(ShapeId, BodyId) -> bool,
     ) -> Option<WorldRayHit2dF64> {
         if !world_origin.is_finite()
@@ -462,7 +466,7 @@ impl<P: WorldPos2> storage::World2d<P> {
     pub(super) fn cast_ray_impl<const CLOSEST: bool>(
         &self,
         ray: Ray2d,
-        filter: QueryFilter2d,
+        filter: QueryFilter2d<'_>,
         mut predicate: impl FnMut(ShapeId, BodyId) -> bool,
     ) -> Option<WorldRayHit2d> {
         if ray.dir == Vec2::ZERO {

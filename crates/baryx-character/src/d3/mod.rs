@@ -108,7 +108,8 @@ character_settings!(
 /// in `1e-8..=1e3` seconds and a live, enabled kinematic body when a proxy is configured.
 pub struct CharacterVirtual3d<P: WorldPos3 = Vec3> {
     static_cfg: StaticConfig,
-    filter: QueryFilter3d,
+    filter: QueryFilter3d<'static>,
+    excluded_bodies: Vec<BodyId>,
     back_face_mode: BackFaceMode,
     proxy: Option<BodyId>,
     proxy_shape: Option<ShapeId>,

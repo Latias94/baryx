@@ -245,7 +245,7 @@ impl<'a> SweepAcc<'a> {
 }
 
 fn resolve_shape_options(
-    f: QueryFilter3d,
+    f: QueryFilter3d<'_>,
     mut options: ShapeQueryOptions3d,
 ) -> Res<ShapeQueryOptions3d> {
     finite(options.extra_convex_radius.is_finite())?;
@@ -260,22 +260,22 @@ fn resolve_shape_options(
 }
 impl<P: WorldPos3> QueryContext3d<'_, P> {
     /// Linear convex sweep over the entire displacement.
-    pub fn cast_shape(
+    pub fn cast_shape<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         d: Vec3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_shape_with_options(a, t, d, f, ShapeQueryOptions3d::default())
     }
     /// Linear convex sweep honoring extra convex radius, active-edge movement direction, and back-face mode.
-    pub fn cast_shape_with_options(
+    pub fn cast_shape_with_options<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         d: Vec3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         options: ShapeQueryOptions3d,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         let t = t.into();
@@ -306,7 +306,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         a: &Shape3d,
         t: BodyPose3d<P>,
         d: Vec3,
-        f: QueryFilter3d,
+        f: QueryFilter3d<'_>,
         options: ShapeQueryOptions3d,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         let ta = start(a, t)?;
@@ -334,7 +334,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             q0.min.is_finite() && q0.max.is_finite() && q1.min.is_finite() && q1.max.is_finite(),
         )?;
         let fast_all = f.exclude_body.is_none()
-            && f.excluded_bodies == [None; 4]
+            && f.excluded_bodies.is_empty()
             && f.exclude_shape.is_none()
             && matches!(f.sensor_mode, SensorMode::Include)
             && f.body_types == QueryFilter3d::ALL.body_types
@@ -466,49 +466,49 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         }))
     }
     /// Reject individual hits, including triangles of the same mesh, before internal-edge removal.
-    pub fn cast_shape_with_collector(
+    pub fn cast_shape_with_collector<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         d: Vec3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_shape_with_scratch(a, t, d, f, &mut ShapeCastScratch3d::default(), accept)
     }
     /// Filter a linear sweep, reusing storage for accepted hits beyond the inline buffer.
     /// The predicate runs once per raw hit, before internal-edge removal.
-    pub fn cast_shape_with_scratch(
+    pub fn cast_shape_with_scratch<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         d: Vec3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         scratch: &mut ShapeCastScratch3d,
         accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_shape_nonlinear_with_scratch(a, t, d, Vec3::ZERO, f, scratch, accept)
     }
     /// Sweep with a world rotation vector in radians about the query origin.
-    pub fn cast_shape_nonlinear(
+    pub fn cast_shape_nonlinear<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         d: Vec3,
         angular: Vec3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_shape_nonlinear_with_collector(a, t, d, angular, f, |_| true)
     }
     /// Rotating sweep honoring extra convex radius, active-edge movement direction, and back-face mode.
     #[allow(clippy::too_many_arguments)]
-    pub fn cast_shape_nonlinear_with_options(
+    pub fn cast_shape_nonlinear_with_options<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         d: Vec3,
         angular: Vec3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         options: ShapeQueryOptions3d,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         let f = f.into();
@@ -525,13 +525,13 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         )
     }
     /// Reject individual primitives during a rotating sweep, before internal-edge removal.
-    pub fn cast_shape_nonlinear_with_collector(
+    pub fn cast_shape_nonlinear_with_collector<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         d: Vec3,
         angular: Vec3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_shape_nonlinear_with_scratch(
@@ -547,13 +547,13 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
     /// Filter a rotating sweep, reusing the same storage as a linear sweep.
     /// The predicate runs once per raw hit, before internal-edge removal.
     #[allow(clippy::too_many_arguments)]
-    pub fn cast_shape_nonlinear_with_scratch(
+    pub fn cast_shape_nonlinear_with_scratch<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         d: Vec3,
         angular: Vec3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         scratch: &mut ShapeCastScratch3d,
         accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
@@ -569,7 +569,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         t: BodyPose3d<P>,
         d: Vec3,
         angular: Vec3,
-        f: QueryFilter3d,
+        f: QueryFilter3d<'_>,
         options: ShapeQueryOptions3d,
         scratch: &mut ShapeCastScratch3d,
         mut accept: Option<impl FnMut(&WorldShapeCastHit3d<P>) -> bool>,
@@ -803,23 +803,23 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         })
     }
     /// Gather predictive and penetrating manifold points, removing hidden internal edges.
-    pub fn collide_shape(
+    pub fn collide_shape<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         margin: f32,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         out: &mut Vec<WorldShapeCastHit3d<P>>,
     ) -> Res {
         self.collide_shape_with_collector(a, t, margin, f, &mut ContactCollector3d::default(), out)
     }
     /// Reuse contact scratch across queries to avoid allocations after warm-up.
-    pub fn collide_shape_with_collector(
+    pub fn collide_shape_with_collector<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         margin: f32,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         scratch: &mut ContactCollector3d,
         out: &mut Vec<WorldShapeCastHit3d<P>>,
     ) -> Res {
@@ -835,12 +835,12 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
     }
     /// Gather contacts honoring extra convex radius, active-edge movement direction, and back-face mode.
     #[allow(clippy::too_many_arguments)]
-    pub fn collide_shape_with_options(
+    pub fn collide_shape_with_options<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
         margin: f32,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         options: ShapeQueryOptions3d,
         scratch: &mut ContactCollector3d,
         out: &mut Vec<WorldShapeCastHit3d<P>>,
@@ -922,22 +922,22 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         Ok(())
     }
     /// Gather touching or penetrating shapes in handle order.
-    pub fn overlap_shape(
+    pub fn overlap_shape<'a>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         out: &mut Vec<ShapeId>,
     ) -> Res {
         self.collect_overlap_shape(a, t.into(), f, out, |_, id| id)?;
         out.sort_unstable();
         Ok(())
     }
-    pub(in crate::world) fn collect_overlap_shape<T>(
+    pub(in crate::world) fn collect_overlap_shape<'a, T>(
         &self,
         a: &Shape3d,
         t: BodyPose3d<P>,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         out: &mut Vec<T>,
         map: impl Fn(BodyId, ShapeId) -> T,
     ) -> Res {
@@ -964,11 +964,11 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         Ok(())
     }
     /// Nearest boundary within a finite search radius (best-first BVH pruned, zero alloc).
-    pub fn project_point(
+    pub fn project_point<'a>(
         &self,
         p: P,
         radius: f32,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldPointProjection3d<P>>> {
         finite(valid_pos(p) && radius.is_finite())?;
         check(radius >= 0.)?;

@@ -1185,7 +1185,7 @@ fn cpr_p1_11_excluded_platform_does_not_weld_adjacent_platform_edge() {
 
     let mut settings = CharacterSettings3d::new(Shape3d::Sphere(Sphere3d::try_new(0.20).unwrap()));
     settings.enable_inner_body = Some(proxy);
-    settings.filter.excluded_bodies[0] = Some(platform_a);
+    settings.excluded_bodies.push(platform_a);
 
     let mut player = CharacterVirtual3d::new(settings, Vec3::new(-0.10, 0.15, 0.0)).unwrap();
     let big_sphere = player

@@ -1,5 +1,6 @@
 //! Deterministic post-step event buffers and pure read-only contact filters (ADR-0008).
 
+pub use crate::filter::{AllFilters, FilterAnd, GroupFilterTable, GroupFilterTag};
 use alloc::vec::Vec;
 
 use baryx_foundation::error::PhysicsError;

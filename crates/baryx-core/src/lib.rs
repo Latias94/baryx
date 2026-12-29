@@ -74,6 +74,9 @@ mod diff;
 pub use diff::{DiffValue, SleepTransition};
 pub mod disjoint;
 pub mod events;
+mod filter;
+pub use events::PureParallelContactFilter;
+pub use filter::{AllFilters, FilterAnd, GroupFilterTable, GroupFilterTag};
 pub mod extension;
 pub use extension::RollbackParticipant;
 /// Maximum scalar rows in a 3D user constraint block.

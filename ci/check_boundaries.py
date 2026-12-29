@@ -18,6 +18,39 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+MAX_PROD_FILE_LINES = 1500
+# Shrink these ceilings as modules are split. New production files get no exceptions.
+FILE_SIZE_ALLOWLIST = {
+    "crates/baryx-3d/src/path.rs": 1506,
+    "crates/baryx-3d/src/world/ccd/pipeline.rs": 1649,
+    "crates/baryx-3d/src/world/solver/batch.rs": 1911,
+    "crates/baryx-3d/src/world/trees/coupling.rs": 2988,
+    "crates/baryx-character/src/state.rs": 1572,
+    "crates/baryx-foundation/src/binary/delta.rs": 1967,
+    "crates/baryx-ragdoll/src/pool.rs": 2052,
+    "crates/baryx-softbody/src/controller.rs": 1814,
+    "crates/baryx-softbody/src/coupling.rs": 2114,
+    "crates/baryx-softbody/src/hair.rs": 1637,
+    "crates/baryx-softbody/src/solver.rs": 1814,
+    "crates/baryx-vehicle/src/controller.rs": 2390,
+    "src/live_inspector/wire.rs": 1784,
+}
+
+
+def check_production_file_sizes(errors: list[str]) -> None:
+    """Count complete production files, including inline tests in mixed modules."""
+    for root in (ROOT / "crates", ROOT / "src"):
+        for path in sorted(root.rglob("*.rs")):
+            rel = path.relative_to(ROOT)
+            if "tests" in rel.parts or path.stem == "tests" or path.stem.endswith("_tests"):
+                continue
+            name = rel.as_posix()
+            limit = FILE_SIZE_ALLOWLIST.get(name, MAX_PROD_FILE_LINES)
+            lines = len(path.read_bytes().splitlines())
+            if lines > limit:
+                errors.append(f"[FILE_SIZE] `{name}` has {lines} lines (limit {limit}). Split the module.")
+
+
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "verim": set(),
     "baryx-foundation": {"verim"},
@@ -916,6 +949,7 @@ def main() -> int:
     errors: list[str] = []
     warnings: list[str] = []
 
+    check_production_file_sizes(errors)
     check_crate_dag(errors)
     check_no_std_and_forbid_unsafe(errors)
     check_verim_dependencies(errors)

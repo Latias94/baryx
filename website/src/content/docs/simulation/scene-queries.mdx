@@ -14,7 +14,7 @@ A ray traces a point, a shape cast sweeps a volume, and an overlap reports occup
 | --- | --- | --- |
 | `sensor_mode` | `SensorMode::Include` | Use `Exclude` for solids or `Only` for triggers |
 | `exclude_body` | `None` | Skip every fixture on an owner |
-| `excluded_bodies` | Four empty slots | `exclude_bodies` replaces these, rejecting longer slices |
+| `excluded_bodies` | `&[]` | Borrow a slice of any length with `exclude_bodies`. The slice must live through the query |
 | `body_types` | 7 | Static, kinematic and dynamic |
 
 ## Probe ahead
@@ -30,7 +30,7 @@ fn probe(w: &mut World3d, skip: &[BodyId], hits: &mut Vec<ShapeId>)
     -> Result<(), PhysicsError>
 {
     w.sync_queries()?;
-    let mut filter = QueryFilter3d::ALL.exclude_bodies(skip)?;
+    let mut filter = QueryFilter3d::ALL.exclude_bodies(skip);
     filter.sensor_mode = SensorMode::Exclude;
     let ray = Ray3d { origin: Vec3::Y, dir: Vec3::X, max_t: 5. };
     if let Some(hit) = w.cast_ray(ray, filter)? {

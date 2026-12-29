@@ -67,13 +67,8 @@ fn filtered_queries() {
     })
     .unwrap();
     assert_eq!(last.body_id, ids[2]);
-    assert_eq!(
-        cast(all.exclude_bodies(&ids[..2]).unwrap())
-            .unwrap()
-            .body_id,
-        ids[2]
-    );
-    assert!(all.exclude_bodies(&[ids[0]; 5]).is_err());
+    assert_eq!(cast(all.exclude_bodies(&ids[..2])).unwrap().body_id, ids[2]);
+    assert!(cast(all.exclude_bodies(&ids)).is_none());
     let mut sink = Sink::default();
     w.debug_draw(
         DebugDrawFlags {
@@ -979,4 +974,40 @@ fn debug_draw_solid_shapes_ccw_winding_and_modes_2d() {
     );
     assert_eq!(both.lines, wire.lines);
     assert_eq!(both.tris.len(), solid.tris.len());
+}
+
+#[test]
+fn ray_skips_sixteen_borrowed_bodies_without_allocating() {
+    crate::measure();
+    let mut w = World2d::new();
+    let ids: [BodyId; 17] = ::core::array::from_fn(|i| {
+        let id = w
+            .create_body(BodyDesc2d::static_at(Vec2::X * (i as f32 * 2.)))
+            .unwrap();
+        w.attach_shape(id, ShapeDesc2d::new(sphere())).unwrap();
+        id
+    });
+    w.sync_queries().unwrap();
+    let ray = Ray2d {
+        max_t: 40.,
+        ..ray()
+    };
+    let filter = QueryFilter2d::ALL.exclude_bodies(&ids[..16]);
+    let cast = |f: QueryFilter2d<'_>| w.cast_ray(ray, f);
+    assert_eq!(cast(filter).unwrap().body_id, ids[16]);
+    let before = crate::ALLOC.counts();
+    for n in [0, 5, 15, 16] {
+        assert_eq!(
+            cast(filter.exclude_bodies(&ids[..n])).unwrap().body_id,
+            ids[n]
+        );
+    }
+    assert!(
+        cast(QueryFilter2d {
+            exclude_body: Some(ids[16]),
+            ..filter
+        })
+        .is_none()
+    );
+    assert_eq!(crate::ALLOC.counts(), before);
 }

@@ -67,13 +67,8 @@ fn filtered_queries() {
     })
     .unwrap();
     assert_eq!(last.body_id, ids[2]);
-    assert_eq!(
-        cast(all.exclude_bodies(&ids[..2]).unwrap())
-            .unwrap()
-            .body_id,
-        ids[2]
-    );
-    assert!(all.exclude_bodies(&[ids[0]; 5]).is_err());
+    assert_eq!(cast(all.exclude_bodies(&ids[..2])).unwrap().body_id, ids[2]);
+    assert!(cast(all.exclude_bodies(&ids)).is_none());
     let mut sink = Sink::default();
     w.debug_draw(
         DebugDrawFlags {
@@ -1088,4 +1083,130 @@ fn debug_draw_solid_shapes_outward_winding_and_modes_3d() {
     for (a, b, c, _) in &hs.tris {
         assert!((*b - *a).cross(*c - *a).y > 0.0);
     }
+}
+
+#[test]
+fn ray_skips_sixteen_borrowed_bodies_without_allocating() {
+    crate::measure();
+    let mut w = World3d::new();
+    let ids: [BodyId; 17] = ::core::array::from_fn(|i| {
+        let id = w
+            .create_body(BodyDesc3d::static_at(Vec3::X * (i as f32 * 2.)))
+            .unwrap();
+        w.attach_shape(id, ShapeDesc3d::new(sphere())).unwrap();
+        id
+    });
+    w.sync_queries().unwrap();
+    let ray = Ray3d {
+        max_t: 40.,
+        ..ray()
+    };
+    let filter = QueryFilter3d::ALL.exclude_bodies(&ids[..16]);
+    let cast = |f: QueryFilter3d<'_>| w.cast_ray(ray, f).unwrap();
+    assert_eq!(cast(filter).unwrap().body_id, ids[16]);
+    let before = crate::ALLOC.counts();
+    for n in [0, 5, 15, 16] {
+        assert_eq!(
+            cast(filter.exclude_bodies(&ids[..n])).unwrap().body_id,
+            ids[n]
+        );
+    }
+    assert!(
+        cast(QueryFilter3d {
+            exclude_body: Some(ids[16]),
+            ..filter
+        })
+        .is_none()
+    );
+    assert_eq!(crate::ALLOC.counts(), before);
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn read_only_dynamics_match_tree_and_reuse_ik_storage() {
+    crate::measure();
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    for i in 0..2 {
+        tree.add_link(
+            i,
+            Transform3 {
+                p: Vec3::X,
+                q: Quat::IDENTITY,
+            },
+            LinkBody::from_diagonal(1., Vec3::X * 0.5, Vec3::ONE),
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: None,
+                drive: None,
+            },
+            JointState {
+                position: 0.3,
+                velocity: Vec3::X,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let mut w = World3d::new();
+    let id = w
+        .create_articulation_at(tree.clone(), Vec3::Z * 100.)
+        .unwrap();
+    let link = w.articulation_link(id, 2).unwrap();
+    let before = digest(&w);
+    let mut g = [0.; 2];
+    let mut c = [0.; 2];
+    tree.compute_generalized_gravity_force(w.gravity(), &mut g)
+        .unwrap();
+    tree.compute_coriolis_and_centrifugal_force(&mut c).unwrap();
+    assert_ne!(g, [0.; 2]);
+    assert_ne!(c, [0.; 2]);
+    let target = IkTarget3d::position(2, Vec3::X, Vec3::new(2., 1., 0.));
+    let expected = tree
+        .solve_ik_target(target, IkSettings3d::default(), None)
+        .unwrap();
+    assert!(expected.converged);
+    let settings = IkSettings3d {
+        apply_to_tree: false,
+        ..Default::default()
+    };
+    let mut scratch = ArticulationPredictScratch::default();
+    let mut poses = [Transform3::IDENTITY; 3];
+    assert!(
+        w.articulation_generalized_gravity_force(id, Vec3::Y, &mut [0.])
+            .is_err()
+    );
+    assert!(
+        w.articulation_coriolis_and_centrifugal_force(id, &mut [])
+            .is_err()
+    );
+    assert!(
+        w.articulation_solve_ik(id, target, settings, &mut scratch, &mut poses[..2])
+            .is_err()
+    );
+    let mut query = || {
+        assert_eq!(w.articulation_dof_count(id), Ok(2));
+        assert_eq!(w.articulation_link_dof_range(link), Ok((1, 1)));
+        let mut tau = [0.; 2];
+        w.articulation_generalized_gravity_force(id, w.gravity(), &mut tau)
+            .unwrap();
+        assert_eq!(tau, g);
+        w.articulation_coriolis_and_centrifugal_force(id, &mut tau)
+            .unwrap();
+        assert_eq!(tau, c);
+        assert_eq!(
+            w.articulation_solve_ik(id, target, settings, &mut scratch, &mut poses)
+                .unwrap(),
+            expected
+        );
+        for (i, pose) in poses.iter().enumerate() {
+            assert_eq!(*pose, tree.link_world_pose(i).unwrap());
+        }
+    };
+    query();
+    let allocations = crate::ALLOC.counts();
+    for _ in 0..16 {
+        query();
+    }
+    assert_eq!(crate::ALLOC.counts(), allocations);
+    assert_eq!(digest(&w), before);
 }

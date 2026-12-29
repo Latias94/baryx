@@ -89,7 +89,8 @@ fn main() -> Result<(), PhysicsError> {
     )?;
     assert_eq!(hits.len(), 1);
 
-    let exclude_wall = solid_filter.exclude_bodies(&[wall])?;
+    let excluded = [wall];
+    let exclude_wall = solid_filter.exclude_bodies(&excluded);
     assert!(view.cast_ray(ray, exclude_wall)?.is_none());
 
     println!(

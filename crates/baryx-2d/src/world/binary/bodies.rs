@@ -124,7 +124,14 @@ pub(super) fn encode(
     for &index in &world.unstepped_start_asleep {
         w.u32(index)?;
     }
-    w.u8(hybrid as u8)?;
+    let capped = world
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.velocity_limits != BodyData2d::UNLIMITED);
+    let n = capped.clone().count();
+    // BODY v1 flags select the position array and sparse velocity limits.
+    w.u8(u8::from(hybrid) | (u8::from(n != 0) << 1))?;
     if hybrid {
         write_len(&mut w, world.bodies.len())?;
         for i in 0..world.bodies.len() {
@@ -132,13 +139,6 @@ pub(super) fn encode(
             write_dvec2(&mut w, p)?;
         }
     }
-    // Sparse, slot-ordered suffix. The default v1 body section ends above.
-    let capped = world
-        .bodies
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.velocity_limits != BodyData2d::UNLIMITED);
-    let n = capped.clone().count();
     if n != 0 {
         write_len(&mut w, n)?;
         for (i, b) in capped {
@@ -294,7 +294,8 @@ pub(super) fn decode(
         seen[i] = true;
         world.unstepped_start_asleep.push(index);
     }
-    if read_bool(&mut r)? != f64_world {
+    let flags = r.u8()?;
+    if flags & !3 != 0 || (flags & 1 != 0) != f64_world {
         return Err(PhysicsError::BinaryMalformed);
     }
     let positions = if f64_world {
@@ -312,7 +313,7 @@ pub(super) fn decode(
     } else {
         Vec::new()
     };
-    if r.remaining() != 0 {
+    if flags & 2 != 0 {
         let n = count(&mut r, slots, 12)?;
         if n == 0 {
             return Err(PhysicsError::BinaryMalformed);

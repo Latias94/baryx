@@ -85,13 +85,13 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         }
         Some(sh)
     }
-    pub(super) fn trees(&self, f: QueryFilter3d) -> impl Iterator<Item = &Bvh4Tree3d> {
+    pub(super) fn trees(&self, f: QueryFilter3d<'_>) -> impl Iterator<Item = &Bvh4Tree3d> {
         self.layers
             .into_iter()
             .zip([6, 4, 1])
             .filter_map(move |(tree, mask)| (f.body_types & mask != 0).then_some(tree))
     }
-    pub(super) fn planes(&self, f: QueryFilter3d) -> &[ShapeId] {
+    pub(super) fn planes(&self, f: QueryFilter3d<'_>) -> &[ShapeId] {
         if f.body_types & 1 == 0 {
             &[]
         } else {

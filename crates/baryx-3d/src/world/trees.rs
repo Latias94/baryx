@@ -976,34 +976,6 @@ impl<P: WorldPos3> World3dCore<P> {
         let t = e.tree.link_world_pose(id.1)?;
         Ok(BodyPose3d::new(e.origin.add_f32(t.p), t.q))
     }
-    /// Predict one constrained substep without publishing changes. Poses are in
-    /// the tree frame, in link order, including the base at index zero.
-    pub fn predict_articulation_substep_poses(
-        &self,
-        id: ArticulationId,
-        dt: f32,
-        gravity: Vec3,
-        scratch: &mut crate::ArticulationPredictScratch,
-        out_poses: &mut [Transform3],
-    ) -> Res {
-        let e = self.s.trees.get(id)?;
-        check(!e.quarantined)?;
-        scratch.predict(&e.tree, dt, gravity, out_poses)
-    }
-    /// Apply simultaneous (link index, linear impulse at COM, angular impulse)
-    /// loads to scratch. Write world-axis (COM linear, angular) velocity changes
-    /// for every link and return whether any velocity changed.
-    pub fn trial_articulation_impulses(
-        &self,
-        id: ArticulationId,
-        impulses: &[(usize, Vec3, Vec3)],
-        scratch: &mut crate::ArticulationPredictScratch,
-        out_velocities: &mut [(Vec3, Vec3)],
-    ) -> Res<bool> {
-        let e = self.s.trees.get(id)?;
-        check(!e.quarantined)?;
-        scratch.trial(&e.tree, impulses, out_velocities)
-    }
     /// World-axis vector from the inboard pivot to the link center of mass.
     pub fn articulation_link_com_offset(&self, link: ArticulationLinkId) -> Res<Vec3> {
         let tree = &self.s.trees.get(link.0)?.tree;
@@ -1487,47 +1459,6 @@ impl<P: WorldPos3> Trees<P> {
 
 pub use queries::{QueryTarget3d, UnifiedRayHit3d, UnifiedShapeCastHit3d};
 
-#[test]
-fn link_snapshot_shares_publication() {
-    use crate::{Base, LinkBody};
-    let mut w = World3d::new();
-    let tree = ArticulationTree::new(
-        Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE)),
-        Transform3::IDENTITY,
-    )
-    .unwrap();
-    let id = w.create_articulation(tree).unwrap();
-    let link = w.articulation_link(id, 0).unwrap();
-    w.attach_articulation_shape(
-        link,
-        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
-    )
-    .unwrap();
-    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
-    let mut snap = World3dSnapshot::default();
-    for _ in 0..3 {
-        w.capture_snapshot(&mut snap);
-        let published = Arc::clone(&w.s.trees.link_bvh);
-        assert!(Arc::strong_count(&published) >= 3);
-        w.step(1. / 60.).unwrap();
-        w.restore_snapshot(&snap).unwrap();
-        assert!(Arc::ptr_eq(&published, &w.s.trees.link_bvh));
-        assert!(
-            !w.s.trees
-                .link_buffers
-                .iter()
-                .any(|b| Arc::ptr_eq(b, &w.s.trees.link_bvh))
-        );
-        assert_eq!(before, w.state_digest(DigestMode::ExactInternal).unwrap());
-        let mut hits = 0;
-        w.s.trees.link_bvh.query_aabb_with(
-            Aabb3::new(-Vec3::ONE, Vec3::ONE),
-            CollisionFilter::ALL,
-            SimdMode::Scalar4,
-            |_| hits += 1,
-        );
-        assert_eq!(hits, 1);
-    }
-    drop(snap);
-    assert_eq!(Arc::strong_count(&w.s.trees.link_bvh), 1);
-}
+mod dynamics;
+#[cfg(test)]
+mod tests;

@@ -244,7 +244,8 @@ fn encode_meta(
     pool(&mut mw, &w.body_ids)?;
     pool(&mut mw, &w.shape_ids)?;
     pool(&mut mw, &w.joint_ids)?;
-    mw.u8(origin.is_some() as u8)?;
+    // META v1 flags select the origin and previous substep independently.
+    mw.u8(u8::from(origin.is_some()) | (u8::from(w.prev_substep_h > 0.) << 1))?;
     if let Some(o) = origin {
         write_dvec2(&mut mw, o)?;
     }
@@ -324,7 +325,11 @@ fn decode_into<Pos: WorldPos2>(
     let body_ids = pool_read(&mut r, &mut budget, BinaryLimitKind::Bodies)?;
     let shape_ids = pool_read(&mut r, &mut budget, BinaryLimitKind::Shapes)?;
     let joint_ids = pool_read(&mut r, &mut budget, BinaryLimitKind::Joints)?;
-    let has_origin = read_bool(&mut r)?;
+    let flags = r.u8()?;
+    if flags & !3 != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let has_origin = flags & 1 != 0;
     let origin = if has_origin {
         Some(read_dvec2(&mut r)?)
     } else {
@@ -338,7 +343,7 @@ fn decode_into<Pos: WorldPos2>(
     config.min_parallel_color_constraints =
         usize::try_from((high << 32) | config.min_parallel_color_constraints as u64)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
-    let prev_substep_h = if r.remaining() == 4 {
+    let prev_substep_h = if flags & 2 != 0 {
         let h = r.finite_f32()?;
         if h <= 0.0 {
             return Err(PhysicsError::BinaryMalformed);
@@ -714,6 +719,29 @@ mod flat_v1_tests {
     use baryx_core::CoefficientCombineRule;
 
     #[test]
+    fn substep_metadata_requires_its_presence_flag() {
+        let world = World2d::new();
+        let mut payload = Vec::new();
+        encode_meta(&world, &mut payload, None, [0; 32]).unwrap();
+        let flags = payload.len() - 5;
+        let mut bytes = Vec::new();
+        let mut dst = World2d::new();
+        world.encode_binary_state(&mut bytes).unwrap();
+        let frame = baryx_foundation::binary::decode_frame(
+            &bytes,
+            WorldKind::World2d,
+            BinaryLimits::default(),
+        )
+        .unwrap();
+        let mut complete = frame.payload.to_vec();
+        for invalid in [2, 4, 128] {
+            complete[flags] = invalid;
+            encode_frame(&mut bytes, WorldKind::World2d, 0, &complete).unwrap();
+            assert!(dst.decode_binary_state(&bytes).is_err());
+        }
+    }
+
+    #[test]
     fn pending_sleepers_are_explicit_and_checked() {
         let mut w = World2d::new();
         let sleeping = w
@@ -891,9 +919,8 @@ mod flat_v1_tests {
         let mut encoded = Vec::new();
         shapes::encode(&w, &mut encoded).unwrap();
 
-        // Overwrite `friction_combine_rule` (located 18 bytes before end of a single shape record:
-        // fric_rule(1) + rest_rule(1) + filter(8) + is_sensor(1) + hit(1) + user_data(8) = 20).
-        let fric_offset = encoded.len() - 20;
+        // The final 20 bytes of the shape record precede the shape-order flag.
+        let fric_offset = encoded.len() - 1 - 20;
         assert_eq!(
             encoded[fric_offset],
             CoefficientCombineRule::DEFAULT_FRICTION as u8

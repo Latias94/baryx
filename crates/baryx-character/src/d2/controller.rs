@@ -57,7 +57,8 @@ pub(super) fn validate_proxy_shape(
 /// Fixed ticks emit kinematic targets. Manual synchronization teleports the proxy.
 pub struct CharacterVirtual2d<P = Vec2> {
     pub(super) static_cfg: StaticConfig,
-    pub(super) filter: QueryFilter2d,
+    pub(super) filter: QueryFilter2d<'static>,
+    pub(super) excluded_bodies: Vec<BodyId>,
     pub(super) back_face_mode: BackFaceMode2d,
     pub(super) follow_platform_rotation: bool,
     pub(super) proxy: Option<BodyId>,
@@ -92,6 +93,7 @@ impl<P: Copy> Clone for CharacterVirtual2d<P> {
         Self {
             static_cfg: self.static_cfg,
             filter: self.filter,
+            excluded_bodies: self.excluded_bodies.clone(),
             back_face_mode: self.back_face_mode,
             follow_platform_rotation: self.follow_platform_rotation,
             proxy: self.proxy,
@@ -120,7 +122,13 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
         finite(Position::finite(position))?;
         let (static_cfg, dynamic_cfg) = settings.split_tuning()?;
         let rotation = align_up(dynamic_cfg.up);
-        let filter = settings.filter;
+        let mut filter = settings.filter;
+        // Merge once so the proxy and every user exclusion precede edge welding.
+        let excluded_bodies = settings
+            .exclusions()
+            .chain(settings.enable_inner_body)
+            .collect();
+        filter.excluded_bodies = &[];
         let back_face_mode = settings.back_face_mode;
         let follow_platform_rotation = settings.follow_platform_rotation;
         let proxy = settings.enable_inner_body;
@@ -138,6 +146,7 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
         Ok(Self {
             static_cfg,
             filter,
+            excluded_bodies,
             back_face_mode,
             follow_platform_rotation,
             proxy,

@@ -8,20 +8,20 @@ pub(super) fn end(o: DVec3, d: Vec3, t: f64) -> DVec3 {
 }
 impl<P: WorldPos3> QueryContext3d<'_, P> {
     /// Cast a single-precision world ray.
-    pub fn cast_ray(
+    pub fn cast_ray<'a>(
         &self,
         ray: Ray3d,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldRayHit3d<P>>> {
         self.cast_ray_f64(ray.origin.to_dvec3(), ray.dir, ray.max_t as f64, f)
     }
     /// Cast a global ray, clipping at each chunk in double precision.
-    pub fn cast_ray_f64(
+    pub fn cast_ray_f64<'a>(
         &self,
         o: DVec3,
         dir: Vec3,
         max_t: f64,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldRayHit3d<P>>> {
         let mut best: Option<WorldRayHit3d<P>> = None;
         self.cast_ray_impl::<true>(o, dir, max_t, f.into(), |hit| {
@@ -35,10 +35,10 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         Ok(best)
     }
     /// Reject individual ray hits, including primitives of the same instance.
-    pub fn cast_ray_with_collector(
+    pub fn cast_ray_with_collector<'a>(
         &self,
         ray: Ray3d,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         accept: impl FnMut(&WorldRayHit3d<P>) -> bool,
     ) -> Res<Option<WorldRayHit3d<P>>> {
         self.cast_ray_f64_with_collector(
@@ -50,12 +50,12 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         )
     }
     /// Visit global ray intersections before selecting the nearest accepted hit.
-    pub fn cast_ray_f64_with_collector(
+    pub fn cast_ray_f64_with_collector<'a>(
         &self,
         o: DVec3,
         dir: Vec3,
         max_t: f64,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         mut accept: impl FnMut(&WorldRayHit3d<P>) -> bool,
     ) -> Res<Option<WorldRayHit3d<P>>> {
         let mut best: Option<WorldRayHit3d<P>> = None;
@@ -72,21 +72,21 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         Ok(best)
     }
     /// Cast a single-precision ray with explicit BVH pruning and early-out control.
-    pub fn cast_ray_with_control(
+    pub fn cast_ray_with_control<'a>(
         &self,
         ray: Ray3d,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         on_hit: impl FnMut(&WorldRayHit3d<P>) -> CastControl3d,
     ) -> Res {
         self.cast_ray_f64_with_control(ray.origin.to_dvec3(), ray.dir, ray.max_t as f64, f, on_hit)
     }
     /// Cast a global `f64` ray with explicit BVH pruning (`Clip`) and AnyHit (`Stop`) control.
-    pub fn cast_ray_f64_with_control(
+    pub fn cast_ray_f64_with_control<'a>(
         &self,
         o: DVec3,
         dir: Vec3,
         max_t: f64,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         on_hit: impl FnMut(&WorldRayHit3d<P>) -> CastControl3d,
     ) -> Res {
         self.cast_ray_impl::<false>(o, dir, max_t, f.into(), on_hit)
@@ -96,7 +96,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         o: DVec3,
         dir: Vec3,
         max_t: f64,
-        f: QueryFilter3d,
+        f: QueryFilter3d<'_>,
         mut on_hit: impl FnMut(&WorldRayHit3d<P>) -> CastControl3d,
     ) -> Res {
         finite(o.is_finite() && dir.is_finite() && max_t.is_finite())?;

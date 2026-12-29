@@ -80,7 +80,7 @@ impl<P> ExplosionScratch2d<P> {
 
 /// Parameters for a deterministic radial 2D explosion impulse query.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct ExplosionDesc2d<P = Vec2> {
+pub struct ExplosionDesc2d<'a, P = Vec2> {
     /// Center of the explosion in world coordinates (`Vec2` for [`World2d`], `DVec2` for
     /// `World2dF64`).
     pub position: P,
@@ -91,7 +91,7 @@ pub struct ExplosionDesc2d<P = Vec2> {
     /// Peak linear impulse per unit of exposed projected shape width (`N * s / m`).
     pub impulse_per_length: f32,
     /// Shape/body selection filter (defaults to [`QueryFilter2d::ALL`]).
-    pub filter: QueryFilter2d,
+    pub filter: QueryFilter2d<'a>,
     /// When `true`, static solid shapes blocking the line of sight from [`Self::position`] shield
     /// the target shape from the blast.
     pub occlusion: bool,
@@ -99,9 +99,9 @@ pub struct ExplosionDesc2d<P = Vec2> {
 
 /// Double-precision explosion descriptor for `World2dF64`.
 #[cfg(feature = "f64-world")]
-pub type ExplosionDesc2dF64 = ExplosionDesc2d<DVec2>;
+pub type ExplosionDesc2dF64<'a> = ExplosionDesc2d<'a, DVec2>;
 
-impl<P> ExplosionDesc2d<P> {
+impl<'a, P> ExplosionDesc2d<'a, P> {
     /// Creates an explosion descriptor with [`QueryFilter2d::ALL`] and static occlusion enabled.
     #[inline]
     pub const fn new(position: P, radius: f32, falloff: f32, impulse_per_length: f32) -> Self {
@@ -113,6 +113,12 @@ impl<P> ExplosionDesc2d<P> {
             filter: QueryFilter2d::ALL,
             occlusion: true,
         }
+    }
+}
+
+impl<P: Default> Default for ExplosionDesc2d<'static, P> {
+    fn default() -> Self {
+        Self::new(P::default(), 0.0, 0.0, 0.0)
     }
 }
 
@@ -230,7 +236,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         world_origin: Option<DVec2>,
         blast_local: Vec2,
 
-        desc: ExplosionDesc2d<P>,
+        desc: ExplosionDesc2d<'_, P>,
         scratch: &mut ExplosionScratch2d<P>,
         point: impl Fn(Vec2) -> P,
     ) -> Result<usize, PhysicsError> {
@@ -384,19 +390,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let ray_len = closest_rel.length();
                 if ray_len > 1.0e-4 {
                     let ray_dir = closest_rel * (1.0 / ray_len);
-                    let mut occ_filter = QueryFilter2d {
+                    let occ_filter = QueryFilter2d {
                         sensor_mode: SensorMode::Exclude,
                         body_types: 1, // Static walls only.
                         ..desc.filter
-                    };
-                    let extra = if let Some(slot) = core::iter::once(&mut occ_filter.exclude_body)
-                        .chain(&mut occ_filter.excluded_bodies)
-                        .find(|slot| slot.is_none())
-                    {
-                        *slot = Some(body_id);
-                        None
-                    } else {
-                        Some(body_id)
                     };
                     let max_t = max_f32(ray_len - 1.0e-4, 0.0);
                     let occluded = self.cast_occlusion_ray(
@@ -406,7 +403,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         ray_dir,
                         max_t,
                         occ_filter,
-                        extra,
+                        Some(body_id),
                     );
                     if occluded {
                         continue;
@@ -514,7 +511,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
         dir: Vec2,
         max_t: f32,
-        filter: QueryFilter2d,
+        filter: QueryFilter2d<'_>,
         extra: Option<BodyId>,
     ) -> bool {
         if Pos::DOUBLE {
@@ -904,7 +901,7 @@ impl World2d {
     /// Returns [`PhysicsError::NonFinite`] if any numeric parameter or resulting velocity is
     /// non-finite, or [`PhysicsError::InvalidParameter`] if `radius < 0.0`, `falloff < 0.0`,
     /// or `desc.filter.body_types` contains unknown bits.
-    pub fn explode(&mut self, desc: ExplosionDesc2d<Vec2>) -> Result<usize, PhysicsError> {
+    pub fn explode(&mut self, desc: ExplosionDesc2d<'_, Vec2>) -> Result<usize, PhysicsError> {
         Ok(self
             .explode_with_scratch(desc, &mut ExplosionScratch2d::default())?
             .affected_bodies)
@@ -912,7 +909,7 @@ impl World2d {
     /// Apply a blast with reusable buffers and optional per-fixture samples.
     pub fn explode_with_scratch(
         &mut self,
-        desc: ExplosionDesc2d,
+        desc: ExplosionDesc2d<'_>,
         scratch: &mut ExplosionScratch2d,
     ) -> Result<ExplosionReport2d, PhysicsError> {
         let result = self.explode_core(
@@ -973,7 +970,7 @@ fn accumulate_polygon_wind(
 impl World2dF64 {
     /// Applies a radial blast impulse in authoritative `f64` world coordinates, returning the
     /// number of distinct dynamic bodies affected.
-    pub fn explode(&mut self, desc: ExplosionDesc2d<DVec2>) -> Result<usize, PhysicsError> {
+    pub fn explode(&mut self, desc: ExplosionDesc2d<'_, DVec2>) -> Result<usize, PhysicsError> {
         Ok(self
             .explode_with_scratch(desc, &mut ExplosionScratch2d::default())?
             .affected_bodies)
@@ -981,7 +978,7 @@ impl World2dF64 {
     /// Apply a blast in absolute coordinates using reusable buffers.
     pub fn explode_with_scratch(
         &mut self,
-        desc: ExplosionDesc2d<DVec2>,
+        desc: ExplosionDesc2d<'_, DVec2>,
         scratch: &mut ExplosionScratch2d<DVec2>,
     ) -> Result<ExplosionReport2d, PhysicsError> {
         let result = self.explode_core(

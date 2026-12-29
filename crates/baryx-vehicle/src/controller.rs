@@ -342,9 +342,10 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
     }
     /// Exclude up to four additional bodies from all wheel queries.
     pub fn set_excluded_bodies(&mut self, world: &mut World3dCore<P>, ids: &[BodyId]) -> Result {
-        let mut frame = self.frame(world)?.clone();
-        frame.excluded = QueryFilter3d::ALL.exclude_bodies(ids)?.excluded_bodies;
-        self.store_frame(world, &frame)
+        if ids.len() > 4 {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        self.store_excluded_bodies(world, ::core::array::from_fn(|i| ids.get(i).copied()))
     }
 
     pub(crate) fn plan_excluded_with(
@@ -368,9 +369,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             list[len] = extra;
             len += 1;
         }
-        Ok(QueryFilter3d::ALL
-            .exclude_bodies(&list[..len])?
-            .excluded_bodies)
+        Ok(::core::array::from_fn(|i| list[..len].get(i).copied()))
     }
 
     pub(crate) fn store_excluded_bodies(
@@ -832,6 +831,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             pre_wrenches.apply(world, self.chassis)?;
             world.commit_static_chunks()?;
             let query = world.sync_queries()?;
+            let excluded = frame.excluded.map(|id| id.unwrap_or(BodyId::NULL));
             let mut context = ProbeContext {
                 world: &query,
                 chassis: self.chassis,
@@ -853,7 +853,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     back_face_mode: desc.probe_back_face_mode,
                     sensor_mode: baryx_core::SensorMode::Exclude,
                     exclude_body: Some(self.chassis),
-                    excluded_bodies: frame.excluded,
+                    excluded_bodies: &excluded,
                     ..QueryFilter3d::ALL
                 },
             };

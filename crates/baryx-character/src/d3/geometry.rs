@@ -257,32 +257,6 @@ pub(super) fn conveyor_velocity_3d<P: WorldPos3>(
     (build_orthonormal_basis(n).0 * desc.tangent_speed).flush_subnormal()
 }
 
-pub(super) fn merge_proxy_filter_3d(
-    mut filter: QueryFilter3d,
-    proxy: Option<BodyId>,
-    back_face_mode: BackFaceMode,
-) -> (QueryFilter3d, Option<BodyId>) {
-    if back_face_mode == BackFaceMode::IgnoreBackFaces {
-        filter.back_face_mode = BackFaceMode::IgnoreBackFaces;
-    }
-    let mut overflow_excluded = None;
-    if let Some(proxy_id) = proxy {
-        // Place BOTH proxy AND user exclude_body into QueryFilter3d BEFORE narrowphase and
-        // InternalEdgeRemovingCollector3d so an excluded platform never welds away a neighbor (CPR-P1-11).
-        if filter.exclude_body.is_none() || filter.exclude_body == Some(proxy_id) {
-            filter.exclude_body = Some(proxy_id);
-        } else if filter.excluded_bodies.contains(&Some(proxy_id)) {
-            // Already excluded inline.
-        } else if let Some(slot) = filter.excluded_bodies.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(proxy_id);
-        } else {
-            overflow_excluded = filter.exclude_body;
-            filter.exclude_body = Some(proxy_id);
-        }
-    }
-    (filter, overflow_excluded)
-}
-
 pub(super) fn profile(shape: Shape3d) -> Result<Profile<Shape3d>> {
     check(!shape.is_concave())?;
     shape.validate()?;
@@ -391,29 +365,26 @@ impl<P: WorldPos3> QueryScratch3d<P> {
         shape: &'a Shape3d,
         rotation: Quat,
         shape_offset: Vec3,
-        filter: QueryFilter3d,
+        mut filter: QueryFilter3d<'a>,
         back_face_mode: BackFaceMode,
         enhanced_internal_edge_removal: bool,
-        proxy: Option<BodyId>,
         peers: &'a [CharacterPeer3d<'a, P>],
         self_peer_id: Option<u64>,
     ) -> Scene3d<'a, P> {
-        let (effective_filter, overflow_excluded) =
-            merge_proxy_filter_3d(filter, proxy, back_face_mode);
+        filter.back_face_mode = back_face_mode;
         let solid_filter = QueryFilter3d {
             sensor_mode: SensorMode::Exclude,
-            ..effective_filter
+            ..filter
         };
         Scene3d {
             query,
             shape,
             rotation,
             shape_offset,
-            filter: effective_filter,
+            filter,
             solid_filter,
             back_face_mode,
             enhanced_internal_edge_removal,
-            overflow_excluded,
             peers,
             self_peer_id,
             peer_elapsed: 0.,

@@ -488,37 +488,44 @@ type Sections<'a> = (
     Option<&'a [u8]>,
     Option<&'a [u8]>,
 );
-fn section<'a>(
-    r: &mut BinaryReader<'a>,
-    expected_tag: u32,
-    expected_version: u16,
-) -> Res<&'a [u8]> {
-    if r.u32()? != expected_tag || r.u16()? != expected_version || r.u16()? != 0 {
+fn section<'a>(r: &mut BinaryReader<'a>) -> Res<(u32, &'a [u8])> {
+    let tag = r.u32()?;
+    if (r.u16()?, r.u16()?) != (1, 0) {
         return Err(PhysicsError::BinaryMalformed);
     }
     let n = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-    r.bytes(n)
+    Ok((tag, r.bytes(n)?))
 }
 fn sections(payload: &[u8]) -> Res<Sections<'_>> {
     let mut r = BinaryReader::new(payload);
-    let m = section(&mut r, META, 1)?;
-    let s = section(&mut r, STATE, 2)?;
-    let t = section(&mut r, SHAPETABLE, 1)?;
-    let o = section(&mut r, OUTPUTS, 1)?;
-    let mut optional = |tag: u32| -> Res<Option<&[u8]>> {
-        let tail = &payload[payload.len() - r.remaining()..];
-        if tail.starts_with(&tag.to_le_bytes()) {
-            Ok(Some(section(&mut r, tag, 1)?))
-        } else {
-            Ok(None)
+    let mut required = |expected| {
+        let (tag, body) = section(&mut r)?;
+        if tag != expected {
+            return Err(PhysicsError::BinaryMalformed);
         }
+        Ok(body)
     };
-    let options = optional(solver_options::TAG)?;
-    let drift = optional(SLEEP_DRIFT)?;
-    let materials = optional(MATERIALS)?;
-    if r.remaining() != 0 {
-        return Err(PhysicsError::BinaryMalformed);
+    let m = required(META)?;
+    let s = required(STATE)?;
+    let t = required(SHAPETABLE)?;
+    let o = required(OUTPUTS)?;
+    let mut optional = [None; 3];
+    let mut next = 0;
+    while r.remaining() != 0 {
+        let (tag, body) = section(&mut r)?;
+        let index = match tag {
+            solver_options::TAG => 0,
+            SLEEP_DRIFT => 1,
+            MATERIALS => 2,
+            _ => return Err(PhysicsError::BinaryMalformed),
+        };
+        if index < next || body.is_empty() {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        optional[index] = Some(body);
+        next = index + 1;
     }
+    let [options, drift, materials] = optional;
     Ok((m, s, o, t, options, drift, materials))
 }
 fn encode_meta<P: WorldPos3>(w: &World3dCore<P>, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
@@ -671,12 +678,10 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         bindings::encode(w, &self.s)?;
         self.s.custom.encode(w, registry)?;
-        for &rank in self.s.shape_order_ranks().iter() {
-            w.u32(rank)?;
-        }
+        baryx_core::binary::encode_shape_order(w, &self.s.shape_order_ranks())?;
         let mut payload = Vec::new();
         append_section(&mut payload, META, 1, &meta)?;
-        append_section(&mut payload, STATE, 2, &state)?;
+        append_section(&mut payload, STATE, 1, &state)?;
         append_section(&mut payload, SHAPETABLE, 1, &table.bytes()?)?;
         append_section(&mut payload, OUTPUTS, 1, &outputs::encode(self)?)?;
         solver_options::encode(&self.s, &mut payload)?;
@@ -693,7 +698,6 @@ impl<P: WorldPos3> World3dCore<P> {
         if !drift.is_empty() {
             append_section(&mut payload, SLEEP_DRIFT, 1, &drift)?;
         }
-        // Optional suffix leaves every material-free world byte-identical.
         if !self.s.materials.is_empty() {
             let mut bytes = Vec::new();
             let w = &mut BinaryWriter::new(&mut bytes);
@@ -844,7 +848,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 return Err(PhysicsError::BinaryMalformed);
             }
         }
-        decode_shape_order(r, &mut s, None)?;
+        decode_shape_order(r, &mut s)?;
         if r.remaining() != 0 || caps != capabilities(&s) {
             return Err(PhysicsError::BinaryMalformed);
         }
@@ -910,6 +914,28 @@ impl<P: WorldPos3> World3dCore<P> {
 #[cfg(test)]
 mod flat_v1_binary_tests {
     use super::*;
+
+    #[test]
+    fn optional_sections_require_ordered_unique_v1_headers() {
+        let mut payload = Vec::new();
+        for tag in [META, STATE, SHAPETABLE, OUTPUTS, SLEEP_DRIFT] {
+            append_section(&mut payload, tag, 1, &[1]).unwrap();
+        }
+        assert!(sections(&payload).is_ok());
+        for (tag, version) in [
+            (SLEEP_DRIFT, 1),
+            (solver_options::TAG, 1),
+            (MATERIALS, 2),
+            (0, 1),
+        ] {
+            let mut invalid = payload.clone();
+            append_section(&mut invalid, tag, version, &[1]).unwrap();
+            assert!(sections(&invalid).is_err());
+        }
+        assert!(sections(&payload[..payload.len() - 1]).is_err());
+        payload[6] = 1;
+        assert!(sections(&payload).is_err());
+    }
 
     fn sample_path(pts: usize) -> Arc<PathConstraintPathHermite3d> {
         let mut points = Vec::with_capacity(pts);

@@ -4,7 +4,7 @@ use ::core::f32::consts::PI;
 
 /// Radial explosion parameters for [`World3dCore::explode`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExplosionDesc3d<P = Vec3> {
+pub struct ExplosionDesc3d<'a, P = Vec3> {
     /// World-space explosion center.
     pub position: P,
     /// Inner full-strength blast radius in metres (`>= 0.0`).
@@ -14,7 +14,7 @@ pub struct ExplosionDesc3d<P = Vec3> {
     /// Peak radial impulse per unit projected surface area (`N·s / m²`).
     pub impulse_per_area: f32,
     /// Spatial query filter controlling eligible target shapes and collision layers.
-    pub filter: QueryFilter3d,
+    pub filter: QueryFilter3d<'a>,
     /// When `true`, cast a static occlusion ray from `position` to each target and shield bodies
     /// behind static geometry.
     pub occlusion: bool,
@@ -22,7 +22,7 @@ pub struct ExplosionDesc3d<P = Vec3> {
 
 /// Radial explosion parameters in double-precision world coordinates.
 #[cfg(feature = "f64-world")]
-pub type ExplosionDesc3dF64 = ExplosionDesc3d<DVec3>;
+pub type ExplosionDesc3dF64<'a> = ExplosionDesc3d<'a, DVec3>;
 
 /// Summary of a radial blast.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,7 +88,7 @@ impl<P> ExplosionScratch3d<P> {
     }
 }
 
-impl<P> ExplosionDesc3d<P> {
+impl<'a, P> ExplosionDesc3d<'a, P> {
     /// Constructs an explosion descriptor with [`QueryFilter3d::ALL`] and static occlusion enabled.
     #[inline]
     pub const fn new(position: P, radius: f32, falloff: f32, impulse_per_area: f32) -> Self {
@@ -100,6 +100,12 @@ impl<P> ExplosionDesc3d<P> {
             filter: QueryFilter3d::ALL,
             occlusion: true,
         }
+    }
+}
+
+impl<P: Default> Default for ExplosionDesc3d<'static, P> {
+    fn default() -> Self {
+        Self::new(P::default(), 0.0, 0.0, 0.0)
     }
 }
 
@@ -323,7 +329,7 @@ pub struct ExplosionSample3d {
     pub distance: f32,
 }
 
-impl<P: WorldPos3> ExplosionDesc3d<P> {
+impl<'a, P: WorldPos3> ExplosionDesc3d<'a, P> {
     /// Evaluate one solid in the blast-centered frame. Returns the relative application
     /// point, world impulse, attenuation and surface distance. The owner cannot occlude itself.
     pub fn evaluate_sample(
@@ -436,7 +442,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ///
     /// Wakes every affected sleeping dynamic body and returns the number of bodies that received
     /// a non-zero impulse.
-    pub fn explode(&mut self, desc: ExplosionDesc3d<P>) -> Res<usize> {
+    pub fn explode(&mut self, desc: ExplosionDesc3d<'_, P>) -> Res<usize> {
         Ok(self
             .explode_with_scratch(desc, &mut ExplosionScratch3d::default())?
             .affected_bodies)
@@ -446,7 +452,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Mounted terrain contributes the projected area of its nearest triangle.
     pub fn explode_with_scratch(
         &mut self,
-        desc: ExplosionDesc3d<P>,
+        desc: ExplosionDesc3d<'_, P>,
         scratch: &mut ExplosionScratch3d<P>,
     ) -> Res<ExplosionReport3d> {
         scratch.samples.clear();
@@ -462,7 +468,7 @@ impl<P: WorldPos3> World3dCore<P> {
 
     fn explode_impl(
         &mut self,
-        desc: ExplosionDesc3d<P>,
+        desc: ExplosionDesc3d<'_, P>,
         scratch: &mut ExplosionScratch3d<P>,
     ) -> Res<usize> {
         finite(

@@ -340,10 +340,8 @@ fn explosion_walls_respect_masks_shape_and_all_five_body_exclusions() {
     w.attach_shape(target, circle(0.25)).unwrap();
     let mut blast = ExplosionDesc2d::new(Vec2::ZERO, 3., 0., 1.);
     assert_eq!(w.explode(blast), Ok(0));
-    let mut ids = [None; 4];
-    for id in &mut ids {
-        *id = Some(w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap());
-    }
+    let ids: [BodyId; 16] =
+        ::core::array::from_fn(|_| w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap());
     w.sync_queries().unwrap();
     for filter in [
         QueryFilter2d {
@@ -356,11 +354,11 @@ fn explosion_walls_respect_masks_shape_and_all_five_body_exclusions() {
         },
         QueryFilter2d {
             exclude_body: Some(wall),
-            excluded_bodies: ids,
+            excluded_bodies: &ids,
             ..QueryFilter2d::ALL
         },
         QueryFilter2d {
-            excluded_bodies: [None, None, None, Some(wall)],
+            excluded_bodies: ::core::slice::from_ref(&wall),
             ..QueryFilter2d::ALL
         },
     ] {

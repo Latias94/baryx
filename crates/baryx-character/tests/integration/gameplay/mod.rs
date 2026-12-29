@@ -21,7 +21,7 @@ macro_rules! filter_contract {
             let mut settings = <$settings>::default();
             let filter = &mut settings.filter;
             match field {
-                0..4 => filter.excluded_bodies[field] = Some(BodyId::from_raw(7, 1)),
+                0..4 => settings.excluded_bodies = vec![BodyId::from_raw(7, 1); field + 1],
                 4 => filter.exclude_shape = Some(ShapeId::from_raw(7, 1)),
                 _ => filter.sensor_mode = baryx_core::SensorMode::Include,
             }
@@ -30,7 +30,7 @@ macro_rules! filter_contract {
             seen.push(digest(&other));
             assert!(other.restore_state(&bytes).is_err());
             match field {
-                0..4 => settings.filter.excluded_bodies[field] = Some(BodyId::from_raw(7, 2)),
+                0..4 => settings.excluded_bodies[field] = BodyId::from_raw(7, 2),
                 4 => settings.filter.exclude_shape = Some(ShapeId::from_raw(7, 2)),
                 _ => continue,
             }

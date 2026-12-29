@@ -17,6 +17,7 @@ impl<P: WorldPos3> Clone for CharacterVirtual3d<P> {
         Self {
             static_cfg: self.static_cfg,
             filter: self.filter,
+            excluded_bodies: self.excluded_bodies.clone(),
             back_face_mode: self.back_face_mode,
             proxy: self.proxy,
             proxy_shape: self.proxy_shape,
@@ -37,7 +38,13 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         finite(Position::finite(position))?;
         let (static_cfg, dynamic_cfg) = settings.split_tuning()?;
         let rotation = align_up(dynamic_cfg.up);
-        let filter = settings.filter;
+        let mut filter = settings.filter;
+        // Merge once so the proxy and every user exclusion precede edge welding.
+        let excluded_bodies = settings
+            .exclusions()
+            .chain(settings.enable_inner_body)
+            .collect();
+        filter.excluded_bodies = &[];
         let back_face_mode = if settings.back_face_mode == BackFaceMode::IgnoreBackFaces
             || filter.back_face_mode == BackFaceMode::IgnoreBackFaces
         {
@@ -57,6 +64,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         Ok(Self {
             static_cfg,
             filter,
+            excluded_bodies,
             back_face_mode,
             proxy,
             proxy_shape,

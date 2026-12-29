@@ -75,9 +75,19 @@ pub fn compute_dense_shape_order_ranks<I>(
     }
 }
 
-/// Decodes and validates an optional canonical dense-rank suffix (`u32` per live shape)
-/// from `r`, supporting an optional already-peeked `first` word.
-///
+/// Write the v1 shape-order flag and the dense ranks for a non-identity permutation.
+pub fn encode_shape_order(
+    w: &mut baryx_foundation::binary::BinaryWriter<'_>,
+    ranks: &[u32],
+) -> Result<(), PhysicsError> {
+    w.u8(u8::from(!ranks.is_empty()))?;
+    for &rank in ranks {
+        w.u32(rank)?;
+    }
+    Ok(())
+}
+
+/// Read the v1 shape-order flag and validate each explicit rank.
 /// Returns `Ok(false)` (leaving `out` empty) when no suffix is present (ascending order).
 /// Returns `Ok(true)` with `out.len() == live_count` when a valid inverted permutation
 /// `1..=live_count` was decoded and `live_count as u64 <= shape_epoch`.
@@ -85,17 +95,15 @@ pub fn decode_shape_order_suffix(
     r: &mut BinaryReader<'_>,
     live_count: usize,
     shape_epoch: u64,
-    mut first: Option<u32>,
     out: &mut Vec<u32>,
 ) -> Result<bool, PhysicsError> {
     out.clear();
-    let has_suffix = first.is_some() || r.remaining() != 0;
-    if !has_suffix {
-        return Ok(false);
+    match r.u8()? {
+        0 => return Ok(false),
+        1 => (),
+        _ => return Err(PhysicsError::BinaryMalformed),
     }
-    if r.remaining().checked_add(4 * usize::from(first.is_some())) != live_count.checked_mul(4)
-        || (live_count as u64) > shape_epoch
-    {
+    if live_count > r.remaining() / 4 || (live_count as u64) > shape_epoch {
         return Err(PhysicsError::BinaryMalformed);
     }
     let mut seen = Vec::new();
@@ -107,10 +115,7 @@ pub fn decode_shape_order_suffix(
     let mut prev = 0u32;
     let mut inverted = false;
     for _ in 0..live_count {
-        let rank = match first.take() {
-            Some(word) => word,
-            None => r.u32()?,
-        };
+        let rank = r.u32()?;
         if rank == 0
             || (rank as usize) > live_count
             || core::mem::replace(&mut seen[(rank as usize) - 1], true)

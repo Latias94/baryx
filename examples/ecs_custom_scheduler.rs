@@ -80,7 +80,7 @@ fn main() -> Result<(), PhysicsError> {
         max_t: 8.0,
     };
     let hit = world
-        .cast_ray(ray, QueryFilter3d::ALL.exclude_bodies(&ids[..2])?)?
+        .cast_ray(ray, QueryFilter3d::ALL.exclude_bodies(&ids[..2]))?
         .unwrap();
     assert_eq!(hit.body_id, ids[2]);
     let mut overlay = Overlay::default();

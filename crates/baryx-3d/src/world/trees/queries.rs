@@ -187,11 +187,11 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
         (c.id == id).then_some((ArticulationLinkId(tree, c.link), &c.desc))
     }
     /// Visit link shapes overlapping a world-space AABB. Poses are relative to origin.
-    pub fn visit_articulation_shapes_in_aabb(
+    pub fn visit_articulation_shapes_in_aabb<'f>(
         &self,
         origin: P,
         area: Aabb3,
-        filter: impl Into<QueryFilter3d>,
+        filter: impl Into<QueryFilter3d<'f>>,
         visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3),
     ) -> Res {
         finite(valid_pos(origin) && area.min.is_finite() && area.max.is_finite())?;
@@ -202,7 +202,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
         &self,
         origin: DVec3,
         search: LinkSearch,
-        f: QueryFilter3d,
+        f: QueryFilter3d<'_>,
         mut visit: impl FnMut(ArticulationLinkId, &Collider, Transform3, DVec3),
     ) -> Res {
         if f.body_types & 4 == 0 {
@@ -222,7 +222,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                 }
             };
             if !f.sensor_mode.accepts(c.desc.is_sensor)
-                || f.excluded_bodies.contains(&Some(id.body()))
+                || f.excluded_bodies.contains(&id.body())
                 || f.exclude_body == Some(id.body())
                 || Some(c.id) == f.exclude_shape
                 || !f.collision.matches(c.desc.filter)
@@ -262,7 +262,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
         &self,
         origin: P,
         area: Aabb3,
-        f: QueryFilter3d,
+        f: QueryFilter3d<'_>,
         mut visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3),
     ) -> Res {
         self.filtered_links(
@@ -274,10 +274,10 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
     }
 
     /// Replace output with unique rigid and link owners in canonical order.
-    pub fn query_aabb_all_targets(
+    pub fn query_aabb_all_targets<'f>(
         &self,
         a: Aabb3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'f>>,
         out: &mut Vec<QueryTarget3d>,
     ) -> Res {
         let f = f.into();
@@ -290,10 +290,10 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
         Ok(())
     }
     /// Replace output with unique owners whose solids contain the point.
-    pub fn overlap_point_all_targets(
+    pub fn overlap_point_all_targets<'f>(
         &self,
         p: P,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'f>>,
         out: &mut Vec<QueryTarget3d>,
     ) -> Res {
         let f = f.into();
@@ -313,11 +313,11 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
         Ok(())
     }
     /// Replace output with unique owners intersecting a convex query shape.
-    pub fn overlap_shape_all_targets(
+    pub fn overlap_shape_all_targets<'f>(
         &self,
         a: &Shape3d,
         t: impl Into<BodyPose3d<P>>,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'f>>,
         out: &mut Vec<QueryTarget3d>,
     ) -> Res {
         let t = t.into();
@@ -342,22 +342,22 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
         Ok(())
     }
     /// Cast against all targets, breaking equal times by owner then collider. Links use the dynamic mask.
-    pub fn cast_ray_all_targets(
+    pub fn cast_ray_all_targets<'f>(
         &self,
         ray: Ray3d,
-        filter: impl Into<QueryFilter3d>,
+        filter: impl Into<QueryFilter3d<'f>>,
     ) -> Res<Option<UnifiedRayHit3d<P>>> {
         self.cast_ray_f64_all_targets(ray.origin.to_dvec3(), ray.dir, f64::from(ray.max_t), filter)
     }
     /// Cast a global ray against rigid bodies and links. The ray parameter and
     /// world-space reconstruction stay in double precision, including long casts.
     /// Exact ties use target identity followed by shape identity.
-    pub fn cast_ray_f64_all_targets(
+    pub fn cast_ray_f64_all_targets<'f>(
         &self,
         origin: DVec3,
         dir: Vec3,
         max_t: f64,
-        filter: impl Into<QueryFilter3d>,
+        filter: impl Into<QueryFilter3d<'f>>,
     ) -> Res<Option<UnifiedRayHit3d<P>>> {
         let f = filter.into();
         let mut best: Option<UnifiedRayHit3d<P>> = None;
@@ -399,7 +399,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
         origin: DVec3,
         dir: Vec3,
         max_t: f64,
-        f: QueryFilter3d,
+        f: QueryFilter3d<'_>,
     ) -> Res<Option<LinkRayHit<P>>> {
         let mut best: Option<LinkRayHit<P>> = None;
         let record = |best: &mut Option<LinkRayHit<P>>, h: UnifiedRayHit3d<P>, triangle, sub| {
@@ -551,12 +551,12 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
     }
     /// Sweep a convex shape against all targets. Equal fractions use owner then collider order.
     /// Supply a double-precision start pose in a hybrid world to preserve both world witnesses.
-    pub fn cast_shape_all_targets(
+    pub fn cast_shape_all_targets<'f>(
         &self,
         shape: &Shape3d,
         start: impl Into<BodyPose3d<P>>,
         delta: Vec3,
-        filter: impl Into<QueryFilter3d>,
+        filter: impl Into<QueryFilter3d<'f>>,
     ) -> Res<Option<UnifiedShapeCastHit3d<P>>> {
         let f = filter.into();
         let start = start.into();

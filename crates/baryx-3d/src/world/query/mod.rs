@@ -11,12 +11,12 @@ mod snapshot;
 pub use snapshot::*;
 mod api;
 mod targets;
-pub use targets::QueryTarget3d as ResolvedQueryTarget3d;
+pub use targets::ResolvedQueryTarget3d;
 /// Selects which shapes a ray, sweep or overlap can hit.
 ///
 /// Start with [Self::ALL] and narrow it by layer, body type, handle or [SensorMode].
 /// All conditions must match. For example, a probe can ignore its owner and
-/// see only solid shapes. The filter is `Copy` and stores all exclusions inline.
+/// see only solid shapes. The filter is `Copy` and borrows its exclusion slice.
 ///
 /// ```rust
 /// use baryx_3d::{BodyDesc3d, PhysicsError, QueryFilter3d, Ray3d, SensorMode,
@@ -41,17 +41,16 @@ pub use targets::QueryTarget3d as ResolvedQueryTarget3d;
 ///
 /// # Errors
 ///
-/// [Self::exclude_bodies] returns [PhysicsError::CapacityExceeded] for more
-/// than four additional bodies. Queries reject unknown `body_types` bits with
+/// Queries reject unknown `body_types` bits with
 /// [PhysicsError::InvalidParameter]. Each valid bit is `1 << (body_type as u8)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueryFilter3d {
+pub struct QueryFilter3d<'a> {
     /// Bilateral layer masks.
     pub collision: CollisionFilter,
     /// Ignore an entire compound.
     pub exclude_body: Option<BodyId>,
     /// Additional whole-body exclusions.
-    pub excluded_bodies: [Option<BodyId>; 4],
+    pub excluded_bodies: &'a [BodyId],
     /// Exclude only this shape generation.
     pub exclude_shape: Option<ShapeId>,
     /// Trigger selection.
@@ -64,23 +63,17 @@ pub struct QueryFilter3d {
     /// When false, rays pass through the interior and hit the exit surface.
     pub treat_convex_as_solid: bool,
 }
-impl QueryFilter3d {
-    /// Replace the four inline exclusions, retaining the independent single exclusion.
-    pub fn exclude_bodies(mut self, ids: &[BodyId]) -> Result<Self, PhysicsError> {
-        if ids.len() > self.excluded_bodies.len() {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        self.excluded_bodies = [None; 4];
-        for (slot, id) in self.excluded_bodies.iter_mut().zip(ids) {
-            *slot = Some(*id);
-        }
-        Ok(self)
+impl<'a> QueryFilter3d<'a> {
+    /// Borrow any number of body handles without copying them. Keep the separate single exclusion.
+    pub const fn exclude_bodies(mut self, ids: &'a [BodyId]) -> Self {
+        self.excluded_bodies = ids;
+        self
     }
     /// Accept all objects.
-    pub const ALL: Self = Self {
+    pub const ALL: QueryFilter3d<'static> = QueryFilter3d {
         collision: CollisionFilter::ALL,
         exclude_body: None,
-        excluded_bodies: [None; 4],
+        excluded_bodies: &[],
         exclude_shape: None,
         sensor_mode: SensorMode::Include,
         body_types: 7,
@@ -95,18 +88,18 @@ impl QueryFilter3d {
         s.set_index != SET_DISABLED
             && self.exclude_body != Some(sh.owner)
             && self.body_types & (1 << s.body_type() as u8) != 0
-            && !self.excluded_bodies.contains(&Some(sh.owner))
+            && !self.excluded_bodies.contains(&sh.owner)
             && self.exclude_shape != Some(sh.id)
             && self.sensor_mode.accepts(sh.data().is_sensor)
             && self.collision.matches(sh.data().filter)
     }
 }
-impl Default for QueryFilter3d {
+impl Default for QueryFilter3d<'static> {
     fn default() -> Self {
         Self::ALL
     }
 }
-impl From<CollisionFilter> for QueryFilter3d {
+impl From<CollisionFilter> for QueryFilter3d<'static> {
     fn from(collision: CollisionFilter) -> Self {
         Self {
             collision,
@@ -199,7 +192,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
     pub(super) fn visit(
         &self,
         a: Aabb3,
-        f: QueryFilter3d,
+        f: QueryFilter3d<'_>,
         chunks: bool,
         mut cb: impl FnMut(&ShapeSlot3d, &BodySim3d<P>),
     ) {
@@ -249,15 +242,20 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         }
     }
     /// Replace the output with exact shape AABB overlaps in handle order.
-    pub fn query_aabb(&self, a: Aabb3, f: impl Into<QueryFilter3d>, out: &mut Vec<ShapeId>) -> Res {
+    pub fn query_aabb<'a>(
+        &self,
+        a: Aabb3,
+        f: impl Into<QueryFilter3d<'a>>,
+        out: &mut Vec<ShapeId>,
+    ) -> Res {
         self.collect_query_aabb(a, f, out, |_, id| id)?;
         out.sort_unstable();
         Ok(())
     }
-    pub(in crate::world) fn collect_query_aabb<T>(
+    pub(in crate::world) fn collect_query_aabb<'a, T>(
         &self,
         a: Aabb3,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         out: &mut Vec<T>,
         map: impl Fn(BodyId, ShapeId) -> T,
     ) -> Res {
@@ -287,15 +285,20 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         Ok(())
     }
     /// Replace output with instances containing a point.
-    pub fn overlap_point(&self, p: P, f: impl Into<QueryFilter3d>, out: &mut Vec<ShapeId>) -> Res {
+    pub fn overlap_point<'a>(
+        &self,
+        p: P,
+        f: impl Into<QueryFilter3d<'a>>,
+        out: &mut Vec<ShapeId>,
+    ) -> Res {
         self.collect_overlap_point(p, f, out, |_, id| id)?;
         out.sort_unstable();
         Ok(())
     }
-    pub(in crate::world) fn collect_overlap_point<T>(
+    pub(in crate::world) fn collect_overlap_point<'a, T>(
         &self,
         p: P,
-        f: impl Into<QueryFilter3d>,
+        f: impl Into<QueryFilter3d<'a>>,
         out: &mut Vec<T>,
         map: impl Fn(BodyId, ShapeId) -> T,
     ) -> Res {

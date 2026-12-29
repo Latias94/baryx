@@ -66,7 +66,9 @@ macro_rules! character_settings {
             /// Back-face culling policy for single-sided surfaces.
             pub back_face_mode: $back_face,
             /// Query filter, excluding sensors by default.
-            pub filter: $filter,
+            pub filter: $filter<'static>,
+            /// Runtime body handles excluded in addition to the static filter and proxy.
+            pub excluded_bodies: alloc::vec::Vec<BodyId>,
             /// Optional host-owned kinematic proxy omitted from all character queries.
             pub enable_inner_body: Option<BodyId>,
             /// Optional primary fixture handle on `enable_inner_body` updated when `set_shape` succeeds.
@@ -114,6 +116,7 @@ macro_rules! character_settings {
                         sensor_mode: baryx_core::SensorMode::Exclude,
                         ..<$filter>::ALL
                     },
+                    excluded_bodies: alloc::vec::Vec::new(),
                     enable_inner_body: None,
                     enable_inner_body_shape: None,
                     enhanced_internal_edge_removal: false,
@@ -140,6 +143,10 @@ macro_rules! character_settings {
                 Ok(self)
             }
 
+            fn exclusions(&self) -> impl Iterator<Item = BodyId> + '_ {
+                self.filter.excluded_bodies.iter().chain(&self.excluded_bodies).copied()
+            }
+
             fn write_filter(&self, digest: &mut CanonicalHasher) {
                 let filter = self.filter;
                 digest.word(filter.collision.memberships);
@@ -147,8 +154,9 @@ macro_rules! character_settings {
                 digest.word(filter.sensor_mode as u32);
                 digest.word(u32::from(filter.body_types));
                 digest.wide(filter.exclude_body.unwrap_or(BodyId::NULL).raw());
-                for body in filter.excluded_bodies {
-                    digest.wide(body.unwrap_or(BodyId::NULL).raw());
+                digest.wide((filter.excluded_bodies.len() + self.excluded_bodies.len()) as u64);
+                for body in self.exclusions() {
+                    digest.wide(body.raw());
                 }
                 digest.wide(filter.exclude_shape.unwrap_or(ShapeId::NULL).raw());
             }
@@ -164,12 +172,7 @@ macro_rules! character_settings {
                         .filter
                         .exclude_body
                         .is_some_and(|body| !live_body(body))
-                    || self
-                        .filter
-                        .excluded_bodies
-                        .iter()
-                        .flatten()
-                        .any(|&body| !live_body(body))
+                    || self.exclusions().any(|body| !live_body(body))
                     || self
                         .filter
                         .exclude_shape

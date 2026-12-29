@@ -457,20 +457,11 @@ pub(super) fn read_ref(
     }
 }
 
-pub(super) fn decode_shape_order<P: WorldPos3>(
-    r: &mut BinaryReader<'_>,
-    s: &mut State<P>,
-    first: Option<u32>,
-) -> Res {
+pub(super) fn decode_shape_order<P: WorldPos3>(r: &mut BinaryReader<'_>, s: &mut State<P>) -> Res {
     let count = s.ids.shape.live_count();
     let mut ranks = Vec::new();
-    let has_suffix = baryx_core::binary::decode_shape_order_suffix(
-        r,
-        count,
-        s.ids.shape.epoch(),
-        first,
-        &mut ranks,
-    )?;
+    let has_suffix =
+        baryx_core::binary::decode_shape_order_suffix(r, count, s.ids.shape.epoch(), &mut ranks)?;
     let mut live = 0usize;
     for i in 0..s.shapes.len() {
         let id = s.by_index(i as u32).id;
@@ -506,9 +497,10 @@ fn reject_noncanonical_shape_order() {
         .unwrap();
     }
     for pair in [[1u32, 2], [2, 2], [0, 1], [3, 1]] {
-        let bytes = pair.map(u32::to_le_bytes).concat();
+        let mut bytes = alloc::vec![1];
+        bytes.extend(pair.map(u32::to_le_bytes).concat());
         assert_eq!(
-            decode_shape_order(&mut BinaryReader::new(&bytes), &mut w.s, None),
+            decode_shape_order(&mut BinaryReader::new(&bytes), &mut w.s),
             Err(PhysicsError::BinaryMalformed)
         );
     }
@@ -540,12 +532,13 @@ fn shape_order_rejects_more_records_than_live_handles_in_world_frame() {
     let shape_pool = 8 + 12 + 8 + 70 + 4 + 16 + 4;
     state[shape_pool..shape_pool + 8].copy_from_slice(&4u64.to_le_bytes());
     state[shape_pool + 24..shape_pool + 28].copy_from_slice(&2u32.to_le_bytes());
+    *state.last_mut().unwrap() = 1; // Explicit dense shape ranks.
     state.extend_from_slice(&2u32.to_le_bytes());
     state.extend_from_slice(&1u32.to_le_bytes());
     let mut payload = Vec::new();
     for (tag, version, data) in [
         (META, 1, meta),
-        (STATE, 2, &state[..]),
+        (STATE, 1, &state[..]),
         (SHAPETABLE, 1, assets),
         (OUTPUTS, 1, out),
     ] {

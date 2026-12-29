@@ -20,11 +20,10 @@ pub(super) struct Scene3d<'a, P: WorldPos3> {
     pub(super) shape: &'a Shape3d,
     pub(super) rotation: Quat,
     pub(super) shape_offset: Vec3,
-    pub(super) filter: QueryFilter3d,
-    pub(super) solid_filter: QueryFilter3d,
+    pub(super) filter: QueryFilter3d<'a>,
+    pub(super) solid_filter: QueryFilter3d<'a>,
     pub(super) back_face_mode: BackFaceMode,
     pub(super) enhanced_internal_edge_removal: bool,
-    pub(super) overflow_excluded: Option<BodyId>,
     pub(super) peers: &'a [CharacterPeer3d<'a, P>],
     pub(super) self_peer_id: Option<u64>,
     pub(super) peer_elapsed: f32,
@@ -38,7 +37,7 @@ impl<P: WorldPos3> QueryScratch3d<P> {
         query: &QueryView3d<'_, P>,
         origin: P,
         area: baryx_foundation::math::Aabb3,
-        filter: QueryFilter3d,
+        filter: QueryFilter3d<'_>,
     ) -> Result {
         self.links.clear();
         query.visit_articulation_shapes_in_aabb(origin, area, filter, |link, shape, _, pose| {
@@ -55,7 +54,7 @@ impl<P: WorldPos3> Scene3d<'_, P> {
         &mut self,
         pose: BodyPose3d<P>,
         margin: f32,
-        filter: QueryFilter3d,
+        filter: QueryFilter3d<'_>,
         options: ShapeQueryOptions3d,
         out: &mut Vec<Hit<Vec3, P>>,
     ) -> Result {
@@ -175,9 +174,7 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                 self.solid_filter,
                 &mut self.scratch.casts,
                 |h| {
-                    if self.overflow_excluded != Some(h.body)
-                        && !matches!(h.status, Separating | ZeroMotion)
-                    {
+                    if !matches!(h.status, Separating | ZeroMotion) {
                         return consider(lift(query, *h));
                     }
                     false
@@ -310,9 +307,7 @@ impl<P: WorldPos3> Scene3d<'_, P> {
             )?;
             self.scratch.excluded.clear();
             for h in &self.scratch.hits {
-                if self.overflow_excluded == Some(h.body)
-                    || self.scratch.excluded.contains(&h.shape)
-                {
+                if self.scratch.excluded.contains(&h.shape) {
                     continue;
                 }
                 self.scratch.excluded.push(h.shape);
@@ -652,7 +647,6 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                 .hits
                 .iter()
                 .copied()
-                .filter(|hit| self.overflow_excluded != Some(hit.body))
                 .map(|hit| lift(query, hit)),
         );
         self.link_contacts(
@@ -694,7 +688,6 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                 .hits
                 .iter()
                 .copied()
-                .filter(|hit| self.overflow_excluded != Some(hit.body))
                 .map(|hit| lift(query, hit)),
         );
 
@@ -792,7 +785,6 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
             query: self.query,
             peers: self.peers,
         };
-        let overflow = self.overflow_excluded;
         let enhanced = self.enhanced_internal_edge_removal;
         let mut callback_err = None;
         // All linear sweeps, including rounded shapes, need the movement hint for mesh edges.
@@ -804,10 +796,11 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         let mut found = None;
         let pose = BodyPose3d::new(shape_pos, rotation);
         let mut eligible = |hit: &mut Hit<Vec3, P>| -> Result<bool> {
-            Ok(overflow != Some(hit.contact.body)
-                && !support.is_some_and(|s| grazes_support(query, *hit, s, delta, enhanced))
-                && accept(*hit)
-                && motion::evaluate_sweep_hit(&vel_view, listener, hit, dt)?)
+            Ok(
+                !support.is_some_and(|s| grazes_support(query, *hit, s, delta, enhanced))
+                    && accept(*hit)
+                    && motion::evaluate_sweep_hit(&vel_view, listener, hit, dt)?,
+            )
         };
         // The world collector reuses its spill buffer, but has no options argument.
         // Keep its primitive fast paths and seam reduction for convex fixtures. Mesh
@@ -901,18 +894,13 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                         .1,
                     query.articulation_link_pose(link)?,
                 ),
-                ResolvedQueryTarget3d::Rigid { body, shape } => {
-                    if overflow == Some(body) {
-                        continue;
-                    }
-                    (
-                        body,
-                        query.shape(shape).ok_or(PhysicsError::InvalidHandle)?,
-                        query
-                            .body_transform(body)
-                            .ok_or(PhysicsError::InvalidHandle)?,
-                    )
-                }
+                ResolvedQueryTarget3d::Rigid { body, shape } => (
+                    body,
+                    query.shape(shape).ok_or(PhysicsError::InvalidHandle)?,
+                    query
+                        .body_transform(body)
+                        .ok_or(PhysicsError::InvalidHandle)?,
+                ),
             };
             let target = (tf.p.to_dvec3() - origin).offset(tf.q.rotate(desc.local_transform.p));
             baryx_geom3d::visit_wide_cast_hits_3d_with_options(
@@ -1334,7 +1322,6 @@ fn rotation_uses_elapsed_peer_position_for_hits_and_misses() {
             QueryFilter3d::ALL,
             BackFaceMode::CollideWithBackFaces,
             false,
-            None,
             &peers,
             None,
         );

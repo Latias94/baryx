@@ -32,7 +32,7 @@ pub(crate) struct ProbeContext<'a, P: WorldPos3> {
     pub chassis: BodyId,
     pub pose: BodyPose3d<P>,
     pub dt: f32,
-    pub filter: QueryFilter3d,
+    pub filter: QueryFilter3d<'a>,
     pub vertical: Vec3,
     pub min_dot: f32,
     pub com: P,
@@ -480,7 +480,7 @@ impl Probe {
             && world.body_type(body) == Some(BodyType::Static)
             && world.is_body_enabled(body) == Some(true)
             && world.shape(shape_id).is_some_and(|s| !s.is_sensor)
-            && !context.filter.excluded_bodies.contains(&Some(body))
+            && !context.filter.excluded_bodies.contains(&body)
             && old.contact_normal.dot(up) > 0.2
             && old.contact_normal.dot(context.vertical) >= context.min_dot
         {

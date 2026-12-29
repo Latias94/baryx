@@ -116,10 +116,9 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                     shape,
                     q,
                     cfg.shape_offset,
-                    self.filter,
+                    self.filter.exclude_bodies(&self.excluded_bodies),
                     self.back_face_mode,
                     cfg.enhanced_internal_edge_removal,
-                    self.proxy,
                     peers,
                     self.state.peer_id,
                 );

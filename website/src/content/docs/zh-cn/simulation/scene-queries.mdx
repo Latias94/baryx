@@ -14,7 +14,7 @@ import Preview from '../../../../components/Preview.astro';
 | --- | --- | --- |
 | `sensor_mode` | `SensorMode::Include` | 仅查实体时用 `Exclude`，仅查触发器时用 `Only` |
 | `exclude_body` | `None` | 跳过某个所属刚体上的全部碰撞体 |
-| `excluded_bodies` | 4 个空槽位 | `exclude_bodies` 会替换这些槽位，传入超长切片将返回错误 |
+| `excluded_bodies` | `&[]` | `exclude_bodies` 借用任意长度的切片，切片需在查询期间保持有效 |
 | `body_types` | 7 | 同时包含静态、运动学与动态刚体 |
 
 ## 前向探测
@@ -30,7 +30,7 @@ fn probe(w: &mut World3d, skip: &[BodyId], hits: &mut Vec<ShapeId>)
     -> Result<(), PhysicsError>
 {
     w.sync_queries()?;
-    let mut filter = QueryFilter3d::ALL.exclude_bodies(skip)?;
+    let mut filter = QueryFilter3d::ALL.exclude_bodies(skip);
     filter.sensor_mode = SensorMode::Exclude;
     let ray = Ray3d { origin: Vec3::Y, dir: Vec3::X, max_t: 5. };
     if let Some(hit) = w.cast_ray(ray, filter)? {

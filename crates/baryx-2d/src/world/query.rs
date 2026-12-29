@@ -41,14 +41,14 @@ impl Default for ShapeCastOptions2d {
 
 /// Bilateral collision masks and additional instance selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueryFilter2d {
+pub struct QueryFilter2d<'a> {
     /// Bilateral category masks.
     pub collision: CollisionFilter,
 
     /// Ignore every fixture of this body.
     pub exclude_body: Option<BodyId>,
     /// Additional whole-body exclusions.
-    pub excluded_bodies: [Option<BodyId>; 4],
+    pub excluded_bodies: &'a [BodyId],
     /// Exclude only this shape generation.
     pub exclude_shape: Option<ShapeId>,
     /// Trigger selection.
@@ -56,17 +56,11 @@ pub struct QueryFilter2d {
     /// Static = 1, kinematic = 2, dynamic = 4.
     pub body_types: u8,
 }
-impl QueryFilter2d {
-    /// Replace the four inline exclusions, retaining the independent single exclusion.
-    pub fn exclude_bodies(mut self, ids: &[BodyId]) -> Result<Self, PhysicsError> {
-        if ids.len() > self.excluded_bodies.len() {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        self.excluded_bodies = [None; 4];
-        for (slot, id) in self.excluded_bodies.iter_mut().zip(ids) {
-            *slot = Some(*id);
-        }
-        Ok(self)
+impl<'a> QueryFilter2d<'a> {
+    /// Borrow any number of body handles without copying them. Keep the separate single exclusion.
+    pub const fn exclude_bodies(mut self, ids: &'a [BodyId]) -> Self {
+        self.excluded_bodies = ids;
+        self
     }
     pub(super) fn accepts(
         &self,
@@ -79,7 +73,7 @@ impl QueryFilter2d {
         self.body_types & !7 == 0
             && !w.bodies[s.body_id.index as usize].disabled
             && self.exclude_body != Some(s.body_id)
-            && !self.excluded_bodies.contains(&Some(s.body_id))
+            && !self.excluded_bodies.contains(&s.body_id)
             && self.exclude_shape.is_none_or(|id| {
                 id.index != index || w.shape_ids.generation_of(index) != Some(id.generation)
             })
@@ -90,21 +84,21 @@ impl QueryFilter2d {
                 .is_some_and(|b| self.body_types & (1 << b.body_type() as u8) != 0)
     }
     /// Include all body types and sensors.
-    pub const ALL: Self = Self {
+    pub const ALL: QueryFilter2d<'static> = QueryFilter2d {
         collision: CollisionFilter::ALL,
         exclude_body: None,
-        excluded_bodies: [None; 4],
+        excluded_bodies: &[],
         exclude_shape: None,
         sensor_mode: SensorMode::Include,
         body_types: 7,
     };
 }
-impl Default for QueryFilter2d {
+impl Default for QueryFilter2d<'static> {
     fn default() -> Self {
         Self::ALL
     }
 }
-impl From<CollisionFilter> for QueryFilter2d {
+impl From<CollisionFilter> for QueryFilter2d<'static> {
     fn from(collision: CollisionFilter) -> Self {
         Self {
             collision,
@@ -276,7 +270,7 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
     fn visit(
         &self,
         bounds: Option<Aabb2>,
-        filter: QueryFilter2d,
+        filter: QueryFilter2d<'_>,
         mut f: impl FnMut(ShapeId, &ShapeRecord2d, Transform2),
     ) -> Res<()> {
         self.validate_origin()?;
@@ -302,7 +296,7 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
             && filter.sensor_mode == SensorMode::Include
             && filter.exclude_body.is_none()
             && filter.exclude_shape.is_none()
-            && filter.excluded_bodies == [None; 4];
+            && filter.excluded_bodies.is_empty();
         let mut test = |index: u32| {
             let s = &w.shapes[index as usize];
             if !unrestricted && !filter.accepts(w, index, s) {
@@ -739,7 +733,7 @@ macro_rules! queries {
                 a: &Shape2d,
                 tf: $transform,
                 d: Vec2,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
                 self.cast_shape_with_collector(a, tf, d, filter, |_| true)
             }
@@ -749,7 +743,7 @@ macro_rules! queries {
                 a: &Shape2d,
                 tf: $transform,
                 d: Vec2,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 options: ShapeCastOptions2d,
                 accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
@@ -761,7 +755,7 @@ macro_rules! queries {
                 a: &Shape2d,
                 tf: $transform,
                 d: Vec2,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
                 self.sweep(a, tf, d, 0., filter, ShapeCastOptions2d::default(), accept)
@@ -773,7 +767,7 @@ macro_rules! queries {
                 tf: $transform,
                 d: Vec2,
                 angle: f32,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
                 self.sweep(
                     a,
@@ -793,7 +787,7 @@ macro_rules! queries {
                 tf: $transform,
                 d: Vec2,
                 angle: f32,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 options: ShapeCastOptions2d,
                 accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
@@ -806,7 +800,7 @@ macro_rules! queries {
                 tf: $transform,
                 d: Vec2,
                 angle: f32,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
                 self.sweep(
@@ -826,7 +820,7 @@ macro_rules! queries {
                 tf: $transform,
                 d: Vec2,
                 angle: f32,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 options: ShapeCastOptions2d,
                 mut accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
@@ -987,7 +981,7 @@ macro_rules! queries {
                 a: &Shape2d,
                 tf: $transform,
                 margin: f32,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 out: &mut Vec<WorldShapeCastHit2d<$point>>,
             ) -> Res<()> {
                 self.contacts_for(
@@ -1006,7 +1000,7 @@ macro_rules! queries {
                 a: &Shape2d,
                 tf: $transform,
                 margin: f32,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 options: ShapeCastOptions2d,
                 out: &mut Vec<WorldShapeCastHit2d<$point>>,
             ) -> Res<()> {
@@ -1030,7 +1024,7 @@ macro_rules! queries {
                 a: &Shape2d,
                 tf: $transform,
                 margin: f32,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 collector: &mut InternalEdgeRemovingCollector2d,
                 radius: f32,
                 out: &mut Vec<WorldShapeCastHit2d<$point>>,
@@ -1055,7 +1049,7 @@ macro_rules! queries {
                 a: &Shape2d,
                 tf: $transform,
                 margin: f32,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 mut collector: Option<(&mut InternalEdgeRemovingCollector2d, f32)>,
                 back_faces: BackFaceMode2d,
                 out: &mut Vec<WorldShapeCastHit2d<$point>>,
@@ -1121,7 +1115,7 @@ macro_rules! queries {
                 &self,
                 a: &Shape2d,
                 tf: $transform,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
                 out: &mut Vec<ShapeId>,
             ) -> Res<()> {
                 let frame = self.frame(tf.p);
@@ -1141,7 +1135,7 @@ macro_rules! queries {
             pub fn project_point(
                 &self,
                 p: $point,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
             ) -> Res<Option<WorldPointProjection2d<$point>>> {
                 self.project_point_within(p, f32::INFINITY, filter)
             }
@@ -1150,7 +1144,7 @@ macro_rules! queries {
                 &self,
                 p: $point,
                 max_distance: f32,
-                filter: QueryFilter2d,
+                filter: QueryFilter2d<'_>,
             ) -> Res<Option<WorldPointProjection2d<$point>>> {
                 let frame = self.frame(p);
                 frame.validate_origin()?;
@@ -1162,7 +1156,7 @@ macro_rules! queries {
                     && filter.sensor_mode == SensorMode::Include
                     && filter.exclude_body.is_none()
                     && filter.exclude_shape.is_none()
-                    && filter.excluded_bodies == [None; 4];
+                    && filter.excluded_bodies.is_empty();
                 let mut best: Option<WorldPointProjection2d<$point>> = None;
                 let mut limit = max_distance;
                 let mut project = |index: u32| {

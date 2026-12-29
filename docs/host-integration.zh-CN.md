@@ -52,7 +52,7 @@
 | --- | --- | --- |
 | **射线起点位于实体内部** | `cast_ray` / `cast_ray_f64` 返回 `started_inside == true`、`t == 0.0`、`point == origin`，以及回退法线 `-dir`。 | 对于在台阶边缘可能轻微嵌入地面的足部 IK 或坡度探针，检查 `hit.started_inside` 并调用 `view.project_point(origin, radius, filter)?` 以恢复真实的外向表面点与法线。 |
 | **形状扫掠比例与状态** | `cast_shape` 接收位移 `d = unit_dir * max_dist`，返回 `[0, 1]` 区间内的 `precise_fraction` 与 5 种 `ShapeCastStatus` 枚举之一。 | 先防卫 `max_dist == 0.0`。将 `Hit`、`InitialOverlap` 与 `ZeroMotion` 视为阻挡命中；将 `Separating` 视为未命中；对 `IterationCap` 采取保守处理。坡度对齐优先使用 `hit.surface_normal` 而非 `hit.contact_normal` 以免台阶棱角把脚向外踢偏，并在薄双面几何上检查 `hit.back_face`。 |
-| **排除多刚体自身骨架** | `QueryFilter3d` 支持 1 个 `exclude_body` 外加最多 4 个内联 `excluded_bodies`（通过 `.exclude_bodies(&ids)?`）。 | 对于包含内层刚体与 12–20 根骨骼布娃娃/受击盒的角色，可将受击盒隔离到专用的 `CollisionFilter` 层级位以便 BVH 剪枝，或使用 `cast_ray_f64_with_collector` / `cast_shape_with_collector` 仅剔除角色自身的 `body_ids()`，同时保留对其他角色的命中。在密集场景（> 16 个有效命中）中通过 `cast_shape_with_scratch` 复用 `ShapeCastScratch3d` 以实现稳态零分配。 |
+| **排除多刚体自身骨架** | `QueryFilter3d<'a>` 支持 1 个 `exclude_body` 外加任意长度的借用切片 `excluded_bodies: &'a [BodyId]`（通过不会失败的 `.exclude_bodies(&ids)`）。 | 可直接将角色自身的 `body_ids()` 切片传给 `.exclude_bodies(&ids)`，不再受 4 刚体上限约束。对密集骨架仍建议将受击盒隔离到专用的 `CollisionFilter` 层级位以便 BVH 剪枝，并在密集场景（> 16 个有效命中）中通过 `cast_shape_with_scratch` 复用 `ShapeCastScratch3d` 以实现稳态零分配。 |
 | **刚体 vs `ArticulationTree`** | `cast_ray` 与 `cast_shape` 仅查询刚体；约化坐标铰接体位于独立的查询通道。 | 默认查询会自动忽略 `ArticulatedRagdoll3d` 连杆。当射线或扫掠需要同时命中铰接桥、起重机或铰接布娃娃连杆时，使用 `cast_ray_articulation` / `cast_shape_articulation` 或统一接口 `cast_ray_all_targets` / `cast_shape_all_targets`（`QueryTarget3d`）。 |
 
 下面这份自包含适配器示例组合了 `256 m` 二次幂对齐的 `render_origin`、`started_inside` 投影回退、`ShapeCastStatus` 分流处理以及可复用的扫掠暂存缓冲区：
@@ -88,7 +88,7 @@ impl RenderOriginBridge {
         max_dist: f32,
         exclude: &[BodyId],
     ) -> Result<Option<(Vec3, Vec3)>, PhysicsError> {
-        let filter = QueryFilter3d::ALL.exclude_bodies(exclude)?;
+        let filter = QueryFilter3d::ALL.exclude_bodies(exclude);
         let world_origin = self.origin + local_origin.to_dvec3();
         let Some(hit) = view.cast_ray_f64(world_origin, -Vec3::Y, max_dist as f64, filter)? else {
             return Ok(None);
@@ -113,7 +113,7 @@ impl RenderOriginBridge {
     ) -> Result<Option<(f32, Vec3)>, PhysicsError> {
         let shape = Shape3d::Sphere(Sphere3d::try_new(radius)?);
         let world_origin = self.origin + local_origin.to_dvec3();
-        let filter = QueryFilter3d::ALL.exclude_bodies(exclude)?;
+        let filter = QueryFilter3d::ALL.exclude_bodies(exclude);
         let hit = view.cast_shape_with_scratch(
             &shape,
             BodyPose3d::new(world_origin, Quat::IDENTITY),

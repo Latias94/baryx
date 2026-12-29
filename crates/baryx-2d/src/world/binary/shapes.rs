@@ -205,11 +205,7 @@ pub(super) fn encode(
     for s in &world.shapes {
         record_write(&mut w, s)?;
     }
-    // Legacy frames imply ascending slot order. Only histories with a slot-recycling
-    // order inversion emit canonical 1-based dense ranks for live shapes.
-    for &rank in world.shape_order_ranks().iter() {
-        w.u32(rank)?;
-    }
+    baryx_core::binary::encode_shape_order(&mut w, world.shape_order_ranks())?;
     Ok(())
 }
 pub(super) fn decode(
@@ -240,7 +236,6 @@ pub(super) fn decode(
         &mut r,
         live as usize,
         world.shape_ids.epoch(),
-        None,
         &mut ranks,
     )? {
         for (shape, rank) in world.shapes.iter_mut().filter(|s| s.alive).zip(ranks) {

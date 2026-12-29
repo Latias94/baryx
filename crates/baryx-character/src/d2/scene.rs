@@ -37,8 +37,7 @@ macro_rules! bind_scene {
             q: $rotation,
         });
         let radius = (bounds.max - bounds.min).length() * 0.5;
-        let (effective_filter, overflow_excluded) =
-            super::geometry::merge_proxy_filter_2d($owner.filter, $owner.proxy);
+        let effective_filter = $owner.filter.exclude_bodies(&$owner.excluded_bodies);
         let solid_filter = QueryFilter2d {
             sensor_mode: SensorMode::Exclude,
             ..effective_filter
@@ -54,7 +53,6 @@ macro_rules! bind_scene {
             back_face_mode: $owner.back_face_mode,
             follow_platform_rotation: $owner.follow_platform_rotation,
             enhanced_internal_edge_removal: $cfg.enhanced_internal_edge_removal,
-            overflow_excluded,
             scratch: &mut $owner.query_scratch,
             surfaces: &$owner.surfaces,
             ignored: $owner.ignored_surface,
@@ -104,12 +102,11 @@ macro_rules! scene2d {
             pub(super) rotation: Rot2,
             pub(super) start_rotation: Rot2,
             pub(super) shape_offset: Vec2,
-            pub(super) filter: QueryFilter2d,
-            pub(super) solid_filter: QueryFilter2d,
+            pub(super) filter: QueryFilter2d<'a>,
+            pub(super) solid_filter: QueryFilter2d<'a>,
             pub(super) back_face_mode: BackFaceMode2d,
             pub(super) follow_platform_rotation: bool,
             pub(super) enhanced_internal_edge_removal: bool,
-            pub(super) overflow_excluded: Option<BodyId>,
             pub(super) scratch: &'a mut QueryScratch2d<$point>,
             pub(super) surfaces: &'a OneWaySurfaces2d,
             pub(super) ignored: Option<Surface>,
@@ -316,8 +313,7 @@ macro_rules! scene2d {
                     body: hit.body,
                     shape: hit.shape,
                 };
-                if self.overflow_excluded == Some(hit.body)
-                    || (self.back_face_mode == BackFaceMode2d::IgnoreBackFaces && hit.back_face)
+                if (self.back_face_mode == BackFaceMode2d::IgnoreBackFaces && hit.back_face)
                     || self.ignored == Some(surface)
                     || self.passages.binary_search(&surface).is_ok()
                 {
@@ -350,8 +346,7 @@ macro_rules! scene2d {
                     body: hit.body,
                     shape: hit.shape,
                 };
-                if self.overflow_excluded == Some(hit.body)
-                    || (self.back_face_mode == BackFaceMode2d::IgnoreBackFaces && hit.back_face)
+                if (self.back_face_mode == BackFaceMode2d::IgnoreBackFaces && hit.back_face)
                     || self.ignored == Some(surface)
                     || self.passages.binary_search(&surface).is_ok()
                 {
@@ -624,9 +619,6 @@ macro_rules! scene2d {
                     &mut self.scratch.hits,
                 )?;
                 for &hit in &self.scratch.hits {
-                    if self.overflow_excluded == Some(hit.body) {
-                        continue;
-                    }
                     if self.solid(position, self.rotation, &hit, None) {
                         out.push(lift(self.query, hit));
                     }
@@ -657,9 +649,6 @@ macro_rules! scene2d {
                 )?;
                 out.clear();
                 for &hit in &self.scratch.hits {
-                    if self.overflow_excluded == Some(hit.body) {
-                        continue;
-                    }
                     let lifted = lift(self.query, hit);
                     if lifted.contact.is_sensor {
                         out.push(lifted);
@@ -983,10 +972,8 @@ macro_rules! scene2d {
                             body: hit.body,
                             shape: hit.shape,
                         };
-                        (self.overflow_excluded != Some(hit.body)
-                            && ignored != Some(surface)
-                            && self.surfaces.get(hit.shape).is_some())
-                        .then_some(surface)
+                        (ignored != Some(surface) && self.surfaces.get(hit.shape).is_some())
+                            .then_some(surface)
                     }));
                 self.scratch.candidates.sort_unstable();
                 self.scratch.candidates.dedup();

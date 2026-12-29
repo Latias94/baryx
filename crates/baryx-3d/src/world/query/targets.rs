@@ -2,7 +2,7 @@ use super::*;
 
 /// The generational owner and exact collider of a scene query hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueryTarget3d {
+pub enum ResolvedQueryTarget3d {
     /// A rigid collider, including static chunks.
     Rigid {
         /// Owning body.
@@ -21,14 +21,17 @@ pub enum QueryTarget3d {
 }
 
 impl<P: WorldPos3> QueryContext3d<'_, P> {
-    fn collider(&self, shape: ShapeId) -> Option<(QueryTarget3d, &ShapeDesc3d)> {
+    fn collider(&self, shape: ShapeId) -> Option<(ResolvedQueryTarget3d, &ShapeDesc3d)> {
         #[cfg(feature = "articulation")]
         if let Some((link, desc)) = self.articulation_shape(shape) {
-            return Some((QueryTarget3d::ArticulationLink { link, shape }, desc));
+            return Some((
+                ResolvedQueryTarget3d::ArticulationLink { link, shape },
+                desc,
+            ));
         }
         let slot = self.s.shape(shape).ok()?;
         Some((
-            QueryTarget3d::Rigid {
+            ResolvedQueryTarget3d::Rigid {
                 body: slot.owner,
                 shape,
             },

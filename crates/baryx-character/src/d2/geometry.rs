@@ -5,13 +5,12 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_2d::{
-    BuoyancySurface2d, InternalEdgeRemovingCollector2d, QueryFilter2d, WorldShapeCastHit2d,
+    BuoyancySurface2d, InternalEdgeRemovingCollector2d, WorldShapeCastHit2d,
     geom::{Capsule2d, Circle2d, Shape2d},
 };
 use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
-    id::BodyId,
     math::{DVec2, Rot2, Transform2, Vec2, atan2},
 };
 
@@ -194,27 +193,6 @@ pub(super) fn inflate_shape_2d(shape: &Shape2d, extra: f32) -> Shape2d {
         }
         _ => shape.clone(),
     }
-}
-
-pub(super) fn merge_proxy_filter_2d(
-    mut filter: QueryFilter2d,
-    proxy: Option<BodyId>,
-) -> (QueryFilter2d, Option<BodyId>) {
-    let mut overflow_excluded = None;
-    if let Some(proxy_id) = proxy {
-        // Exclude BOTH proxy and user exclude_body BEFORE narrowphase and InternalEdgeRemovingCollector2d (CPR-P1-11).
-        if filter.exclude_body.is_none() || filter.exclude_body == Some(proxy_id) {
-            filter.exclude_body = Some(proxy_id);
-        } else if filter.excluded_bodies.contains(&Some(proxy_id)) {
-            // Already excluded inline.
-        } else if let Some(slot) = filter.excluded_bodies.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(proxy_id);
-        } else {
-            overflow_excluded = filter.exclude_body;
-            filter.exclude_body = Some(proxy_id);
-        }
-    }
-    (filter, overflow_excluded)
 }
 
 pub(super) fn conveyor_velocity_2d(
