@@ -206,6 +206,56 @@ pub fn distance_to_point_2d(s: &impl ProjectPoint2d, t: Transform2, p: Vec2) -> 
     try_project_point_2d(s, t, p, SimdMode::Auto).map(|h| h.distance)
 }
 
+// Match PlacedCore's f64 rotation and subtraction order. At extremes or
+// ambiguous boundaries let projection decide, including medial-axis ties.
+pub(crate) fn primitive_contains(shape: &Shape2d, t: Transform2, point: Vec2) -> Option<bool> {
+    const SAFE: f32 = f32::MAX / 16.;
+    let safe = |v: Vec2| v.x.abs() < SAFE && v.y.abs() < SAFE;
+    if !safe(t.p) || !safe(point) {
+        return None;
+    }
+    let p = wide(point) - wide(t.p);
+    let (c, s) = (f64::from(t.q.cos), f64::from(t.q.sin));
+    let rotate = |v: Vec2| {
+        let v = wide(v);
+        DVec2::new(c * v.x - s * v.y, s * v.x + c * v.y)
+    };
+    let radial = |d2: f64, r: f32| {
+        let r2 = f64::from(r) * f64::from(r);
+        ((d2 - r2).abs() > 8. * f64::EPSILON * r2).then_some(d2 < r2)
+    };
+    match shape {
+        Shape2d::Box(b) if safe(b.half_extents) => {
+            let h = wide(b.half_extents);
+            if t.q == baryx_foundation::math::Rot2::IDENTITY {
+                return Some(p.x.abs() <= h.x && p.y.abs() <= h.y);
+            }
+            // A validated rotation need not have exactly unit length.
+            let a = rotate(b.half_extents);
+            let b = rotate(Vec2::new(-b.half_extents.x, b.half_extents.y));
+            Some(contains(&[-a, -b, a, b], p))
+        }
+        Shape2d::Circle(v) if safe(v.center) && v.radius < SAFE => {
+            radial((p - rotate(v.center)).length_squared(), v.radius)
+        }
+        Shape2d::Capsule(v) if safe(v.a) && safe(v.b) && v.radius < SAFE => {
+            let (a, b) = (rotate(v.a), rotate(v.b));
+            let (q, t) = foot(p, a, b);
+            if t <= 0. || t >= 1. {
+                return radial((p - q).length_squared(), v.radius);
+            }
+            let e = b - a;
+            let ap = p - a;
+            let side = e.perp_dot(ap);
+            if side.abs() <= 8. * f64::EPSILON * ((e.x * ap.y).abs() + (e.y * ap.x).abs()) {
+                return None;
+            }
+            radial(side * side / e.length_squared(), v.radius)
+        }
+        _ => None,
+    }
+}
+
 fn foot(p: DVec2, a: DVec2, b: DVec2) -> (DVec2, f64) {
     let e = b - a;
     let t = if e.length_squared() == 0. {

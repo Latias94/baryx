@@ -64,35 +64,42 @@ impl RayDirection2d {
         if !crate::valid_tf(tf) || shape.validate().is_err() {
             return None;
         }
-        let mut hit = self.cast_primitive(shape.primitive(), tf, origin, max_t)?;
-        hit.normal = hit.normal.flush_subnormal();
-        hit.point = hit.point.flush_subnormal();
-        hit.t = canonicalize_zero_f32(flush_subnormal_f32(hit.t));
-        (hit.point.is_finite() && hit.normal.is_finite() && hit.t.is_finite()).then_some(hit)
+        self.candidate(shape, tf, origin, max_t)?.finish()
     }
 
+    /// Intersect a validated fixture, deferring world-space reconstruction.
+    #[doc(hidden)]
     #[inline]
-    fn cast_primitive(
+    pub fn candidate(
         &self,
         shape: &Shape2d,
         tf: Transform2,
         origin: Vec2,
         max_t: f32,
-    ) -> Option<ShapeRayHit2d> {
+    ) -> Option<RayCandidate2d> {
+        let shape = shape.primitive();
         if !origin.is_finite() || !self.dir.is_finite() || !max_t.is_finite() || max_t < 0.0 {
             return None;
         }
         if self.length == 0.0 {
-            return point_in_shape_2d(shape, tf, origin).then_some(ShapeRayHit2d {
-                t: 0.0,
+            return point_in_shape_2d(shape, tf, origin).then_some(RayCandidate2d {
+                t: 0.,
+                exact: 0.,
                 normal: Vec2::Y,
-                point: origin,
+                origin,
+                dir: self.dir,
+                q: baryx_foundation::math::Rot2::IDENTITY,
             });
         }
         let scaled_max_t = min_f64((max_t as f64) * self.length, f32::MAX as f64) as f32;
 
-        let local_origin = tf.q.inv_rotate(narrow(wide(origin) - wide(tf.p)));
-        let local_dir = tf.q.inv_rotate(self.unit);
+        let delta = narrow(wide(origin) - wide(tf.p));
+        let (local_origin, local_dir) =
+            if tf.q == baryx_foundation::math::Rot2::IDENTITY && delta.is_finite() {
+                (delta, self.unit)
+            } else {
+                (tf.q.inv_rotate(delta), tf.q.inv_rotate(self.unit))
+            };
 
         let local_hit = match *shape {
             Shape2d::Scaled(_) => return None,
@@ -119,23 +126,64 @@ impl RayDirection2d {
         }?;
 
         let t_f64 = clamp_f64((local_hit.t as f64) / self.length, 0.0, max_t as f64);
-        let t = t_f64 as f32;
-        let point = Vec2::new(
-            ((origin.x as f64) + (self.dir.x as f64) * t_f64) as f32,
-            ((origin.y as f64) + (self.dir.y as f64) * t_f64) as f32,
-        );
-        Some(ShapeRayHit2d {
-            t,
-            normal: tf.q.rotate(local_hit.normal).normalize_or_zero(),
+        let candidate = RayCandidate2d {
+            t: canonicalize_zero_f32(flush_subnormal_f32(t_f64 as f32)),
+            exact: t_f64,
+            normal: local_hit.normal,
+            origin,
+            dir: self.dir,
+            q: tf.q,
+        };
+        // An overflowing point must never displace another valid candidate.
+        if !candidate.t.is_finite() || !candidate.normal.is_finite() {
+            return None;
+        }
+        if origin.x.abs() > f32::MAX * 0.5
+            || origin.y.abs() > f32::MAX * 0.5
+            || t_f64 * f64::from(max_f32(self.dir.x.abs(), self.dir.y.abs()))
+                > f64::from(f32::MAX) * 0.5
+        {
+            candidate.finish()?;
+        }
+        Some(candidate)
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct RayCandidate2d {
+    pub t: f32,
+    exact: f64,
+    normal: Vec2,
+    origin: Vec2,
+    dir: Vec2,
+    q: baryx_foundation::math::Rot2,
+}
+impl RayCandidate2d {
+    #[inline]
+    pub fn finish(self) -> Option<ShapeRayHit2d> {
+        let point = narrow(wide(self.origin) + wide(self.dir) * self.exact).flush_subnormal();
+        let normal = self
+            .q
+            .rotate(self.normal)
+            .normalize_or_zero()
+            .flush_subnormal();
+        (point.is_finite() && normal.is_finite()).then_some(ShapeRayHit2d {
+            t: self.t,
             point,
+            normal,
         })
     }
 }
 
 /// Returns `true` if world `point` lies inside or on the boundary of `shape` at `tf`.
 pub fn point_in_shape_2d(shape: &Shape2d, tf: Transform2, point: Vec2) -> bool {
-    // Share the placed, wide-precision core with boundary projection. Inverting
-    // the translation in f32 can erase the gap to an off-center shape.
+    if !point.is_finite() || !crate::valid_tf(tf) || shape.validate().is_err() {
+        return false;
+    }
+    if let Some(inside) = crate::distance::primitive_contains(shape.primitive(), tf, point) {
+        return inside;
+    }
     crate::try_project_point_2d(shape, tf, point, baryx_foundation::simd::SimdMode::Auto)
         .is_some_and(|hit| hit.is_inside)
 }

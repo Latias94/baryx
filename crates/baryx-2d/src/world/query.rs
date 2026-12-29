@@ -62,6 +62,13 @@ impl<'a> QueryFilter2d<'a> {
         self.excluded_bodies = ids;
         self
     }
+    pub(super) fn unrestricted(self) -> bool {
+        self.body_types == 7
+            && self.sensor_mode == SensorMode::Include
+            && self.exclude_body.is_none()
+            && self.exclude_shape.is_none()
+            && self.excluded_bodies.is_empty()
+    }
     pub(super) fn accepts(
         &self,
         w: &World2dCore<impl WorldPos2>,
@@ -253,6 +260,13 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
         self.world.fixture_offset(s, self.anchor)
     }
     fn fixture_transform(&self, s: &ShapeRecord2d) -> Transform2 {
+        if !Pos::DOUBLE && s.local_transform == Transform2::IDENTITY {
+            let body = self.world.bodies[s.body_id.index as usize].transform;
+            return Transform2 {
+                p: body.p - self.local,
+                q: body.q,
+            };
+        }
         self.world
             .bodies
             .relocated_fixture_transform(s, self.anchor)
@@ -292,11 +306,7 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
         };
         // Published leaves already exclude disabled bodies and test both
         // collision masks. Avoid chasing body metadata for unrestricted queries.
-        let unrestricted = filter.body_types == 7
-            && filter.sensor_mode == SensorMode::Include
-            && filter.exclude_body.is_none()
-            && filter.exclude_shape.is_none()
-            && filter.excluded_bodies.is_empty();
+        let unrestricted = filter.unrestricted();
         let mut test = |index: u32| {
             let s = &w.shapes[index as usize];
             if !unrestricted && !filter.accepts(w, index, s) {
@@ -1118,7 +1128,13 @@ macro_rules! queries {
                 let frame = self.frame(tf.p);
                 let ta = start(a, tf.q)?;
                 out.clear();
-                frame.visit(Some(a.compute_aabb(ta)), filter, |id, s, tb| {
+                let bounds = match a.primitive() {
+                    Shape2d::Box(b) if ta.q == Rot2::IDENTITY => {
+                        Aabb2::new(-b.half_extents, b.half_extents)
+                    }
+                    _ => a.compute_aabb(ta),
+                };
+                frame.visit(Some(bounds), filter, |id, s, tb| {
                     if aligned_overlap(a, ta, &s.shape, tb).unwrap_or_else(|| {
                         overlap_shape_2d(a, ta, &s.shape, tb, frame.world.config.simd_mode)
                     }) {
@@ -1149,11 +1165,7 @@ macro_rules! queries {
                     return Err(PhysicsError::InvalidParameter);
                 }
                 let w = frame.world;
-                let unrestricted = filter.body_types == 7
-                    && filter.sensor_mode == SensorMode::Include
-                    && filter.exclude_body.is_none()
-                    && filter.exclude_shape.is_none()
-                    && filter.excluded_bodies.is_empty();
+                let unrestricted = filter.unrestricted();
                 let mut best: Option<WorldPointProjection2d<$point>> = None;
                 let mut limit = max_distance;
                 let mut project = |index: u32| {

@@ -448,44 +448,79 @@ impl<P: WorldPos2> storage::World2d<P> {
             return None;
         }
         let direction = RayDirection2d::new(ray.dir);
-        let mut best: Option<WorldRayHit2d> = None;
-        let mut test = |index: u32, max_t: f32, best: &mut Option<WorldRayHit2d>| {
+        let unrestricted = filter.unrestricted();
+        let mut best: Option<(baryx_geom2d::query::RayCandidate2d, ShapeId, Transform2)> = None;
+        let mut test = |index: u32, max_t: f32| {
             let s = self.shapes.get(index as usize)?;
-            if !s.alive || !filter.accepts(self, index, s) {
+            if !s.alive || (!unrestricted && !filter.accepts(self, index, s)) {
                 return None;
             }
             let b = self.bodies.get(s.body_id.index as usize)?;
             let id = ShapeId::from_raw(index, self.shape_ids.generation_of(index)?);
-            if b.quarantined || !predicate(id, s.body_id) {
+            if b.quarantined || b.disabled || !predicate(id, s.body_id) {
                 return None;
             }
-            let tf = self.fixture_transform(s);
-            // The normalized cast may round at its endpoint. Only prune the tree,
-            // never feed another fixture's result back into the shape test.
-            let h = direction.cast(&s.shape, tf, ray.origin, ray.max_t)?;
-            if h.t > max_t {
+            let tf = if !P::DOUBLE && s.local_transform == Transform2::IDENTITY {
+                b.transform
+            } else {
+                self.fixture_transform(s)
+            };
+            // Preserve the original normalization endpoint even after pruning.
+            if !tf.p.is_finite()
+                || !tf.q.is_finite()
+                || abs_f32(tf.q.cos * tf.q.cos + tf.q.sin * tf.q.sin - 1.) >= 0.001
+            {
                 return None;
             }
-            if best.is_none_or(|prev| (h.t, id.raw()) < (prev.t, prev.shape_id.raw())) {
-                *best = Some(WorldRayHit2d {
-                    started_inside: point_in_shape_2d(&s.shape, tf, ray.origin),
-                    t: h.t,
-                    point: h.point,
-                    normal: h.normal,
-                    shape_id: id,
-                    body_id: s.body_id,
-                    user_data: s.user_data,
-                });
+            let hit = direction.candidate(&s.shape, tf, ray.origin, ray.max_t)?;
+            if hit.t > max_t {
+                return None;
             }
-            Some(h.t)
+            if best.is_none_or(|(old, prev, _)| (hit.t, id.raw()) < (old.t, prev.raw())) {
+                best = Some((hit, id, tf));
+            }
+            Some(hit.t)
         };
-        // Slab entries can lie just above the rounded f32 hit. Widen the BVH
-        // clip for direction normalization and the two rounded projections.
+        // Widen for normalization and the two rounded projections.
         let clip = |t: f32| min_f32(ray.max_t, (t * (1. + 8. * f32::EPSILON)).next_up());
-        self.visit_ray_layers(ray, filter.collision, CLOSEST, clip, |leaf_id, bound| {
-            test(leaf_id, bound, &mut best)
-        });
-        best
+        let layers = [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh];
+        if CLOSEST
+            && (ray.dir.x == 0. || ray.dir.y == 0.)
+            && layers.iter().all(|tree| !tree.has_pending())
+        {
+            let mut limit = ray.max_t;
+            for layer in layers {
+                let tree = layer.committed();
+                if tree.node_count() == 0 {
+                    continue;
+                }
+                tree.visit_aabb_sweep_closest(
+                    Aabb2::new(ray.origin, ray.origin),
+                    ray.dir,
+                    limit,
+                    filter.collision,
+                    self.config.simd_mode,
+                    |i| {
+                        limit = min_f32(limit, clip(test(i, limit)?));
+                        Some(limit)
+                    },
+                );
+            }
+        } else {
+            self.visit_ray_layers(ray, filter.collision, CLOSEST, clip, test);
+        }
+        let (candidate, shape_id, tf) = best?;
+        let h = candidate.finish()?;
+        let s = &self.shapes[shape_id.index as usize];
+        Some(WorldRayHit2d {
+            started_inside: point_in_shape_2d(&s.shape, tf, ray.origin),
+            t: h.t,
+            point: h.point,
+            normal: h.normal,
+            shape_id,
+            body_id: s.body_id,
+            user_data: s.user_data,
+        })
     }
 }
 
