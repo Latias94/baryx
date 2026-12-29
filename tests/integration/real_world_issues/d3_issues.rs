@@ -80,11 +80,12 @@ fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
         }
     }
     let mesh = Arc::new(TriMesh3d::try_new(vertices, faces).unwrap());
-    let run = |mode, workers| {
+    let run = |mode, workers, logged| {
         let mut world = World3d::try_with_config(
             GRAVITY_3D,
             SolverConfig {
                 enable_sleeping: false,
+                enable_determinism_log: logged,
                 simd_mode: mode,
                 ..Default::default()
             },
@@ -131,9 +132,11 @@ fn mesh_drop_replays_impact_and_steady_contact_after_restore() {
         }
         branch
     };
-    let reference = run(SimdMode::Scalar4, 1);
-    for &mode in SIMD_MODES {
-        assert_eq!(run(mode, 8), reference);
+    // Logging also forces the unfused pass traversal as an independent oracle.
+    let reference = run(SimdMode::Scalar4, 1, true);
+    for workers in 1..=16 {
+        let mode = SIMD_MODES[(workers - 1) % SIMD_MODES.len()];
+        assert_eq!(run(mode, workers, false), reference, "{mode:?} {workers}");
     }
 }
 
