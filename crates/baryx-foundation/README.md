@@ -10,7 +10,7 @@
 
 | Module | Responsibilities |
 | --- | --- |
-| `bvh` | 128-byte 4-wide SoA `Bvh4` trees (`Bvh4Tree2d`, `Bvh4Tree3d`, `DynamicBvh3d`), `CollisionFilter`, and `f64` slab ray fallback |
+| `bvh` | 128-byte 4-wide SoA `Bvh4` trees (`Bvh4Tree2d`, `Bvh4Tree3d`, `DynamicBvh4_2d`, `DynamicBvh4_3d`), `CollisionFilter`, and `f64` slab ray fallback |
 | `cow` | Paged copy-on-write storage (`PagedCowVec`) and pre-allocated `CowPagePool` (`try_reserve_pages_only`, `try_reserve_directories`) for zero-allocation rollback |
 | `id` | 64-bit generational handles (`BodyId`, `ShapeId`, `JointId`, `CompoundChildId`) backed by a deterministic min-heap `IdPool` |
 | `binary` | Deterministic little-endian framing (`BARYXWLD`, `BARYXDLT`, `BARYXREC`, `BARYXSTR`, `BXLZ` block compression), safe-default `BinaryLimits`, cumulative `BinaryBudget`, and `RecordingLimits` |
@@ -21,7 +21,7 @@
 
 ```toml
 [dependencies]
-baryx-foundation = "0.5"
+baryx-foundation = "0.6"
 ```
 
 ```rust

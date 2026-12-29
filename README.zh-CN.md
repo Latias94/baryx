@@ -52,9 +52,9 @@
 
 ## 为什么选择 Baryx？
 
-- **回滚期间全程保持 SIMD 开启。** 在相同的固定输入与配置下，跨 `Scalar4`、`Sse2`、`Avx2`（8 路宽）、`Neon` 与 `Wasm128` 以及 1–16 个工作线程保持逐比特一致仿真——已通过 **3,090+** 项工作区测试、**118/118** 项 Miri 零 UB 检查（`verim` + `baryx-core`）、Windows x86-64 AVX2 与 Apple Silicon AArch64 NEON 之间 **26/26** 项逐比特一致的 `parity_v1` BLAKE3 摘要校验、`verim` 三平台实机硬件一致校验（`x86_64`、Apple Silicon `aarch64`、`wasm32-wasip1 +simd128` via `wasmtime`）、53 项真实工作室问题回归测试、**256 KiB** 未优化 Debug 线程栈预算门禁，以及 **18/18** 个 WebAssembly 场景验证。
+- **回滚期间全程保持 SIMD 开启。** 在相同的固定输入与配置下，跨 `Scalar4`、`Sse2`、`Avx2`（8 路宽）、`Neon` 与 `Wasm128` 以及 1–16 个工作线程保持逐比特一致仿真——已通过 **3,098** 项工作区测试、**118/118** 项 Miri 零 UB 检查（`verim` + `baryx-core`）、Windows x86-64 AVX2 与 Apple Silicon AArch64 NEON 之间 **26/26** 项逐比特一致的 `parity_v1` BLAKE3 摘要校验、`verim` 三平台实机硬件一致校验（`x86_64`、Apple Silicon `aarch64`、`wasm32-wasip1 +simd128` via `wasmtime`）、53 项真实工作室问题回归测试、**256 KiB** 未优化 Debug 线程栈预算门禁，以及 **18/18** 个 WebAssembly 场景验证。
 - **只为你发布的 crate 付费。** `baryx-2d` 与 `baryx-3d` 按维度严格隔离（`#![no_std]` + `alloc`），13 个工作区库中有 11 个强制启用 `#![forbid(unsafe_code)]`（由 CI 中的 `ci/check_boundaries.py` 强制门禁；库代码中的 `unsafe` 仅严格收口于 `verim` 的 SIMD/`fp_guard` 以及 `baryx-core` 的 `disjoint` 图着色散射写入与常驻线程池，并通过 Miri 零 UB 审计），零内部自旋锁与隐蔽镜像（`ADR-0021`），核心结构全堆化瘦身（`World3d` 仅 920 B、`World3dSnapshot` 仅 56 B），无 C++ 工具链依赖，也无强制 ECS 绑定。
-- **零分配回滚、无锁步进期并发查询、网络纠偏与二进制持久化。** 两级写时复制（CoW）快照（`capture_snapshot`、`restore_snapshot`、`recycle_snapshot`、`RollbackRing` 与通过 `reserve_rollback_capacity` 自动计算的动态 CoW 目录池预算）在三大桌面平台共享未变更页并维持 0 稳态分配；`ReadOnlyQuerySnapshot3d` 支持步进期间完全无锁的并发射线/扫掠查询；宿主持有控制器（`CharacterVirtual`、`RagdollPool3d`、`ArticulatedRagdoll3d`、`SoftBodyController3d`）通过无锁 `RollbackParticipant<P>` 接入回滚；非破坏性 `reconcile_body_state` + `BodyChangeFlags` 在不重置接触热启动的前提下平滑纠偏；`BARYXDLT` 量化帧用于低带宽增量同步；扁平规范二进制 `BARYXWLD` v1 `encode_binary_state` / `decode_binary_state`（默认自动启用安全 `BinaryLimits` 预算；`E10` Full 约 260+ MiB/s 编码、约 220+ MiB/s 解码）配合 `BARYXREC`/`BARYXSTR` 离线双端 1-ULP 回放与双向二进制 `BARYXLI1` 浏览器实时 WebSocket 调试器闭环解决中途加入与失步排查。
+- **零分配回滚、无锁步进期并发查询、网络纠偏与二进制持久化。** 两级写时复制（CoW）快照（`capture_snapshot`、`restore_snapshot`、`recycle_snapshot`、`RollbackRing` 与通过 `reserve_rollback_capacity` 自动计算的动态 CoW 目录池预算）在三大桌面平台共享未变更页并维持 0 稳态分配；`ReadOnlyQuerySnapshot3d` 支持步进期间完全无锁的并发射线/扫掠查询；宿主持有控制器（`CharacterVirtual`、`RagdollPool3d`、`ArticulatedRagdoll3d`、`SoftBodyController3d`）通过无锁 `RollbackParticipant<P>` 接入回滚；非破坏性 `reconcile_body_state` + `BodyChangeFlags` 在不重置接触热启动的前提下平滑纠偏；`BARYXDLT` 量化帧用于低带宽增量同步；扁平规范二进制 `BARYXWLD` v1 `encode_binary_state` / `decode_binary_state`（默认自动启用安全 `BinaryLimits` 预算；`E10` Full 约 314 MiB/s 编码、约 236 MiB/s 解码）配合 `BARYXREC`/`BARYXSTR` 离线双端 1-ULP 回放与双向二进制 `BARYXLI1` 浏览器实时 WebSocket 调试器闭环解决中途加入与失步排查。
 - **一流的 2D / 3D 几何体、地形与宽 SIMD 求解器。** `baryx-2d` 与 `baryx-3d` 均提供 8 路宽 SIMD 接触与刚体关节求解器、统一 RAII 拉取步进（`WorldStep2d` / `WorldStep3d`，通过 `begin_step`/`continue_step`/`continue_step_batched`/`finish_step` 推进并在提前 `drop` 时自动回滚）、无世界纯几何工具套件（`StaticScene2d`/`3d`、`PolylineBvh2d`、`TriangleBvh3d`、`try_project_point`、`shape_distance`、`split_mesh_by_plane_3d`）、`ContactEventKind::Hit` 速度阈值事件、径向爆炸 `explode`、`CoefficientCombineRule` 与自定义材质组合回调、`enable_restitution_propagation`、`enable_dynamic_ccd`、可断裂关节（`JointBrokenEvent`）、浮力与可变复合体。`baryx-2d` 新增 `Wheel`/`Filter`/`Mover`/`Pogo` 关节、统一 `JointSpring2d`、`UserConstraint2d`、`ChainDesc2d`、`decompose_polygon_2d` 与 `apply_wind`；`baryx-3d` 新增 `PathConstraint3d`、`TaperedCylinder3d`、`OffsetCenterOfMassShape3d`、`EmptyShape3d`、支持局部热更新的 `HeightField3d`/`VoxelGrid3d`、QBVH4 `TriMesh3d`、`HalfSpace3d`、`TaperedCapsule3d`、Featherstone RNEA/IK 铰接树以及支持 `Voxel` + CoACD 级 `MeshCut` 与 `BARYXVHC` 缓存的纯 Rust `baryx-vhacd`。
 - **兼顾开放世界超大坐标与 SIMD 性能。** 既可使用统一的相对 `shift_origin(delta)` 对 `f32` / `f64` 世界执行原点平移，也可启用 `f64-world`（`World2dF64` / `World3dF64`）获得双精度位置、横跨刚体与铰接体的 `f64` 空间查询（`cast_ray_f64_all_targets`）、后台地形/体素区块流式加载以及内置相对原点读回。
 - **玩法扩展、二次元柔体次级运动与成熟引擎可观测性。** 提供可组合的 `baryx-character`（完整接触回调、击退、攀爬边缘探测、姿态切换与游泳）、`baryx-vehicle`（轮式/摩托/履带、Pacejka/自定义轮胎曲线、三阶段钩子、ABS/TCS/ESC、空动、自回正与拖车耦合）、`baryx-ragdoll`（RNEA/IK 铰接、双空间控制、闭环约束、局部布娃娃与断肢分离）与 `baryx-softbody`（局部空间惯性缩放、Cosserat 弹性杆双马尾/头发、`LocalCollider3d` 身体代理、各向异性多层布料、`ClothProxySkinning3d`、`WindZone3d`、`TearMode::VertexSplit`、塑性形变、Neo-Hookean FEM 与 LOD）——并配套 `DebugColorMode`、`DebugShapeMode`、`StepProfile2d`/`StepProfile3d`、`BARYXREC` 1-ULP 诊断与实时 WebSocket 调试器。
@@ -74,7 +74,7 @@ cargo run --locked --example hello_3d
 
 ```toml
 [dependencies]
-baryx = "0.5"
+baryx = "0.6"
 ```
 
 ### 2D · 让一个圆形自由下落一步
@@ -116,40 +116,41 @@ fn main() -> Result<(), PhysicsError> {
 
 ## 基准测试
 
-以下数据来自 [跨引擎基准测试套件](https://github.com/Latias94/baryx/tree/main/bench/compare) 的顺序空闲 CPU Release 实测（Windows x64，8C/16T AVX2，Rust 1.100.0）。全部 7 个引擎列共享同一套 C17 场景生成器与独立的 `f64` 稳定性判据（oracle）。**数值越低越快**；**`FAIL`** 表示引擎违反了共享的穿透、漂移、关节误差、穿隧或休眠门禁（并非崩溃），不参与优胜统计。
+以下数据来自 [跨引擎基准测试套件](https://github.com/Latias94/baryx/tree/main/bench/compare) 的顺序 Release 实测（`v0.6.0`，Intel Core i7-11700 8C/16T AVX2，Windows 11 x64，Rust 1.100.0，MSVC；Jolt 5.7.0 开启 `CROSS_PLATFORM_DETERMINISTIC=ON`）。全部 7 个引擎列共享同一套 C17 场景生成器、默认求解参数（未做单场景特调）与独立的 `f64` 稳定性判据（oracle）。**数值越低越快**；**`FAIL`** 表示引擎违反了共享的穿透、漂移、关节误差、穿隧或休眠门禁（并非崩溃），不参与优胜统计。
 
-### 物理通过率总览（Tier-1 稳定性门禁负载）
+### 稳定性门禁通过率总览（`physics-compare --suite core`，默认参数）
 
-| 维度 | 负载数 | Baryx | Box3D / Box2D | PhysX 5.1.3 TGS | Jolt 5.7.0 | Rapier 0.36.1 |
+| 套件 | 场景行 | Baryx 0.6 | Box3D / Box2D | PhysX 5.1.3 TGS | Rapier 0.36.1 | Jolt 5.7.0 (Det) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **2D** | 10 | **8 / 10 (第 1)** | 6 / 10 (Box2D 3.3.0) | — | — | 4 / 10 |
-| **3D** | 16 | **12 / 16 (第 1)** | 10 / 16 (Box3D 0.2.0) | 9 / 16 | 8 / 16 | 8 / 16 |
+| **3D 仿真**（12×1T + 10×8T） | 22 | **20 / 22（第 1）** | 8 / 22（Box3D 0.2.0） | 8 / 22 | 8 / 22 | 6 / 22 |
+| **2D 仿真**（1T + 8T） | 12 | **10 / 12（第 1）** | 5 / 12（Box2D 3.3.0） | — | 2 / 12 | — |
+| **空间查询**（4×3D + 3×2D） | 7 | **7 / 7** | **7 / 7** | **4 / 4**（3D） | **7 / 7** | **4 / 4**（3D） |
 
-### 精选物理负载（3 次空闲运行中位数）
+`3D-HeavyOnLight-100`、`3D-MixedMesh-2k`、`3D-RainChurn-2k` 与 `3D-Stacks-5k` 在默认配置下仅 Baryx 0.6 全部通过。
 
-| 负载 | 线程数 | Baryx | 同场通过引擎中位数（参考） |
+### 精选 `v0.6.0` 物理仿真与空间查询负载（每步 `p50 ms` / 单次查询 `ns`）
+
+| 负载 | 线程数 | Baryx 0.6 | 同机通过引擎对照（同一套 Oracle） |
 | --- | ---: | ---: | --- |
-| `2D-JointGrid-10k`（19.8k 关节） | 1T / 8T | **2.46 / 1.09 ms** | **1T 与 8T 双项第 1**（Box2D 6.04 / 1.44 ms；Rapier2D FAIL） |
-| `2D-HeavyOnLight-100`（100:1 质量比） | 1T | **0.140 ms** | **唯一通过的 2D 引擎**（Box2D 与 Rapier2D 均 FAIL） |
-| `2D-CCD-Wall`（10k 子弹） | 1T | **23.08 ms** | **唯一通过的 2D 引擎**（Box2D 与 Rapier2D 均 FAIL） |
-| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **237** / 214 ns | **射线检测第 1**（Rapier2D 257 / **179**，Box2D 332 / 442 ns） |
-| `3D-OneIsland-4k`（4k 耦合孤岛） | 8T | **2.47 ms** | **全场第 1**（Rapier3D 2.81，Box3D 3.04；PhysX 与 Jolt 均 FAIL） |
-| `3D-JointGrid-10k`（19.8k 关节） | 8T | 6.63 ms | 以 9.76 mm RMS 通过（Box3D **4.01**；Rapier3D、PhysX 与 Jolt 均 FAIL） |
-| `3D-HeavyOnLight-100`（100:1 质量比） | 1T / 8T | **0.534 / 0.363 ms** | **唯一通过的 3D 引擎**（其余 4 款引擎均 FAIL） |
-| `3D-Sleeping-50k`（50k 休眠刚体） | 1T | 0.256 ms | 约 PhysX（0.514）与 Jolt（0.544）的 2 倍速；Box3D **0.104**；Rapier3D FAIL |
-| `3D-Pyramid-5k`（5k 盒体） | 8T | 4.19 ms | 最紧堆叠精度（穿透 **1.04 mm**）；Box3D **1.96**，PhysX 2.62，Jolt/Rapier 3.93 |
-| `3D-ManyIslands-4k`（4k 刚体） | 8T | 2.06 ms | Jolt **1.13**，PhysX 1.23，Rapier3D 1.31，Box3D 1.39 |
-| `3D-MeshDrop-4k`（32k 三角形网格） | 8T | 5.91 ms | 提速 2.14×，0 漏穿逃逸（Jolt FAIL）；Box3D **0.81**，PhysX 1.49，Rapier3D 2.01 |
-| `3D-RayMesh-128k` / `Raycast-50k` | 1T | 380 / 389 ns | QBVH4 网格射线提速 1.69×（领先 Box3D 451 / 699 ns；PhysX **296** / 382） |
+| `3D-OneIsland-4k`（4k 耦合孤岛） | 1T / 8T | **6.28 / 1.86 ms** | **1T 与 8T 双项第 1**（Box3D 16.45 / 2.75，Rapier3D 16.94 / 2.84；PhysX 与 Jolt FAIL） |
+| `3D-JointGrid-10k`（19.8k 关节） | 1T / 8T | 17.68 / 4.87 ms | Box3D **17.17 / 3.81**；Rapier3D、PhysX 与 Jolt 均 FAIL |
+| `3D-Pyramid-5k`（5k 盒体） | 1T / 8T | 13.18 / 3.63 ms | 快于 Rapier3D（14.64 / 4.33）；PhysX 11.83 / 3.11，Jolt 15.70 / 3.48，Box3D **5.48 / 1.76** |
+| `3D-Sleeping-50k`（50k 休眠刚体） | 1T | 0.319 ms | **比 PhysX（0.508）与 Jolt（0.547）快 1.6–1.7×**；Box3D **0.107**；Rapier3D FAIL |
+| `3D-ManyIslands-4k`（4k 刚体） | 1T / 8T | 6.85 / 1.54 ms | 8T 快于 Rapier3D（1.77）；PhysX 1.46，Box3D 1.08，Jolt **0.89** |
+| `3D-MeshDrop-4k`（32k 三角面网格） | 1T / 8T | 24.79 / 5.06 ms | 0 逃逸（Jolt FAIL）；Rapier3D 8.45 / 2.58，PhysX 4.78 / 1.55，Box3D **2.66 / 0.73** |
+| `3D-CCD-Wall`（10k 子弹） | 1T | 30.99 ms | 接近 PhysX（27.83）；Jolt **7.08**；Rapier3D 与 Box3D 均 FAIL |
+| `2D-JointGrid-10k`（19.8k 关节） | 1T / 8T | **4.75** / 2.88 ms | **1T 比 Box2D（10.80）快 2.27×**；Box2D 8T **1.58**；Rapier2D FAIL |
+| `2D-CCD-Wall`（10k 子弹） | 1T | **26.68 ms** | **比 `v0.5.1` 快 3.0×**，唯一通过的 2D 引擎（Box2D 与 Rapier2D 均 FAIL） |
+| `2D-Sleeping-10k`（10k 休眠刚体） | 1T | 0.131 ms | Box2D **0.050**；Rapier2D FAIL |
+| `3D-CapsuleSweep-50k`（10k 扫掠） | 1T | **526 ns** | **全场第 1**（空载对比 PhysX 794、Jolt 827、Box3D 1,081、Rapier3D 1,563 ns；带载 `552 ns` 对比 PhysX 723 / Rapier 1,614） |
+| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | 391 / 304 ns* | 延迟批量 SAH 建树（`2D-RainChurn-1k` `mut = 79.1 us`；`*` 采自 ~22% 后台 CPU 负载） |
 
-### Phase H 吞吐提速与真实扩展基准（`E1–E15`、`V1`）
+### 全量扩展、持久化与长时压测（`baryx-bench`，**16/16 PASS**）
 
-Phase H 专项性能优化（Windows x86-64 Intel i7-11700 AVX2 空闲 CPU Release 实测，对比 Phase H 前基线，`--quick --profile` 与 `--suite extensions --scale quick`，全程保持跨指令集与 1–16 线程 0 比特偏差）：
+全部 16 项全规模门禁（`--suite extensions --scale full`）均通过，全部运行时扩展负载（`E1–E8`、`E11–E15`）维持 **0 稳态堆分配** 与跨 ISA / 1–16 线程 0 比特偏差：
 
-- **核心 3D 门禁**：`b1`（30×30 盒体金字塔，9,265 接触点）1T `21.44 → 11.64 ms`（**1.84×**，`narrow 8.60 → 1.98 ms`）、8T `5.19 → 3.46 ms`（**1.50×**，`merge 0.93 → 0.12 ms`，`spread_z_m = 0.0000000`）；`b2`（100×50 盒体堆叠）1T `6.81 → 5.45 ms`（**1.25×**）、8T `3.05 → 1.94 ms`（**1.58×**）；`b6`（关节网格，10 子步）1T `39.25 → 30.49 ms`（**1.29×**）、8T `12.40 → 7.89 ms`（**1.57×**，`graph 1.34 → 0.31 ms`，`store 0.61 → 0.14 ms`，`finalize 2.44 → 0.75 ms`）。
-- **扩展与质量门禁（`16/16 PASS`，`E1–E8` 与 `E11–E15` 全程 0 稳态分配）**：`E4` 布料 `0.622 → 0.083 ms`（**7.51×**）、`E6` 刚柔耦合 `1.491 → 0.200 ms`（**7.45×**）、`E11` 二次元长发百褶裙 `2.329 → 0.574 ms`（**4.06×**）、`E2` 6 辆混合载具 `2.840 → 0.863 ms`（**3.29×**）、`E5` Neo-Hookean FEM `0.295 → 0.124 ms`（**2.39×**）、`E3` 6 具布娃娃 `1.752 → 1.277 ms`（**1.37×**）、`E10` 二进制编解码 `0.347 → 0.253 ms`（编码 `220 → 259 MiB/s`、解码 `154 → 219 MiB/s`）、`E14` 深度回滚 `0.825 → 0.699 ms`。在 Release Full（`E1–E10`）基线上，全部 8 项运行时扩展维持 **0 稳态堆分配**（256 个 `CharacterVirtual3d` **2.24 ms**、24 辆混合载具 **10.02 ms**、24 具布娃娃 **6.48 ms**、900 质点布料 **2.18 ms**、1,296 四面体 FEM **3.48 ms**，`BARYXWLD` v1 编码 **228.3 MiB/s** / 解码 **199.7 MiB/s**）。
-
-- **Phase H2/H3（`v0.5`）3D 吞吐与全量扩展（`16/16 PASS`）**：在空载 CPU Release 实测（`physics-compare --engine baryx` 与 `baryx-bench --suite extensions --scale full`，保持 1T == 8T 逐位一致且 `E1–E8`、`E11–E15` 稳态 0 分配）下，`3D-MeshDrop-4k` 8T `p99` 从 **`4,084.4 → 9.71 ms`（降幅 421×）**、`mean` 从 **`545.9 → 5.32 ms`（102.7×）**（1T `p99` `4,762.5 → 46.25 ms`、`mean` `773.9 → 24.98 ms`），彻底消除旋转网格 CCD 长尾尖峰；`3D-ManyIslands-4k` 8T `2.04 → 1.42 ms`（**-30.4%**）；`3D-OneIsland-4k` 8T `2.47 → 1.66 ms`（**-32.9%**）；`3D-JointGrid-10k` 8T `4.94 → 4.12 ms`（**-16.5%**）；`3D-Pyramid-5k` 1T/8T `13.36 / 3.48 → 11.39 / 3.34 ms`；`B3` 休眠刚体 `5k → 50k` 保持平坦 `O(1)`（`0.167 → 0.165 ms`，0 次冷扫描）；全量扩展降至 `E2` 24 辆载具 **3.77 ms**、`E4` 900 质点布料 **1.11 ms**、`E6` 刚柔耦合 **0.86 ms**、`E11` 二次元发丝+百褶裙 **2.47 ms**（0 穿透、0 分配）。
+- **玩法与柔体运行时（`p50 ms`，0 稳态分配）**：`E1` 256 个 `CharacterVirtual3d` **2.85 ms**、`E2` 24 辆混合载具 **5.04 ms**、`E3` 24 具布娃娃 **6.83 ms**、`E4` 900 质点布料 **1.13 ms**、`E5` 1,296 四面体 Neo-Hookean FEM **3.37 ms**（0 翻转）、`E6` 4 片布料+动球 **0.865 ms**、`E7` 64 刚体浮力 **1.29 ms**（空载，比 `v0.5.1` 快 **3.19×**）、`E11` 二次元长发+双层裙 **2.01 ms**（空载，0 穿模）、`E13` 16 具主动 `PhysicsControl` 铰接布娃娃 **2.88 ms**、`E14` 36 槽深度回滚环 **1.29 ms**（0 分歧）。
+- **持久化、VHACD 与长时浸泡压测**：`E10` `BARYXWLD` v1 编码 **314.3 MiB/s** / 解码 **235.9 MiB/s**（`186.5 KiB`，0 重编码差异 / 0 回放偏差）；`V1` `baryx-vhacd` `MeshCut` 较 `v0.5.1` 减少 55% 分配量；`B1`/`B5`/`B6` 3,600 帧长时压测 **3/3 PASS**，其中 `B5` 50k 休眠/唤醒活跃树与休眠树全量 BVH 重建均降至 **0 次**（`v0.5.1` 为 140 次），`B6` 10k 关节网格 8T 空载 `p99 = 9.24 ms`（`3.56 mm` RMS）。
 
 ### 独立数学库 `verim`（`verim-bench`，ns/op，3 次中位数，16,384 项/批）
 
@@ -163,7 +164,7 @@ Phase H 专项性能优化（Windows x86-64 Intel i7-11700 AVX2 空闲 CPU Relea
 | `Mat4` 求逆（`_or_zero`） | **9.952** | **比 `nalgebra` 快 3.63×**（`36.136`） | `powf`（`f32`） | `11.859` | **2.831** | **2.59× 快于 `std`**，**17.7× 快于 `simba + libm_force`** |
 | `Vec3::normalize_or_zero` | **1.574** | 溢出与次正规数安全（`glam` `1.505`） | `f64` distance / `slab_aabb` | `0.980` / `1.511` | **0.828** / **0.849** | 5 后端零 FMA `Simd64` |
 
-完整评测方法、p99 尾延迟、`E1–E15` 与 `V1` 明细、Phase H 分阶段耗时、`v0.3.0` GitHub Actions CI 验证记录（3D Tier-1 稳定性通过率升至 **14 / 16**，`3D-MixedMesh-2k` 与 `3D-RainChurn-2k` 均已通过，外加 10,000 帧嵌套回滚 `d3` 与 1..=16 线程跨扩展长时压测全绿）、四元数网络量化耗时（`u32` 打包/解包 **11.372 / 7.601 ns**，`u64` **10.594 / 7.778 ns**）以及复现命令详见 [基准测试方法指南](https://frankorz.com/baryx/zh-cn/benchmarks/overview/)。
+完整评测方法、p99 尾延迟、`E1–E15` 与 `V1` 明细、四元数网络量化耗时（`u32` 打包/解包 **11.372 / 7.601 ns**，`u64` **10.594 / 7.778 ns**）以及复现命令详见 [基准测试方法指南](https://frankorz.com/baryx/zh-cn/benchmarks/overview/)。
 
 [完整基准测试方法](https://frankorz.com/baryx/zh-cn/benchmarks/overview/) · [`verim` 数学基准测试](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) · [测试夹具与门禁](https://github.com/Latias94/baryx/blob/main/bench/README.md) · [跨引擎评测框架](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md)
 
@@ -193,7 +194,7 @@ Phase H 专项性能优化（Windows x86-64 Intel i7-11700 AVX2 空闲 CPU Relea
 
 ```toml
 [dependencies]
-baryx = { version = "0.5", default-features = false, features = ["3d"] }
+baryx = { version = "0.6", default-features = false, features = ["3d"] }
 ```
 
 | Feature | 作用 |

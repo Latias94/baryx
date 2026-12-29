@@ -25,7 +25,7 @@
    - 按 render_origin 相对坐标读回布娃娃姿态，随后执行次级动画（头发/布料）
 ```
 
-- **查询纪元规范与无锁 Read-During-Step**：`world.sync_queries()?` 返回一个借用的 `QueryView3d<'_, P>`（其 `Deref` 目标为 `&World3dCore<P>`）。可在多个并行只读系统之间自由共享该不可变借用，随后在调用 `apply_batch_ordered`、`step` 或任何会修改世界的扩展方法之前将其释放。若引擎需要在 `step()` 推进物理的**同一时间**由其他线程并发执行 AI/渲染射线查询，请在步进前调用 `world.capture_query_snapshot()`（或复用 `world.capture_query_snapshot_into(&mut snap)` 维持稳态零分配）捕获独立的 `ReadOnlyQuerySnapshot3d<P>`，读线程可在写线程步进期间完全无锁地查询该冻结纪元。
+- **延迟批量 BVH 发布与查询纪元规范（`2d` & `3d`）**：`World2d` 与 `World3d` 均将静/动态 BVH 发布和规范形状排序推迟到 `sync_queries()` 或 `step()` 执行。批量加载场景、地形区块或刚体波次时，应先集中写入再统一调用一次 `world.sync_queries()?`，让静态 BVH 一次性构建最优 SAH 树（流式增量插入静态地形时也会通过几何倍增 SAH 重建自动自愈，同步后的 `diff_world_state_*` 与 `state_digest` 保持稳态零分配）。即便尚未同步，直接调用 `&self` 查询也会通过 pending 回退路径看到最新修改，但先调 `sync_queries()?` 才能跑满 BVH 吞吐。`world.sync_queries()?` 返回可 `Deref` 到世界核心的借用 `QueryView2d<'_, P>` / `QueryView3d<'_, P>`，可在多个并行只读系统间自由共享，并在调用 `apply_batch_ordered`、`step` 或任何修改世界的扩展方法之前释放。在 3D 中，若引擎需要在 `step()` 推进物理的**同一时间**由其他线程并发执行 AI/渲染射线查询，请在步进前调用 `world.capture_query_snapshot()`（或复用 `world.capture_query_snapshot_into(&mut snap)` 维持稳态零分配）捕获独立的 `ReadOnlyQuerySnapshot3d<P>`，读线程可在写线程步进期间完全无锁地查询该冻结纪元。
 - **原子批处理生命周期与隔离事件监控**：批量生成或销毁刚体波次时优先使用 `world.create_bodies_batch(&items)` 与 `world.destroy_bodies_batch(&ids)` 以获得原子语义；每步之后检查 `world.events().quarantined`（`QuarantineEvent`），及时记录或回收出现数值异常的刚体与铰接树，避免异常对象静默停摆。
 - **避免全实体遍历扫描**：遍历 `world.moved_bodies()` 而非世界中的全部刚体。休眠刚体与静态刚体不会产生任何移动记录。将完整的宿主实体标识位存入 `BodyDesc3d::user_data`，并在写回变换前校验实体存活状态。
 - **渲染插值与瞬移处理**：使用固定步长余数 `alpha` 在 `record.prev_pose` 与 `record.pose` 之间平滑插值。当 `record.teleported` 为 `true`——或刚刚完成回滚快照恢复时——直接贴合视觉变换并重置插值基准，防止物体在画面上拖影拉丝。
