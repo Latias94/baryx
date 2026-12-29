@@ -4,6 +4,9 @@ use super::*;
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn propagate_joint_wakes(&mut self) {
+        if self.bodies.sleeping_count() == 0 && self.custom.is_empty() {
+            return;
+        }
         loop {
             let before = self.active.len();
             for &ji in &self.active_joints {
@@ -85,6 +88,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         dt: f32,
         filter: &dyn PureParallelContactFilter,
         isolated: &[BodyId],
+        scheduler: &dyn TaskScheduler,
     ) -> Result<(), PhysicsError> {
         self.disabled_pairs.clear();
 
@@ -97,19 +101,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.moved_bodies.clear();
         self.last_log.clear();
 
-        // Count during validation so a rollback, retry or slot reuse cannot leave
-        // a stale count. Only parked dynamics can join the active set below.
-        let mut active_kinematics = 0usize;
-        // Keep prior poses through both discrete and continuous one-way tests.
-        for &idx in &self.active {
-            let Some(slot) = self.body_slots.get(idx).copied() else {
-                continue;
-            };
-            if !slot.is_alive() || self.bodies[idx].quarantined {
-                continue;
-            }
-            let b = &mut self.bodies[idx];
-            if isolated.iter().any(|id| id.index as usize == idx)
+        // Only parked dynamics can join later. Commit exceptional rows in slot order.
+        use core::sync::atomic::{AtomicBool, Ordering};
+        let invalid = AtomicBool::new(false);
+        let kinematics = AtomicBool::new(false);
+        let bad = |idx: usize, b: &BodyData2d| {
+            isolated.iter().any(|id| id.index as usize == idx)
                 || !b.transform.p.is_finite()
                 || !b.transform.q.is_finite()
                 || !b.lin_vel.is_finite()
@@ -117,7 +114,39 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 || !b.world_center.is_finite()
                 || !b.force.is_finite()
                 || !b.torque.is_finite()
-            {
+        };
+        let (ids, rows) = self.bodies.awake_rows_mut();
+        baryx_core::disjoint::for_each_dense_chunk(
+            rows,
+            512,
+            baryx_core::scheduler::TaskKind::BroadPhasePairs,
+            scheduler,
+            |base, rows| {
+                let mut kin = false;
+                let mut failed = false;
+                for (&id, (b, _)) in ids[base..].iter().zip(rows) {
+                    let i = id as usize;
+                    failed |= !b.quarantined && bad(i, b);
+                    kin |= self
+                        .body_slots
+                        .get(i)
+                        .is_some_and(|s| s.body_type() == BodyType::Kinematic);
+                }
+                if failed {
+                    invalid.store(true, Ordering::Relaxed);
+                }
+                if kin {
+                    kinematics.store(true, Ordering::Relaxed);
+                }
+            },
+        )?;
+        if invalid.into_inner() {
+            self.active.sort_unstable();
+            for &idx in &self.active {
+                let b = &mut self.bodies[idx];
+                if b.quarantined || !bad(idx, b) {
+                    continue;
+                }
                 if !b.transform.p.is_finite()
                     || !b.transform.q.is_finite()
                     || !b.world_center.is_finite()
@@ -133,22 +162,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 b.awake = false;
                 b.quarantined = true;
                 b.reset_sleep();
-                if slot.body_type() == BodyType::Static {
-                    self.static_bvh_dirty = true;
-                } else {
-                    self.awake_bvh_dirty = true;
-                }
+                self.awake_bvh_dirty = true;
                 if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
                     self.events.quarantined.push(QuarantineEvent {
                         body_id: BodyId::from_raw(idx as u32, gen_val),
                         reason: PhysicsError::NonFinite,
                     });
                 }
-            } else if slot.body_type() == BodyType::Kinematic {
-                active_kinematics += 1;
             }
         }
-
         // Stage 1: publish edits and sweep kinematics before collecting awake pairs.
         if !self.events.quarantined.is_empty() {
             self.active.retain(|&i| self.bodies[i].awake);
@@ -163,7 +185,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.commit_query_epoch();
         self.refresh_joints();
         self.check_static_edits(filter);
-        if active_kinematics != 0 {
+        if kinematics.into_inner() {
             self.wake_swept_sleepers(dt, filter);
         }
         self.propagate_joint_wakes();
@@ -380,7 +402,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
         let filter = filter.unwrap_or(&AllowAllContactFilter);
-        self.step_stage_broadphase(tick, dt, filter, isolated)?;
+        self.step_stage_broadphase(tick, dt, filter, isolated, scheduler)?;
         self.step_stage_narrowphase(tick, filter, hooks, scheduler)?;
         let (cacheable, mut prep) = self.step_stage_islands_and_prepare(tick, dt, scheduler)?;
 

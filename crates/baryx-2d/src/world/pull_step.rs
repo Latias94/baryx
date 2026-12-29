@@ -117,7 +117,13 @@ impl<'a> PullStepCore<'a> {
                     Err(PhysicsError::InvalidParameter)
                 } else {
                     let isolated = core::mem::take(&mut world.trial.isolated);
-                    let r = world.step_stage_broadphase(self.tick, self.dt, self.filter, &isolated);
+                    let r = world.step_stage_broadphase(
+                        self.tick,
+                        self.dt,
+                        self.filter,
+                        &isolated,
+                        self.scheduler,
+                    );
                     world.trial.isolated = isolated;
                     if r.is_ok() {
                         self.executed_stages_mask |= 1 << 0;

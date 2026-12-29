@@ -271,6 +271,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
     pub(super) fn gather_pairs(&mut self) -> Result<(), PhysicsError> {
         self.refresh_pairs()?;
+        self.candidate_pairs.clear();
+        if self.pair_table.is_empty() {
+            return Ok(());
+        }
         // The tree's extra margin is historical. Only exact padded overlaps may
         // enter the canonical pair stream, including immediately after rollback.
         let pad = Vec2::splat(max_f32(
@@ -281,7 +285,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let a = self.shapes[i as usize].aabb;
             Aabb2::new(a.min - pad, a.max + pad)
         };
-        self.candidate_pairs.clear();
         for &i in &self.active {
             self.pair_table.visit_body_pairs(i as u32, |key| {
                 let (a, b) = key.shapes();

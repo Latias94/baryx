@@ -156,6 +156,10 @@ impl<P: WorldPos2> BodyStore<P> {
     ) -> impl ExactSizeIterator<Item = &BodyData2d> + DoubleEndedIterator + Clone {
         (0..self.len()).map(|i| &self[i])
     }
+    pub(super) fn awake_rows_mut(&mut self) -> (&[u32], &mut [Row<P>]) {
+        let set = &mut self.sets.awake_set;
+        (&set.body_indices, &mut set.sims)
+    }
     pub(super) fn awake(&self) -> &[u32] {
         &self.sets.awake_set.body_indices
     }

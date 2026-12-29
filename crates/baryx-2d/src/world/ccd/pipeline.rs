@@ -172,6 +172,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<(), PhysicsError> {
         self.ccd_contacts.clear();
         self.ccd_hook_start = self.hook_cache.len();
+        if [&self.awake_bvh, &self.static_bvh, &self.sleeping_bvh]
+            .into_iter()
+            .all(|tree| tree.active_count() == 0 && !tree.has_pending())
+            && self.changed_shapes.is_empty()
+            && self.one_way_count == 0
+        {
+            return Ok(());
+        }
         let fast_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
         let has_fast = self
             .solver_scratch

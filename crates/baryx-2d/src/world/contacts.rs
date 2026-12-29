@@ -162,6 +162,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.publish_edits();
     }
     pub(super) fn update_awake_bounds(&mut self) {
+        // Every edit, migration and restore maintains the live directory,
+        // including unpublished insertions and removals.
+        if self.awake_bvh.active_count() == 0 && !self.awake_bvh.has_pending() {
+            return;
+        }
         for i in 0..self.active.len() {
             self.stage_body(self.active[i]);
         }
