@@ -441,7 +441,13 @@ impl<P: WorldPos3> World3dCore<P> {
         } else {
             None
         };
-        self.epoch = self.epoch.wrapping_add(1);
+        let next_epoch = self.epoch.wrapping_add(1);
+        // Avoid scanning large static scenery on every moving-world tick.
+        // Mixed scenes can explicitly synchronize for repeated queries.
+        if self.layers.awake.active_count() == 0 && self.layers.sleeping.active_count() == 0 {
+            self.publish_static_query(next_epoch);
+        }
+        self.epoch = next_epoch;
         self.s.tick = next_tick;
         self.epoch_kind = QueryEpoch3d::Committed;
         self.finish_moves();

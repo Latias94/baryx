@@ -183,6 +183,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Explicit same-tick spatial publication.
     pub fn sync_queries(&mut self) -> Res<QueryView3d<'_, P>> {
         self.publish()?;
+        self.publish_static_query(self.epoch);
         #[cfg(feature = "articulation")]
         self.s.trees.prepare_ab_caches()?;
         if self.broad.keys.len() > self.broad.table.len() {

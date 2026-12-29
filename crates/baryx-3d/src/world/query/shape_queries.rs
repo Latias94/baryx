@@ -133,15 +133,7 @@ fn primitive_overlap(a: &Shape3d, ta: Transform3, b: &Shape3d, tb: Transform3) -
     match (a.baked(), b.baked()) {
         (Shape3d::Box(a), Shape3d::Box(b)) if ta.q == Quat::IDENTITY && tb.q == Quat::IDENTITY => {
             let delta = (tb.p - ta.p).abs();
-            let gap = delta - a.half_extents - b.half_extents;
-            let pad = (delta + a.half_extents + b.half_extents) * (8. * f32::EPSILON);
-            if gap.x > pad.x || gap.y > pad.y || gap.z > pad.z {
-                Some(false)
-            } else if gap.x < -pad.x && gap.y < -pad.y && gap.z < -pad.z {
-                Some(true)
-            } else {
-                None
-            }
+            box_box_gap(delta, a.half_extents, b.half_extents)
         }
         (Shape3d::Box(b), Shape3d::Sphere(s)) => box_ball_overlap(*b, ta, *s, tb),
         (Shape3d::Sphere(s), Shape3d::Box(b)) => box_ball_overlap(*b, tb, *s, ta),
@@ -161,9 +153,25 @@ fn box_ball_overlap(b: Box3d, tb: Transform3, s: Sphere3d, ts: Transform3) -> Op
     } else {
         tb.q.inv_rotate(center).abs()
     };
+    box_ball_gap(p, h, s.radius)
+}
+#[inline(always)]
+fn box_box_gap(delta: Vec3, a: Vec3, b: Vec3) -> Option<bool> {
+    let gap = delta - a - b;
+    let pad = (delta + a + b) * (8. * f32::EPSILON);
+    if gap.x > pad.x || gap.y > pad.y || gap.z > pad.z {
+        Some(false)
+    } else if gap.x < -pad.x && gap.y < -pad.y && gap.z < -pad.z {
+        Some(true)
+    } else {
+        None
+    }
+}
+#[inline(always)]
+fn box_ball_gap(p: Vec3, h: Vec3, r: f32) -> Option<bool> {
     let offset = (p - h).max(Vec3::ZERO);
     let distance = offset.length_squared();
-    let radius = s.radius * s.radius;
+    let radius = r * r;
     // Preserve the general witness test at the contact boundary.
     let pad = 16. * f32::EPSILON * (distance + radius + (p + h).dot(offset));
     let gap = distance - radius;
@@ -934,7 +942,9 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         out: &mut Vec<ShapeId>,
     ) -> Res {
         self.collect_overlap_shape(a, t.into(), f, out, |_, id| id)?;
-        out.sort_unstable();
+        if out.len() > 1 {
+            out.sort_unstable();
+        }
         Ok(())
     }
     pub(in crate::world) fn collect_overlap_shape<'a, T>(
@@ -956,7 +966,39 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             _ => a.compute_aabb(ta),
         };
         let origin = t.p.to_dvec3();
-        self.visit(t.p.conservative_world_aabb(bounds), f, true, |sh, b| {
+        let area = t.p.conservative_world_aabb(bounds);
+        if !self.static_leaves.is_empty()
+            && f.unrestricted()
+            && ta.q == Quat::IDENTITY
+            && let Shape3d::Box(bx) = a.baked()
+            && self.planes(f).is_empty()
+            && self.s.chunks.entries.is_empty()
+            && let Some(tree) = self.static_only_tree()
+        {
+            let mut fallback = false;
+            tree.query_aabb_with(area, f.collision, self.s.config.simd_mode, |i| {
+                let Some(Some(leaf)) = self.static_leaves.get(i as usize) else {
+                    fallback = true;
+                    return;
+                };
+                let p = leaf.position.sub_to_f32(origin).abs();
+                let hit = if leaf.radius == 0. {
+                    box_box_gap(p, bx.half_extents, leaf.half)
+                } else {
+                    box_ball_gap(p, bx.half_extents, leaf.radius)
+                };
+                match hit {
+                    Some(true) => out.push(map(leaf.body, leaf.id)),
+                    Some(false) => {}
+                    None => fallback = true,
+                }
+            });
+            if !fallback {
+                return Ok(());
+            }
+            out.clear();
+        }
+        self.visit(area, f, true, |sh, b| {
             let desc = sh.data();
             let plane;
             let (shape, tb) = if desc.local_transform == Transform3::IDENTITY

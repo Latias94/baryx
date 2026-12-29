@@ -28,7 +28,68 @@ pub struct ReadOnlyQuerySnapshot3d<P: WorldPos3 = Vec3> {
     #[cfg(feature = "articulation")]
     links: Arc<trees::LinkSnapshot<P>>,
 }
+#[derive(Clone, Copy)]
+pub(in crate::world) struct StaticQueryLeaf3d {
+    pub(super) position: DVec3,
+    pub(super) body: BodyId,
+    pub(super) id: ShapeId,
+    pub(super) half: Vec3,
+    pub(super) radius: f32,
+}
+#[derive(Default)]
+pub(in crate::world) struct StaticQueryCache3d {
+    epoch: Option<u64>,
+    leaves: Vec<Option<StaticQueryLeaf3d>>,
+}
+impl<P: WorldPos3> World3dCore<P> {
+    // No rollback state or publication reader owns this directory. A restore
+    // republishes the trees and advances the epoch before queries can use it.
+    pub(in crate::world) fn publish_static_query(&mut self, next: u64) {
+        if self.dirty {
+            self.static_query.epoch = None;
+            return;
+        }
+        if self.static_query.epoch == Some(self.epoch) {
+            self.static_query.epoch = Some(next);
+            return;
+        }
+        let tree = self.layers.static_tree.committed();
+        let leaves = &mut self.static_query.leaves;
+        leaves.clear();
+        let s = self.s.body_storage();
+        for leaf in tree.leaves() {
+            let i = leaf.leaf_id as usize;
+            let Some(sh) = s.shapes.get(i) else {
+                continue;
+            };
+            let Ok(slot) = s.slot(sh.owner) else {
+                continue;
+            };
+            if slot.set_index != SET_STATIC || sh.data().local_transform != Transform3::IDENTITY {
+                continue;
+            }
+            let b = s.sim(slot);
+            let (half, radius) = match sh.data().shape.baked() {
+                Shape3d::Box(bx) if b.rotation == Quat::IDENTITY => (bx.half_extents, 0.),
+                Shape3d::Sphere(ball) if ball.center == Vec3::ZERO => (Vec3::ZERO, ball.radius),
+                _ => continue,
+            };
+            if leaves.len() <= i {
+                leaves.resize(i + 1, None);
+            }
+            leaves[i] = Some(StaticQueryLeaf3d {
+                position: b.position.to_dvec3(),
+                body: sh.owner,
+                id: sh.id,
+                half,
+                radius,
+            });
+        }
+        self.static_query.epoch = Some(next);
+    }
+}
 pub(in crate::world) struct QueryContext3d<'a, P> {
+    pub(super) static_leaves: &'a [Option<StaticQueryLeaf3d>],
     pub(in crate::world) s: BodyStorageView<'a, P>,
     pub(super) dirty: bool,
     layers: [&'a Bvh4Tree3d; 3],
@@ -54,6 +115,10 @@ impl<P: WorldPos3> BodyStorageView<'_, P> {
     }
 }
 impl<P: WorldPos3> QueryContext3d<'_, P> {
+    pub(super) fn static_only_tree(&self) -> Option<&Bvh4Tree3d> {
+        (self.layers[0].node_count() == 0 && self.layers[1].node_count() == 0)
+            .then_some(self.layers[2])
+    }
     pub(super) fn pending_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.pending
             .iter()
@@ -113,6 +178,11 @@ impl<P: WorldPos3> World3dCore<P> {
         let s = &self.s;
         QueryContext3d {
             dirty: self.dirty,
+            static_leaves: if !self.dirty && self.static_query.epoch == Some(self.epoch) {
+                &self.static_query.leaves
+            } else {
+                &[]
+            },
             pending: &[],
             live: self.dirty.then_some((&self.layers, &self.proxies_by_shape)),
             layers: [
@@ -199,6 +269,7 @@ impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
     pub(super) fn query_context(&self) -> QueryContext3d<'_, P> {
         QueryContext3d {
             dirty: self.dirty,
+            static_leaves: &[],
             pending: &self.pending,
             live: None,
             layers: [&self.awake, &self.sleeping, &self.static_tree],
@@ -318,4 +389,49 @@ fn dirty_query_only_visits_changed_proxies() {
         assert_eq!(out.len(), 1);
     }
     assert!(BOUNDS_READS.get() <= 2, "{}", BOUNDS_READS.get());
+}
+
+#[cfg(test)]
+#[test]
+fn static_overlap_rebinds_edits_reuse_and_restore() {
+    let mut w = World3d::new();
+    let rect = |r| Shape3d::Box(Box3d::try_new(Vec3::splat(r)).unwrap());
+    let position = Vec3::X * 1.5;
+    let b = w.create_body(BodyDesc3d::static_at(position)).unwrap();
+    let id = w.attach_shape(b, ShapeDesc3d::new(rect(1.))).unwrap();
+    let check = |w: &World3d, expected: &[ShapeId]| {
+        let mut hits = Vec::new();
+        w.overlap_shape(
+            &rect(0.75),
+            Transform3::IDENTITY,
+            QueryFilter3d::ALL,
+            &mut hits,
+        )
+        .unwrap();
+        assert_eq!(hits, expected);
+    };
+    w.sync_queries().unwrap();
+    check(&w, &[id]);
+    let mut snapshot = World3dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    w.replace_shape(id, rect(0.25)).unwrap();
+    check(&w, &[]);
+    w.sync_queries().unwrap();
+    check(&w, &[]);
+    w.destroy_body(b).unwrap();
+    w.sync_queries().unwrap();
+    check(&w, &[]);
+    let b = w.create_body(BodyDesc3d::static_at(position)).unwrap();
+    let other = w.attach_shape(b, ShapeDesc3d::new(rect(1.))).unwrap();
+    assert_eq!(id.index, other.index);
+    assert_ne!(id, other);
+    w.sync_queries().unwrap();
+    check(&w, &[other]);
+    w.restore_snapshot(&snapshot).unwrap();
+    check(&w, &[id]);
+    w.sync_queries().unwrap();
+    check(&w, &[id]);
+    w.set_shape_filter(id, CollisionFilter::NONE).unwrap();
+    w.sync_queries().unwrap();
+    check(&w, &[]);
 }
