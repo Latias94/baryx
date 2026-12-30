@@ -89,3 +89,31 @@ path = "fuzz_targets/baryxvhc_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "trimesh_cook"
+path = "fuzz_targets/trimesh_cook.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "voxel_grid_ops"
+path = "fuzz_targets/voxel_grid_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "world2d_api_stateful"
+path = "fuzz_targets/world2d_api_stateful.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "world3d_api_stateful"
+path = "fuzz_targets/world3d_api_stateful.rs"
+test = false
+doc = false
+bench = false

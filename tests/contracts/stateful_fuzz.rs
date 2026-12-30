@@ -19,6 +19,8 @@ use baryx::foundation::{
 };
 
 use crate::DT;
+use baryx::d3::{PhysicsAreaState3d, PhysicsAreaSystem3d};
+use baryx::{TransactionError, d2, d3};
 
 #[derive(Copy, Clone)]
 pub(super) struct SplitMix64(pub(super) u64);
@@ -46,6 +48,7 @@ impl SplitMix64 {
 struct ShadowBody {
     body_type: BodyType,
     can_sleep: bool,
+    fixture: Option<ShapeId>,
 }
 
 #[derive(Clone)]
@@ -132,23 +135,228 @@ impl Shadow {
     }
 }
 
-fn random_shape_2d(rng: &mut SplitMix64) -> Shape2d {
-    match rng.range(3) {
+fn shape_2d(kind: usize) -> Shape2d {
+    match kind {
         0 => Shape2d::Box(Box2d::try_new(Vec2::new(0.4, 0.3)).unwrap()),
         1 => Shape2d::Circle(Circle2d::try_new(0.35).unwrap()),
-        _ => Shape2d::Capsule(Capsule2d::try_vertical(0.3, 0.2).unwrap()),
+        2 => Shape2d::Capsule(Capsule2d::try_vertical(0.3, 0.2).unwrap()),
+        3 => Shape2d::Polygon(
+            d2::ConvexPolygon2d::try_from_points(
+                &[
+                    Vec2::new(-0.4, -0.2),
+                    Vec2::new(0.3, -0.3),
+                    Vec2::new(0.15, 0.4),
+                ],
+                0.0,
+            )
+            .unwrap(),
+        ),
+        _ => Shape2d::Scaled(
+            d2::ScaledShape2d::try_new(
+                shape_2d(3),
+                Vec2::new(if kind == 4 { 1.2 } else { -1.2 }, 0.8),
+            )
+            .unwrap()
+            .into(),
+        ),
     }
 }
 
-fn random_shape_3d(rng: &mut SplitMix64) -> Shape3d {
-    match rng.range(3) {
+fn shape_3d(kind: usize) -> Shape3d {
+    match kind {
         0 => Shape3d::Box(Box3d::try_new(Vec3::new(0.4, 0.3, 0.4)).unwrap()),
         1 => Shape3d::Sphere(Sphere3d::try_new(0.35).unwrap()),
-        _ => Shape3d::Capsule(Capsule3d::try_vertical(0.3, 0.2).unwrap()),
+        2 => Shape3d::Capsule(Capsule3d::try_vertical(0.3, 0.2).unwrap()),
+        3 => Shape3d::Cylinder(d3::Cylinder3d::try_new(0.3, 0.25).unwrap()),
+        4 => Shape3d::TaperedCapsule(d3::TaperedCapsule3d::try_vertical(0.3, 0.25, 0.15).unwrap()),
+        5 => {
+            Shape3d::TaperedCylinder(d3::TaperedCylinder3d::try_new(0.3, 0.25, 0.15, 0.02).unwrap())
+        }
+        6 => Shape3d::ConvexHull(
+            d3::ConvexHull3d::try_from_points(
+                &[
+                    Vec3::X * 0.4,
+                    Vec3::Y * 0.35,
+                    Vec3::Z * 0.3,
+                    Vec3::splat(-0.3),
+                ],
+                0.0,
+            )
+            .unwrap()
+            .into(),
+        ),
+        7 | 8 => Shape3d::Scaled(
+            d3::ScaledShape3d::try_new(
+                shape_3d(0),
+                Vec3::new(if kind == 7 { 1.2 } else { -1.2 }, 0.9, 1.1),
+            )
+            .unwrap()
+            .into(),
+        ),
+        9 => Shape3d::OffsetCenterOfMass(
+            d3::OffsetCenterOfMassShape3d::try_new(shape_3d(0).into(), Vec3::X * 0.1)
+                .unwrap()
+                .into(),
+        ),
+        _ => Shape3d::Empty(d3::EmptyShape3d::try_new(Vec3::ZERO).unwrap()),
     }
+}
+
+fn joint_2d(a: BodyId, b: BodyId, kind: usize) -> JointDesc2d {
+    let z = Vec2::ZERO;
+    match kind {
+        0 => JointDesc2d::revolute(a, b, z, z),
+        1 => JointDesc2d::distance(a, b, z, z, 1.25),
+        2 => JointDesc2d::prismatic(a, b, z, z, Vec2::X),
+        3 => JointDesc2d::weld(a, b, z, z),
+        4 => JointDesc2d::wheel(a, b, z, z, Vec2::Y),
+        5 => JointDesc2d {
+            kind: d2::JointKind2d::Motor {
+                linear_offset: Vec2::X,
+                angular_offset: 0.2,
+                max_force: 5.0,
+                max_torque: 2.0,
+                correction_factor: 0.3,
+            },
+            ..JointDesc2d::weld(a, b, z, z)
+        },
+        _ => return JointDesc2d::filter(a, b),
+    }
+    .with_break_force(200.0)
+    .with_break_torque(80.0)
+}
+
+fn joint_3d(a: BodyId, b: BodyId, kind: usize) -> JointDesc3d {
+    let frame = JointFrame3d::default();
+    match kind {
+        0 => JointDesc3d::revolute(a, b, frame, Some((-1.0, 1.0)), None),
+        1 => JointDesc3d::spherical(a, b, frame),
+        2 => JointDesc3d::prismatic(a, b, frame, Some((-1.0, 1.0)), None),
+        3 => JointDesc3d::distance(a, b, frame, 1.0, 1.5),
+        4 => JointDesc3d::fixed(a, b, frame),
+        5 => JointDesc3d::swing_twist(a, b, frame, d3::SwingTwistJoint3d::new(0.7, 0.6, -0.5, 0.5)),
+        6 => JointDesc3d::gear(a, b, Vec3::X, Vec3::Z, -0.5),
+        7 => JointDesc3d::pulley(
+            a,
+            b,
+            Vec3::new(-2.0, 6.0, 0.0),
+            Vec3::new(2.0, 6.0, 0.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            1.0,
+            9.0,
+            true,
+        ),
+        _ => JointDesc3d::rack_and_pinion(a, b, Vec3::X, Vec3::Z, 0.5),
+    }
+    .with_break_force(200.0)
+    .with_break_torque(80.0)
+}
+
+fn terrain_3d(w: &mut World3d, floor: BodyId) {
+    let dims = [2, 2, 2];
+    let mut halo = d3::VoxelBoundaryHalo3d::try_empty(dims).unwrap();
+    halo.set_face_solid(1, 0, 0, true).unwrap();
+    let shapes = [
+        Shape3d::TriMesh(
+            d3::TriMesh3d::try_new(
+                vec![Vec3::ZERO, Vec3::Z * 2.0, Vec3::new(2.0, 0.5, 0.0)],
+                vec![[0, 1, 2]],
+            )
+            .unwrap()
+            .into(),
+        ),
+        Shape3d::HeightField(
+            d3::HeightField3d::try_new(3, 3, Vec3::ONE, vec![0.0; 9], None, None)
+                .unwrap()
+                .into(),
+        ),
+        Shape3d::Voxels(
+            d3::VoxelGrid3d::try_new(dims, Vec3::ONE, vec![0], None)
+                .unwrap()
+                .into(),
+        ),
+        Shape3d::Voxels(
+            d3::VoxelGrid3d::try_new_with_boundary_halo(
+                dims,
+                Vec3::ONE,
+                vec![0xff],
+                None,
+                Some(halo),
+            )
+            .unwrap()
+            .into(),
+        ),
+        Shape3d::HalfSpace(d3::HalfSpace3d::try_new(Vec3::Y, -2.0).unwrap()),
+    ];
+    for (i, shape) in shapes.into_iter().enumerate() {
+        let mut desc = ShapeDesc3d::new(shape);
+        desc.local_transform.p = Vec3::new(i as f32 * 3.0 - 6.0, 0.5, 3.0);
+        w.attach_shape(floor, desc).unwrap();
+    }
+}
+
+fn force_areas() -> PhysicsAreaSystem3d {
+    let mut areas = PhysicsAreaSystem3d::new();
+    areas
+        .add_area(d3::PhysicsAreaDesc3d {
+            shape: d3::PhysicsAreaShape3d::Box {
+                half_extents: Vec3::splat(6.0),
+            },
+            linear_force: Vec3::X * 0.1,
+            gravity: d3::AreaGravityMode3d::Additive(Vec3::Y),
+            wind: Some(d3::AreaWind3d {
+                velocity: Vec3::Z,
+                air_density: 1.2,
+                drag_coefficient: 0.3,
+                gust_amplitude: Vec3::X * 0.2,
+            }),
+            buoyancy: Some(d3::AreaBuoyancy3d {
+                fluid_density: 0.6,
+                surface_offset_local: 1.5,
+                linear_drag: 0.2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    areas
+}
+
+#[cfg(feature = "articulation")]
+fn add_tree(w: &mut World3d) -> d3::ArticulationId {
+    use d3::{ArticulationJoint, ArticulationTree, Base, JointState, LinkBody};
+    let mut tree = ArticulationTree::new(
+        Base::Fixed,
+        Transform3 {
+            p: Vec3::new(2.0, 3.0, 1.0),
+            q: Quat::IDENTITY,
+        },
+    )
+    .unwrap();
+    let link = tree
+        .add_link(
+            0,
+            Transform3::IDENTITY,
+            LinkBody::from_diagonal(1.0, -Vec3::Y * 0.5, Vec3::splat(0.2)),
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: None,
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+    let id = w.create_articulation(tree).unwrap();
+    let mut desc = ShapeDesc3d::new(shape_3d(1));
+    desc.local_transform.p = -Vec3::Y * 0.5;
+    w.attach_articulation_shape(w.articulation_link(id, link).unwrap(), desc)
+        .unwrap();
+    id
 }
 
 fn assert_invariants_2d(w: &mut World2d, shadow: &Shadow, seed: u64, step: usize) {
+    w.validate_invariants().unwrap();
     assert_eq!(
         w.body_count(),
         shadow.live.len(),
@@ -224,6 +432,7 @@ fn assert_invariants_2d(w: &mut World2d, shadow: &Shadow, seed: u64, step: usize
 }
 
 fn assert_invariants_3d(w: &mut World3d, shadow: &Shadow, seed: u64, step: usize) {
+    w.validate_invariants().unwrap();
     assert_eq!(
         w.body_count(),
         shadow.live.len(),
@@ -298,6 +507,26 @@ fn assert_invariants_3d(w: &mut World3d, shadow: &Shadow, seed: u64, step: usize
     }
 }
 
+// Preserve the failing operation even when an engine call itself panics.
+struct FuzzStep {
+    dimension: u8,
+    seed: u64,
+    step: usize,
+    op: usize,
+    mode: SimdMode,
+}
+
+impl Drop for FuzzStep {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "{}D seed={} step={} op={} mode={:?}",
+                self.dimension, self.seed, self.step, self.op, self.mode
+            );
+        }
+    }
+}
+
 fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
     let mut rng = SplitMix64(seed);
     let cfg = SolverConfig {
@@ -321,11 +550,75 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
         ShadowBody {
             body_type: BodyType::Static,
             can_sleep: false,
+            fixture: None,
         },
     );
 
+    w.attach_shape(
+        floor,
+        ShapeDesc2d::new(Shape2d::Segment(
+            d2::Segment2d::try_new(Vec2::new(-6.0, 0.5), Vec2::new(-3.0, 1.0)).unwrap(),
+        )),
+    )
+    .unwrap();
+    w.attach_chain(
+        floor,
+        &d2::ChainDesc2d::open([
+            Vec2::new(2.0, 0.5),
+            Vec2::new(3.0, 0.8),
+            Vec2::new(4.0, 0.7),
+            Vec2::new(5.0, 0.5),
+        ]),
+    )
+    .unwrap();
+    let variant = if seed < 0x1021 { seed } else { seed / 0x1021 } as usize;
+    // Cycle the initial fixture and constraint across seeds before random edits.
+    let a = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::Y - Vec2::X * 0.75))
+        .unwrap();
+    let b = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::Y + Vec2::X * 0.75))
+        .unwrap();
+    let mut compound = d2::MutableCompoundShape2d::new();
+    for x in [-0.4, 0.4] {
+        compound
+            .add_child(
+                shape_2d(1),
+                Transform2 {
+                    p: Vec2::X * x,
+                    ..Transform2::IDENTITY
+                },
+                1.0,
+            )
+            .unwrap();
+    }
+    w.attach_mutable_compound(a, &compound).unwrap();
+    let primary = w
+        .attach_shape(b, ShapeDesc2d::new(shape_2d(variant % 6)))
+        .unwrap();
+    for (id, fixture) in [(a, None), (b, Some(primary))] {
+        shadow.live.insert(
+            id,
+            ShadowBody {
+                body_type: BodyType::Dynamic,
+                can_sleep: true,
+                fixture,
+            },
+        );
+    }
+    shadow
+        .joints
+        .push(w.create_joint(joint_2d(a, b, variant % 7)).unwrap());
     for step in 0..ops {
-        let op = rng.range(14);
+        let op = if step == ops / 2 { 17 } else { rng.range(20) };
+        let _context = FuzzStep {
+            dimension: 2,
+            seed,
+            step,
+            op,
+            mode,
+        };
+
         match op {
             0..=2 => {
                 if shadow.live.len() < 18 {
@@ -340,23 +633,25 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                         desc.start_asleep = true;
                     }
                     let id = w.create_body(desc).unwrap();
-                    let mut sdesc = ShapeDesc2d::new(random_shape_2d(&mut rng));
+                    let mut sdesc = ShapeDesc2d::new(shape_2d(rng.range(6)));
                     sdesc.is_sensor = kind == 0 && rng.range(4) == 0;
-                    w.attach_shape(id, sdesc).unwrap();
+                    let fixture = w.attach_shape(id, sdesc).unwrap();
                     shadow.live.insert(
                         id,
                         ShadowBody {
                             body_type: desc.body_type,
                             can_sleep: desc.enable_sleep,
+                            fixture: Some(fixture),
                         },
                     );
                 }
             }
             3 => {
                 if let Some(id) = shadow.pick_live(&mut rng) {
-                    let mut sdesc = ShapeDesc2d::new(random_shape_2d(&mut rng));
+                    let mut sdesc = ShapeDesc2d::new(shape_2d(rng.range(6)));
                     sdesc.local_transform.p = Vec2::new(rng.f32_signed(0.4), rng.f32_signed(0.4));
-                    let _ = w.attach_shape(id, sdesc);
+                    shadow.live.get_mut(&id).unwrap().fixture =
+                        Some(w.attach_shape(id, sdesc).unwrap());
                 }
             }
             4 => {
@@ -375,10 +670,9 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                     && (shadow.live[&a].body_type == BodyType::Dynamic
                         || shadow.live[&b].body_type == BodyType::Dynamic)
                 {
-                    let desc = JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO);
-                    if let Ok(jid) = w.create_joint(desc) {
-                        shadow.joints.push(jid);
-                    }
+                    let kind = rng.range(7);
+                    let jid = w.create_joint(joint_2d(a, b, kind)).unwrap();
+                    shadow.joints.push(jid);
                 }
             }
             6 => {
@@ -454,6 +748,7 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                     let pick = rng.range(history.len());
                     let (snap, saved_shadow, expected_digest) = history[pick].clone();
                     w.restore_snapshot(&snap).unwrap();
+                    w.validate_invariants().unwrap();
                     shadow = saved_shadow;
                     assert_eq!(
                         w.state_digest(DigestMode::ExactInternal).unwrap(),
@@ -461,9 +756,12 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                         "2D seed={seed} step={step}: restored digest mismatch"
                     );
                     w.step(DT).unwrap();
+                    w.validate_invariants().unwrap();
                     let replay_a = w.state_digest(DigestMode::ExactInternal).unwrap();
                     w.restore_snapshot(&snap).unwrap();
+                    w.validate_invariants().unwrap();
                     w.step(DT).unwrap();
+                    w.validate_invariants().unwrap();
                     let replay_b = w.state_digest(DigestMode::ExactInternal).unwrap();
                     assert_eq!(
                         replay_a, replay_b,
@@ -472,8 +770,75 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                     shadow.apply_events(w.events(), "2D-replay", seed, step);
                 }
             }
+            13 => {
+                let id = shadow.pick_live(&mut rng).unwrap();
+                let meta = shadow.live.get_mut(&id).unwrap();
+                if let Some(sid) = meta.fixture {
+                    if rng.range(2) == 0 {
+                        w.detach_shape(sid).unwrap();
+                        assert!(w.shape(sid).is_none());
+                        meta.fixture = None;
+                    } else {
+                        w.replace_shape(sid, shape_2d(rng.range(6))).unwrap();
+                        assert_eq!(w.shape_owner(sid), Some(id));
+                    }
+                }
+            }
+            14 => {
+                let id = shadow.pick_live(&mut rng).unwrap();
+                w.set_body_enabled(id, false).unwrap();
+                assert_eq!(w.is_body_enabled(id), Some(false));
+                w.validate_invariants().unwrap();
+                w.try_sync_transaction(|tx| tx.set_body_enabled(id, true))
+                    .unwrap();
+                assert_eq!(w.is_body_enabled(id), Some(true));
+            }
+            15 => {
+                if let Some(id) = shadow.pick_dynamic(&mut rng) {
+                    let mut buffers =
+                        [1, 0].map(|producer| d2::CommandBuffer2d::new(step as u64, 0, producer));
+                    let v = Vec2::X * rng.f32_signed(2.0);
+                    buffers[0].push(id, d2::BodyWrite2d::Velocity(v, 0.0));
+                    buffers[1].push(id, d2::BodyWrite2d::Velocity(-v, 0.0));
+                    w.apply_batch_ordered(&mut buffers).unwrap();
+                    let expected = if w.body_mobility_world(id).unwrap().1 == Vec2::ZERO {
+                        Vec2::ZERO
+                    } else {
+                        v.flush_subnormal()
+                    };
+                    assert_eq!(w.body_velocity(id).unwrap().0, expected);
+                }
+            }
+            16 => {
+                let id = shadow.pick_live(&mut rng).unwrap();
+                let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+                let result = w.try_sync_transaction(|tx| {
+                    tx.destroy_body(id).unwrap();
+                    Err::<(), _>("abort")
+                });
+                assert_eq!(result, Err(TransactionError::Operation("abort")));
+                w.validate_invariants().unwrap();
+                assert_eq!(
+                    w.state_digest(DigestMode::ExactInternal).unwrap(),
+                    before,
+                    "seed={seed} step={step}: transaction rollback"
+                );
+            }
+            17 => {
+                let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+                let mut bytes = Vec::new();
+                w.encode_binary_state(&mut bytes).unwrap();
+                w.decode_binary_state(&bytes).unwrap();
+                w.validate_invariants().unwrap();
+                assert_eq!(
+                    w.state_digest(DigestMode::ExactInternal).unwrap(),
+                    before,
+                    "seed={seed} step={step}: BARYXWLD"
+                );
+            }
             _ => {
                 w.step(DT).unwrap();
+                w.validate_invariants().unwrap();
                 shadow.apply_events(w.events(), "2D", seed, step);
             }
         }
@@ -482,6 +847,7 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
     }
 
     w.step(DT).unwrap();
+    w.validate_invariants().unwrap();
     shadow.apply_events(w.events(), "2D-final", seed, ops);
     assert_invariants_2d(&mut w, &shadow, seed, ops);
     let final_digest = w.state_digest(DigestMode::ExactInternal).unwrap();
@@ -497,6 +863,7 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
         shadow.live.remove(&id);
     }
     w.step(DT).unwrap();
+    w.validate_invariants().unwrap();
     shadow.apply_events(w.events(), "2D-teardown", seed, ops + 1);
     assert!(
         shadow.active_contacts.is_empty(),
@@ -508,6 +875,9 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
         "2D seed={seed}: leaked active sensors after full teardown: {:?}",
         shadow.active_sensors
     );
+    w.destroy_body(floor).unwrap();
+    w.validate_invariants().unwrap();
+    assert_eq!(w.body_count(), 0);
     final_digest
 }
 
@@ -519,7 +889,8 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
     };
     let mut w = World3d::try_with_config(Vec3::new(0.0, -9.81, 0.0), cfg).unwrap();
     let mut shadow = Shadow::new();
-    let mut history: Vec<(World3dSnapshot, Shadow, [u8; 32])> = Vec::new();
+    let mut areas = force_areas();
+    let mut history: Vec<(World3dSnapshot, PhysicsAreaState3d, Shadow, [u8; 32])> = Vec::new();
 
     let floor = w
         .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -1.0, 0.0)))
@@ -536,11 +907,76 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
         ShadowBody {
             body_type: BodyType::Static,
             can_sleep: false,
+            fixture: None,
         },
     );
 
+    terrain_3d(&mut w, floor);
+    #[cfg(feature = "articulation")]
+    let tree = add_tree(&mut w);
+    let variant = if seed < 0x2043 { seed } else { seed / 0x2043 } as usize;
+    // Cycle the initial fixture and constraint across seeds before random edits.
+    let a = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::Y - Vec3::X * 0.75))
+        .unwrap();
+    let b = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::Y + Vec3::X * 0.75))
+        .unwrap();
+    let mut compound = d3::MutableCompoundShape3d::new();
+    for x in [-0.4, 0.4] {
+        compound
+            .add_child(
+                shape_3d(1),
+                Transform3 {
+                    p: Vec3::X * x,
+                    ..Transform3::IDENTITY
+                },
+                1.0,
+            )
+            .unwrap();
+    }
+    w.attach_mutable_compound(a, &compound).unwrap();
+    let primary = w
+        .attach_shape(b, ShapeDesc3d::new(shape_3d(variant % 11)))
+        .unwrap();
+    for (id, fixture) in [(a, None), (b, Some(primary))] {
+        shadow.live.insert(
+            id,
+            ShadowBody {
+                body_type: BodyType::Dynamic,
+                can_sleep: true,
+                fixture,
+            },
+        );
+    }
+    shadow
+        .joints
+        .push(w.create_joint(joint_3d(a, b, variant % 9)).unwrap());
     for step in 0..ops {
-        let op = rng.range(14);
+        let op = if step == ops / 2 { 17 } else { rng.range(20) };
+        let _context = FuzzStep {
+            dimension: 3,
+            seed,
+            step,
+            op,
+            mode,
+        };
+
+        #[cfg(feature = "articulation")]
+        if step % 7 == 0 {
+            w.set_articulation_joint_drive(
+                w.articulation_link(tree, 1).unwrap(),
+                Some(d3::Drive {
+                    stiffness: 3.0,
+                    damping: 0.4,
+                    target_pos: Vec3::X * rng.f32_signed(0.5),
+                    target_vel: Vec3::ZERO,
+                    max_force: 2.0,
+                    target_orientation: None,
+                }),
+            )
+            .unwrap();
+        }
         match op {
             0..=2 => {
                 if shadow.live.len() < 18 {
@@ -559,27 +995,29 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                         desc.start_asleep = true;
                     }
                     let id = w.create_body(desc).unwrap();
-                    let mut sdesc = ShapeDesc3d::new(random_shape_3d(&mut rng));
+                    let mut sdesc = ShapeDesc3d::new(shape_3d(rng.range(11)));
                     sdesc.is_sensor = kind == 0 && rng.range(4) == 0;
-                    w.attach_shape(id, sdesc).unwrap();
+                    let fixture = w.attach_shape(id, sdesc).unwrap();
                     shadow.live.insert(
                         id,
                         ShadowBody {
                             body_type: desc.body_type,
                             can_sleep: desc.enable_sleep,
+                            fixture: Some(fixture),
                         },
                     );
                 }
             }
             3 => {
                 if let Some(id) = shadow.pick_live(&mut rng) {
-                    let mut sdesc = ShapeDesc3d::new(random_shape_3d(&mut rng));
+                    let mut sdesc = ShapeDesc3d::new(shape_3d(rng.range(11)));
                     sdesc.local_transform.p = Vec3::new(
                         rng.f32_signed(0.4),
                         rng.f32_signed(0.4),
                         rng.f32_signed(0.4),
                     );
-                    let _ = w.attach_shape(id, sdesc);
+                    shadow.live.get_mut(&id).unwrap().fixture =
+                        Some(w.attach_shape(id, sdesc).unwrap());
                 }
             }
             4 => {
@@ -598,17 +1036,19 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                     && (shadow.live[&a].body_type == BodyType::Dynamic
                         || shadow.live[&b].body_type == BodyType::Dynamic)
                 {
-                    let desc = JointDesc3d::revolute(a, b, JointFrame3d::default(), None, None);
-                    if let Ok(jid) = w.create_joint(desc) {
-                        let _ = w.set_joint_drive(
+                    let kind = rng.range(9);
+                    let jid = w.create_joint(joint_3d(a, b, kind)).unwrap();
+                    if matches!(kind, 0 | 2) {
+                        w.set_joint_drive(
                             jid,
                             Some(JointDrive3d {
                                 speed: rng.f32_signed(2.0),
                                 max_effort: 5.0,
                             }),
-                        );
-                        shadow.joints.push(jid);
+                        )
+                        .unwrap();
                     }
+                    shadow.joints.push(jid);
                 }
             }
             6 => {
@@ -677,12 +1117,13 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                 }
             }
             10 => {
-                w.shift_origin(Vec3::new(
+                let delta = Vec3::new(
                     rng.f32_signed(4.0),
                     rng.f32_signed(4.0),
                     rng.f32_signed(4.0),
-                ))
-                .unwrap();
+                );
+                w.shift_origin(delta).unwrap();
+                areas.shift_origin(delta).unwrap();
             }
             11 => {
                 let mut snap = World3dSnapshot::default();
@@ -691,23 +1132,33 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                 if history.len() == 4 {
                     history.remove(0);
                 }
-                history.push((snap, shadow.clone(), digest));
+                let mut state = PhysicsAreaState3d::default();
+                areas.capture_state(&mut state);
+                history.push((snap, state, shadow.clone(), digest));
             }
             12 => {
                 if !history.is_empty() {
                     let pick = rng.range(history.len());
-                    let (snap, saved_shadow, expected_digest) = &history[pick];
+                    let (snap, state, saved_shadow, expected_digest) = &history[pick];
                     w.restore_snapshot(snap).unwrap();
+                    w.validate_invariants().unwrap();
+                    areas.restore_state(state).unwrap();
                     shadow = saved_shadow.clone();
                     assert_eq!(
                         w.state_digest(DigestMode::ExactInternal).unwrap(),
                         *expected_digest,
                         "3D seed={seed} step={step}: restored digest mismatch"
                     );
+                    areas.apply(&mut w, DT).unwrap();
                     w.step(DT).unwrap();
+                    w.validate_invariants().unwrap();
                     let replay_a = w.state_digest(DigestMode::ExactInternal).unwrap();
                     w.restore_snapshot(snap).unwrap();
+                    w.validate_invariants().unwrap();
+                    areas.restore_state(state).unwrap();
+                    areas.apply(&mut w, DT).unwrap();
                     w.step(DT).unwrap();
+                    w.validate_invariants().unwrap();
                     let replay_b = w.state_digest(DigestMode::ExactInternal).unwrap();
                     assert_eq!(
                         replay_a, replay_b,
@@ -716,8 +1167,71 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                     shadow.apply_events(w.events(), "3D-replay", seed, step);
                 }
             }
+            13 => {
+                let id = shadow.pick_live(&mut rng).unwrap();
+                let meta = shadow.live.get_mut(&id).unwrap();
+                if let Some(sid) = meta.fixture {
+                    if rng.range(2) == 0 {
+                        w.detach_shape(sid).unwrap();
+                        assert!(w.shape(sid).is_none());
+                        meta.fixture = None;
+                    } else {
+                        w.replace_shape(sid, shape_3d(rng.range(11))).unwrap();
+                        assert_eq!(w.shape_owner(sid), Some(id));
+                    }
+                }
+            }
+            14 => {
+                let id = shadow.pick_live(&mut rng).unwrap();
+                w.set_body_enabled(id, false).unwrap();
+                assert_eq!(w.is_body_enabled(id), Some(false));
+                w.validate_invariants().unwrap();
+                w.try_sync_transaction(|tx| tx.set_body_enabled(id, true))
+                    .unwrap();
+                assert_eq!(w.is_body_enabled(id), Some(true));
+            }
+            15 => {
+                if let Some(id) = shadow.pick_dynamic(&mut rng) {
+                    let mut buffers =
+                        [1, 0].map(|producer| d3::CommandBuffer3d::new(step as u64, 0, producer));
+                    let v = Vec3::X * rng.f32_signed(2.0);
+                    buffers[0].push(id, d3::BodyWrite3d::Velocity(v, Vec3::ZERO));
+                    buffers[1].push(id, d3::BodyWrite3d::Velocity(-v, Vec3::ZERO));
+                    w.apply_batch_ordered(&mut buffers).unwrap();
+                    assert_eq!(w.body_velocity(id).unwrap().0, v);
+                }
+            }
+            16 => {
+                let id = shadow.pick_live(&mut rng).unwrap();
+                let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+                let result = w.try_sync_transaction(|tx| {
+                    tx.destroy_body(id).unwrap();
+                    Err::<(), _>("abort")
+                });
+                assert_eq!(result, Err(TransactionError::Operation("abort")));
+                w.validate_invariants().unwrap();
+                assert_eq!(
+                    w.state_digest(DigestMode::ExactInternal).unwrap(),
+                    before,
+                    "seed={seed} step={step}: transaction rollback"
+                );
+            }
+            17 => {
+                let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+                let mut bytes = Vec::new();
+                w.encode_binary_state(&mut bytes).unwrap();
+                w.decode_binary_state(&bytes).unwrap();
+                w.validate_invariants().unwrap();
+                assert_eq!(
+                    w.state_digest(DigestMode::ExactInternal).unwrap(),
+                    before,
+                    "seed={seed} step={step}: BARYXWLD"
+                );
+            }
             _ => {
+                areas.apply(&mut w, DT).unwrap();
                 w.step(DT).unwrap();
+                w.validate_invariants().unwrap();
                 shadow.apply_events(w.events(), "3D", seed, step);
             }
         }
@@ -725,11 +1239,16 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
         assert_invariants_3d(&mut w, &shadow, seed, step);
     }
 
+    areas.apply(&mut w, DT).unwrap();
     w.step(DT).unwrap();
+    w.validate_invariants().unwrap();
     shadow.apply_events(w.events(), "3D-final", seed, ops);
     assert_invariants_3d(&mut w, &shadow, seed, ops);
     let final_digest = w.state_digest(DigestMode::ExactInternal).unwrap();
 
+    #[cfg(feature = "articulation")]
+    w.destroy_articulation(tree).unwrap();
+    areas.clear();
     let to_destroy: Vec<BodyId> = shadow
         .live
         .keys()
@@ -740,7 +1259,9 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
         w.destroy_body(id).unwrap();
         shadow.live.remove(&id);
     }
+    areas.apply(&mut w, DT).unwrap();
     w.step(DT).unwrap();
+    w.validate_invariants().unwrap();
     shadow.apply_events(w.events(), "3D-teardown", seed, ops + 1);
     assert!(
         shadow.active_contacts.is_empty(),
@@ -752,6 +1273,9 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
         "3D seed={seed}: leaked active sensors after full teardown: {:?}",
         shadow.active_sensors
     );
+    w.destroy_body(floor).unwrap();
+    w.validate_invariants().unwrap();
+    assert_eq!(w.body_count(), 0);
     final_digest
 }
 

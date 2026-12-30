@@ -414,6 +414,14 @@ impl Tree {
     }
 
     #[inline(always)]
+    fn raw_slot_filter(&self, node_idx: usize, slot: usize) -> CollisionFilter {
+        CollisionFilter::new(
+            self.nodes[node_idx].memberships[slot],
+            self.node_filters[node_idx][slot],
+        )
+    }
+
+    #[inline(always)]
     fn slot_aabb(&self, node_idx: usize, slot: usize) -> Aabb3 {
         let n = &self.nodes[node_idx];
         Aabb3::new(
@@ -881,6 +889,40 @@ impl Tree {
             }
             (mask, t_enter)
         }
+    }
+}
+
+#[cfg(test)]
+mod validate_bit_tests {
+    use super::*;
+
+    #[test]
+    fn validate_invariants_rejects_spurious_all_filters_open_bit_on_restricted_leaf() {
+        let leaves = [
+            Bvh4Leaf3d {
+                bounds: Aabb3::new(Vec3::ZERO, Vec3::ONE),
+                leaf_id: 0,
+                tie_key: 0,
+                filter: CollisionFilter::new(1, 0b01),
+            },
+            Bvh4Leaf3d {
+                bounds: Aabb3::new(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 1.0, 1.0)),
+                leaf_id: 1,
+                tie_key: 1,
+                filter: CollisionFilter::ALL,
+            },
+        ];
+        let mut tree = Bvh4Tree3d::build_sah(leaves.to_vec());
+        tree.validate_invariants().unwrap();
+        // Flip ALL_FILTERS_OPEN_BIT on the restricted leaf slot -> raw mask != u32::MAX must fail.
+        let slot = (0..4)
+            .find(|&k| {
+                let cid = tree.nodes[0].child_id[k];
+                (cid & IS_LEAF_BIT) != 0 && (cid & CHILD_INDEX_MASK) == 0
+            })
+            .unwrap();
+        tree.nodes[0].child_id[slot] |= ALL_FILTERS_OPEN_BIT;
+        assert!(tree.validate_invariants().is_err());
     }
 }
 

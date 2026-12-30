@@ -311,10 +311,12 @@ impl Tree {
                 {
                     return Err(PhysicsError::BinaryMalformed);
                 }
+                let raw_filter = self.raw_slot_filter(node_idx, k);
                 let slot_filter = self.slot_filter(node_idx, k);
-                if ((cid & ALL_FILTERS_OPEN_BIT) != 0 && slot_filter.filters != u32::MAX)
-                    || (slot_filter.memberships & !parent_filter.memberships) != 0
-                    || (slot_filter.filters & !parent_filter.filters) != 0
+                if ((cid & ALL_FILTERS_OPEN_BIT) != 0 && raw_filter.filters != u32::MAX)
+                    || slot_filter != raw_filter
+                    || (raw_filter.memberships & !parent_filter.memberships) != 0
+                    || (raw_filter.filters & !parent_filter.filters) != 0
                 {
                     return Err(PhysicsError::BinaryMalformed);
                 }
@@ -330,8 +332,7 @@ impl Tree {
                         || !leaf.bounds.max.is_finite()
                         || !leaf.bounds.intersects(leaf.bounds)
                         || !area_contains(slot_aabb, leaf.bounds)
-                        || (leaf.filter.memberships & !slot_filter.memberships) != 0
-                        || (leaf.filter.filters & !slot_filter.filters) != 0
+                        || raw_filter != leaf.filter
                         || (self.nodes.all_leaves_accept_all_filters
                             && !leaf.filter.matches(CollisionFilter::ALL))
                     {
@@ -341,7 +342,7 @@ impl Tree {
                     if child >= self.nodes.len() || seen_nodes[child] {
                         return Err(PhysicsError::BinaryMalformed);
                     }
-                    stack.push((child, slot_aabb, slot_filter));
+                    stack.push((child, slot_aabb, raw_filter));
                 }
             }
             if !occupied {

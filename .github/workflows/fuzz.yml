@@ -2,12 +2,12 @@ name: Fuzz
 
 on:
   schedule:
-    # Weekly Sunday 04:00 UTC continuous fuzzing across all 8 cargo-fuzz targets
+    # Weekly Sunday 04:00 UTC continuous fuzzing across all 12 cargo-fuzz targets
     - cron: "0 4 * * 0"
   workflow_dispatch:
     inputs:
       target:
-        description: Fuzz target to execute ('all' runs all 8 targets in parallel)
+        description: Fuzz target to execute ('all' runs all 12 targets in parallel)
         type: choice
         default: all
         options:
@@ -20,6 +20,10 @@ on:
           - baryxrec_decode
           - baryxdlt_decode
           - baryxvhc_decode
+          - trimesh_cook
+          - voxel_grid_ops
+          - world2d_api_stateful
+          - world3d_api_stateful
       duration_seconds:
         description: LibFuzzer max_total_time per target in seconds (10..=3600)
         type: string
@@ -74,7 +78,7 @@ jobs:
           INPUT_RUN_LIBFUZZER: ${{ inputs.run_libfuzzer }}
         run: |
           set -euo pipefail
-          ALL_TARGETS='["baryxwld_decode","baryxmsh_decode","convex_hull_points","vhacd_decompose","gjk_epa_clouds","baryxrec_decode","baryxdlt_decode","baryxvhc_decode"]'
+          ALL_TARGETS='["baryxwld_decode","baryxmsh_decode","convex_hull_points","vhacd_decompose","gjk_epa_clouds","baryxrec_decode","baryxdlt_decode","baryxvhc_decode","trimesh_cook","voxel_grid_ops","world2d_api_stateful","world3d_api_stateful"]'
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TARGET="${INPUT_TARGET:-all}"
             DURATION="${INPUT_DURATION:-60}"
@@ -96,7 +100,7 @@ jobs:
             all)
               TARGETS_JSON="$ALL_TARGETS"
               ;;
-            baryxwld_decode|baryxmsh_decode|convex_hull_points|vhacd_decompose|gjk_epa_clouds|baryxrec_decode|baryxdlt_decode|baryxvhc_decode)
+            baryxwld_decode|baryxmsh_decode|convex_hull_points|vhacd_decompose|gjk_epa_clouds|baryxrec_decode|baryxdlt_decode|baryxvhc_decode|trimesh_cook|voxel_grid_ops|world2d_api_stateful|world3d_api_stateful)
               TARGETS_JSON="[\"${TARGET}\"]"
               ;;
             *)
@@ -148,7 +152,7 @@ jobs:
           cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
           cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path fuzz/Cargo.toml
-          for bin in baryxwld_decode baryxmsh_decode convex_hull_points vhacd_decompose gjk_epa_clouds baryxrec_decode baryxdlt_decode baryxvhc_decode; do
+          for bin in baryxwld_decode baryxmsh_decode convex_hull_points vhacd_decompose gjk_epa_clouds baryxrec_decode baryxdlt_decode baryxvhc_decode trimesh_cook voxel_grid_ops world2d_api_stateful world3d_api_stateful; do
             cargo run --locked --release --manifest-path fuzz/Cargo.toml --bin "$bin"
           done
 

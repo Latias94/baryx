@@ -268,29 +268,108 @@ fn read_tree(r: &mut BinaryReader<'_>, budget: &mut BinaryBudget) -> Res<Articul
         });
     }
 
-    // Validate joint coordinates AFTER restoring `soft_limits`, so soft-limited links accept
-    // valid compliant overshoot while still enforcing finiteness, unit orientation, and locked axes.
+    validate_tree_stored_links(
+        &links,
+        &t.states,
+        &t.drives,
+        &t.soft_limits,
+        &t.feedforward_tau,
+        &t.soft_twist_branch,
+    )?;
+
+    t.links = Arc::new(links);
+    let bounds = (t.max_mass, t.min_mass_moment);
+    t.recompute_mass_bounds()?;
+    check(bounds == (t.max_mass, t.min_mass_moment))?;
+    t.reset_binary_scratch();
+    Ok(t)
+}
+
+fn validate_tree_stored_links(
+    links: &[art::Link],
+    states: &[art::State],
+    drives: &[Option<Drive>],
+    soft_limits: &[ArticulationSoftLimit],
+    feedforward_tau: &[Vec3],
+    soft_twist_branch: &[Option<f32>],
+) -> Res {
+    let count = links.len();
+    check(
+        count > 0
+            && states.len() == count
+            && drives.len() == count
+            && soft_limits.len() == count
+            && feedforward_tau.len() == count
+            && soft_twist_branch.len() == count,
+    )?;
     for i in 0..count {
-        // Stored axes are checked for unit length without renormalizing.
-        // verify_state below reconstructs the exact motion subspace from
-        // those same bits, including after runtime limit changes.
-        let mut joint_with_drive = links[i].joint;
+        let link = &links[i];
+        check(link.parent < i.max(1))?;
+        let dynamics = ArticulationJointDynamics {
+            armature: link.armature,
+            damping: link.damping,
+            friction: link.friction,
+        }
+        .validated()?;
+        if matches!(link.joint, Joint::Fixed) {
+            check(
+                drives[i].is_none()
+                    && (link.n == 0 || (i == 0 && link.n == 6))
+                    && dynamics == ArticulationJointDynamics::default(),
+            )?;
+        } else {
+            let expected_n = if matches!(link.joint, Joint::Spherical { .. }) {
+                3
+            } else {
+                1
+            };
+            check(i != 0 && link.n == expected_n)?;
+        }
+        if i > 0 {
+            let raw_soft = soft_limits[i];
+            let validated = raw_soft.validated()?;
+            check(validated == raw_soft)?;
+            if validated.is_soft() {
+                check(!matches!(link.joint, Joint::Fixed))?;
+            }
+            let ff = feedforward_tau[i];
+            finite(ff.is_finite())?;
+            check(ff == ff.flush_subnormal())?;
+            match link.joint {
+                Joint::Fixed => check(ff == Vec3::ZERO)?,
+                Joint::Revolute { .. } | Joint::Prismatic { .. } => {
+                    check(ff.y == 0. && ff.z == 0.)?
+                }
+                Joint::Spherical { .. } => (),
+            }
+            if let Some(ang) = soft_twist_branch[i] {
+                finite(ang.is_finite())?;
+                check(
+                    raw_soft.is_soft()
+                        && matches!(
+                            link.joint,
+                            Joint::Spherical {
+                                twist_limit: Some((lo, hi)),
+                                ..
+                            } if lo < hi
+                        ),
+                )?;
+            }
+        }
+        let mut joint_with_drive = link.joint;
         if let Some(slot) = joint_with_drive.drive_mut() {
-            *slot = t.drives[i];
+            *slot = drives[i];
         }
         let mut validated = joint_with_drive;
-        let mut initial = t.states[i].joint;
-        validated.validate_stored(&mut initial, t.soft_limits[i].is_soft())?;
-        check(validated == joint_with_drive && initial == t.states[i].joint)?;
-        let expected_branch = art::init_soft_twist_branch(
-            links[i].joint,
-            t.states[i].joint.orientation,
-            t.soft_limits[i],
-        );
-        match (expected_branch.is_some(), t.soft_twist_branch[i]) {
+        let mut initial = states[i].joint;
+        validated.validate_stored(&mut initial, soft_limits[i].is_soft())?;
+        check(validated == joint_with_drive && initial == states[i].joint)?;
+        let expected_branch =
+            art::init_soft_twist_branch(link.joint, states[i].joint.orientation, soft_limits[i]);
+        match (expected_branch.is_some(), soft_twist_branch[i]) {
             (true, Some(ang)) => {
                 check(art::verify_soft_twist_branch_matches(
-                    t.states[i].joint.orientation,
+                    states[i].joint.orientation,
                     ang,
                 ))?;
             }
@@ -300,17 +379,11 @@ fn read_tree(r: &mut BinaryReader<'_>, budget: &mut BinaryBudget) -> Res<Articul
         let parent_state = if i == 0 {
             None
         } else {
-            Some(t.states[links[i].parent])
+            Some(states[link.parent])
         };
-        links[i].verify_state(t.states[i], parent_state)?;
+        link.verify_state(states[i], parent_state)?;
     }
-
-    t.links = Arc::new(links);
-    let bounds = (t.max_mass, t.min_mass_moment);
-    t.recompute_mass_bounds()?;
-    check(bounds == (t.max_mass, t.min_mass_moment))?;
-    t.reset_binary_scratch();
-    Ok(t)
+    Ok(())
 }
 impl<P: WorldPos3> Trees<P> {
     pub(in crate::world) fn persisted(&self) -> bool {
@@ -353,8 +426,15 @@ impl<P: WorldPos3> Trees<P> {
                 check(a < b && b < count && prev_pair.is_none_or(|p| p < (a, b)))?;
                 prev_pair = Some((a, b));
             }
-            for (i, (link, st)) in e.tree.links.iter().zip(&e.tree.states).enumerate() {
-                check(link.parent < i.max(1))?;
+            validate_tree_stored_links(
+                &e.tree.links,
+                &e.tree.states,
+                &e.tree.drives,
+                &e.tree.soft_limits,
+                &e.tree.feedforward_tau,
+                &e.tree.soft_twist_branch,
+            )?;
+            for (link, st) in e.tree.links.iter().zip(&e.tree.states) {
                 finite(
                     link.rest.p.is_finite()
                         && link.com.is_finite()
@@ -384,9 +464,16 @@ impl<P: WorldPos3> Trees<P> {
             prev_id = Some(e.id);
         }
         check(seen_shapes.len() == self.shape_ids.live_count())?;
+        let mut prev_cache_key = None;
         for c in &self.cache {
             let Key([a, b], _, _) = c.key;
-            check(a != b && (self.has_collider(a) || self.has_collider(b)))?;
+            check(
+                a != b
+                    && (self.has_collider(a) || self.has_collider(b))
+                    && prev_cache_key.is_none_or(|p| p <= c.key)
+                    && c.last_h >= 0.0,
+            )?;
+            prev_cache_key = Some(c.key);
             for id in [a, b] {
                 if !self.has_collider(id) {
                     check(

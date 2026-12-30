@@ -229,6 +229,20 @@ fn constraints<P: WorldPos3>(s: &State<P>) -> Res {
                 .generation_of(i)
                 .is_some_and(|now| now == 0 || g <= now)
     };
+    let history_body = |id: BodyId| {
+        #[cfg(feature = "articulation")]
+        if id.generation & 1 == 0 {
+            return history(s.trees.event_pools().0, id.index, !id.generation);
+        }
+        history(&s.ids.body, id.index, id.generation)
+    };
+    let history_shape = |id: ShapeId| {
+        #[cfg(feature = "articulation")]
+        if id.generation & 1 == 0 {
+            return history(s.trees.event_pools().1, id.index, !id.generation);
+        }
+        history(&s.ids.shape, id.index, id.generation)
+    };
     for (a, b, x, y) in s
         .pending
         .contacts()
@@ -244,13 +258,11 @@ fn constraints<P: WorldPos3>(s: &State<P>) -> Res {
     {
         check(
             a != b
-                && x != y
-                && [a, b]
-                    .iter()
-                    .all(|id| history(&s.ids.shape, id.index, id.generation))
-                && [x, y]
-                    .iter()
-                    .all(|id| history(&s.ids.body, id.index, id.generation)),
+                && (x != y || x.generation & 1 == 0)
+                && history_shape(a)
+                && history_shape(b)
+                && history_body(x)
+                && history_body(y),
         )?;
     }
     Ok(())
@@ -372,6 +384,52 @@ pub(super) fn restore<P: WorldPos3>(
     w.publish()
 }
 
+pub(super) fn validate_overrides(
+    body_ids: &IdPool,
+    overrides: &[(BodyId, (Vec3, f32, SymMat3))],
+) -> Res {
+    let mut prev: Option<BodyId> = None;
+    for &(id, (center, inv, inertia)) in overrides {
+        finite(center.is_finite() && inv.is_finite())?;
+        check(
+            body_ids.is_valid(id.index, id.generation)
+                && inv > 0.
+                && valid_inertia(inertia)
+                && prev.is_none_or(|p| p < id),
+        )?;
+        prev = Some(id);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_sensors_prev<P: WorldPos3>(s: &State<P>) -> Res {
+    let endpoint = |id: ShapeId| -> Res<(BodyId, bool)> {
+        #[cfg(feature = "articulation")]
+        if id.generation & 1 == 0 {
+            return Ok((s.trees.collider_body(id).ok_or(BAD)?, false));
+        }
+        let shape = s.shape(id)?;
+        Ok((shape.owner, shape.data().is_sensor))
+    };
+    let mut prev: Option<(ShapeId, ShapeId)> = None;
+    for e in &s.sensors.prev {
+        let key = (e.sensor_shape, e.visitor_shape);
+        let (a, sensor) = endpoint(e.sensor_shape)?;
+        let (b, visitor) = endpoint(e.visitor_shape)?;
+        check(
+            e.entered
+                && e.sensor_shape != e.visitor_shape
+                && a == e.sensor_body
+                && b == e.visitor_body
+                && (sensor || (!visitor && e.sensor_shape < e.visitor_shape))
+                && (a != b || a.generation & 1 == 0)
+                && prev.is_none_or(|p| p < key),
+        )?;
+        prev = Some(key);
+    }
+    Ok(())
+}
+
 fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
     let s = &w.s;
     finite(s.gravity.is_finite())?;
@@ -412,7 +470,11 @@ fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
                 let sh = sh.ok_or(BAD)?;
                 let tree = w.layers.tree(owner);
                 let p = tree.proxy(pid).ok_or(BAD)?;
-                check(p.leaf_id == i as u32 && p.filter == sh.data().filter)?;
+                check(
+                    p.leaf_id == i as u32
+                        && p.filter == sh.data().filter
+                        && p.tight_aabb == s.bounds(sh),
+                )?;
                 match owner {
                     ProxyOwner::Awake => awake_count += 1,
                     ProxyOwner::Sleeping => sleeping_count += 1,
@@ -437,28 +499,15 @@ fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
         check(a < b && mask != 0 && prev_ignored.is_none_or(|p| p < (a, b)))?;
         prev_ignored = Some((a, b));
     }
-    let mut prev_override = None;
-    for &(id, (center, inv_mass, inertia)) in &s.ids.overrides {
-        let slot = s.slot(id)?;
-        check(
-            slot.body_type() == BodyType::Dynamic
-                && inv_mass >= 0.0
-                && prev_override.is_none_or(|p| p < id),
-        )?;
-        finite(center.is_finite() && inv_mass.is_finite())?;
-        if inv_mass > 0.0 {
-            check(valid_inertia(inertia))?;
-        } else {
-            check(inertia == SymMat3::ZERO)?;
-        }
-        prev_override = Some(id);
-    }
+    validate_overrides(&s.ids.body, &s.ids.overrides)?;
     let mut bound = BTreeSet::new();
     let mut prev_handle: Option<CompoundHandle3d> = None;
     for b in &s.ids.compounds.0 {
-        s.editable(b.handle.body)?;
+        let slot = s.slot(b.handle.body)?;
         check(
-            prev_handle.is_none_or(|p| p < b.handle) && b.shapes.len() == b.ids.generations().len(),
+            slot.flags() & MOUNTED == 0
+                && prev_handle.is_none_or(|p| p < b.handle)
+                && b.shapes.len() == b.ids.generations().len(),
         )?;
         for (&g, &sid) in b.ids.generations().iter().zip(&b.shapes) {
             check((g & 1 == 0) == sid.is_none())?;
@@ -504,9 +553,7 @@ fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
             }
         }
     }
-    for e in &s.sensors.prev {
-        check(e.sensor_shape != e.visitor_shape && e.sensor_body != e.visitor_body)?;
-    }
+    validate_sensors_prev(s)?;
     #[cfg(feature = "articulation")]
     s.trees.validate_invariants(s)?;
     if !w.broad.relink {
@@ -573,5 +620,117 @@ mod invariant_tests {
         assert!(w.validate_invariants().is_err());
         w.s.sets.awake_set.states[0].lin_vel = prev_v;
         w.validate_invariants().unwrap();
+
+        // Stale proxy bounds after moving a body without updating proxy -> must fail.
+        let prev_p = w.s.sets.awake_set.sims[0].position;
+        w.s.sets.awake_set.sims[0].position = prev_p + Vec3::new(5.0, 0.0, 0.0);
+        assert!(w.validate_invariants().is_err());
+        w.s.sets.awake_set.sims[0].position = prev_p;
+        w.validate_invariants().unwrap();
+    }
+
+    #[test]
+    fn live_validate_accepts_stashed_mass_override_and_quarantined_compound() {
+        let mut w = World3d::new();
+        let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w.set_body_mass_properties(b, 2.0, Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+            .unwrap();
+        w.validate_invariants().unwrap();
+        for ty in [BodyType::Kinematic, BodyType::Static, BodyType::Dynamic] {
+            w.set_body_type(b, ty).unwrap();
+            w.validate_invariants().unwrap();
+            let mut wire = Vec::new();
+            w.encode_binary_state(&mut wire).unwrap();
+            let mut restored = World3d::new();
+            restored.decode_binary_state(&wire).unwrap();
+            restored.validate_invariants().unwrap();
+        }
+
+        // MutableCompoundShape3d body that gets quarantined must remain valid.
+        let cbody = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(3.0, 5.0, 0.0)))
+            .unwrap();
+        let mut comp = MutableCompoundShape3d::new();
+        comp.add_child(
+            Shape3d::Sphere(Sphere3d::try_new(0.3).unwrap()),
+            Transform3::IDENTITY,
+            1.0,
+        )
+        .unwrap();
+        w.attach_mutable_compound(cbody, &comp).unwrap();
+        w.set_gravity(Vec3::new(0.0, -1.0e20, 0.0)).unwrap();
+        w.set_body_gravity_scale(cbody, 1.0e20).unwrap();
+        w.step(1.0 / 60.0).unwrap();
+        assert!(w.events().quarantined.iter().any(|q| q.body_id == cbody));
+        w.validate_invariants().unwrap();
+    }
+
+    #[cfg(feature = "articulation")]
+    #[test]
+    fn live_validate_accepts_articulation_self_sensor_and_retired_pending_exit() {
+        struct ForceSensorHooks;
+        impl PhysicsHooks3d for ForceSensorHooks {
+            fn modify_solver_contacts(&self, contact: &mut SolverContact3d) {
+                contact.mode = ContactResponseMode::Sensor;
+            }
+        }
+
+        let mut w = World3d::new();
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let l1 = tree
+            .add_link(
+                0,
+                Transform3::IDENTITY,
+                LinkBody::from_diagonal(1.0, Vec3::ZERO, Vec3::splat(0.2)),
+                ArticulationJoint::Revolute {
+                    axis: Vec3::Z,
+                    limits: None,
+                    drive: None,
+                },
+                JointState::default(),
+            )
+            .unwrap();
+        let l2 = tree
+            .add_link(
+                l1,
+                Transform3::IDENTITY,
+                LinkBody::from_diagonal(1.0, Vec3::ZERO, Vec3::splat(0.2)),
+                ArticulationJoint::Revolute {
+                    axis: Vec3::Z,
+                    limits: None,
+                    drive: None,
+                },
+                JointState::default(),
+            )
+            .unwrap();
+        tree.set_self_collision(true);
+        let aid = w.create_articulation(tree).unwrap();
+        let ball = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+        w.attach_articulation_shape(w.articulation_link(aid, 0).unwrap(), ball.clone())
+            .unwrap();
+        w.attach_articulation_shape(w.articulation_link(aid, l2).unwrap(), ball)
+            .unwrap();
+
+        w.step_with_hooks(1.0 / 60.0, &InlineScheduler, &ForceSensorHooks)
+            .unwrap();
+        assert!(!w.s.sensors.prev.is_empty());
+        w.validate_invariants().unwrap();
+
+        // Destroying the articulation enqueues even-gen pending sensor Exit -> must validate & roundtrip.
+        w.destroy_articulation(aid).unwrap();
+        assert!(w.s.pending.sensors().len() > 0);
+        w.validate_invariants().unwrap();
+        let mut wire = Vec::new();
+        w.encode_binary_state(&mut wire).unwrap();
+        let mut restored = World3d::new();
+        restored.decode_binary_state(&wire).unwrap();
+        restored.validate_invariants().unwrap();
+        restored.step(1.0 / 60.0).unwrap();
+        assert!(restored.events().sensors.iter().any(|e| !e.entered));
     }
 }

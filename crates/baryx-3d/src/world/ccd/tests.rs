@@ -677,3 +677,177 @@ fn initial_overlap_core_policy_and_kinematic_containment_toggle_3d() {
         "disabling enable_kinematic_containment should skip post-CCD wall projection (wall_pen={wall_pen_off:.5}m)"
     );
 }
+
+#[test]
+fn narrowphase_end_followed_by_same_step_ccd_impact_never_emits_duplicate_begin() {
+    const DT: f32 = 1.0 / 60.0;
+    let mut w = World3d::new();
+    let floor = w
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))
+        .unwrap();
+    let floor_s = w
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(12.0, 0.5, 12.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let body = w
+        .create_body(BodyDesc3d {
+            is_bullet: true,
+            ..BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.49, 0.0))
+        })
+        .unwrap();
+    let body_s = w
+        .attach_shape(
+            body,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    let mut active = alloc::collections::BTreeSet::new();
+    let check_events = |active: &mut alloc::collections::BTreeSet<(ShapeId, ShapeId)>,
+                        events: &StepEvents,
+                        tick: usize| {
+        for e in &events.contacts {
+            let key = (e.shape_a, e.shape_b);
+            match e.kind {
+                ContactEventKind::Begin => {
+                    assert!(
+                        active.insert(key),
+                        "tick {tick}: duplicate Begin for {key:?}"
+                    );
+                }
+                ContactEventKind::End => {
+                    assert!(
+                        active.remove(&key),
+                        "tick {tick}: unmatched End for {key:?}"
+                    );
+                }
+                ContactEventKind::Hit { .. } => {}
+            }
+        }
+    };
+    // Tick 0: establish initial touching contact with floor (top at y = 0.0).
+    w.step(DT).unwrap();
+    check_events(&mut active, w.events(), 0);
+    assert!(active.contains(&(floor_s, body_s)));
+
+    // Use non-teleporting pose sync so contact history is retained (zero pre-step pending End).
+    // Lift 0.25 m above floor (past speculative distance -> narrowphase emits End) while firing
+    // downward at 40 m/s (0.67 m/step -> same-step CCD impact re-establishes touching & emits Begin).
+    w.sync_body_transform(body, Vec3::new(0.0, 0.75, 0.0), Quat::IDENTITY, false)
+        .unwrap();
+    assert_eq!(
+        w.s.pending.contacts().len(),
+        0,
+        "precondition failed: test requires intra-step End+Begin with empty pending queue"
+    );
+    w.set_body_velocity(body, Vec3::new(0.0, -40.0, 0.0), Vec3::ZERO)
+        .unwrap();
+    w.step(DT).unwrap();
+    w.validate_invariants().unwrap();
+    check_events(&mut active, w.events(), 1);
+    assert!(
+        w.s.contacts
+            .live_pairs()
+            .any(|p| p.shapes == [floor_s, body_s] && p.touching),
+        "tick 1 CCD sweep must re-establish touching contact"
+    );
+    assert!(
+        active.contains(&(floor_s, body_s)),
+        "tick 1 must cancel intra-step End+Begin and keep contact active"
+    );
+
+    // Launch upward clear of the floor and verify clean single End.
+    w.set_body_velocity(body, Vec3::new(0.0, 40.0, 0.0), Vec3::ZERO)
+        .unwrap();
+    for tick in 2..=6 {
+        w.step(DT).unwrap();
+        w.validate_invariants().unwrap();
+        check_events(&mut active, w.events(), tick);
+    }
+    assert!(
+        active.is_empty(),
+        "contact leaked after flying clear: {active:?}"
+    );
+}
+
+#[test]
+fn zero_page_quarantine_failure_preserves_pending_end_for_retry() {
+    const DT: f32 = 1.0 / 60.0;
+    let mut w = World3d::try_with_config(
+        Vec3::new(0.0, -9.81, 0.0),
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let floor = w
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))
+        .unwrap();
+    let floor_s = w
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(10.0, 0.5, 10.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let doomed = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.4, 0.0)))
+        .unwrap();
+    let doomed_s = w
+        .attach_shape(
+            doomed,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    let runaway = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(3.0, 5.0, 0.0)))
+        .unwrap();
+    w.attach_shape(
+        runaway,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+
+    w.step(DT).unwrap();
+    assert!(w.events().contacts.iter().any(|e| e.shape_a == floor_s
+        && e.shape_b == doomed_s
+        && e.kind == ContactEventKind::Begin));
+
+    // Destroy `doomed` so a pending End is queued, then configure `runaway` to trigger
+    // finite-overflow quarantine on the next step under a strict 0-page CoW budget.
+    w.destroy_body(doomed).unwrap();
+    w.set_gravity(Vec3::new(0.0, -1.0e20, 0.0)).unwrap();
+    w.set_body_gravity_scale(runaway, 1.0e20).unwrap();
+    w.reserve_rollback_capacity(8, 8, 8, 0).unwrap();
+
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let digest_before = w.state_digest(DigestMode::ExactInternal).unwrap();
+
+    // Shared snapshot + 0 CoW pages must reject late quarantine atomically without losing pending End.
+    assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        digest_before
+    );
+    assert_eq!(w.s.pending.contacts().len(), 1);
+    w.validate_invariants().unwrap();
+
+    // Drop the shared snapshot and retry -> pending End must be emitted cleanly alongside quarantine.
+    drop(snap);
+    w.step(DT).unwrap();
+    w.validate_invariants().unwrap();
+    assert!(
+        w.events().contacts.iter().any(|e| e.shape_a == floor_s
+            && e.shape_b == doomed_s
+            && e.kind == ContactEventKind::End),
+        "pending End lost after failed 0-page quarantine retry: {:?}",
+        w.events().contacts
+    );
+    assert!(w.events().quarantined.iter().any(|q| q.body_id == runaway));
+}

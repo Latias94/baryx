@@ -47,6 +47,12 @@ pub struct CowPagePool<T: Clone + Default, const N: usize> {
     auto_root_cap: usize,
 }
 impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
+    /// Number of currently cached spare pages ready for zero-allocation CoW detaches.
+    #[inline(always)]
+    pub fn available_pages(&self) -> usize {
+        self.pages.len()
+    }
+
     /// Creates an empty cache.
     pub fn new() -> Self {
         Self::default()
@@ -220,6 +226,13 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Returns `true` if the directory or any backing page is shared with another clone/snapshot.
+    #[inline]
+    pub fn has_shared_pages(&self) -> bool {
+        Arc::strong_count(&self.pages) > 1
+            || self.pages.iter().any(|page| Arc::strong_count(page) > 1)
     }
 
     /// Number of allocated `Arc` pages.

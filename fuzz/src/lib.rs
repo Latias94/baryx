@@ -2,6 +2,18 @@
 
 #![forbid(unsafe_code)]
 
+mod geom_cook;
+mod stateful_world;
+
+pub use geom_cook::{
+    fuzz_trimesh_cook, fuzz_voxel_grid_ops, run_seed_harness_trimesh_cook,
+    run_seed_harness_voxel_grid_ops,
+};
+pub use stateful_world::{
+    fuzz_world2d_api_stateful, fuzz_world3d_api_stateful, run_seed_harness_world2d_api_stateful,
+    run_seed_harness_world3d_api_stateful,
+};
+
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -273,7 +285,15 @@ pub fn fuzz_baryxvhc_decode(data: &[u8]) {
     }
 }
 
-fn mutate_and_fuzz(seed: &[u8], rng: &mut SeedRng, f: impl Fn(&[u8])) {
+pub(crate) fn fuzz_iters(default: usize) -> usize {
+    std::env::var("BARYX_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
+
+pub(crate) fn mutate_and_fuzz(seed: &[u8], rng: &mut SeedRng, f: impl Fn(&[u8])) {
     f(&[]);
     f(seed);
     for i in 0..128 {
@@ -565,5 +585,9 @@ mod tests {
         run_seed_harness_baryxrec();
         run_seed_harness_baryxdlt();
         run_seed_harness_baryxvhc();
+        run_seed_harness_trimesh_cook();
+        run_seed_harness_voxel_grid_ops();
+        run_seed_harness_world2d_api_stateful();
+        run_seed_harness_world3d_api_stateful();
     }
 }

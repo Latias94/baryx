@@ -182,6 +182,10 @@ impl Tree {
     fn node_filters_len_ok(&self) -> bool {
         true
     }
+    #[inline(always)]
+    fn raw_slot_filter(&self, node_idx: usize, slot: usize) -> CollisionFilter {
+        self.slot_filter(node_idx, slot)
+    }
     /// Sweep a box along `dir` and refine each candidate against the current best hit.
     pub fn cast_aabb_sweep(
         &self,

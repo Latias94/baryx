@@ -144,7 +144,10 @@ impl<P: WorldPos2> BodyStore<P> {
             SET_DISABLED => return self.cold.disabled_set.get(i),
             NULL_INDEX => return Some(&self.vacant),
             s => {
-                &self.sets.sleeping_directory()[(s - FIRST_SLEEPING_SET) as usize]
+                &self
+                    .sets
+                    .sleeping_directory()
+                    .get((s - FIRST_SLEEPING_SET) as usize)?
                     .as_ref()?
                     .sims
             }
@@ -636,6 +639,17 @@ impl<P: WorldPos2> BodyStore<P> {
             return Err(InvalidHandle);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn swap_location_for_test(&mut self, i: usize, set: u32, local: u32) -> (u32, u32) {
+        let loc = self
+            .locations
+            .get_mut_pooled(i, &mut self.pool.pages)
+            .unwrap();
+        let prev = (loc.set, loc.local);
+        *loc = Location { set, local };
+        prev
     }
 }
 impl<P: WorldPos2> Index<usize> for BodyStore<P> {

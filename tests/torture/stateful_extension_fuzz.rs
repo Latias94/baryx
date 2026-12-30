@@ -294,6 +294,10 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
         world
             .step_with_options(DT, &InlineScheduler, &ragdoll.collision_filter(), None)
             .unwrap();
+        world
+            .validate_invariants()
+            .inspect_err(|e| eprintln!("seed={seed} op={op}: {e:?}"))
+            .unwrap();
         shadow.apply_events(world.events(), seed, op, phase);
 
         // Verify all outputs are strictly finite every single tick.
@@ -682,6 +686,10 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                     let target_tick = saved_meta[idx].step_index;
                     if let Some(snap) = ring.find_step(target_tick) {
                         world.restore_snapshot(snap).unwrap();
+                        world
+                            .validate_invariants()
+                            .inspect_err(|e| eprintln!("seed={seed} op={op}: {e:?}"))
+                            .unwrap();
                         rebind(&world, &mut car, &mut bike, &mut tank);
                         saved_meta[idx].host.restore::<Vec3>(&mut [
                             &mut character,
@@ -729,6 +737,10 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                         // Restore again and replay identically.
                         world
                             .restore_snapshot(ring.find_step(target_tick).unwrap())
+                            .unwrap();
+                        world
+                            .validate_invariants()
+                            .inspect_err(|e| eprintln!("seed={seed} op={op}: {e:?}"))
                             .unwrap();
                         rebind(&world, &mut car, &mut bike, &mut tank);
                         saved_meta[idx].host.restore::<Vec3>(&mut [
@@ -784,6 +796,10 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                 );
                 world
                     .decode_binary_state_with_registry(&bytes, &registry)
+                    .unwrap();
+                world
+                    .validate_invariants()
+                    .inspect_err(|e| eprintln!("seed={seed} op={op}: {e:?}"))
                     .unwrap();
                 let mut reencoded = Vec::new();
                 rebind(&world, &mut car, &mut bike, &mut tank);
@@ -916,6 +932,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
             "teardown",
         );
     }
+    world.validate_invariants().unwrap();
     assert!(
         shadow.active_sensors.is_empty(),
         "seed={seed}: leaked active sensors after full teardown: {:?}",

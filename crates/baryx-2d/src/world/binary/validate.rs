@@ -290,7 +290,7 @@ fn core_topology<Pos: WorldPos2>(w: &World2dCore<Pos>, mode: Mode<'_>) -> Result
                     | body_flags::FIXED_ROTATION
                     | body_flags::MASS_OVERRIDE)
                 != 0
-            || b.woke_up != (b.motion_flags_v1() & 2 != 0)
+            || (matches!(mode, Mode::Decoded { .. }) && b.woke_up != (b.motion_flags_v1() & 2 != 0))
             || slot.locked_axes().0 > LockedAxes2d::TRANSLATION_LOCKED.0
             || b.linear_locks.mask(b.lin_vel) != b.lin_vel
             || slot.set_index != 0
@@ -506,9 +506,15 @@ impl<Pos: WorldPos2> World2dCore<Pos> {
     /// Verifies internal topology, solver-set storage, broadphase BVH4, proxy ownership,
     /// contact/joint graph, and handle-generation invariants without mutating the world.
     pub fn validate_invariants(&self) -> Result<(), PhysicsError> {
-        core_topology(self, Mode::Live)?;
+        if self.body_ids.generations().len() < self.bodies.len()
+            || self.shape_ids.generations().len() < self.shapes.len()
+            || self.joint_ids.generations().len() < self.joints.len()
+        {
+            return Err(InvalidHandle);
+        }
         self.bodies
             .validate_invariants(&self.body_slots, &self.active)?;
+        core_topology(self, Mode::Live)?;
         self.validate_proxies()?;
         live_aux(self)
     }
@@ -564,6 +570,36 @@ mod invariant_tests {
         let saved_proxy = w.shape_proxies[0].take();
         assert!(w.validate_invariants().is_err());
         w.shape_proxies[0] = saved_proxy;
+        w.validate_invariants().unwrap();
+
+        // Stale proxy bounds after moving a body without proxy update -> must fail cleanly.
+        let saved_p = w.bodies[floor.index as usize].transform.p;
+        w.bodies[floor.index as usize].transform.p = saved_p + Vec2::new(5.0, 0.0);
+        assert!(w.validate_invariants().is_err());
+        w.bodies[floor.index as usize].transform.p = saved_p;
+        w.validate_invariants().unwrap();
+
+        // Corrupt sleeping set directory index -> must return Err rather than panicking.
+        let sleeper = w
+            .create_body(BodyDesc2d {
+                start_asleep: true,
+                ..BodyDesc2d::dynamic_at(Vec2::new(0.0, 4.0))
+            })
+            .unwrap();
+        w.attach_shape(
+            sleeper,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
+        )
+        .unwrap();
+        w.validate_invariants().unwrap();
+        let (old_set, old_local) = w.bodies.swap_location_for_test(
+            sleeper.index as usize,
+            baryx_core::solver_sets::FIRST_SLEEPING_SET + 99,
+            0,
+        );
+        assert!(w.validate_invariants().is_err());
+        w.bodies
+            .swap_location_for_test(sleeper.index as usize, old_set, old_local);
         w.validate_invariants().unwrap();
     }
 }

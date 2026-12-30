@@ -342,11 +342,17 @@ impl<P: WorldPos3> World3dCore<P> {
         if !self.s.trees.is_empty() {
             return true;
         }
-        // Fixtureless custom supports can wake before pair capacity is checked.
+        // Fixtureless custom supports can wake before pair capacity is checked,
+        // and an exhausted CoW pool on shared snapshot pages can fail late if quarantine migrates.
         let non_sleeping = self.s.sets.awake_set.sims.len()
             + self.s.cold.static_set.sims.len()
             + self.s.cold.disabled_set.sims.len();
-        !self.s.sensors.ids.is_empty() || self.body_count() > non_sleeping
+        let cow_exhausted_on_shared = (self.pools.cow.body.available_pages() == 0
+            && self.s.slots.has_shared_pages())
+            || (self.pools.cow.shape.available_pages() == 0 && self.s.shapes.has_shared_pages());
+        cow_exhausted_on_shared
+            || !self.s.sensors.ids.is_empty()
+            || self.body_count() > non_sleeping
     }
     pub(super) fn needs_step_journal(&self, dt: f32, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
         hooks.is_some()
@@ -414,13 +420,15 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.stage_moves();
                 self.finalize(dt, filter, scheduler, hooks)?;
                 // Dense solver indices are no longer in use. Retire rigid endpoints through
-                // the normal disable path before publishing contacts and query proxies.
+                // the normal disable path before publishing contacts and query proxies, pushing
+                // quarantine closures directly to `self.events` so `self.s.pending` stays untouched
+                // until `commit_step_stages`.
                 for i in 0..self.events.quarantined.len() {
                     let id = self.events.quarantined[i].body_id;
                     if let Ok(slot) = self.s.slot(id)
                         && slot.set_index == SET_AWAKE
                     {
-                        self.migrate(id, slot.body_type(), false)?;
+                        self.migrate_inner(id, slot.body_type(), false, true)?;
                         self.slot_mut(id.index)?
                             .set_flags(slot.flags() | body_flags::QUARANTINED);
                     }
@@ -444,8 +452,8 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.hook_cache.commit(&mut self.s.passage);
         }
         self.refresh_passage()?;
-        self.s.pending.finish(&mut self.events);
         self.s.sensors.publish_passes(&mut self.events);
+        self.s.pending.finish(&mut self.events);
         // Hash the prospective publication before advancing any public clocks or moves.
         let next_tick = self.s.next_tick()?;
         let final_digest = if self.s.config.enable_determinism_log {

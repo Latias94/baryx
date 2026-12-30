@@ -427,6 +427,14 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(in crate::world) fn invalidate(&mut self, id: BodyId, shape: Option<ShapeId>) -> Res {
+        self.invalidate_inner(id, shape, false)
+    }
+    pub(in crate::world) fn invalidate_inner(
+        &mut self,
+        id: BodyId,
+        shape: Option<ShapeId>,
+        to_events: bool,
+    ) -> Res {
         let slot = self.s.editable(id)?;
         if let Some(shape) = shape
             && slot.set_index == SET_STATIC
@@ -441,13 +449,25 @@ impl<P: WorldPos3> World3dCore<P> {
             self.commit_wakes()?;
         }
         self.reset_links(id);
-        self.retire_contacts(id, shape);
+        self.retire_contacts_inner(id, shape, to_events);
         Ok(())
     }
     pub(in crate::world) fn retire_contacts(&mut self, id: BodyId, shape: Option<ShapeId>) {
+        self.retire_contacts_inner(id, shape, false);
+    }
+    pub(in crate::world) fn retire_contacts_inner(
+        &mut self,
+        id: BodyId,
+        shape: Option<ShapeId>,
+        to_events: bool,
+    ) {
         self.broad.contacts_mutated = true;
         self.forget(id.index, shape);
-        self.s.sensors.retire(id, shape, &mut self.s.pending);
+        if to_events {
+            self.s.sensors.retire_to_events(id, shape, &mut self.events);
+        } else {
+            self.s.sensors.retire(id, shape, &mut self.s.pending);
+        }
         let s = &mut self.s;
         let b = &mut self.broad;
         if s.contacts.len() == 0 {
@@ -463,7 +483,11 @@ impl<P: WorldPos3> World3dCore<P> {
         for i in b.retiring.drain(..).rev() {
             let p = &mut pairs[i];
             if p.touching {
-                s.pending.push(p);
+                if to_events {
+                    p.event(&mut self.events, ContactEventKind::End);
+                } else {
+                    s.pending.push(p);
+                }
             }
             if let Some(i) = self.islands.island_of(p.bodies[0].index)
                 && self.islands.island_of(p.bodies[1].index) == Some(i)

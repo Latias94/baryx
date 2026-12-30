@@ -1,5 +1,5 @@
 //! Module A: Metamorphic Physics Invariance (SO(3) rotation, Galilean velocity boost,
-//! monotone `dt`-refinement convergence, and thermodynamic passivity).
+//! monotone `dt`-refinement convergence, reflection, terrain partitioning, and thermodynamic passivity).
 
 use std::f32::consts::{FRAC_PI_4, PI};
 
@@ -13,8 +13,9 @@ use baryx::d3::{
     CommandBuffer3d, JointDesc3d, JointFrame3d, JointState, LinkBody, Quat, Shape3d, ShapeDesc3d,
     Sphere3d, SwingTwistJoint3d, SymMat3, Transform3, Vec3, World3d,
 };
-use baryx::math::{Mat3, abs_f32, cos, max_f32, sin_cos, sqrt_f32};
+use baryx::math::{Mat3, abs_f32, abs_f64, cos, max_f32, sin_cos, sqrt_f32};
 use baryx::softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
+use baryx::{d2, d3};
 
 use super::{DT, GRAVITY_2D, GRAVITY_3D};
 
@@ -608,7 +609,7 @@ fn dt_refinement_convergence_monotone() {
 }
 
 // ----------------------------------------------------------------------------
-// 4. Thermodynamic Passivity (Zero External Work Across 5 Subsystems)
+// 4. Thermodynamic Passivity (Zero External Work)
 // ----------------------------------------------------------------------------
 
 #[test]
@@ -659,6 +660,7 @@ fn thermodynamic_passivity_zero_external_work() {
         let mut max_e = e0;
         for _ in 0..180 {
             w.step(DT).unwrap();
+            w.validate_invariants().unwrap();
             max_e = max_f32(max_e, energy(&w));
         }
         assert!(
@@ -697,6 +699,7 @@ fn thermodynamic_passivity_zero_external_work() {
         let mut max_e = e0;
         for _ in 0..240 {
             w.step(DT).unwrap();
+            w.validate_invariants().unwrap();
             let y = w.body_transform(b).unwrap().p.y;
             let (v, om) = w.body_velocity(b).unwrap();
             let e = 0.5 * mp.mass * v.length_squared()
@@ -763,6 +766,7 @@ fn thermodynamic_passivity_zero_external_work() {
         let mut max_e = e0;
         for _ in 0..180 {
             w.step(DT).unwrap();
+            w.validate_invariants().unwrap();
             max_e = max_f32(max_e, energy(&w));
         }
         assert!(
@@ -847,6 +851,7 @@ fn thermodynamic_passivity_zero_external_work() {
         let mut late_peak_ke = 0.0_f32;
         for tick in 0..180 {
             sb.step(&mut w, DT).unwrap();
+            w.validate_invariants().unwrap();
             if tick >= 120 {
                 late_peak_ke = max_f32(late_peak_ke, total_ke(&w, &mut sb));
             }
@@ -856,4 +861,529 @@ fn thermodynamic_passivity_zero_external_work() {
             "ArticulationTree + SoftBody pumped phantom energy after settling: late_peak_ke={late_peak_ke}"
         );
     }
+
+    // 5. A heavy cube loading a light support. Unit cubes have I = m/6 on every axis.
+    {
+        let mut w = World3d::try_with_config(
+            GRAVITY_3D,
+            SolverConfig {
+                enable_sleeping: false,
+                substeps: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = w
+            .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
+            .unwrap();
+        w.attach_shape(floor, box3(5.0, 0.5, 5.0)).unwrap();
+        let stack = [(0.5, 1.0), (1.5, 50.0)].map(|(y, mass)| {
+            let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y * y)).unwrap();
+            let mut cube = box3(0.5, 0.5, 0.5);
+            cube.density = mass;
+            w.attach_shape(id, cube).unwrap();
+            (id, mass)
+        });
+        let energy = |w: &World3d| -> f32 {
+            stack
+                .iter()
+                .map(|&(id, mass)| {
+                    let y = w.body_transform(id).unwrap().p.y;
+                    let (v, om) = w.body_velocity(id).unwrap();
+                    mass * (9.81 * y + 0.5 * v.length_squared() + om.length_squared() / 12.0)
+                })
+                .sum()
+        };
+        let e0 = energy(&w);
+        for tick in 0..180 {
+            w.step(DT).unwrap();
+            w.validate_invariants().unwrap();
+            let e = energy(&w);
+            assert!(
+                e <= e0 + 0.5,
+                "50:1 stack tick={tick}: {e} > initial {e0} + 0.5 J"
+            );
+            assert!(
+                w.body_transform(stack[1].0).unwrap().p.y > 1.45,
+                "stack collapsed at tick={tick}"
+            );
+        }
+    }
+
+    // 6. A passive hinge, slider and cone joint in series. The only energy input
+    // is the initial tip velocity. Spherical inertia is independent of orientation.
+    {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_sleeping: false,
+                substeps: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut prev = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let mut links = Vec::new();
+        for i in 0..3 {
+            let id = w
+                .create_body(BodyDesc3d::dynamic_at(Vec3::Y * (-0.5 - i as f32)))
+                .unwrap();
+            w.attach_shape(id, sphere3(0.25)).unwrap();
+            w.set_body_mass_properties(
+                id,
+                1.0,
+                Vec3::ZERO,
+                SymMat3::from_diagonal(Vec3::splat(0.025)),
+            )
+            .unwrap();
+            let frame = JointFrame3d {
+                local_anchor_a: if i == 0 { Vec3::ZERO } else { -Vec3::Y * 0.5 },
+                local_anchor_b: Vec3::Y * 0.5,
+                ..Default::default()
+            };
+            let joint = match i {
+                0 => JointDesc3d::revolute(prev, id, frame, None, None),
+                1 => JointDesc3d::prismatic(prev, id, frame, Some((-0.4, 0.4)), None),
+                _ => JointDesc3d::swing_twist(
+                    prev,
+                    id,
+                    frame,
+                    SwingTwistJoint3d::new(0.6, 0.5, -0.4, 0.4),
+                ),
+            };
+            w.create_joint(joint).unwrap();
+            links.push(id);
+            prev = id;
+        }
+        w.set_body_velocity(prev, Vec3::new(0.8, 0.0, 1.2), Vec3::Z)
+            .unwrap();
+        let energy = |w: &World3d| -> f32 {
+            links
+                .iter()
+                .map(|&id| {
+                    let (v, om) = w.body_velocity(id).unwrap();
+                    0.5 * (v.length_squared() + 0.025 * om.length_squared())
+                })
+                .sum()
+        };
+        let e0 = energy(&w);
+        for tick in 0..180 {
+            w.step(DT).unwrap();
+            w.validate_invariants().unwrap();
+            let e = energy(&w);
+            assert!(
+                e <= e0 * 1.01,
+                "passive mechanism tick={tick}: e={e} initial={e0}"
+            );
+        }
+    }
+}
+
+// A reflection reverses angular handedness. Reflect local asymmetric geometry
+// too, so each orientation is the proper rotation M R M, M = diag(-1, 1, 1).
+#[test]
+fn mirror_reflection_invariance_2d() {
+    let _guard = crate::MEASURE.lock().unwrap();
+    let build = |s: f32| {
+        let mut w = World2d::try_with_config(
+            GRAVITY_2D,
+            SolverConfig {
+                enable_sleeping: false,
+                substeps: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ramp = BodyDesc2d::static_at(Vec2::new(-2.0 * s, 0.0));
+        ramp.rotation = Rot2::from_radians(-0.23 * s);
+        let ramp = w.create_body(ramp).unwrap();
+        w.attach_shape(
+            ramp,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(3.0, 0.2)).unwrap())),
+        )
+        .unwrap();
+        let polygon = |sign: f32| {
+            Shape2d::Polygon(
+                d2::ConvexPolygon2d::try_from_points(
+                    &[
+                        Vec2::new(-0.4 * sign, -0.2),
+                        Vec2::new(0.3 * sign, -0.25),
+                        Vec2::new(0.1 * sign, 0.5),
+                    ],
+                    0.0,
+                )
+                .unwrap(),
+            )
+        };
+        let shapes = [
+            Shape2d::Circle(Circle2d::try_new(0.35).unwrap()),
+            Shape2d::Box(Box2d::try_new(Vec2::new(0.35, 0.25)).unwrap()),
+            Shape2d::Capsule(d2::Capsule2d::try_vertical(0.4, 0.2).unwrap()),
+            polygon(s),
+            Shape2d::Scaled(
+                d2::ScaledShape2d::try_new(polygon(1.0), Vec2::new(-1.2 * s, 0.9))
+                    .unwrap()
+                    .into(),
+            ),
+        ];
+        let mut ids = Vec::new();
+        for (i, shape) in shapes.into_iter().enumerate() {
+            let x = -3.0 + 2.15 * i as f32;
+            let mut d = BodyDesc2d::dynamic_at(Vec2::new(
+                s * x,
+                if i == 0 { 1.15 } else { 4.0 + i as f32 * 0.25 },
+            ));
+            d.rotation = Rot2::from_radians(s * 0.35);
+            d.linear_velocity = Vec2::new(s * 0.6, -0.2);
+            d.angular_velocity = -s * 0.7;
+            let id = w.create_body(d).unwrap();
+            w.attach_shape(id, ShapeDesc2d::new(shape)).unwrap();
+            if i == 2 {
+                let anchor = Vec2::Y * 0.9;
+                let pivot = w.body_transform(id).unwrap().p + d.rotation.rotate(anchor);
+                let pin = w.create_body(BodyDesc2d::static_at(pivot)).unwrap();
+                w.create_joint(JointDesc2d::revolute(pin, id, Vec2::ZERO, anchor))
+                    .unwrap();
+            }
+            ids.push(id);
+        }
+        (w, ids)
+    };
+    let (mut a, left) = build(1.0);
+    let (mut b, right) = build(-1.0);
+    let mirror = |v: Vec2| Vec2::new(-v.x, v.y);
+    for tick in 0..45 {
+        for world in [&mut a, &mut b] {
+            world.step(DT).unwrap();
+            world.validate_invariants().unwrap();
+        }
+        for (&i, &j) in left.iter().zip(&right) {
+            let p = a.body_transform(i).unwrap();
+            let r = b.body_transform(j).unwrap();
+            let (v, w) = a.body_velocity(i).unwrap();
+            let (u, z) = b.body_velocity(j).unwrap();
+            let dp = (mirror(p.p) - r.p).length();
+            let dv = (mirror(v) - u).length();
+            let dw = abs_f32(w + z);
+            let dq = (mirror(-p.q.rotate(Vec2::X)) - r.q.rotate(Vec2::X)).length();
+            assert!(
+                dp < 0.002 && dv < 0.005 && dw < 0.01 && dq < 0.002,
+                "2D reflection tick={tick} body={i:?} dp={dp} dv={dv} dw={dw} dq={dq}"
+            );
+        }
+    }
+    assert!(
+        a.body_velocity(left[0]).unwrap().0.y > -1.0,
+        "circle missed ramp"
+    );
+}
+
+#[test]
+fn mirror_reflection_invariance_3d() {
+    let _guard = crate::MEASURE.lock().unwrap();
+    let build = |s: f32| {
+        let mut w = World3d::try_with_config(
+            GRAVITY_3D,
+            SolverConfig {
+                enable_sleeping: false,
+                substeps: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ramp = BodyDesc3d::static_at(Vec3::new(-2.0 * s, 0.0, 0.0));
+        ramp.rotation = Quat::from_axis_angle(Vec3::Z, -0.23 * s);
+        let ramp = w.create_body(ramp).unwrap();
+        w.attach_shape(ramp, box3(3.0, 0.2, 2.0)).unwrap();
+        let hull = |sign: f32| {
+            Shape3d::ConvexHull(
+                d3::ConvexHull3d::try_from_points(
+                    &[
+                        Vec3::X * (sign * 0.5),
+                        Vec3::Y * 0.4,
+                        Vec3::Z * 0.3,
+                        Vec3::new(-sign * 0.3, -0.2, -0.3),
+                    ],
+                    0.0,
+                )
+                .unwrap()
+                .into(),
+            )
+        };
+        let shapes = [
+            sphere3(0.35).shape,
+            box3(0.35, 0.25, 0.3).shape,
+            Shape3d::Capsule(Capsule3d::try_vertical(0.4, 0.2).unwrap()),
+            hull(s),
+            Shape3d::Scaled(
+                d3::ScaledShape3d::try_new(hull(1.0), Vec3::new(-1.2 * s, 0.9, 1.1))
+                    .unwrap()
+                    .into(),
+            ),
+            sphere3(0.25).shape,
+        ];
+        let mut ids = Vec::new();
+        for (i, shape) in shapes.into_iter().enumerate() {
+            let x = -3.0 + 2.15 * i as f32;
+            let mut d = BodyDesc3d::dynamic_at(Vec3::new(
+                s * x,
+                if i == 0 { 1.15 } else { 4.0 + i as f32 * 0.25 },
+                0.3 + i as f32 * 0.2,
+            ));
+            d.rotation = Quat::from_axis_angle(Vec3::X, 0.35);
+            d.linear_velocity = Vec3::new(s * 0.6, -0.2, 0.3);
+            d.angular_velocity = Vec3::new(0.45, -0.7 * s, 0.35 * s);
+            let id = w.create_body(d).unwrap();
+            w.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+            if matches!(i, 2 | 5) {
+                let anchor = Vec3::Y * 0.9;
+                let pivot = w.body_transform(id).unwrap().p + d.rotation.rotate(anchor);
+                let pin = w.create_body(BodyDesc3d::static_at(pivot)).unwrap();
+                let frame = JointFrame3d {
+                    local_anchor_b: anchor,
+                    ..Default::default()
+                };
+                w.create_joint(if i == 2 {
+                    JointDesc3d::revolute(pin, id, frame, None, None)
+                } else {
+                    JointDesc3d::spherical(pin, id, frame)
+                })
+                .unwrap();
+            }
+            ids.push(id);
+        }
+        (w, ids)
+    };
+    let (mut a, left) = build(1.0);
+    let (mut b, right) = build(-1.0);
+    let mirror = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
+    for tick in 0..45 {
+        for world in [&mut a, &mut b] {
+            world.step(DT).unwrap();
+            world.validate_invariants().unwrap();
+        }
+        for (&i, &j) in left.iter().zip(&right) {
+            let p = a.body_transform(i).unwrap();
+            let r = b.body_transform(j).unwrap();
+            let (v, w) = a.body_velocity(i).unwrap();
+            let (u, z) = b.body_velocity(j).unwrap();
+            let dp = (mirror(p.p) - r.p).length();
+            let dv = (mirror(v) - u).length();
+            let dw = (-mirror(w) - z).length();
+            let q = Quat {
+                y: -p.q.y,
+                z: -p.q.z,
+                ..p.q
+            };
+            let dot = abs_f32(q.dot(r.q));
+            assert!(
+                dp < 0.002 && dv < 0.005 && dw < 0.01 && dot > 0.999995,
+                "3D reflection tick={tick} body={i:?} dp={dp} dv={dv} dw={dw} dot={dot}"
+            );
+        }
+    }
+    assert!(
+        a.body_velocity(left[0]).unwrap().0.y > -1.0,
+        "sphere missed ramp"
+    );
+}
+
+// The two tilings share a surface at x=16. Ghost triangles affect adjacency only.
+fn terrain_world(split: bool, voxel: bool) -> World3d {
+    let mut w = World3d::try_with_config(
+        GRAVITY_3D,
+        SolverConfig {
+            enable_sleeping: false,
+            substeps: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let width = if split { 16 } else { 32 };
+    for x in (0..32).step_by(width) {
+        let shape = if voxel {
+            let dims = [width as u32, 4, 16];
+            let halo = split.then(|| {
+                let mut halo = d3::VoxelBoundaryHalo3d::try_empty(dims).unwrap();
+                let face = if x == 0 { 1 } else { 0 };
+                for y in 0..4 {
+                    for z in 0..16 {
+                        halo.set_face_solid(face, y, z, true).unwrap();
+                    }
+                }
+                halo
+            });
+            let grid = d3::VoxelGrid3d::try_new_with_boundary_halo(
+                dims,
+                Vec3::ONE,
+                vec![0xff; width * 4 * 16 / 8],
+                None,
+                halo,
+            )
+            .unwrap();
+            Shape3d::Voxels(grid.into())
+        } else {
+            let edge = |dx: f32| {
+                let y = 4.0 + (16.0 - x as f32 - dx) / 16.0;
+                [Vec3::new(dx, y, 0.0), Vec3::new(dx, y, 16.0)]
+            };
+            let mut vertices = Vec::new();
+            let mut indices = Vec::new();
+            for i in 0..=width / 4 {
+                vertices.extend(edge((i * 4) as f32));
+                if i > 0 {
+                    let k = (2 * i - 2) as u32;
+                    indices.extend([[k, k + 1, k + 2], [k + 2, k + 1, k + 3]]);
+                }
+            }
+            let ghosts = if split {
+                let start = if x == 0 { 16.0 } else { -4.0 };
+                let [a, b] = edge(start);
+                let [c, d] = edge(start + 4.0);
+                vec![[a, b, c], [c, b, d]]
+            } else {
+                Vec::new()
+            };
+            Shape3d::TriMesh(
+                d3::TriMesh3d::try_new_with_ghost_halo(vertices, indices, ghosts)
+                    .unwrap()
+                    .into(),
+            )
+        };
+        let id = w
+            .create_body(BodyDesc3d::static_at(Vec3::X * x as f32))
+            .unwrap();
+        w.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+    }
+    w.sync_queries().unwrap();
+    w.validate_invariants().unwrap();
+    w
+}
+
+fn check_terrain_split(voxel: bool) {
+    let mut whole = terrain_world(false, voxel);
+    let mut split = terrain_world(true, voxel);
+    let slope = if voxel { 0.0 } else { 1.0 / 16.0 };
+    let normal = Vec3::new(slope, 1.0, 0.0).normalize_or_zero();
+    let tangent = Vec3::new(1.0, -slope, 0.0).normalize_or_zero();
+    let probe = sphere3(0.2).shape;
+    for sample in -8..=8 {
+        let x = 16.0 + sample as f32 / 8.0;
+        let origin = Vec3::new(x, 6.0, 7.25);
+        let query = |w: &World3d| {
+            let ray = w
+                .cast_ray(
+                    d3::Ray3d {
+                        origin,
+                        dir: -Vec3::Y,
+                        max_t: 4.0,
+                    },
+                    d3::QueryFilter3d::ALL,
+                )
+                .unwrap()
+                .unwrap();
+            // Move obliquely through the seam as well as sampling it vertically.
+            let cast = w
+                .cast_shape(
+                    &probe,
+                    BodyPose3d::new(origin - Vec3::X, Quat::IDENTITY),
+                    Vec3::new(2.0, -4.0, 0.0),
+                    d3::QueryFilter3d::ALL,
+                )
+                .unwrap()
+                .unwrap();
+            (ray, cast)
+        };
+        let (r, c) = query(&whole);
+        let (s, d) = query(&split);
+        assert!(
+            abs_f64(r.t - s.t) < 1e-4
+                && abs_f64(r.t - f64::from(2.0 + (x - 16.0) * slope)) < 1e-4
+                && (r.normal - normal).length() < 1e-4
+                && (r.normal - s.normal).length() < 1e-4,
+            "ray voxel={voxel} x={x}: {r:?} {s:?}"
+        );
+        assert!(
+            abs_f32(c.fraction - d.fraction) < 0.0005
+                && (c.witness_target - d.witness_target).length() < 0.003
+                && (c.contact_normal - d.contact_normal).length() < 0.005
+                && c.contact_normal.dot(normal) > 0.999,
+            "sweep voxel={voxel} x={x}: {c:?} {d:?}"
+        );
+    }
+    let spawn = |w: &mut World3d| {
+        let mut ids = Vec::new();
+        for ball in [false, true] {
+            if ball && !voxel {
+                continue;
+            }
+            let start =
+                Vec3::new(13.0, 4.0 + 3.0 * slope, if ball { 10.25 } else { 6.25 }) + normal * 0.5;
+            let mut desc = BodyDesc3d::dynamic_at(start);
+            desc.linear_velocity = tangent * 8.0;
+            desc.linear_damping = 0.0;
+            desc.angular_damping = 0.0;
+            desc.fixed_rotation = !ball;
+            // Shortest rotation from Y to the surface normal.
+            desc.rotation = Quat {
+                x: 0.0,
+                y: 0.0,
+                z: -normal.x,
+                w: 1.0 + normal.y,
+            }
+            .normalize();
+            let shape = if ball {
+                desc.angular_velocity = -Vec3::Z * 16.0;
+                sphere3(0.5)
+            } else {
+                let mut shape = box3(0.5, 0.5, 0.5);
+                shape.friction = 0.0;
+                shape
+            };
+            let id = w.create_body(desc).unwrap();
+            w.attach_shape(id, shape).unwrap();
+            ids.push(id);
+        }
+        ids
+    };
+    let a = spawn(&mut whole);
+    let b = spawn(&mut split);
+    for tick in 0..45 {
+        for w in [&mut whole, &mut split] {
+            w.step(DT).unwrap();
+            w.validate_invariants().unwrap();
+        }
+        for (&i, &j) in a.iter().zip(&b) {
+            let p = whole.body_transform(i).unwrap();
+            let q = split.body_transform(j).unwrap();
+            let (v, om) = whole.body_velocity(i).unwrap();
+            let (u, z) = split.body_velocity(j).unwrap();
+            assert!(
+                (p.p - q.p).length() < 0.01
+                    && (v - u).length() < 0.03
+                    && (om - z).length() < 0.05
+                    && abs_f32(p.q.dot(q.q)) > 0.9999,
+                "split voxel={voxel} tick={tick} body={i:?} p={p:?}/{q:?} v={v:?}/{u:?} w={om:?}/{z:?}"
+            );
+            assert!(
+                u.dot(tangent) > 7.9 && abs_f32(u.dot(normal)) < 0.05,
+                "snag voxel={voxel} tick={tick} body={j:?} p={q:?} v={u:?}"
+            );
+        }
+    }
+    for id in b {
+        assert!(split.body_transform(id).unwrap().p.x > 18.0);
+    }
+}
+
+#[test]
+fn voxel_chunk_split_invariance() {
+    let _guard = crate::MEASURE.lock().unwrap();
+    check_terrain_split(true);
+}
+
+#[test]
+fn trimesh_chunk_split_invariance() {
+    let _guard = crate::MEASURE.lock().unwrap();
+    check_terrain_split(false);
 }

@@ -563,6 +563,15 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(super) fn migrate(&mut self, id: BodyId, ty: BodyType, enabled: bool) -> Res {
+        self.migrate_inner(id, ty, enabled, false)
+    }
+    pub(super) fn migrate_inner(
+        &mut self,
+        id: BodyId,
+        ty: BodyType,
+        enabled: bool,
+        to_events: bool,
+    ) -> Res {
         let s = self.s.editable(id)?;
         let b = self.s.sim(s);
         self.validate_pose(b, b.position, b.rotation)?;
@@ -598,7 +607,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if static_change {
             self.commit_wakes()?;
         }
-        self.invalidate(id, None)?;
+        self.invalidate_inner(id, None, to_events)?;
         self.solver.invalidate_plan();
         let mut s = self.s.slot(id)?;
         let mut b = *self.s.sim(s);

@@ -303,27 +303,32 @@ impl StepEvents {
     }
 
     /// Merges inter-step [`PendingEndEvents`] into this step's event stream, cancelling
-    /// same-generation `End + Begin` (and sensor `Exit + Enter`) pairs in-place with zero
-    /// allocations, draining `pending`, and sorting all streams canonically.
+    /// same-generation `End + Begin` (both inter-step pending and intra-step narrowphase/CCD)
+    /// and asymmetric sensor `Exit + Enter` pairs in-place with zero allocations, draining
+    /// `pending`, and sorting all streams canonically.
     pub fn finalize_with_pending(&mut self, pending: &mut PendingEndEvents) {
-        if pending.contacts.is_empty() && pending.sensors.is_empty() {
-            self.sort_canonical();
-            return;
-        }
-        pending.sort_canonical();
         self.sort_canonical();
+        let has_pending = !pending.contacts.is_empty() || !pending.sensors.is_empty();
+        if has_pending {
+            pending.sort_canonical();
+        }
+        let mut need_resort = false;
 
-        // Cancel same-generation (pending End, step Begin) pairs in-place; preserve Hit events.
-        if !pending.contacts.is_empty() {
+        // Cancel same-generation (End, Begin) pairs in-place across pending + intra-step;
+        // preserve all Hit events and cross-generation transitions.
+        if !pending.contacts.is_empty() || self.contacts.len() > 1 {
             let mut p_read = 0usize;
             let mut p_write = 0usize;
             let mut c_write = 0usize;
             let p_len = pending.contacts.len();
             let c_len = self.contacts.len();
+            let mut c_read = 0usize;
 
-            for c_read in 0..c_len {
-                let ev = self.contacts[c_read];
-                let ev_key = (ev.shape_a.raw(), ev.shape_b.raw());
+            while c_read < c_len {
+                let ev_key = (
+                    self.contacts[c_read].shape_a.raw(),
+                    self.contacts[c_read].shape_b.raw(),
+                );
                 while p_read < p_len {
                     let pe = pending.contacts[p_read];
                     let p_key = (pe.shape_a.raw(), pe.shape_b.raw());
@@ -335,18 +340,69 @@ impl StepEvents {
                         break;
                     }
                 }
-                let matched_begin = matches!(ev.kind, ContactEventKind::Begin)
-                    && p_read < p_len
+                let group_start = c_read;
+                let mut begins = 0usize;
+                let mut ends = 0usize;
+                while c_read < c_len
+                    && (
+                        self.contacts[c_read].shape_a.raw(),
+                        self.contacts[c_read].shape_b.raw(),
+                    ) == ev_key
+                {
+                    match self.contacts[c_read].kind {
+                        ContactEventKind::Begin => begins += 1,
+                        ContactEventKind::End => ends += 1,
+                        ContactEventKind::Hit { .. } => {}
+                    }
+                    c_read += 1;
+                }
+                let pending_match = if p_read < p_len
                     && (
                         pending.contacts[p_read].shape_a.raw(),
                         pending.contacts[p_read].shape_b.raw(),
-                    ) == ev_key;
-                if matched_begin {
-                    // Pending End + new Begin for identical shape generations => continuous contact.
+                    ) == ev_key
+                {
+                    let pe = pending.contacts[p_read];
                     p_read += 1;
+                    Some(pe)
                 } else {
-                    self.contacts[c_write] = ev;
-                    c_write += 1;
+                    None
+                };
+                let total_ends = ends + usize::from(pending_match.is_some());
+                let cancel = begins.min(total_ends);
+                let mut keep_begins = begins - cancel;
+                let mut keep_ends = total_ends - cancel;
+                for idx in group_start..c_read {
+                    let ev = self.contacts[idx];
+                    let keep = match ev.kind {
+                        ContactEventKind::Begin => {
+                            if keep_begins > 0 {
+                                keep_begins -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        ContactEventKind::Hit { .. } => true,
+                        ContactEventKind::End => {
+                            if keep_ends > 0 {
+                                keep_ends -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if keep {
+                        self.contacts[c_write] = ev;
+                        c_write += 1;
+                    }
+                }
+                if keep_ends > 0
+                    && let Some(pe) = pending_match
+                {
+                    pending.contacts[p_write] = pe;
+                    p_write += 1;
                 }
             }
             while p_read < p_len {
@@ -355,22 +411,30 @@ impl StepEvents {
                 p_read += 1;
             }
             self.contacts.truncate(c_write);
-            self.contacts
-                .extend_from_slice(&pending.contacts[..p_write]);
+            if p_write > 0 {
+                self.contacts
+                    .extend_from_slice(&pending.contacts[..p_write]);
+                need_resort = true;
+            }
             pending.contacts.clear();
         }
 
-        // Cancel same-generation (pending sensor Exit, step sensor Enter) pairs in-place.
-        if !pending.sensors.is_empty() {
+        // Cancel same-generation (pending sensor Exit, step sensor Enter) pairs in-place,
+        // preserving legitimate 1:1 swept tunnel-through `[Enter, Exit]` pairs while collapsing
+        // asymmetric intra-step overlaps (e.g. `[Exit, Enter, Exit] -> [Exit]`).
+        if !pending.sensors.is_empty() || self.sensors.len() > 1 {
             let mut p_read = 0usize;
             let mut p_write = 0usize;
             let mut s_write = 0usize;
             let p_len = pending.sensors.len();
             let s_len = self.sensors.len();
+            let mut s_read = 0usize;
 
-            for s_read in 0..s_len {
-                let ev = self.sensors[s_read];
-                let ev_key = (ev.sensor_shape.raw(), ev.visitor_shape.raw());
+            while s_read < s_len {
+                let ev_key = (
+                    self.sensors[s_read].sensor_shape.raw(),
+                    self.sensors[s_read].visitor_shape.raw(),
+                );
                 while p_read < p_len {
                     let pe = pending.sensors[p_read];
                     let p_key = (pe.sensor_shape.raw(), pe.visitor_shape.raw());
@@ -382,17 +446,66 @@ impl StepEvents {
                         break;
                     }
                 }
-                let matched_enter = ev.entered
-                    && p_read < p_len
+                let group_start = s_read;
+                let mut enters = 0usize;
+                let mut exits = 0usize;
+                while s_read < s_len
+                    && (
+                        self.sensors[s_read].sensor_shape.raw(),
+                        self.sensors[s_read].visitor_shape.raw(),
+                    ) == ev_key
+                {
+                    if self.sensors[s_read].entered {
+                        enters += 1;
+                    } else {
+                        exits += 1;
+                    }
+                    s_read += 1;
+                }
+                let pending_match = if p_read < p_len
                     && (
                         pending.sensors[p_read].sensor_shape.raw(),
                         pending.sensors[p_read].visitor_shape.raw(),
-                    ) == ev_key;
-                if matched_enter {
+                    ) == ev_key
+                {
+                    let pe = pending.sensors[p_read];
                     p_read += 1;
+                    Some(pe)
                 } else {
-                    self.sensors[s_write] = ev;
-                    s_write += 1;
+                    None
+                };
+                let p_cancel = usize::from(pending_match.is_some()).min(enters);
+                let mut keep_enters = enters - p_cancel;
+                let mut keep_exits = exits;
+                let keep_pending_exit = pending_match.is_some() && p_cancel == 0;
+                if keep_enters > 0 && keep_exits > 0 && keep_enters != keep_exits {
+                    let intra_cancel = keep_enters.min(keep_exits);
+                    keep_enters -= intra_cancel;
+                    keep_exits -= intra_cancel;
+                }
+                for idx in group_start..s_read {
+                    let ev = self.sensors[idx];
+                    let keep = if ev.entered {
+                        if keep_enters > 0 {
+                            keep_enters -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if keep_exits > 0 {
+                        keep_exits -= 1;
+                        true
+                    } else {
+                        false
+                    };
+                    if keep {
+                        self.sensors[s_write] = ev;
+                        s_write += 1;
+                    }
+                }
+                if keep_pending_exit && let Some(pe) = pending_match {
+                    pending.sensors[p_write] = pe;
+                    p_write += 1;
                 }
             }
             while p_read < p_len {
@@ -401,11 +514,16 @@ impl StepEvents {
                 p_read += 1;
             }
             self.sensors.truncate(s_write);
-            self.sensors.extend_from_slice(&pending.sensors[..p_write]);
+            if p_write > 0 {
+                self.sensors.extend_from_slice(&pending.sensors[..p_write]);
+                need_resort = true;
+            }
             pending.sensors.clear();
         }
 
-        self.sort_canonical();
+        if need_resort {
+            self.sort_canonical();
+        }
     }
 
     /// Sorts every event stream into a total canonical key order independent of worker count.
@@ -573,5 +691,116 @@ mod tests {
         assert_eq!(events.sensors.len(), 1);
         assert_eq!(events.sensors[0].visitor_shape, s1_g1);
         assert!(!events.sensors[0].entered);
+    }
+
+    #[test]
+    fn finalize_cancels_intra_step_end_begin_and_preserves_hits_and_sensor_passes() {
+        let s0 = ShapeId::from_raw(0, 1);
+        let s1 = ShapeId::from_raw(1, 1);
+        let s2 = ShapeId::from_raw(2, 1);
+        let s3 = ShapeId::from_raw(3, 1);
+        let b0 = BodyId::from_raw(0, 1);
+        let b1 = BodyId::from_raw(1, 1);
+        let b2 = BodyId::from_raw(2, 1);
+        let b3 = BodyId::from_raw(3, 1);
+
+        // Case 1: pending is empty, intra-step narrowphase End + CCD Begin (+ Hit) for (s0, s1).
+        let mut pending = PendingEndEvents::default();
+        let mut events = StepEvents::default();
+        events.contacts.push(ContactEvent {
+            shape_a: s0,
+            shape_b: s1,
+            body_a: b0,
+            body_b: b1,
+            kind: ContactEventKind::End,
+        });
+        events.contacts.push(ContactEvent {
+            shape_a: s0,
+            shape_b: s1,
+            body_a: b0,
+            body_b: b1,
+            kind: ContactEventKind::Begin,
+        });
+        events.contacts.push(ContactEvent {
+            shape_a: s0,
+            shape_b: s1,
+            body_a: b0,
+            body_b: b1,
+            kind: ContactEventKind::Hit {
+                normal_impulse: 4.5,
+                approach_speed: 3.0,
+            },
+        });
+        // Sensor pure swept tunnel-through (s0, s2): [Enter, Exit] must stay intact.
+        events.sensors.push(SensorEvent {
+            sensor_shape: s0,
+            visitor_shape: s2,
+            sensor_body: b0,
+            visitor_body: b2,
+            entered: true,
+        });
+        events.sensors.push(SensorEvent {
+            sensor_shape: s0,
+            visitor_shape: s2,
+            sensor_body: b0,
+            visitor_body: b2,
+            entered: false,
+        });
+        // Sensor asymmetric overlap (s0, s3): narrowphase Exit + swept [Enter, Exit] => single Exit.
+        events.sensors.push(SensorEvent {
+            sensor_shape: s0,
+            visitor_shape: s3,
+            sensor_body: b0,
+            visitor_body: b3,
+            entered: false,
+        });
+        events.sensors.push(SensorEvent {
+            sensor_shape: s0,
+            visitor_shape: s3,
+            sensor_body: b0,
+            visitor_body: b3,
+            entered: true,
+        });
+        events.sensors.push(SensorEvent {
+            sensor_shape: s0,
+            visitor_shape: s3,
+            sensor_body: b0,
+            visitor_body: b3,
+            entered: false,
+        });
+
+        events.finalize_with_pending(&mut pending);
+
+        assert_eq!(events.contacts.len(), 1);
+        assert!(matches!(
+            events.contacts[0].kind,
+            ContactEventKind::Hit { .. }
+        ));
+        // (s0, s2) keeps [Enter, Exit]; (s0, s3) collapses to [Exit].
+        assert_eq!(events.sensors.len(), 3);
+        assert!(events.sensors[0].visitor_shape == s2 && events.sensors[0].entered);
+        assert!(events.sensors[1].visitor_shape == s2 && !events.sensors[1].entered);
+        assert!(events.sensors[2].visitor_shape == s3 && !events.sensors[2].entered);
+
+        // Case 2: intra-step [End, Begin] + pending End (quarantine) => net single End.
+        events.clear_preserving_capacity();
+        pending.push_contact_end(s0, s1, b0, b1);
+        events.contacts.push(ContactEvent {
+            shape_a: s0,
+            shape_b: s1,
+            body_a: b0,
+            body_b: b1,
+            kind: ContactEventKind::End,
+        });
+        events.contacts.push(ContactEvent {
+            shape_a: s0,
+            shape_b: s1,
+            body_a: b0,
+            body_b: b1,
+            kind: ContactEventKind::Begin,
+        });
+        events.finalize_with_pending(&mut pending);
+        assert_eq!(events.contacts.len(), 1);
+        assert_eq!(events.contacts[0].kind, ContactEventKind::End);
     }
 }

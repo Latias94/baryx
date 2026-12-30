@@ -71,6 +71,36 @@ impl SensorTable {
             !remove
         });
     }
+    /// Retire overlaps directly into the current step's event buffer during intra-step quarantine
+    /// without touching `s.pending`. Cancels an intra-step `Enter` in-place so a quarantined
+    /// first-tick overlap cannot masquerade as a swept `[Enter, Exit]` pass.
+    pub fn retire_to_events(
+        &mut self,
+        id: BodyId,
+        shape: Option<ShapeId>,
+        events: &mut StepEvents,
+    ) {
+        self.prev.retain(|e| {
+            let remove = shape.map_or(e.sensor_body == id || e.visitor_body == id, |sh| {
+                sh == e.sensor_shape || sh == e.visitor_shape
+            });
+            if remove {
+                if let Some(pos) = events.sensors.iter().position(|ev| {
+                    ev.entered
+                        && ev.sensor_shape == e.sensor_shape
+                        && ev.visitor_shape == e.visitor_shape
+                }) {
+                    events.sensors.swap_remove(pos);
+                } else {
+                    events.sensors.push(SensorEvent {
+                        entered: false,
+                        ..*e
+                    });
+                }
+            }
+            !remove
+        });
+    }
     pub fn advance(&mut self, out: &mut StepEvents) {
         for i in 0..self.next.len() {
             let mut e = self.next[i];

@@ -75,15 +75,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     if !a.min.is_finite() || !a.max.is_finite() {
                         None
                     } else if b.awake {
-                        Some((Layer::Awake, s))
+                        Some((Layer::Awake, s, a))
                     } else if self
                         .body_slots
                         .get(bi)
                         .is_some_and(|slot| slot.body_type() == BodyType::Static)
                     {
-                        Some((Layer::Static, s))
+                        Some((Layer::Static, s, a))
                     } else {
-                        Some((Layer::Sleeping, s))
+                        Some((Layer::Sleeping, s, a))
                     }
                 }
             } else {
@@ -91,13 +91,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             };
             match (proxy, expected) {
                 (None, None) => {}
-                (Some(p), Some((layer, s))) => {
+                (Some(p), Some((layer, s, a))) => {
                     if p.layer != layer || p.owner != s.body_id || p.sensor != s.is_sensor {
                         return Err(InvalidHandle);
                     }
                     let tree = self.manager_ref(layer);
                     let entry = tree.proxy(p.handle).ok_or(InvalidHandle)?;
-                    if entry.leaf_id != i as u32 || entry.filter != s.filter {
+                    let expected_tight = padded_bounds(a, &self.config);
+                    if entry.leaf_id != i as u32
+                        || entry.filter != s.filter
+                        || s.aabb != a
+                        || entry.tight_aabb != expected_tight
+                    {
                         return Err(BinaryMalformed);
                     }
                     match layer {

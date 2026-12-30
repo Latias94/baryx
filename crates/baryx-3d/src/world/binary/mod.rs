@@ -417,15 +417,9 @@ fn decode_state3<P: WorldPos3>(
         let center = v3r(r)?;
         let inv = f32r(r)?;
         let inertia = sr(r)?;
-        check(
-            body_ids.is_valid(id.index, id.generation)
-                && inv > 0.
-                && inertia.is_positive_definite_f64()
-                && finite_tensor(inertia.inverse_or_zero()),
-        )?;
         overrides.push((id, (center, inv, inertia)));
     }
-    check(overrides.windows(2).all(|p| p[0].0 < p[1].0))?;
+    validate::validate_overrides(&body_ids, &overrides)?;
     let pending_moves = outputs::read_moves(r, l)?;
     let paths = Arc::new(decode_paths(r, budget)?);
     let mut sets = Sets::default();
@@ -883,24 +877,7 @@ impl<P: WorldPos3> World3dCore<P> {
             ..Self::new()
         };
         validate::restore(&mut staged, rollback_budget, limits)?;
-        let endpoint = |id: ShapeId| -> Res<(BodyId, bool)> {
-            #[cfg(feature = "articulation")]
-            if id.generation & 1 == 0 {
-                return Ok((staged.s.trees.collider_body(id).ok_or(BAD)?, false));
-            }
-            let shape = staged.s.shape(id)?;
-            Ok((shape.owner, shape.data().is_sensor))
-        };
-        for e in &staged.s.sensors.prev {
-            let (a, sensor) = endpoint(e.sensor_shape)?;
-            let (b, visitor) = endpoint(e.visitor_shape)?;
-            check(
-                a == e.sensor_body
-                    && b == e.visitor_body
-                    && (sensor || (!visitor && e.sensor_shape < e.visitor_shape))
-                    && (a != b || a.generation & 1 == 0),
-            )?;
-        }
+        validate::validate_sensors_prev(&staged.s)?;
         outputs::decode(out, &mut staged, limits)?;
         staged.s.sensors.decoded_output_tick = Some(staged.s.tick);
         if staged.state_digest(DigestMode::ExactInternal)? != digest {

@@ -35,6 +35,7 @@ mod lifecycle_matrix;
 mod physics_invariants;
 mod physics_laws;
 mod reelback_integration;
+mod shape_lifecycle_matrix;
 mod snapshot_algebra;
 mod stateful_fuzz;
 mod voxel_halo_and_empty;
