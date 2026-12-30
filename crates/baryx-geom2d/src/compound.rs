@@ -7,7 +7,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
-    bvh::CollisionFilter,
+    bvh::{CollisionFilter, Ray2d},
     error::PhysicsError,
     id::IdPool,
     math::{Aabb2, DVec2, Rot2, Transform2, Vec2},
@@ -275,6 +275,57 @@ impl MutableCompoundShape2d {
                 },
             )
     }
+    /// Visits live children overlapping a local box in ascending slot order.
+    pub fn query_aabb(
+        &self,
+        area: Aabb2,
+        mode: SimdMode,
+        mut visit: impl FnMut(CompoundChildId, &CompoundChild2d),
+    ) {
+        if !area.intersects(area) {
+            return;
+        }
+        self.visit_bounds(area, None, mode, |index, child, _| {
+            if let Some(generation) = self.ids.generation_of(index) {
+                visit(CompoundChildId { index, generation }, child);
+            }
+            false
+        });
+    }
+    /// Closest world-space hit. Equal precise times prefer the lowest live slot.
+    pub fn raycast(
+        &self,
+        tf: Transform2,
+        ray: Ray2d,
+        mode: SimdMode,
+    ) -> Option<(CompoundChildId, crate::ShapeRayHit2d)> {
+        if !valid_tf(tf)
+            || !ray.origin.is_finite()
+            || !ray.dir.is_finite()
+            || !ray.max_t.is_finite()
+            || ray.max_t < 0.
+        {
+            return None;
+        }
+        let start = Aabb2::new(ray.origin, ray.origin);
+        let region = start.union(Aabb2::from_f64_offset(
+            start,
+            wide(ray.dir) * f64::from(ray.max_t),
+        ));
+        let local = self.local_region(tf, region, self.pose_padding(tf));
+        let direction = crate::query::RayDirection2d::new(ray.dir);
+        let mut best: Option<(CompoundChildId, crate::query::RayCandidate2d)> = None;
+        self.query_aabb(local, mode, |id, child| {
+            if let Some(h) =
+                direction.candidate(&child.shape, child.placed(tf), ray.origin, ray.max_t)
+                && best.is_none_or(|(_, old)| h.exact < old.exact)
+            {
+                best = Some((id, h));
+            }
+        });
+        let (id, hit) = best?;
+        Some((id, hit.finish()?))
+    }
     fn refit(&mut self, i: usize, mut node: Node) {
         let mut child = self.nodes.len() + i;
         while child != 0 {
@@ -345,16 +396,7 @@ impl MutableCompoundShape2d {
             return Err(PhysicsError::ConcaveDynamicBody);
         }
         if !self.allow_surfaces {
-            let p = c.shape.compute_mass_properties(c.density);
-            if !(p.mass > 0.
-                && p.inertia > 0.
-                && p.mass.is_finite()
-                && p.inertia.is_finite()
-                && p.inv_mass.is_finite()
-                && p.inv_inertia.is_finite())
-            {
-                return Err(PhysicsError::DegenerateShape);
-            }
+            c.shape.try_mass_properties(c.density)?;
         }
         let a = Self::bounds_for(&c.shape, c.local_transform)?;
         let i = self.ids.next_slot();
@@ -516,6 +558,55 @@ impl MutableCompoundShape2d {
 mod tests {
     use super::*;
     use crate::{Box2d, Segment2d};
+    #[test]
+    fn compound_queries_preserve_live_handles_and_break_ties_by_slot() {
+        let mut c = MutableCompoundShape2d::new();
+        let shape = Shape2d::Box(Box2d::try_new(Vec2::ONE).unwrap());
+        let t = Transform2::IDENTITY;
+        assert_eq!(
+            c.add_child(shape.clone(), t, f32::MAX),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(c.child_count(), 0);
+        let old = c.add_child(shape.clone(), t, 1.).unwrap();
+        let other = c.add_child(shape.clone(), t, 1.).unwrap();
+        for i in 1..6 {
+            c.add_child(
+                shape.clone(),
+                Transform2 {
+                    p: Vec2::Y * (i as f32 * 4.),
+                    ..t
+                },
+                1.,
+            )
+            .unwrap();
+        }
+        c.remove_child(old).unwrap();
+        let first = c.add_child(shape, t, 1.).unwrap();
+        assert_ne!(old, first);
+        let pose = Transform2 {
+            p: Vec2::X * 3.,
+            q: Rot2 { cos: 0., sin: 1. },
+        };
+        let ray = Ray2d {
+            origin: pose.p - Vec2::Y * 3.,
+            dir: Vec2::Y * 2.,
+            max_t: 1.,
+        };
+        for mode in [SimdMode::Scalar4, SimdMode::Auto] {
+            let mut ids = Vec::new();
+            c.query_aabb(Aabb2::new(-Vec2::ONE, Vec2::ONE), mode, |id, _| {
+                ids.push(id)
+            });
+            assert_eq!(ids, [first, other]);
+            let (id, hit) = c.raycast(pose, ray, mode).unwrap();
+            assert_eq!(id, first);
+            assert_eq!(hit.t, 1.);
+            assert_eq!(hit.normal, -Vec2::Y);
+            assert!(c.raycast(pose, Ray2d { max_t: 0.9, ..ray }, mode).is_none());
+        }
+    }
+
     #[test]
     fn refit_mass_and_generations_follow_edits() {
         let mut c = MutableCompoundShape2d::new();

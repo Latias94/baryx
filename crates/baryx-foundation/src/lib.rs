@@ -87,3 +87,21 @@ pub mod id;
 
 pub mod math;
 pub use verim::{fp_guard, quant, simd};
+
+/// How queries and contacts treat the reverse side of a surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackFaceMode {
+    /// Accept hits on both sides.
+    #[default]
+    CollideWithBackFaces,
+    /// Reject hits on the reverse side.
+    IgnoreBackFaces,
+}
+
+#[allow(non_upper_case_globals)]
+impl BackFaceMode {
+    /// Reject reverse faces.
+    pub const Cull: Self = Self::IgnoreBackFaces;
+    /// Accept both orientations.
+    pub const DoubleSided: Self = Self::CollideWithBackFaces;
+}

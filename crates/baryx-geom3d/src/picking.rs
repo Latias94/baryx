@@ -12,13 +12,6 @@ use baryx_foundation::{
     simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
 };
 
-#[allow(non_upper_case_globals)]
-impl BackFaceMode {
-    /// Reject reverse faces.
-    pub const Cull: Self = Self::IgnoreBackFaces;
-    /// Accept both orientations.
-    pub const DoubleSided: Self = Self::CollideWithBackFaces;
-}
 /// Ray hit with original double precision parameter and optional scene context.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QueryHit3d {

@@ -93,6 +93,7 @@ mod chain;
 mod compound;
 pub mod decomp;
 mod submerged;
+pub use baryx_foundation::BackFaceMode;
 pub use chain::build_chain_segments_2d;
 pub use compound::*;
 pub use decomp::{decompose_polygon_2d, decompose_polygon_2d_with_radius};
@@ -108,8 +109,8 @@ pub use manifold::{FeatureId, Manifold2d, ManifoldPoint2d, collide_shapes_2d};
 pub use query::{ShapeRayHit2d, point_in_shape_2d, raycast_shape_2d};
 pub use scaled::*;
 pub use shape::{
-    Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, MIN_SHAPE_THICKNESS_2D,
-    MassProperties2d, Segment2d, Shape2d,
+    Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, MAX_POLYGON_VERTICES_2D,
+    MIN_SHAPE_THICKNESS_2D, MassProperties2d, Segment2d, Shape2d,
 };
 pub use sweep::*;
 

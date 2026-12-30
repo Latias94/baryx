@@ -164,7 +164,7 @@ fn scene_preserves_sub_ulp_contacts_at_large_translations() {
     for m in MODES {
         let h = scene.raycast_closest(ray, F::ALL, m).unwrap();
         near(h.t, 0.8735);
-        assert_eq!(scene.raycast_any(ray, F::ALL, m), Some(h));
+        assert!(scene.raycast_any(ray, F::ALL, m));
         let mut all = vec![];
         scene.raycast_all(ray, F::ALL, m, &mut all);
         assert_eq!(all, [h]);
@@ -175,7 +175,7 @@ fn scene_preserves_sub_ulp_contacts_at_large_translations() {
         scene.overlap_shape(&disk(0.0065), at(V::X * 50_000.133), F::ALL, m, &mut ids);
         assert_eq!(ids, [0]);
         let hit = scene
-            .cast_shape(&disk(0.005), at(ray.origin), -V::X * 0.869, F::ALL, m)
+            .cast_shape(&disk(0.005), at(ray.origin), -V::X * 0.869, 1., F::ALL, m)
             .unwrap();
         near(hit.hit.fraction, 0.8685 / 0.869);
     }

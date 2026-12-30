@@ -61,18 +61,24 @@ fn near_equal_scale(a: f32, b: f32) -> bool {
 fn uniform_radius_scale(s: Vec2) -> f32 {
     ((f64::from(s.x) + f64::from(s.y)) * 0.5) as f32
 }
+fn checked_magnitudes(scale: Vec2) -> Result<Vec2, PhysicsError> {
+    let s = scale.abs();
+    if !s.is_finite() {
+        return Err(NonFinite);
+    }
+    if s.x < 1e-4 || s.y < 1e-4 {
+        return Err(InvalidParameter);
+    }
+    Ok(s)
+}
 impl ScaledShape2d {
     /// Validates the input and the final absolute thickness.
     pub fn try_new(shape: Shape2d, scale: Vec2) -> Result<Self, PhysicsError> {
-        let s = scale.abs();
-        if !s.is_finite() {
-            return Err(NonFinite);
-        }
-        if s.x < 1e-4 || s.y < 1e-4 {
-            return Err(InvalidParameter);
-        }
+        let s = checked_magnitudes(scale)?;
         if let Shape2d::Scaled(inner) = shape {
-            let combined = Vec2::new(inner.scale.x * scale.x, inner.scale.y * scale.y);
+            let combined =
+                Vec2::new(inner.scale.x * scale.x, inner.scale.y * scale.y).flush_subnormal();
+            checked_magnitudes(combined)?;
             let baked = Self::try_new(inner.shape.clone(), scale)?;
             return Self::from_baked(baked.shape, combined);
         }
@@ -139,13 +145,7 @@ impl ScaledShape2d {
     /// Constructs a scaled shape directly from already-baked local geometry and
     /// signed scale without unscaling and re-cooking.
     pub fn from_baked(shape: Shape2d, scale: Vec2) -> Result<Self, PhysicsError> {
-        let s = scale.abs();
-        if !s.is_finite() {
-            return Err(NonFinite);
-        }
-        if s.x < 1e-4 || s.y < 1e-4 {
-            return Err(InvalidParameter);
-        }
+        let s = checked_magnitudes(scale)?;
         shape.validate()?;
         match &shape {
             Shape2d::Circle(_) | Shape2d::Capsule(_) if near_equal_scale(s.x, s.y) => {}
@@ -249,6 +249,26 @@ impl ScaledShape2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_scale_checks_composition_before_baking_geometry() {
+        let shape = Shape2d::Circle(Circle2d::try_new(1.).unwrap());
+        let inner = ScaledShape2d::try_new(shape, Vec2::splat(0.01)).unwrap();
+        let s = Shape2d::Scaled(inner.into());
+        assert!(core::ptr::eq(s.baked(), s.primitive()));
+        assert!(matches!(s.baked(), Shape2d::Circle(c) if c.radius == 0.01));
+        // Baking first would instead fail the minimum radius check.
+        assert_eq!(
+            ScaledShape2d::try_new(s, Vec2::splat(0.001)),
+            Err(InvalidParameter)
+        );
+        let rect = Shape2d::Box(Box2d::try_new(Vec2::ONE).unwrap());
+        let large = ScaledShape2d::from_baked(rect, Vec2::splat(f32::MAX)).unwrap();
+        assert_eq!(
+            ScaledShape2d::try_new(Shape2d::Scaled(large.into()), Vec2::splat(2.)),
+            Err(NonFinite)
+        );
+    }
 
     #[test]
     fn signed_compound_scale_in_child_frame() {

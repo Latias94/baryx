@@ -145,7 +145,9 @@ impl Manifold2d {
 /// within `separation <= speculative_distance`.
 ///
 /// Rebases coordinates relative to `tf_a.p` before narrowphase SAT and clipping so large-coordinate
-/// worlds preserve full `f32` precision.
+/// worlds preserve full `f32` precision. Two-sided segment pairs report only a zero-depth
+/// intersection witness, regardless of speculative distance. For collinear
+/// overlap, the first shared endpoint in A-start, A-end, B-start, B-end order wins.
 pub fn collide_shapes_2d(
     shape_a: &Shape2d,
     tf_a: Transform2,
@@ -162,16 +164,22 @@ pub fn collide_shapes_2d(
     {
         return Manifold2d::default();
     }
+    if let (Shape2d::Segment(a), Shape2d::Segment(b)) = (shape_a.primitive(), shape_b.primitive()) {
+        return segment_intersection(*a, tf_a, *b, tf_b);
+    }
     let origin = tf_a.p;
-    let rebased = origin != Vec2::ZERO;
-    let (tf_a, tf_b) = if rebased {
+    let (tf_a, tf_b) = if origin != Vec2::ZERO {
+        let offset = tf_b.p - origin;
+        if !offset.is_finite() {
+            return Manifold2d::default();
+        }
         (
             Transform2 {
                 p: Vec2::ZERO,
                 q: tf_a.q,
             },
             Transform2 {
-                p: tf_b.p - origin,
+                p: offset,
                 q: tf_b.q,
             },
         )
@@ -279,14 +287,46 @@ pub fn collide_shapes_2d(
         (Shape2d::Polygon(a), Shape2d::ChainSegment(b)) => {
             collide_chain_polygon(b, tf_b, &a, tf_a, speculative_distance).flip()
         }
-        // Static-static segment pairs produce no dynamic collision manifold.
+        // Chain surfaces do not form contacts with other surfaces.
         _ => Manifold2d::default(),
     };
-    if rebased {
-        for pt in m.points_mut() {
-            pt.point += origin;
-        }
+    for pt in m.points_mut() {
+        pt.point = (pt.point + origin).flush_subnormal();
     }
+    m
+}
+
+// Zero-thickness query pairs have an intersection witness but no penetration depth.
+fn segment_intersection(
+    a: crate::Segment2d,
+    ta: Transform2,
+    b: crate::Segment2d,
+    tb: Transform2,
+) -> Manifold2d {
+    use crate::precision::{narrow, wide};
+    let x = wide(ta.q.rotate(a.a));
+    let offset = wide(tb.p) - wide(ta.p);
+    let y = wide(tb.q.rotate(b.a));
+    let z = wide(tb.q.rotate(b.b));
+    let pair = crate::distance::closest_points_segments_2d(
+        x,
+        wide(ta.q.rotate(a.b)),
+        offset + y,
+        offset + z,
+    );
+    if pair.a != pair.b {
+        return Manifold2d::default();
+    }
+    let p = pair.a;
+    let v = narrow(z - y);
+    let mut m = Manifold2d {
+        normal: Vec2::new(v.y, -v.x).normalize_or_zero(),
+        point_count: 1,
+        ..Default::default()
+    };
+    m.points[0].local_anchor_a = ta.q.inv_rotate(narrow(p));
+    m.points[0].local_anchor_b = tb.q.inv_rotate(narrow(p - offset));
+    m.points[0].point = narrow(wide(ta.p) + p);
     m
 }
 

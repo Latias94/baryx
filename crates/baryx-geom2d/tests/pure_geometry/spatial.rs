@@ -150,7 +150,7 @@ fn scene_rays_sweeps_and_nearest_commute_with_frame_changes() {
             close(hit.point, p);
             assert_eq!(hit.user_data, 9);
             let hit = scene
-                .cast_shape(&disk(0.25), at(start), d, F::ALL, m)
+                .cast_shape(&disk(0.25), at(start), d, 1., F::ALL, m)
                 .unwrap();
             near(hit.hit.fraction, 0.5);
             close(hit.hit.contact_normal, n);
@@ -213,7 +213,12 @@ fn collector_bits_match_brute_force_with_coincident_leaves_masks_and_ties() {
                 .collect();
             oracle
                 .sort_unstable_by(|a, b| a.t.total_cmp(&b.t).then(a.item_index.cmp(&b.item_index)));
-            let first = scene.raycast_any(r, filter, M::Scalar4).map(bits);
+            let first_hit = |mode| {
+                let mut c = AnyHitCollector2d::default();
+                scene.raycast_with_collector(r, filter, mode, &mut c);
+                c.hit.map(bits)
+            };
+            let first = first_hit(M::Scalar4);
             for m in MODES {
                 scene.raycast_all(r, filter, m, &mut out);
                 assert_eq!(out.as_ptr(), ptr);
@@ -227,7 +232,8 @@ fn collector_bits_match_brute_force_with_coincident_leaves_masks_and_ties() {
                 scene.raycast_with_collector(r, filter, m, &mut c);
                 assert_eq!(c.hit.map(bits), oracle.first().copied().map(bits));
                 assert_eq!(c.max_t(), oracle.first().map_or(f32::INFINITY, |h| h.t));
-                let any = scene.raycast_any(r, filter, m).map(bits);
+                assert_eq!(scene.raycast_any(r, filter, m), !oracle.is_empty());
+                let any = first_hit(m);
                 assert_eq!(any, first);
                 assert_eq!(any.is_none(), oracle.is_empty());
                 if let Some(h) = any {

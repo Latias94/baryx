@@ -90,7 +90,7 @@ impl StaticSceneBuilder3d {
     }
 }
 /// Static top-level BVH. All query buffers belong to the caller.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct StaticScene3d {
     items: Vec<StaticSceneItem3d>,
     tree: Bvh4Tree3d,

@@ -454,9 +454,8 @@ fn perp(v: Vec2) -> Vec2 {
 fn world(t: Transform2, p: Vec2) -> Vec2 {
     t.p + t.q.rotate(p)
 }
-/// Validated predictive contacts, with normals from A to B. Two segments
-/// report a zero-depth witness at their intersection (the first shared point
-/// along A for collinear overlap). Their margin is ignored.
+/// Validated predictive contacts, with the same witnesses and speculative
+/// distance semantics as [collide_shapes_2d].
 pub fn collide_shape_2d(
     a: &Shape2d,
     ta: Transform2,
@@ -465,67 +464,7 @@ pub fn collide_shape_2d(
     margin: f32,
     _mode: SimdMode,
 ) -> Manifold2d {
-    if !valid_tf(ta)
-        || !valid_tf(tb)
-        || a.validate().is_err()
-        || b.validate().is_err()
-        || !margin.is_finite()
-        || margin < 0.
-    {
-        return Manifold2d::default();
-    }
-    if let (Shape2d::Segment(sa), Shape2d::Segment(sb)) = (a.primitive(), b.primitive()) {
-        return segment_intersection(*sa, ta, *sb, tb);
-    }
-    let mut m = collide_shapes_2d(
-        a,
-        Transform2 {
-            p: Vec2::ZERO,
-            ..ta
-        },
-        b,
-        Transform2 {
-            p: tb.p - ta.p,
-            ..tb
-        },
-        margin,
-    );
-    for p in m.points_mut() {
-        p.point = (p.point + ta.p).flush_subnormal();
-    }
-    m
-}
-// Zero-thickness query pairs have an intersection witness but no penetration depth.
-fn segment_intersection(
-    a: crate::Segment2d,
-    ta: Transform2,
-    b: crate::Segment2d,
-    tb: Transform2,
-) -> Manifold2d {
-    let x = wide(ta.q.rotate(a.a));
-    let offset = wide(tb.p) - wide(ta.p);
-    let y = wide(tb.q.rotate(b.a));
-    let z = wide(tb.q.rotate(b.b));
-    let pair = crate::distance::closest_points_segments_2d(
-        x,
-        wide(ta.q.rotate(a.b)),
-        offset + y,
-        offset + z,
-    );
-    if pair.a != pair.b {
-        return Manifold2d::default();
-    }
-    let p = pair.a;
-    let v = z - y;
-    let mut m = Manifold2d {
-        normal: -perp(narrow(v)).normalize_or_zero(),
-        point_count: 1,
-        ..Default::default()
-    };
-    m.points[0].local_anchor_a = ta.q.inv_rotate(narrow(p));
-    m.points[0].local_anchor_b = tb.q.inv_rotate(narrow(p - (wide(tb.p) - wide(ta.p))));
-    m.points[0].point = narrow(wide(ta.p) + p);
-    m
+    collide_shapes_2d(a, ta, b, tb, margin)
 }
 /// Tests touching or penetration, respecting chain sidedness.
 pub fn overlap_shape_2d(

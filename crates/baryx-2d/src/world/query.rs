@@ -8,15 +8,10 @@ use baryx_geom2d::{
 };
 type Res<T> = Result<T, PhysicsError>;
 
+pub use baryx_foundation::BackFaceMode;
+
 /// Back-face handling policy for 2D shape casts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BackFaceMode2d {
-    /// Collide with both front and back faces (default).
-    #[default]
-    CollideWithBackFaces,
-    /// Ignore hits on the back face of one-sided surfaces.
-    IgnoreBackFaces,
-}
+pub type BackFaceMode2d = BackFaceMode;
 
 /// Optional parameters for 2D shape casts.
 #[derive(Clone, Copy, Debug, PartialEq)]

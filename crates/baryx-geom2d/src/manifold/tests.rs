@@ -258,3 +258,40 @@ fn corner_touching_2d_boxes_emit_one_unique_contact() {
         }
     }
 }
+
+#[test]
+fn both_contact_apis_flush_rebased_points_and_share_segment_witnesses() {
+    let at = |p| Transform2 {
+        p,
+        ..Transform2::IDENTITY
+    };
+    let contacts = |a: &Shape2d, ta, b: &Shape2d, tb| {
+        let m = collide_shapes_2d(a, ta, b, tb, 0.5);
+        assert_eq!(
+            m,
+            crate::collide_shape_2d(a, ta, b, tb, 0.5, baryx_foundation::simd::SimdMode::Scalar4)
+        );
+        m
+    };
+    let ball = Shape2d::Circle(Circle2d::try_new(1.).unwrap());
+    let t = at(Vec2::new(-1e-25, 2.));
+    let m = contacts(&ball, t, &ball, t);
+    assert_eq!(m.point_count, 1);
+    assert_eq!(m.points[0].point.x.to_bits(), 0);
+    assert_eq!(m.points[0].point.y, 2.);
+    let far = Vec2::X * f32::MAX;
+    assert_eq!(contacts(&ball, at(far), &ball, at(-far)).point_count, 0);
+    let segment = |axis: Vec2| Shape2d::Segment(Segment2d::try_new(-axis, axis).unwrap());
+    let h = segment(Vec2::X);
+    let v = segment(Vec2::Y);
+    let t = at(Vec2::new(4., 2.));
+    let crossing = contacts(&h, t, &v, t);
+    assert_eq!(crossing.point_count, 1);
+    assert_eq!(crossing.points[0].point, t.p);
+    assert_eq!(crossing.points[0].separation, 0.);
+    let overlap = contacts(&h, t, &h, at(t.p + Vec2::X));
+    assert_eq!(overlap.point_count, 1);
+    // A's end and B's start both lie on the shared interval. Prefer A's end.
+    assert_eq!(overlap.points[0].point, t.p + Vec2::X);
+    assert_eq!(contacts(&h, t, &h, at(t.p + Vec2::Y * 0.25)).point_count, 0);
+}

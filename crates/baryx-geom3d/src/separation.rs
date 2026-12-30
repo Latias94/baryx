@@ -338,7 +338,7 @@ pub fn intersection_test_3d(
 }
 /// Finds minimum separation for solids, open triangle surfaces and occupied voxel cells.
 /// Returns `None` if no finite public witnesses can represent the result.
-pub fn shape_distance_3d(
+pub fn closest_points_3d(
     a: &Shape3d,
     ta: Transform3,
     b: &Shape3d,
@@ -346,6 +346,16 @@ pub fn shape_distance_3d(
     mode: SimdMode,
 ) -> Option<ClosestPoints3d> {
     solve(a, ta, b, tb, mode, false)
+}
+/// Minimum nonnegative distance, or None when no finite witnesses exist.
+pub fn shape_distance_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    mode: SimdMode,
+) -> Option<f32> {
+    closest_points_3d(a, ta, b, tb, mode).map(|h| h.distance)
 }
 pub(crate) fn overlaps_triangle(
     a: &Shape3d,

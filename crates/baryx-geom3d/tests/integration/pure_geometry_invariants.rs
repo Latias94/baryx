@@ -114,7 +114,7 @@ fn scales_and_rigid_plane_cuts() {
             for k in [1.25, 1.75] {
                 let t = at(V::X * k * s);
                 let d = shape_distance_3d(&a, I, &b, t, m).unwrap();
-                near(d.distance / s, if k < 1.4 { 0. } else { 0.35 }, 1e-5);
+                near(d / s, if k < 1.4 { 0. } else { 0.35 }, 1e-5);
                 assert_eq!(intersection_test_3d(&a, I, &b, t, m), k < 1.4);
             }
         }
@@ -435,11 +435,7 @@ fn nonconvex_pairs_segments_and_invalid_inputs() {
             let t = at(V::new(0.35, -0.7, 0.6));
             let a = ball(0.2);
             for (a, x, b, y) in [(&s, I, &a, t), (&a, t, &s, I)] {
-                near(
-                    shape_distance_3d(a, x, b, y, m).unwrap().distance,
-                    0.5,
-                    1e-5,
-                );
+                near(shape_distance_3d(a, x, b, y, m).unwrap(), 0.5, 1e-5);
                 assert!(!intersection_test_3d(a, x, b, y, m));
                 assert!(intersection_test_3d(
                     &s,
@@ -561,17 +557,13 @@ fn halfspaces_surfaces_and_solid_cells() {
         assert_eq!(h.normal, -V::Y);
         assert!(intersection_test_3d(&cells, I, &ball(0.04), at(p), m));
         near(
-            shape_distance_3d(&plane, I, &opposite, at(V::Y * 0.7), m)
-                .unwrap()
-                .distance,
+            shape_distance_3d(&plane, I, &opposite, at(V::Y * 0.7), m).unwrap(),
             0.7,
             1e-6,
         );
         for s in terrain() {
             near(
-                shape_distance_3d(&s, at(V::Y * 0.41), &plane, I, m)
-                    .unwrap()
-                    .distance,
+                shape_distance_3d(&s, at(V::Y * 0.41), &plane, I, m).unwrap(),
                 0.41,
                 1e-5,
             );
@@ -582,8 +574,8 @@ fn halfspaces_surfaces_and_solid_cells() {
             for b in &surfaces[..2] {
                 assert!(intersection_test_3d(a, I, b, I, m));
                 let q = at(V::Y * 0.27);
-                let hit = shape_distance_3d(a, I, b, q, m).unwrap();
-                near(hit.distance, 0.27, 1e-5);
+                let distance = shape_distance_3d(a, I, b, q, m).unwrap();
+                near(distance, 0.27, 1e-5);
                 assert!(!intersection_test_3d(a, I, b, q, m));
             }
         }
@@ -916,12 +908,8 @@ fn large_radius_gap_and_nearly_opposite_plane_witnesses() {
     let b = plane(V::new(-1., 1e-16, 0.), -1e7);
     for mode in MODES {
         assert!(!intersection_test_3d(&s, I, &s, t, mode));
-        near(
-            shape_distance_3d(&s, I, &s, t, mode).unwrap().distance,
-            0.0009,
-            1e-8,
-        );
-        let h = shape_distance_3d(&a, I, &b, I, mode).unwrap();
+        near(shape_distance_3d(&s, I, &s, t, mode).unwrap(), 0.0009, 1e-8);
+        let h = closest_points_3d(&a, I, &b, I, mode).unwrap();
         assert_eq!(h.distance, 0.);
         assert_eq!(h.point_a, h.point_b);
         assert!(h.point_a.is_finite() && h.point_a.y < -9.99e22);

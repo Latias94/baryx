@@ -128,7 +128,7 @@ impl ShapeParts2d for MutableCompoundShape2d {
     }
 }
 impl MutableCompoundShape2d {
-    fn local_region(&self, t: Transform2, region: Aabb2, pad: f64) -> Aabb2 {
+    pub(crate) fn local_region(&self, t: Transform2, region: Aabb2, pad: f64) -> Aabb2 {
         let region = outward(wide(region.min), wide(region.max), pad, pad);
         if !region.min.is_finite() || !region.max.is_finite() {
             self.root_bounds()
@@ -199,7 +199,23 @@ pub fn project_point_2d(
     p: Vec2,
     mode: SimdMode,
 ) -> PointProjection2d {
-    try_project_point_2d(s, t, p, mode).unwrap_or_else(PointProjection2d::invalid)
+    project_point_bounded_2d(s, t, p, f32::INFINITY, mode)
+}
+/// Nearest boundary within the inclusive distance limit. Invalid limits and
+/// misses return infinite distance. Positive infinity disables the limit.
+pub fn project_point_bounded_2d(
+    s: &impl ProjectPoint2d,
+    t: Transform2,
+    p: Vec2,
+    max_distance: f32,
+    mode: SimdMode,
+) -> PointProjection2d {
+    if max_distance.is_nan() || max_distance < 0. {
+        return PointProjection2d::invalid();
+    }
+    try_project_point_2d(s, t, p, mode)
+        .filter(|h| h.distance <= max_distance)
+        .unwrap_or_else(PointProjection2d::invalid)
 }
 /// Unsigned distance to the boundary, also for points inside solids.
 pub fn distance_to_point_2d(s: &impl ProjectPoint2d, t: Transform2, p: Vec2) -> Option<f32> {
@@ -729,6 +745,27 @@ fn analytic_box_matches_placed_corners_bitwise() {
                 let expected = PlacedCore::new(&shape, t, DVec2::ZERO).bounds(DVec2::ZERO);
                 assert_eq!(bits(shape.compute_aabb(t)), bits(expected));
             }
+        }
+    }
+}
+
+#[test]
+fn bounded_projection_includes_the_limit_and_rejects_invalid_bounds() {
+    let ball = Shape2d::Circle(crate::Circle2d::try_new(1.).unwrap());
+    let t = Transform2::IDENTITY;
+    let mode = SimdMode::Scalar4;
+    for p in [Vec2::ZERO, Vec2::X, Vec2::X * 3.] {
+        let expected = try_project_point_2d(&ball, t, p, mode).unwrap();
+        let project = |limit| crate::project_point_bounded_2d(&ball, t, p, limit, mode);
+        assert_eq!(project(expected.distance), expected);
+        assert_eq!(project(f32::INFINITY), expected);
+        for limit in [
+            f32::NAN,
+            -1.,
+            f32::NEG_INFINITY,
+            expected.distance.next_down(),
+        ] {
+            assert_eq!(project(limit).distance, f32::INFINITY);
         }
     }
 }

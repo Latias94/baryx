@@ -38,6 +38,12 @@ pub struct SceneHit2d<T> {
     /// Exact query result.
     pub hit: T,
 }
+impl<T> core::ops::Deref for SceneHit2d<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.hit
+    }
+}
 /// Stages items in insertion order. Validation occurs on build.
 #[derive(Default, Debug)]
 pub struct StaticSceneBuilder2d {
@@ -131,16 +137,11 @@ impl StaticScene2d {
         self.raycast_with_collector(ray, filter, mode, &mut c);
         c.hit
     }
-    /// First accepted hit in traversal order.
-    pub fn raycast_any(
-        &self,
-        ray: Ray2d,
-        filter: CollisionFilter,
-        mode: SimdMode,
-    ) -> Option<QueryHit2d> {
+    /// Whether any item accepts the ray.
+    pub fn raycast_any(&self, ray: Ray2d, filter: CollisionFilter, mode: SimdMode) -> bool {
         let mut c = AnyHitCollector2d::default();
         self.raycast_with_collector(ray, filter, mode, &mut c);
-        c.hit
+        c.hit.is_some()
     }
     /// Replace output with all hits sorted by parameter and insertion ordinal.
     pub fn raycast_all(
@@ -196,27 +197,36 @@ impl StaticScene2d {
             intersection_test_2d(s, t, &a.shape, a.transform)
         })
     }
-    /// Cast a solid along the full displacement, returning the earliest fraction in [0, 1].
+    /// Earliest sweep hit up to the inclusive fraction limit in [0, 1].
+    /// The target ID is the insertion index, independent of the caller payload.
     pub fn cast_shape(
         &self,
         s: &Shape2d,
         t: Transform2,
         d: Vec2,
+        max_fraction: f32,
         filter: CollisionFilter,
         mode: SimdMode,
     ) -> Option<SceneHit2d<ShapeCastHit2d>> {
-        if !valid_tf(t) || s.validate().is_err() || !d.is_finite() {
+        if !valid_tf(t)
+            || s.validate().is_err()
+            || !d.is_finite()
+            || !(0.0..=1.).contains(&max_fraction)
+        {
             return None;
         }
         let start = query_bounds(s, t);
-        let region = start.union(Aabb2::from_f64_offset(start, d.into()));
+        let region = start.union(Aabb2::from_f64_offset(
+            start,
+            crate::precision::wide(d) * f64::from(max_fraction),
+        ));
         let mut best: Option<SceneHit2d<ShapeCastHit2d>> = None;
         self.index.query_aabb_with(region, filter, mode, |i| {
             let a = &self.items[i as usize];
-            if let Some(mut h) = cast_shape_2d(s, t, d, &a.shape, a.transform, 1., mode)
+            if let Some(mut h) = cast_shape_2d(s, t, d, &a.shape, a.transform, max_fraction, mode)
                 && best.is_none_or(|b| (h.fraction, i) < (b.hit.fraction, b.item_index))
             {
-                h.target_id = a.user_data;
+                h.target_id = u64::from(i);
                 best = Some(SceneHit2d {
                     hit: h,
                     item_index: i,
@@ -242,5 +252,50 @@ impl StaticScene2d {
             user_data: self.items[i as usize].user_data,
             hit,
         })
+    }
+}
+
+#[test]
+fn scene_cast_limits_and_target_ids_are_independent_of_payloads() {
+    let mode: baryx_foundation::BackFaceMode = crate::BackFaceMode::default();
+    assert_eq!(mode, crate::BackFaceMode::CollideWithBackFaces);
+    let ball = Shape2d::Circle(crate::Circle2d::try_new(0.5).unwrap());
+    let t = Transform2::IDENTITY;
+    let filter = CollisionFilter::ALL;
+    let scene = StaticScene2d::try_new(
+        [-3., 3.]
+            .map(|x| StaticSceneItem2d {
+                shape: ball.clone(),
+                transform: Transform2 {
+                    p: Vec2::X * x,
+                    ..t
+                },
+                filter,
+                user_data: 0,
+            })
+            .into(),
+    )
+    .unwrap();
+    for mode in [SimdMode::Scalar4, SimdMode::Auto] {
+        let ray = Ray2d {
+            origin: Vec2::ZERO,
+            dir: Vec2::X,
+            max_t: 3.,
+        };
+        assert!(scene.raycast_any(ray, filter, mode));
+        assert!(!scene.raycast_any(ray, CollisionFilter::NONE, mode));
+        for (index, d) in [(0, -Vec2::X * 4.), (1, Vec2::X * 4.)] {
+            let cast = |limit| scene.cast_shape(&ball, t, d, limit, filter, mode);
+            for limit in [-1., f32::NAN, f32::INFINITY, 0.25] {
+                assert!(cast(limit).is_none());
+            }
+            let h = cast(0.5).unwrap();
+            assert_eq!(h.item_index, index);
+            assert_eq!(h.target_id, u64::from(index));
+            assert_eq!(h.user_data, 0);
+            // The conservative sweep rounds down by at most one ULP here.
+            assert!((0.5_f32.next_down()..=0.5).contains(&h.fraction));
+            assert_eq!(h.fraction, cast(1.).unwrap().fraction);
+        }
     }
 }

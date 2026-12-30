@@ -54,7 +54,7 @@ pub mod body_flags {
 
 /// Six lock bits, translation in the low three bits and angular locks in the high three.
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LockedAxes3d(pub u8);
 impl LockedAxes3d {
     /// Free motion.
@@ -63,6 +63,16 @@ impl LockedAxes3d {
     pub const TRANSLATION_LOCKED: Self = Self(7);
     /// Disable all rotation.
     pub const ROTATION_LOCKED: Self = Self(56);
+    /// Prevent translation and rotation.
+    pub const ALL_LOCKED: Self = Self(63);
+    /// Whether all requested axes are locked.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+    /// Ignore unknown bits.
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL_LOCKED.0)
+    }
     /// Lock translation along the X axis.
     pub const LOCK_LIN_X: Self = Self(1);
     /// Lock translation along the Y axis.
@@ -80,6 +90,22 @@ impl core::ops::BitOr for LockedAxes3d {
     type Output = Self;
     fn bitor(self, rhs: Self) -> Self {
         Self(self.0 | rhs.0)
+    }
+}
+impl core::ops::BitAnd for LockedAxes3d {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+impl core::ops::BitOrAssign for LockedAxes3d {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+impl core::ops::BitAndAssign for LockedAxes3d {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
     }
 }
 
@@ -130,7 +156,7 @@ impl BodySlot {
     }
     /// Locked degrees of freedom.
     pub fn locked_axes(self) -> LockedAxes3d {
-        LockedAxes3d(((self.type_and_flags >> 3) & 63) as u8)
+        LockedAxes3d::from_bits_truncate((self.type_and_flags >> 3) as u8)
     }
     /// Replaces the six motion locks.
     pub fn set_locked_axes(&mut self, value: LockedAxes3d) {
@@ -578,6 +604,25 @@ impl Default for SolverConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn six_axis_masks_ignore_reserved_bits_and_compose() {
+        use LockedAxes3d as A;
+        fn hashable<T: core::hash::Hash>() {}
+        hashable::<A>();
+        const ALL: A = A::from_bits_truncate(u8::MAX);
+        assert_eq!(ALL, A::ALL_LOCKED);
+        let mut locks = A::LOCK_LIN_X | A::LOCK_LIN_Y | A::LOCK_LIN_Z;
+        assert_eq!(locks, A::TRANSLATION_LOCKED);
+        assert!(!locks.contains(A::LOCK_LIN_X | A::LOCK_ANG_X));
+        locks |= A::LOCK_ANG_X | A::LOCK_ANG_Y | A::LOCK_ANG_Z;
+        assert_eq!(locks, ALL);
+        assert!(locks.contains(A::ROTATION_LOCKED));
+        locks &= A::ROTATION_LOCKED;
+        assert_eq!(locks, A::ROTATION_LOCKED);
+        assert_eq!(locks & A::TRANSLATION_LOCKED, A::NONE);
+        assert_eq!(A::from_bits_truncate(0xc1), A::LOCK_LIN_X);
+    }
 
     #[test]
     fn sleeping_directory_replacement_recycles_only_exclusive_storage() {

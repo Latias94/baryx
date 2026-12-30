@@ -14,7 +14,8 @@ use crate::shape::{Capsule2d, Circle2d, ConvexPolygon2d, Segment2d, Shape2d};
 pub struct ShapeRayHit2d {
     /// Ray hit parameter `t` in `[0.0, ray.max_t]`.
     pub t: f32,
-    /// Outward unit surface normal in world space.
+    /// Outward world normal. Inside a solid it opposes the ray direction,
+    /// with positive Y for a stationary ray.
     pub normal: Vec2,
     /// Hit point in world space (`ray.origin + ray.dir * t`).
     pub point: Vec2,
@@ -45,8 +46,11 @@ impl RayDirection2d {
             };
         }
         let inv_scale = 1.0 / scale;
-        let sx = dir.x * inv_scale;
-        let sy = dir.y * inv_scale;
+        let (sx, sy) = if inv_scale.is_finite() {
+            (dir.x * inv_scale, dir.y * inv_scale)
+        } else {
+            (dir.x / scale, dir.y / scale)
+        };
         if (sx.abs() == 1. && sy == 0.) || (sy.abs() == 1. && sx == 0.) {
             return Self {
                 dir,
@@ -95,7 +99,7 @@ impl RayDirection2d {
                 normal: Vec2::Y,
                 origin,
                 dir: self.dir,
-                q: baryx_foundation::math::Rot2::IDENTITY,
+                q: None,
             });
         }
         let scaled_max_t = min_f64((max_t as f64) * self.length, f32::MAX as f64) as f32;
@@ -136,10 +140,10 @@ impl RayDirection2d {
         let candidate = RayCandidate2d {
             t: canonicalize_zero_f32(flush_subnormal_f32(t_f64 as f32)),
             exact: t_f64,
-            normal: local_hit.normal,
+            normal: local_hit.normal.unwrap_or(-self.unit),
             origin,
             dir: self.dir,
-            q: tf.q,
+            q: local_hit.normal.map(|_| tf.q),
         };
         // An overflowing point must never displace another valid candidate.
         if !candidate.t.is_finite() || !candidate.normal.is_finite() {
@@ -160,11 +164,12 @@ impl RayDirection2d {
 #[derive(Clone, Copy)]
 pub struct RayCandidate2d {
     pub t: f32,
-    exact: f64,
+    pub(crate) exact: f64,
     normal: Vec2,
     origin: Vec2,
     dir: Vec2,
-    q: baryx_foundation::math::Rot2,
+    // Interior normals already use the original world direction.
+    q: Option<baryx_foundation::math::Rot2>,
 }
 impl RayCandidate2d {
     #[inline]
@@ -172,8 +177,7 @@ impl RayCandidate2d {
         let point = narrow(wide(self.origin) + wide(self.dir) * self.exact).flush_subnormal();
         let normal = self
             .q
-            .rotate(self.normal)
-            .normalize_or_zero()
+            .map_or(self.normal, |q| q.rotate(self.normal).normalize_or_zero())
             .flush_subnormal();
         (point.is_finite() && normal.is_finite()).then_some(ShapeRayHit2d {
             t: self.t,
@@ -234,7 +238,14 @@ fn point_in_polygon_local(poly: &ConvexPolygon2d, p: Vec2) -> bool {
 
 struct LocalRayHit {
     t: f32,
-    normal: Vec2,
+    // No surface normal exists when the ray starts in a solid.
+    normal: Option<Vec2>,
+}
+impl LocalRayHit {
+    const INSIDE: Self = Self {
+        t: 0.,
+        normal: None,
+    };
 }
 
 /// Cancellation-free analytic circle raycast for unit-length `dir`.
@@ -242,14 +253,7 @@ fn raycast_circle(c: Circle2d, origin: Vec2, unit_dir: Vec2, max_t: f32) -> Opti
     let s = origin - c.center;
     let r_sq = c.radius * c.radius;
     if s.dot(s) <= r_sq {
-        return Some(LocalRayHit {
-            t: 0.0,
-            normal: if s.length_squared() > 1.0e-12 {
-                s.normalize_or_zero()
-            } else {
-                Vec2::Y
-            },
-        });
+        return Some(LocalRayHit::INSIDE);
     }
     let proj = -s.dot(unit_dir);
     if proj < 0.0 {
@@ -269,7 +273,7 @@ fn raycast_circle(c: Circle2d, origin: Vec2, unit_dir: Vec2, max_t: f32) -> Opti
     let hit = origin + unit_dir * t;
     Some(LocalRayHit {
         t,
-        normal: (hit - c.center).normalize_or_zero(),
+        normal: Some((hit - c.center).normalize_or_zero()),
     })
 }
 
@@ -290,10 +294,7 @@ fn raycast_box(h: Vec2, o: Vec2, d: Vec2, max_t: f32) -> Option<LocalRayHit> {
             return None;
         }
         if x.abs() <= hx {
-            return Some(LocalRayHit {
-                t: 0.,
-                normal: Vec2::Y,
-            });
+            return Some(LocalRayHit::INSIDE);
         }
         if (x > 0.) == (speed > 0.) {
             return None;
@@ -301,12 +302,12 @@ fn raycast_box(h: Vec2, o: Vec2, d: Vec2, max_t: f32) -> Option<LocalRayHit> {
         let time = f64::from(x.abs() - hx) / f64::from(speed.abs());
         return (time <= f64::from(max_t)).then_some(LocalRayHit {
             t: time as f32,
-            normal: if speed < 0. { axis } else { -axis },
+            normal: Some(if speed < 0. { axis } else { -axis }),
         });
     }
     let mut lower = 0.0_f64;
     let mut upper = max_t as f64;
-    let mut normal = Vec2::Y;
+    let mut normal = None;
     let mut face = |num: f32, den: f32, n: Vec2| {
         if den == 0.0 {
             return num >= 0.0;
@@ -315,7 +316,7 @@ fn raycast_box(h: Vec2, o: Vec2, d: Vec2, max_t: f32) -> Option<LocalRayHit> {
         let den64 = den as f64;
         if den < 0.0 && num64 < lower * den64 {
             lower = num64 / den64;
-            normal = n;
+            normal = Some(n);
         } else if den > 0.0 && num64 < upper * den64 {
             upper = num64 / den64;
         }
@@ -350,10 +351,7 @@ fn raycast_polygon(
     if poly.radius > 0.0 {
         // Exact Minkowski rounded-polygon raycast: interior check + offset face segments + corner arcs.
         if point_in_polygon_local(poly, origin) {
-            return Some(LocalRayHit {
-                t: 0.0,
-                normal: Vec2::Y,
-            });
+            return Some(LocalRayHit::INSIDE);
         }
         let mut best: Option<LocalRayHit> = None;
         let mut best_t = max_t;
@@ -366,10 +364,13 @@ fn raycast_polygon(
                 b: v1 + n * poly.radius,
             };
             if let Some(h) = raycast_segment(seg, origin, unit_dir, best_t, false)
-                && h.normal.dot(n) > 0.0
+                && h.normal.is_some_and(|normal| normal.dot(n) > 0.)
             {
                 best_t = h.t;
-                best = Some(LocalRayHit { t: h.t, normal: n });
+                best = Some(LocalRayHit {
+                    t: h.t,
+                    normal: Some(n),
+                });
             }
             if let Some(h) = raycast_circle(
                 Circle2d {
@@ -412,10 +413,7 @@ fn raycast_polygon(
             return None;
         }
     }
-    let normal = match hit_index {
-        Some(idx) => norms[idx],
-        None => Vec2::Y,
-    };
+    let normal = hit_index.map(|idx| norms[idx]);
     Some(LocalRayHit {
         t: lower as f32,
         normal,
@@ -457,7 +455,7 @@ fn raycast_segment(
     let out_n = if denom < 0.0 { normal } else { -normal };
     Some(LocalRayHit {
         t: t64 as f32,
-        normal: out_n,
+        normal: Some(out_n),
     })
 }
 
@@ -473,12 +471,7 @@ fn raycast_capsule(c: Capsule2d, origin: Vec2, unit_dir: Vec2, max_t: f32) -> Op
     let closest = c.a + axis * t_seg;
     let diff = origin - closest;
     if diff.length_squared() <= c.radius * c.radius {
-        let n = if diff.length_squared() > 1.0e-12 {
-            diff.normalize_or_zero()
-        } else {
-            Vec2::Y
-        };
-        return Some(LocalRayHit { t: 0.0, normal: n });
+        return Some(LocalRayHit::INSIDE);
     }
 
     // Test both end caps and the cylindrical side strips, taking the earliest positive hit.
@@ -518,7 +511,7 @@ fn raycast_capsule(c: Capsule2d, origin: Vec2, unit_dir: Vec2, max_t: f32) -> Op
                 best_t = h.t;
                 best = Some(LocalRayHit {
                     t: h.t,
-                    normal: side_n,
+                    normal: Some(side_n),
                 });
             }
         }
@@ -531,6 +524,42 @@ mod tests {
     use super::*;
     use crate::shape::{Box2d, Circle2d};
     use baryx_foundation::math::Rot2;
+
+    #[test]
+    fn interior_normals_oppose_the_world_ray_for_all_solids() {
+        let rect = Box2d::try_new(Vec2::ONE).unwrap();
+        let poly = rect.to_polygon();
+        assert_eq!(poly.vertices.len(), crate::MAX_POLYGON_VERTICES_2D);
+        for shape in [
+            Shape2d::Circle(Circle2d::try_new(1.).unwrap()),
+            Shape2d::Capsule(Capsule2d::try_vertical(1., 0.5).unwrap()),
+            Shape2d::Box(rect),
+            Shape2d::Polygon(poly),
+            Shape2d::Polygon(ConvexPolygon2d {
+                radius: 0.25,
+                ..poly
+            }),
+        ] {
+            for q in [Rot2::IDENTITY, Rot2::from_radians(0.73)] {
+                let tf = Transform2 { p: Vec2::Y, q };
+                for (dir, expected) in [
+                    (Vec2::ZERO, Vec2::Y),
+                    (Vec2::X, -Vec2::X),
+                    (Vec2::new(3., -4.), Vec2::new(-0.6, 0.8)),
+                    (Vec2::new(f32::from_bits(1), 0.), -Vec2::X),
+                ] {
+                    let ray = Ray2d {
+                        origin: tf.p + Vec2::X * 0.1,
+                        dir,
+                        max_t: 0.,
+                    };
+                    let h = raycast_shape_2d(&shape, tf, ray).unwrap();
+                    assert_eq!(h.t, 0.);
+                    assert_eq!(h.normal, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn analytic_raycasts_hit_circle_and_rotated_box() {

@@ -22,15 +22,7 @@ pub const MAX_FAST_HULL_EDGES: usize = 128;
 /// Absolute minimum shape thickness (`0.005 m`) used for thin-shape validation (ADR-0006, ADR-0011).
 pub const MIN_SHAPE_THICKNESS_3D: f32 = 0.005;
 
-/// Controls how one-sided triangle surfaces handle contacts, sweeps, and raycasts from behind.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub enum BackFaceMode {
-    /// Ignore reverse-side hits and keep straddling bodies pushing outward from the front side.
-    IgnoreBackFaces,
-    /// Treat triangle surfaces as two-sided, flipping normals on reverse-side hits.
-    #[default]
-    CollideWithBackFaces,
-}
+pub use baryx_foundation::BackFaceMode;
 
 /// Options controlling 3D raycast back-face culling and solid-interior behavior.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

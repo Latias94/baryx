@@ -8,7 +8,8 @@
 //!
 //! - [try_project_point_3d] returns an optional boundary witness. [project_point_3d]
 //!   retains its infinite-distance miss sentinel for existing simulation queries.
-//! - [shape_distance_3d] and [intersection_test_3d] treat voxels as occupied cells.
+//! - [shape_distance_3d] returns unsigned separation. Use [closest_points_3d] for both
+//!   witnesses. These queries and [intersection_test_3d] treat voxels as occupied cells.
 //!   [TriMesh3d] and [HeightField3d] represent open, two-sided surfaces.
 //! - [TriangleBvh3d] skips adjacency cooking for picking. Stable original triangle
 //!   ordinals are available through [ShapeRayHit3d::subshape_id].
@@ -121,9 +122,12 @@ pub use scaled::*;
 pub use shape::*;
 pub use softbody::{SoftBodyVertexHit3d, collide_softbody_vertex_custom_convex};
 pub use submerged::{
-    FluidPlane3d, SubmergedVolume3d, submerged_volume_3d, submerged_volume_relative_3d,
+    FluidPlane3d, SubmergedVolume3d, submerged_volume_3d, submerged_volume_and_waterplane_3d,
+    submerged_volume_and_waterplane_relative_3d, submerged_volume_relative_3d,
 };
 pub use sweep::*;
+/// Dimension-specific name for the outcome of a 3D shape cast.
+pub type ShapeCastStatus3d = ShapeCastStatus;
 pub use trimesh::TriMesh3d;
 pub use voxels::*;
 
@@ -171,6 +175,49 @@ fn perpendicular(v: Vec3) -> Vec3 {
 mod tests {
     use super::*;
     use baryx_foundation::error::PhysicsError;
+
+    #[test]
+    fn shared_query_types_and_empty_scene() {
+        let mode: baryx_foundation::BackFaceMode = BackFaceMode::default();
+        assert_eq!(mode, BackFaceMode::DoubleSided);
+        assert_eq!(BackFaceMode::Cull, BackFaceMode::IgnoreBackFaces);
+        let status: ShapeCastStatus3d = ShapeCastStatus::Hit;
+        assert_eq!(status, ShapeCastStatus3d::Hit);
+        assert!(StaticScene3d::default().items().is_empty());
+    }
+
+    #[test]
+    fn distance_matches_witnesses_for_separation_and_overlap() {
+        use baryx_foundation::simd::SimdMode;
+        let s = Shape3d::Sphere(Sphere3d::try_new(1.).unwrap());
+        let t = Transform3::IDENTITY;
+        for (x, expected) in [(3., 1.), (2., 0.), (1., 0.)] {
+            let other = Transform3 {
+                p: Vec3::X * x,
+                ..t
+            };
+            let h = closest_points_3d(&s, t, &s, other, SimdMode::Scalar4).unwrap();
+            assert_eq!(
+                shape_distance_3d(&s, t, &s, other, SimdMode::Scalar4),
+                Some(h.distance)
+            );
+            assert_eq!(h.distance, expected);
+            assert_eq!((h.point_b - h.point_a).length(), expected);
+        }
+    }
+
+    #[test]
+    fn waterplane_queries_agree_at_the_origin() {
+        use baryx_foundation::math::DVec3;
+        let s = Shape3d::Sphere(Sphere3d::try_new(1.).unwrap());
+        let t = Transform3::IDENTITY;
+        let (_, area) = submerged_volume_and_waterplane_3d(&s, t, Vec3::ZERO, Vec3::Y).unwrap();
+        let (_, relative) =
+            submerged_volume_and_waterplane_relative_3d(&s, DVec3::ZERO, t, DVec3::ZERO, Vec3::Y)
+                .unwrap();
+        assert_eq!(area, relative);
+        assert!((area - core::f64::consts::PI).abs() < 1e-6);
+    }
 
     #[test]
     fn hull_tier_enforces_edge_cap_before_vertex_cap() {

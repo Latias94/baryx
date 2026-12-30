@@ -139,11 +139,11 @@ impl Capsule2d {
         if half_height < 0.0 || radius < MIN_SHAPE_THICKNESS_2D * 0.5 {
             return Err(PhysicsError::DegenerateShape);
         }
-        Ok(Self {
-            a: Vec2::new(0.0, -half_height),
-            b: Vec2::new(0.0, half_height),
+        Self::try_from_segment(
+            Vec2::new(0., -half_height),
+            Vec2::new(0., half_height),
             radius,
-        })
+        )
     }
 
     /// Creates a capsule between arbitrary finite local endpoints `a` and `b`.
@@ -155,7 +155,11 @@ impl Capsule2d {
 
     /// Re-validates this capsule's endpoints and radius.
     pub fn validate(&self) -> Result<(), PhysicsError> {
-        if !self.a.is_finite() || !self.b.is_finite() || !self.radius.is_finite() {
+        if !self.a.is_finite()
+            || !self.b.is_finite()
+            || !(self.b - self.a).is_finite()
+            || !self.radius.is_finite()
+        {
             return Err(PhysicsError::NonFinite);
         }
         if self.radius < MIN_SHAPE_THICKNESS_2D * 0.5 {
@@ -523,6 +527,10 @@ impl Shape2d {
             self
         }
     }
+    /// Returns the primitive with any instance scale already applied.
+    pub fn baked(&self) -> &Self {
+        self.primitive()
+    }
     /// Tight bounds at a world transform.
     pub fn world_aabb(&self, tf: Transform2) -> Aabb2 {
         self.compute_aabb(tf)
@@ -696,6 +704,20 @@ impl Shape2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capsule_rejects_overflowing_axis_with_finite_endpoints() {
+        let cap = Capsule2d {
+            a: Vec2::X * -f32::MAX,
+            b: Vec2::X * f32::MAX,
+            radius: 1.,
+        };
+        assert_eq!(cap.validate(), Err(PhysicsError::NonFinite));
+        assert_eq!(
+            Capsule2d::try_vertical(f32::MAX, 1.),
+            Err(PhysicsError::NonFinite)
+        );
+    }
 
     #[test]
     fn checked_queries_reject_invalid_geometry_poses_and_overflow() {
