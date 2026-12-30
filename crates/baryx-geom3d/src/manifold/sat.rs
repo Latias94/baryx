@@ -51,7 +51,20 @@ pub(super) fn clip_faces<const N: usize>(
     face: FaceAxis,
     limit: f32,
 ) -> Manifold3d {
-    clip_prepared::<N>(a, b, face, limit, None)
+    clip_prepared::<N>(a, b, face, limit, None, false)
+}
+
+#[cold]
+#[inline(never)]
+fn clip_prepared_large(
+    a: Poly<'_>,
+    b: Poly<'_>,
+    face: FaceAxis,
+    limit: f32,
+    corners: Option<&[Vec3; 8]>,
+    defer_reduce: bool,
+) -> Manifold3d {
+    clip_prepared::<256>(a, b, face, limit, corners, defer_reduce)
 }
 
 pub(super) fn clip_prepared<const N: usize>(
@@ -60,6 +73,7 @@ pub(super) fn clip_prepared<const N: usize>(
     face: FaceAxis,
     limit: f32,
     corners: Option<&[Vec3; 8]>,
+    defer_reduce: bool,
 ) -> Manifold3d {
     let vertex = |poly: Poly<'_>, face: usize, i: usize| {
         if let Some(corners) = corners
@@ -76,14 +90,19 @@ pub(super) fn clip_prepared<const N: usize>(
     }
     let FaceAxis { index, n, .. } = face;
     let incident = b.find_incident_face(n);
+    let ref_sides = a.sides(index);
+    let sub_sides = b.sides(incident);
+    if N < 256 && (ref_sides > N || sub_sides > N) {
+        return clip_prepared_large(a, b, face, limit, corners, defer_reduce);
+    }
     use super::clip::{ClipVertex, SupportingFace, clip_polygon};
     use super::types::reduce_cluster_points;
     let mut reference = SupportingFace::<N>::EMPTY;
     let mut subject = SupportingFace::<N>::EMPTY;
-    for i in 0..a.sides(index) {
+    for i in 0..ref_sides {
         reference.push(vertex(a, index, i));
     }
-    for i in 0..b.sides(incident) {
+    for i in 0..sub_sides {
         subject.push(vertex(b, incident, i));
     }
     let mut src = [ClipVertex::default(); N];
@@ -103,7 +122,7 @@ pub(super) fn clip_prepared<const N: usize>(
         },
     ) else {
         if N < 256 {
-            return clip_faces::<256>(a, b, face, limit);
+            return clip_prepared_large(a, b, face, limit, corners, defer_reduce);
         }
         return Manifold3d::default();
     };
@@ -133,7 +152,9 @@ pub(super) fn clip_prepared<const N: usize>(
     // A non-degenerate triangle already fits. If all three altitudes
     // exceed the merge band, no projected pair can merge and no choice
     // of deepest point can yield a collinear reduction.
-    let kept = if count == 3 && {
+    let kept = if defer_reduce && count <= 4 {
+        count
+    } else if count == 3 && {
         use crate::precision::wide;
         let a = wide(points[1].point) - wide(points[0].point);
         let b = wide(points[2].point) - wide(points[0].point);
@@ -737,11 +758,42 @@ pub(super) fn collide_boxes_3d(
     }
     patch
 }
+#[inline(never)]
+fn edge_query_32(a: Poly<'_>, b: Poly<'_>, threshold: f32) -> Option<EdgeAxis> {
+    dispatch_simd(
+        SimdLevel::resolve(a.mode),
+        EdgeQuery::<32> { a, b, threshold },
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn edge_query_128(a: Poly<'_>, b: Poly<'_>, threshold: f32) -> Option<EdgeAxis> {
+    dispatch_simd(
+        SimdLevel::resolve(a.mode),
+        EdgeQuery::<{ crate::MAX_FAST_HULL_EDGES }> { a, b, threshold },
+    )
+}
+
+fn edge_query_dispatch(a: Poly<'_>, b: Poly<'_>, threshold: f32) -> Option<EdgeAxis> {
+    let b_edges = b.undirected_edge_count();
+    if b_edges <= 16 {
+        dispatch_simd(
+            SimdLevel::resolve(a.mode),
+            EdgeQuery::<16> { a, b, threshold },
+        )
+    } else if b_edges <= 32 {
+        edge_query_32(a, b, threshold)
+    } else {
+        edge_query_128(a, b, threshold)
+    }
+}
+
 pub(super) fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
     if matches!((a.core, b.core), (Core::Box(_), Core::Box(_))) {
         // Four initial vertices, at most two outputs per input for each of
-        // four planes. This bound also covers roundoff at degenerate corners.
-        poly_sat::<64>(a, b, limit, box_axes)
+        // four planes. clip_prepared retries at full capacity on overflow.
+        poly_sat::<16>(a, b, limit, box_axes)
     } else if matches!(b.core, Core::Triangle(..)) {
         // Three triangle edges fit in one padded SIMD packet. Avoid clearing
         // a full hull's scratch buffers for every candidate triangle.
@@ -756,15 +808,10 @@ pub(super) fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
             // clip_prepared retries at full capacity on numerical overflow.
             poly_sat::<8>(a, b, limit, edges)
         } else {
-            poly_sat::<256>(a, b, limit, edges)
+            poly_sat::<16>(a, b, limit, edges)
         }
     } else {
-        poly_sat::<256>(a, b, limit, |a, b, threshold| {
-            dispatch_simd(
-                SimdLevel::resolve(a.mode),
-                EdgeQuery::<{ crate::MAX_FAST_HULL_EDGES }> { a, b, threshold },
-            )
-        })
+        poly_sat::<16>(a, b, limit, edge_query_dispatch)
     }
 }
 pub(super) fn poly_sat<'a, const N: usize>(
@@ -870,32 +917,111 @@ pub(super) fn poly_sat<'a, const N: usize>(
     }
     // An offset corner can touch without any overlap of the planar face projections.
     // For separated cores the remaining candidates are pairs of boundary segments.
+    let b_edges = b.undirected_edge_count();
+    if b_edges <= 16 {
+        speculative_edges::<16>(a, b, fa, fb, limit, max_gap)
+    } else if b_edges <= 32 {
+        speculative_edges_32(a, b, fa, fb, limit, max_gap)
+    } else {
+        speculative_edges_128(a, b, fa, fb, limit, max_gap)
+    }
+}
+
+#[inline(never)]
+fn speculative_edges_32(
+    a: Poly<'_>,
+    b: Poly<'_>,
+    fa: FaceAxis,
+    fb: FaceAxis,
+    limit: f32,
+    max_gap: f32,
+) -> Manifold3d {
+    speculative_edges::<32>(a, b, fa, fb, limit, max_gap)
+}
+
+#[cold]
+#[inline(never)]
+fn speculative_edges_128(
+    a: Poly<'_>,
+    b: Poly<'_>,
+    fa: FaceAxis,
+    fb: FaceAxis,
+    limit: f32,
+    max_gap: f32,
+) -> Manifold3d {
+    speculative_edges::<{ crate::MAX_FAST_HULL_EDGES }>(a, b, fa, fb, limit, max_gap)
+}
+
+fn speculative_edges<const CAP: usize>(
+    a: Poly<'_>,
+    b: Poly<'_>,
+    fa: FaceAxis,
+    fb: FaceAxis,
+    limit: f32,
+    max_gap: f32,
+) -> Manifold3d {
     let mut best = max_gap * max_gap;
     let mut result = Manifold3d::default();
-    // A speculative corner can reach the segment fallback many times per
-    // step. Cache the twelve box edges, keeping the original traversal order.
-    let mut box_edges = [Edge::default(); 12];
-    let is_box = matches!((a.core, b.core), (Core::Box(_), Core::Box(_)));
-    if is_box {
-        for (dst, e) in box_edges.iter_mut().zip(b.edges()) {
-            *dst = e;
+    let (a_lo, a_hi) = a.core_world_bounds();
+    let a_plane_limit = if fa.gap > 0.0 {
+        let p = a.vertex(fa.index, 0);
+        let d = p.dot(fa.n);
+        let pad = 16.0 * f32::EPSILON * (1.0 + max_gap + p.abs().dot(fa.n.abs()));
+        d + max_gap + pad
+    } else {
+        f32::INFINITY
+    };
+    let b_plane_limit = if fb.gap > 0.0 {
+        let p = b.vertex(fb.index, 0);
+        let d = p.dot(fb.n);
+        let pad = 16.0 * f32::EPSILON * (1.0 + max_gap + p.abs().dot(fb.n.abs()));
+        d + max_gap + pad
+    } else {
+        f32::INFINITY
+    };
+    let mut cached = [(Edge::default(), Vec3::ZERO, Vec3::ZERO); CAP];
+    let mut count = 0usize;
+    let mut b_lo = Vec3::splat(f32::INFINITY);
+    let mut b_hi = Vec3::splat(f32::NEG_INFINITY);
+    for eb in b.edges() {
+        if eb.line[0].dot(fa.n) > a_plane_limit && eb.line[1].dot(fa.n) > a_plane_limit {
+            continue;
         }
+        let lo = eb.line[0].min(eb.line[1]);
+        let hi = eb.line[0].max(eb.line[1]);
+        if (lo - a_hi).max(a_lo - hi).max(Vec3::ZERO).length_squared() > best {
+            continue;
+        }
+        if count >= CAP {
+            break;
+        }
+        cached[count] = (eb, lo, hi);
+        count += 1;
+        b_lo = b_lo.min(lo);
+        b_hi = b_hi.max(hi);
+    }
+    if count == 0 {
+        return result;
     }
     for ea in a.edges() {
+        if ea.line[0].dot(fb.n) > b_plane_limit && ea.line[1].dot(fb.n) > b_plane_limit {
+            continue;
+        }
         let min = ea.line[0].min(ea.line[1]);
         let max = ea.line[0].max(ea.line[1]);
-        let cached = if is_box { &box_edges[..] } else { &[] };
-        for eb in cached
-            .iter()
-            .copied()
-            .chain(b.edges().take(if is_box { 0 } else { usize::MAX }))
+        if (b_lo - max)
+            .max(min - b_hi)
+            .max(Vec3::ZERO)
+            .length_squared()
+            > best
         {
-            if is_box {
-                let lower = eb.line[0].min(eb.line[1]) - max;
-                let upper = min - eb.line[0].max(eb.line[1]);
-                if lower.max(upper).max(Vec3::ZERO).length_squared() > best {
-                    continue;
-                }
+            continue;
+        }
+        for &(eb, eb_lo, eb_hi) in &cached[..count] {
+            let lower = eb_lo - max;
+            let upper = min - eb_hi;
+            if lower.max(upper).max(Vec3::ZERO).length_squared() > best {
+                continue;
             }
             let (x, y) = closest_segments(ea.line, eb.line);
             let d = (y - x).length_squared();

@@ -120,8 +120,8 @@ impl<'a> Poly<'a> {
             }
         }
     }
-    pub(super) fn normal(self, i: usize) -> Vec3 {
-        self.tf.q.rotate(match self.core {
+    pub(super) fn local_normal(self, i: usize) -> Vec3 {
+        match self.core {
             Core::Box(_) => AXES[i / 2] * if i.is_multiple_of(2) { -1.0 } else { 1.0 },
             Core::Hull(h) => h.planes()[i].normal,
             Core::Triangle(_, n, _) => {
@@ -131,7 +131,10 @@ impl<'a> Poly<'a> {
                     -n
                 }
             }
-        })
+        }
+    }
+    pub(super) fn normal(self, i: usize) -> Vec3 {
+        self.tf.q.rotate(self.local_normal(i))
     }
     pub(super) fn sides(self, i: usize) -> usize {
         match self.core {
@@ -140,18 +143,18 @@ impl<'a> Poly<'a> {
             Core::Triangle(..) => 3,
         }
     }
+    pub(super) fn local_vertex(self, i: usize, j: usize) -> Vec3 {
+        match self.core {
+            Core::Box(b) => box_vertex(b.half_extents, BOX_FACES[i][j]),
+            Core::Hull(h) => {
+                let e = h.half_edges()[h.faces()[i].first_edge as usize + j];
+                h.vertices()[e.origin as usize]
+            }
+            Core::Triangle(v, _, _) => v[if i == 0 { j } else { 2 - j }],
+        }
+    }
     pub(super) fn vertex(self, i: usize, j: usize) -> Vec3 {
-        world(
-            self.tf,
-            match self.core {
-                Core::Box(b) => box_vertex(b.half_extents, BOX_FACES[i][j]),
-                Core::Hull(h) => {
-                    let e = h.half_edges()[h.faces()[i].first_edge as usize + j];
-                    h.vertices()[e.origin as usize]
-                }
-                Core::Triangle(v, _, _) => v[if i == 0 { j } else { 2 - j }],
-            },
-        )
+        world(self.tf, self.local_vertex(i, j))
     }
     pub(super) fn face_edge_id(self, face: usize, j: usize) -> u16 {
         match self.core {
@@ -193,7 +196,41 @@ impl<'a> Poly<'a> {
             Core::Triangle(..) => 3,
         }
     }
-    pub(super) fn edge(self, i: usize) -> Option<Edge> {
+    pub(super) fn undirected_edge_count(self) -> usize {
+        match self.core {
+            Core::Box(_) => 12,
+            Core::Hull(h) => h.half_edges().len() / 2,
+            Core::Triangle(..) => 3,
+        }
+    }
+    pub(super) fn core_world_bounds(self) -> (Vec3, Vec3) {
+        match self.core {
+            Core::Box(b) => {
+                let rot = baryx_foundation::math::Mat3::from_quat(self.tf.q);
+                let h = b.half_extents;
+                let ext = rot.x_axis.abs() * h.x + rot.y_axis.abs() * h.y + rot.z_axis.abs() * h.z;
+                let pad = Vec3::splat(
+                    16.0 * f32::EPSILON * (1.0 + ext.x + ext.y + ext.z + self.tf.p.length()),
+                );
+                (self.tf.p - ext - pad, self.tf.p + ext + pad)
+            }
+            Core::Hull(h) => {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for &v in h.vertices() {
+                    let w = world(self.tf, v);
+                    lo = lo.min(w);
+                    hi = hi.max(w);
+                }
+                (lo, hi)
+            }
+            Core::Triangle(v, _, _) => {
+                let w = v.map(|p| world(self.tf, p));
+                (w[0].min(w[1]).min(w[2]), w[0].max(w[1]).max(w[2]))
+            }
+        }
+    }
+    pub(super) fn local_edge(self, i: usize) -> Option<Edge> {
         let (line, normals) = match self.core {
             Core::Box(b) => {
                 let axis = i / 4;
@@ -206,8 +243,8 @@ impl<'a> Poly<'a> {
                         box_vertex(b.half_extents, bits | (1 << axis)),
                     ],
                     [
-                        self.normal(2 * j + (i & 1)),
-                        self.normal(2 * k + ((i >> 1) & 1)),
+                        self.local_normal(2 * j + (i & 1)),
+                        self.local_normal(2 * k + ((i >> 1) & 1)),
                     ],
                 )
             }
@@ -223,20 +260,31 @@ impl<'a> Poly<'a> {
                         h.vertices()[twin.origin as usize],
                     ],
                     [
-                        self.normal(e.face as usize),
-                        self.normal(twin.face as usize),
+                        self.local_normal(e.face as usize),
+                        self.local_normal(twin.face as usize),
                     ],
                 )
             }
             Core::Triangle(v, _, _) => {
-                let n = self.normal(0);
+                let n = self.local_normal(0);
                 ([v[i], v[(i + 1) % 3]], [n, -n])
             }
         };
         Some(Edge {
-            line: line.map(|p| world(self.tf, p)),
+            line,
             normals,
             id: i,
+        })
+    }
+    pub(super) fn local_edges(self) -> impl Iterator<Item = Edge> + 'a {
+        (0..self.edge_count()).filter_map(move |i| self.local_edge(i))
+    }
+    pub(super) fn edge(self, i: usize) -> Option<Edge> {
+        let e = self.local_edge(i)?;
+        Some(Edge {
+            line: e.line.map(|p| world(self.tf, p)),
+            normals: e.normals.map(|n| self.tf.q.rotate(n)),
+            id: e.id,
         })
     }
     pub(super) fn edges(self) -> impl Iterator<Item = Edge> + 'a {

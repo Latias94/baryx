@@ -552,6 +552,7 @@ pub fn visit_oriented_cached(
             extra,
             prepared.as_ref(),
             mesh_ref,
+            false,
         );
         if m.point_count > 0 {
             m.subshape_materials[1] = b.material(f.id);
@@ -783,6 +784,7 @@ pub(super) fn visit_clustered_with_options(
             extra,
             prepared.as_ref(),
             triangles,
+            true,
         );
         if m.point_count == 0 {
             return;
@@ -1013,6 +1015,7 @@ mod tests {
                             extra,
                             prepared.as_ref(),
                             Some(&mesh),
+                            false,
                         );
                         if m.point_count == 0 {
                             return;

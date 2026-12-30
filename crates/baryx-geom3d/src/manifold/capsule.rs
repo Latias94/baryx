@@ -41,11 +41,60 @@ impl Sweep {
     }
 }
 pub(super) fn sweeps(a: Sweep, b: Sweep, limit: f32) -> Manifold3d {
-    let (x, y) = closest_segments(a.line, b.line);
     let [p, q] = a.line;
     let [r, s] = b.line;
     let u = q - p;
     let v = s - r;
+    let max_dist = limit + a.r + b.r;
+    let bound = max_dist + 4.0 * f32::EPSILON * max_dist;
+    let bound_sq = bound * bound;
+    if u == Vec3::ZERO && v == Vec3::ZERO {
+        // Direct Sphere-Sphere: point-point distance, zero segment_distance_3d.
+        let delta = r - p;
+        let d2 = delta.length_squared();
+        if d2 > bound_sq {
+            return Manifold3d::default();
+        }
+        let n = unit_or(delta, Vec3::X);
+        let mut m = Manifold3d::with_normal(n);
+        m.add(
+            a.tf,
+            b.tf,
+            p + n * a.r,
+            r - n * b.r,
+            FeatureId3d::new(1, 0, 0, false),
+            limit,
+        );
+        return m;
+    }
+    if u == Vec3::ZERO || v == Vec3::ZERO {
+        // Direct Sphere-Capsule: point-segment closest point + squared-distance early-out.
+        let (x, y) = if u == Vec3::ZERO {
+            (p, segment_point(r, s, p))
+        } else {
+            (segment_point(p, q, r), r)
+        };
+        let delta = y - x;
+        let d2 = delta.length_squared();
+        if d2 > bound_sq {
+            return Manifold3d::default();
+        }
+        let n = unit_or(delta, perpendicular(if u != Vec3::ZERO { u } else { v }));
+        let mut m = Manifold3d::with_normal(n);
+        m.add(
+            a.tf,
+            b.tf,
+            x + n * a.r,
+            y - n * b.r,
+            FeatureId3d::new(1, 0, 0, false),
+            limit,
+        );
+        return m;
+    }
+    let (x, y) = closest_segments(a.line, b.line);
+    if (y - x).length_squared() > bound_sq {
+        return Manifold3d::default();
+    }
     let n = unit_or(
         y - x,
         unit_or(
@@ -91,11 +140,11 @@ pub(super) fn sweeps(a: Sweep, b: Sweep, limit: f32) -> Manifold3d {
     m
 }
 
-pub(super) fn clip_line(a: Poly<'_>, face: FaceAxis, [p, q]: [Vec3; 2]) -> Option<[Vec3; 2]> {
+pub(super) fn clip_line_local(a: Poly<'_>, face: FaceAxis, [p, q]: [Vec3; 2]) -> Option<[Vec3; 2]> {
     super::clip::clip_segment(
         [p, q],
         a.sides(face.index),
-        |i| a.vertex(face.index, i),
+        |i| a.local_vertex(face.index, i),
         face.n,
     )
     .map(|s| s.map(|(v, _)| v))
@@ -143,12 +192,18 @@ fn box_sphere(a: Poly<'_>, h: Vec3, b: Sweep, limit: f32) -> Manifold3d {
     m
 }
 pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
-    let [p, q] = b.line;
+    let [pw, qw] = b.line;
+    let is_sphere = pw == qw;
     if let Core::Box(bx) = a.core
-        && p == q
+        && is_sphere
     {
         return box_sphere(a, bx.half_extents, b, limit);
     }
+    // Transform the sphere center (1 vec) or capsule endpoints (2 vecs) into A's
+    // local frame once so face, edge, and clipping loops perform zero rotations.
+    let p = local(a.tf, pw);
+    let q = if is_sphere { p } else { local(a.tf, qw) };
+    let local_line = [p, q];
     let u = q - p;
     let max_gap = limit + a.margin() + b.r;
     let mut face = FaceAxis {
@@ -157,9 +212,13 @@ pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
         index: 0,
     };
     for i in 0..a.face_count() {
-        let n = a.normal(i);
-        let v = a.vertex(i, 0);
-        let gap = min_f32((p - v).dot(n), (q - v).dot(n));
+        let n = a.local_normal(i);
+        let v = a.local_vertex(i, 0);
+        let gap = if is_sphere {
+            (p - v).dot(n)
+        } else {
+            min_f32((p - v).dot(n), (q - v).dot(n))
+        };
         if gap > max_gap {
             return Manifold3d::default();
         }
@@ -169,8 +228,8 @@ pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
     }
     let mut best_gap = face.gap;
     let mut edge_axis = None;
-    if u != Vec3::ZERO {
-        for edge in a.edges() {
+    if !is_sphere {
+        for edge in a.local_edges() {
             let [x, y] = edge.normals;
             let s = x.dot(u);
             let t = y.dot(u);
@@ -197,68 +256,126 @@ pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
             }
         }
     }
-    let clipped = clip_line(a, face, b.line);
+    let clipped = clip_line_local(a, face, local_line);
     if edge_axis.is_none()
         && let Some(points) = clipped
     {
-        let n = face.n;
+        let n_loc = face.n;
+        let n = a.tf.q.rotate(n_loc).flush_subnormal();
         let mut m = Manifold3d::with_normal(n);
-        let v = a.vertex(face.index, 0);
+        let v = a.local_vertex(face.index, 0);
         for (j, z) in points.into_iter().enumerate() {
-            let gap = wide(n).dot(wide(z) - wide(v)) as f32;
+            let gap = wide(n_loc).dot(wide(z) - wide(v)) as f32;
+            let zw = if z == p {
+                pw
+            } else if z == q {
+                qw
+            } else {
+                world(a.tf, z)
+            };
             m.add(
                 a.tf,
                 b.tf,
-                z + n * (a.margin() - gap),
-                z - n * b.r,
+                zw + n * (a.margin() - gap),
+                zw - n * b.r,
                 FeatureId3d::new(4, face.index as u8, j as u8, false),
                 limit,
             )
         }
-        if m.point_count > 0 && (p == q || best_gap <= 0.0 || abs_f32(n.dot(u)) < 1.0e-6) {
+        if m.point_count > 0 && (is_sphere || best_gap <= 0.0 || abs_f32(n_loc.dot(u)) < 1.0e-6) {
             return m;
         }
         if m.point_count > 0
-            && ((points[0] == p && n.dot(u) > 0.0) || (points[1] == q && n.dot(u) < 0.0))
+            && ((points[0] == p && n_loc.dot(u) > 0.0) || (points[1] == q && n_loc.dot(u) < 0.0))
         {
             return m;
         }
     }
     if best_gap <= 0.0
-        && let Some((edge, n)) = edge_axis
+        && let Some((edge, n_loc)) = edge_axis
     {
-        let (x, y) = closest_segments(edge.line, b.line);
+        let (x, y) = closest_segments(edge.line, local_line);
+        let yw = if y == p {
+            pw
+        } else if y == q {
+            qw
+        } else {
+            world(a.tf, y)
+        };
+        let n = a.tf.q.rotate(n_loc).flush_subnormal();
         let mut m = Manifold3d::with_normal(n);
         m.add(
             a.tf,
             b.tf,
-            x + n * a.margin(),
-            y - n * b.r,
+            world(a.tf, x) + n * a.margin(),
+            yw - n * b.r,
             FeatureId3d::new(5, edge.id as u8, 0, false),
             limit,
         );
         return m;
     }
     // Outside a face Voronoi region, the true closest feature can be a vertex.
-    let mut dist = f32::INFINITY;
+    let bound = max_gap + 4.0 * f32::EPSILON * max_gap;
+    let mut dist = if best_gap > 0.0 {
+        bound * bound
+    } else {
+        f32::INFINITY
+    };
+    let seg_lo = p.min(q);
+    let seg_hi = p.max(q);
     let mut closest = None;
-    for edge in a.edges() {
-        let (x, y) = closest_segments(edge.line, b.line);
+    for edge in a.local_edges() {
+        if best_gap > 0.0 {
+            let [n0, n1] = edge.normals;
+            let e0 = edge.line[0];
+            let front = if is_sphere {
+                let d = p - e0;
+                d.dot(n0) > -1.0e-6 || d.dot(n1) > -1.0e-6
+            } else {
+                max_f32((p - e0).dot(n0), (q - e0).dot(n0)) > -1.0e-6
+                    || max_f32((p - e0).dot(n1), (q - e0).dot(n1)) > -1.0e-6
+            };
+            if !front {
+                continue;
+            }
+        }
+        let e_lo = edge.line[0].min(edge.line[1]);
+        let e_hi = edge.line[0].max(edge.line[1]);
+        let aabb_d2 = (e_lo - seg_hi)
+            .max(seg_lo - e_hi)
+            .max(Vec3::ZERO)
+            .length_squared();
+        if aabb_d2 > dist || (aabb_d2 == dist && closest.is_some()) {
+            continue;
+        }
+        let (x, y) = if is_sphere {
+            (segment_point(edge.line[0], edge.line[1], p), p)
+        } else {
+            closest_segments(edge.line, local_line)
+        };
         let d = (x - y).length_squared();
-        if d < dist {
+        if d < dist || (d == dist && closest.is_none()) {
             dist = d;
             closest = Some((x, y, edge.id))
         }
     }
     let mut m = Manifold3d::default();
     if let Some((x, y, i)) = closest {
-        let n = unit_or(y - x, face.n);
+        let n_loc = unit_or(y - x, face.n);
+        let n = a.tf.q.rotate(n_loc).flush_subnormal();
+        let yw = if y == p {
+            pw
+        } else if y == q {
+            qw
+        } else {
+            world(a.tf, y)
+        };
         m.normal = n;
         m.add(
             a.tf,
             b.tf,
-            x + n * a.margin(),
-            y - n * b.r,
+            world(a.tf, x) + n * a.margin(),
+            yw - n * b.r,
             FeatureId3d::new(5, i as u8, 0, false),
             limit,
         )

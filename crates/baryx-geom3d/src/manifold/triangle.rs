@@ -112,7 +112,7 @@ impl MeshBox {
             (verts[0] - verts[3]).length_squared(),
         );
         let gaps = verts.map(|p| (plane - p).dot(n));
-        let depth = min_f32(limit, coords(self.half)[incident / 2] * 0.01);
+        let depth = min_f32(limit, min_f32(0.01, coords(self.half)[incident / 2] * 0.05));
         if gaps.iter().any(|&g| g > limit || g < -depth) {
             return None;
         }
@@ -299,7 +299,7 @@ impl MeshBox {
         let span = m - n;
         let blend = (-dir - n).dot(span) / span.length_squared();
         let dir = -(n + span * min_f32(1., max_f32(0., blend))).normalize_or_zero();
-        let depth = min_f32(limit, coords(self.half)[axis] * 0.01);
+        let depth = min_f32(limit, min_f32(0.01, coords(self.half)[axis] * 0.05));
         let mut patch = Manifold3d::with_normal(dir);
         let mut bearing_sides = 0;
         for (j, a) in verts.into_iter().enumerate() {
@@ -331,6 +331,7 @@ impl MeshBox {
         // On a single flank, the plane normal must still drive sliding.
         (bearing_sides == 3).then_some(patch)
     }
+    #[allow(clippy::too_many_arguments)]
     fn collide(
         &self,
         a: Poly<'_>,
@@ -339,6 +340,7 @@ impl MeshBox {
         normal: Vec3,
         limit: f32,
         one_sided: bool,
+        defer_reduce: bool,
     ) -> Manifold3d {
         let empty = Manifold3d::default();
         let origin = v[0] + b.tf.p;
@@ -516,9 +518,9 @@ impl MeshBox {
             return emit_edge(i, j, n);
         }
         let patch = if use_fb {
-            clip_prepared::<8>(b, a, fb, limit, Some(&self.corners)).flip()
+            clip_prepared::<8>(b, a, fb, limit, Some(&self.corners), defer_reduce).flip()
         } else {
-            clip_prepared::<8>(a, b, fa, limit, Some(&self.corners))
+            clip_prepared::<8>(a, b, fa, limit, Some(&self.corners), defer_reduce)
         };
         if patch.point_count == 0
             && let Some((i, j, n, _)) = winner
@@ -635,6 +637,7 @@ pub(crate) fn triangle_patch_with_options(
             extra,
             Some(&prepared),
             mesh,
+            false,
         );
         // Retain the general SAT for numerically marginal cast witnesses.
         if patch.point_count != 0 {
@@ -653,7 +656,143 @@ pub(crate) fn triangle_patch_with_options(
         extra,
         None,
         mesh,
+        false,
     )
+}
+
+/// Analytic Sphere-vs-Triangle contact patch using Ericson Voronoi closest-point regions
+/// with plane-distance and squared-distance early-outs (zero `clip_segment`, zero `segment_distance_3d`).
+#[allow(clippy::too_many_arguments)]
+fn sphere_triangle_patch(
+    sphere: crate::Sphere3d,
+    ta: Transform3,
+    v: [Vec3; 3],
+    normal: Vec3,
+    tb: Transform3,
+    limit: f32,
+    extra: f32,
+    one_sided: bool,
+) -> Manifold3d {
+    let r = sphere.radius + extra;
+    let center_world = world(ta, sphere.center);
+    let p = local(tb, center_world);
+    let [a0, b0, c0] = v;
+    let max_dist = r + limit;
+    let signed_dist = (p - a0).dot(normal);
+    let plane_slack =
+        4.0 * f32::EPSILON * (max_dist + p.abs().dot(normal.abs()) + a0.abs().dot(normal.abs()));
+    if one_sided {
+        if signed_dist > max_dist + plane_slack || signed_dist + r <= 0.0 {
+            return Manifold3d::default();
+        }
+    } else if abs_f32(signed_dist) > max_dist + plane_slack {
+        return Manifold3d::default();
+    }
+
+    let ab = b0 - a0;
+    let ac = c0 - a0;
+    let max_edge = ab.abs().max(ac.abs());
+    let (closest, is_face, feat_idx) = if max_edge.x > 64.0
+        || max_edge.y > 64.0
+        || max_edge.z > 64.0
+    {
+        let (q, feat) =
+            crate::precision::closest_point_on_triangle_f64(wide(p), wide(a0), wide(b0), wide(c0));
+        match feat {
+            crate::precision::TriFeature::Face => (narrow(q), true, 0u8),
+            crate::precision::TriFeature::Edge(i) => (narrow(q), false, i as u8),
+            crate::precision::TriFeature::Vertex(i) => (narrow(q), false, i as u8),
+        }
+    } else {
+        let ap = p - a0;
+        let d1 = ab.dot(ap);
+        let d2 = ac.dot(ap);
+        if d1 <= 0.0 && d2 <= 0.0 {
+            (a0, false, 0u8)
+        } else {
+            let bp = p - b0;
+            let d3 = ab.dot(bp);
+            let d4 = ac.dot(bp);
+            if d3 >= 0.0 && d4 <= d3 {
+                (b0, false, 1u8)
+            } else {
+                let vc = d1 * d4 - d3 * d2;
+                if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                    let t = d1 / (d1 - d3);
+                    (a0 + ab * t, false, 0u8)
+                } else {
+                    let cp = p - c0;
+                    let d5 = ab.dot(cp);
+                    let d6 = ac.dot(cp);
+                    if d6 >= 0.0 && d5 <= d6 {
+                        (c0, false, 2u8)
+                    } else {
+                        let vb = d5 * d2 - d1 * d6;
+                        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                            let w = d2 / (d2 - d6);
+                            (a0 + ac * w, false, 2u8)
+                        } else {
+                            let va = d3 * d6 - d5 * d4;
+                            if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                                let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                                (b0 + (c0 - b0) * w, false, 1u8)
+                            } else {
+                                let sum = va + vb + vc;
+                                if sum > 0.0 && sum.is_finite() {
+                                    let denom = 1.0 / sum;
+                                    let v_bary = vb * denom;
+                                    let w_bary = vc * denom;
+                                    (a0 + ab * v_bary + ac * w_bary, true, 0u8)
+                                } else {
+                                    let (q, feat) = crate::precision::closest_point_on_triangle_f64(
+                                        wide(p),
+                                        wide(a0),
+                                        wide(b0),
+                                        wide(c0),
+                                    );
+                                    match feat {
+                                        crate::precision::TriFeature::Face => {
+                                            (narrow(q), true, 0u8)
+                                        }
+                                        crate::precision::TriFeature::Edge(i) => {
+                                            (narrow(q), false, i as u8)
+                                        }
+                                        crate::precision::TriFeature::Vertex(i) => {
+                                            (narrow(q), false, i as u8)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let delta_local = closest - p;
+    let dist_sq = delta_local.length_squared();
+    let bound = max_dist + 4.0 * f32::EPSILON * max_dist;
+    if dist_sq > bound * bound {
+        return Manifold3d::default();
+    }
+
+    let backside = !one_sided && signed_dist < 0.0;
+    let face_n_local = if backside { normal } else { -normal };
+    let n_local = if is_face {
+        face_n_local
+    } else {
+        unit_or(delta_local, face_n_local)
+    };
+    let n = tb.q.rotate(n_local).flush_subnormal();
+    let fid = if is_face {
+        FeatureId3d::new(4, u8::from(backside), 0, true)
+    } else {
+        FeatureId3d::new(5, feat_idx, 0, true)
+    };
+    let mut m = Manifold3d::with_normal(n);
+    m.add(ta, tb, center_world + n * r, world(tb, closest), fid, limit);
+    m
 }
 /// Stack-only polygon support produced by clipping a huge/needle triangle in `f64`
 /// against the query shape's local neighborhood box `[-half, +half]^3`.
@@ -709,6 +848,7 @@ pub(super) fn prepared_triangle_patch(
     extra: f32,
     prepared: Option<&MeshBox>,
     mesh: Option<&TriMesh3d>,
+    defer_reduce: bool,
 ) -> Manifold3d {
     let Some(raw_support) = convex(a, mode) else {
         return Manifold3d::default();
@@ -723,86 +863,95 @@ pub(super) fn prepared_triangle_patch(
     let plane_point = world(tb, v[0]);
     let one_sided = back_face_mode == BackFaceMode::IgnoreBackFaces;
 
-    // For one-sided surfaces (IgnoreBackFaces), cull bodies completely behind the triangle plane
-    // while keeping straddling bodies (e.g. a thin box sunk past its center) recovering upward.
-    if one_sided && prepared.is_none() {
-        let highest = world(ta, support.support(ta.q.inv_rotate(world_tri_n)))
-            + world_tri_n * support.radius();
-        if (highest - plane_point).dot(world_tri_n) <= 0.0 {
-            return Manifold3d::default();
-        }
-    }
-
-    let tri = Poly {
-        core: Core::Triangle(v, normal, one_sided),
-        tf: tb,
-        mode,
-        extra_margin: 0.0,
-    };
-    let poly = Poly::new_with_extra(a, ta, mode, extra);
-    let mut clipped_tri: Option<ClippedTriangleSupport> = None;
-    let mut m = if let (Some(b), Some(poly)) = (prepared, poly) {
-        b.collide(poly, tri, v, normal, limit, one_sided)
-    } else if let Some(s) = Sweep::new_with_extra(a, ta, extra) {
-        poly_sweep(tri, s, limit).flip()
-    } else if let Some(poly) = poly {
-        polys(poly, tri, limit)
+    // Fast analytic Sphere-vs-Triangle path (handles plane early-out + one-sided check directly).
+    let (poly, mut clipped_tri, mut m);
+    if let Shape3d::Sphere(sphere) = a {
+        poly = None;
+        clipped_tri = None;
+        m = sphere_triangle_patch(*sphere, ta, v, normal, tb, limit, extra, one_sided);
     } else {
-        // Clip huge/needle triangles in `f64` around `ta.p` before GJK/EPA so 200 m sliver
-        // coordinates cannot cause `f32` cancellation or ill-conditioned EPA polytopes (N1).
-        let local_bounds = a.compute_aabb(Transform3::IDENTITY);
-        let r_a = local_bounds.min.abs().max(local_bounds.max.abs()).length() + extra;
-        let half = 4.0 * f64::from(r_a) + f64::from(limit) + 0.05;
-        let clip_trigger = baryx_foundation::math::max_f64(half * 2.0, 8.0 + f64::from(limit));
-        let v_rel = v.map(|p| (crate::precision::rotate(tb.q, wide(p)) + wide(tb.p)) - wide(ta.p));
-        let needs_clip = v_rel.iter().any(|p| {
-            p.x.abs() > clip_trigger || p.y.abs() > clip_trigger || p.z.abs() > clip_trigger
-        });
-        if needs_clip {
-            let (mut verts, count) = clip_triangle_to_box_f64(v_rel, half);
-            if count < 3 {
+        // For one-sided surfaces (IgnoreBackFaces), cull bodies completely behind the triangle plane
+        // while keeping straddling bodies (e.g. a thin box sunk past its center) recovering upward.
+        if one_sided && prepared.is_none() {
+            let highest = world(ta, support.support(ta.q.inv_rotate(world_tri_n)))
+                + world_tri_n * support.radius();
+            if (highest - plane_point).dot(world_tri_n) <= 0.0 {
                 return Manifold3d::default();
             }
-            clipped_tri = Some(ClippedTriangleSupport { verts, count });
-            let mut center = DVec3::ZERO;
-            for &p in &verts[..count] {
-                center += wide(p);
-            }
-            let center_v = narrow(center * (1.0 / count as f64));
-            for p in &mut verts[..count] {
-                *p -= center_v;
-            }
-            let support_b = crate::gjk::ShapeSupport::Polygon(&verts[..count]);
-            let ta_zero = Transform3 {
-                p: Vec3::ZERO,
-                q: ta.q,
-            };
-            let tb_clipped = Transform3 {
-                p: center_v,
-                q: baryx_foundation::math::Quat::IDENTITY,
-            };
-            let mut cm = collide_supports(&support, ta_zero, &support_b, tb_clipped, limit);
-            let inv_tb_q = tb.q.conjugate();
-            let ta_p = wide(ta.p);
-            let tb_p = wide(tb.p);
-            let cv = wide(center_v);
-            for pt in cm.points_mut() {
-                let wb_rel = cv + wide(pt.local_anchor_b);
-                pt.local_anchor_b =
-                    narrow(crate::precision::rotate(inv_tb_q, (ta_p + wb_rel) - tb_p));
-                pt.point += ta.p;
-            }
-            cm
-        } else {
-            collide_supports(
-                &support,
-                ta,
-                &crate::gjk::ShapeSupport::Triangle(&v),
-                tb,
-                limit,
-            )
         }
-    };
+
+        let tri = Poly {
+            core: Core::Triangle(v, normal, one_sided),
+            tf: tb,
+            mode,
+            extra_margin: 0.0,
+        };
+        poly = Poly::new_with_extra(a, ta, mode, extra);
+        clipped_tri = None;
+        m = if let (Some(b), Some(poly)) = (prepared, poly) {
+            b.collide(poly, tri, v, normal, limit, one_sided, defer_reduce)
+        } else if let Some(s) = Sweep::new_with_extra(a, ta, extra) {
+            poly_sweep(tri, s, limit).flip()
+        } else if let Some(poly) = poly {
+            polys(poly, tri, limit)
+        } else {
+            // Clip huge/needle triangles in `f64` around `ta.p` before GJK/EPA so 200 m sliver
+            // coordinates cannot cause `f32` cancellation or ill-conditioned EPA polytopes (N1).
+            let local_bounds = a.compute_aabb(Transform3::IDENTITY);
+            let r_a = local_bounds.min.abs().max(local_bounds.max.abs()).length() + extra;
+            let half = 4.0 * f64::from(r_a) + f64::from(limit) + 0.05;
+            let clip_trigger = baryx_foundation::math::max_f64(half * 2.0, 8.0 + f64::from(limit));
+            let v_rel =
+                v.map(|p| (crate::precision::rotate(tb.q, wide(p)) + wide(tb.p)) - wide(ta.p));
+            let needs_clip = v_rel.iter().any(|p| {
+                p.x.abs() > clip_trigger || p.y.abs() > clip_trigger || p.z.abs() > clip_trigger
+            });
+            if needs_clip {
+                let (mut verts, count) = clip_triangle_to_box_f64(v_rel, half);
+                if count < 3 {
+                    return Manifold3d::default();
+                }
+                clipped_tri = Some(ClippedTriangleSupport { verts, count });
+                let mut center = DVec3::ZERO;
+                for &p in &verts[..count] {
+                    center += wide(p);
+                }
+                let center_v = narrow(center * (1.0 / count as f64));
+                for p in &mut verts[..count] {
+                    *p -= center_v;
+                }
+                let support_b = crate::gjk::ShapeSupport::Polygon(&verts[..count]);
+                let ta_zero = Transform3 {
+                    p: Vec3::ZERO,
+                    q: ta.q,
+                };
+                let tb_clipped = Transform3 {
+                    p: center_v,
+                    q: baryx_foundation::math::Quat::IDENTITY,
+                };
+                let mut cm = collide_supports(&support, ta_zero, &support_b, tb_clipped, limit);
+                let inv_tb_q = tb.q.conjugate();
+                let ta_p = wide(ta.p);
+                let tb_p = wide(tb.p);
+                let cv = wide(center_v);
+                for pt in cm.points_mut() {
+                    let wb_rel = cv + wide(pt.local_anchor_b);
+                    pt.local_anchor_b =
+                        narrow(crate::precision::rotate(inv_tb_q, (ta_p + wb_rel) - tb_p));
+                    pt.point += ta.p;
+                }
+                cm
+            } else {
+                collide_supports(
+                    &support,
+                    ta,
+                    &crate::gjk::ShapeSupport::Triangle(&v),
+                    tb,
+                    limit,
+                )
+            }
+        };
+    }
     if m.point_count == 0 {
         return Manifold3d::default();
     }
@@ -924,22 +1073,41 @@ pub(super) fn prepared_triangle_patch(
             // most aligned face need not contain the extreme vertex.
             let mut fixed = Manifold3d::with_normal(n);
             if let Some(poly) = poly {
+                let tri = Poly {
+                    core: Core::Triangle(v, normal, one_sided),
+                    tf: tb,
+                    mode,
+                    extra_margin: 0.0,
+                };
                 let axis = FaceAxis {
                     index: usize::from(backside),
                     n: -n,
                     gap: 0.,
                 };
                 fixed = if let Some(box_geometry) = prepared {
-                    clip_prepared::<8>(tri, poly, axis, limit, Some(&box_geometry.corners))
+                    clip_prepared::<8>(
+                        tri,
+                        poly,
+                        axis,
+                        limit,
+                        Some(&box_geometry.corners),
+                        defer_reduce,
+                    )
                 } else if matches!(poly.core, Core::Box(_)) {
                     clip_faces::<8>(tri, poly, axis, limit)
                 } else {
-                    clip_faces::<256>(tri, poly, axis, limit)
+                    clip_faces::<16>(tri, poly, axis, limit)
                 }
                 .flip();
             } else if let Shape3d::Cylinder(cyl) = a
                 && extra == 0.0
             {
+                let tri = Poly {
+                    core: Core::Triangle(v, normal, one_sided),
+                    tf: tb,
+                    mode,
+                    extra_margin: 0.0,
+                };
                 let ref_idx = usize::from(backside);
                 let clipped = enrich_poly_cylinder_face(
                     tri,

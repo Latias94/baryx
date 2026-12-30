@@ -439,43 +439,95 @@ impl NarrowBlock {
                 && (static_tree.leaf_count() != 0 || !s.chunks.entries.is_empty())
             {
                 for m in &mut self.manifolds[start..] {
-                    let mut n = 0;
-                    for i in 0..m.point_count as usize {
+                    let count = m.point_count as usize;
+                    let mut segs = [None; 4];
+                    let mut any_spec = false;
+                    let mut combined = Aabb3::EMPTY;
+                    for (i, slot) in segs.iter_mut().enumerate().take(count) {
                         let p = m.points[i];
-                        let mut blocked = false;
                         if p.separation > 0. {
                             let x = ta.transform_point(p.local_anchor_a);
                             let y = tc.transform_point(p.local_anchor_b);
-                            let ray = Ray3d {
-                                origin: x,
-                                dir: y - x,
-                                max_t: 1.,
-                            };
-                            let area =
-                                Aabb3::from_f64_offset(Aabb3::new(x.min(y), x.max(y)), anchor);
-                            let mut test_wall = |j: u32| {
-                                let sh = s.by_index(j);
-                                let d = sh.data();
-                                if !blocked
-                                    && !d.is_sensor
-                                    && d.filter.matches(dc.filter)
-                                    && let Ok(slot) = s.slot(sh.owner)
-                                    && slot.body_type() == BodyType::Static
-                                {
-                                    blocked = geom::raycast_shape_3d(
-                                        &d.shape,
-                                        pose(s.sim(slot), anchor, d),
-                                        ray,
-                                        mode,
-                                    )
-                                    .is_some_and(|h| h.t > 0. && h.t < 1.);
-                                }
-                            };
-                            static_tree.query_aabb_with(area, da.filter, mode, &mut test_wall);
-                            s.chunks.visit(area, da.filter, mode, &mut test_wall);
+                            *slot = Some((x, y));
+                            combined = combined.union(Aabb3::new(x.min(y), x.max(y)));
+                            any_spec = true;
                         }
-                        if !blocked {
-                            m.points[n] = p;
+                    }
+                    if !any_spec {
+                        continue;
+                    }
+                    let mut blocked = [false; 4];
+                    let mut remaining = segs.iter().filter(|s| s.is_some()).count();
+                    let area = Aabb3::from_f64_offset(combined, anchor);
+                    let mut test_wall = |j: u32| {
+                        if remaining == 0 {
+                            return;
+                        }
+                        let sh = s.by_index(j);
+                        let d = sh.data();
+                        if d.is_sensor || !d.filter.matches(dc.filter) {
+                            return;
+                        }
+                        let Ok(slot) = s.slot(sh.owner) else {
+                            return;
+                        };
+                        if slot.body_type() != BodyType::Static {
+                            return;
+                        }
+                        let wall_pose = pose(s.sim(slot), anchor, d);
+                        if let Shape3d::TriMesh(mesh) = d.shape.baked() {
+                            // Compute tight mesh-local AABB of all unblocked speculative segments once.
+                            let inv_q = wall_pose.q.conjugate();
+                            let mut local_box = Aabb3::EMPTY;
+                            for (i, seg) in segs.iter().enumerate().take(count) {
+                                if !blocked[i]
+                                    && let Some((x, y)) = *seg
+                                {
+                                    let lx = inv_q.rotate(x - wall_pose.p);
+                                    let ly = inv_q.rotate(y - wall_pose.p);
+                                    local_box = local_box.union(Aabb3::new(lx.min(ly), lx.max(ly)));
+                                }
+                            }
+                            let scale = local_box.min.abs().max(local_box.max.abs()).length();
+                            let pad = Vec3::splat(16. * f32::EPSILON * (1. + scale));
+                            let local_area = Aabb3::new(local_box.min - pad, local_box.max + pad);
+                            if !mesh.local_bounds().intersects(local_area) {
+                                return;
+                            }
+                            // Pre-filter once per manifold before per-point raycasts
+                            // (swaps to early-out TriMesh3d::overlaps_local_aabb once merged).
+                            let mut any_tri = false;
+                            mesh.query_aabb_triangles(local_area, mode, |_| {
+                                any_tri = true;
+                            });
+                            if !any_tri {
+                                return;
+                            }
+                        }
+                        for (i, seg) in segs.iter().enumerate().take(count) {
+                            if !blocked[i]
+                                && let Some((x, y)) = *seg
+                            {
+                                let ray = Ray3d {
+                                    origin: x,
+                                    dir: y - x,
+                                    max_t: 1.,
+                                };
+                                if geom::raycast_shape_3d(&d.shape, wall_pose, ray, mode)
+                                    .is_some_and(|h| h.t > 0. && h.t < 1.)
+                                {
+                                    blocked[i] = true;
+                                    remaining -= 1;
+                                }
+                            }
+                        }
+                    };
+                    static_tree.query_aabb_with(area, da.filter, mode, &mut test_wall);
+                    s.chunks.visit(area, da.filter, mode, &mut test_wall);
+                    let mut n = 0;
+                    for i in 0..count {
+                        if !blocked[i] {
+                            m.points[n] = m.points[i];
                             n += 1;
                         }
                     }
