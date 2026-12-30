@@ -269,6 +269,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             }
                             let start_pose = self.sweep_pose(s, Rot2::IDENTITY, Vec2::ZERO).0;
                             let end_pose = self.sweep_pose(s, st.delta_rot, st.delta_pos).0;
+                            let end_aabb = if pad > 0. {
+                                s.shape.compute_aabb(end_pose)
+                            } else {
+                                s.aabb
+                            };
                             let offset = arm(s, &self.bodies[i]);
                             let box_half_extents = match s.shape.primitive() {
                                 Shape2d::Box(b) => Some(b.half_extents),
@@ -278,7 +283,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             self.recasts.extra.kinematic_leaves.push(KinematicLeaf {
                                 shape_id: id,
                                 filter: s.filter,
+                                moving: pad > 0.,
+                                pad,
                                 swept_aabb: area,
+                                end_aabb,
                                 body_center: local_com,
                                 delta: st.delta_pos,
                                 signed_angle: st.signed_angle,
@@ -722,5 +730,98 @@ fn mid_sweep_wake_resets_recast_history_for_the_sleeping_component() {
         let i = id.index as usize;
         assert!(w.recasts.woken.contains(&i));
         assert_eq!(w.recasts.counts[i], 0);
+    }
+}
+
+#[test]
+fn non_bullet_rain_and_tumbler_skip_sweep_bvh_build() {
+    // 1. RainChurn-like scene: thin static floor + 128 fast-falling non-bullet boxes.
+    let mut rain = World2d::try_with_config(-Vec2::Y * 9.81, SolverConfig::default()).unwrap();
+    let floor = rain
+        .create_body(BodyDesc2d::static_at(Vec2::new(0., -0.05)))
+        .unwrap();
+    rain.attach_shape(
+        floor,
+        ShapeDesc2d::new(Shape2d::Box(
+            baryx_geom2d::Box2d::try_new(Vec2::new(64., 0.05)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut drops = Vec::new();
+    for i in 0..128 {
+        let x = ((i % 16) as f32 - 7.5) * 0.6;
+        let y = 0.25 + (i / 16) as f32 * 0.55;
+        let b = rain
+            .create_body(BodyDesc2d {
+                linear_velocity: -Vec2::Y * 12.,
+                ..BodyDesc2d::dynamic_at(Vec2::new(x, y))
+            })
+            .unwrap();
+        rain.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Box(
+                baryx_geom2d::Box2d::try_new(Vec2::splat(0.15)).unwrap(),
+            )),
+        )
+        .unwrap();
+        drops.push(b);
+    }
+    for _ in 0..6 {
+        rain.step(1. / 60.).unwrap();
+        assert!(
+            rain.sweep_leaves.is_empty(),
+            "static-only non-bullet rain should never build sweep_bvh"
+        );
+        assert_eq!(rain.sweep_bvh.leaf_count(), 0);
+    }
+    for b in drops {
+        assert!(
+            rain.body_transform(b).unwrap().p.y > 0.05,
+            "drop tunneled through thin floor"
+        );
+    }
+
+    // 2. Tumbler-like scene: 4 rotating kinematic walls + 128 dynamic bodies, 0 bullets, 0 sensors.
+    let mut tumbler = World2d::try_with_config(-Vec2::Y * 9.81, SolverConfig::default()).unwrap();
+    let rotor = tumbler
+        .create_body(BodyDesc2d::kinematic_at(Vec2::ZERO))
+        .unwrap();
+    let side = 3.0_f32;
+    for axis in [Vec2::X, Vec2::Y] {
+        for sign in [-1., 1.] {
+            let mut s = ShapeDesc2d::new(Shape2d::Box(
+                baryx_geom2d::Box2d::try_new(Vec2::splat(side) - axis * (side - 0.25)).unwrap(),
+            ));
+            s.local_transform.p = axis * (sign * (side + 0.25));
+            tumbler.attach_shape(rotor, s).unwrap();
+        }
+    }
+    for i in 0..128 {
+        let x = ((i % 16) as f32 - 7.5) * 0.34;
+        let y = ((i / 16) as f32 - 3.5) * 0.34;
+        let b = tumbler
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(x, y)))
+            .unwrap();
+        tumbler
+            .attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Box(
+                    baryx_geom2d::Box2d::try_new(Vec2::splat(0.14)).unwrap(),
+                )),
+            )
+            .unwrap();
+    }
+    for tick in 1..=6 {
+        let angle = tick as f32 * (core::f32::consts::PI / 360.0);
+        tumbler
+            .set_kinematic_target(rotor, Vec2::ZERO, Rot2::from_radians(angle))
+            .unwrap();
+        tumbler.step(1. / 60.).unwrap();
+        assert_eq!(tumbler.recasts.extra.kinematic_leaves.len(), 4);
+        assert!(
+            tumbler.sweep_leaves.is_empty(),
+            "non-bullet 30 deg/s tumbler should skip sweep_bvh build"
+        );
+        assert_eq!(tumbler.sweep_bvh.leaf_count(), 0);
     }
 }

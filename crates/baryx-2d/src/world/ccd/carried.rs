@@ -1,15 +1,349 @@
 //! Prescribed support motion, follow-up sweeps and end-pose containment.
 use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KinFilter {
+    None,
+    StationaryOnly,
+    All,
+}
+
+#[inline]
+fn mark_body(mask: &mut [bool], list: &mut Vec<usize>, bi: usize) {
+    if !mask[bi] {
+        mask[bi] = true;
+        list.push(bi);
+    }
+}
+
+#[inline]
+fn aabb_disjoint_from_obb(aabb: Aabb2, tf: Transform2, half: Vec2, pad: f32) -> bool {
+    let center = (aabb.min + aabb.max) * 0.5;
+    let ext = (aabb.max - aabb.min) * 0.5;
+    let local = tf.q.inv_rotate(center - tf.p);
+    let c = abs_f32(tf.q.cos);
+    let s = abs_f32(tf.q.sin);
+    let proj_x = c * ext.x + s * ext.y;
+    let proj_y = s * ext.x + c * ext.y;
+    let lim_x = half.x + proj_x + pad;
+    let lim_y = half.y + proj_y + pad;
+    local.is_finite()
+        && lim_x.is_finite()
+        && lim_y.is_finite()
+        && (abs_f32(local.x) > lim_x || abs_f32(local.y) > lim_y)
+}
+
+fn sort_dedup_pairs(pairs: &mut Vec<(u32, u32)>, base: usize) {
+    pairs[base..].sort_unstable();
+    if pairs.len() > base {
+        let mut write = base + 1;
+        for read in (base + 1)..pairs.len() {
+            if pairs[read] != pairs[write - 1] {
+                pairs[write] = pairs[read];
+                write += 1;
+            }
+        }
+        pairs.truncate(write);
+    }
+}
+
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn swept_pose(&self, s: &ShapeRecord2d) -> Transform2 {
         let st = self.motion(s.body_id.index as usize).0;
         self.sweep_pose(s, st.delta_rot, st.delta_pos).0
     }
 
+    fn run_carried_hooks(
+        &mut self,
+        slice: &[(u32, u32)],
+        hooks: &dyn PhysicsHooks2d,
+    ) -> Result<(), PhysicsError> {
+        let cached = self.hook_cache.len();
+        let mut disabled_changed = false;
+        for &(a, b) in slice {
+            let key = ContactKey2d::new(a, b);
+            if let Ok(i) = self.hook_cache[..cached].binary_search_by_key(&key, |e| e.0) {
+                if !self.hook_cache[i].1.enabled && self.disabled_pairs.binary_search(&key).is_err()
+                {
+                    self.disabled_pairs.push(key);
+                    disabled_changed = true;
+                }
+                continue;
+            }
+            let sa = &self.shapes[a as usize];
+            let sb = &self.shapes[b as usize];
+            let ta = self.swept_pose(sa);
+            let tb = self.swept_pose(sb);
+            let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
+            if patch.point_count == 0 {
+                continue;
+            }
+            let sid_a = ShapeId::from_raw(a, self.shape_ids.generation_of(a).unwrap_or(0));
+            let sid_b = ShapeId::from_raw(b, self.shape_ids.generation_of(b).unwrap_or(0));
+            let pair = ContactContext2d {
+                a: (sid_a, sa.body_id),
+                b: (sid_b, sb.body_id),
+                normal: patch.normal,
+                continuous: false,
+            };
+            let mut out = self.mix_contact_material(sa, sb);
+            self.run_impact_hooks(hooks, pair, &mut out)?;
+            self.hook_cache.push((key, out));
+            if !out.enabled && self.disabled_pairs.binary_search(&key).is_err() {
+                self.disabled_pairs.push(key);
+                disabled_changed = true;
+            }
+        }
+        if self.hook_cache.len() > cached {
+            self.hook_cache.sort_unstable_by_key(|e| e.0);
+        }
+        if disabled_changed {
+            self.disabled_pairs.sort_unstable();
+            self.disabled_pairs.dedup();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_carried_pairs(
+        &mut self,
+        slice: &[(u32, u32)],
+        has_hooks: bool,
+        static_pass: Option<bool>,
+        next_mask: &mut [bool],
+        next_list: &mut Vec<usize>,
+        dyn_pad: &mut f32,
+    ) -> f32 {
+        let mut worst = 0.0_f32;
+        for &(a, b) in slice {
+            if has_hooks
+                && self
+                    .disabled_pairs
+                    .binary_search(&ContactKey2d::new(a, b))
+                    .is_ok()
+            {
+                continue;
+            }
+            let (sa, sb) = (&self.shapes[a as usize], &self.shapes[b as usize]);
+            let bi_a = sa.body_id.index as usize;
+            let bi_b = sb.body_id.index as usize;
+            if let Some(want_wall) = static_pass {
+                let has_wall = self
+                    .body_slots
+                    .get(bi_a)
+                    .is_some_and(|s| s.body_type() != BodyType::Dynamic)
+                    || self
+                        .body_slots
+                        .get(bi_b)
+                        .is_some_and(|s| s.body_type() != BodyType::Dynamic);
+                if has_wall != want_wall {
+                    continue;
+                }
+            }
+            let ta = self.swept_pose(sa);
+            let tb = self.swept_pose(sb);
+            let enc_a = self.solver_scratch.body_to_encoded[bi_a];
+            let enc_b = self.solver_scratch.body_to_encoded[bi_b];
+            let ma = self.bodies[bi_a].mobility();
+            let mb = self.bodies[bi_b].mobility();
+            if ma + mb == Vec2::ZERO
+                || !sa
+                    .shape
+                    .compute_aabb(ta)
+                    .intersects(sb.shape.compute_aabb(tb))
+            {
+                continue;
+            }
+            let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
+            let depth = patch
+                .points()
+                .iter()
+                .map(|p| -p.separation)
+                .fold(0., max_f32);
+            let excess = depth - penetration_budget(&sa.shape, &sb.shape, self.config.linear_slop);
+            if excess > 0. {
+                worst = max_f32(worst, excess);
+                let mass = crate::body::projected_mass(ma, patch.normal)
+                    + crate::body::projected_mass(mb, patch.normal);
+                if mass == 0. {
+                    continue;
+                }
+                let shift = patch.normal * (excess / mass);
+                if is_dynamic_state(enc_a) {
+                    let slot = decode_state_index(enc_a);
+                    self.solver_scratch.awake_states[slot].delta_pos -=
+                        crate::body::response(shift, ma);
+                    mark_body(next_mask, next_list, bi_a);
+                    let (st, travel) = self.motion(bi_a);
+                    let pad =
+                        st.delta_pos.length() + min_f32(travel, 2.0) * self.bodies[bi_a].max_extent;
+                    *dyn_pad = max_f32(*dyn_pad, pad);
+                }
+                if is_dynamic_state(enc_b) {
+                    let slot = decode_state_index(enc_b);
+                    self.solver_scratch.awake_states[slot].delta_pos +=
+                        crate::body::response(shift, mb);
+                    mark_body(next_mask, next_list, bi_b);
+                    let (st, travel) = self.motion(bi_b);
+                    let pad =
+                        st.delta_pos.length() + min_f32(travel, 2.0) * self.bodies[bi_b].max_extent;
+                    *dyn_pad = max_f32(*dyn_pad, pad);
+                }
+            }
+        }
+        worst
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_frontier_pairs(
+        &self,
+        frontier: &[usize],
+        frontier_mask: &[bool],
+        kin_filter: KinFilter,
+        dyn_pad: f32,
+        spec_pad: Vec2,
+        filter: &dyn PureParallelContactFilter,
+        has_hooks: bool,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        let dyn_pad_vec = Vec2::splat(dyn_pad);
+        let spec_scalar = spec_pad.x;
+        let has_statics = self.static_bvh.committed().leaf_count() > 0;
+        let kin_leaves = &self.recasts.extra.kinematic_leaves;
+        for &bi_a in frontier {
+            let mut a = self.bodies[bi_a].first_shape;
+            while let Some(sa) = self.shapes.get(a as usize) {
+                let next_shape = sa.next_body_shape;
+                if sa.alive && !sa.is_sensor && sa.one_way.is_none() {
+                    let ta = self.swept_pose(sa);
+                    let aabb_a = sa.shape.compute_aabb(ta);
+                    let aabb_a_pad = Aabb2::new(aabb_a.min - spec_pad, aabb_a.max + spec_pad);
+                    let search_a =
+                        Aabb2::new(aabb_a_pad.min - dyn_pad_vec, aabb_a_pad.max + dyn_pad_vec);
+                    // Dynamic neighbors overlapping this frontier body's end pose.
+                    self.awake_bvh.committed().query_aabb_with(
+                        search_a,
+                        sa.filter,
+                        self.config.simd_mode,
+                        |b| {
+                            if a == b {
+                                return;
+                            }
+                            let sb = &self.shapes[b as usize];
+                            let bi_b = sb.body_id.index as usize;
+                            if (frontier_mask[bi_b] && a > b)
+                                || sb.is_sensor
+                                || sb.one_way.is_some()
+                                || !is_dynamic_state(self.solver_scratch.body_to_encoded[bi_b])
+                                || self.is_bullet(bi_b)
+                            {
+                                return;
+                            }
+                            let (st_b, travel_b) = self.motion(bi_b);
+                            let rot_pad_b = Vec2::splat(
+                                min_f32(travel_b, 2.0)
+                                    * radius(sb.aabb, self.bodies[bi_b].world_center),
+                            );
+                            let shifted_b = Aabb2::new(
+                                sb.aabb.min + st_b.delta_pos - rot_pad_b,
+                                sb.aabb.max + st_b.delta_pos + rot_pad_b,
+                            );
+                            if !aabb_a_pad.intersects(shifted_b) {
+                                return;
+                            }
+                            let tb = self.swept_pose(sb);
+                            if !aabb_a_pad.intersects(sb.shape.compute_aabb(tb)) {
+                                return;
+                            }
+                            let key = ContactKey2d::new(a, b);
+                            if self.allowed_pair(key, filter).is_none() {
+                                return;
+                            }
+                            if has_hooks && self.disabled_pairs.binary_search(&key).is_ok() {
+                                return;
+                            }
+                            out.push((key.shape_a, key.shape_b));
+                        },
+                    );
+                    // Static-wall crusher containment for shifted/seeded bodies.
+                    if has_statics {
+                        self.static_bvh.committed().query_aabb_with(
+                            aabb_a_pad,
+                            sa.filter,
+                            self.config.simd_mode,
+                            |b| {
+                                let sb = &self.shapes[b as usize];
+                                let key = ContactKey2d::new(a, b);
+                                if sb.is_sensor
+                                    || sb.one_way.is_some()
+                                    || !aabb_a_pad.intersects(sb.aabb)
+                                    || self.allowed_pair(key, filter).is_none()
+                                {
+                                    return;
+                                }
+                                if has_hooks && self.disabled_pairs.binary_search(&key).is_ok() {
+                                    return;
+                                }
+                                out.push((key.shape_a, key.shape_b));
+                            },
+                        );
+                    }
+                    // Kinematic walls (per-wall OBB test, never hollow union AABB).
+                    if kin_filter != KinFilter::None && !kin_leaves.is_empty() {
+                        let mut check_kin = |leaf: &KinematicLeaf| {
+                            if kin_filter == KinFilter::StationaryOnly && leaf.moving {
+                                return;
+                            }
+                            if !sa.filter.matches(leaf.filter) {
+                                return;
+                            }
+                            let end_pad = Aabb2::new(
+                                leaf.end_aabb.min - spec_pad,
+                                leaf.end_aabb.max + spec_pad,
+                            );
+                            if !end_pad.intersects(aabb_a) {
+                                return;
+                            }
+                            if let Some(half) = leaf.box_half_extents
+                                && aabb_disjoint_from_obb(aabb_a, leaf.end_pose, half, spec_scalar)
+                            {
+                                return;
+                            }
+                            let sk = &self.shapes[leaf.shape_id as usize];
+                            if sk.one_way.is_some() {
+                                return;
+                            }
+                            let key = ContactKey2d::new(a, leaf.shape_id);
+                            if self.allowed_pair(key, filter).is_none() {
+                                return;
+                            }
+                            if has_hooks && self.disabled_pairs.binary_search(&key).is_ok() {
+                                return;
+                            }
+                            out.push((key.shape_a, key.shape_b));
+                        };
+                        if kin_leaves.len() <= KINEMATIC_LINEAR_LIMIT {
+                            for leaf in kin_leaves {
+                                check_kin(leaf);
+                            }
+                        } else {
+                            self.recasts.extra.kinematic_bvh.query_aabb_with(
+                                aabb_a_pad,
+                                sa.filter,
+                                self.config.simd_mode,
+                                |ki| check_kin(&kin_leaves[ki as usize]),
+                            );
+                        }
+                    }
+                }
+                a = next_shape;
+            }
+        }
+    }
+
     // Motion of a prescribed support can close a whole chain of gaps after
     // the discrete rows were built. Limit excess *normal* displacement at
-    // the proposed poses, distributing it by inverse mass, using per-pair
-    // swept bounds and static-wall containment (`M4-P1-1`).
+    // the proposed poses using wall-first dirty-frontier projection (`M4-P1-1`).
     pub(super) fn limit_carried_pairs(
         &mut self,
         region: Aabb2,
@@ -19,257 +353,389 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<(), PhysicsError> {
         let mut pairs = core::mem::take(&mut self.candidate_pairs);
         let base = pairs.len();
-        let spec_pad = Vec2::splat(max_f32(
-            self.config.speculative_distance,
-            self.config.linear_slop,
-        ));
-        // Compute local carried pad ONLY over non-bullet shapes near `region` so distant
-        // bullets never bloat queries into O(N^2) all-pairs (`M4-P1-1`).
-        let mut local_pad = kin_pad;
-        let rough_region = Aabb2::new(
-            region.min - Vec2::splat(kin_pad) - spec_pad,
-            region.max + Vec2::splat(kin_pad) + spec_pad,
-        );
-        for leaf in self.awake_bvh.committed().leaves() {
-            let s = &self.shapes[leaf.leaf_id as usize];
-            if s.is_sensor || s.one_way.is_some() {
-                continue;
-            }
-            let bi = s.body_id.index as usize;
-            if self
-                .body_slots
-                .get(bi)
-                .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
-            {
-                continue;
-            }
-            let (st, travel) = self.motion(bi);
-            let swept = bounds(s.aabb, self.bodies[bi].world_center, st.delta_pos, travel);
-            if rough_region.intersects(swept) {
-                let p = st.delta_pos.length()
-                    + min_f32(travel, 2.0) * radius(s.aabb, self.bodies[bi].world_center);
-                local_pad = max_f32(local_pad, p);
-            }
+        let mut wall_pairs = core::mem::take(&mut self.recasts.extra.carried_wall_pairs);
+        wall_pairs.clear();
+        let mut frontier_mask = core::mem::take(&mut self.recasts.extra.carried_moved);
+        let mut frontier = core::mem::take(&mut self.recasts.extra.carried_frontier);
+        let mut next_mask = core::mem::take(&mut self.recasts.extra.carried_next);
+        let mut next_list = core::mem::take(&mut self.recasts.extra.carried_next_list);
+        let n_bodies = self.bodies.len();
+        if frontier_mask.len() < n_bodies {
+            frontier_mask.resize(n_bodies, false);
         }
-        let query_pad = Vec2::splat(local_pad) + spec_pad;
-        let active_region = Aabb2::new(region.min - query_pad, region.max + query_pad);
+        if next_mask.len() < n_bodies {
+            next_mask.resize(n_bodies, false);
+        }
+        frontier.clear();
+        next_list.clear();
 
-        for leaf in self.awake_bvh.committed().leaves() {
-            let a = leaf.leaf_id;
-            let sa = &self.shapes[a as usize];
-            if sa.is_sensor || sa.one_way.is_some() {
-                continue;
-            }
-            let bi_a = sa.body_id.index as usize;
-            if self
-                .body_slots
-                .get(bi_a)
-                .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
-            {
-                continue;
-            }
-            let (st_a, travel_a) = self.motion(bi_a);
-            let swept_a = bounds(
-                sa.aabb,
-                self.bodies[bi_a].world_center,
-                st_a.delta_pos,
-                travel_a,
+        let result = (|| -> Result<(), PhysicsError> {
+            let spec_scalar = max_f32(self.config.speculative_distance, self.config.linear_slop);
+            let spec_pad = Vec2::splat(spec_scalar);
+            let rough_region = Aabb2::new(
+                region.min - Vec2::splat(kin_pad) - spec_pad,
+                region.max + Vec2::splat(kin_pad) + spec_pad,
             );
-            let swept_a_pad = Aabb2::new(swept_a.min - spec_pad, swept_a.max + spec_pad);
-            if !active_region.intersects(swept_a_pad) {
-                continue;
-            }
-            let search_a = Aabb2::new(swept_a_pad.min - query_pad, swept_a_pad.max + query_pad);
-            self.awake_bvh.committed().query_aabb_with(
-                search_a,
-                sa.filter,
-                self.config.simd_mode,
-                |b| {
-                    if a >= b {
-                        return;
-                    }
-                    let sb = &self.shapes[b as usize];
-                    let bi_b = sb.body_id.index as usize;
-                    let key = ContactKey2d::new(a, b);
-                    if sb.is_sensor
-                        || sb.one_way.is_some()
-                        || self
-                            .body_slots
-                            .get(bi_b)
-                            .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
-                        || self.allowed_pair(key, filter).is_none()
-                    {
-                        return;
-                    }
-                    if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
-                        return;
-                    }
-                    let (st_b, travel_b) = self.motion(bi_b);
-                    let swept_b = bounds(
-                        sb.aabb,
-                        self.bodies[bi_b].world_center,
-                        st_b.delta_pos,
-                        travel_b,
-                    );
-                    if !swept_a_pad.intersects(swept_b) {
-                        return;
-                    }
-                    pairs.push((a, b));
-                },
-            );
-            // Static-wall crusher containment: include static walls overlapping a carried dynamic
-            // body's swept bounds so kinematic pistons cannot shove boxes through static walls.
-            if is_dynamic_state(self.solver_scratch.body_to_encoded[bi_a]) {
-                self.static_bvh.committed().query_aabb_with(
-                    swept_a_pad,
-                    sa.filter,
-                    self.config.simd_mode,
-                    |b| {
-                        let sb = &self.shapes[b as usize];
-                        let key = ContactKey2d::new(a, b);
-                        if sb.is_sensor
-                            || sb.one_way.is_some()
-                            || !swept_a_pad.intersects(sb.aabb)
-                            || self.allowed_pair(key, filter).is_none()
-                        {
-                            return;
-                        }
-                        if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
-                            return;
-                        }
-                        pairs.push((key.shape_a, key.shape_b));
-                    },
-                );
-            }
-        }
-        pairs[base..].sort_unstable();
-        if pairs.len() > base {
-            let mut write = base + 1;
-            for read in (base + 1)..pairs.len() {
-                if pairs[read] != pairs[write - 1] {
-                    pairs[write] = pairs[read];
-                    write += 1;
-                }
-            }
-            pairs.truncate(write);
-        }
-        if let Some(hooks) = hooks {
-            // The newly appended suffix is unique because the pairs are sorted and deduplicated.
-            let cached = self.hook_cache.len();
-            for &(a, b) in &pairs[base..] {
-                let key = ContactKey2d::new(a, b);
-                if let Ok(i) = self.hook_cache[..cached].binary_search_by_key(&key, |e| e.0) {
-                    if !self.hook_cache[i].1.enabled {
-                        self.disabled_pairs.push(key);
-                    }
+            // Compute local carried pad ONLY over non-bullet dynamic bodies near `region`
+            // so distant fast bodies never bloat queries (`M4-P1-1`).
+            let mut dyn_pad = kin_pad;
+            for &body_idx in &self.solver_scratch.dynamic_awake_bodies {
+                let bi = body_idx as usize;
+                if self.is_bullet(bi) {
                     continue;
                 }
-                let sa = &self.shapes[a as usize];
-                let sb = &self.shapes[b as usize];
-                let ta = self.swept_pose(sa);
-                let tb = self.swept_pose(sb);
-                let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
-                if patch.point_count == 0 {
+                let (st, travel) = self.motion(bi);
+                let upper = st.delta_pos.length()
+                    + min_f32(travel, 2.0) * (1.42 * self.bodies[bi].max_extent);
+                if upper <= dyn_pad {
                     continue;
                 }
-                let sid_a = ShapeId::from_raw(a, self.shape_ids.generation_of(a).unwrap_or(0));
-                let sid_b = ShapeId::from_raw(b, self.shape_ids.generation_of(b).unwrap_or(0));
-                let pair = ContactContext2d {
-                    a: (sid_a, sa.body_id),
-                    b: (sid_b, sb.body_id),
-                    normal: patch.normal,
-                    continuous: false,
+                let com = self.bodies[bi].world_center;
+                let mut sid = self.bodies[bi].first_shape;
+                while let Some(s) = self.shapes.get(sid as usize) {
+                    if s.alive && !s.is_sensor && s.one_way.is_none() {
+                        let swept = bounds(s.aabb, com, st.delta_pos, travel);
+                        if rough_region.intersects(swept) {
+                            let p =
+                                st.delta_pos.length() + min_f32(travel, 2.0) * radius(s.aabb, com);
+                            dyn_pad = max_f32(dyn_pad, p);
+                        }
+                    }
+                    sid = s.next_body_shape;
+                }
+            }
+
+            // 1. Seed frontier from bodies shifted by CCD carry/slide.
+            for &bi in &self.blocked_slots {
+                if !self.is_bullet(bi) && is_dynamic_state(self.solver_scratch.body_to_encoded[bi])
+                {
+                    mark_body(&mut frontier_mask, &mut frontier, bi);
+                }
+            }
+
+            // 1b. Seed awake dynamic bodies that had an active discrete or impulse-bearing
+            // contact with a moving kinematic body (e.g. lifted/bounced off a rising wall
+            // during TGS Soft, matching 3D `seed_carried_bodies`).
+            for c in &self.contacts {
+                if c.is_sensor || (!c.touching && c.total_normal_impulse <= 0.0) {
+                    continue;
+                }
+                let ba = c.body_a.index as usize;
+                let bb = c.body_b.index as usize;
+                let enc_a = self.solver_scratch.body_to_encoded[ba];
+                let enc_b = self.solver_scratch.body_to_encoded[bb];
+                let moving_kin = |bi: usize, enc: u32| {
+                    enc != STATIC_DUMMY_ENCODED && !is_dynamic_state(enc) && {
+                        let (st, travel) = self.motion(bi);
+                        st.delta_pos != Vec2::ZERO || travel != 0.0
+                    }
                 };
-                let mut out = self.mix_contact_material(sa, sb);
-                self.run_impact_hooks(hooks, pair, &mut out)?;
-                self.hook_cache.push((key, out));
-                if !out.enabled {
-                    self.disabled_pairs.push(key);
+                if moving_kin(ba, enc_a) && is_dynamic_state(enc_b) && !self.is_bullet(bb) {
+                    mark_body(&mut frontier_mask, &mut frontier, bb);
+                } else if moving_kin(bb, enc_b) && is_dynamic_state(enc_a) && !self.is_bullet(ba) {
+                    mark_body(&mut frontier_mask, &mut frontier, ba);
                 }
             }
-            if self.hook_cache.len() > cached {
-                self.hook_cache.sort_unstable_by_key(|e| e.0);
+
+            // 2. Seed frontier and initial wall pairs from each individual moving kinematic shape
+            // using tight local-frame OBB (for Box2d walls) instead of the hollow union AABB.
+            let mut has_stationary_kin = false;
+            let dyn_pad_vec = Vec2::splat(dyn_pad);
+            for ki in 0..self.recasts.extra.kinematic_leaves.len() {
+                let leaf = self.recasts.extra.kinematic_leaves[ki];
+                if !leaf.moving {
+                    has_stationary_kin = true;
+                    continue;
+                }
+                let sk = &self.shapes[leaf.shape_id as usize];
+                if sk.is_sensor || sk.one_way.is_some() {
+                    continue;
+                }
+                let end_pad =
+                    Aabb2::new(leaf.end_aabb.min - spec_pad, leaf.end_aabb.max + spec_pad);
+                if let Some(half) = leaf.box_half_extents {
+                    let search_k = Aabb2::new(end_pad.min - dyn_pad_vec, end_pad.max + dyn_pad_vec);
+                    self.awake_bvh.committed().query_aabb_with(
+                        search_k,
+                        leaf.filter,
+                        self.config.simd_mode,
+                        |a| {
+                            let sa = &self.shapes[a as usize];
+                            let bi_a = sa.body_id.index as usize;
+                            if sa.is_sensor
+                                || sa.one_way.is_some()
+                                || !is_dynamic_state(self.solver_scratch.body_to_encoded[bi_a])
+                                || self.is_bullet(bi_a)
+                            {
+                                return;
+                            }
+                            let (st_a, travel_a) = self.motion(bi_a);
+                            let com_a = self.bodies[bi_a].world_center;
+                            let rot_pad = min_f32(travel_a, 2.0) * radius(sa.aabb, com_a);
+                            let shifted = Aabb2::new(
+                                sa.aabb.min + st_a.delta_pos,
+                                sa.aabb.max + st_a.delta_pos,
+                            );
+                            if aabb_disjoint_from_obb(
+                                shifted,
+                                leaf.end_pose,
+                                half,
+                                spec_scalar + rot_pad,
+                            ) {
+                                return;
+                            }
+                            let ta = self.swept_pose(sa);
+                            let aabb_a = sa.shape.compute_aabb(ta);
+                            if !end_pad.intersects(aabb_a)
+                                || aabb_disjoint_from_obb(aabb_a, leaf.end_pose, half, spec_scalar)
+                            {
+                                return;
+                            }
+                            let key = ContactKey2d::new(a, leaf.shape_id);
+                            if self.allowed_pair(key, filter).is_none() {
+                                return;
+                            }
+                            if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
+                                return;
+                            }
+                            mark_body(&mut frontier_mask, &mut frontier, bi_a);
+                            wall_pairs.push((key.shape_a, key.shape_b));
+                        },
+                    );
+                } else {
+                    let seed_pad = Vec2::splat(leaf.pad) + spec_pad;
+                    let k_seed_box = Aabb2::new(
+                        leaf.swept_aabb.min - seed_pad,
+                        leaf.swept_aabb.max + seed_pad,
+                    );
+                    let search_k =
+                        Aabb2::new(k_seed_box.min - dyn_pad_vec, k_seed_box.max + dyn_pad_vec);
+                    self.awake_bvh.committed().query_aabb_with(
+                        search_k,
+                        leaf.filter,
+                        self.config.simd_mode,
+                        |a| {
+                            let sa = &self.shapes[a as usize];
+                            let bi_a = sa.body_id.index as usize;
+                            if sa.is_sensor
+                                || sa.one_way.is_some()
+                                || !is_dynamic_state(self.solver_scratch.body_to_encoded[bi_a])
+                                || self.is_bullet(bi_a)
+                            {
+                                return;
+                            }
+                            let (st_a, travel_a) = self.motion(bi_a);
+                            let swept_a = bounds(
+                                sa.aabb,
+                                self.bodies[bi_a].world_center,
+                                st_a.delta_pos,
+                                travel_a,
+                            );
+                            if !k_seed_box.intersects(swept_a) {
+                                return;
+                            }
+                            mark_body(&mut frontier_mask, &mut frontier, bi_a);
+                            let ta = self.swept_pose(sa);
+                            let aabb_a = sa.shape.compute_aabb(ta);
+                            if !end_pad.intersects(aabb_a) {
+                                return;
+                            }
+                            let key = ContactKey2d::new(a, leaf.shape_id);
+                            if self.allowed_pair(key, filter).is_none() {
+                                return;
+                            }
+                            if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
+                                return;
+                            }
+                            wall_pairs.push((key.shape_a, key.shape_b));
+                        },
+                    );
+                }
             }
-            self.disabled_pairs.sort_unstable();
+
+            // 3. A discrete or impulse-bearing speculative contact can transmit a moving wall's
+            // impulse into the next layer during TGS Soft before CCD runs. Expand the iter 0
+            // seed by one exact hop across active dynamic-dynamic contacts (matching 3D
+            // `begin_carried_projection`).
+            if !frontier.is_empty() {
+                for c in &self.contacts {
+                    if c.is_sensor || (!c.touching && c.total_normal_impulse <= 0.0) {
+                        continue;
+                    }
+                    let ba = c.body_a.index as usize;
+                    let bb = c.body_b.index as usize;
+                    if frontier_mask[ba]
+                        && !frontier_mask[bb]
+                        && !self.is_bullet(bb)
+                        && is_dynamic_state(self.solver_scratch.body_to_encoded[bb])
+                    {
+                        mark_body(&mut next_mask, &mut next_list, bb);
+                    } else if frontier_mask[bb]
+                        && !frontier_mask[ba]
+                        && !self.is_bullet(ba)
+                        && is_dynamic_state(self.solver_scratch.body_to_encoded[ba])
+                    {
+                        mark_body(&mut next_mask, &mut next_list, ba);
+                    }
+                }
+                for bi in next_list.drain(..) {
+                    next_mask[bi] = false;
+                    mark_body(&mut frontier_mask, &mut frontier, bi);
+                }
+            }
+
+            // 4. Any dynamic-dynamic pair without a discrete contact (`dist_0 > spec_scalar`)
+            // that closes to penetration deeper than `spec_scalar` in one tick must have at
+            // least one body with `tip_travel > spec_scalar`. Seed those fast bodies inside
+            // `rough_region` on iter 0 only (slow interior bodies stay untouched unless reached
+            // by the dirty frontier in iterations 1..16).
+            for &body_idx in &self.solver_scratch.dynamic_awake_bodies {
+                let bi = body_idx as usize;
+                if frontier_mask[bi] || self.is_bullet(bi) {
+                    continue;
+                }
+                let (st, travel) = self.motion(bi);
+                let tip_travel =
+                    st.delta_pos.length() + min_f32(travel, 2.0) * self.bodies[bi].max_extent;
+                if tip_travel <= spec_scalar {
+                    continue;
+                }
+                let com = self.bodies[bi].world_center;
+                let mut sid = self.bodies[bi].first_shape;
+                while let Some(s) = self.shapes.get(sid as usize) {
+                    if s.alive
+                        && !s.is_sensor
+                        && s.one_way.is_none()
+                        && rough_region.intersects(bounds(s.aabb, com, st.delta_pos, travel))
+                    {
+                        mark_body(&mut frontier_mask, &mut frontier, bi);
+                        break;
+                    }
+                    sid = s.next_body_shape;
+                }
+            }
+
+            // Iter 0a: Project moving kinematic walls against overlapping dynamics first.
+            let mut worst = 0.0_f32;
+            sort_dedup_pairs(&mut wall_pairs, 0);
+            if let Some(hooks) = hooks {
+                self.run_carried_hooks(&wall_pairs, hooks)?;
+            }
+            worst = max_f32(
+                worst,
+                self.project_carried_pairs(
+                    &wall_pairs,
+                    hooks.is_some(),
+                    None,
+                    &mut next_mask,
+                    &mut next_list,
+                    &mut dyn_pad,
+                ),
+            );
+
+            // Iter 0b: Check dynamic-dynamic and static pairs touching seeded bodies.
+            if !frontier.is_empty() {
+                let iter0_kin = if has_stationary_kin {
+                    KinFilter::StationaryOnly
+                } else {
+                    KinFilter::None
+                };
+                pairs.truncate(base);
+                self.gather_frontier_pairs(
+                    &frontier,
+                    &frontier_mask,
+                    iter0_kin,
+                    dyn_pad,
+                    spec_pad,
+                    filter,
+                    hooks.is_some(),
+                    &mut pairs,
+                );
+                sort_dedup_pairs(&mut pairs, base);
+                if let Some(hooks) = hooks {
+                    self.run_carried_hooks(&pairs[base..], hooks)?;
+                }
+                for static_pass in [false, true] {
+                    worst = max_f32(
+                        worst,
+                        self.project_carried_pairs(
+                            &pairs[base..],
+                            hooks.is_some(),
+                            Some(static_pass),
+                            &mut next_mask,
+                            &mut next_list,
+                            &mut dyn_pad,
+                        ),
+                    );
+                }
+            }
+
+            // Zero-work fast exit when no pair exceeded penetration_budget on iter 0.
+            if worst <= 0.0 || next_list.is_empty() {
+                return Ok(());
+            }
+
+            // Iterations 1..16: Dirty-frontier Gauss-Seidel over only shifted bodies.
+            for _ in 1..16 {
+                for i in frontier.drain(..) {
+                    frontier_mask[i] = false;
+                }
+                core::mem::swap(&mut frontier_mask, &mut next_mask);
+                core::mem::swap(&mut frontier, &mut next_list);
+                if frontier.is_empty() {
+                    break;
+                }
+                pairs.truncate(base);
+                self.gather_frontier_pairs(
+                    &frontier,
+                    &frontier_mask,
+                    KinFilter::All,
+                    dyn_pad,
+                    spec_pad,
+                    filter,
+                    hooks.is_some(),
+                    &mut pairs,
+                );
+                sort_dedup_pairs(&mut pairs, base);
+                if let Some(hooks) = hooks {
+                    self.run_carried_hooks(&pairs[base..], hooks)?;
+                }
+                let mut iter_worst = 0.0_f32;
+                // Resolve dynamic pushes before prescribed/static walls so walls win last.
+                for static_pass in [false, true] {
+                    iter_worst = max_f32(
+                        iter_worst,
+                        self.project_carried_pairs(
+                            &pairs[base..],
+                            hooks.is_some(),
+                            Some(static_pass),
+                            &mut next_mask,
+                            &mut next_list,
+                            &mut dyn_pad,
+                        ),
+                    );
+                }
+                if iter_worst <= self.config.linear_slop || next_list.is_empty() {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+
+        for i in frontier.drain(..) {
+            frontier_mask[i] = false;
         }
-        for _ in 0..16 {
-            let mut worst = 0.;
-            // Resolve dynamic pushes before prescribed walls, including rotating tumblers.
-            for static_pass in [false, true] {
-                for &(a, b) in &pairs[base..] {
-                    if hooks.is_some()
-                        && self
-                            .disabled_pairs
-                            .binary_search(&ContactKey2d::new(a, b))
-                            .is_ok()
-                    {
-                        continue;
-                    }
-                    let (sa, sb) = (&self.shapes[a as usize], &self.shapes[b as usize]);
-                    let has_wall = self
-                        .body_slots
-                        .get(sa.body_id.index as usize)
-                        .is_some_and(|s| s.body_type() != BodyType::Dynamic)
-                        || self
-                            .body_slots
-                            .get(sb.body_id.index as usize)
-                            .is_some_and(|s| s.body_type() != BodyType::Dynamic);
-                    if has_wall != static_pass {
-                        continue;
-                    }
-                    let pose = |s: &ShapeRecord2d| {
-                        let i = s.body_id.index as usize;
-                        (
-                            self.swept_pose(s),
-                            self.solver_scratch.body_to_encoded[i],
-                            self.bodies[i].mobility(),
-                        )
-                    };
-                    let (ta, i, ma) = pose(sa);
-                    let (tb, j, mb) = pose(sb);
-                    if ma + mb == Vec2::ZERO
-                        || !sa
-                            .shape
-                            .compute_aabb(ta)
-                            .intersects(sb.shape.compute_aabb(tb))
-                    {
-                        continue;
-                    }
-                    let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
-                    let depth = patch
-                        .points()
-                        .iter()
-                        .map(|p| -p.separation)
-                        .fold(0., max_f32);
-                    let excess =
-                        depth - penetration_budget(&sa.shape, &sb.shape, self.config.linear_slop);
-                    if excess > 0. {
-                        worst = max_f32(worst, excess);
-                        let mass = crate::body::projected_mass(ma, patch.normal)
-                            + crate::body::projected_mass(mb, patch.normal);
-                        if mass == 0. {
-                            continue;
-                        }
-                        let shift = patch.normal * (excess / mass);
-                        let states = &mut self.solver_scratch.awake_states;
-                        if is_dynamic_state(i) {
-                            states[decode_state_index(i)].delta_pos -=
-                                crate::body::response(shift, ma);
-                        }
-                        if is_dynamic_state(j) {
-                            states[decode_state_index(j)].delta_pos +=
-                                crate::body::response(shift, mb);
-                        }
-                    }
-                }
-            }
-            if worst <= self.config.linear_slop {
-                break;
-            }
+        for i in next_list.drain(..) {
+            next_mask[i] = false;
         }
         pairs.truncate(base);
         self.candidate_pairs = pairs;
-        Ok(())
+        self.recasts.extra.carried_wall_pairs = wall_pairs;
+        self.recasts.extra.carried_moved = frontier_mask;
+        self.recasts.extra.carried_frontier = frontier;
+        self.recasts.extra.carried_next = next_mask;
+        self.recasts.extra.carried_next_list = next_list;
+        result
     }
 
     // Register only the proposed continuation. Its contacts and impulses

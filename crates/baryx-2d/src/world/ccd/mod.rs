@@ -29,7 +29,10 @@ pub(super) fn empty_aabb() -> Aabb2 {
 pub(super) struct KinematicLeaf {
     pub shape_id: u32,
     pub filter: CollisionFilter,
+    pub moving: bool,
+    pub pad: f32,
     pub swept_aabb: Aabb2,
+    pub end_aabb: Aabb2,
     pub body_center: Vec2,
     pub delta: Vec2,
     pub signed_angle: f32,
@@ -63,6 +66,11 @@ pub(super) struct CcdExtraScratch {
     pub kinematic_bvh: Bvh4Tree2d,
     pub sweep_chunks: Vec<Vec<Impact>>,
     pub blocked_bounds: Vec<Aabb2>,
+    pub carried_moved: Vec<bool>,
+    pub carried_frontier: Vec<usize>,
+    pub carried_next: Vec<bool>,
+    pub carried_next_list: Vec<usize>,
+    pub carried_wall_pairs: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,6 +112,7 @@ impl RecastScratch {
         &mut self,
         bodies: usize,
         shapes: usize,
+        pairs: usize,
     ) -> Result<(), PhysicsError> {
         reserve_vec(&mut self.counts, bodies)?;
         reserve_vec(&mut self.charged, bodies)?;
@@ -115,6 +124,11 @@ impl RecastScratch {
         reserve_vec(&mut self.extra.kinematic_bvh_leaves, shapes)?;
         reserve_vec(&mut self.extra.blocked_bounds, bodies)?;
         reserve_vec(&mut self.extra.sweep_chunks, bodies.div_ceil(CCD_BLOCK))?;
+        reserve_vec(&mut self.extra.carried_moved, bodies)?;
+        reserve_vec(&mut self.extra.carried_frontier, bodies)?;
+        reserve_vec(&mut self.extra.carried_next, bodies)?;
+        reserve_vec(&mut self.extra.carried_next_list, bodies)?;
+        reserve_vec(&mut self.extra.carried_wall_pairs, pairs)?;
         Ok(())
     }
 }

@@ -459,3 +459,59 @@ fn cold_shape_ranks_do_not_allocate_during_diff() {
         assert_eq!(before, crate::ALLOC.counts());
     }
 }
+
+#[test]
+fn warmed_parallel_ccd_tumbler_and_rollback_do_not_allocate() {
+    crate::measure();
+    let mut w = World2d::try_with_config(-Vec2::Y * 9.81, SolverConfig::default()).unwrap();
+    let rotor = w.create_body(BodyDesc2d::kinematic_at(Vec2::ZERO)).unwrap();
+    let side = 3.0_f32;
+    for axis in [Vec2::X, Vec2::Y] {
+        for sign in [-1.0_f32, 1.0] {
+            let mut s = ShapeDesc2d::new(Shape2d::Box(
+                Box2d::try_new(Vec2::splat(side) - axis * (side - 0.25)).unwrap(),
+            ));
+            s.local_transform.p = axis * (sign * (side + 0.25));
+            w.attach_shape(rotor, s).unwrap();
+        }
+    }
+    for i in 0..96 {
+        let x = ((i % 12) as f32 - 5.5) * 0.4;
+        let y = ((i / 12) as f32 - 3.5) * 0.4;
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(x, y)))
+            .unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.14)).unwrap())),
+        )
+        .unwrap();
+    }
+    w.reserve_rollback_capacity(128, 128, 1024, 16).unwrap();
+    let pool = baryx_2d::core::scheduler::ResidentThreadPool::new(4);
+    let mut anchor = World2dSnapshot::default();
+    let mut slot = World2dSnapshot::default();
+    for tick in 1..=45u32 {
+        let angle = tick as f32 * (std::f32::consts::PI / 360.0);
+        w.set_kinematic_target(rotor, Vec2::ZERO, Rot2::from_radians(angle))
+            .unwrap();
+        w.step_with_scheduler(1.0 / 60.0, &pool).unwrap();
+    }
+    w.capture_snapshot(&mut anchor);
+    let next_angle = 46.0_f32 * (std::f32::consts::PI / 360.0);
+    let mut replay = || {
+        w.restore_snapshot(&anchor).unwrap();
+        w.set_kinematic_target(rotor, Vec2::ZERO, Rot2::from_radians(next_angle))
+            .unwrap();
+        w.step_with_scheduler(1.0 / 60.0, &pool).unwrap();
+        w.capture_snapshot(&mut slot);
+    };
+    for _ in 0..4 {
+        replay();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..24 {
+        replay();
+    }
+    assert_eq!(before, crate::ALLOC.counts());
+}
