@@ -50,9 +50,10 @@
   --sl-color-gray-5: var(--line);
   --sl-color-gray-6: var(--card);
   --sl-color-black: #121215;
-  --sl-color-accent-low: rgba(63, 210, 224, .13);
+  --sl-color-accent-low: #0b2b32;
   --sl-color-accent: #22b2c2;
   --sl-color-accent-high: #6ae1ec;
+  --sl-color-text-invert: #081e24;
   --sl-content-width: 50rem;
 }
 
@@ -65,9 +66,9 @@
   --line: #e3e3e8;
   --line-2: #ececf0;
   --fg: #1c1c21;
-  --fg-2: #4b4b53;
-  --muted: #85858d;
-  --faint: #b9b9c2;
+  --fg-2: #43434c;
+  --muted: #62626c;
+  --faint: #a6a6b2;
   --cta-bg: #0b7d8f;
   --cta-hover: #086878;
   --cta-fg: #ffffff;
@@ -96,14 +97,15 @@
   --sl-color-white: var(--fg);
   --sl-color-gray-1: var(--fg);
   --sl-color-gray-2: var(--fg-2);
-  --sl-color-gray-3: #686872;
+  --sl-color-gray-3: #5b5b65;
   --sl-color-gray-4: var(--muted);
   --sl-color-gray-5: var(--line);
   --sl-color-gray-6: var(--card);
   --sl-color-black: #ffffff;
-  --sl-color-accent-low: rgba(10, 123, 141, .10);
+  --sl-color-accent-low: #dff1f4;
   --sl-color-accent: #0b7d8f;
-  --sl-color-accent-high: #085f6d;
+  --sl-color-accent-high: #075563;
+  --sl-color-text-invert: #ffffff;
 }
 
 /* Global Starlight shell polish */
@@ -157,8 +159,58 @@ header.header {
   font-weight: 600;
   color: var(--fg);
 }
+starlight-theme-select select,
+starlight-lang-select select {
+  appearance: none;
+  -webkit-appearance: none;
+}
 starlight-lang-select label { --sl-select-width: 8.25em; }
 starlight-lang-select select { white-space: nowrap; }
+
+.sidebar-content a {
+  border-radius: 7px;
+  transition: background-color .12s ease, color .12s ease;
+}
+.sidebar-content a:hover:not([aria-current='page']),
+.sidebar-content a:focus-visible:not([aria-current='page']) {
+  background-color: var(--card-2);
+  color: var(--fg);
+}
+.sidebar-content a[aria-current='page'],
+.sidebar-content a[aria-current='page']:hover,
+.sidebar-content a[aria-current='page']:focus {
+  background-color: var(--brand-soft);
+  color: var(--sl-color-accent-high);
+  box-shadow: inset 0 0 0 1px var(--brand-border);
+  font-weight: 600;
+}
+
+starlight-menu-button button {
+  background-color: var(--card);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+starlight-menu-button[aria-expanded='true'] button {
+  background-color: var(--pill-hover);
+  color: var(--fg);
+  border-color: var(--muted);
+}
+
+.pagination-links a {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: none;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+.pagination-links a:hover {
+  border-color: var(--brand-border);
+  background: var(--card-2);
+}
+.pagination-links .link-title {
+  text-wrap: balance;
+}
 
 .sl-markdown-content :is(h1, h2, h3), h1, main h1#_top {
   letter-spacing: -.02em;
@@ -172,6 +224,16 @@ starlight-lang-select select { white-space: nowrap; }
   font-family: var(--serif);
   font-weight: 400;
   letter-spacing: -.01em;
+}
+.sl-markdown-content :not(pre) > code:not(:where(.not-content *)) {
+  border-radius: 5px;
+  padding: .12em .38em;
+}
+.sl-markdown-content :is(h1, h2, h3, h4, h5, h6) code:not(:where(.not-content *)) {
+  font-size: .74em;
+  vertical-align: .08em;
+  border-radius: 6px;
+  padding: .06em .32em;
 }
 .alma-page code {
   padding: .08em .38em;
@@ -190,13 +252,20 @@ starlight-lang-select select { white-space: nowrap; }
   background: var(--card-2);
   color: var(--fg);
   font-weight: 600;
+  border-bottom: 1px solid var(--line);
 }
 .sl-markdown-content :where(table) {
-  width: 100%;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 10px;
-  overflow: hidden;
+  border-spacing: 0;
+}
+.sl-markdown-content :where(table) tr:last-child td {
+  border-bottom: 0;
 }
 .sl-markdown-content a {
   text-decoration-color: var(--faint);
@@ -741,6 +810,15 @@ html:has(.alma-page) .sl-markdown-content { margin-top: 0; }
   color: #d6dae2;
   color-scheme: dark;
   font: 500 .84rem/1.4 var(--sl-font);
+}
+:root[data-theme='light'] .lab {
+  border-color: rgba(15, 23, 34, .16);
+  box-shadow: 0 12px 32px -18px rgba(15, 23, 34, .28), 0 1px 3px rgba(15, 23, 34, .08);
+}
+.lab :is(button, select, input):focus-visible,
+.replayer .file-btn:has(input:focus-visible) {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 .lab [hidden] { display: none; }
 .lab-head, .telemetry, .controls {
