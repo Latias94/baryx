@@ -286,7 +286,11 @@ macro_rules! controller_accessors {
 
         /// Apply authoritative position, orientation, and world-space velocity.
         /// Within position and angular tolerances, retains cached support, carry, and active contacts.
-        /// Larger corrections teleport and detach support; call `refresh_contacts` to re-ground immediately.
+        /// Larger corrections follow [`baryx_core::ReconcilePolicy::on_exceed_threshold`]:
+        /// [`baryx_core::OverThresholdAction::Teleport`] teleports and detaches support (call
+        /// `refresh_contacts` to re-ground immediately), while
+        /// [`baryx_core::OverThresholdAction::RejectWithoutMutation`] returns
+        /// [`baryx_core::ReconcileOutcome::ExceededThreshold`] without mutating the character.
         pub fn reconcile_state_with_rotation(
             &mut self,
             position: $point,
@@ -294,7 +298,7 @@ macro_rules! controller_accessors {
             velocity: $vec,
             policy: baryx_core::ReconcilePolicy,
         ) -> Result<baryx_core::ReconcileOutcome> {
-            use baryx_core::ReconcileOutcome;
+            use baryx_core::{OverThresholdAction, ReconcileOutcome};
             policy.validate()?;
             let rotation = validate_rotation(rotation)?;
             finite(Position::finite(position) && velocity.is_finite())?;
@@ -306,6 +310,9 @@ macro_rules! controller_accessors {
                 Position::distance_squared(position, current_position),
                 angular_error,
             ) {
+                if policy.on_exceed_threshold == OverThresholdAction::RejectWithoutMutation {
+                    return Ok(ReconcileOutcome::ExceededThreshold);
+                }
                 self.state.position = position;
                 self.rotation = rotation;
                 self.reset_support();
@@ -624,15 +631,36 @@ macro_rules! controller_accessors {
             )
         }
 
-        /// Writes a standalone rollback payload, reusing the caller's buffer.
+        /// Writes a standalone portable binary rollback payload, reusing the caller's buffer.
+        ///
+        /// For local ring-buffer rollback without serialization overhead, prefer
+        /// `capture_snapshot` / `restore_snapshot`.
         pub fn capture_state(&self, out: &mut Vec<u8>) {
             out.clear();
             self.write_state(out);
         }
 
-        /// Restores a payload atomically. The structural settings and referenced shape profile must match.
+        /// Encodes the controller's portable binary checkpoint into `out`, reusing its capacity.
+        ///
+        /// Equivalent to [`Self::capture_state`], matching the binary wire naming on `World`.
+        pub fn encode_binary_state(&self, out: &mut Vec<u8>) {
+            self.capture_state(out);
+        }
+
+        /// Restores a portable binary payload atomically. The structural settings and referenced
+        /// shape profile must match.
+        ///
+        /// For local ring-buffer rollback without deserialization overhead, prefer
+        /// `capture_snapshot` / `restore_snapshot`.
         pub fn restore_state(&mut self, bytes: &[u8]) -> Result {
             self.read_state(bytes)
+        }
+
+        /// Decodes and atomically restores a portable binary checkpoint from `bytes`.
+        ///
+        /// Equivalent to [`Self::restore_state`], matching the binary wire naming on `World`.
+        pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Result {
+            self.restore_state(bytes)
         }
 
         /// Appends the controller state to a canonical deterministic digest.

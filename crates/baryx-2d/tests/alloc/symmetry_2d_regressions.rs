@@ -620,15 +620,22 @@ fn hybrid() {
     assert!(world.set_origin(DVec2::X * f64::from(f32::MAX)).is_err());
     assert_eq!(world.origin(), origin);
     let mut ids = Vec::new();
-    world.query_aabb(
-        (position - DVec2::ONE, position + DVec2::ONE),
-        QueryFilter2d::ALL,
-        &mut ids,
-    );
+    world
+        .query_aabb_f64(
+            position - DVec2::ONE,
+            position + DVec2::ONE,
+            QueryFilter2d::ALL,
+            &mut ids,
+        )
+        .unwrap();
     assert_eq!(ids, [shape]);
-    world.overlap_point(position, QueryFilter2d::ALL, &mut ids);
+    world
+        .overlap_point(position, QueryFilter2d::ALL, &mut ids)
+        .unwrap();
     assert_eq!(ids, [shape]);
-    world.overlap_point(Vec2::X, QueryFilter2d::ALL, &mut ids);
+    world
+        .overlap_point_local(Vec2::X, QueryFilter2d::ALL, &mut ids)
+        .unwrap();
     assert_eq!(ids, [shape]);
     assert_eq!(
         world

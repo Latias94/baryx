@@ -36,6 +36,62 @@ pub struct WheelCorrection3d {
     pub compression: f32,
 }
 
+/// Per-wheel deadband tolerances for [`Controller::reconcile_state_with_sleep`].
+///
+/// When the chassis reconciliation returns [`baryx_3d::ReconcileOutcome::Skipped`] and every wheel
+/// delta stays within these bounds, the wheel state is left untouched and reconciliation returns
+/// `Skipped`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelReconcileTolerance {
+    /// Maximum ignored wrapped spin angle delta in radians (`>= 0`; `0` requires exact match).
+    pub spin_angle: f32,
+    /// Maximum ignored angular velocity delta in rad/s (`>= 0`; `0` requires exact match).
+    pub angular_velocity: f32,
+    /// Maximum ignored suspension compression delta in metres (`>= 0`; `0` requires exact match).
+    pub compression: f32,
+}
+
+impl WheelReconcileTolerance {
+    /// Zero deadband: requires exact bit-for-bit wheel equality to skip reconciliation.
+    pub const ZERO: Self = Self {
+        spin_angle: 0.0,
+        angular_velocity: 0.0,
+        compression: 0.0,
+    };
+
+    /// Conservative soft-reconciliation deadband (`0.01 rad`, `0.05 rad/s`, `0.002 m`).
+    pub const DEFAULT_SOFT: Self = Self {
+        spin_angle: 0.01,
+        angular_velocity: 0.05,
+        compression: 0.002,
+    };
+
+    /// Validates that all tolerance bounds are finite and non-negative.
+    pub fn validate(self) -> Result {
+        finite(
+            self.spin_angle.is_finite()
+                && self.angular_velocity.is_finite()
+                && self.compression.is_finite(),
+        )?;
+        require(self.spin_angle >= 0.0 && self.angular_velocity >= 0.0 && self.compression >= 0.0)
+    }
+}
+
+impl Default for WheelReconcileTolerance {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+fn wrapped_angle_distance(a: f32, b: f32) -> f32 {
+    use core::f32::consts::{PI, TAU};
+    let mut d = abs_f32((a - b) % TAU);
+    if d > PI {
+        d = TAU - d;
+    }
+    d
+}
+
 /// Host callbacks supplied locally when joining a world. They are never serialized.
 #[derive(Default)]
 pub struct VehicleCallbacks3d<P: WorldPos3 = Vec3> {
@@ -340,6 +396,9 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
     /// Correct the chassis and wheel samples together before preparing a tick.
     /// Retain drivetrain and control history. The next probe uses the corrected
     /// chassis velocity for damping and never differentiates a network jump.
+    ///
+    /// Delegates to [`Self::reconcile_state_with_sleep`] with `authoritative_sleeping = None`
+    /// and [`WheelReconcileTolerance::ZERO`].
     pub fn reconcile_state(
         &mut self,
         world: &mut World3dCore<P>,
@@ -349,8 +408,44 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
         wheels: &[WheelCorrection3d],
         policy: baryx_3d::ReconcilePolicy,
     ) -> Result<baryx_3d::ReconcileOutcome> {
+        self.reconcile_state_with_sleep(
+            world,
+            pose,
+            lin_vel,
+            ang_vel,
+            wheels,
+            policy,
+            None,
+            WheelReconcileTolerance::ZERO,
+        )
+    }
+
+    /// Correct the chassis, optional authoritative sleep decision, and wheel samples atomically
+    /// before preparing a tick.
+    ///
+    /// - When [`baryx_3d::ReconcilePolicy::on_exceed_threshold`] is
+    ///   [`baryx_3d::OverThresholdAction::RejectWithoutMutation`] and the chassis delta exceeds
+    ///   soft tolerances, returns [`baryx_3d::ReconcileOutcome::ExceededThreshold`] without
+    ///   mutating either `world` or the vehicle constraint frame.
+    /// - When the chassis outcome is [`baryx_3d::ReconcileOutcome::Skipped`] and every wheel's
+    ///   wrapped spin angle, angular velocity, and compression are within `wheel_tolerance`,
+    ///   returns `Skipped` without mutating the vehicle constraint frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_state_with_sleep(
+        &mut self,
+        world: &mut World3dCore<P>,
+        pose: BodyPose3d<P>,
+        lin_vel: Vec3,
+        ang_vel: Vec3,
+        wheels: &[WheelCorrection3d],
+        policy: baryx_3d::ReconcilePolicy,
+        authoritative_sleeping: Option<bool>,
+        wheel_tolerance: WheelReconcileTolerance,
+    ) -> Result<baryx_3d::ReconcileOutcome> {
         use baryx_3d::ReconcileOutcome;
         let _fp = DeterministicFpGuard::enter();
+        policy.validate()?;
+        wheel_tolerance.validate()?;
         require(wheels.len() == self.core.desc.wheels.len())?;
         let mut frame = self.core.frame(world)?.clone();
         require(frame.prepared_tick != Some(world.step_index()))?;
@@ -379,12 +474,20 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
         let old = world
             .body_transform(self.core.chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
+        finite(
+            pose.q.x.is_finite()
+                && pose.q.y.is_finite()
+                && pose.q.z.is_finite()
+                && pose.q.w.is_finite(),
+        )?;
+        require(pose.q.dot(pose.q) > 0.0)?;
         let q = if pose.q == old.q {
             old.q
         } else {
             pose.q.normalize().canonical_hemisphere()
         };
-        let mut changed = false;
+        let mut wheels_exceeded_tolerance = false;
+        let mut wheels_changed_exact = false;
         for ((state, &desc), sample) in frame
             .wheels
             .iter_mut()
@@ -400,9 +503,29 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
                 sample.compression >= 0. && sample.compression <= crate::state::MAX_COMPRESSION,
             )?;
             let before = *state;
-            state.angular_velocity = flush_subnormal_f32(sample.angular_velocity);
-            state.spin_angle = flush_subnormal_f32(sample.spin_angle % core::f32::consts::TAU);
-            state.compression = flush_subnormal_f32(sample.compression);
+            let next_omega = flush_subnormal_f32(sample.angular_velocity);
+            let next_spin = flush_subnormal_f32(sample.spin_angle % core::f32::consts::TAU);
+            let next_comp = flush_subnormal_f32(sample.compression);
+            let spin_exceeds = if wheel_tolerance.spin_angle == 0.0 {
+                next_spin != before.spin_angle
+            } else {
+                wrapped_angle_distance(next_spin, before.spin_angle) > wheel_tolerance.spin_angle
+            };
+            let omega_exceeds = if wheel_tolerance.angular_velocity == 0.0 {
+                next_omega != before.angular_velocity
+            } else {
+                abs_f32(next_omega - before.angular_velocity) > wheel_tolerance.angular_velocity
+            };
+            let comp_exceeds = if wheel_tolerance.compression == 0.0 {
+                next_comp != before.compression
+            } else {
+                abs_f32(next_comp - before.compression) > wheel_tolerance.compression
+            };
+            wheels_exceeded_tolerance |= spin_exceeds || omega_exceeds || comp_exceeds;
+
+            state.angular_velocity = next_omega;
+            state.spin_angle = next_spin;
+            state.compression = next_comp;
             let s = desc.suspension;
             if state.compression != before.compression {
                 state.suspension_length = clamp_f32(
@@ -413,48 +536,84 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
             }
             state.world_wheel_transform =
                 patch::mesh_pose(BodyPose3d::new(pose.p, q), desc, state)?;
-            changed |= *state != before;
+            wheels_changed_exact |= *state != before;
         }
-        let result =
-            world.reconcile_body_state(self.core.chassis, pose, lin_vel, ang_vel, policy)?;
-        if result == ReconcileOutcome::Teleported {
-            if let Controls::Motorcycle(_, lean) = &mut frame.controls {
-                lean.resultant = Vec3::ZERO;
+        let chassis = self.core.chassis;
+        let constraint_id = self.core.constraint_id;
+        let wheel_descs = &self.core.desc.wheels;
+        let mut chassis_policy = policy;
+        if authoritative_sleeping == Some(false) {
+            chassis_policy.preserve_sleep = false;
+        }
+        let apply_commit = |world: &mut World3dCore<P>,
+                            mut frame: Frame<P>,
+                            force_sleep: bool|
+         -> Result<ReconcileOutcome> {
+            let result =
+                world.reconcile_body_state(chassis, pose, lin_vel, ang_vel, chassis_policy)?;
+            if result == ReconcileOutcome::ExceededThreshold {
+                return Ok(ReconcileOutcome::ExceededThreshold);
             }
-            frame.links.fill(None);
-            frame.corners.fill(Default::default());
-            frame.history.fill(Default::default());
-            for (wheel, desc) in frame
-                .wheels
-                .iter_mut()
-                .zip(&self.core.desc.wheels)
-                .take(wheels.len())
+            let already_sleeping = world.is_body_awake(chassis) == Some(false);
+            if result == ReconcileOutcome::Skipped
+                && !wheels_exceeded_tolerance
+                && (!force_sleep || already_sleeping)
             {
-                wheel.suspension_length = desc.suspension.rest_length;
-                wheel.compression = 0.;
-                wheel.world_wheel_transform =
-                    patch::mesh_pose(BodyPose3d::new(pose.p, q), *desc, wheel)?;
-                *wheel = WheelState3d {
-                    angular_velocity: wheel.angular_velocity,
-                    spin_angle: wheel.spin_angle,
-                    compression: 0.,
-                    suspension_length: wheel.suspension_length,
-                    steer_angle: wheel.steer_angle,
-                    world_wheel_transform: wheel.world_wheel_transform,
-                    ..Default::default()
-                };
+                return Ok(ReconcileOutcome::Skipped);
             }
-        }
-        let block = VehicleConstraint::<P>::edit_state(world, self.core.constraint_id, false)?;
-        if result == ReconcileOutcome::Teleported {
-            block.pairs.clear();
-        }
-        (*block.frame).clone_from(&frame);
-        Ok(if changed && result == ReconcileOutcome::Skipped {
-            ReconcileOutcome::SoftReconciled
+            if result == ReconcileOutcome::Teleported {
+                if let Controls::Motorcycle(_, lean) = &mut frame.controls {
+                    lean.resultant = Vec3::ZERO;
+                }
+                frame.links.fill(None);
+                frame.corners.fill(Default::default());
+                frame.history.fill(Default::default());
+                for (wheel, desc) in frame.wheels.iter_mut().zip(wheel_descs).take(wheels.len()) {
+                    wheel.suspension_length = desc.suspension.rest_length;
+                    wheel.compression = 0.;
+                    wheel.world_wheel_transform =
+                        patch::mesh_pose(BodyPose3d::new(pose.p, q), *desc, wheel)?;
+                    *wheel = WheelState3d {
+                        angular_velocity: wheel.angular_velocity,
+                        spin_angle: wheel.spin_angle,
+                        compression: 0.,
+                        suspension_length: wheel.suspension_length,
+                        steer_angle: wheel.steer_angle,
+                        world_wheel_transform: wheel.world_wheel_transform,
+                        ..Default::default()
+                    };
+                }
+            }
+            let block = VehicleConstraint::<P>::edit_state(world, constraint_id, false)?;
+            if result == ReconcileOutcome::Teleported {
+                block.pairs.clear();
+            }
+            (*block.frame).clone_from(&frame);
+            let mut slept_changed = false;
+            if force_sleep {
+                slept_changed = world.is_body_awake(chassis) == Some(true);
+                world.set_body_sleeping(chassis, true)?;
+            }
+            Ok(
+                if (slept_changed || wheels_exceeded_tolerance || wheels_changed_exact)
+                    && result == ReconcileOutcome::Skipped
+                {
+                    ReconcileOutcome::SoftReconciled
+                } else {
+                    result
+                },
+            )
+        };
+        if authoritative_sleeping == Some(true) {
+            // Update both chassis and vehicle wheel frame before `set_body_sleeping(true)` so
+            // `VehicleConstraint::prevents_sleep()` observes the authoritative wheel speeds, and
+            // roll back both atomically if sleep is still prevented (e.g. spinning wheels).
+            world.try_core_transaction(&mut self.core.checkpoint, |world| {
+                apply_commit(world, frame, true)
+            })
         } else {
-            result
-        })
+            apply_commit(world, frame, false)
+        }
     }
 
     /// Evaluates the wheel mesh pose at the world's latest chassis pose, using

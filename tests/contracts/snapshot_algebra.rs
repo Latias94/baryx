@@ -892,7 +892,8 @@ fn axiom4_dirty_slot_cross_history_restore_and_error_atomicity() {
             Aabb2::new(Vec2::splat(-1.0), Vec2::splat(1.0)),
             QueryFilter2d::ALL,
             &mut found,
-        );
+        )
+        .unwrap();
         assert_eq!(found.len(), 1);
         w2.restore_snapshot(&snap_disabled).unwrap();
         assert!(w2.cast_ray(ray2, QueryFilter2d::ALL).is_none());

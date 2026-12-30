@@ -902,11 +902,16 @@ fn sleeping_prepare_records_tick_without_wake_and_survives_failed_import() {
     w.set_body_sleeping(body, true).unwrap();
     let mut bytes = Vec::new();
     World3d::new().encode_binary_state(&mut bytes).unwrap();
-    let result: Result<(), PhysicsError> = w.try_sync_transaction(|world| {
+    let result = w.try_sync_transaction(|world| {
         world.decode_binary_state(&bytes)?;
-        Err(PhysicsError::InvalidParameter)
+        Err::<(), _>(PhysicsError::InvalidParameter)
     });
-    assert_eq!(result, Err(PhysicsError::InvalidParameter));
+    assert_eq!(
+        result,
+        Err(baryx_3d::TransactionError::Operation(
+            PhysicsError::InvalidParameter
+        ))
+    );
     assert_eq!(w.constraint_handle(id.raw()), Some(id));
     c.prepare_step(&mut w, DT, Default::default()).unwrap();
     assert_eq!(w.is_body_awake(body), Some(false));

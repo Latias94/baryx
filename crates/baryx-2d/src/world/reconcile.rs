@@ -1,5 +1,6 @@
 //! Authoritative corrections and read-only checkpoint queries.
 use super::*;
+use crate::OverThresholdAction;
 use baryx_foundation::math::atan2;
 
 // Empty directory handles let expired slots detach without allocating a new Arc.
@@ -31,21 +32,34 @@ impl<Pos: WorldPos2> World2dCoreSnapshot<Pos> {
     pub fn is_body_awake(&self, id: BodyId) -> Option<bool> {
         Some(self.body(id)?.awake)
     }
-}
-impl World2dSnapshot {
-    /// Captured pose of this exact generation.
-    pub fn body_transform(&self, id: BodyId) -> Option<Transform2> {
-        Some(self.body(id)?.transform)
+    /// Captured pose of this exact generation in the world's authoritative precision.
+    pub fn body_transform(&self, id: BodyId) -> Option<Pos::Transform> {
+        Pos::snapshot_pose(self, id)
     }
     /// Compare this generation with the current world without restoring it.
-    pub fn body_change_flags(&self, current: &World2d, id: BodyId) -> BodyChangeFlags {
+    pub fn body_change_flags(&self, current: &World2dCore<Pos>, id: BodyId) -> BodyChangeFlags {
         BodyChangeFlags::between(
-            self.body(id)
-                .map(|b| (b.transform, (b.lin_vel, b.ang_vel), b.awake)),
+            self.body_transform(id)
+                .and_then(|p| Some((p, self.body_velocity(id)?, self.is_body_awake(id)?))),
             current
                 .body_transform(id)
                 .and_then(|p| Some((p, current.body_velocity(id)?, current.is_body_awake(id)?))),
         )
+    }
+}
+impl World2dSnapshot {
+    pub(super) fn f32_body_transform(&self, id: BodyId) -> Option<Transform2> {
+        Some(self.body(id)?.transform)
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64Snapshot {
+    pub(super) fn f64_body_transform(&self, id: BodyId) -> Option<WorldTransform2F64> {
+        let q = self.body(id)?.transform.q;
+        Some(WorldTransform2F64 {
+            p: self.bodies.position(id.index as usize),
+            q,
+        })
     }
 }
 impl<Pos: WorldPos2> storage::World2d<Pos> {
@@ -104,6 +118,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             delta.x * delta.x + delta.y * delta.y,
             abs_f32(atan2(rot.sin, rot.cos)),
         ) {
+            if policy.on_exceed_threshold == OverThresholdAction::RejectWithoutMutation {
+                return Ok(ReconcileOutcome::ExceededThreshold);
+            }
             self.local_sync_body_transform(id, pose, absolute, true)?;
             for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
                 if !c.retired && (c.body_a == id || c.body_b == id) {
@@ -324,14 +341,60 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         false
     }
-}
-impl World2d {
+    fn reconcile_exceeds_threshold_local(
+        &self,
+        id: BodyId,
+        pose: Transform2,
+        absolute: Option<DVec2>,
+        delta: DVec2,
+        velocity: (Vec2, f32),
+        policy: ReconcilePolicy,
+    ) -> Result<bool, PhysicsError> {
+        policy.validate()?;
+        let i = id.index as usize;
+        let slot = self.body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
+        let b = &self.bodies[i];
+        if slot.body_type() == BodyType::Static || b.disabled || b.quarantined {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let (v, w) = velocity;
+        if !pose.p.is_finite() || !pose.q.is_finite() || !v.is_finite() || !w.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let q = if pose.q == b.transform.q {
+            pose.q
+        } else {
+            bodies::validate_rot2(pose.q)?
+        };
+        self.validate_pose_bounds(
+            i,
+            pose.p,
+            q,
+            absolute.map(|p| (p.into(), self.local_origin())),
+            false,
+        )?;
+        let center = pose.p + q.rotate(b.local_center);
+        if !center.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let rot = b.transform.q.inv_mul(q);
+        Ok(!policy.allows_soft(
+            delta.x * delta.x + delta.y * delta.y,
+            abs_f32(atan2(rot.sin, rot.cos)),
+        ))
+    }
+
     /// Apply a correction and an optional authoritative sleep decision atomically.
     /// A sleeping body has zero velocity. None keeps the policy's normal wake rules.
+    ///
+    /// When [`ReconcilePolicy::on_exceed_threshold`] is [`OverThresholdAction::RejectWithoutMutation`]
+    /// and the authoritative delta exceeds soft tolerances, returns
+    /// [`ReconcileOutcome::ExceededThreshold`] without mutating the body or capturing a rollback
+    /// snapshot.
     pub fn reconcile_body_state_with_sleep(
         &mut self,
         id: BodyId,
-        pose: Transform2,
+        pose: Pos::Transform,
         lin_vel: Vec2,
         ang_vel: f32,
         mut policy: ReconcilePolicy,
@@ -344,8 +407,16 @@ impl World2d {
             policy.preserve_sleep = false;
             return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
         }
+        if policy.on_exceed_threshold == OverThresholdAction::RejectWithoutMutation
+            && Pos::reconcile_exceeds_threshold(self, id, pose, lin_vel, ang_vel, policy)?
+        {
+            return Ok(ReconcileOutcome::ExceededThreshold);
+        }
         self.try_core_transaction(&mut Default::default(), |world| {
             let outcome = world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)?;
+            if outcome == ReconcileOutcome::ExceededThreshold {
+                return Ok(outcome);
+            }
             let changed = world.is_body_awake(id) == Some(true);
             world.set_body_sleeping(id, true)?;
             Ok(if changed && outcome == ReconcileOutcome::Skipped {
@@ -355,9 +426,22 @@ impl World2d {
             })
         })
     }
+
     /// Apply an authoritative pose and velocities to a live movable body. Small
     /// corrections retain contact impulses. Call [Self::sync_queries] after edits.
     pub fn reconcile_body_state(
+        &mut self,
+        id: BodyId,
+        pose: Pos::Transform,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        Pos::reconcile(self, id, pose, lin_vel, ang_vel, policy)
+    }
+}
+impl World2d {
+    pub(super) fn reconcile_body_state_f32(
         &mut self,
         id: BodyId,
         pose: Transform2,
@@ -369,63 +453,23 @@ impl World2d {
         let delta = DVec2::from(pose.p) - DVec2::from(old.p);
         self.reconcile_local(id, pose, None, delta, (lin_vel, ang_vel), policy)
     }
+    pub(super) fn reconcile_exceeds_threshold_f32(
+        &self,
+        id: BodyId,
+        pose: Transform2,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<bool, PhysicsError> {
+        let old = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        let delta = DVec2::from(pose.p) - DVec2::from(old.p);
+        self.reconcile_exceeds_threshold_local(id, pose, None, delta, (lin_vel, ang_vel), policy)
+    }
 }
 
 #[cfg(feature = "f64-world")]
-impl World2dF64Snapshot {
-    /// Absolute position and orientation, independent of the floating origin.
-    pub fn body_transform(&self, id: BodyId) -> Option<(DVec2, Rot2)> {
-        let q = self.body(id)?.transform.q;
-        Some((self.bodies.position(id.index as usize), q))
-    }
-    /// Compare absolute poses, velocities and sleep state for this generation.
-    pub fn body_change_flags(&self, current: &World2dF64, id: BodyId) -> BodyChangeFlags {
-        BodyChangeFlags::between(
-            self.body_transform(id)
-                .and_then(|p| Some((p, self.body_velocity(id)?, self.is_body_awake(id)?))),
-            current.body_transform_f64(id).and_then(|p| {
-                Some((
-                    (p.p, p.q),
-                    current.body_velocity(id)?,
-                    current.is_body_awake(id)?,
-                ))
-            }),
-        )
-    }
-}
-#[cfg(feature = "f64-world")]
 impl World2dF64 {
-    /// Apply a correction and an optional authoritative sleep decision atomically.
-    /// A sleeping body has zero velocity. None keeps the policy's normal wake rules.
-    pub fn reconcile_body_state_with_sleep(
-        &mut self,
-        id: BodyId,
-        pose: WorldTransform2F64,
-        lin_vel: Vec2,
-        ang_vel: f32,
-        mut policy: ReconcilePolicy,
-        authoritative_sleeping: Option<bool>,
-    ) -> Result<ReconcileOutcome, PhysicsError> {
-        let Some(sleep) = authoritative_sleeping else {
-            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
-        };
-        if !sleep {
-            policy.preserve_sleep = false;
-            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
-        }
-        self.try_core_transaction(&mut Default::default(), |world| {
-            let outcome = world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)?;
-            let changed = world.is_body_awake(id) == Some(true);
-            world.set_body_sleeping(id, true)?;
-            Ok(if changed && outcome == ReconcileOutcome::Skipped {
-                ReconcileOutcome::SoftReconciled
-            } else {
-                outcome
-            })
-        })
-    }
-    /// Reconcile in absolute world coordinates before converting to the local frame.
-    pub fn reconcile_body_state(
+    pub(super) fn reconcile_body_state_f64(
         &mut self,
         id: BodyId,
         pose: WorldTransform2F64,
@@ -440,6 +484,30 @@ impl World2dF64 {
             q: pose.q,
         };
         self.reconcile_local(
+            id,
+            local,
+            Some(precision::canonical_position(pose.p)),
+            precision::WidePosition2d::from(pose.p)
+                .relative(self.bodies.history(id.index as usize).current),
+            (lin_vel, ang_vel),
+            policy,
+        )
+    }
+    pub(super) fn reconcile_exceeds_threshold_f64(
+        &self,
+        id: BodyId,
+        pose: WorldTransform2F64,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<bool, PhysicsError> {
+        self.body_transform_f64(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let local = Transform2 {
+            p: pose.p.sub_to_f32(self.origin),
+            q: pose.q,
+        };
+        self.reconcile_exceeds_threshold_local(
             id,
             local,
             Some(precision::canonical_position(pose.p)),

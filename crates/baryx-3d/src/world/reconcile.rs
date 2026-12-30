@@ -11,6 +11,11 @@ impl<P: WorldPos3> Snapshot<P> {
 impl<P: WorldPos3> World3dCore<P> {
     /// Apply a correction and an optional authoritative sleep decision atomically.
     /// A sleeping body has zero velocity. None keeps the policy's normal wake rules.
+    ///
+    /// When [`ReconcilePolicy::on_exceed_threshold`] is [`OverThresholdAction::RejectWithoutMutation`]
+    /// and the authoritative delta exceeds soft tolerances, returns
+    /// [`ReconcileOutcome::ExceededThreshold`] without mutating the body or capturing a rollback
+    /// snapshot.
     pub fn reconcile_body_state_with_sleep(
         &mut self,
         id: BodyId,
@@ -27,8 +32,16 @@ impl<P: WorldPos3> World3dCore<P> {
             policy.preserve_sleep = false;
             return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
         }
+        if policy.on_exceed_threshold == OverThresholdAction::RejectWithoutMutation
+            && self.reconcile_exceeds_threshold(id, pose, lin_vel, ang_vel, policy)?
+        {
+            return Ok(ReconcileOutcome::ExceededThreshold);
+        }
         self.shape_transaction(|world| {
             let outcome = world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)?;
+            if outcome == ReconcileOutcome::ExceededThreshold {
+                return Ok(outcome);
+            }
             let changed = world.is_body_awake(id) == Some(true);
             world.set_body_sleeping(id, true)?;
             Ok(if changed && outcome == ReconcileOutcome::Skipped {
@@ -37,6 +50,35 @@ impl<P: WorldPos3> World3dCore<P> {
                 outcome
             })
         })
+    }
+
+    fn reconcile_exceeds_threshold(
+        &self,
+        id: BodyId,
+        pose: BodyPose3d<P>,
+        lin_vel: Vec3,
+        ang_vel: Vec3,
+        policy: ReconcilePolicy,
+    ) -> Res<bool> {
+        policy.validate()?;
+        finite(valid_pos(pose.p) && lin_vel.is_finite() && ang_vel.is_finite())?;
+        let slot = self.s.editable(id)?;
+        check(slot.body_type() != BodyType::Static && slot.set_index != SET_DISABLED)?;
+        let old = *self.s.sim(slot);
+        let q = if pose.q == old.rotation {
+            old.rotation
+        } else {
+            rotation(pose.q)?
+        };
+        self.validate_pose(&old, pose.p, q)?;
+        let d = host::subtract(pose.p.to_dvec3(), old.position.to_dvec3());
+        let r = old.rotation.inv_mul(q);
+        let angle = if q == old.rotation {
+            0.
+        } else {
+            2. * atan2(Vec3::new(r.x, r.y, r.z).length(), abs_f32(r.w))
+        };
+        Ok(!policy.allows_soft(d.length_squared(), angle))
     }
 
     fn new_sleep_overlap(&mut self, old: BodySim3d<P>, position: P, rotation: Quat) -> Res<bool> {
@@ -230,6 +272,9 @@ impl<P: WorldPos3> World3dCore<P> {
             2. * atan2(Vec3::new(r.x, r.y, r.z).length(), abs_f32(r.w))
         };
         if !policy.allows_soft(d.length_squared(), angle) {
+            if policy.on_exceed_threshold == OverThresholdAction::RejectWithoutMutation {
+                return Ok(ReconcileOutcome::ExceededThreshold);
+            }
             self.preflight_wake(id)?;
             self.plan_dependents(id)?;
             self.set_body_transform(id, pose.p, pose.q)?;

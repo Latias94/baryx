@@ -800,7 +800,7 @@ pub(crate) use coordinates::{Position, Read, Vector, Write};
 mod tuning;
 pub(crate) use tuning::{DynamicTuning, StaticConfig, Tuning};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GroundSupport<V, P> {
     pub(crate) contact: CharacterContact<V, P>,
     pub(crate) raw_surface_normal: V,
@@ -832,7 +832,7 @@ impl<V: Vector, P: Position<V>> GroundSupport<V, P> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Runtime<V, P> {
     pub(crate) peer_id: Option<u64>,
     pub(crate) position: P,

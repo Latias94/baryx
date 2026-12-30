@@ -100,12 +100,8 @@ pub(super) fn encode<P: WorldPos3>(world: &World3dCore<P>) -> Res<Vec<u8>> {
     for e in &events.quarantined {
         w.u64(e.body_id.raw())?;
     }
-    w.u64(world.log.entries().len() as u64)?;
-    for entry in world.log.entries() {
-        w.u64(entry.step_index)?;
-        w.u8(entry.stage as u8)?;
-        w.bytes(&entry.digest)?;
-    }
+    // Transient DeterminismLog diagnostic output is excluded from binary checkpoints
+    // (symmetric across 2D and 3D) and cleared unconditionally on decode.
     write_moves(&mut w, &world.moves)?;
     Ok(out)
 }
@@ -166,27 +162,7 @@ pub(super) fn decode<P: WorldPos3>(
             reason: PhysicsError::NonFinite,
         });
     }
-    use DeterminismStage::*;
-    let stages = [
-        BroadPhasePairs,
-        NarrowPhaseManifolds,
-        IslandsAndColoring,
-        PostWarmStart,
-        PostIntegration,
-        PostSleepAndEvents,
-    ];
-    for &stage in stages.iter().take(records(&mut r, 6, 41)?) {
-        if r.u64()? != world.s.tick || r.u8()? != stage as u8 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        world.log.record(
-            world.s.tick,
-            stage,
-            r.bytes(32)?
-                .try_into()
-                .map_err(|_| PhysicsError::BinaryMalformed)?,
-        );
-    }
+    world.log.clear();
     world.moves = read_moves(&mut r, limits)?;
     check(r.remaining() == 0)
 }

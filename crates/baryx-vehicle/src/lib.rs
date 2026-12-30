@@ -146,7 +146,7 @@ pub use callbacks::{
 };
 pub use controller::{
     Controller as VehicleController, ControllerState as VehicleControllerState, VehicleCallbacks3d,
-    VehicleController3d, VehicleState3d, WheelCorrection3d,
+    VehicleController3d, VehicleState3d, WheelCorrection3d, WheelReconcileTolerance,
 };
 /// Wheeled vehicle controller with double-precision world positions.
 #[cfg(feature = "f64-world")]

@@ -147,7 +147,13 @@ fn hybrid() {
         w.reconcile_body_state(id, pose, Vec2::ZERO, 0., Default::default()),
         Ok(ReconcileOutcome::SoftReconciled)
     );
-    assert_eq!(snap.body_transform(id), Some((start, Rot2::IDENTITY)));
+    assert_eq!(
+        snap.body_transform(id),
+        Some(WorldTransform2F64 {
+            p: start,
+            q: Rot2::IDENTITY,
+        })
+    );
     assert_eq!(snap.body_change_flags(&w, id), BodyChangeFlags::POSE);
     w.set_origin(start).unwrap();
     w.shift_origin(DVec2::ONE).unwrap();

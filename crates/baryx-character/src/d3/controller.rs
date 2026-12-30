@@ -8,6 +8,53 @@ use alloc::{vec, vec::Vec};
 use baryx_3d::{BackFaceMode, BodyId, PhysicsError, Quat, Shape3d, ShapeId, Vec3, WorldPos3};
 use baryx_foundation::hash::CanonicalHasher;
 
+#[derive(Clone, Debug, PartialEq)]
+struct CharacterSnapshotInner3d<P> {
+    config_digest: [u8; 32],
+    profile_digest: [u8; 32],
+    state: Runtime<Vec3, P>,
+    rotation: Quat,
+}
+
+/// Typed, reusable rollback snapshot for [`CharacterVirtual3d`].
+///
+/// Pre-allocate one slot per rollback ring entry and pair with
+/// [`CharacterVirtual3d::capture_snapshot`] and [`CharacterVirtual3d::restore_snapshot`] for
+/// zero steady-state heap allocations during local rollback. Use
+/// [`CharacterVirtual3d::encode_binary_state`] / [`CharacterVirtual3d::decode_binary_state`]
+/// for portable network checkpoints.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterSnapshot3d<P: WorldPos3 = Vec3> {
+    inner: Option<CharacterSnapshotInner3d<P>>,
+    active_contacts: Vec<CharacterContact3d<P>>,
+}
+
+impl<P: WorldPos3> Default for CharacterSnapshot3d<P> {
+    fn default() -> Self {
+        Self {
+            inner: None,
+            active_contacts: Vec::new(),
+        }
+    }
+}
+
+impl<P: WorldPos3> CharacterSnapshot3d<P> {
+    /// Returns whether this slot currently holds a captured character snapshot.
+    pub fn is_valid(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Invalidates the captured payload while retaining internal vector capacities.
+    pub fn clear(&mut self) {
+        self.inner = None;
+        self.active_contacts.clear();
+    }
+}
+
+/// Typed rollback snapshot for [`crate::CharacterVirtual3dF64`].
+#[cfg(feature = "f64-world")]
+pub type CharacterSnapshot3dF64 = CharacterSnapshot3d<baryx_3d::DVec3>;
+
 impl<P: WorldPos3> Clone for CharacterVirtual3d<P> {
     fn clone(&self) -> Self {
         Self {
@@ -96,6 +143,52 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         self.state = next;
         Ok(())
     }
+    /// Captures durable controller state into a reusable typed snapshot slot.
+    ///
+    /// After the first capture warms internal capacity up to [`MAX_ACTIVE_CONTACTS`], subsequent
+    /// captures perform **0 allocations**.
+    pub fn capture_snapshot(&self, out: &mut CharacterSnapshot3d<P>) {
+        out.inner = Some(CharacterSnapshotInner3d {
+            config_digest: self.config_digest,
+            profile_digest: self.profiles[self.state.profile.0 as usize].digest,
+            state: self.state,
+            rotation: self.rotation,
+        });
+        out.active_contacts.clear();
+        if out.active_contacts.capacity() < MAX_ACTIVE_CONTACTS {
+            out.active_contacts.reserve_exact(MAX_ACTIVE_CONTACTS);
+        }
+        out.active_contacts
+            .extend_from_slice(self.active_contacts.as_slice());
+    }
+
+    /// Atomically restores durable controller state from a typed snapshot (**0 allocations**).
+    ///
+    /// Rejects empty slots, mismatched structural settings, mismatched `peer_id`, or unregistered
+    /// shape profiles without mutating the controller.
+    pub fn restore_snapshot(&mut self, snapshot: &CharacterSnapshot3d<P>) -> Result {
+        let Some(inner) = &snapshot.inner else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        check(
+            inner.config_digest == self.config_digest
+                && inner.state.peer_id == self.state.peer_id
+                && snapshot.active_contacts.len() <= MAX_ACTIVE_CONTACTS,
+        )?;
+        let profile = self
+            .profiles
+            .get(inner.state.profile.0 as usize)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        check(profile.digest == inner.profile_digest)?;
+        self.state = inner.state;
+        self.rotation = inner.rotation;
+        self.active_contacts.entries.clear();
+        self.active_contacts
+            .entries
+            .extend_from_slice(&snapshot.active_contacts);
+        Ok(())
+    }
+
     pub(super) fn reset_support(&mut self) {
         self.state.reset_support();
         self.active_contacts.clear();

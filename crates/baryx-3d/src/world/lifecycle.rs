@@ -38,6 +38,12 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
+    /// Toggles [`SolverConfig::enable_determinism_log`] in O(1) without re-validating
+    /// solver parameters or refreshing broadphase proxies.
+    #[inline]
+    pub fn set_determinism_log_enabled(&mut self, enabled: bool) {
+        self.s.config.enable_determinism_log = enabled;
+    }
     /// Gravity acceleration.
     pub fn gravity(&self) -> Vec3 {
         self.s.gravity

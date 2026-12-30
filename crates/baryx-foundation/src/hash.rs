@@ -162,7 +162,7 @@ pub enum DeterminismStage {
 /// One recorded stage digest emitted by [`DeterminismLog`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct StageDigest {
-    /// Simulation tick index.
+    /// Post-step simulation tick index (`F + 1` after advancing from tick `F`).
     pub step_index: u64,
     /// Pipeline checkpoint stage.
     pub stage: DeterminismStage,

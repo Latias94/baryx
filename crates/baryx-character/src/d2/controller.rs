@@ -81,6 +81,58 @@ pub struct CharacterVirtual2d<P = Vec2> {
 /// Controller with absolute double-precision world coordinates.
 pub type CharacterVirtual2dF64 = CharacterVirtual2d<DVec2>;
 
+#[derive(Clone, Debug, PartialEq)]
+struct CharacterSnapshotInner2d<P> {
+    config_digest: [u8; 32],
+    surface_digest: [u8; 32],
+    profile_digest: [u8; 32],
+    state: Runtime<Vec2, P>,
+    rotation: Rot2,
+    ignored_surface: Option<Surface>,
+}
+
+/// Typed, reusable rollback snapshot for [`CharacterVirtual2d`].
+///
+/// Pre-allocate one slot per rollback ring entry and pair with
+/// [`CharacterVirtual2d::capture_snapshot`] and [`CharacterVirtual2d::restore_snapshot`] for
+/// zero steady-state heap allocations during local rollback. Use
+/// [`CharacterVirtual2d::encode_binary_state`] / [`CharacterVirtual2d::decode_binary_state`]
+/// for portable network checkpoints.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterSnapshot2d<P = Vec2> {
+    inner: Option<CharacterSnapshotInner2d<P>>,
+    active_contacts: Vec<CharacterContact2d<P>>,
+    passages: Vec<Surface>,
+}
+
+impl<P> Default for CharacterSnapshot2d<P> {
+    fn default() -> Self {
+        Self {
+            inner: None,
+            active_contacts: Vec::new(),
+            passages: Vec::new(),
+        }
+    }
+}
+
+impl<P> CharacterSnapshot2d<P> {
+    /// Returns whether this slot currently holds a captured character snapshot.
+    pub fn is_valid(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Invalidates the captured payload while retaining internal vector capacities.
+    pub fn clear(&mut self) {
+        self.inner = None;
+        self.active_contacts.clear();
+        self.passages.clear();
+    }
+}
+
+#[cfg(feature = "f64-world")]
+/// Typed rollback snapshot for [`CharacterVirtual2dF64`].
+pub type CharacterSnapshot2dF64 = CharacterSnapshot2d<DVec2>;
+
 impl<P: Copy> Clone for CharacterVirtual2d<P> {
     fn clone(&self) -> Self {
         let capacity = self.surfaces.entries.len();
@@ -221,6 +273,65 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
         next.rebase(|p| p - delta)?;
         self.active_contacts.rebase(|p| p - delta)?;
         self.state = next;
+        Ok(())
+    }
+
+    /// Captures durable controller state into a reusable typed snapshot slot.
+    ///
+    /// After the first capture warms internal capacities up to [`MAX_ACTIVE_CONTACTS`] and the
+    /// configured one-way surface table size, subsequent captures perform **0 allocations**.
+    pub fn capture_snapshot(&self, out: &mut CharacterSnapshot2d<P>) {
+        out.inner = Some(CharacterSnapshotInner2d {
+            config_digest: self.config_digest,
+            surface_digest: self.surface_digest,
+            profile_digest: self.profiles[self.state.profile.0 as usize].digest,
+            state: self.state,
+            rotation: self.rotation,
+            ignored_surface: self.ignored_surface,
+        });
+        out.active_contacts.clear();
+        if out.active_contacts.capacity() < MAX_ACTIVE_CONTACTS {
+            out.active_contacts.reserve_exact(MAX_ACTIVE_CONTACTS);
+        }
+        out.active_contacts
+            .extend_from_slice(self.active_contacts.as_slice());
+        out.passages.clear();
+        let passage_cap = self.surfaces.entries.len();
+        if out.passages.capacity() < passage_cap {
+            out.passages.reserve_exact(passage_cap);
+        }
+        out.passages.extend_from_slice(&self.passages);
+    }
+
+    /// Atomically restores durable controller state from a typed snapshot (**0 allocations**).
+    ///
+    /// Rejects empty slots, mismatched structural settings, mismatched one-way surface tables,
+    /// mismatched `peer_id`, or unregistered shape profiles without mutating the controller.
+    pub fn restore_snapshot(&mut self, snapshot: &CharacterSnapshot2d<P>) -> Result {
+        let Some(inner) = &snapshot.inner else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        check(
+            inner.config_digest == self.config_digest
+                && inner.surface_digest == self.surface_digest
+                && inner.state.peer_id == self.state.peer_id
+                && snapshot.active_contacts.len() <= MAX_ACTIVE_CONTACTS
+                && snapshot.passages.len() <= self.surfaces.entries.len(),
+        )?;
+        let profile = self
+            .profiles
+            .get(inner.state.profile.0 as usize)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        check(profile.digest == inner.profile_digest)?;
+        self.state = inner.state;
+        self.rotation = inner.rotation;
+        self.ignored_surface = inner.ignored_surface;
+        self.active_contacts.entries.clear();
+        self.active_contacts
+            .entries
+            .extend_from_slice(&snapshot.active_contacts);
+        self.passages.clear();
+        self.passages.extend_from_slice(&snapshot.passages);
         Ok(())
     }
 

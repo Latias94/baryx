@@ -92,7 +92,9 @@ pub mod material;
 pub use material::CoefficientCombineRule;
 pub mod pair_table;
 pub mod reconcile;
-pub use reconcile::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
+pub use reconcile::{
+    BodyChangeFlags, OverThresholdAction, ReconcileOutcome, ReconcilePolicy, TransactionError,
+};
 pub mod rollback;
 pub mod scheduler;
 pub mod solver_sets;

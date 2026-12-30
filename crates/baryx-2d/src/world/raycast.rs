@@ -44,17 +44,19 @@ pub struct WorldRayHit2dF64 {
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Queries all shapes whose exact AABB overlaps `aabb` and matches `filter` (**0 allocations**
     /// once caller's `out` buffer has capacity).
-    pub(super) fn local_query_aabb<'a>(
+    pub(super) fn local_query_aabb_checked(
         &self,
         aabb: Aabb2,
-        filter: impl Into<QueryFilter2d<'a>>,
+        filter: QueryFilter2d<'_>,
         out: &mut Vec<ShapeId>,
-    ) {
-        out.clear();
-        let filter = filter.into();
+    ) -> Result<(), PhysicsError> {
         if !aabb.min.is_finite() || !aabb.max.is_finite() {
-            return;
+            return Err(PhysicsError::NonFinite);
         }
+        if aabb.min.x > aabb.max.x || aabb.min.y > aabb.max.y || filter.body_types & !7 != 0 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        out.clear();
         let mut push_if_exact = |idx: u32| {
             let Some(srec) = self.shapes.get(idx as usize) else {
                 return;
@@ -82,22 +84,25 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         );
         out.sort_unstable_by_key(|sid| sid.raw());
         out.dedup();
+        Ok(())
     }
 
     /// Returns all shapes containing `point` and matching `filter` (**0 allocations** once `out`
     /// has capacity).
-    pub(super) fn local_overlap_point<'a>(
+    pub(super) fn local_overlap_point_checked(
         &self,
         point: Vec2,
-        filter: impl Into<QueryFilter2d<'a>>,
+        filter: QueryFilter2d<'_>,
         out: &mut Vec<ShapeId>,
-    ) {
-        out.clear();
+    ) -> Result<(), PhysicsError> {
         if !point.is_finite() {
-            return;
+            return Err(PhysicsError::NonFinite);
+        }
+        if filter.body_types & !7 != 0 {
+            return Err(PhysicsError::InvalidParameter);
         }
         let eps = Vec2::splat(1.0e-5);
-        self.local_query_aabb(Aabb2::new(point - eps, point + eps), filter, out);
+        self.local_query_aabb_checked(Aabb2::new(point - eps, point + eps), filter, out)?;
         out.retain(|sid| {
             let Some(srec) = self.shapes.get(sid.index as usize) else {
                 return false;
@@ -105,6 +110,35 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let w_tf = self.fixture_transform(srec);
             point_in_shape_2d(&srec.shape, w_tf, point)
         });
+        Ok(())
+    }
+
+    /// Queries all shapes whose exact local AABB overlaps `aabb` and matches `filter`
+    /// (**0 allocations** once caller's `out` buffer has capacity).
+    ///
+    /// Returns [`PhysicsError::NonFinite`] for non-finite bounds and
+    /// [`PhysicsError::InvalidParameter`] for inverted bounds or invalid `filter.body_types`.
+    pub fn query_aabb<'a>(
+        &self,
+        aabb: Aabb2,
+        filter: impl Into<QueryFilter2d<'a>>,
+        out: &mut Vec<ShapeId>,
+    ) -> Result<(), PhysicsError> {
+        self.local_query_aabb_checked(aabb, filter.into(), out)
+    }
+
+    /// Returns all shapes containing authoritative `point` and matching `filter`
+    /// (**0 allocations** once `out` has capacity).
+    ///
+    /// Returns [`PhysicsError::NonFinite`] for a non-finite point and
+    /// [`PhysicsError::InvalidParameter`] for invalid `filter.body_types`.
+    pub fn overlap_point<'a>(
+        &self,
+        point: Pos,
+        filter: impl Into<QueryFilter2d<'a>>,
+        out: &mut Vec<ShapeId>,
+    ) -> Result<(), PhysicsError> {
+        Pos::overlap_point(self, point, filter.into(), out)
     }
 }
 impl World2d {
@@ -129,88 +163,27 @@ impl World2d {
     {
         self.cast_ray_impl::<false>(ray, filter.into(), predicate)
     }
-
-    /// Queries all shapes whose exact AABB overlaps `aabb` and matches `filter` (**0 allocations**
-    /// once caller's `out` buffer has capacity).
-    pub fn query_aabb<'a>(
-        &self,
-        aabb: Aabb2,
-        filter: impl Into<QueryFilter2d<'a>>,
-        out: &mut Vec<ShapeId>,
-    ) {
-        self.local_query_aabb(aabb, filter, out)
-    }
-
-    /// Returns all shapes containing `point` and matching `filter` (**0 allocations** once `out`
-    /// has capacity).
-    pub fn overlap_point<'a>(
-        &self,
-        point: Vec2,
-        filter: impl Into<QueryFilter2d<'a>>,
-        out: &mut Vec<ShapeId>,
-    ) {
-        self.local_overlap_point(point, filter, out)
-    }
 }
 
-#[cfg(feature = "f64-world")]
-/// Local or absolute point accepted by [World2dF64::overlap_point].
-pub enum QueryPoint2dF64 {
-    /// Position relative to the floating origin.
-    Local(Vec2),
-    /// Absolute double-precision position.
-    Absolute(DVec2),
-}
-#[cfg(feature = "f64-world")]
-impl From<Vec2> for QueryPoint2dF64 {
-    fn from(point: Vec2) -> Self {
-        Self::Local(point)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl From<DVec2> for QueryPoint2dF64 {
-    fn from(point: DVec2) -> Self {
-        Self::Absolute(point)
-    }
-}
-#[cfg(feature = "f64-world")]
-/// Hybrid query bounds in the local solver frame or absolute world coordinates.
-pub enum WorldAabb2F64 {
-    /// Single-precision bounds relative to the current origin.
-    Local(Aabb2),
-    /// Absolute double-precision lower and upper corners.
-    Absolute(DVec2, DVec2),
-}
-#[cfg(feature = "f64-world")]
-impl From<(DVec2, DVec2)> for WorldAabb2F64 {
-    fn from((min, max): (DVec2, DVec2)) -> Self {
-        Self::Absolute(min, max)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl From<Aabb2> for WorldAabb2F64 {
-    fn from(b: Aabb2) -> Self {
-        Self::Local(b)
-    }
-}
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
-    /// Query a local Aabb2 or absolute (min, max) double-precision corners.
-    pub fn query_aabb<'a>(
+    /// Queries all shapes whose exact authoritative bounds overlap the double-precision box
+    /// `[min, max]` (**0 allocations** once `out` has capacity).
+    pub fn query_aabb_f64<'a>(
         &self,
-        bounds: impl Into<WorldAabb2F64>,
+        min: DVec2,
+        max: DVec2,
         filter: impl Into<QueryFilter2d<'a>>,
         out: &mut Vec<ShapeId>,
-    ) {
-        out.clear();
-        let (min, max) = match bounds.into() {
-            WorldAabb2F64::Local(local) => return self.local_query_aabb(local, filter, out),
-            WorldAabb2F64::Absolute(min, max) => (min, max),
-        };
-        if !min.is_finite() || !max.is_finite() || min.x > max.x || min.y > max.y {
-            return;
+    ) -> Result<(), PhysicsError> {
+        if !min.is_finite() || !max.is_finite() {
+            return Err(PhysicsError::NonFinite);
         }
         let filter = filter.into();
+        if min.x > max.x || min.y > max.y || filter.body_types & !7 != 0 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        out.clear();
         // Round outwards in the solver frame. Exact inclusion still uses
         // authoritative positions, including sub-ULP offsets at large origins.
         let bound = |value: f64, origin: f64, sign: f64| {
@@ -267,25 +240,35 @@ impl World2dF64 {
             }
         };
         self.visit_aabb_layers(contacts::LAYER_ALL, area, filter.collision, &mut visit);
-        out.sort_unstable_by_key(|id| id.index);
+        out.sort_unstable_by_key(|sid| sid.raw());
+        out.dedup();
+        Ok(())
     }
-    /// Collect fixtures containing a local Vec2 or an absolute DVec2.
-    pub fn overlap_point<'a>(
+
+    /// Returns all shapes containing a point expressed in the current local solver frame
+    /// (relative to [`Self::origin`]), preserving sub-ULP offsets at extreme world origins.
+    pub fn overlap_point_local<'a>(
         &self,
-        point: impl Into<QueryPoint2dF64>,
+        point: Vec2,
         filter: impl Into<QueryFilter2d<'a>>,
         out: &mut Vec<ShapeId>,
-    ) {
-        let p = match point.into() {
-            QueryPoint2dF64::Local(local) => return self.local_overlap_point(local, filter, out),
-            QueryPoint2dF64::Absolute(absolute) => absolute,
-        };
-        self.query_aabb((p, p), filter, out);
+    ) -> Result<(), PhysicsError> {
+        self.local_overlap_point_checked(point, filter.into(), out)
+    }
+
+    pub(super) fn overlap_point_f64_checked(
+        &self,
+        p: DVec2,
+        filter: QueryFilter2d<'_>,
+        out: &mut Vec<ShapeId>,
+    ) -> Result<(), PhysicsError> {
+        self.query_aabb_f64(p, p, filter, out)?;
         out.retain(|id| {
             let s = &self.shapes[id.index as usize];
             let tf = self.bodies.relocated_fixture_transform(s, p);
             point_in_shape_2d(&s.shape, tf, Vec2::ZERO)
         });
+        Ok(())
     }
 }
 

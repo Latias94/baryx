@@ -329,7 +329,9 @@ macro_rules! command_api {
             if commands.is_empty() {
                 return Ok(());
             }
-            world.try_sync_transaction(|world| <$command>::run(world, commands, custom_handler))
+            world
+                .try_sync_transaction(|world| <$command>::run(world, commands, custom_handler))
+                .map_err(crate::TransactionError::into_error)
         }
     };
 }

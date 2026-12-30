@@ -89,7 +89,8 @@ fn restoring_fork_replaces_sleeping_proxies_with_equal_disabled_counts() {
         };
         let hit = left.cast_ray(ray, CollisionFilter::ALL);
         assert_eq!(hit.map(|h| h.body_id), expected);
-        left.overlap_point(p, CollisionFilter::ALL, &mut overlaps);
+        left.overlap_point(p, CollisionFilter::ALL, &mut overlaps)
+            .unwrap();
         assert_eq!(overlaps, hit.map(|h| h.shape_id).as_slice());
     }
 }
@@ -144,7 +145,8 @@ fn restoring_awake_over_disabled_republishes_queries_contacts_and_ccd() {
         Aabb2::new(-Vec2::splat(0.01), Vec2::splat(0.01)),
         CollisionFilter::ALL,
         &mut found,
-    );
+    )
+    .unwrap();
     assert_eq!(found, [hit.shape_id]);
     let mut discrete = w.clone();
     let wall = disk(&mut discrete, BodyDesc2d::static_at(Vec2::Y * 0.19));
@@ -516,13 +518,13 @@ fn cancelling_fixture_offset_keeps_world_and_local_query_center() {
         let p = DVec2::new(3., 0.);
         let f = CollisionFilter::ALL;
         let local = p.sub_to_f32(w.origin());
-        w.query_aabb((p, p), f, &mut out);
+        w.query_aabb_f64(p, p, f, &mut out).unwrap();
         assert_eq!(out, [id]);
-        w.query_aabb(Aabb2::new(local, local), f, &mut out);
+        w.query_aabb(Aabb2::new(local, local), f, &mut out).unwrap();
         assert_eq!(out, [id]);
-        w.overlap_point(p, f, &mut out);
+        w.overlap_point(p, f, &mut out).unwrap();
         assert_eq!(out, [id]);
-        w.overlap_point(local, f, &mut out);
+        w.overlap_point_local(local, f, &mut out).unwrap();
         assert_eq!(out, [id]);
         let hit = w.cast_ray_f64(DVec2::ZERO, Vec2::X, 5., f).unwrap();
         assert_eq!((hit.shape_id, hit.t), (id, 2.5));
@@ -780,7 +782,8 @@ mod fixture_precision {
             assert_eq!(hit.shape_id, id);
             assert!((hit.t - 1.5).abs() < 1e-6);
             let mut out = Vec::new();
-            w.overlap_point(center, CollisionFilter::ALL, &mut out);
+            w.overlap_point(DVec2::from(center), CollisionFilter::ALL, &mut out)
+                .unwrap();
             assert_eq!(out, [id]);
             let mut discrete = w.clone();
             let b = discrete
@@ -933,9 +936,11 @@ mod fixture_precision {
                 .unwrap();
             assert_eq!((hit.shape_id, hit.t), (id, 0.5));
             let mut out = Vec::new();
-            w.overlap_point(dir, CollisionFilter::ALL, &mut out);
+            w.overlap_point_local(dir, CollisionFilter::ALL, &mut out)
+                .unwrap();
             assert_eq!(out, [id]);
-            w.overlap_point(origin, CollisionFilter::ALL, &mut out);
+            w.overlap_point(origin, CollisionFilter::ALL, &mut out)
+                .unwrap();
             assert!(out.is_empty());
         }
     }
@@ -1136,9 +1141,11 @@ mod fixture_precision {
         let id = w.attach_shape(b, s).unwrap();
         w.sync_queries().unwrap();
         let mut out = Vec::new();
-        w.overlap_point(Vec2::X, CollisionFilter::ALL, &mut out);
+        w.overlap_point_local(Vec2::X, CollisionFilter::ALL, &mut out)
+            .unwrap();
         assert_eq!(out, [id]);
-        w.overlap_point(origin, CollisionFilter::ALL, &mut out);
+        w.overlap_point(origin, CollisionFilter::ALL, &mut out)
+            .unwrap();
         assert!(out.is_empty());
         assert_eq!(
             w.cast_ray_f64(origin, Vec2::X, 2., CollisionFilter::ALL)

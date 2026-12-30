@@ -73,7 +73,7 @@ impl StaticConfig {
 }
 
 /// Mutable locomotion parameters snapshotted inside [`Runtime`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DynamicTuning<V> {
     pub(crate) up: V,
     pub(crate) slope_cos: f32,

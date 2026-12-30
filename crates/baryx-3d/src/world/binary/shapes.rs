@@ -529,7 +529,7 @@ fn shape_order_rejects_more_records_than_live_handles_in_world_frame() {
     let (meta, state, out, assets, ..) = sections(frame.payload).unwrap();
     let mut state = state.to_vec();
     // Tick, gravity, config length and data, cutoff high word, one body pool.
-    let shape_pool = 8 + 12 + 8 + 70 + 4 + 16 + 4;
+    let shape_pool = 8 + 12 + 8 + baryx_core::binary::SOLVER_CONFIG_WIRE_SIZE + 4 + 16 + 4;
     state[shape_pool..shape_pool + 8].copy_from_slice(&4u64.to_le_bytes());
     state[shape_pool + 24..shape_pool + 28].copy_from_slice(&2u32.to_le_bytes());
     *state.last_mut().unwrap() = 1; // Explicit dense shape ranks.

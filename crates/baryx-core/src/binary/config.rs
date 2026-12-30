@@ -7,6 +7,9 @@ use baryx_foundation::{
     error::PhysicsError,
 };
 
+/// Canonical flat v1 byte length of an encoded [`SolverConfig`] record.
+pub const SOLVER_CONFIG_WIRE_SIZE: usize = 71;
+
 /// Encodes every simulation-affecting [`SolverConfig`] field in the canonical flat 71-byte v1 order.
 pub fn encode_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<(), PhysicsError> {
     c.validate()?;
@@ -30,7 +33,7 @@ fn encode_config(
     min_parallel: u32,
 ) -> Result<(), PhysicsError> {
     // Reserve the entire v1 record before the first write, including when appending.
-    out.try_reserve(71)
+    out.try_reserve(SOLVER_CONFIG_WIRE_SIZE)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
     let mut w = BinaryWriter::new(out);
     for x in [

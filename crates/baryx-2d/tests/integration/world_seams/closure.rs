@@ -747,9 +747,10 @@ fn dirty_queries_ignore_reused_leaves() {
             Aabb2::new(p - V::splat(0.2), p + V::splat(0.2)),
             f,
             &mut ids,
-        );
+        )
+        .unwrap();
         assert_eq!(ids, expected.as_slice());
-        w.overlap_point(p, f, &mut ids);
+        w.overlap_point(p, f, &mut ids).unwrap();
         assert_eq!(ids, expected.as_slice());
     }
 }

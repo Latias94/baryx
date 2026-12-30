@@ -58,12 +58,8 @@ pub(super) fn encode(
     for e in &events.quarantined {
         w.u64(e.body_id.raw())?;
     }
-    write_len(&mut w, world.last_log.entries().len())?;
-    for entry in world.last_log.entries() {
-        w.u64(entry.step_index)?;
-        w.u8(entry.stage as u8)?;
-        w.bytes(&entry.digest)?;
-    }
+    // Transient DeterminismLog diagnostic output is excluded from binary checkpoints
+    // (symmetric across 2D and 3D) and cleared unconditionally on decode.
     write_len(&mut w, world.moved_bodies.len())?;
     for m in &world.moved_bodies {
         w.u64(m.body_id.raw())?;
@@ -174,27 +170,7 @@ pub(super) fn decode(
             reason: PhysicsError::NonFinite,
         });
     }
-    use DeterminismStage::*;
-    let stages = [
-        BroadPhasePairs,
-        NarrowPhaseManifolds,
-        IslandsAndColoring,
-        PostWarmStart,
-        PostIntegration,
-        PostSleepAndEvents,
-    ];
-    for &stage in stages.iter().take(count(&mut r, 6, 41)?) {
-        if r.u64()? != world.step_index || r.u8()? != stage as u8 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        world.last_log.record(
-            world.step_index,
-            stage,
-            r.bytes(32)?
-                .try_into()
-                .map_err(|_| PhysicsError::BinaryMalformed)?,
-        );
-    }
+    world.last_log.clear();
     for _ in 0..count(&mut r, world.bodies.len(), 62)? {
         let body_id = body_handle(r.u64()?);
         validate::historical(&world.body_ids, body_id.index, body_id.generation)?;

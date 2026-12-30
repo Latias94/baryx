@@ -85,10 +85,12 @@ pub type World2dSnapshot = World2dCoreSnapshot<Vec2>;
 pub type World2dF64Snapshot = World2dCoreSnapshot<DVec2>;
 pub use raycast::WorldRayHit2d;
 #[cfg(feature = "f64-world")]
-pub use raycast::{QueryPoint2dF64, WorldAabb2F64, WorldRayHit2dF64};
-pub use rollback::{CoreCheckpoint2d, World2dCoreCheckpoint, World2dCoreSnapshot};
+pub use raycast::WorldRayHit2dF64;
+pub use rollback::{
+    CoreCheckpoint2d, SyncTransactionScratch2d, World2dCoreCheckpoint, World2dCoreSnapshot,
+};
 #[cfg(feature = "f64-world")]
-pub use rollback::{CoreCheckpoint2dF64, World2dF64CoreCheckpoint};
+pub use rollback::{CoreCheckpoint2dF64, SyncTransactionScratch2dF64, World2dF64CoreCheckpoint};
 
 use finalize::{commit_motion, emit_pending_end};
 use joints::validate_joint_kind;
@@ -634,6 +636,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(())
     }
 
+    /// Toggles [`SolverConfig::enable_determinism_log`] in O(1) without re-validating
+    /// solver parameters or refreshing broadphase proxies.
+    #[inline]
+    pub fn set_determinism_log_enabled(&mut self, enabled: bool) {
+        self.config.enable_determinism_log = enabled;
+    }
+
     /// Start an explicit query epoch. Edits are also visible before synchronization.
     pub fn sync_queries(&mut self) -> Result<QueryView2d<'_, Self>, PhysicsError> {
         self.commit_query_epoch();
@@ -723,12 +732,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub fn step_profile(&self) -> &StepProfile2d {
         &self.profile
     }
-}
-impl World2d {
+
     /// Published moves include every active dynamic body, even at rest, and moved kinematics.
     #[inline(always)]
-    pub fn moved_bodies(&self) -> &[BodyMoveRecord2d] {
-        &self.moved_bodies
+    pub fn moved_bodies(&self) -> &[BodyMoveRecord2d<Pos::Transform>] {
+        Pos::moved_bodies(self)
+    }
+
+    /// Replace the caller's move buffer, retaining its capacity.
+    pub fn copy_moved_bodies_into(&self, out: &mut Vec<BodyMoveRecord2d<Pos::Transform>>) {
+        out.clear();
+        out.extend_from_slice(Pos::moved_bodies(self));
     }
 }
 

@@ -34,6 +34,7 @@ mod joint_stability;
 mod lifecycle_matrix;
 mod physics_invariants;
 mod physics_laws;
+mod reelback_integration;
 mod snapshot_algebra;
 mod stateful_fuzz;
 

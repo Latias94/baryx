@@ -72,6 +72,17 @@ impl BitOrAssign for BodyChangeFlags {
     }
 }
 
+/// Behavior when an authoritative correction exceeds soft reconciliation thresholds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverThresholdAction {
+    /// Teleport to the authoritative pose and reset stale contacts/support (default).
+    #[default]
+    Teleport,
+    /// Return [`ReconcileOutcome::ExceededThreshold`] without mutating any state so a
+    /// rollback host can escalate cleanly to a full-world hard rollback.
+    RejectWithoutMutation,
+}
+
 /// Inclusive tolerances for applying authoritative state at a tick boundary.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReconcilePolicy {
@@ -85,6 +96,8 @@ pub struct ReconcilePolicy {
     pub preserve_warm_start: bool,
     /// Keep sleeping bodies parked for small corrections.
     pub preserve_sleep: bool,
+    /// Action taken when the authoritative delta exceeds soft tolerances (default: [`OverThresholdAction::Teleport`]).
+    pub on_exceed_threshold: OverThresholdAction,
 }
 impl Default for ReconcilePolicy {
     fn default() -> Self {
@@ -94,6 +107,7 @@ impl Default for ReconcilePolicy {
             wake_velocity_threshold: Self::DEFAULT_WAKE_VELOCITY_THRESHOLD,
             preserve_warm_start: true,
             preserve_sleep: true,
+            on_exceed_threshold: OverThresholdAction::Teleport,
         }
     }
 }
@@ -152,4 +166,81 @@ pub enum ReconcileOutcome {
     SoftReconciled,
     /// Reset stale contacts and support after a discontinuity.
     Teleported,
+    /// Authoritative delta exceeded soft tolerances while
+    /// [`OverThresholdAction::RejectWithoutMutation`] was set; no state was mutated.
+    ExceededThreshold,
 }
+
+/// Outcome error of a fallible world synchronization transaction.
+///
+/// Separates recoverable operation errors (where the pre-transaction snapshot was cleanly
+/// restored) from fatal rescue failures (where callers must treat the world as poisoned
+/// and fail closed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransactionError<E> {
+    /// The transaction closure failed and the world was restored to its pre-transaction state.
+    Operation(E),
+    /// The transaction closure failed and restoring the pre-transaction snapshot also failed.
+    RescueFailed {
+        /// Original error returned by the transaction closure.
+        cause: E,
+        /// Error encountered while restoring the pre-transaction snapshot.
+        rescue: PhysicsError,
+    },
+}
+
+impl<E> TransactionError<E> {
+    /// Returns `true` if restoring the pre-transaction snapshot failed and the world must be
+    /// treated as poisoned.
+    #[inline]
+    pub const fn is_rescue_failed(&self) -> bool {
+        matches!(self, Self::RescueFailed { .. })
+    }
+
+    /// Consumes this error and returns the operation error when snapshot rescue succeeded, or
+    /// `None` if rescue also failed.
+    #[inline]
+    pub fn into_operation(self) -> Option<E> {
+        match self {
+            Self::Operation(err) => Some(err),
+            Self::RescueFailed { .. } => None,
+        }
+    }
+
+    /// Borrows the original operation error regardless of whether snapshot rescue succeeded.
+    #[inline]
+    pub const fn operation(&self) -> &E {
+        match self {
+            Self::Operation(err) | Self::RescueFailed { cause: err, .. } => err,
+        }
+    }
+
+    /// Collapses this transaction error into `E`, surfacing the rescue error if snapshot
+    /// restoration failed.
+    #[inline]
+    pub fn into_error(self) -> E
+    where
+        E: From<PhysicsError>,
+    {
+        match self {
+            Self::Operation(err) => err,
+            Self::RescueFailed { rescue, .. } => rescue.into(),
+        }
+    }
+}
+
+impl<E: core::fmt::Display> core::fmt::Display for TransactionError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Operation(err) => write!(f, "transaction operation failed: {err}"),
+            Self::RescueFailed { cause, rescue } => {
+                write!(
+                    f,
+                    "transaction operation failed ({cause}) and snapshot rescue also failed ({rescue:?})"
+                )
+            }
+        }
+    }
+}
+
+impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for TransactionError<E> {}

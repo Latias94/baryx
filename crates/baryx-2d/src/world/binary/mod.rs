@@ -531,7 +531,7 @@ fn encode_all(
         &payload,
     )
 }
-impl World2d {
+impl<Pos: WorldPos2> World2dCore<Pos> {
     /// Encodes a deterministic authenticated BARYXWLD v1 frame.
     /// SIMD dispatch is local to the receiving world.
     pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
@@ -540,6 +540,67 @@ impl World2d {
     /// Encodes a deterministic authenticated BARYXWLD v1 frame, serializing any registered
     /// [`UserConstraint2d`] blocks through `registry`.
     pub fn encode_binary_state_with_registry(
+        &self,
+        out: &mut Vec<u8>,
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        Pos::encode_binary(self, out, registry)
+    }
+    /// Decodes a state frame using default defensive limits.
+    pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
+    }
+    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    pub fn decode_binary_state_unchecked(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_limits(bytes, BinaryLimits::unbounded())
+    }
+    /// Decodes a state frame transactionally.
+    pub fn decode_binary_state_with_limits(
+        &mut self,
+        bytes: &[u8],
+        limits: BinaryLimits,
+    ) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_registry_and_limits(
+            bytes,
+            &CustomConstraintRegistry2d::new(),
+            limits,
+        )
+    }
+    /// Decodes a state frame transactionally using `registry` for [`UserConstraint2d`] codecs
+    /// and default defensive limits.
+    pub fn decode_binary_state_with_registry(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
+    }
+    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    pub fn decode_binary_state_with_registry_unchecked(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_registry_and_limits(
+            bytes,
+            registry,
+            BinaryLimits::unbounded(),
+        )
+    }
+    /// Decodes a state frame transactionally using `registry` for [`UserConstraint2d`] codecs
+    /// and explicit defensive `limits`.
+    pub fn decode_binary_state_with_registry_and_limits(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+        limits: BinaryLimits,
+    ) -> Result<(), PhysicsError> {
+        Pos::decode_binary(self, bytes, registry, limits)
+    }
+}
+
+impl World2d {
+    pub(super) fn encode_binary_f32(
         &self,
         out: &mut Vec<u8>,
         registry: &CustomConstraintRegistry2d,
@@ -554,50 +615,7 @@ impl World2d {
             registry,
         )
     }
-    /// Decodes a state frame using default defensive limits.
-    pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
-    }
-    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
-    pub fn decode_binary_state_unchecked(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_limits(bytes, BinaryLimits::unbounded())
-    }
-    /// Decodes a state frame transactionally.
-    pub fn decode_binary_state_with_limits(
-        &mut self,
-        bytes: &[u8],
-        limits: BinaryLimits,
-    ) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_registry_and_limits(
-            bytes,
-            &CustomConstraintRegistry2d::new(),
-            limits,
-        )
-    }
-    /// Decodes a state frame transactionally using `registry` for [`UserConstraint2d`] codecs
-    /// and default defensive limits.
-    pub fn decode_binary_state_with_registry(
-        &mut self,
-        bytes: &[u8],
-        registry: &CustomConstraintRegistry2d,
-    ) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
-    }
-    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
-    pub fn decode_binary_state_with_registry_unchecked(
-        &mut self,
-        bytes: &[u8],
-        registry: &CustomConstraintRegistry2d,
-    ) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_registry_and_limits(
-            bytes,
-            registry,
-            BinaryLimits::unbounded(),
-        )
-    }
-    /// Decodes a state frame transactionally using `registry` for [`UserConstraint2d`] codecs
-    /// and explicit defensive `limits`.
-    pub fn decode_binary_state_with_registry_and_limits(
+    pub(super) fn decode_binary_f32(
         &mut self,
         bytes: &[u8],
         registry: &CustomConstraintRegistry2d,
@@ -611,16 +629,10 @@ impl World2d {
         Ok(())
     }
 }
+
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
-    /// Encodes a deterministic authenticated BARYXWLD v1 frame with the authoritative origin.
-    /// SIMD dispatch is local to the receiving world.
-    pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
-        self.encode_binary_state_with_registry(out, &CustomConstraintRegistry2d::new())
-    }
-    /// Encodes a deterministic authenticated BARYXWLD v1 frame with the authoritative origin,
-    /// serializing any registered [`UserConstraint2d`] blocks through `registry`.
-    pub fn encode_binary_state_with_registry(
+    pub(super) fn encode_binary_f64(
         &self,
         out: &mut Vec<u8>,
         registry: &CustomConstraintRegistry2d,
@@ -634,50 +646,7 @@ impl World2dF64 {
             registry,
         )
     }
-    /// Decodes a state frame using default defensive limits.
-    pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
-    }
-    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
-    pub fn decode_binary_state_unchecked(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_limits(bytes, BinaryLimits::unbounded())
-    }
-    /// Decodes a state frame transactionally.
-    pub fn decode_binary_state_with_limits(
-        &mut self,
-        bytes: &[u8],
-        limits: BinaryLimits,
-    ) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_registry_and_limits(
-            bytes,
-            &CustomConstraintRegistry2d::new(),
-            limits,
-        )
-    }
-    /// Decodes a state frame transactionally using `registry` for [`UserConstraint2d`] codecs
-    /// and default defensive limits.
-    pub fn decode_binary_state_with_registry(
-        &mut self,
-        bytes: &[u8],
-        registry: &CustomConstraintRegistry2d,
-    ) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
-    }
-    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
-    pub fn decode_binary_state_with_registry_unchecked(
-        &mut self,
-        bytes: &[u8],
-        registry: &CustomConstraintRegistry2d,
-    ) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_registry_and_limits(
-            bytes,
-            registry,
-            BinaryLimits::unbounded(),
-        )
-    }
-    /// Decodes a state frame transactionally using `registry` for [`UserConstraint2d`] codecs
-    /// and explicit defensive `limits`.
-    pub fn decode_binary_state_with_registry_and_limits(
+    pub(super) fn decode_binary_f64(
         &mut self,
         bytes: &[u8],
         registry: &CustomConstraintRegistry2d,

@@ -132,7 +132,8 @@ pub use baryx_geom3d as geom;
 pub use baryx_core::graph::SolverOwner;
 pub use baryx_core::rollback::DigestMode;
 pub use baryx_core::{
-    BodyChangeFlags, CoefficientCombineRule, ReconcileOutcome, ReconcilePolicy,
+    BodyChangeFlags, CoefficientCombineRule, OverThresholdAction, ReconcileOutcome,
+    ReconcilePolicy, TransactionError,
     events::*,
     rollback::{RollbackRing, RollbackSnapshot},
     scheduler::*,
@@ -220,18 +221,18 @@ pub use world::{
     PreparedHaloPatch3d, PreparedJoint3d, PreparedPhysicsCell3d, PreparedShape3d, QueryEpoch3d,
     QueryFilter3d, QueryView3d, ReadOnlyQuerySnapshot3d, ShapeCastScratch3d, Snapshot,
     SolverContact3d, StaticChunkBlob3d, StaticChunkId, StaticMeshSource3d, StepProfile3d,
-    StreamingBudget3d, StreamingMemoryStats3d, SurfaceMotion3d, UserConstraint, UserConstraint3d,
-    UserConstraintCodec3d, UserConstraintId, World3d, World3dCore, World3dCoreCheckpoint,
-    World3dSnapshot, WorldPointProjection3d, WorldRayHit3d, WorldShapeCastHit3d, WorldStateDiff3d,
-    WorldStats3d, WorldStep3d, WorldStepExecutor3d, diff_world_state_3d, prepare_static_chunk_halo,
-    prepare_static_chunk_heightfield, prepare_static_chunk_mesh, prepare_static_chunk_voxels,
-    solve_tgs_row,
+    StreamingBudget3d, StreamingMemoryStats3d, SurfaceMotion3d, SyncTransactionScratch3d,
+    UserConstraint, UserConstraint3d, UserConstraintCodec3d, UserConstraintId, World3d,
+    World3dCore, World3dCoreCheckpoint, World3dSnapshot, WorldPointProjection3d, WorldRayHit3d,
+    WorldShapeCastHit3d, WorldStateDiff3d, WorldStats3d, WorldStep3d, WorldStepExecutor3d,
+    diff_world_state_3d, prepare_static_chunk_halo, prepare_static_chunk_heightfield,
+    prepare_static_chunk_mesh, prepare_static_chunk_voxels, solve_tgs_row,
 };
 pub use world::{BuoyancyResult3d, BuoyancySurface3d, BuoyancyWakePolicy, sample_submerged_shapes};
 #[cfg(feature = "f64-world")]
 pub use world::{
-    BuoyancySurface3dF64, ExplosionDesc3dF64, World3dF64, World3dF64CoreCheckpoint,
-    World3dF64Snapshot,
+    BuoyancySurface3dF64, ExplosionDesc3dF64, SyncTransactionScratch3dF64, World3dF64,
+    World3dF64CoreCheckpoint, World3dF64Snapshot,
 };
 pub use world::{
     DebrisEvent3d, DebrisHandle3d, DebrisLod3d, DebrisPool3d, DebrisPoolState3d,

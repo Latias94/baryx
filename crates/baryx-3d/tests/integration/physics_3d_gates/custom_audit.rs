@@ -362,11 +362,16 @@ fn sparse_constraint_lookup_checks_binding_type_and_transaction_owner() {
     }
     let mut bytes = Vec::new();
     World3d::new().encode_binary_state(&mut bytes).unwrap();
-    let err: Result<(), PhysicsError> = w.try_sync_transaction(|world| {
+    let err = w.try_sync_transaction(|world| {
         world.decode_binary_state(&bytes)?;
-        Err(PhysicsError::InvalidParameter)
+        Err::<(), _>(PhysicsError::InvalidParameter)
     });
-    assert_eq!(err, Err(PhysicsError::InvalidParameter));
+    assert_eq!(
+        err,
+        Err(baryx_3d::TransactionError::Operation(
+            PhysicsError::InvalidParameter
+        ))
+    );
     for (i, id) in ids.into_iter().enumerate() {
         assert_eq!(w.constraint_handle(id.raw()), (i % 2 == 1).then_some(id));
         let raw = UserConstraintId::from_raw(id.raw());

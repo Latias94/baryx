@@ -368,9 +368,28 @@ fn check_bits_contact(
     })
 }
 
-/// Compare two [`World2d`] instances read-only without heap allocation and return the first
-/// exact bit-level divergence, or `None` if all compared simulation state matches bit-for-bit.
-pub fn diff_world_state_2d(a: &World2d, b: &World2d) -> Option<WorldStateDiff2d> {
+/// Compare two [`World2dCore`] instances (`World2d` or `World2dF64`) read-only without heap
+/// allocation and return the first exact bit-level divergence, or `None` if all compared
+/// simulation state matches bit-for-bit.
+pub fn diff_world_state_2d<Pos: WorldPos2>(
+    a: &World2dCore<Pos>,
+    b: &World2dCore<Pos>,
+) -> Option<WorldStateDiff2d> {
+    if Pos::DOUBLE {
+        if a.step_index != b.step_index {
+            return Some(WorldStateDiff2d::StepIndex {
+                a: a.step_index,
+                b: b.step_index,
+            });
+        }
+        let oa = a.local_origin();
+        let ob = b.local_origin();
+        if let Some(d) = check_bits_global("origin.x", f64_bits(oa.x), f64_bits(ob.x))
+            .or_else(|| check_bits_global("origin.y", f64_bits(oa.y), f64_bits(ob.y)))
+        {
+            return Some(d);
+        }
+    }
     diff_world_2d_core(a, b).or_else(|| {
         diff_hash(
             "ExactInternal",
@@ -384,24 +403,7 @@ pub fn diff_world_state_2d(a: &World2d, b: &World2d) -> Option<WorldStateDiff2d>
 /// floating origins and double-precision authoritative body positions.
 #[cfg(feature = "f64-world")]
 pub fn diff_world_state_2d_f64(a: &World2dF64, b: &World2dF64) -> Option<WorldStateDiff2d> {
-    if a.step_index != b.step_index {
-        return Some(WorldStateDiff2d::StepIndex {
-            a: a.step_index,
-            b: b.step_index,
-        });
-    }
-    if let Some(d) = check_bits_global("origin.x", f64_bits(a.origin.x), f64_bits(b.origin.x))
-        .or_else(|| check_bits_global("origin.y", f64_bits(a.origin.y), f64_bits(b.origin.y)))
-    {
-        return Some(d);
-    }
-    diff_world_2d_core(a, b).or_else(|| {
-        diff_hash(
-            "ExactInternal",
-            a.state_digest(DigestMode::ExactInternal),
-            b.state_digest(DigestMode::ExactInternal),
-        )
-    })
+    diff_world_state_2d(a, b)
 }
 
 // Report the first divergent digest byte, even if the common prefix is long.

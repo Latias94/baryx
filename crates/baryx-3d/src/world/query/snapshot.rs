@@ -509,6 +509,7 @@ fn aborted_static_publication_cannot_alias_the_next_edit() {
         };
         let result = if sync {
             w.try_sync_transaction(abort)
+                .map_err(|err| err.into_operation().expect("rescue must succeed"))
         } else {
             w.try_core_transaction(&mut Default::default(), abort)
         };

@@ -351,45 +351,6 @@ impl<P: WorldPos3> World3dCore<P> {
         out.limits = self.limits;
         out.pages = self.pages;
     }
-    /// Run a fallible synchronization batch that may step or replace the world.
-    /// Includes world-owned constraints and the previous query and step publication.
-    /// A rollback error takes precedence.
-    pub fn try_sync_transaction<T, E: From<PhysicsError>>(
-        &mut self,
-        run: impl FnOnce(&mut Self) -> Result<T, E>,
-    ) -> Result<T, E> {
-        let mut before = Snapshot::default();
-        self.capture_snapshot(&mut before);
-        let publication = (
-            self.events.clone(),
-            self.moves.clone(),
-            self.log.clone(),
-            self.profile.clone(),
-        );
-        let queries = (
-            self.epoch,
-            self.epoch_kind,
-            self.dirty,
-            self.broad.candidates.clone(),
-        );
-        let combiners = self.combiners;
-        let owner = self.s.custom.owner.clone();
-        let result = run(self);
-        if result.is_err() {
-            // Whole-world decode may have replaced the process-local binding identity.
-            self.s.custom.owner = owner;
-            self.restore_snapshot(&before)?;
-            (self.events, self.moves, self.log, self.profile) = publication;
-            (
-                self.epoch,
-                self.epoch_kind,
-                self.dirty,
-                self.broad.candidates,
-            ) = queries;
-            self.combiners = combiners;
-        }
-        result
-    }
 
     /// Restore shared cold roots and active constraints. Refit unchanged proxy layouts in place.
     pub fn restore_snapshot(&mut self, snap: &Snapshot<P>) -> Res {

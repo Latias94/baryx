@@ -682,6 +682,7 @@ macro_rules! world_io {
             run: impl FnOnce(&mut Self) -> Result<T, E>,
         ) -> Result<T, E> {
             self.try_sync_transaction(run)
+                .map_err(crate::TransactionError::into_error)
         }
         fn encode(commands: &[Self::Command], out: &mut Vec<u8>) -> Result<(), PhysicsError> {
             $encode(commands, out)

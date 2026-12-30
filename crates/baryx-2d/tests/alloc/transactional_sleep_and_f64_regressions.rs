@@ -91,7 +91,12 @@ fn failed_world_replacement_preserves_constraint_handles() {
         trial.decode_binary_state(&empty)?;
         Err(PhysicsError::InvalidParameter)
     });
-    assert_eq!(result, Err(PhysicsError::InvalidParameter));
+    assert_eq!(
+        result,
+        Err(baryx_2d::TransactionError::Operation(
+            PhysicsError::InvalidParameter
+        ))
+    );
     assert_eq!(w.user_constraint::<Counter>(key).unwrap().1, 7);
 }
 
@@ -292,7 +297,12 @@ mod hybrid {
             trial.step(DT)?;
             Err(PhysicsError::InvalidParameter)
         });
-        assert_eq!(result, Err(PhysicsError::InvalidParameter));
+        assert_eq!(
+            result,
+            Err(baryx_2d::TransactionError::Operation(
+                PhysicsError::InvalidParameter
+            ))
+        );
         let after = bytes(&w);
         World2dF64::new().decode_binary_state(&after).unwrap();
         assert!(before == after);

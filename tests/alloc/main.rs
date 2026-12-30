@@ -26,6 +26,8 @@ mod delta_sync_regressions;
 mod orthogonal_torture;
 #[cfg(feature = "2d")]
 mod parity_2d_v04;
+#[cfg(all(feature = "std", feature = "2d", feature = "3d", feature = "character"))]
+mod reelback_zero_alloc;
 #[cfg(feature = "softbody")]
 mod softbody_tearing;
 

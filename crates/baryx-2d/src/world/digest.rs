@@ -341,9 +341,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(())
     }
 }
-impl World2d {
+impl<Pos: WorldPos2> World2dCore<Pos> {
     /// Hashes public kinematics or the full simulation state for deterministic replay.
     pub fn state_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+        Pos::state_digest(self, mode)
+    }
+}
+
+impl World2d {
+    pub(super) fn state_digest_f32(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.v1",
             DigestMode::ExactInternal => "baryx.world2d.exact.v4",
@@ -355,8 +361,7 @@ impl World2d {
 
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
-    /// Hashes authoritative world positions. Exact replay also includes origin and local state.
-    pub fn state_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+    pub(super) fn state_digest_f64(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.f64.v1",
             DigestMode::ExactInternal => "baryx.world2d.f64.exact.v3",

@@ -84,7 +84,7 @@ extern crate alloc;
 
 pub use baryx_core as core;
 pub use baryx_core::{
-    RollbackParticipant,
+    OverThresholdAction, RollbackParticipant, TransactionError,
     extension::{ConstraintRow, ConstraintStageContext, UserConstraint},
     graph::SolverOwner,
 };

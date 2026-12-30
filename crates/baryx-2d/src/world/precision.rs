@@ -1,6 +1,9 @@
 //! Position precision and authoritative transforms for the shared simulation.
 use super::*;
-use baryx_foundation::math::{canonicalize_zero_f64, compensated_offset_2d, compensated_sum4_f64};
+use baryx_foundation::{
+    binary::BinaryLimits,
+    math::{canonicalize_zero_f64, compensated_offset_2d, compensated_sum4_f64},
+};
 /// An authoritative coordinate and its unrounded translation residual.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct WidePosition2d {
@@ -76,11 +79,96 @@ mod sealed {
         fn translate(world: &mut World2dCore<Self>, delta: Self) -> Result<(), PhysicsError>
         where
             Self: WorldPos2;
+        fn moved_bodies(world: &World2dCore<Self>) -> &[BodyMoveRecord2d<Self::Transform>]
+        where
+            Self: WorldPos2;
+        fn snapshot_pose(snap: &World2dCoreSnapshot<Self>, id: BodyId) -> Option<Self::Transform>
+        where
+            Self: WorldPos2;
+        fn reconcile(
+            world: &mut World2dCore<Self>,
+            id: BodyId,
+            pose: Self::Transform,
+            lin_vel: Vec2,
+            ang_vel: f32,
+            policy: ReconcilePolicy,
+        ) -> Result<ReconcileOutcome, PhysicsError>
+        where
+            Self: WorldPos2;
+        fn reconcile_exceeds_threshold(
+            world: &World2dCore<Self>,
+            id: BodyId,
+            pose: Self::Transform,
+            lin_vel: Vec2,
+            ang_vel: f32,
+            policy: ReconcilePolicy,
+        ) -> Result<bool, PhysicsError>
+        where
+            Self: WorldPos2;
+        fn set_body_target_transform(
+            world: &mut World2dCore<Self>,
+            id: BodyId,
+            target: Self::Transform,
+            dt: f32,
+        ) -> Result<(), PhysicsError>
+        where
+            Self: WorldPos2;
+        fn set_kinematic_target(
+            world: &mut World2dCore<Self>,
+            id: BodyId,
+            p: Self,
+            q: Rot2,
+        ) -> Result<(), PhysicsError>
+        where
+            Self: WorldPos2;
+        fn pending_kinematic_target(
+            world: &World2dCore<Self>,
+            id: BodyId,
+        ) -> Option<Self::Transform>
+        where
+            Self: WorldPos2;
+        fn apply_force_at_point(
+            world: &mut World2dCore<Self>,
+            id: BodyId,
+            force: Vec2,
+            point: Self,
+        ) -> Result<(), PhysicsError>
+        where
+            Self: WorldPos2;
+        fn overlap_point(
+            world: &World2dCore<Self>,
+            point: Self,
+            filter: QueryFilter2d<'_>,
+            out: &mut Vec<ShapeId>,
+        ) -> Result<(), PhysicsError>
+        where
+            Self: WorldPos2;
+        fn state_digest(
+            world: &World2dCore<Self>,
+            mode: DigestMode,
+        ) -> Result<[u8; 32], PhysicsError>
+        where
+            Self: WorldPos2;
+        fn encode_binary(
+            world: &World2dCore<Self>,
+            out: &mut Vec<u8>,
+            registry: &CustomConstraintRegistry2d,
+        ) -> Result<(), PhysicsError>
+        where
+            Self: WorldPos2;
+        fn decode_binary(
+            world: &mut World2dCore<Self>,
+            bytes: &[u8],
+            registry: &CustomConstraintRegistry2d,
+            limits: BinaryLimits,
+        ) -> Result<(), PhysicsError>
+        where
+            Self: WorldPos2;
     }
 }
 /// Sealed position types supported by the 2D solver. Velocities and rotations remain f32.
 pub trait WorldPos2:
-    sealed::Sealed + Copy + Default + core::fmt::Debug + Send + Sync + 'static
+    sealed::Sealed + Copy + Default + core::fmt::Debug + PartialEq + Send + Sync + 'static
 {
     /// Additional position storage per solver row. Empty for local f32 positions.
     type History: Copy
@@ -97,7 +185,7 @@ pub trait WorldPos2:
     /// Split an authoritative transform into position and rotation.
     fn pose_parts(tf: Self::Transform) -> (Self, Rot2);
     /// Pose in the selected coordinate type.
-    type Transform: Copy + core::fmt::Debug + Send + Sync;
+    type Transform: Copy + Default + core::fmt::Debug + PartialEq + Send + Sync;
 }
 impl WorldPos2 for Vec2 {
     type History = [PoseHistory2d; 0];
@@ -131,6 +219,85 @@ impl sealed::Sealed for Vec2 {
     fn publish(_: &mut World2d) {}
     fn translate(world: &mut World2d, delta: Self) -> Result<(), PhysicsError> {
         world.shift_local(delta)
+    }
+    fn moved_bodies(world: &World2d) -> &[BodyMoveRecord2d<Transform2>] {
+        &world.moved_bodies
+    }
+    fn snapshot_pose(snap: &World2dSnapshot, id: BodyId) -> Option<Transform2> {
+        snap.f32_body_transform(id)
+    }
+    fn reconcile(
+        world: &mut World2d,
+        id: BodyId,
+        pose: Transform2,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        world.reconcile_body_state_f32(id, pose, lin_vel, ang_vel, policy)
+    }
+    fn reconcile_exceeds_threshold(
+        world: &World2d,
+        id: BodyId,
+        pose: Transform2,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<bool, PhysicsError> {
+        world.reconcile_exceeds_threshold_f32(id, pose, lin_vel, ang_vel, policy)
+    }
+    fn set_body_target_transform(
+        world: &mut World2d,
+        id: BodyId,
+        target: Transform2,
+        dt: f32,
+    ) -> Result<(), PhysicsError> {
+        world.set_body_target_transform_f32(id, target, dt)
+    }
+    fn set_kinematic_target(
+        world: &mut World2d,
+        id: BodyId,
+        p: Vec2,
+        q: Rot2,
+    ) -> Result<(), PhysicsError> {
+        world.set_kinematic_target_f32(id, p, q)
+    }
+    fn pending_kinematic_target(world: &World2d, id: BodyId) -> Option<Transform2> {
+        Some(world.target(id)?.local)
+    }
+    fn apply_force_at_point(
+        world: &mut World2d,
+        id: BodyId,
+        force: Vec2,
+        point: Vec2,
+    ) -> Result<(), PhysicsError> {
+        world.apply_force_at_point_f32(id, force, point)
+    }
+    fn overlap_point(
+        world: &World2d,
+        point: Vec2,
+        filter: QueryFilter2d<'_>,
+        out: &mut Vec<ShapeId>,
+    ) -> Result<(), PhysicsError> {
+        world.local_overlap_point_checked(point, filter, out)
+    }
+    fn state_digest(world: &World2d, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+        world.state_digest_f32(mode)
+    }
+    fn encode_binary(
+        world: &World2d,
+        out: &mut Vec<u8>,
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        world.encode_binary_f32(out, registry)
+    }
+    fn decode_binary(
+        world: &mut World2d,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+        limits: BinaryLimits,
+    ) -> Result<(), PhysicsError> {
+        world.decode_binary_f32(bytes, registry, limits)
     }
 }
 #[cfg(feature = "f64-world")]
@@ -186,6 +353,89 @@ impl sealed::Sealed for DVec2 {
     }
     fn translate(world: &mut World2dF64, delta: Self) -> Result<(), PhysicsError> {
         world.change_frame(world.origin, delta)
+    }
+    fn moved_bodies(world: &World2dF64) -> &[BodyMoveRecord2d<WorldTransform2F64>] {
+        &world.moves
+    }
+    fn snapshot_pose(snap: &World2dF64Snapshot, id: BodyId) -> Option<WorldTransform2F64> {
+        snap.f64_body_transform(id)
+    }
+    fn reconcile(
+        world: &mut World2dF64,
+        id: BodyId,
+        pose: WorldTransform2F64,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        world.reconcile_body_state_f64(id, pose, lin_vel, ang_vel, policy)
+    }
+    fn reconcile_exceeds_threshold(
+        world: &World2dF64,
+        id: BodyId,
+        pose: WorldTransform2F64,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<bool, PhysicsError> {
+        world.reconcile_exceeds_threshold_f64(id, pose, lin_vel, ang_vel, policy)
+    }
+    fn set_body_target_transform(
+        world: &mut World2dF64,
+        id: BodyId,
+        target: WorldTransform2F64,
+        dt: f32,
+    ) -> Result<(), PhysicsError> {
+        world.set_body_target_transform_f64(id, target, dt)
+    }
+    fn set_kinematic_target(
+        world: &mut World2dF64,
+        id: BodyId,
+        p: DVec2,
+        q: Rot2,
+    ) -> Result<(), PhysicsError> {
+        world.set_kinematic_target_f64(id, p, q)
+    }
+    fn pending_kinematic_target(world: &World2dF64, id: BodyId) -> Option<WorldTransform2F64> {
+        let t = world.target(id)?;
+        Some(WorldTransform2F64 {
+            p: t.world,
+            q: t.local.q,
+        })
+    }
+    fn apply_force_at_point(
+        world: &mut World2dF64,
+        id: BodyId,
+        force: Vec2,
+        point: DVec2,
+    ) -> Result<(), PhysicsError> {
+        world.apply_force_at_point_f64(id, force, point)
+    }
+    fn overlap_point(
+        world: &World2dF64,
+        point: DVec2,
+        filter: QueryFilter2d<'_>,
+        out: &mut Vec<ShapeId>,
+    ) -> Result<(), PhysicsError> {
+        world.overlap_point_f64_checked(point, filter, out)
+    }
+    fn state_digest(world: &World2dF64, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+        world.state_digest_f64(mode)
+    }
+    fn encode_binary(
+        world: &World2dF64,
+        out: &mut Vec<u8>,
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        world.encode_binary_f64(out, registry)
+    }
+    fn decode_binary(
+        world: &mut World2dF64,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+        limits: BinaryLimits,
+    ) -> Result<(), PhysicsError> {
+        world.decode_binary_f64(bytes, registry, limits)
     }
 }
 // Keep the absolute body and anchor separate until the fixture offset is known.
@@ -459,10 +709,6 @@ impl World2dF64 {
     #[inline]
     pub fn body_transform_f64(&self, body_id: BodyId) -> Option<WorldTransform2F64> {
         self.body_transform(body_id)
-    }
-    /// Published absolute poses for bodies that moved during the last step.
-    pub fn moved_bodies(&self) -> &[BodyMoveRecord2d<WorldTransform2F64>] {
-        &self.moves
     }
     /// Visit live handles and authoritative `f64` poses, including disabled and sleeping bodies.
     pub fn visit_bodies_f64(&self, f: impl FnMut(BodyId, WorldTransform2F64)) {

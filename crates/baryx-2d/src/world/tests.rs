@@ -377,7 +377,8 @@ fn hybrid_sleeping_queries_tie_break_and_replay_through_rebase() {
             Aabb2::new(-Vec2::X, Vec2::X),
             CollisionFilter::ALL,
             &mut all,
-        );
+        )
+        .unwrap();
         assert_eq!(all, [ids[0].1, ids[1].1, ids[2].1]);
         let start = -Vec2::X * 2.;
         assert_eq!(
@@ -1091,9 +1092,10 @@ fn absolute_queries_prune_distant_leaves() {
     for point in [false, true] {
         FILTER_VISITS.with(|v| v.set(0));
         if point {
-            w.overlap_point(p, QueryFilter2d::ALL, &mut out);
+            w.overlap_point(p, QueryFilter2d::ALL, &mut out).unwrap();
         } else {
-            w.query_aabb((p, p), QueryFilter2d::ALL, &mut out);
+            w.query_aabb_f64(p, p, QueryFilter2d::ALL, &mut out)
+                .unwrap();
         }
         assert_eq!(out, [ids[32]]);
         assert!(FILTER_VISITS.with(|v| v.get()) < 8);
@@ -1289,7 +1291,8 @@ fn deferred_bvh_publication_batches_sah_and_exposes_unsynced_queries() {
         Aabb2::new(Vec2::splat(-0.6), Vec2::splat(0.6)),
         QueryFilter2d::ALL,
         &mut hits,
-    );
+    )
+    .unwrap();
     assert_eq!(hits, [first_shape]);
     assert_eq!(
         w.project_point(Vec2::new(-0.8, 0.0), QueryFilter2d::ALL)
@@ -1336,7 +1339,8 @@ fn deferred_bvh_publication_batches_sah_and_exposes_unsynced_queries() {
         Aabb2::new(Vec2::new(-2.6, -0.6), Vec2::new(-1.4, 0.6)),
         QueryFilter2d::ALL,
         &mut hits,
-    );
+    )
+    .unwrap();
     assert!(hits.is_empty());
 }
 
@@ -1501,7 +1505,8 @@ fn unplaced_awake_proxy_returns_after_kinematic_overflow() {
             Aabb2::new(-Vec2::ONE, Vec2::ONE),
             QueryFilter2d::ALL,
             &mut hits,
-        );
+        )
+        .unwrap();
         assert_eq!(hits, [id]);
     }
 }

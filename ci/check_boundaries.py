@@ -727,7 +727,7 @@ def check_2d_3d_symmetry(errors: list[str]) -> None:
             "world",
             ("only_2d", "only_3d"),
             list((ROOT / "crates" / "baryx-2d" / "src").rglob("*.rs")),
-            [r"\bWorld2d\b", r"\$world\b"],
+            [r"\bWorld2dCore\b", r"\bWorld2d\b", r"\$world\b"],
             [],
             list((ROOT / "crates" / "baryx-3d" / "src").rglob("*.rs")),
             [r"\bWorld3dCore\b", r"\bWorld3d\b"],

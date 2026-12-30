@@ -189,8 +189,8 @@ extern crate std;
 
 pub use baryx_core as core;
 pub use baryx_core::{
-    AllFilters, FilterAnd, GroupFilterTable, GroupFilterTag, PureParallelContactFilter,
-    RollbackParticipant,
+    AllFilters, FilterAnd, GroupFilterTable, GroupFilterTag, OverThresholdAction,
+    PureParallelContactFilter, RollbackParticipant, TransactionError,
 };
 pub use baryx_foundation as foundation;
 

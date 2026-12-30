@@ -267,8 +267,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         Ok(Pos::pose(b.transform, history.as_ref(), false))
     }
-}
-impl World2d {
     /// Sets the linear and angular velocities of a kinematic body so it reaches `target` in `dt`
     /// seconds (`Box2D v3` `b2Body_SetTargetTransform`), waking touching or jointed bodies when
     /// the resulting motion exceeds the configured sleep thresholds.
@@ -277,6 +275,33 @@ impl World2d {
     /// does not snap its pose at end-of-step; call with the stationary pose to stop smoothly so
     /// resting dynamic riders can fall asleep.
     pub fn set_body_target_transform(
+        &mut self,
+        id: BodyId,
+        target: Pos::Transform,
+        dt: f32,
+    ) -> Res<()> {
+        Pos::set_body_target_transform(self, id, target, dt)
+    }
+
+    /// Prescribe the next kinematic end pose. Fixed rotation keeps the current orientation.
+    /// A successful step consumes the target and stops the body. Teleporting cancels it.
+    pub fn set_kinematic_target(&mut self, id: BodyId, p: Pos, q: Rot2) -> Res<()> {
+        Pos::set_kinematic_target(self, id, p, q)
+    }
+
+    /// Prescribed end pose of a live kinematic body, if any.
+    pub fn pending_kinematic_target(&self, id: BodyId) -> Option<Pos::Transform> {
+        Pos::pending_kinematic_target(self, id)
+    }
+
+    /// Return the prescribed target exactly, or predict the body origin and rotation
+    /// from the unconstrained substep motion. Sleeping bodies keep their current pose.
+    pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<Pos::Transform> {
+        self.predict_transform(id, dt)
+    }
+}
+impl World2d {
+    pub(super) fn set_body_target_transform_f32(
         &mut self,
         id: BodyId,
         target: Transform2,
@@ -289,9 +314,7 @@ impl World2d {
         self.set_body_target_transform_core(id, target.p - current.p, target.q, dt)
     }
 
-    /// Prescribe the next kinematic end pose. Fixed rotation keeps the current orientation.
-    /// A successful step consumes the target and stops the body. Teleporting cancels it.
-    pub fn set_kinematic_target(&mut self, id: BodyId, p: Vec2, q: Rot2) -> Res<()> {
+    pub(super) fn set_kinematic_target_f32(&mut self, id: BodyId, p: Vec2, q: Rot2) -> Res<()> {
         let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
         if !p.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -313,23 +336,10 @@ impl World2d {
             p - current.p,
         )
     }
-    /// Prescribed end pose of a live kinematic body, if any.
-    pub fn pending_kinematic_target(&self, id: BodyId) -> Option<Transform2> {
-        Some(self.target(id)?.local)
-    }
-
-    /// Return the prescribed target exactly, or predict the body origin and rotation
-    /// from the unconstrained substep motion. Sleeping bodies keep their current pose.
-    pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<Transform2> {
-        self.predict_transform(id, dt)
-    }
 }
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
-    /// Sets the linear and angular velocities of a kinematic body so it reaches `target`
-    /// (in authoritative `f64` world coordinates) in `dt` seconds, waking touching or jointed
-    /// bodies when the resulting motion exceeds the configured sleep thresholds.
-    pub fn set_body_target_transform(
+    pub(super) fn set_body_target_transform_f64(
         &mut self,
         id: BodyId,
         target: WorldTransform2F64,
@@ -347,8 +357,7 @@ impl World2dF64 {
         self.set_body_target_transform_core(id, delta_origin, target.q, dt)
     }
 
-    /// Prescribe the next kinematic end pose in authoritative world coordinates.
-    pub fn set_kinematic_target(&mut self, id: BodyId, p: DVec2, q: Rot2) -> Res<()> {
+    pub(super) fn set_kinematic_target_f64(&mut self, id: BodyId, p: DVec2, q: Rot2) -> Res<()> {
         let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
         if !p.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -375,18 +384,5 @@ impl World2dF64 {
             next,
             next.relative(old).sub_to_f32(DVec2::ZERO),
         )
-    }
-    /// Prescribed end pose in authoritative world coordinates, if any.
-    pub fn pending_kinematic_target(&self, id: BodyId) -> Option<WorldTransform2F64> {
-        let t = self.target(id)?;
-        Some(WorldTransform2F64 {
-            p: t.world,
-            q: t.local.q,
-        })
-    }
-
-    /// Return the target or predicted unconstrained pose in authoritative world coordinates.
-    pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<WorldTransform2F64> {
-        self.predict_transform(id, dt)
     }
 }

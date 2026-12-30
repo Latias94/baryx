@@ -6,6 +6,9 @@ mod geometry;
 mod peer_batch;
 mod root_motion;
 mod scene;
+pub use self::controller::CharacterSnapshot3d;
+#[cfg(feature = "f64-world")]
+pub use self::controller::CharacterSnapshot3dF64;
 pub use peer_batch::*;
 pub use root_motion::*;
 

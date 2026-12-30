@@ -130,17 +130,7 @@ pub struct QueryView2d<'a, W = World2d> {
     /// How the current epoch was published.
     pub kind: QueryEpoch2d,
 }
-impl QueryView2d<'_> {
-    /// Resolve a live fixture generation in constant time.
-    pub fn shape_owner(&self, id: ShapeId) -> Option<BodyId> {
-        if !self.world.shape_ids.is_valid(id.index, id.generation) {
-            return None;
-        }
-        Some(self.world.shapes.get(id.index as usize)?.body_id)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl QueryView2d<'_, World2dF64> {
+impl<Pos: WorldPos2> QueryView2d<'_, World2dCore<Pos>> {
     /// Resolve a live fixture generation in constant time.
     pub fn shape_owner(&self, id: ShapeId) -> Option<BodyId> {
         if !self.world.shape_ids.is_valid(id.index, id.generation) {

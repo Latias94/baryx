@@ -15,9 +15,9 @@ pub use peer_batch::{CharacterPairImpulse2d, CharacterPeerBatch2d, CharacterPush
 #[cfg(feature = "f64-world")]
 pub use peer_batch::{CharacterPeerBatch2dF64, CharacterPushPeer2dF64};
 
-pub use self::controller::CharacterVirtual2d;
+pub use self::controller::{CharacterSnapshot2d, CharacterVirtual2d};
 #[cfg(feature = "f64-world")]
-pub use self::controller::CharacterVirtual2dF64;
+pub use self::controller::{CharacterSnapshot2dF64, CharacterVirtual2dF64};
 
 use self::geometry::rotation_valid;
 use crate::state::*;

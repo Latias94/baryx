@@ -1328,18 +1328,25 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub fn restitution_combiner(&self) -> Option<MaterialCombinerFn> {
         self.restitution_combiner.as_ref().map(|c| c.0.clone())
     }
+    /// Accumulate a force and its moment about the center of mass atomically.
+    pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: Pos) -> Res {
+        Pos::apply_force_at_point(self, id, force, point)
+    }
 }
 impl World2d {
-    /// Accumulate a force and its moment about the center of mass atomically.
-    pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: Vec2) -> Res {
+    pub(super) fn apply_force_at_point_f32(&mut self, id: BodyId, force: Vec2, point: Vec2) -> Res {
         let i = self.dynamic_index(id)?;
         self.apply_force_with_arm(i, force, point - self.bodies[i].world_center)
     }
 }
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
-    /// Apply a force at an absolute world point.
-    pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: DVec2) -> Res {
+    pub(super) fn apply_force_at_point_f64(
+        &mut self,
+        id: BodyId,
+        force: Vec2,
+        point: DVec2,
+    ) -> Res {
         let i = self.dynamic_index(id)?;
         let arm = -self.bodies.center_offset(i, point);
         self.apply_force_with_arm(i, force, arm)

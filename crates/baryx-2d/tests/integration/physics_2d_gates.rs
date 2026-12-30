@@ -1132,9 +1132,11 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
                 w.cast_ray(ray, CollisionFilter::ALL).unwrap().body_id,
                 ids[2]
             );
-            w.query_aabb(bounds, CollisionFilter::ALL, &mut out);
+            w.query_aabb(bounds, CollisionFilter::ALL, &mut out)
+                .unwrap();
             assert_eq!(out.len(), 1);
-            w.overlap_point(Vec2::new(4.0, 0.5), CollisionFilter::ALL, &mut out);
+            w.overlap_point(Vec2::new(4.0, 0.5), CollisionFilter::ALL, &mut out)
+                .unwrap();
             assert_eq!(out.len(), 1);
             (
                 w.events().contacts.as_ptr(),

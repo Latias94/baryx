@@ -1,6 +1,7 @@
 //! Two-Tier CoW zero-allocation rollback snapshots and transactional restore for `World2d`.
 
 use super::*;
+use crate::TransactionError;
 
 /// Two-Tier CoW zero-allocation rollback snapshot of [`World2d`] (ADR-0008).
 #[derive(Clone, Debug, Default)]
@@ -133,26 +134,185 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     /// Run a fallible synchronization batch, including steps or keyframe restores.
     /// On error restore the prior publication as well as the simulation.
-    /// A failed rollback takes precedence over the original error.
-    pub fn try_sync_transaction<T, E: From<PhysicsError>>(
+    ///
+    /// Distinguishes recoverable operation errors ([`TransactionError::Operation`]) from fatal
+    /// snapshot rescue failures ([`TransactionError::RescueFailed`]). For zero-allocation
+    /// high-frequency transactions, prefer [`Self::try_sync_transaction_with_scratch`].
+    pub fn try_sync_transaction<T, E>(
         &mut self,
         run: impl FnOnce(&mut Self) -> Result<T, E>,
-    ) -> Result<T, E> {
-        let mut before = World2dCoreSnapshot::default();
-        self.capture_snapshot(&mut before);
-        let mut publication = self.sync_publication();
-        let moves = self.moves.clone();
-        let errors = self.move_errors.clone();
+    ) -> Result<T, TransactionError<E>> {
+        let mut scratch = SyncTransactionScratch2d::default();
+        self.try_sync_transaction_with_scratch(&mut scratch, run)
+    }
+
+    /// Run a fallible synchronization batch reusing caller-owned snapshot and publication scratch.
+    ///
+    /// Recycles the snapshot before returning so shared pages are released immediately while hot
+    /// buffer capacities stay warm across calls.
+    pub fn try_sync_transaction_with_scratch<T, E>(
+        &mut self,
+        scratch: &mut SyncTransactionScratch2d<Pos>,
+        run: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, TransactionError<E>> {
+        self.capture_snapshot(&mut scratch.before);
+        let owner = self.custom.owner.clone();
+        scratch.events.contacts.clone_from(&self.events.contacts);
+        scratch.events.sensors.clone_from(&self.events.sensors);
+        scratch
+            .events
+            .quarantined
+            .clone_from(&self.events.quarantined);
+        scratch
+            .events
+            .broken_joints
+            .clone_from(&self.events.broken_joints);
+        scratch.moved_bodies.clone_from(&self.moved_bodies);
+        scratch.log.clone_from(&self.last_log);
+        scratch.profile = self.profile.clone();
+        scratch.moves.clone_from(&self.moves);
+        scratch.move_errors.clone_from(&self.move_errors);
+        let epoch = self.epoch;
+        let epoch_kind = self.epoch_kind;
+        let friction = self.friction_combiner.clone();
+        let restitution = self.restitution_combiner.clone();
+
         let result = run(self);
-        if result.is_err() {
-            // A whole-world decode may have replaced the binding identity.
-            self.custom.owner = publication.owner.take();
-            self.restore_snapshot(&before)?;
-            self.restore_publication(publication, &before);
-            self.moves = moves;
-            self.move_errors = errors;
+        match result {
+            Ok(value) => {
+                self.recycle_snapshot(&mut scratch.before);
+                Ok(value)
+            }
+            Err(cause) => {
+                // A whole-world decode may have replaced the binding identity.
+                self.custom.owner = owner;
+                if let Err(rescue) = self.restore_snapshot(&scratch.before) {
+                    self.recycle_snapshot(&mut scratch.before);
+                    return Err(TransactionError::RescueFailed { cause, rescue });
+                }
+                self.events.contacts.clone_from(&scratch.events.contacts);
+                self.events.sensors.clone_from(&scratch.events.sensors);
+                self.events
+                    .quarantined
+                    .clone_from(&scratch.events.quarantined);
+                self.events
+                    .broken_joints
+                    .clone_from(&scratch.events.broken_joints);
+                self.moved_bodies.clone_from(&scratch.moved_bodies);
+                self.last_log.clone_from(&scratch.log);
+                self.profile = scratch.profile.clone();
+                self.epoch = epoch;
+                self.epoch_kind = epoch_kind;
+                self.friction_combiner = friction;
+                self.restitution_combiner = restitution;
+                (
+                    self.static_bvh_dirty,
+                    self.sleeping_bvh_dirty,
+                    self.awake_bvh_dirty,
+                ) = scratch.before.bvh_dirty;
+                self.moves.clone_from(&scratch.moves);
+                self.move_errors.clone_from(&scratch.move_errors);
+                self.recycle_snapshot(&mut scratch.before);
+                Err(TransactionError::Operation(cause))
+            }
         }
-        result
+    }
+
+    /// Counts unique awake broadphase candidate pairs (including static/sleeping/awake overlaps
+    /// and inactive sensor overlaps) up to `limit`, returning [`PhysicsError::CapacityExceeded`]
+    /// immediately if the budget is exceeded.
+    pub fn count_awake_candidate_pairs_up_to(&self, limit: usize) -> Result<usize, PhysicsError> {
+        let mut seen = alloc::collections::BTreeSet::<baryx_core::pair_table::PairKey>::new();
+        let mut push_pair = |a: u32, b: u32| -> Result<(), PhysicsError> {
+            let key = baryx_core::pair_table::PairKey::new(a, b);
+            if seen.insert(key) && seen.len() > limit {
+                return Err(PhysicsError::CapacityExceeded);
+            }
+            Ok(())
+        };
+        let mut visit_shape =
+            |id: u32, layer_mask: u8, require_sensor: bool| -> Result<(), PhysicsError> {
+                let Some(s) = self.shapes.get(id as usize) else {
+                    return Ok(());
+                };
+                if !s.alive {
+                    return Ok(());
+                }
+                let bi = s.body_id.index as usize;
+                let b = &self.bodies[bi];
+                if b.disabled || b.quarantined {
+                    return Ok(());
+                }
+                let aabb = s.shape.compute_aabb(self.fixture_transform(s));
+                if !aabb.min.is_finite() || !aabb.max.is_finite() {
+                    return Ok(());
+                }
+                let bounds = contacts::padded_bounds(aabb, &self.config);
+                let mut err: Result<(), PhysicsError> = Ok(());
+                self.visit_aabb_layers(layer_mask, bounds, s.filter, |other| {
+                    if err.is_err() || other == id {
+                        return;
+                    }
+                    let Some(o) = self.shapes.get(other as usize) else {
+                        return;
+                    };
+                    if require_sensor && !s.is_sensor && !o.is_sensor {
+                        return;
+                    }
+                    let key = ContactKey2d::new(id, other);
+                    if self.allowed_pair(key, &AllowAllContactFilter).is_none() {
+                        return;
+                    }
+                    let other_aabb = o.shape.compute_aabb(self.fixture_transform(o));
+                    if !other_aabb.min.is_finite() || !other_aabb.max.is_finite() {
+                        return;
+                    }
+                    let other_bounds = contacts::padded_bounds(other_aabb, &self.config);
+                    if !bounds.intersects(other_bounds) {
+                        return;
+                    }
+                    err = push_pair(id, other);
+                });
+                err
+            };
+        for &bi in &self.active {
+            if !self.bodies[bi].awake {
+                continue;
+            }
+            let mut sid = self.bodies[bi].first_shape;
+            while let Some(s) = self.shapes.get(sid as usize) {
+                let next = s.next_body_shape;
+                visit_shape(sid, contacts::LAYER_ALL, false)?;
+                sid = next;
+            }
+        }
+        for &sid in &self.inactive_sensors {
+            visit_shape(sid, contacts::LAYER_STATIC | contacts::LAYER_SLEEPING, true)?;
+        }
+        Ok(seen.len())
+    }
+
+    /// Validates that live bodies, shapes, dense-slot ceilings, spare pages, and next-step awake
+    /// broadphase candidate pairs all fit within the requested rollback capacity budget.
+    pub fn validate_rollback_capacity(
+        &self,
+        bodies: usize,
+        shapes: usize,
+        pairs: usize,
+        pages: usize,
+    ) -> Result<(), PhysicsError> {
+        if bodies < self.body_count()
+            || shapes < self.shape_ids.live_count()
+            || pairs < self.candidate_pairs.len()
+            || [bodies, shapes, pairs]
+                .into_iter()
+                .any(|n| n > baryx_core::MAX_DENSE_SLOTS)
+            || pages > 8192
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        self.count_awake_candidate_pairs_up_to(pairs)?;
+        Ok(())
     }
 
     pub(super) fn sync_publication(&self) -> SyncPublication {
@@ -167,26 +327,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             friction: self.friction_combiner.clone(),
             restitution: self.restitution_combiner.clone(),
         }
-    }
-
-    pub(super) fn restore_publication(
-        &mut self,
-        saved: SyncPublication,
-        before: &World2dCoreSnapshot<Pos>,
-    ) {
-        self.events = saved.events;
-        self.moved_bodies = saved.moves;
-        self.last_log = saved.log;
-        self.profile = saved.profile;
-        self.epoch = saved.epoch;
-        self.epoch_kind = saved.kind;
-        self.friction_combiner = saved.friction;
-        self.restitution_combiner = saved.restitution;
-        (
-            self.static_bvh_dirty,
-            self.sleeping_bvh_dirty,
-            self.awake_bvh_dirty,
-        ) = before.bvh_dirty;
     }
 
     /// Restores the world state bit-for-bit from `snapshot` (**0 steady-state allocations**).
@@ -532,16 +672,32 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .try_reserve_directories(pages, bodies.div_ceil(256))
     }
 }
-impl World2d {
-    /// Replace the caller's move buffer, retaining its capacity.
-    pub fn copy_moved_bodies_into(&self, out: &mut Vec<BodyMoveRecord2d>) {
-        out.clone_from(&self.moved_bodies);
-    }
+
+/// Reusable transaction buffer for zero-allocation [`World2dCore::try_sync_transaction_with_scratch`].
+pub struct SyncTransactionScratch2d<Pos: WorldPos2 = Vec2> {
+    before: World2dCoreSnapshot<Pos>,
+    events: StepEvents,
+    moved_bodies: Vec<BodyMoveRecord2d>,
+    log: DeterminismLog,
+    profile: StepProfile2d,
+    moves: Vec<BodyMoveRecord2d<Pos::Transform>>,
+    move_errors: Vec<[DVec2; 2]>,
 }
+
+/// Double-precision reusable transaction buffer for [`World2dF64`].
 #[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Replace the caller's move buffer with absolute world transforms.
-    pub fn copy_moved_bodies_into(&self, out: &mut Vec<BodyMoveRecord2d<WorldTransform2F64>>) {
-        out.clone_from(&self.moves);
+pub type SyncTransactionScratch2dF64 = SyncTransactionScratch2d<DVec2>;
+
+impl<Pos: WorldPos2> Default for SyncTransactionScratch2d<Pos> {
+    fn default() -> Self {
+        Self {
+            before: World2dCoreSnapshot::default(),
+            events: StepEvents::default(),
+            moved_bodies: Vec::new(),
+            log: DeterminismLog::default(),
+            profile: StepProfile2d::default(),
+            moves: Vec::new(),
+            move_errors: Vec::new(),
+        }
     }
 }
