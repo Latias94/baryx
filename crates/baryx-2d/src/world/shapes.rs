@@ -63,6 +63,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         };
         Ok(shape)
     }
+    pub(super) fn check_shape_capacity(&self, additional: usize) -> Result<(), PhysicsError> {
+        let total = self
+            .shape_ids
+            .live_count()
+            .checked_add(additional)
+            .ok_or(PhysicsError::CapacityExceeded)?;
+        if total > baryx_core::MAX_DENSE_SLOTS || self.limits.is_some_and(|l| total > l.1) {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        Ok(())
+    }
     /// Attaches a shape to `body_id` (`1:N` topology) and recomputes body mass properties.
     /// The first non-sensor shape on a dynamic body must supply positive mass.
     pub fn attach_shape(
@@ -76,12 +87,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if body_type == BodyType::Dynamic && !shape.is_sensor {
             self.recompute_body_mass(&mut body, &shape, false)?;
         }
-        if self
-            .limits
-            .is_some_and(|l| self.shape_ids.live_count() >= l.1)
-        {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        self.check_shape_capacity(1)?;
         if self.shape_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
             return Err(PhysicsError::CapacityExceeded);
         }

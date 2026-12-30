@@ -333,13 +333,20 @@ impl<P: WorldPos3> World3dCore<P> {
                 .get((slot.set_index - FIRST_SLEEPING_SET) as usize)
                 .and_then(Option::as_ref)
                 .ok_or(BAD)?;
-            check(
-                !self
-                    .s
-                    .custom
-                    .sleep_preventing_bodies(&self.s)
-                    .any(|b| slab.bodies.binary_search_by_key(&b, |s| s.id).is_ok()),
-            )?;
+            let in_slab = |b: BodyId| slab.bodies.binary_search_by_key(&b, |s| s.id).is_ok();
+            let mut live_supports = Vec::new();
+            for obj in self.s.custom.sleep_preventing_objects(&self.s) {
+                check(!obj.bodies().iter().copied().any(in_slab))?;
+                live_supports.clear();
+                obj.dynamic_support_bodies(&mut live_supports);
+                check(!live_supports.iter().copied().any(|id| {
+                    self.s.slot(id).is_ok_and(|slot| {
+                        slot.body_type() == BodyType::Dynamic
+                            && slot.set_index != SET_DISABLED
+                            && slot.flags() & body_flags::QUARANTINED == 0
+                    }) && in_slab(id)
+                }))?;
+            }
             return Ok(());
         }
         self.resolve_custom_supports();

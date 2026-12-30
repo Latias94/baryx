@@ -170,8 +170,14 @@ fn options_round_trip_and_branch_replay_exactly() {
 fn batch_failures_preserve_output_publication_and_generations() {
     let mut w = World2d::new();
     let initial = bytes(&w);
+    let initial_physics = w.state_digest(DigestMode::Semantic).unwrap();
     w.reserve_rollback_capacity(8, 8, 16, 4).unwrap();
-    assert_eq!(bytes(&w), initial);
+    let reserved = bytes(&w);
+    assert_ne!(reserved, initial);
+    assert_eq!(
+        w.state_digest(DigestMode::Semantic).unwrap(),
+        initial_physics
+    );
     let good = BodyBatchItem2d {
         body: BodyDesc2d::dynamic_at(Vec2::Y),
         shapes: &[disk()],
@@ -193,7 +199,7 @@ fn batch_failures_preserve_output_publication_and_generations() {
     };
     assert!(w.create_bodies_batch(&[good, bad, good], &mut ids).is_err());
     assert_eq!(ids, [BodyId::NULL]);
-    assert_eq!(bytes(&w), initial);
+    assert_eq!(bytes(&w), reserved);
     let second = BodyBatchItem2d {
         body: BodyDesc2d::dynamic_at(Vec2::X),
         enabled: false,

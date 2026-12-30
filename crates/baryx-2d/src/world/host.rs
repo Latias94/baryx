@@ -643,17 +643,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         if !self.bodies[i].awake {
             let root = self.bodies[i].island_root;
-            if self
-                .custom
-                .sleep_preventing_bodies(&self.body_ids, &self.bodies)
-                .any(|b| {
+            if self.custom.has_sleep_preventing_for(
+                &self.body_ids,
+                &self.body_slots,
+                &self.bodies,
+                |b| {
                     b == id
                         || self
                             .bodies
                             .get(b.index as usize)
                             .is_some_and(|body| !body.awake && body.island_root == root)
-                })
-            {
+                },
+            ) {
                 return Err(PhysicsError::InvalidParameter);
             }
             return Ok(());

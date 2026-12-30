@@ -12,21 +12,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Ok(());
         }
         let capacity = PhysicsError::CapacityExceeded;
-        let fixtures = items.iter().try_fold(self.shape_ids.live_count(), |n, x| {
-            n.checked_add(x.shapes.len()).ok_or(capacity)
-        })?;
+        let count = items
+            .iter()
+            .try_fold(0usize, |n, x| n.checked_add(x.shapes.len()).ok_or(capacity))?;
+        self.check_shape_capacity(count)?;
         if self
             .limits
-            .is_some_and(|l| items.len() > l.0.saturating_sub(self.body_count()) || fixtures > l.1)
+            .is_some_and(|l| items.len() > l.0.saturating_sub(self.body_count()))
         {
             return Err(capacity);
         }
-        if items.len() > baryx_core::MAX_DENSE_SLOTS.saturating_sub(self.body_count())
-            || fixtures > baryx_core::MAX_DENSE_SLOTS
-        {
+        if items.len() > baryx_core::MAX_DENSE_SLOTS.saturating_sub(self.body_count()) {
             return Err(capacity);
         }
-        let count = fixtures - self.shape_ids.live_count();
         let base = self.shapes.len();
         if base
             .checked_add(count)

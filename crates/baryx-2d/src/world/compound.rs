@@ -101,6 +101,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let mut slots = self.shape_ids.clone();
             let mut next = self.bodies[body.index as usize];
             let count = desc.child_count();
+            self.check_shape_capacity(count)?;
             if base
                 .checked_add(count)
                 .is_none_or(|n| n > u32::MAX as usize)

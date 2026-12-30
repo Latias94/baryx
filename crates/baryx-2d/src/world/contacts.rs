@@ -585,7 +585,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.pair_table
             .prune_separated_for_moved(&self.changed_shapes, |_, _| false);
         let mut result = Ok(());
+        let pair_limit = self.limits.map(|l| l.2);
+        let mut tight_overlaps = 0usize;
+        let pad = Vec2::splat(max_f32(
+            self.config.speculative_distance,
+            self.config.linear_slop,
+        ));
         for &id in &self.changed_shapes {
+            if result.is_err() {
+                break;
+            }
             let Some(p) = self.shape_proxies[id as usize] else {
                 continue;
             };
@@ -597,11 +606,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let Some(proxy) = tree.proxy(p.handle) else {
                 continue;
             };
+            let a_tight = self.shapes[id as usize].aabb;
+            let a_padded = Aabb2::new(a_tight.min - pad, a_tight.max + pad);
             for (other_tree, layer) in [
                 (&self.awake_bvh, Layer::Awake),
                 (&self.static_bvh, Layer::Static),
                 (&self.sleeping_bvh, Layer::Sleeping),
             ] {
+                if result.is_err() {
+                    break;
+                }
                 let inactive = layer != Layer::Awake && p.layer != Layer::Awake;
                 if layer == Layer::Static && p.layer == Layer::Static {
                     continue;
@@ -614,7 +628,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     proxy.filter,
                     self.config.simd_mode,
                     |other| {
-                        if (mask[other as usize] && other <= id)
+                        if result.is_err()
+                            || (mask[other as usize] && other <= id)
                             || (inactive && !p.sensor && !self.shapes[other as usize].is_sensor)
                         {
                             return;
@@ -623,7 +638,20 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         let (a, b) = key.shapes();
                         let a = self.shapes[a as usize].body_id.index;
                         let b = self.shapes[b as usize].body_id.index;
-                        if a != b && result.is_ok() {
+                        if a != b {
+                            if let Some(limit) = pair_limit
+                                && self.pair_table.find(key).is_none()
+                            {
+                                let o_tight = self.shapes[other as usize].aabb;
+                                let o_padded = Aabb2::new(o_tight.min - pad, o_tight.max + pad);
+                                if a_padded.intersects(o_padded) {
+                                    tight_overlaps += 1;
+                                    if tight_overlaps > limit {
+                                        result = Err(PhysicsError::CapacityExceeded);
+                                        return;
+                                    }
+                                }
+                            }
                             result = self.pair_table.insert_or_touch(key, a, b).map(|_| ());
                         }
                     },

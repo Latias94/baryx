@@ -564,6 +564,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     .then(a.sensor_shape.raw().cmp(&b.sensor_shape.raw()))
                     .then(a.visitor_shape.raw().cmp(&b.visitor_shape.raw()))
             });
+            let pair_limit = self.limits.map_or(usize::MAX, |l| l.2);
+            let mut emitted_passes = 0usize;
             for sh in &sensor_hits {
                 let key = ContactKey2d::new(sh.sensor_idx, sh.visitor_idx);
                 if self
@@ -589,6 +591,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let end_touching =
                     end_m.point_count > 0 && end_m.points().iter().any(|p| p.separation <= 0.0);
                 if !end_touching {
+                    if emitted_passes >= pair_limit {
+                        self.sweep_sensor_hits = sensor_hits;
+                        return Err(PhysicsError::CapacityExceeded);
+                    }
+                    emitted_passes += 1;
                     self.events.sensors.push(SensorEvent {
                         sensor_shape: sh.sensor_shape,
                         visitor_shape: sh.visitor_shape,

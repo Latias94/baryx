@@ -293,37 +293,53 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let mut count = 0;
         let mut same = true;
         let mut overflow = false;
-        let mut emit = |pair| {
-            if overflow {
-                return;
+        let push_pair = |raw: &mut alloc::vec::Vec<(u32, u32)>,
+                         count: &mut usize,
+                         same: &mut bool,
+                         pair: (u32, u32)|
+         -> bool {
+            if *count == pair_limit {
+                return false;
             }
-            if count == pair_limit {
-                overflow = true;
-                return;
-            }
-            if let Some(old) = raw.get_mut(count) {
+            if let Some(old) = raw.get_mut(*count) {
                 if *old != pair {
-                    same = false;
+                    *same = false;
                     *old = pair;
                 }
             } else {
-                same = false;
+                *same = false;
                 raw.push(pair);
             }
-            count += 1;
+            *count += 1;
+            true
         };
         for &i in &self.active {
+            if overflow {
+                break;
+            }
             self.pair_table.visit_body_pairs(i as u32, |key| {
+                if overflow {
+                    return;
+                }
                 let (a, b) = key.shapes();
                 let first = self.shapes[a as usize].body_id.index as usize;
-                if (first == i || !self.bodies[first].awake) && padded(a).intersects(padded(b)) {
-                    emit((a, b));
+                if (first == i || !self.bodies[first].awake)
+                    && padded(a).intersects(padded(b))
+                    && !push_pair(raw, &mut count, &mut same, (a, b))
+                {
+                    overflow = true;
                 }
             });
         }
         for &sensor in &self.inactive_sensors {
+            if overflow {
+                break;
+            }
             let owner = self.shapes[sensor as usize].body_id.index;
             self.pair_table.visit_body_pairs(owner, |key| {
+                if overflow {
+                    return;
+                }
                 let (a, b) = key.shapes();
                 let sa = &self.shapes[a as usize];
                 let sb = &self.shapes[b as usize];
@@ -331,8 +347,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     && !self.bodies[sa.body_id.index as usize].awake
                     && !self.bodies[sb.body_id.index as usize].awake
                     && padded(a).intersects(padded(b))
+                    && !push_pair(raw, &mut count, &mut same, (a, b))
                 {
-                    emit((a, b));
+                    overflow = true;
                 }
             });
         }

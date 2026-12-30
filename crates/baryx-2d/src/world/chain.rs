@@ -210,6 +210,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let segments =
             build_chain_segments_2d(&desc.points, desc.is_loop, desc.ghost_prev, desc.ghost_next)?;
         let seg_count = segments.len();
+        self.check_shape_capacity(seg_count)?;
         if desc.materials.len() != 1 && desc.materials.len() != seg_count {
             return Err(PhysicsError::InvalidParameter);
         }

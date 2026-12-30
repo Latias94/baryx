@@ -525,6 +525,41 @@ impl Custom2d {
             .flat_map(|b| b.object.bodies().iter().chain(b.supports.iter()).copied())
     }
 
+    /// Read-only sleep-prevention check querying live `dynamic_support_bodies` so
+    /// already-sleeping bodies observe newly registered or edited constraints before
+    /// the next step without mutating cached support lists.
+    pub(super) fn has_sleep_preventing_for(
+        &self,
+        body_ids: &IdPool,
+        body_slots: &PagedCowVec<BodySlot, 256>,
+        bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
+        predicate: impl Fn(BodyId) -> bool,
+    ) -> bool {
+        let mut live_supports = Vec::new();
+        for b in &self.blocks {
+            if !b.block_is_active(body_ids, bodies) || !b.object.prevents_sleep() {
+                continue;
+            }
+            if b.object.bodies().iter().copied().any(&predicate) {
+                return true;
+            }
+            live_supports.clear();
+            b.object.dynamic_support_bodies(&mut live_supports);
+            if live_supports.iter().copied().any(|id| {
+                body_ids.is_valid(id.index, id.generation)
+                    && body_slots
+                        .get(id.index as usize)
+                        .is_some_and(|s| s.body_type() == BodyType::Dynamic)
+                    && !bodies[id.index as usize].disabled
+                    && !bodies[id.index as usize].quarantined
+                    && predicate(id)
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &mut self,

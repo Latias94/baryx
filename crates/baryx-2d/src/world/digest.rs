@@ -144,6 +144,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if self.prev_substep_h > 0.0 {
                 h.push_f32(self.prev_substep_h)?;
             }
+            if let Some((bodies, shapes, pairs)) = self.limits {
+                h.push_u32(0x4C49_4D32);
+                h.push_u64(bodies as u64);
+                h.push_u64(shapes as u64);
+                h.push_u64(pairs as u64);
+            }
             hash_config(h, &self.config)?;
             self.hash_pool_state(h);
         }

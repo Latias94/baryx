@@ -221,7 +221,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     removals: lifecycle::RemovalIndex,
     graph: ConstraintGraph,
     joint_topology_len: Option<usize>,
-    trial: trial::StepTrial,
+    trial: Option<Box<trial::StepTrial>>,
     undo: trial::Undo,
     islands: ActiveIslands,
     sleep_flags: Vec<SleepFlags>,

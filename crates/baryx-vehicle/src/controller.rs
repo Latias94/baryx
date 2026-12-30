@@ -448,6 +448,8 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
         wheel_tolerance.validate()?;
         require(wheels.len() == self.core.desc.wheels.len())?;
         let mut frame = self.core.frame(world)?.clone();
+        let prev_prevents_sleep =
+            VehicleConstraint::<P>::frame_prevents_sleep(&frame, &self.core.desc);
         require(frame.prepared_tick != Some(world.step_index()))?;
         if matches!(frame.controls, Controls::Tracked(_)) {
             let side = wheels.len() / 2;
@@ -541,6 +543,8 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
         let chassis = self.core.chassis;
         let constraint_id = self.core.constraint_id;
         let wheel_descs = &self.core.desc.wheels;
+        let next_prevents_sleep =
+            VehicleConstraint::<P>::frame_prevents_sleep(&frame, &self.core.desc);
         let mut chassis_policy = policy;
         if authoritative_sleeping == Some(false) {
             chassis_policy.preserve_sleep = false;
@@ -557,8 +561,11 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
             let already_sleeping = world.is_body_awake(chassis) == Some(false);
             if result == ReconcileOutcome::Skipped
                 && !wheels_exceeded_tolerance
-                && (!force_sleep || already_sleeping)
+                && (!force_sleep || (already_sleeping && !prev_prevents_sleep))
             {
+                if force_sleep {
+                    world.set_body_sleeping(chassis, true)?;
+                }
                 return Ok(ReconcileOutcome::Skipped);
             }
             if result == ReconcileOutcome::Teleported {
@@ -584,7 +591,8 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
                     };
                 }
             }
-            let block = VehicleConstraint::<P>::edit_state(world, constraint_id, false)?;
+            let wake_for_wheels = !force_sleep && next_prevents_sleep;
+            let block = VehicleConstraint::<P>::edit_state(world, constraint_id, wake_for_wheels)?;
             if result == ReconcileOutcome::Teleported {
                 block.pairs.clear();
             }
@@ -595,7 +603,10 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
                 world.set_body_sleeping(chassis, true)?;
             }
             Ok(
-                if (slept_changed || wheels_exceeded_tolerance || wheels_changed_exact)
+                if (slept_changed
+                    || wheels_exceeded_tolerance
+                    || wheels_changed_exact
+                    || (force_sleep && prev_prevents_sleep))
                     && result == ReconcileOutcome::Skipped
                 {
                     ReconcileOutcome::SoftReconciled

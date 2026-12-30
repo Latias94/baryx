@@ -300,7 +300,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
         for &sid in &self.inactive_sensors {
-            visit_shape(sid, contacts::LAYER_STATIC | contacts::LAYER_SLEEPING, true)?;
+            let Some(s) = self.shapes.get(sid as usize) else {
+                continue;
+            };
+            let is_static = self
+                .body_slots
+                .get(s.body_id.index as usize)
+                .is_some_and(|slot| slot.body_type() == BodyType::Static);
+            let mask = if is_static {
+                contacts::LAYER_SLEEPING
+            } else {
+                contacts::LAYER_STATIC | contacts::LAYER_SLEEPING
+            };
+            visit_shape(sid, mask, true)?;
         }
         Ok(seen.len())
     }
@@ -494,6 +506,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .clone_from(&snapshot.sleeping_contacts);
         self.changed_statics.clone_from(&snapshot.changed_statics);
         self.contacts.clear();
+        self.candidate_pairs.clear();
         self.joints_dirty = true;
         self.contacts.extend_from_slice(&snapshot.contacts);
         self.pending_lifecycle_events
@@ -692,10 +705,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.passages, pairs)?;
         reserve(&mut self.latches, pairs)?;
         reserve(&mut self.events.contacts, pairs)?;
-        reserve(&mut self.events.sensors, pairs)?;
+        reserve(&mut self.events.sensors, pairs.saturating_mul(2))?;
+        reserve(&mut self.sweep_sensor_hits, pairs)?;
         self.pending_lifecycle_events.try_reserve(pairs)?;
         let joint_budget = self.joints.len().max(pairs);
-        self.trial.try_reserve(bodies, pairs, joint_budget)?;
+        self.trial_mut().try_reserve(bodies, pairs, joint_budget)?;
         self.undo.try_reserve(bodies, pairs, joint_budget)?;
         self.user_pool.try_reserve_pages_only(pages)?;
         self.user_pool

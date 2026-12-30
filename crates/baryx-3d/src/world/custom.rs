@@ -589,6 +589,15 @@ impl Custom {
             .filter(move |b| b.enabled(s) && b.object.prevents_sleep())
             .flat_map(|b| b.object.bodies().iter().chain(b.supports.iter()).copied())
     }
+    pub(super) fn sleep_preventing_objects<'a, P: WorldPos3>(
+        &'a self,
+        s: &'a State<P>,
+    ) -> impl Iterator<Item = &'a dyn UserConstraint3d> + 'a {
+        self.blocks
+            .iter()
+            .filter(move |b| b.enabled(s) && b.object.prevents_sleep())
+            .map(|b| &*b.object as &dyn UserConstraint3d)
+    }
     fn unlink_block(block: &Block, g: &mut PersistentIslandGraph) {
         for id in block
             .object

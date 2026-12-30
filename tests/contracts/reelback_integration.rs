@@ -999,3 +999,314 @@ fn p2_generic_world2d_core_host_parity_f32_and_f64() {
         );
     }
 }
+
+#[test]
+fn audit_regressions_2d_limits_binary_sleep_and_vehicle() {
+    // 1. P1-2: attach_chain & attach_mutable_compound obey 2D hard shape limits atomically.
+    let mut w = World2d::new();
+    let ground = w
+        .create_body(d2::BodyDesc2d::static_at(d2::Vec2::ZERO))
+        .unwrap();
+    w.reserve_rollback_capacity(2, 1, 4, 2).unwrap();
+    let before = w.state_digest(d2::DigestMode::ExactInternal).unwrap();
+    let chain_desc = d2::ChainDesc2d::open(vec![
+        d2::Vec2::new(0.0, 0.0),
+        d2::Vec2::new(1.0, 0.0),
+        d2::Vec2::new(2.0, 0.0),
+    ]);
+    assert_eq!(
+        w.attach_chain(ground, &chain_desc),
+        Err(d2::PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(
+        w.state_digest(d2::DigestMode::ExactInternal).unwrap(),
+        before
+    );
+    let mut compound = d2::MutableCompoundShape2d::new();
+    compound
+        .add_child_desc(d2::CompoundChild2d::new(
+            d2::Shape2d::Circle(d2::Circle2d::try_new(0.25).unwrap()),
+            d2::Transform2::IDENTITY,
+            1.0,
+        ))
+        .unwrap();
+    compound
+        .add_child_desc(d2::CompoundChild2d::new(
+            d2::Shape2d::Circle(d2::Circle2d::try_new(0.25).unwrap()),
+            d2::Transform2::IDENTITY,
+            1.0,
+        ))
+        .unwrap();
+    assert_eq!(
+        w.attach_mutable_compound(ground, &compound),
+        Err(d2::PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(
+        w.state_digest(d2::DigestMode::ExactInternal).unwrap(),
+        before
+    );
+
+    // 2. P1-3: 2D binary roundtrip persists hard rollback limits and ExactInternal hashes them.
+    let mut unreserved = World2d::new();
+    let u_body = unreserved
+        .create_body(d2::BodyDesc2d::static_at(d2::Vec2::ZERO))
+        .unwrap();
+    unreserved
+        .attach_shape(
+            u_body,
+            d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    let mut reserved = unreserved.clone();
+    reserved.reserve_rollback_capacity(1, 1, 2, 2).unwrap();
+    assert_ne!(
+        unreserved
+            .state_digest(d2::DigestMode::ExactInternal)
+            .unwrap(),
+        reserved
+            .state_digest(d2::DigestMode::ExactInternal)
+            .unwrap()
+    );
+    let mut wire = Vec::new();
+    reserved.encode_binary_state(&mut wire).unwrap();
+    let mut decoded = World2d::new();
+    decoded.decode_binary_state(&wire).unwrap();
+    assert_eq!(
+        decoded.state_digest(d2::DigestMode::ExactInternal).unwrap(),
+        reserved
+            .state_digest(d2::DigestMode::ExactInternal)
+            .unwrap()
+    );
+    assert_eq!(
+        decoded.create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::Y)),
+        Err(d2::PhysicsError::CapacityExceeded)
+    );
+
+    // 3. P1-4, P2-2, P2-3: failed 2D step preserves unsorted active order in BARYXWLD,
+    //    profile, and candidate_pairs; restore_snapshot clears stale candidate_pairs.
+    let mut w_order = World2d::new();
+    let b0 = w_order
+        .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 0.0)))
+        .unwrap();
+    let b1 = w_order
+        .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 0.0)))
+        .unwrap();
+    let b2 = w_order
+        .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(10.0, 0.0)))
+        .unwrap();
+    for b in [b0, b1, b2] {
+        w_order
+            .attach_shape(
+                b,
+                d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+    }
+    w_order.step(DT).unwrap();
+    let profile_before = w_order.step_profile().clone();
+    // Create an unsorted `active` list by destroying slot 0 and recreating it without sync_queries,
+    // and add a third overlapping circle at the origin so next step needs 3 pairs (> limit 1).
+    w_order.destroy_body(b0).unwrap();
+    let b0_new = w_order
+        .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 0.0)))
+        .unwrap();
+    let b3 = w_order
+        .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 0.0)))
+        .unwrap();
+    for b in [b0_new, b3] {
+        w_order
+            .attach_shape(
+                b,
+                d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+    }
+    w_order.reserve_rollback_capacity(5, 5, 1, 2).unwrap();
+    let mut before_bytes = Vec::new();
+    w_order.encode_binary_state(&mut before_bytes).unwrap();
+    assert_eq!(w_order.step(DT), Err(d2::PhysicsError::CapacityExceeded));
+    let mut after_bytes = Vec::new();
+    w_order.encode_binary_state(&mut after_bytes).unwrap();
+    assert_eq!(
+        after_bytes, before_bytes,
+        "failed 2D step mutated unsynced active order in BARYXWLD"
+    );
+    assert_eq!(
+        w_order.step_profile().broadphase_pairs,
+        profile_before.broadphase_pairs
+    );
+
+    // P2-2: restoring a zero-overlap snapshot clears stale candidate_pairs from another branch.
+    let mut w_snap = World2d::new();
+    let s0 = w_snap
+        .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(-5.0, 0.0)))
+        .unwrap();
+    let s1 = w_snap
+        .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(5.0, 0.0)))
+        .unwrap();
+    for s in [s0, s1] {
+        w_snap
+            .attach_shape(
+                s,
+                d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+    }
+    w_snap.step(DT).unwrap();
+    let mut snap0 = d2::World2dSnapshot::default();
+    w_snap.capture_snapshot(&mut snap0);
+    w_snap
+        .set_body_transform(
+            s1,
+            d2::Transform2 {
+                p: d2::Vec2::new(-5.0, 0.0),
+                q: d2::Rot2::IDENTITY,
+            },
+        )
+        .unwrap();
+    w_snap.step(DT).unwrap();
+    w_snap.restore_snapshot(&snap0).unwrap();
+    w_snap.validate_rollback_capacity(2, 2, 0, 2).unwrap();
+    w_snap.reserve_rollback_capacity(2, 2, 0, 2).unwrap();
+
+    // 4. P2-1: 2D static-sensor vs static shape is NOT counted against pair budget.
+    let mut w_ss = World2d::new();
+    let st_a = w_ss
+        .create_body(d2::BodyDesc2d::static_at(d2::Vec2::ZERO))
+        .unwrap();
+    let st_b = w_ss
+        .create_body(d2::BodyDesc2d::static_at(d2::Vec2::ZERO))
+        .unwrap();
+    let mut sensor_desc =
+        d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap()));
+    sensor_desc.is_sensor = true;
+    w_ss.attach_shape(st_a, sensor_desc).unwrap();
+    w_ss.attach_shape(
+        st_b,
+        d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    w_ss.sync_queries().unwrap();
+    assert_eq!(w_ss.count_awake_candidate_pairs_up_to(4), Ok(0));
+    w_ss.validate_rollback_capacity(2, 2, 0, 2).unwrap();
+    w_ss.reserve_rollback_capacity(2, 2, 0, 2).unwrap();
+    w_ss.step(DT).unwrap();
+
+    // 5. P2-4: 2D high-speed CCD sensor sweep honors hard pair_limit.
+    let mut w_ccd = World2d::try_with_config(d2::Vec2::ZERO, Default::default()).unwrap();
+    let gate = w_ccd
+        .create_body(d2::BodyDesc2d::static_at(d2::Vec2::new(5.0, 0.0)))
+        .unwrap();
+    let mut gate_shape =
+        d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap()));
+    gate_shape.is_sensor = true;
+    w_ccd.attach_shape(gate, gate_shape).unwrap();
+    let mut bullet_desc = d2::BodyDesc2d::dynamic_at(d2::Vec2::ZERO);
+    bullet_desc.is_bullet = true;
+    bullet_desc.linear_velocity = d2::Vec2::new(600.0, 0.0);
+    let bullet = w_ccd.create_body(bullet_desc).unwrap();
+    w_ccd
+        .attach_shape(
+            bullet,
+            d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.25).unwrap())),
+        )
+        .unwrap();
+    w_ccd.reserve_rollback_capacity(2, 2, 0, 2).unwrap();
+    let ccd_before = w_ccd.state_digest(d2::DigestMode::ExactInternal).unwrap();
+    assert_eq!(w_ccd.step(DT), Err(d2::PhysicsError::CapacityExceeded));
+    assert_eq!(
+        w_ccd.state_digest(d2::DigestMode::ExactInternal).unwrap(),
+        ccd_before
+    );
+    w_ccd.reserve_rollback_capacity(2, 2, 1, 2).unwrap();
+    w_ccd.step(DT).unwrap();
+    assert_eq!(w_ccd.events().sensors.len(), 2);
+
+    // 6. P2-5: 3D unsynced static sensor over sleeping body is counted before sync_queries().
+    let mut w3_sens = World3d::new();
+    let mut sleeper_desc = d3::BodyDesc3d::dynamic_at(d3::Vec3::new(0.0, 1.0, 0.0));
+    sleeper_desc.start_asleep = true;
+    let sleeper = w3_sens.create_body(sleeper_desc).unwrap();
+    w3_sens
+        .attach_shape(
+            sleeper,
+            d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    w3_sens.sync_queries().unwrap();
+    let zone = w3_sens
+        .create_body(d3::BodyDesc3d::static_at(d3::Vec3::new(0.0, 1.0, 0.0)))
+        .unwrap();
+    let mut zone_desc =
+        d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(1.0).unwrap()));
+    zone_desc.is_sensor = true;
+    w3_sens.attach_shape(zone, zone_desc).unwrap();
+    // Deliberately omit sync_queries(): dirty count must still see the parked sensor pair.
+    assert_eq!(w3_sens.count_awake_candidate_pairs_up_to(4), Ok(1));
+    assert_eq!(
+        w3_sens.validate_rollback_capacity(2, 2, 0, 2),
+        Err(d3::PhysicsError::CapacityExceeded)
+    );
+    w3_sens.sync_queries().unwrap();
+    assert_eq!(w3_sens.count_awake_candidate_pairs_up_to(4), Ok(1));
+
+    // 7. P1-6: sleeping vehicle + authoritative_sleeping=None with spinning wheels must wake
+    //    the chassis instead of silently storing sleep-preventing wheel speeds on a sleeper.
+    #[cfg(feature = "vehicle")]
+    {
+        use baryx::vehicle::{
+            VehicleController3d, VehicleDesc3d, WheelCorrection3d, WheelDesc3d,
+            WheelReconcileTolerance,
+        };
+        let mut vw = World3d::new();
+        let floor = vw
+            .create_body(d3::BodyDesc3d::static_at(d3::Vec3::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        vw.attach_shape(
+            floor,
+            d3::ShapeDesc3d::new(d3::Shape3d::Box(
+                d3::Box3d::try_new(d3::Vec3::new(20.0, 0.5, 20.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+        let chassis = vw
+            .create_body(d3::BodyDesc3d::dynamic_at(d3::Vec3::new(0.0, 0.85, 0.0)))
+            .unwrap();
+        let mut cshape = d3::ShapeDesc3d::new(d3::Shape3d::Box(
+            d3::Box3d::try_new(d3::Vec3::new(0.8, 0.2, 1.5)).unwrap(),
+        ));
+        cshape.density = 400.0;
+        vw.attach_shape(chassis, cshape).unwrap();
+        let wheels = [(-0.8, 1.2), (0.8, 1.2), (-0.8, -1.2), (0.8, -1.2)]
+            .map(|(x, z)| WheelDesc3d::new(d3::Vec3::new(x, 0.0, z)));
+        let mut car =
+            VehicleController3d::register(&mut vw, 1, chassis, VehicleDesc3d::new(wheels.into()))
+                .unwrap();
+        vw.set_body_sleeping(chassis, true).unwrap();
+        assert_eq!(vw.is_body_awake(chassis), Some(false));
+        let pose = vw.body_transform(chassis).unwrap();
+        let spinning = [WheelCorrection3d {
+            spin_angle: 0.0,
+            angular_velocity: 12.0,
+            compression: 0.0,
+        }; 4];
+        let outcome = car
+            .reconcile_state_with_sleep(
+                &mut vw,
+                pose,
+                d3::Vec3::ZERO,
+                d3::Vec3::ZERO,
+                &spinning,
+                d3::ReconcilePolicy::default(),
+                None,
+                WheelReconcileTolerance::DEFAULT_SOFT,
+            )
+            .unwrap();
+        assert_eq!(outcome, d3::ReconcileOutcome::SoftReconciled);
+        assert_eq!(
+            vw.is_body_awake(chassis),
+            Some(true),
+            "spinning wheels committed with authoritative_sleeping=None must wake sleeping chassis"
+        );
+    }
+}

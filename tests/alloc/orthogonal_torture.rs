@@ -1,4 +1,4 @@
-//! Orthogonal physics verification suite (single linked binary, 5 verification layers):
+//! Orthogonal physics verification suite (single linked binary, 7 verification layers):
 //! - `metamorphic`: SO(3) global rotation invariance, Galilean velocity boost invariance,
 //!   monotone `dt`-refinement convergence, and zero-external-work thermodynamic passivity.
 //! - `analytical_oracles`: textbook analytical mechanics golden oracles (critical friction angle
@@ -14,12 +14,22 @@
 //! - `netcode_chaos`: 240-tick authoritative server vs mispredicted/reordered client rollback
 //!   (`capture_slot_for_step_with` + `truncate_after_with` + `recycle_snapshot`), `reconcile_body_state`,
 //!   mid-match `BARYXWLD` late-join, tight `reserve_rollback_capacity`, and zero steady-state allocs.
+//! - `netcode_deep_host`: 64-frame deep-rollback multi-extension Netcode host (Rigid + Character +
+//!   Vehicle), 16-way desync bisection, per-frame non-destructive soft reconcile, `BARYXWLD`
+//!   late-join, cross-SIMD parity, and 2D/3D steady-state zero-allocation replay gates.
+//! - `voxel_open_world_host`: 64+ 16^3 mutable voxel streaming open-world host in `World3dF64`
+//!   with `VoxelBoundaryHalo3d`, Character + Vehicle + Ragdoll, cross-chunk dig/place, floating
+//!   origin shifts, `BinaryLimits` budget tracking, and cross-SIMD seam determinism.
 
 mod analytical_oracles;
 mod dirty_mesh_corpus;
 mod dirty_mesh_oracle;
 mod metamorphic;
 mod netcode_chaos;
+#[cfg(feature = "vehicle")]
+mod netcode_deep_host;
+#[cfg(all(feature = "vehicle", feature = "ragdoll", feature = "f64-world"))]
+mod voxel_open_world_host;
 
 pub(crate) const DT: f32 = 1.0 / 60.0;
 pub(crate) const GRAVITY_2D: baryx::math::Vec2 = baryx::math::Vec2::new(0.0, -9.81);

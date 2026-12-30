@@ -44,11 +44,93 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             Ok(())
         };
-        for &key in &self.broad.parked_sensors {
-            let (a, b) = key.shapes();
-            push_pair(a, b)?;
-        }
         let ctx = self.query_context();
+        if !self.dirty {
+            for &key in &self.broad.parked_sensors {
+                let (a, b) = key.shapes();
+                push_pair(a, b)?;
+            }
+        } else if !self.s.sensors.ids.is_empty()
+            && self.s.sets.sleeping_directory().iter().any(Option::is_some)
+        {
+            for &sid in &self.s.sensors.ids {
+                let Ok(sh) = self.s.shape(sid) else {
+                    continue;
+                };
+                let Ok(slot) = self.s.slot(sh.owner) else {
+                    continue;
+                };
+                if slot.set_index != SET_STATIC && slot.set_index < FIRST_SLEEPING_SET {
+                    continue;
+                }
+                let da = sh.data();
+                if !da.is_sensor || da.shape.is_empty() {
+                    continue;
+                }
+                let is_plane = matches!(da.shape.baked(), Shape3d::HalfSpace(_));
+                if is_plane {
+                    let owner_sim = self.s.sim(slot);
+                    for slab in self.s.sets.sleeping_directory().iter().flatten() {
+                        for body in &slab.bodies {
+                            let mut cur = body.head;
+                            while let Some(oid) = cur {
+                                let osh = self.s.shape(oid)?;
+                                cur = osh.next;
+                                let do_shape = osh.data();
+                                if osh.owner != sh.owner
+                                    && !do_shape.shape.is_empty()
+                                    && da.filter.matches(do_shape.filter)
+                                    && planes::intersects(owner_sim, da, self.s.bounds(osh), 0.)
+                                {
+                                    push_pair(sid.index, oid.index)?;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let bounds = self.s.bounds(sh);
+                let mut err: Res = Ok(());
+                let filter = QueryFilter3d {
+                    collision: da.filter,
+                    ..QueryFilter3d::ALL
+                };
+                ctx.visit(
+                    bounds,
+                    filter,
+                    slot.set_index >= FIRST_SLEEPING_SET,
+                    |other, other_body| {
+                        if err.is_err() || other.id.index == sid.index || other.owner == sh.owner {
+                            return;
+                        }
+                        let Ok(oslot) = self.s.slot(other.owner) else {
+                            return;
+                        };
+                        let parked_pair = (slot.set_index >= FIRST_SLEEPING_SET
+                            && (oslot.set_index >= FIRST_SLEEPING_SET
+                                || oslot.set_index == SET_STATIC))
+                            || (slot.set_index == SET_STATIC
+                                && oslot.set_index >= FIRST_SLEEPING_SET);
+                        if !parked_pair {
+                            return;
+                        }
+                        let do_shape = other.data();
+                        if do_shape.shape.is_empty() {
+                            return;
+                        }
+                        let hit = if matches!(do_shape.shape.baked(), Shape3d::HalfSpace(_)) {
+                            planes::intersects(other_body, do_shape, bounds, 0.)
+                        } else {
+                            bounds.intersects(self.s.bounds(other))
+                        };
+                        if hit {
+                            err = push_pair(sid.index, other.id.index);
+                        }
+                    },
+                );
+                err?;
+            }
+        }
         for body in &self.s.sets.awake_set.sims {
             let slot = self.s.slot(body.id)?;
             let dynamic = slot.body_type() == BodyType::Dynamic;

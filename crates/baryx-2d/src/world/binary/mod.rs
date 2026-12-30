@@ -244,14 +244,22 @@ fn encode_meta(
     pool(&mut mw, &w.body_ids)?;
     pool(&mut mw, &w.shape_ids)?;
     pool(&mut mw, &w.joint_ids)?;
-    // META v1 flags select the origin and previous substep independently.
-    mw.u8(u8::from(origin.is_some()) | (u8::from(w.prev_substep_h > 0.) << 1))?;
+    // META v1 flags select the origin (bit 0), previous substep (bit 1), and
+    // optional hard rollback capacity limits (bit 2) independently.
+    mw.u8(u8::from(origin.is_some())
+        | (u8::from(w.prev_substep_h > 0.) << 1)
+        | (u8::from(w.limits.is_some()) << 2))?;
     if let Some(o) = origin {
         write_dvec2(&mut mw, o)?;
     }
     mw.u32(high)?;
     if w.prev_substep_h > 0.0 {
         mw.finite_f32(w.prev_substep_h)?;
+    }
+    if let Some((bodies, shapes, pairs)) = w.limits {
+        mw.u64(bodies as u64)?;
+        mw.u64(shapes as u64)?;
+        mw.u64(pairs as u64)?;
     }
     append_section(out, META, 1, &m)
 }
@@ -326,7 +334,7 @@ fn decode_into<Pos: WorldPos2>(
     let shape_ids = pool_read(&mut r, &mut budget, BinaryLimitKind::Shapes)?;
     let joint_ids = pool_read(&mut r, &mut budget, BinaryLimitKind::Joints)?;
     let flags = r.u8()?;
-    if flags & !3 != 0 {
+    if flags & !7 != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
     let has_origin = flags & 1 != 0;
@@ -351,6 +359,22 @@ fn decode_into<Pos: WorldPos2>(
         h
     } else {
         0.0
+    };
+    let rollback_limits = if flags & 4 != 0 {
+        let b = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+        let s = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+        let p = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+        if b < body_count
+            || s < shape_count
+            || [b, s, p]
+                .into_iter()
+                .any(|n| n > baryx_core::MAX_DENSE_SLOTS)
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        Some((b, s, p))
+    } else {
+        None
     };
     // The final representable tick is a valid checkpoint. Only advancing it fails.
     if f64_world != has_origin || r.remaining() != 0 {
@@ -389,6 +413,9 @@ fn decode_into<Pos: WorldPos2>(
     finish(&sections)?;
     world.friction_combiner = receiver.friction_combiner;
     world.restitution_combiner = receiver.restitution_combiner;
+    if let Some((b, s, p)) = rollback_limits {
+        world.reserve_rollback_capacity(b, s, p, 0)?;
+    }
     if frame.required_capabilities != capabilities(&world.custom) {
         return Err(PhysicsError::BinaryCapabilityMissing);
     }
@@ -704,7 +731,7 @@ mod flat_v1_tests {
         )
         .unwrap();
         let mut complete = frame.payload.to_vec();
-        for invalid in [2, 4, 128] {
+        for invalid in [2, 4, 8, 128] {
             complete[flags] = invalid;
             encode_frame(&mut bytes, WorldKind::World2d, 0, &complete).unwrap();
             assert!(dst.decode_binary_state(&bytes).is_err());
