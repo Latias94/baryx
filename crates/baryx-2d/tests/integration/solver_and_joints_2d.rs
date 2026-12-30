@@ -353,3 +353,199 @@ fn rain_churn_static_ccd_is_bit_exact_across_simd_and_workers() {
         );
     }
 }
+
+#[test]
+fn filtered_out_kinematic_matches_across_binary_roundtrip_2d() {
+    const DT: f32 = 1.0 / 60.0;
+    let build = || {
+        let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+        let circle = |r: f32| ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(r).unwrap()));
+        let a = w
+            .create_body(BodyDesc2d {
+                linear_velocity: Vec2::new(12.0, 0.0),
+                ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+            })
+            .unwrap();
+        w.attach_shape(a, circle(0.5)).unwrap();
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(1.1, 0.0)))
+            .unwrap();
+        w.attach_shape(b, circle(0.5)).unwrap();
+        let kin = w
+            .create_body(BodyDesc2d {
+                linear_velocity: Vec2::new(0.0, 12.0),
+                ..BodyDesc2d::kinematic_at(Vec2::new(0.0, 0.7))
+            })
+            .unwrap();
+        let mut kd = circle(0.1);
+        kd.filter = CollisionFilter::NONE;
+        w.attach_shape(kin, kd).unwrap();
+        w
+    };
+    let mut live = build();
+    let mut bytes = Vec::new();
+    live.encode_binary_state(&mut bytes).unwrap();
+    let mut restored = World2d::new();
+    restored.decode_binary_state(&bytes).unwrap();
+    for tick in 1..=5 {
+        live.step(DT).unwrap();
+        restored.step(DT).unwrap();
+        assert_eq!(
+            live.state_digest(DigestMode::ExactInternal).unwrap(),
+            restored.state_digest(DigestMode::ExactInternal).unwrap(),
+            "binary roundtrip diverged at tick {tick} with CollisionFilter::NONE kinematic"
+        );
+    }
+}
+
+#[test]
+fn short_slide_catches_high_speed_bullet_and_single_substep_initial_overlap_caps_penetration() {
+    const DT: f32 = 1.0 / 60.0;
+    // 1. Short kinematic slide (~0.018m < 0.02m) must still sweep against a fast bullet.
+    let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let a = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    w.attach_shape(
+        a,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
+    )
+    .unwrap();
+    let wall = w
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::new(0.048 * 60.0, 0.0),
+            ..BodyDesc2d::kinematic_at(Vec2::new(-0.63, 0.0))
+        })
+        .unwrap();
+    w.attach_shape(wall, solid(Vec2::new(0.5, 1.0))).unwrap();
+    let bullet = w
+        .create_body(BodyDesc2d {
+            is_bullet: true,
+            linear_velocity: Vec2::new(0.0, 3.0 * 60.0),
+            ..BodyDesc2d::dynamic_at(Vec2::new(0.204, -2.55))
+        })
+        .unwrap();
+    w.attach_shape(
+        bullet,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
+    )
+    .unwrap();
+    w.step(DT).unwrap();
+    let bp = w.body_transform(bullet).unwrap().p;
+    assert!(
+        bp.y < 0.25,
+        "bullet tunneled past short-sliding circle A: bullet_pos={bp:?}"
+    );
+
+    // 2. Single-substep 240 m/s circle starting with 1 mm InitialOverlap against static floor
+    // must be capped by CCD rather than sinking > 100 mm.
+    let mut w2 = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            substeps: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let floor = w2
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -1.0)))
+        .unwrap();
+    w2.attach_shape(floor, solid(Vec2::new(5.0, 1.0))).unwrap();
+    let fast = w2
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::new(0.0, -240.0),
+            ..BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.499))
+        })
+        .unwrap();
+    w2.attach_shape(
+        fast,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    w2.step(DT).unwrap();
+    let py = w2.body_transform(fast).unwrap().p.y;
+    let pen = 0.5 - py;
+    assert!(
+        pen <= 0.025,
+        "high-speed initial-overlap circle penetrated too deeply: pen={pen:.4}m (y={py:.4})"
+    );
+}
+
+#[test]
+fn carried_projection_resolves_slow_closing_pair_and_respects_mid_iteration_hook_veto() {
+    const DT: f32 = 1.0 / 60.0;
+    // 1. Two slow circles (0.019 m each, initial gap 0.021 m > speculative_distance) inside
+    // a moving kinematic region must still be projected within linear_slop.
+    let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let circle = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+    let a = w
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::new(0.019 * 60.0, 0.0),
+            ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+        })
+        .unwrap();
+    w.attach_shape(a, circle.clone()).unwrap();
+    let b = w
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::new(-0.019 * 60.0, 0.0),
+            ..BodyDesc2d::dynamic_at(Vec2::new(1.021, 0.0))
+        })
+        .unwrap();
+    w.attach_shape(b, circle.clone()).unwrap();
+    let kin = w
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::new(0.0, 0.03 * 60.0),
+            ..BodyDesc2d::kinematic_at(Vec2::new(0.5, 0.55))
+        })
+        .unwrap();
+    w.attach_shape(kin, solid(Vec2::new(2.0, 0.01))).unwrap();
+    w.step(DT).unwrap();
+    let dist = (w.body_transform(b).unwrap().p - w.body_transform(a).unwrap().p).length();
+    let overlap = 1.0 - dist;
+    assert!(
+        overlap <= 0.006,
+        "slow closing pair in kinematic region left excessive overlap={overlap:.4}m"
+    );
+
+    // 2. Mid-iteration newly emerging B-C overlap vetoed by PhysicsHooks2d must not move C.
+    struct VetoPair(BodyId, BodyId);
+    impl PhysicsHooks2d for VetoPair {
+        fn modify_solver_contacts(&self, ctx: ContactContext2d, out: &mut SolverContact2d) {
+            let pair = (ctx.a.1, ctx.b.1);
+            if pair == (self.0, self.1) || pair == (self.1, self.0) {
+                out.enabled = false;
+            }
+        }
+    }
+    let mut wh = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let ca = wh
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::new(0.3 * 60.0, 0.0),
+            ..BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.0))
+        })
+        .unwrap();
+    wh.attach_shape(ca, circle.clone()).unwrap();
+    let cb = wh
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(1.1, 0.0)))
+        .unwrap();
+    wh.attach_shape(cb, circle.clone()).unwrap();
+    let cc = wh
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::new(-0.09 * 60.0, 0.0),
+            ..BodyDesc2d::dynamic_at(Vec2::new(2.2, 0.0))
+        })
+        .unwrap();
+    wh.attach_shape(cc, circle).unwrap();
+    let k = wh
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::new(0.0, 0.05 * 60.0),
+            ..BodyDesc2d::kinematic_at(Vec2::new(1.1, 0.56))
+        })
+        .unwrap();
+    wh.attach_shape(k, solid(Vec2::new(3.0, 0.01))).unwrap();
+    let hook = VetoPair(cb, cc);
+    wh.step_with_hooks(DT, &InlineScheduler, &hook).unwrap();
+    let cx = wh.body_transform(cc).unwrap().p.x;
+    assert!(
+        (cx - 2.11).abs() < 1.0e-4,
+        "vetoed pair B-C shifted C unexpectedly: cx={cx:.6} (expected ~2.11)"
+    );
+}

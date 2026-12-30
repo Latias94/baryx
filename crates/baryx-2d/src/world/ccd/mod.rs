@@ -39,6 +39,7 @@ pub(super) struct KinematicLeaf {
     pub start_pose: Transform2,
     pub end_pose: Transform2,
     pub box_half_extents: Option<Vec2>,
+    pub local_offset: Vec2,
     pub arm_len: f32,
 }
 

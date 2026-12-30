@@ -255,10 +255,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let mut id = self.bodies[i].first_shape;
                 while let Some(s) = self.shapes.get(id as usize) {
                     let next = s.next_body_shape;
-                    if s.alive {
-                        let pad =
-                            st.delta_pos.length() + min_f32(travel, 2.) * radius(s.aabb, body_com);
-                        let area = bounds(s.aabb, body_com, st.delta_pos, travel);
+                    if s.alive && s.filter.matches(CollisionFilter::ALL) {
+                        let start_pose = self.sweep_pose(s, Rot2::IDENTITY, Vec2::ZERO).0;
+                        let start_aabb = s.shape.compute_aabb(start_pose);
+                        let pad = st.delta_pos.length()
+                            + min_f32(travel, 2.) * radius(start_aabb, body_com);
+                        let area = bounds(start_aabb, body_com, st.delta_pos, travel);
                         if pad > 0. {
                             kin_pad = max_f32(kin_pad, pad);
                         }
@@ -267,12 +269,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 has_moving_kinematic = true;
                                 region = Some(region.map_or(area, |r| r.union(area)));
                             }
-                            let start_pose = self.sweep_pose(s, Rot2::IDENTITY, Vec2::ZERO).0;
                             let end_pose = self.sweep_pose(s, st.delta_rot, st.delta_pos).0;
                             let end_aabb = if pad > 0. {
                                 s.shape.compute_aabb(end_pose)
                             } else {
-                                s.aabb
+                                start_aabb
                             };
                             let offset = arm(s, &self.bodies[i]);
                             let box_half_extents = match s.shape.primitive() {
@@ -280,6 +281,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 _ => None,
                             };
                             let local_com = start_pose.p - start_pose.q.rotate(offset);
+                            let local_offset = start_pose.q.inv_rotate(start_pose.p - local_com);
                             self.recasts.extra.kinematic_leaves.push(KinematicLeaf {
                                 shape_id: id,
                                 filter: s.filter,
@@ -293,6 +295,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 start_pose,
                                 end_pose,
                                 box_half_extents,
+                                local_offset,
                                 arm_len: offset.length(),
                             });
                         }
@@ -435,8 +438,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .len()
             .saturating_mul(4)
             .max(64);
-        let fast_thresh_sq = fast_thresh * fast_thresh;
-        let mut has_fast_slide = false;
         let mut frontier = 0.;
         for _ in 0..max_pops {
             let Some(mut hit) = hits.pop() else {
@@ -460,14 +461,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             // Both endpoints now have their new segments. Do not run hooks,
             // wake targets or apply impulses for a future slide prediction.
             let slide_count = self.slides.len();
+            if first_slide < slide_count {
+                self.ensure_sweep_bvh(&mut sweep_bvh_built);
+            }
             for slide_idx in first_slide..slide_count {
                 let slide_body = self.slides[slide_idx].body;
                 let path = self.remaining_motion(slide_body, t);
                 let bullet = self.is_bullet(slide_body);
-                if bullet || path.delta.length_squared() > fast_thresh_sq {
-                    has_fast_slide = true;
-                    self.ensure_sweep_bvh(&mut sweep_bvh_built);
-                }
                 let opt = SweepOptions {
                     filter,
                     hooks,
@@ -480,7 +480,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             if t < 1.
                 && ((bullets > 0 && self.config.enable_dynamic_ccd)
-                    || has_fast_slide
+                    || !self.slides.is_empty()
                     || self.is_bullet(j))
             {
                 self.ensure_sweep_bvh(&mut sweep_bvh_built);

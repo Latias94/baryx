@@ -162,6 +162,21 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 .fold(0., max_f32);
             let excess = depth - penetration_budget(&sa.shape, &sb.shape, self.config.linear_slop);
             if excess > 0. {
+                if has_hooks {
+                    let key = ContactKey2d::new(a, b);
+                    if self.hook_cache.binary_search_by_key(&key, |e| e.0).is_err() {
+                        // Pair became overlapping mid-iteration after an earlier projection;
+                        // defer shifting until the next pass runs hooks in canonical order.
+                        worst = max_f32(worst, excess);
+                        if is_dynamic_state(enc_a) {
+                            mark_body(next_mask, next_list, bi_a);
+                        }
+                        if is_dynamic_state(enc_b) {
+                            mark_body(next_mask, next_list, bi_b);
+                        }
+                        continue;
+                    }
+                }
                 worst = max_f32(worst, excess);
                 let mass = crate::body::projected_mass(ma, patch.normal)
                     + crate::body::projected_mass(mb, patch.normal);
@@ -405,11 +420,24 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             }
 
-            // 1. Seed frontier from bodies shifted by CCD carry/slide.
+            // 1. Seed frontier from bodies shifted by CCD carry/slide within `rough_region`.
             for &bi in &self.blocked_slots {
                 if !self.is_bullet(bi) && is_dynamic_state(self.solver_scratch.body_to_encoded[bi])
                 {
-                    mark_body(&mut frontier_mask, &mut frontier, bi);
+                    let (st, travel) = self.motion(bi);
+                    let com = self.bodies[bi].world_center;
+                    let mut sid = self.bodies[bi].first_shape;
+                    while let Some(s) = self.shapes.get(sid as usize) {
+                        if s.alive
+                            && !s.is_sensor
+                            && s.one_way.is_none()
+                            && rough_region.intersects(bounds(s.aabb, com, st.delta_pos, travel))
+                        {
+                            mark_body(&mut frontier_mask, &mut frontier, bi);
+                            break;
+                        }
+                        sid = s.next_body_shape;
+                    }
                 }
             }
 
@@ -534,17 +562,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             if !k_seed_box.intersects(swept_a) {
                                 return;
                             }
-                            mark_body(&mut frontier_mask, &mut frontier, bi_a);
-                            let ta = self.swept_pose(sa);
-                            let aabb_a = sa.shape.compute_aabb(ta);
-                            if !end_pad.intersects(aabb_a) {
-                                return;
-                            }
                             let key = ContactKey2d::new(a, leaf.shape_id);
                             if self.allowed_pair(key, filter).is_none() {
                                 return;
                             }
                             if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
+                                return;
+                            }
+                            mark_body(&mut frontier_mask, &mut frontier, bi_a);
+                            let ta = self.swept_pose(sa);
+                            let aabb_a = sa.shape.compute_aabb(ta);
+                            if !end_pad.intersects(aabb_a) {
                                 return;
                             }
                             wall_pairs.push((key.shape_a, key.shape_b));
@@ -585,10 +613,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
 
             // 4. Any dynamic-dynamic pair without a discrete contact (`dist_0 > spec_scalar`)
-            // that closes to penetration deeper than `spec_scalar` in one tick must have at
-            // least one body with `tip_travel > spec_scalar`. Seed those fast bodies inside
-            // `rough_region` on iter 0 only (slow interior bodies stay untouched unless reached
-            // by the dirty frontier in iterations 1..16).
+            // that closes to overlap (`dist_1 < 0`) in one tick satisfies
+            // `tip_travel_a + tip_travel_b > spec_scalar`, so at least one body must satisfy
+            // `tip_travel > 0.5 * spec_scalar`. Seed those bodies inside `rough_region` on iter 0
+            // only (slower interior bodies stay untouched unless reached by the dirty frontier).
+            let half_spec = 0.5 * spec_scalar;
             for &body_idx in &self.solver_scratch.dynamic_awake_bodies {
                 let bi = body_idx as usize;
                 if frontier_mask[bi] || self.is_bullet(bi) {
@@ -597,7 +626,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let (st, travel) = self.motion(bi);
                 let tip_travel =
                     st.delta_pos.length() + min_f32(travel, 2.0) * self.bodies[bi].max_extent;
-                if tip_travel <= spec_scalar {
+                if tip_travel <= half_spec {
                     continue;
                 }
                 let com = self.bodies[bi].world_center;
