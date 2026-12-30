@@ -722,7 +722,7 @@ pub fn vehicle(f: &mut Frame) -> Result {
                 let hub_outer = pose.p + out_offset;
                 DebugDraw3d::line(f, fender_mount, hub_outer, INK_GOLD);
                 DebugDraw3d::point(f, hub_outer, 3.0, INK_GOLD);
-                let state = car.wheel_state(i)?;
+                let state = car.wheel_state(&w, i)?;
                 if state.grounded {
                     DebugDraw3d::point(f, state.contact_point, 4.0, INK_CONTACT);
                 }

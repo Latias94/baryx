@@ -6,6 +6,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
 ### Breaking Changes
 
 - **2D/3D API & generic world unification (`baryx-foundation`, `baryx-core`, `baryx-geom2d`, `baryx-geom3d`, `baryx-2d`, `baryx-3d`, `baryx-character`, `baryx`)**: Unified `BackFaceMode` in `baryx-foundation` (removing `BackFaceMode2d` and `BackFaceMode3d`); refactored `World2d` and `World2dF64` onto generic `World2dCore<Pos: WorldPos2>` matching `World3dCore<P: WorldPos3>`; changed 2D `cast_ray`, `cast_ray_f64`, `project_point`, `query_aabb`, and `overlap_point` (and `QueryView2d`) to return `Result<_, PhysicsError>`; upgraded `QueryFilter2d<'a>` to borrowed `excluded_bodies: &'a [BodyId]` slices; aligned `ShapeDesc2d`/`BodyDesc2d`/`BodyMoveRecord2d`, `set_shape_material` / `set_shape_tangent_speed`, and `StaticScene2d`/`3d`; and unified generic precision parameters across `CharacterVirtual`, `DeltaEncoder`/`DeltaDecoder`, `WorldRecorder`/`StreamingWorldRecorder`/`WorldReplayer`, and `LiveInspector`.
@@ -15,14 +17,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 ### Added
 
 - **Non-destructive rollback-host reconciliation & capacity validation (`baryx-core`, `baryx-2d`, `baryx-3d`, `baryx-character`, `baryx-vehicle`)**: Added `OverThresholdAction::RejectWithoutMutation` and `ReconcileOutcome::ExceededThreshold` on `ReconcilePolicy`, `reconcile_body_state_with_sleep` across 2D and 3D, `VehicleController3d::reconcile_state_with_sleep` with `WheelReconcileTolerance`, native `count_awake_candidate_pairs_up_to` and `validate_rollback_capacity` (reusing engine broadphase and `HalfSpace` rules), reusable `SyncTransactionScratch2d` / `SyncTransactionScratch3d` (`try_sync_transaction_with_scratch`), and O(1) `set_determinism_log_enabled(bool)`.
-- **Voxel boundary halos, legal empty voxel chunks & compact voxel persistence (`baryx-geom3d`, `baryx-3d`)**: Added `VoxelBoundaryHalo3d` (6 face bitmaps + optional 12 diagonal chunk-edge strips) with `try_new_with_boundary_halo`, `with_boundary_halo`, `try_set_boundary_halo`, `try_modify_cells_with_halo`, `World3dCore::modify_voxel_cells_with_halo`, and `set_voxel_boundary_halo` for pure-function cross-chunk seam face culling and exact dihedral welding; legalized all-air (`is_empty()`) and 6-face halo-sealed (`!has_exposed_surface()`) `VoxelGrid3d` chunks (`local_aabb() == Aabb3::EMPTY`, O(1) skip, zero `ShapeId` churn across CoW hot-edits, streaming, and rollback); and omitted per-cell `u16` material arrays and `Vertices` budget charges when no cell carries a non-zero material (`16^3` no-material chunks drop from `~8.7 KiB` to `~550 B`).
+- **Chunked `VoxelGrid3d` boundary halos, legal empty chunks & compact persistence (`baryx-geom3d`, `baryx-3d`)**: Added `VoxelBoundaryHalo3d` (6 face bitmaps + optional 12 diagonal chunk-edge strips) with `try_new_with_boundary_halo`, `with_boundary_halo`, `try_set_boundary_halo`, `try_modify_cells_with_halo`, `World3dCore::modify_voxel_cells_with_halo`, and `set_voxel_boundary_halo` for pure-function cross-chunk seam face culling and exact dihedral welding; legalized all-air (`is_empty()`) and 6-face halo-sealed (`!has_exposed_surface()`) `VoxelGrid3d` chunks (`local_aabb() == Aabb3::EMPTY`, O(1) skip, zero `ShapeId` churn across CoW hot-edits, streaming, and rollback); and omitted per-cell `u16` material arrays and `Vertices` budget charges when no cell carries a non-zero material (`16^3` no-material chunks drop from `~8.7 KiB` to `~550 B`).
 - **Kinematic containment switch & `f64-world` convenience aliases (`baryx-core`, `baryx-2d`, `baryx-3d`, `baryx-ragdoll`)**: Added `SolverConfig::enable_kinematic_containment` (default `true`) so hosts can choose between zero-escape post-CCD containment for kinematic crushers/tumblers and lighter pure TGS Soft + CCD throughput for open kinematic platforms, and added `f64-world` aliases (`WorldStep3dF64`, `WorldStepExecutor3dF64`, `WorldRayHit3dF64`, `ReadOnlyQuerySnapshot3dF64`, `ExplosionDamageSample2dF64`, `ExplosionScratch2dF64`, `ArticulatedRagdoll3dF64`).
-- **Quantized `u16x4` QBVH SIMD primitives (`verim`)**: Added cross-ISA bit-exact `u16x4` operations on `Simd4` (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`).
 
 ### Changed
 
 - **2D & 3D spatial query, narrowphase, CCD & solver throughput (`baryx-foundation`, `baryx-core`, `baryx-geom2d`, `baryx-geom3d`, `baryx-2d`, `baryx-3d`)**: On Intel Core i7-11700 8C/16T AVX2 (`physics-compare --suite core`, default settings, vs `v0.6.0`/`v1` baseline), achieved **7/7** query pass and **28/34** core simulation pass: `3D-Raycast-50k` dropped to `255 ns` (`-55.7%`), `3D-BoxOverlap-50k` to `251 ns` (`-63.3%`), `3D-RayMesh-128k` to `518 ns` (`-37.6%`), `2D-CapsuleSweep-10k` to `305 ns` (`-60.8%`), `3D-MeshDrop-4k` 8T to `2.42 ms` standalone (`3.07 ms` suite, `-80.3%`), `3D-RainChurn-2k` 8T to `1.32 ms` (`-66.6%`), `3D-OneIsland-4k` 8T to `1.50 ms` (`-36.5%`), `3D-JointGrid-10k` 8T to `4.25 ms` (`-37.7%`), `3D-Pyramid-5k` 8T to `4.00 ms` (`-34.5%`), `2D-JointGrid-10k` 8T to `1.32 ms` (`-42.4%`), and `2D-Pyramid-500` 8T to `0.247 ms` (`-35.1%`) via slot-indexed `StaticQueryLeaf3d`, quantized `u16x4` QBVH4 mesh raycasts, fused independent static island lanes, vectorized 2D box SAT/clipping, wall-first dirty-frontier carried projection, and parallel 2D/3D CCD sweeps.
 - **2D/3D runtime parity & zero-allocation reconcile paths (`baryx-2d`, `baryx-3d`, `baryx-vehicle`)**: Persisted 3D `QUARANTINED` body flags across rollback and binary decode (matching 2D), aligned `Semantic` digests, disabled-body mobility, inside-ray normals, and `closest_points` / `shape_distance` contracts across 2D and 3D; reused an internal heap checkpoint inside `World2dCore::reconcile_body_state_with_sleep` for zero steady-state allocations; and added a pre-checkpoint threshold reject fast path in `VehicleController3d::reconcile_state_with_sleep`.
+- **Standalone `verim` dependency (`Cargo.toml`)**: Updated the workspace dependency on `verim` to `0.4.3` (`verim-v0.4.3`).
 
 ### Fixed
 
@@ -173,7 +175,8 @@ Initial release of the `#![no_std]` deterministic 2D/3D Baryx physics workspace 
 - **Gameplay extensions (`baryx-character`, `baryx-vehicle`, `baryx-ragdoll`)**: Added `CharacterVirtual2d`/`3d`, `VehicleController3d`, and `RagdollPool3d` / `ArticulatedRagdoll3d`.
 - **Standalone deterministic math (`verim`)**: Added `#![no_std]` zero-allocation, zero-dependency `f32`/`f64` linear algebra, 5-backend `Simd` with transcendentals, `DeterministicFpGuard`, and smallest-three quaternion quantization (`MSRV 1.85`; workspace `MSRV 1.88`).
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Latias94/baryx/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Latias94/baryx/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Latias94/baryx/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Latias94/baryx/compare/v0.4.0...v0.5.0

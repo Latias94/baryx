@@ -6,6 +6,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-30
+
+### Added
+
+- **Quantized `u16x4` BVH SIMD primitives (`verim::simd`)**: Added `Simd4::aabb_overlap_u16x4` and `Simd4::load_u16x4_f32` across all 5 bit-exact backends (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`) for quantized QBVH4 bounding-box overlap tests and zero-extended lane loads without unaligned UB.
+
 ## [0.4.2] - 2026-12-29
 
 ### Added
@@ -72,7 +78,8 @@ Initial standalone release of `verim` (`#![no_std]`, zero mandatory dependencies
 - **5-backend bit-exact `Simd` abstraction**: Added `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128` backends with zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`, software subnormal flush at `1e-20`, transcendental kernels, `DeterministicFpGuard`, and `parity_digest`.
 - **Network quantization**: Added smallest-three quaternion packing (`pack_quat_smallest_three_u32` / `u64`), bounded uniform grids (`quantize_u16`, `quantize_u32`, `quantize_unit_i16`), and `pack_vec3_u16`.
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/verim-v0.4.2...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/verim-v0.4.3...HEAD
+[0.4.3]: https://github.com/Latias94/baryx/compare/verim-v0.4.2...verim-v0.4.3
 [0.4.2]: https://github.com/Latias94/baryx/compare/verim-v0.4.1...verim-v0.4.2
 [0.4.1]: https://github.com/Latias94/baryx/compare/v0.4.0...verim-v0.4.1
 [0.4.0]: https://github.com/Latias94/baryx/compare/v0.3.0...v0.4.0
