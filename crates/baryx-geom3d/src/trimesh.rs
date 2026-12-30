@@ -855,7 +855,16 @@ impl TriMesh3d {
     /// Returns the local winding normal and material for a contact's original
     /// triangle ID (e.g. subshape_b). Removed faces and unknown IDs have no surface.
     pub fn surface_by_subshape(&self, id: u32) -> Option<(Vec3, u16)> {
-        let index = self.originals.binary_search(&id).ok()?;
+        let index = if self.originals.len() == self.original_count {
+            let index = id as usize;
+            if index >= self.originals.len() {
+                return None;
+            }
+            debug_assert_eq!(self.originals[index], id);
+            index
+        } else {
+            self.originals.binary_search(&id).ok()?
+        };
         Some((self.normals[index], self.triangle_material(id)))
     }
     /// Sets one material ID for each original input triangle.
@@ -925,6 +934,10 @@ impl TriMesh3d {
         if bounds.intersects(self.local_bounds()) {
             self.visit_packets(bounds, mode, false, None, |face| visit(face.tri_idx));
         }
+    }
+    /// Returns `true` if any triangle's local AABB and plane slab overlap the closed query box.
+    pub fn overlaps_local_aabb(&self, area: Aabb3, mode: baryx_foundation::simd::SimdMode) -> bool {
+        area.intersects(self.local_bounds()) && self.accel.overlaps_aabb(area, mode)
     }
     /// Whether the front side of this edge may contribute a distinct collision normal. Invalid indices return false.
     pub fn is_edge_active(&self, tri_idx: usize, edge_idx: usize) -> bool {

@@ -477,6 +477,20 @@ pub trait Simd4: Simd {
         r2: Self::F32s,
         r3: Self::F32s,
     ) -> (Self::F32s, Self::F32s, Self::F32s, Self::F32s);
+
+    /// Tests four 3D `u16`-quantized AABBs (`lo[axis][lane]..=hi[axis][lane]`) against
+    /// `[min, max]`, returning a 4-bit mask where bit `l` is set iff for every `k in 0..3`,
+    /// `lo[k][l] <= max[k] && hi[k][l] >= min[k]`.
+    fn aabb_overlap_u16x4(
+        &self,
+        lo: &[[u16; 4]; 3],
+        hi: &[[u16; 4]; 3],
+        min: [u16; 3],
+        max: [u16; 3],
+    ) -> u32;
+
+    /// Zero-extends four `u16` values (`0..=65535`) and converts them exactly to `F32s`.
+    fn load_u16x4_f32(&self, v: &[u16; 4]) -> Self::F32s;
 }
 
 /// Internal in-register 4-lane shuffle helpers backing `Mat4` arithmetic without stack spills.
@@ -677,4 +691,170 @@ pub(crate) fn native_test_levels() -> impl Iterator<Item = SimdLevel> {
     ]
     .into_iter()
     .flatten()
+}
+
+#[cfg(test)]
+mod u16x4_tests {
+    use super::*;
+
+    struct OverlapKernel<'a> {
+        lo: &'a [[u16; 4]; 3],
+        hi: &'a [[u16; 4]; 3],
+        min: [u16; 3],
+        max: [u16; 3],
+    }
+
+    impl Simd4Dispatch for OverlapKernel<'_> {
+        type Output = u32;
+
+        #[inline(always)]
+        fn call<S: Simd4>(self, simd: S) -> Self::Output {
+            simd.aabb_overlap_u16x4(self.lo, self.hi, self.min, self.max)
+        }
+    }
+
+    struct LoadU16Kernel<'a> {
+        v: &'a [u16; 4],
+    }
+
+    impl Simd4Dispatch for LoadU16Kernel<'_> {
+        type Output = [u32; 4];
+
+        #[inline(always)]
+        fn call<S: Simd4>(self, simd: S) -> Self::Output {
+            let mut out = [0u32; 4];
+            let f = simd.load_u16x4_f32(self.v);
+            simd.store_u32s(simd.f32_to_bits(f), &mut out);
+            out
+        }
+    }
+
+    fn oracle_overlap(lo: &[[u16; 4]; 3], hi: &[[u16; 4]; 3], min: [u16; 3], max: [u16; 3]) -> u32 {
+        let mut mask = 0u32;
+        for l in 0..4 {
+            if lo[0][l] <= max[0]
+                && hi[0][l] >= min[0]
+                && lo[1][l] <= max[1]
+                && hi[1][l] >= min[1]
+                && lo[2][l] <= max[2]
+                && hi[2][l] >= min[2]
+            {
+                mask |= 1 << l;
+            }
+        }
+        mask
+    }
+
+    #[test]
+    fn aabb_overlap_u16x4_edges_and_backend_parity() {
+        const EDGES: [u16; 6] = [0, 1, 32_767, 32_768, 65_534, 65_535];
+        let boxes_lo = [
+            [0, 32_767, 32_768, 65_534],
+            [1, 0, 32_768, 65_535],
+            [0, 1, 32_767, 65_535],
+        ];
+        let boxes_hi = [
+            [1, 32_768, 65_534, 65_535],
+            [32_767, 65_535, 32_768, 65_535],
+            [0, 32_767, 65_534, 65_535],
+        ];
+        // Include inverted min > max (used by strict point-between-quantized-ticks tests).
+        for &min0 in &EDGES {
+            for &max0 in &EDGES {
+                for &min1 in &[0u16, 32_767, 32_768, 65_535] {
+                    for &max1 in &[0u16, 32_767, 32_768, 65_535] {
+                        for &min2 in &[0u16, 1, 32_767, 65_535] {
+                            let max2 = min2.saturating_add(1);
+                            let min = [min0, min1, min2];
+                            let max = [max0, max1, max2];
+                            let expected = oracle_overlap(&boxes_lo, &boxes_hi, min, max);
+                            let scalar = dispatch_simd4(
+                                SimdMode::Scalar4,
+                                OverlapKernel {
+                                    lo: &boxes_lo,
+                                    hi: &boxes_hi,
+                                    min,
+                                    max,
+                                },
+                            );
+                            let wide = dispatch_simd4(
+                                SimdMode::Wide4,
+                                OverlapKernel {
+                                    lo: &boxes_lo,
+                                    hi: &boxes_hi,
+                                    min,
+                                    max,
+                                },
+                            );
+                            assert_eq!(scalar, expected);
+                            assert_eq!(wide, expected);
+                        }
+                    }
+                }
+            }
+        }
+        // Single-axis separation in each of the 3 axes and each of the 4 lanes.
+        for axis in 0..3 {
+            for lane in 0..4 {
+                for &(lo_v, hi_v, q_min, q_max) in &[
+                    (0u16, 0u16, 1u16, 65_535u16),
+                    (65_535, 65_535, 0, 65_534),
+                    (32_768, 65_535, 0, 32_767),
+                    (0, 32_767, 32_768, 65_535),
+                    (10, 20, 20, 20),
+                    (10, 20, 10, 10),
+                    (10, 20, 15, 14),
+                    (10, 10, 11, 10),
+                ] {
+                    let mut lo = [[0u16; 4]; 3];
+                    let mut hi = [[u16::MAX; 4]; 3];
+                    lo[axis][lane] = lo_v;
+                    hi[axis][lane] = hi_v;
+                    let mut min = [0u16; 3];
+                    let mut max = [u16::MAX; 3];
+                    min[axis] = q_min;
+                    max[axis] = q_max;
+                    let expected = oracle_overlap(&lo, &hi, min, max);
+                    let scalar = dispatch_simd4(
+                        SimdMode::Scalar4,
+                        OverlapKernel {
+                            lo: &lo,
+                            hi: &hi,
+                            min,
+                            max,
+                        },
+                    );
+                    let wide = dispatch_simd4(
+                        SimdMode::Wide4,
+                        OverlapKernel {
+                            lo: &lo,
+                            hi: &hi,
+                            min,
+                            max,
+                        },
+                    );
+                    assert_eq!(scalar, expected);
+                    assert_eq!(wide, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn load_u16x4_f32_edges_and_backend_parity() {
+        const CASES: [[u16; 4]; 5] = [
+            [0, 1, 32_767, 32_768],
+            [32_768, 65_534, 65_535, 0],
+            [65_535, 65_535, 65_535, 65_535],
+            [0, 0, 0, 0],
+            [17, 1_024, 49_152, 65_534],
+        ];
+        for v in CASES {
+            let expected = v.map(|x| f32::from(x).to_bits());
+            let scalar = dispatch_simd4(SimdMode::Scalar4, LoadU16Kernel { v: &v });
+            let wide = dispatch_simd4(SimdMode::Wide4, LoadU16Kernel { v: &v });
+            assert_eq!(scalar, expected);
+            assert_eq!(wide, expected);
+        }
+    }
 }

@@ -350,6 +350,46 @@ impl Simd4 for NeonToken {
             )
         }
     }
+
+    #[inline(always)]
+    fn aabb_overlap_u16x4(
+        &self,
+        lo: &[[u16; 4]; 3],
+        hi: &[[u16; 4]; 3],
+        min: [u16; 3],
+        max: [u16; 3],
+    ) -> u32 {
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        // `lo` and `hi` each point to 12 contiguous `u16`s: `vld1q_u16` reads the first 8
+        // (axes 0 and 1) and `vld1_u16` reads the final 4 (axis 2).
+        unsafe {
+            let lo01 = vld1q_u16(lo.as_ptr().cast::<u16>());
+            let hi01 = vld1q_u16(hi.as_ptr().cast::<u16>());
+            let lo2 = vld1_u16(lo[2].as_ptr());
+            let hi2 = vld1_u16(hi[2].as_ptr());
+
+            let max01 = vcombine_u16(vdup_n_u16(max[0]), vdup_n_u16(max[1]));
+            let min01 = vcombine_u16(vdup_n_u16(min[0]), vdup_n_u16(min[1]));
+            let d01 = vorrq_u16(vqsubq_u16(lo01, max01), vqsubq_u16(min01, hi01));
+
+            let a2 = vcombine_u16(lo2, vdup_n_u16(min[2]));
+            let b2 = vcombine_u16(vdup_n_u16(max[2]), hi2);
+            let d2 = vqsubq_u16(a2, b2);
+
+            let combined = vorrq_u16(d01, d2);
+            let total = vorr_u16(vget_low_u16(combined), vget_high_u16(combined));
+            let eq = vceq_u16(total, vdup_n_u16(0));
+            let weights = vld1_u16([1u16, 2, 4, 8].as_ptr());
+            u32::from(vaddv_u16(vand_u16(eq, weights)))
+        }
+    }
+
+    #[inline(always)]
+    fn load_u16x4_f32(&self, v: &[u16; 4]) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        // `v` points to 4 `u16` elements, matching `vld1_u16`.
+        unsafe { vcvtq_f32_u32(vmovl_u16(vld1_u16(v.as_ptr()))) }
+    }
 }
 
 impl Simd4Ext for NeonToken {

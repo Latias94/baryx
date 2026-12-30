@@ -1,7 +1,7 @@
 //! Closest-only traversal. Collectors must still be allowed to reject a hit.
 use super::{
     TriMesh3d,
-    qbvh::{Accel, EMPTY, LEAF, Node, Packet, STACK, xyz},
+    qbvh::{Accel, EMPTY, LEAF, Node, Packet, STACK, Threshold, quantize_interval, xyz},
 };
 use crate::{
     BackFaceMode,
@@ -9,7 +9,7 @@ use crate::{
     unit_or, valid_tf,
 };
 use baryx_foundation::{
-    math::{DVec3, Transform3, Vec3, max_f64, min_f64, narrow_up_f32},
+    math::{DVec3, Transform3, Vec3, max_f32, max_f64, min_f64, narrow_down_f32, narrow_up_f32},
     simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
 };
 
@@ -18,16 +18,14 @@ struct Cast<'a> {
     origin: DVec3,
     dir: DVec3,
     axis: usize,
-    ray: crate::precision::TriangleRay,
     transverse: [usize; 2],
-    shear: [f32; 3],
-    exact_axial: bool,
+    ray: crate::precision::TriangleRay,
+    extent: [f32; 3],
     limit: f64,
-    pad: [f32; 3],
-    reciprocal: [f32; 3],
     accurate: bool,
     back_face_mode: BackFaceMode,
 }
+
 impl TriMesh3d {
     /// Closest two-sided hit in the original ray parameterization. Returns
     /// the time, oriented world normal and original (pre-compaction) ordinal.
@@ -49,6 +47,7 @@ impl TriMesh3d {
         )?;
         Some((t, n, id))
     }
+
     /// Closest hit honoring `back_face_mode`. Returns `(t, oriented_world_normal, original_subshape_id, back_face)`.
     pub fn closest_ray_f64_with_mode(
         &self,
@@ -67,20 +66,28 @@ impl TriMesh3d {
         {
             return None;
         }
-        let inv = tf.q.conjugate();
-        let (o, d) = if tf.q == Transform3::IDENTITY.q {
-            ((origin - wide(tf.p)), wide(dir))
+        let identity_q = tf.q == Transform3::IDENTITY.q;
+        let (o, d) = if identity_q {
+            (origin - wide(tf.p), wide(dir))
         } else {
+            let inv = tf.q.conjugate();
             (rotate(inv, origin - wide(tf.p)), rotate(inv, wide(dir)))
         };
         let (t, n, i, back) = self.closest_local_with_mode(o, d, limit, back_face_mode, mode)?;
-        Some((
-            t,
-            unit_or(tf.q.rotate(n), Vec3::Y),
-            self.originals[i as usize],
-            back,
-        ))
+        let world_n = if identity_q {
+            unit_or(n, Vec3::Y)
+        } else {
+            unit_or(tf.q.rotate(n), Vec3::Y)
+        };
+        let original = if self.originals.len() == self.original_count {
+            debug_assert_eq!(self.originals[i as usize], i);
+            i
+        } else {
+            self.originals[i as usize]
+        };
+        Some((t, world_n, original, back))
     }
+
     pub(crate) fn closest_local_with_mode(
         &self,
         origin: DVec3,
@@ -111,35 +118,36 @@ impl TriMesh3d {
                     || o[k].abs() > 1e16
                     || (d[k] != 0. && !(1e-16..=1e16).contains(&d[k].abs()))
             });
-        let pad = core::array::from_fn(|k| {
-            (extent[k] + o[k].abs() as f32) * (16. * f32::EPSILON) + 1e-20
-        });
         let transverse = [(axis + 1) % 3, (axis + 2) % 3];
-        let (t, i) = dispatch_simd4(
+        let (t, i, n) = dispatch_simd4(
             mode,
             Cast {
                 mesh: self,
                 origin,
                 dir,
                 axis,
-                ray: crate::precision::TriangleRay::with_axis(origin, dir, axis, limit),
                 transverse,
-                shear: d.map(|v| (v / d[axis]) as f32),
-                exact_axial: transverse
-                    .iter()
-                    .all(|&k| d[k] == 0. && o[k] as f32 as f64 == o[k]),
+                ray: crate::precision::TriangleRay::with_axis(origin, dir, axis, limit),
+                extent,
                 limit,
-                pad,
-                reciprocal: d.map(|v| if v == 0. { 0. } else { (1. / v) as f32 }),
                 accurate,
                 back_face_mode,
             },
         )?;
-        let n = self.normals[i as usize];
         let back = wide(n).dot(dir) > 0.;
         Some((t, if back { -n } else { n }, i, back))
     }
 }
+
+struct GeneralSetup<S: Simd4> {
+    o_v: [S::F32s; 3],
+    shear_i: S::F32s,
+    shear_j: S::F32s,
+    eo_i: S::F32s,
+    eo_j: S::F32s,
+    eo_k: S::F32s,
+}
+
 impl Cast<'_> {
     #[cold]
     fn precise_children<S: Simd4>(&self, s: S, tree: &Accel, node: &Node) -> (u32, [f64; 4]) {
@@ -171,39 +179,101 @@ impl Cast<'_> {
         }
         (mask, enter)
     }
-    fn candidates<S: Simd4>(&self, s: S, p: &Packet) -> u32 {
-        if self.accurate {
-            return p.valid;
-        }
+
+    #[inline(always)]
+    fn candidates<S: Simd4>(&self, s: S, p: &Packet, setup: &GeneralSetup<S>) -> u32 {
         let k = self.axis;
         let [i, j] = self.transverse;
         let d = [self.dir.x, self.dir.y, self.dir.z];
-        let o = [self.origin.x, self.origin.y, self.origin.z];
-        let [a, b, c] = p.v.each_ref().map(|v| {
-            let relative = |r: usize| s.sub(s.load_f32s(&v[r]), s.splat_f32(o[r] as f32));
-            let project = |r: usize| {
-                if d[r] == 0. {
-                    relative(r)
-                } else {
-                    s.sub(relative(r), s.mul(relative(k), s.splat_f32(self.shear[r])))
-                }
-            };
-            [project(i), project(j)]
-        });
-        let edge = |a: [S::F32s; 2], b: [S::F32s; 2]| s.sub(s.mul(a[0], b[1]), s.mul(a[1], b[0]));
-        let (x, y, z) = (edge(a, b), edge(b, c), edge(c, a));
-        // Bound determinant roundoff with local coordinates for exactly
-        // representable axial origins. General shears can cancel, so bound
-        // their inputs before subtraction using the whole mesh extents.
-        let eps = if self.exact_axial {
-            let extent = |r: usize| s.max(s.abs(a[r]), s.max(s.abs(b[r]), s.abs(c[r])));
-            s.add(
-                s.splat_f32(1e-20),
-                s.mul(s.splat_f32(16. * f32::EPSILON), s.mul(extent(0), extent(1))),
-            )
+        let rk0 = s.sub(s.load_f32s(&p.v[0][k]), setup.o_v[k]);
+        let rk1 = s.sub(s.load_f32s(&p.v[1][k]), setup.o_v[k]);
+        let rk2 = s.sub(s.load_f32s(&p.v[2][k]), setup.o_v[k]);
+        let project = |r: usize, shear_v: S::F32s| {
+            let r0 = s.sub(s.load_f32s(&p.v[0][r]), setup.o_v[r]);
+            let r1 = s.sub(s.load_f32s(&p.v[1][r]), setup.o_v[r]);
+            let r2 = s.sub(s.load_f32s(&p.v[2][r]), setup.o_v[r]);
+            if d[r] == 0. {
+                [r0, r1, r2]
+            } else {
+                [
+                    s.sub(r0, s.mul(rk0, shear_v)),
+                    s.sub(r1, s.mul(rk1, shear_v)),
+                    s.sub(r2, s.mul(rk2, shear_v)),
+                ]
+            }
+        };
+        let [a0, b0, c0] = project(i, setup.shear_i);
+        let [a1, b1, c1] = project(j, setup.shear_j);
+        let x = s.sub(s.mul(a0, b1), s.mul(a1, b0));
+        let y = s.sub(s.mul(b0, c1), s.mul(b1, c0));
+        let z = s.sub(s.mul(c0, a1), s.mul(c1, a0));
+
+        // Strictly conservative per-packet local cancellation bound: tracks exact origin
+        // rounding error plus local projected-coordinate and shear-distance error.
+        let m0 = s.max(s.abs(a0), s.max(s.abs(b0), s.abs(c0)));
+        let m1 = s.max(s.abs(a1), s.max(s.abs(b1), s.abs(c1)));
+        let rk = s.max(s.abs(rk0), s.max(s.abs(rk1), s.abs(rk2)));
+        let eps4 = s.splat_f32(4. * f32::EPSILON);
+        let eps8 = s.splat_f32(8. * f32::EPSILON);
+        let d0 = if d[i] == 0. {
+            s.add(setup.eo_i, s.mul(eps4, m0))
         } else {
-            let scale = (self.pad[0] + self.pad[1] + self.pad[2]) / (16. * f32::EPSILON);
-            s.splat_f32(scale * scale * (64. * f32::EPSILON) + 1e-20)
+            s.add(s.add(setup.eo_i, setup.eo_k), s.mul(eps8, s.add(m0, rk)))
+        };
+        let d1 = if d[j] == 0. {
+            s.add(setup.eo_j, s.mul(eps4, m1))
+        } else {
+            s.add(s.add(setup.eo_j, setup.eo_k), s.mul(eps8, s.add(m1, rk)))
+        };
+        let cross_err = s.mul(
+            s.splat_f32(4.),
+            s.add(s.add(s.mul(m0, d1), s.mul(m1, d0)), s.mul(d0, d1)),
+        );
+        let det_err = s.mul(s.splat_f32(16. * f32::EPSILON), s.mul(m0, m1));
+        let eps = s.add(s.splat_f32(1e-20), s.add(cross_err, det_err));
+
+        let mixed = s.mask_and(
+            s.cmp_gt(s.max(x, s.max(y, z)), eps),
+            s.cmp_lt(s.min(x, s.min(y, z)), s.neg(eps)),
+        );
+        p.valid & !s.bitmask(mixed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn candidates_axial<S: Simd4, const I: usize, const J: usize>(
+        &self,
+        s: S,
+        p: &Packet,
+        oi: S::F32s,
+        oj: S::F32s,
+        exact_axial: bool,
+        eo_i: S::F32s,
+        eo_j: S::F32s,
+    ) -> u32 {
+        let a0 = s.sub(s.load_f32s(&p.v[0][I]), oi);
+        let a1 = s.sub(s.load_f32s(&p.v[0][J]), oj);
+        let b0 = s.sub(s.load_f32s(&p.v[1][I]), oi);
+        let b1 = s.sub(s.load_f32s(&p.v[1][J]), oj);
+        let c0 = s.sub(s.load_f32s(&p.v[2][I]), oi);
+        let c1 = s.sub(s.load_f32s(&p.v[2][J]), oj);
+        let x = s.sub(s.mul(a0, b1), s.mul(a1, b0));
+        let y = s.sub(s.mul(b0, c1), s.mul(b1, c0));
+        let z = s.sub(s.mul(c0, a1), s.mul(c1, a0));
+        let m0 = s.max(s.abs(a0), s.max(s.abs(b0), s.abs(c0)));
+        let m1 = s.max(s.abs(a1), s.max(s.abs(b1), s.abs(c1)));
+        let det_err = s.mul(s.splat_f32(16. * f32::EPSILON), s.mul(m0, m1));
+        let eps = if exact_axial {
+            s.add(s.splat_f32(1e-20), det_err)
+        } else {
+            let eps4 = s.splat_f32(4. * f32::EPSILON);
+            let d0 = s.add(eo_i, s.mul(eps4, m0));
+            let d1 = s.add(eo_j, s.mul(eps4, m1));
+            let cross_err = s.mul(
+                s.splat_f32(4.),
+                s.add(s.add(s.mul(m0, d1), s.mul(m1, d0)), s.mul(d0, d1)),
+            );
+            s.add(s.splat_f32(1e-20), s.add(cross_err, det_err))
         };
         let mixed = s.mask_and(
             s.cmp_gt(s.max(x, s.max(y, z)), eps),
@@ -213,8 +283,7 @@ impl Cast<'_> {
     }
 
     #[inline(always)]
-    fn test_packet<S: Simd4>(&mut self, s: S, p: &Packet, best: &mut Option<(f64, u32)>) {
-        let mut mask = self.candidates(s, p);
+    fn test_packet_mask(&mut self, p: &Packet, mut mask: u32, best: &mut Option<(f64, u32, Vec3)>) {
         while mask != 0 {
             let l = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -226,19 +295,49 @@ impl Cast<'_> {
             let i = p.ids[l];
             if let Some(t) = self.ray.triangle(p.vertices(l))
                 && t <= self.limit
-                && best.is_none_or(|(_, old)| {
-                    t < self.limit
-                        || self.mesh.originals[i as usize] < self.mesh.originals[old as usize]
-                })
+                && best.is_none_or(|(_, old, _)| t < self.limit || i < old)
             {
-                *best = Some((t, i));
+                *best = Some((t, i, p.normal(l)));
+                self.limit = t;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn test_packet_axial<S: Simd4, const I: usize, const J: usize, const K: usize>(
+        &mut self,
+        s: S,
+        p: &Packet,
+        oi: S::F32s,
+        oj: S::F32s,
+        exact_axial: bool,
+        eo_i: S::F32s,
+        eo_j: S::F32s,
+        best: &mut Option<(f64, u32, Vec3)>,
+    ) {
+        let mut mask = self.candidates_axial::<S, I, J>(s, p, oi, oj, exact_axial, eo_i, eo_j);
+        let dk = [self.dir.x, self.dir.y, self.dir.z][K];
+        while mask != 0 {
+            let l = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.back_face_mode == BackFaceMode::IgnoreBackFaces
+                && f64::from(p.normal[K][l]) * dk > 0.0
+            {
+                continue;
+            }
+            let i = p.ids[l];
+            if let Some(t) = self.ray.triangle_axial::<I, J, K>(&p.v, l, self.limit)
+                && best.is_none_or(|(_, old, _)| t < self.limit || i < old)
+            {
+                *best = Some((t, i, p.normal(l)));
                 self.limit = t;
             }
         }
     }
 
     #[cold]
-    fn call_accurate<S: Simd4>(mut self, s: S) -> Option<(f64, u32)> {
+    fn call_accurate<S: Simd4>(mut self, s: S) -> Option<(f64, u32, Vec3)> {
         let tree = &self.mesh.accel;
         let mut stack = [(0.0_f64, 0u32); STACK];
         stack[0] = (0., (tree.nodes.len() - 1) as u32);
@@ -252,7 +351,7 @@ impl Cast<'_> {
             }
             if id & LEAF != 0 {
                 let p = &tree.packets[(id & !LEAF) as usize];
-                self.test_packet(s, p, &mut best);
+                self.test_packet_mask(p, p.valid, &mut best);
             } else {
                 let node = &tree.nodes[id as usize];
                 let (mut mask, times) = self.precise_children(s, tree, node);
@@ -275,153 +374,230 @@ impl Cast<'_> {
         }
         best
     }
-}
-// Invert the actual monotone two-rounding decoder, including plateaus.
-// For a nonempty interval [lo, hi], decode(lo) <= x <= decode(hi) iff
-// lo <= last_le and hi >= first_ge. Division only proposes a bracket:
-// strict comparisons prove both inequalities. On equality or cancellation
-// find the two outward ends by bounded binary search (at most 16 steps).
-#[derive(Clone, Copy)]
-struct Threshold {
-    last_le: u16,
-    first_ge: u16,
-}
-impl Threshold {
-    #[inline]
-    fn new(base: f32, step: f32, x: f32) -> Option<Self> {
-        let decode = |q: u16| base + step * f32::from(q);
-        if x < base || x > decode(u16::MAX) {
-            return None;
-        }
-        if step == 0. {
-            return Some(Self {
-                last_le: u16::MAX,
-                first_ge: 0,
-            });
-        }
-        let q = ((x - base) / step) as u16;
-        if q < u16::MAX && decode(q) < x && x < decode(q + 1) {
-            return Some(Self {
-                last_le: q,
-                first_ge: q + 1,
-            });
-        }
-        let mut first = 0u16;
-        let mut last = 0u16;
-        for bit in (0..16).rev() {
-            let inc = 1 << bit;
-            if decode((first | inc) - 1) < x {
-                first |= inc;
-            }
-            if decode(last | inc) <= x {
-                last |= inc;
-            }
-        }
-        Some(Self {
-            last_le: last,
-            first_ge: first,
-        })
-    }
+
     #[inline(always)]
-    fn mask<S: Simd4>(self, s: S, n: &Node, k: usize) -> S::Mask {
-        // Every u16 is exactly representable in f32, including both endpoints.
-        s.mask_and(
-            s.cmp_le(
-                s.load_f32s(&n.lo[k].map(f32::from)),
-                s.splat_f32(f32::from(self.last_le)),
-            ),
-            s.cmp_ge(
-                s.load_f32s(&n.hi[k].map(f32::from)),
-                s.splat_f32(f32::from(self.first_ge)),
-            ),
-        )
-    }
-}
-impl Simd4Dispatch for Cast<'_> {
-    type Output = Option<(f64, u32)>;
-    fn call<S: Simd4>(self, s: S) -> Self::Output {
-        if self.accurate {
-            return self.call_accurate(s);
-        }
+    fn walk_axial_u16<
+        S: Simd4,
+        const A1: usize,
+        const A2: usize,
+        const AXIS: usize,
+        const NEGATIVE: bool,
+    >(
+        mut self,
+        s: S,
+        base: [f32; 3],
+        step: [f32; 3],
+    ) -> Option<(f64, u32, Vec3)> {
+        let o = [self.origin.x, self.origin.y, self.origin.z];
+        let dk = [self.dir.x, self.dir.y, self.dir.z][AXIS];
+
+        let (min_a1, max_a1) = quantize_interval(
+            base[A1],
+            step[A1],
+            narrow_down_f32(o[A1]),
+            narrow_up_f32(o[A1]),
+        )?;
+        let (min_a2, max_a2) = quantize_interval(
+            base[A2],
+            step[A2],
+            narrow_down_f32(o[A2]),
+            narrow_up_f32(o[A2]),
+        )?;
+
+        let axis_base = base[AXIS];
+        let axis_step = step[AXIS];
+        let axis_top = axis_base + axis_step * f32::from(u16::MAX);
+        let (seg_lo, seg_hi) = if NEGATIVE {
+            let end = if self.limit == 0.0 {
+                o[AXIS]
+            } else {
+                (o[AXIS] + (dk * self.limit).next_down()).next_down()
+            };
+            (narrow_down_f32(end), narrow_up_f32(o[AXIS]))
+        } else {
+            let end = if self.limit == 0.0 {
+                o[AXIS]
+            } else {
+                (o[AXIS] + (dk * self.limit).next_up()).next_up()
+            };
+            (narrow_down_f32(o[AXIS]), narrow_up_f32(end))
+        };
+        let (min_k, max_k) = quantize_interval(axis_base, axis_step, seg_lo, seg_hi)?;
+
+        let mut min_q = [0u16; 3];
+        let mut max_q = [0u16; 3];
+        min_q[A1] = min_a1;
+        max_q[A1] = max_a1;
+        min_q[A2] = min_a2;
+        max_q[A2] = max_a2;
+        min_q[AXIS] = min_k;
+        max_q[AXIS] = max_k;
+
+        let oi_f32 = o[A1] as f32;
+        let oj_f32 = o[A2] as f32;
+        let oi_v = s.splat_f32(oi_f32);
+        let oj_v = s.splat_f32(oj_f32);
+        let eo_i = narrow_up_f32((o[A1] - f64::from(oi_f32)).abs());
+        let eo_j = narrow_up_f32((o[A2] - f64::from(oj_f32)).abs());
+        let exact_axial = eo_i == 0.0 && eo_j == 0.0;
+        let eo_i_v = s.splat_f32(eo_i);
+        let eo_j_v = s.splat_f32(eo_j);
+
         let tree = &self.mesh.accel;
-        let [a1, a2] = self.transverse;
-        let axis = self.axis;
-        let dir = [self.dir.x, self.dir.y, self.dir.z];
-        if dir[a1] == 0.
-            && dir[a2] == 0.
-            && let Some((base, step)) = tree.fast_quant_params()
-        {
-            let o = [self.origin.x, self.origin.y, self.origin.z];
-            let threshold = |k: usize| Threshold::new(base[k], step[k], o[k] as f32);
-            let (u, v) = (threshold(a1)?, threshold(a2)?);
-            let origin = s.splat_f32(o[axis] as f32);
-            let pad = s.splat_f32(self.pad[axis]);
-            let inv = s.splat_f32(self.reciprocal[axis]);
-            let base = s.splat_f32(base[axis]);
-            let step = s.splat_f32(step[axis]);
-            let decode = |q: [u16; 4]| s.add(base, s.mul(step, s.load_f32s(&q.map(f32::from))));
-            return self.walk_fast(s, |node, limit| {
-                let inside = s.mask_and(u.mask(s, node, a1), v.mask(s, node, a2));
-                let a = s.mul(s.sub(s.sub(decode(node.lo[axis]), origin), pad), inv);
-                let b = s.mul(s.add(s.sub(decode(node.hi[axis]), origin), pad), inv);
-                let (near, far) = if dir[axis] < 0. { (b, a) } else { (a, b) };
-                let segment = s.mask_and(s.cmp_ge(far, s.splat_f32(0.)), s.cmp_le(near, limit));
-                let mut times = [0.; 4];
-                s.store_f32s(near, &mut times);
-                (s.bitmask(s.mask_and(inside, segment)), times)
-            });
-        }
-        let d = [self.dir.x, self.dir.y, self.dir.z];
-        let o_v = [
-            s.splat_f32(self.origin.x as f32),
-            s.splat_f32(self.origin.y as f32),
-            s.splat_f32(self.origin.z as f32),
-        ];
-        let inv_v = [
-            s.splat_f32(self.reciprocal[0]),
-            s.splat_f32(self.reciprocal[1]),
-            s.splat_f32(self.reciprocal[2]),
-        ];
-        let pad_v = [
-            s.splat_f32(self.pad[0]),
-            s.splat_f32(self.pad[1]),
-            s.splat_f32(self.pad[2]),
-        ];
-        let zero_v = s.splat_f32(0.);
-        self.walk_fast(s, |node, limit_v| {
-            let mut near = zero_v;
-            let mut far = limit_v;
-            let mut mask = 15u32;
-            for k in 0..3 {
-                let (lo, hi) = tree.slab(s, node, k);
-                if d[k] == 0. {
-                    mask &= s.bitmask(s.mask_and(s.cmp_le(lo, o_v[k]), s.cmp_ge(hi, o_v[k])));
-                } else {
-                    let a = s.mul(s.sub(s.sub(lo, o_v[k]), pad_v[k]), inv_v[k]);
-                    let b = s.mul(s.add(s.sub(hi, o_v[k]), pad_v[k]), inv_v[k]);
-                    near = s.max(near, s.min(a, b));
-                    far = s.min(far, s.max(a, b));
+        let mut stack = [(0u16, 0u32); STACK];
+        let mut len = 0usize;
+        let mut id = (tree.nodes.len() - 1) as u32;
+        let mut best: Option<(f64, u32, Vec3)> = None;
+
+        loop {
+            if id & LEAF != 0 {
+                let p = &tree.packets[(id & !LEAF) as usize];
+                let old_limit = self.limit;
+                self.test_packet_axial::<S, A1, A2, AXIS>(
+                    s,
+                    p,
+                    oi_v,
+                    oj_v,
+                    exact_axial,
+                    eo_i_v,
+                    eo_j_v,
+                    &mut best,
+                );
+                if self.limit < old_limit && axis_step != 0.0 {
+                    if NEGATIVE {
+                        let end = if self.limit == 0.0 {
+                            o[AXIS]
+                        } else {
+                            (o[AXIS] + (dk * self.limit).next_down()).next_down()
+                        };
+                        let lo = narrow_down_f32(end);
+                        if lo > axis_top {
+                            return best;
+                        }
+                        min_q[AXIS] = if lo <= axis_base {
+                            0
+                        } else {
+                            Threshold::first_ge(axis_base, axis_step, lo)
+                        };
+                    } else {
+                        let end = if self.limit == 0.0 {
+                            o[AXIS]
+                        } else {
+                            (o[AXIS] + (dk * self.limit).next_up()).next_up()
+                        };
+                        let hi = narrow_up_f32(end);
+                        if hi < axis_base {
+                            return best;
+                        }
+                        max_q[AXIS] = if hi >= axis_top {
+                            u16::MAX
+                        } else {
+                            Threshold::last_le(axis_base, axis_step, hi)
+                        };
+                    }
+                }
+            } else {
+                let node = &tree.nodes[id as usize];
+                let mut mask = s.aabb_overlap_u16x4(&node.lo, &node.hi, min_q, max_q);
+                if mask != 0 {
+                    let l = mask.trailing_zeros() as usize;
+                    let rest = mask & (mask - 1);
+                    if rest == 0 {
+                        let child = node.child[l];
+                        if child != EMPTY {
+                            id = child;
+                            continue;
+                        }
+                    } else {
+                        let keys = if NEGATIVE {
+                            node.hi[AXIS]
+                        } else {
+                            node.lo[AXIS]
+                        };
+                        if rest.is_power_of_two() {
+                            let r = rest.trailing_zeros() as usize;
+                            let l_nearer = if NEGATIVE {
+                                keys[l] > keys[r]
+                            } else {
+                                keys[l] < keys[r]
+                            };
+                            let (near, far) = if l_nearer { (l, r) } else { (r, l) };
+                            let near_child = node.child[near];
+                            if near_child != EMPTY {
+                                let far_child = node.child[far];
+                                if far_child != EMPTY {
+                                    stack[len] = (keys[far], far_child);
+                                    len += 1;
+                                }
+                                id = near_child;
+                                continue;
+                            }
+                            let far_child = node.child[far];
+                            if far_child != EMPTY {
+                                id = far_child;
+                                continue;
+                            }
+                        } else {
+                            let base_len = len;
+                            while mask != 0 {
+                                let lane = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let child = node.child[lane];
+                                if child == EMPTY {
+                                    continue;
+                                }
+                                let key = keys[lane];
+                                let mut pos = len;
+                                if NEGATIVE {
+                                    while pos > base_len && stack[pos - 1].0 > key {
+                                        stack[pos] = stack[pos - 1];
+                                        pos -= 1;
+                                    }
+                                } else {
+                                    while pos > base_len && stack[pos - 1].0 < key {
+                                        stack[pos] = stack[pos - 1];
+                                        pos -= 1;
+                                    }
+                                }
+                                stack[pos] = (key, child);
+                                len += 1;
+                            }
+                        }
+                    }
                 }
             }
-            let mut times = [0.0_f32; 4];
-            s.store_f32s(near, &mut times);
-            (mask & s.bitmask(s.cmp_le(near, far)), times)
-        })
+            loop {
+                if len == 0 {
+                    return best;
+                }
+                len -= 1;
+                let (entry, child) = stack[len];
+                let keep = if NEGATIVE {
+                    entry >= min_q[AXIS]
+                } else {
+                    entry <= max_q[AXIS]
+                };
+                if keep {
+                    id = child;
+                    break;
+                }
+            }
+        }
     }
-}
-impl Cast<'_> {
+
     #[inline(always)]
     fn walk_fast<S: Simd4>(
         mut self,
         s: S,
+        setup: &GeneralSetup<S>,
         children: impl Fn(&Node, S::F32s) -> (u32, [f32; 4]),
-    ) -> Option<(f64, u32)> {
+    ) -> Option<(f64, u32, Vec3)> {
         let tree = &self.mesh.accel;
         // Three deferred siblings per level fit even at maximum build depth.
         let mut stack = [(0.0_f32, 0u32); STACK];
         let mut len = 0usize;
         let mut id = (tree.nodes.len() - 1) as u32;
-        let mut best = None;
+        let mut best: Option<(f64, u32, Vec3)> = None;
         let mut limit_f32 = narrow_up_f32(self.limit);
         let mut limit_v = s.splat_f32(limit_f32);
 
@@ -429,7 +605,8 @@ impl Cast<'_> {
             if id & LEAF != 0 {
                 let p = &tree.packets[(id & !LEAF) as usize];
                 let old_limit = self.limit;
-                self.test_packet(s, p, &mut best);
+                let mask = self.candidates(s, p, setup);
+                self.test_packet_mask(p, mask, &mut best);
                 if self.limit < old_limit {
                     limit_f32 = narrow_up_f32(self.limit);
                     limit_v = s.splat_f32(limit_f32);
@@ -455,6 +632,10 @@ impl Cast<'_> {
                                 len += 1;
                             }
                             id = node.child[near];
+                            continue;
+                        }
+                        if node.child[far] != EMPTY {
+                            id = node.child[far];
                             continue;
                         }
                     }
@@ -488,5 +669,286 @@ impl Cast<'_> {
                 }
             }
         }
+    }
+}
+
+impl Simd4Dispatch for Cast<'_> {
+    type Output = Option<(f64, u32, Vec3)>;
+
+    #[inline(always)]
+    fn call<S: Simd4>(self, s: S) -> Self::Output {
+        if self.accurate {
+            return self.call_accurate(s);
+        }
+        let tree = &self.mesh.accel;
+        let [a1, a2] = self.transverse;
+        let axis = self.axis;
+        let d = [self.dir.x, self.dir.y, self.dir.z];
+        let quant = tree.fast_quant_params();
+
+        if d[a1] == 0.
+            && d[a2] == 0.
+            && let Some((base, step)) = quant
+        {
+            return match (axis, d[axis] < 0.) {
+                (0, true) => self.walk_axial_u16::<S, 1, 2, 0, true>(s, base, step),
+                (0, false) => self.walk_axial_u16::<S, 1, 2, 0, false>(s, base, step),
+                (1, true) => self.walk_axial_u16::<S, 2, 0, 1, true>(s, base, step),
+                (1, false) => self.walk_axial_u16::<S, 2, 0, 1, false>(s, base, step),
+                (_, true) => self.walk_axial_u16::<S, 0, 1, 2, true>(s, base, step),
+                (_, false) => self.walk_axial_u16::<S, 0, 1, 2, false>(s, base, step),
+            };
+        }
+
+        let o = [self.origin.x, self.origin.y, self.origin.z];
+        let o_f32 = [o[0] as f32, o[1] as f32, o[2] as f32];
+        let eo = core::array::from_fn::<f32, 3, _>(|k| {
+            narrow_up_f32((o[k] - f64::from(o_f32[k])).abs())
+        });
+        let setup = GeneralSetup {
+            o_v: o_f32.map(|v| s.splat_f32(v)),
+            shear_i: s.splat_f32((d[a1] / d[axis]) as f32),
+            shear_j: s.splat_f32((d[a2] / d[axis]) as f32),
+            eo_i: s.splat_f32(eo[a1]),
+            eo_j: s.splat_f32(eo[a2]),
+            eo_k: s.splat_f32(eo[axis]),
+        };
+        let pad = core::array::from_fn::<f32, 3, _>(|k| {
+            (self.extent[k] + o[k].abs() as f32) * (16. * f32::EPSILON) + 1e-20
+        });
+
+        // Pre-folded `(scale, bias_near, bias_far)` with sign-selected near/far slabs
+        // when the quantized grid is in fast f32 range and all affine factors stay finite.
+        if let Some((base, step)) = quant {
+            let mut scale_f = [0.0_f32; 3];
+            let mut bias_near_f = [0.0_f32; 3];
+            let mut bias_far_f = [0.0_f32; 3];
+            let mut min_q_zero = [0u16; 3];
+            let mut max_q_zero = [u16::MAX; 3];
+            let mut ok = true;
+            for k in 0..3 {
+                if d[k] == 0. {
+                    let (lo_q, hi_q) = quantize_interval(
+                        base[k],
+                        step[k],
+                        narrow_down_f32(o[k]),
+                        narrow_up_f32(o[k]),
+                    )?;
+                    min_q_zero[k] = lo_q;
+                    max_q_zero[k] = hi_q;
+                } else {
+                    let scale_64 = f64::from(step[k]) / d[k];
+                    let sc = scale_64 as f32;
+                    let scale_err = (f64::from(sc) - scale_64).abs() * 65535.0;
+                    let base_t = (f64::from(base[k]) - o[k]) / d[k];
+                    let max_t_mag = f64::from(sc.abs()) * 65535.0 + base_t.abs();
+                    let t_pad = (f64::from(pad[k]) / d[k].abs())
+                        + scale_err
+                        + max_t_mag * (8. * f64::from(f32::EPSILON))
+                        + 1e-20;
+                    let b_near = narrow_down_f32(base_t - t_pad);
+                    let b_far = narrow_up_f32(base_t + t_pad);
+                    let max_eval = sc.abs() * 65535.0 + max_f32(b_near.abs(), b_far.abs());
+                    if !(sc.is_finite()
+                        && b_near.is_finite()
+                        && b_far.is_finite()
+                        && max_eval.is_finite())
+                    {
+                        ok = false;
+                        break;
+                    }
+                    scale_f[k] = sc;
+                    bias_near_f[k] = b_near;
+                    bias_far_f[k] = b_far;
+                }
+            }
+            if ok {
+                let scale_v = scale_f.map(|v| s.splat_f32(v));
+                let bias_near_v = bias_near_f.map(|v| s.splat_f32(v));
+                let bias_far_v = bias_far_f.map(|v| s.splat_f32(v));
+                let min_z_v = min_q_zero.map(|v| s.splat_f32(f32::from(v)));
+                let max_z_v = max_q_zero.map(|v| s.splat_f32(f32::from(v)));
+                let zero_v = s.splat_f32(0.);
+                let neg = [d[0] < 0., d[1] < 0., d[2] < 0.];
+                return self.walk_fast(s, &setup, |node, limit_v| {
+                    let mut near = zero_v;
+                    let mut far = limit_v;
+                    let mut mask = 15u32;
+                    for k in 0..3 {
+                        if d[k] == 0. {
+                            let lo = s.load_u16x4_f32(&node.lo[k]);
+                            let hi = s.load_u16x4_f32(&node.hi[k]);
+                            mask &= s.bitmask(
+                                s.mask_and(s.cmp_le(lo, max_z_v[k]), s.cmp_ge(hi, min_z_v[k])),
+                            );
+                        } else {
+                            let (near_q, far_q) = if neg[k] {
+                                (&node.hi[k], &node.lo[k])
+                            } else {
+                                (&node.lo[k], &node.hi[k])
+                            };
+                            let t_n =
+                                s.add(s.mul(s.load_u16x4_f32(near_q), scale_v[k]), bias_near_v[k]);
+                            let t_f =
+                                s.add(s.mul(s.load_u16x4_f32(far_q), scale_v[k]), bias_far_v[k]);
+                            near = s.max(near, t_n);
+                            far = s.min(far, t_f);
+                        }
+                    }
+                    let mut times = [0.0_f32; 4];
+                    s.store_f32s(near, &mut times);
+                    (mask & s.bitmask(s.cmp_le(near, far)), times)
+                });
+            }
+        }
+
+        self.call_accurate(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{sync::Arc, vec, vec::Vec};
+    use baryx_foundation::math::Aabb3;
+
+    #[test]
+    fn oblique_and_axial_mesh_rays_match_general_walker_and_simd_modes() {
+        // 32x32 wavy terrain (2048 triangles, > 500 QBVH nodes) exercises top-level BFS packing,
+        // axial u16 traversal, oblique pre-folded slabs, tight local eps, and cooked roundtrip.
+        let n = 33usize;
+        let mut verts = Vec::with_capacity(n * n);
+        let mut idx = Vec::with_capacity((n - 1) * (n - 1) * 2 + 2);
+        for z in 0..n {
+            for x in 0..n {
+                let fx = x as f32 - 16.0;
+                let fz = z as f32 - 16.0;
+                let y = ((x * 7 + z * 13) % 11) as f32 * 0.15;
+                verts.push(Vec3::new(fx, y, fz));
+            }
+        }
+        // Prepend a degenerate triangle to exercise compacted `originals` too.
+        idx.push([0, 0, 1]);
+        for z in 0..(n - 1) {
+            for x in 0..(n - 1) {
+                let i = (z * n + x) as u32;
+                let j = ((z + 1) * n + x) as u32;
+                idx.push([i, j, i + 1]);
+                idx.push([i + 1, j, j + 1]);
+            }
+        }
+        let mesh = Arc::new(TriMesh3d::try_new(verts, idx).unwrap());
+        let cooked = crate::CookedMeshBlob::cook(&mesh)
+            .verify_and_load()
+            .unwrap();
+        assert_eq!(cooked.accel.nodes, mesh.accel.nodes);
+
+        let shape = crate::Shape3d::TriMesh(mesh.clone());
+        let rays = [
+            (
+                DVec3::new(0.25, 10.0, 0.75),
+                Vec3::new(0.0, -1.0, 0.0),
+                20.0,
+            ),
+            (
+                DVec3::new(0.250_000_1, -5.0, 0.750_000_2),
+                Vec3::new(0.0, 1.0, 0.0),
+                20.0,
+            ),
+            (DVec3::new(-20.0, 0.5, 3.0), Vec3::new(1.0, 0.0, 0.0), 40.0),
+            (DVec3::new(20.0, 0.5, -3.0), Vec3::new(-1.0, 0.0, 0.0), 40.0),
+            (DVec3::new(2.0, 0.5, -20.0), Vec3::new(0.0, 0.0, 1.0), 40.0),
+            (DVec3::new(-2.0, 0.5, 20.0), Vec3::new(0.0, 0.0, -1.0), 40.0),
+            // Oblique rays (3D diagonal and 2D diagonal with one zero component)
+            (
+                DVec3::new(-10.0, 8.0, -9.0),
+                Vec3::new(0.55, -0.7, 0.45),
+                35.0,
+            ),
+            (
+                DVec3::new(11.3, 6.0, -7.2),
+                Vec3::new(-0.4, -0.8, 0.3),
+                35.0,
+            ),
+            (
+                DVec3::new(-5.125, 5.0, 1.25),
+                Vec3::new(0.6, -0.8, 0.0),
+                30.0,
+            ),
+            (DVec3::new(0.0, 5.0, -8.5), Vec3::new(0.0, -0.7, 0.7), 30.0),
+        ];
+
+        for &(origin, dir, limit) in &rays {
+            for face in [
+                BackFaceMode::CollideWithBackFaces,
+                BackFaceMode::IgnoreBackFaces,
+            ] {
+                let mut expected = None;
+                crate::visit_surface_ray_3d_with_mode(
+                    &shape,
+                    Transform3::IDENTITY,
+                    origin,
+                    dir,
+                    limit,
+                    face,
+                    |t, n, id, b| {
+                        if expected.is_none_or(|(ot, _, oi, _)| (t, id) < (ot, oi)) {
+                            expected = Some((t, n, id, b));
+                        }
+                    },
+                );
+                let bits = |(t, n, id, b): (f64, Vec3, u32, bool)| {
+                    (t.to_bits(), [n.x, n.y, n.z].map(f32::to_bits), id, b)
+                };
+                for mode in [
+                    SimdMode::Scalar4,
+                    SimdMode::Wide4,
+                    SimdMode::Auto,
+                    #[cfg(target_arch = "x86_64")]
+                    SimdMode::Avx2,
+                ] {
+                    let got = mesh.closest_ray_f64_with_mode(
+                        Transform3::IDENTITY,
+                        origin,
+                        dir,
+                        limit,
+                        face,
+                        mode,
+                    );
+                    assert_eq!(
+                        got.map(bits),
+                        expected.map(bits),
+                        "mismatch for origin={origin:?} dir={dir:?} face={face:?} mode={mode:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify `overlaps_local_aabb` early-out agrees with `visit_packets(..., plane=true)`.
+        for area in [
+            Aabb3::new(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 2.0, 1.0)),
+            Aabb3::new(Vec3::new(-1.0, 5.0, -1.0), Vec3::new(1.0, 6.0, 1.0)),
+            Aabb3::new(Vec3::new(50.0, 0.0, 50.0), Vec3::new(51.0, 1.0, 51.0)),
+        ] {
+            let mut any = false;
+            mesh.visit_packets(area, SimdMode::Scalar4, true, None, |_| any = true);
+            assert_eq!(mesh.overlaps_local_aabb(area, SimdMode::Scalar4), any);
+            assert_eq!(mesh.overlaps_local_aabb(area, SimdMode::Wide4), any);
+        }
+    }
+
+    #[test]
+    fn uncompacted_surface_by_subshape_matches_materials() {
+        let mesh = TriMesh3d::try_new(
+            vec![Vec3::ZERO, Vec3::Z, Vec3::X, Vec3::Z + Vec3::X],
+            vec![[0, 1, 2], [2, 1, 3]],
+        )
+        .unwrap()
+        .with_triangle_materials(vec![11, 22])
+        .unwrap();
+        assert_eq!(mesh.surface_by_subshape(0), Some((Vec3::Y, 11)));
+        assert_eq!(mesh.surface_by_subshape(1), Some((Vec3::Y, 22)));
+        assert_eq!(mesh.surface_by_subshape(2), None);
+        assert_eq!(mesh.surface_by_subshape(u32::MAX), None);
     }
 }

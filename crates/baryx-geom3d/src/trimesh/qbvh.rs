@@ -14,7 +14,7 @@ pub(crate) const EMPTY: u32 = u32::MAX;
 // After twelve SAH levels the splitter switches to balanced quarters.
 pub(crate) const MAX_DEPTH: usize = 32;
 pub(super) const STACK: usize = 1 + MAX_DEPTH * 3;
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C, align(64))]
 pub(crate) struct Node {
     pub(crate) lo: [[u16; 4]; 3],
@@ -26,10 +26,10 @@ const _: () = assert!(size_of::<Node>() == 64);
 #[repr(C, align(16))]
 pub(crate) struct Packet {
     pub v: [[[f32; 4]; 3]; 3],
-    normal: [[f32; 4]; 3],
     pub ids: [u32; 4],
-    angles: [[i8; 3]; 4],
     pub valid: u32,
+    angles: [[i8; 3]; 4],
+    pub(super) normal: [[f32; 4]; 3],
 }
 const _: () = assert!(size_of::<Packet>() == 224);
 pub(super) fn xyz(v: Vec3) -> [f32; 3] {
@@ -261,6 +261,136 @@ impl Node {
 }
 const WIDE_STEP: f64 = f32::MAX as f64 / 65536.;
 
+/// Inverse of the monotone two-rounding `u16` decoder `base + step * f32::from(q)`,
+/// handling quantization plateaus cleanly.
+///
+/// For any quantized interval `[lo, hi]`, `decode(lo) <= x <= decode(hi)` iff
+/// `lo <= last_le && hi >= first_ge`.
+#[derive(Clone, Copy)]
+pub(super) struct Threshold {
+    pub(super) last_le: u16,
+    pub(super) first_ge: u16,
+}
+
+impl Threshold {
+    #[inline]
+    pub(super) fn new(base: f32, step: f32, x: f32) -> Option<Self> {
+        let decode = |q: u16| base + step * f32::from(q);
+        if !(x >= base && x <= decode(u16::MAX)) {
+            return None;
+        }
+        if step == 0. {
+            return Some(Self {
+                last_le: u16::MAX,
+                first_ge: 0,
+            });
+        }
+        let q = ((x - base) / step) as u16;
+        if q < u16::MAX && decode(q) < x && x < decode(q + 1) {
+            return Some(Self {
+                last_le: q,
+                first_ge: q + 1,
+            });
+        }
+        let mut first = 0u16;
+        let mut last = 0u16;
+        for bit in (0..16).rev() {
+            let inc = 1 << bit;
+            if decode((first | inc) - 1) < x {
+                first |= inc;
+            }
+            if decode(last | inc) <= x {
+                last |= inc;
+            }
+        }
+        Some(Self {
+            last_le: last,
+            first_ge: first,
+        })
+    }
+
+    #[inline]
+    pub(super) fn first_ge(base: f32, step: f32, x: f32) -> u16 {
+        debug_assert!(step > 0.0);
+        let decode = |q: u16| base + step * f32::from(q);
+        let q = ((x - base) / step) as u16;
+        if q < u16::MAX && decode(q) < x && x <= decode(q + 1) {
+            return q + 1;
+        }
+        if q > 0 && decode(q - 1) < x && x <= decode(q) {
+            return q;
+        }
+        let mut first = 0u16;
+        for bit in (0..16).rev() {
+            let inc = 1 << bit;
+            if decode((first | inc) - 1) < x {
+                first |= inc;
+            }
+        }
+        first
+    }
+
+    #[inline]
+    pub(super) fn last_le(base: f32, step: f32, x: f32) -> u16 {
+        debug_assert!(step > 0.0);
+        let decode = |q: u16| base + step * f32::from(q);
+        let q = ((x - base) / step) as u16;
+        if q < u16::MAX && decode(q) <= x && x < decode(q + 1) {
+            return q;
+        }
+        if q > 0 && decode(q - 1) <= x && x < decode(q) {
+            return q - 1;
+        }
+        let mut last = 0u16;
+        for bit in (0..16).rev() {
+            let inc = 1 << bit;
+            if decode(last | inc) <= x {
+                last |= inc;
+            }
+        }
+        last
+    }
+}
+
+/// Converts a closed `f32` interval `[x_lo, x_hi]` into `(min_q, max_q)` such that a quantized
+/// box `[lo, hi]` overlaps `[x_lo, x_hi]` iff `lo <= max_q && hi >= min_q`.
+/// Returns `None` iff `[x_lo, x_hi]` is empty, non-finite/NaN, or outside `[base, decode(u16::MAX)]`.
+#[inline]
+pub(super) fn quantize_interval(base: f32, step: f32, x_lo: f32, x_hi: f32) -> Option<(u16, u16)> {
+    let top = base + step * f32::from(u16::MAX);
+    if !(x_lo <= x_hi && x_hi >= base && x_lo <= top) {
+        return None;
+    }
+    if step == 0. {
+        return Some((0, u16::MAX));
+    }
+    if x_lo == x_hi {
+        let t = Threshold::new(base, step, x_lo)?;
+        return Some((t.first_ge, t.last_le));
+    }
+    let min_q = if x_lo <= base {
+        0
+    } else {
+        Threshold::first_ge(base, step, x_lo)
+    };
+    let max_q = if x_hi >= top {
+        u16::MAX
+    } else {
+        Threshold::last_le(base, step, x_hi)
+    };
+    Some((min_q, max_q))
+}
+
+#[inline]
+fn quantize_aabb(base: [f32; 3], step: [f32; 3], b: Aabb3) -> Option<([u16; 3], [u16; 3])> {
+    let lo = xyz(b.min);
+    let hi = xyz(b.max);
+    let (min0, max0) = quantize_interval(base[0], step[0], lo[0], hi[0])?;
+    let (min1, max1) = quantize_interval(base[1], step[1], lo[1], hi[1])?;
+    let (min2, max2) = quantize_interval(base[2], step[2], lo[2], hi[2])?;
+    Some(([min0, min1, min2], [max0, max1, max2]))
+}
+
 impl Accel {
     pub fn build(
         faces: &mut [Face],
@@ -281,7 +411,66 @@ impl Accel {
                 angles,
             },
         );
+        tree.pack_top_levels();
         tree
+    }
+    /// Packs the top 5 levels (`0..=4`, up to 341 nodes = ~21.8 KB) contiguously at the tail
+    /// of `self.nodes` in reverse-BFS order, preserving strict postorder (`child < parent`),
+    /// root at `nodes.len() - 1`, and untouched `Node::EMPTY_NODE` lanes.
+    fn pack_top_levels(&mut self) {
+        const TOP_MAX_DEPTH: usize = 4;
+        let n = self.nodes.len();
+        if n <= 2 {
+            return;
+        }
+        let root = (n - 1) as u32;
+        let mut top_bfs: Vec<u32> = Vec::with_capacity(n.min(341));
+        let mut is_top = alloc::vec![false; n];
+        top_bfs.push(root);
+        is_top[root as usize] = true;
+        let mut level_start = 0usize;
+        for _ in 0..TOP_MAX_DEPTH {
+            let level_end = top_bfs.len();
+            if level_start == level_end {
+                break;
+            }
+            for cursor in level_start..level_end {
+                let node = &self.nodes[top_bfs[cursor] as usize];
+                for child in node.child {
+                    if child != EMPTY && (child & LEAF) == 0 {
+                        debug_assert!(!is_top[child as usize]);
+                        is_top[child as usize] = true;
+                        top_bfs.push(child);
+                    }
+                }
+            }
+            level_start = level_end;
+        }
+        let mut remap = alloc::vec![0u32; n];
+        let mut new_nodes: Vec<Node> = Vec::with_capacity(n);
+        for (old_idx, &top) in is_top.iter().enumerate() {
+            if !top {
+                remap[old_idx] = new_nodes.len() as u32;
+                new_nodes.push(self.nodes[old_idx]);
+            }
+        }
+        for &old_id in top_bfs.iter().rev() {
+            let old_idx = old_id as usize;
+            remap[old_idx] = new_nodes.len() as u32;
+            new_nodes.push(self.nodes[old_idx]);
+        }
+        debug_assert_eq!(new_nodes.len(), n);
+        debug_assert_eq!(remap[root as usize] as usize, n - 1);
+        for (parent_idx, node) in new_nodes.iter_mut().enumerate() {
+            for child in &mut node.child {
+                if *child != EMPTY && (*child & LEAF) == 0 {
+                    let mapped = remap[*child as usize];
+                    debug_assert!((mapped as usize) < parent_idx);
+                    *child = mapped;
+                }
+            }
+        }
+        self.nodes = new_nodes;
     }
     pub(crate) fn new(root: Aabb3, fans: VertexFans) -> Self {
         let base = xyz(root.min);
@@ -397,17 +586,17 @@ impl Accel {
     }
     #[inline(always)]
     pub fn slab<S: Simd4>(&self, s: S, node: &Node, k: usize) -> (S::F32s, S::F32s) {
-        let decode = |q: [u16; 4]| {
+        let decode = |q: &[u16; 4]| {
             if self.step[k] > WIDE_STEP {
                 return s.load_f32s(&q.map(|v| self.decode_wide(k, v)));
             }
-            let v = s.load_f32s(&q.map(f32::from));
+            let v = s.load_u16x4_f32(q);
             s.add(
                 s.splat_f32(self.base[k]),
                 s.mul(s.splat_f32(self.step[k] as f32), v),
             )
         };
-        (decode(node.lo[k]), decode(node.hi[k]))
+        (decode(&node.lo[k]), decode(&node.hi[k]))
     }
     pub fn is_in_vertex_cone(
         &self,
@@ -489,14 +678,72 @@ impl Accel {
     }
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn visit<S: Simd4>(&self, s: S, b: Aabb3, mut visit: impl FnMut(u32)) {
-        let mut stack = [0; STACK];
+        let _ = self.visit_while(s, b, |id| {
+            visit(id);
+            true
+        });
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn visit_while<S: Simd4>(&self, s: S, b: Aabb3, visit: impl FnMut(u32) -> bool) -> bool {
+        if let Some((base, step)) = self.fast_quant_params() {
+            let Some((min_q, max_q)) = quantize_aabb(base, step, b) else {
+                return true;
+            };
+            return self.visit_while_u16(s, min_q, max_q, visit);
+        }
+        self.visit_while_wide(s, b, visit)
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn visit_while_u16<S: Simd4>(
+        &self,
+        s: S,
+        min_q: [u16; 3],
+        max_q: [u16; 3],
+        mut visit: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let mut stack = [0u32; STACK];
         stack[0] = (self.nodes.len() - 1) as u32;
-        let mut len = 1;
+        let mut len = 1usize;
         while len != 0 {
             len -= 1;
             let id = stack[len];
             if id & LEAF != 0 {
-                visit(id & !LEAF);
+                if !visit(id & !LEAF) {
+                    return false;
+                }
+                continue;
+            }
+            let node = &self.nodes[id as usize];
+            let mask = s.aabb_overlap_u16x4(&node.lo, &node.hi, min_q, max_q);
+            for l in (0..4).rev() {
+                if mask & (1 << l) != 0 && node.child[l] != EMPTY {
+                    stack[len] = node.child[l];
+                    len += 1;
+                }
+            }
+        }
+        true
+    }
+
+    #[cold]
+    fn visit_while_wide<S: Simd4>(
+        &self,
+        s: S,
+        b: Aabb3,
+        mut visit: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let mut stack = [0u32; STACK];
+        stack[0] = (self.nodes.len() - 1) as u32;
+        let mut len = 1usize;
+        while len != 0 {
+            len -= 1;
+            let id = stack[len];
+            if id & LEAF != 0 {
+                if !visit(id & !LEAF) {
+                    return false;
+                }
                 continue;
             }
             let node = &self.nodes[id as usize];
@@ -515,6 +762,24 @@ impl Accel {
                 }
             }
         }
+        true
+    }
+
+    pub(super) fn overlaps_aabb(&self, area: Aabb3, mode: SimdMode) -> bool {
+        struct Overlap<'a> {
+            tree: &'a Accel,
+            area: Aabb3,
+        }
+        impl Simd4Dispatch for Overlap<'_> {
+            type Output = bool;
+            #[inline(always)]
+            fn call<S: Simd4>(self, s: S) -> bool {
+                !self.tree.visit_while(s, self.area, |id| {
+                    self.tree.packets[id as usize].overlaps(s, self.area, true) == 0
+                })
+            }
+        }
+        dispatch_simd4(mode, Overlap { tree: self, area })
     }
 }
 

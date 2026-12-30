@@ -120,6 +120,45 @@ impl TriangleRay {
         };
         (t >= 0. && t <= self.limit).then_some(t)
     }
+
+    #[inline(always)]
+    pub(crate) fn triangle_axial<const I: usize, const J: usize, const K: usize>(
+        &self,
+        v: &[[[f32; 4]; 3]; 3],
+        lane: usize,
+        limit: f64,
+    ) -> Option<f64> {
+        let o = [self.origin.x, self.origin.y, self.origin.z];
+        let (oi, oj, ok) = (o[I], o[J], o[K]);
+        let dk = self.direction[2];
+        let ax = (v[0][I][lane] as f64 - oi) * dk;
+        let ay = (v[0][J][lane] as f64 - oj) * dk;
+        let az = v[0][K][lane] as f64 - ok;
+        let bx = (v[1][I][lane] as f64 - oi) * dk;
+        let by = (v[1][J][lane] as f64 - oj) * dk;
+        let bz = v[1][K][lane] as f64 - ok;
+        let cx = (v[2][I][lane] as f64 - oi) * dk;
+        let cy = (v[2][J][lane] as f64 - oj) * dk;
+        let cz = v[2][K][lane] as f64 - ok;
+        let u = bx * cy - by * cx;
+        let v_ = cx * ay - cy * ax;
+        let w = ax * by - ay * bx;
+        if (u < 0. || v_ < 0. || w < 0.) && (u > 0. || v_ > 0. || w > 0.) {
+            return None;
+        }
+        let det = u + v_ + w;
+        if det == 0. {
+            return None;
+        }
+        let t = match (u == 0., v_ == 0., w == 0.) {
+            _ if az == bz && bz == cz => az / dk,
+            (_, true, true) => az / dk,
+            (true, _, true) => bz / dk,
+            (true, true, _) => cz / dk,
+            _ => (u * az + v_ * bz + w * cz) / (det * dk),
+        };
+        (t >= 0. && t <= limit).then_some(t)
+    }
 }
 
 #[derive(Clone, Copy)]

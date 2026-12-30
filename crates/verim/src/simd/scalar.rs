@@ -538,6 +538,39 @@ impl Simd4 for Scalar4Token {
             F32x4Scalar([r0.0[3], r1.0[3], r2.0[3], r3.0[3]]),
         )
     }
+
+    #[inline(always)]
+    fn aabb_overlap_u16x4(
+        &self,
+        lo: &[[u16; 4]; 3],
+        hi: &[[u16; 4]; 3],
+        min: [u16; 3],
+        max: [u16; 3],
+    ) -> u32 {
+        let mut mask = 0u32;
+        for l in 0..4 {
+            if lo[0][l] <= max[0]
+                && hi[0][l] >= min[0]
+                && lo[1][l] <= max[1]
+                && hi[1][l] >= min[1]
+                && lo[2][l] <= max[2]
+                && hi[2][l] >= min[2]
+            {
+                mask |= 1 << l;
+            }
+        }
+        mask
+    }
+
+    #[inline(always)]
+    fn load_u16x4_f32(&self, v: &[u16; 4]) -> Self::F32s {
+        F32x4Scalar([
+            f32::from(v[0]),
+            f32::from(v[1]),
+            f32::from(v[2]),
+            f32::from(v[3]),
+        ])
+    }
 }
 
 impl Simd4Ext for Scalar4Token {

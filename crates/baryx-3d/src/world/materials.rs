@@ -9,7 +9,13 @@ pub(super) fn subshape_material(shape: &ShapeDesc3d, subshape: u32) -> u16 {
         Shape3d::HeightField(g) => g
             .decode_subshape_id(subshape)
             .map_or(0, |(x, z, _)| g.cell_material(x, z)),
-        Shape3d::TriMesh(mesh) => mesh.surface_by_subshape(subshape).map_or(0, |(_, id)| id),
+        Shape3d::TriMesh(mesh) => {
+            if mesh.triangle_materials().is_empty() {
+                0
+            } else {
+                mesh.surface_by_subshape(subshape).map_or(0, |(_, id)| id)
+            }
+        }
         _ => 0,
     };
     if id == 0 { shape.material_id } else { id }

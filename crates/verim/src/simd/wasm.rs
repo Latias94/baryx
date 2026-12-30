@@ -298,6 +298,48 @@ impl Simd4 for Wasm128Token {
             u32x4_shuffle::<2, 3, 6, 7>(t2, t3),
         )
     }
+
+    #[inline(always)]
+    fn aabb_overlap_u16x4(
+        &self,
+        lo: &[[u16; 4]; 3],
+        hi: &[[u16; 4]; 3],
+        min: [u16; 3],
+        max: [u16; 3],
+    ) -> u32 {
+        // SAFETY: `lo` and `hi` each point to 12 contiguous `u16`s (24 bytes):
+        // `v128_load` reads bytes `0..16` (axes 0 and 1, unaligned allowed),
+        // and `v128_load64_zero` reads bytes `16..24` (axis 2, 8 bytes, unaligned allowed).
+        let (lo01, hi01, lo2, hi2) = unsafe {
+            (
+                v128_load(lo.as_ptr().cast::<v128>()),
+                v128_load(hi.as_ptr().cast::<v128>()),
+                v128_load64_zero(lo[2].as_ptr().cast::<u64>()),
+                v128_load64_zero(hi[2].as_ptr().cast::<u64>()),
+            )
+        };
+        let max01 = u16x8(
+            max[0], max[0], max[0], max[0], max[1], max[1], max[1], max[1],
+        );
+        let min01 = u16x8(
+            min[0], min[0], min[0], min[0], min[1], min[1], min[1], min[1],
+        );
+        let d01 = v128_or(u16x8_sub_sat(lo01, max01), u16x8_sub_sat(min01, hi01));
+        let a2 = u64x2_shuffle::<0, 2>(lo2, u16x8_splat(min[2]));
+        let b2 = u64x2_shuffle::<0, 2>(u16x8_splat(max[2]), hi2);
+        let d2 = u16x8_sub_sat(a2, b2);
+        let combined = v128_or(d01, d2);
+        let total = v128_or(combined, u64x2_shuffle::<1, 0>(combined, combined));
+        let eq = u16x8_eq(total, u16x8_splat(0));
+        u32::from(i16x8_bitmask(eq)) & 0xF
+    }
+
+    #[inline(always)]
+    fn load_u16x4_f32(&self, v: &[u16; 4]) -> Self::F32s {
+        // SAFETY: `v` points to 4 `u16` elements (8 bytes), matching `v128_load64_zero`.
+        let raw = unsafe { v128_load64_zero(v.as_ptr().cast::<u64>()) };
+        f32x4_convert_u32x4(u32x4_extend_low_u16x8(raw))
+    }
 }
 
 impl Simd4Ext for Wasm128Token {

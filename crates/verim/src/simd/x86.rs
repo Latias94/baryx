@@ -345,6 +345,54 @@ impl Simd4 for Sse2Token {
             )
         }
     }
+
+    #[inline(always)]
+    fn aabb_overlap_u16x4(
+        &self,
+        lo: &[[u16; 4]; 3],
+        hi: &[[u16; 4]; 3],
+        min: [u16; 3],
+        max: [u16; 3],
+    ) -> u32 {
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        // `lo` and `hi` each point to 12 contiguous `u16`s (24 bytes):
+        // `_mm_loadu_si128` reads bytes `0..16` (axes 0 and 1, unaligned allowed),
+        // and `_mm_loadl_epi64` reads bytes `16..24` (axis 2, 8 bytes, unaligned allowed).
+        unsafe {
+            let lo01 = _mm_loadu_si128(lo.as_ptr().cast::<__m128i>());
+            let hi01 = _mm_loadu_si128(hi.as_ptr().cast::<__m128i>());
+            let lo2 = _mm_loadl_epi64(lo[2].as_ptr().cast::<__m128i>());
+            let hi2 = _mm_loadl_epi64(hi[2].as_ptr().cast::<__m128i>());
+
+            let max01 =
+                _mm_unpacklo_epi64(_mm_set1_epi16(max[0] as i16), _mm_set1_epi16(max[1] as i16));
+            let min01 =
+                _mm_unpacklo_epi64(_mm_set1_epi16(min[0] as i16), _mm_set1_epi16(min[1] as i16));
+            let d01 = _mm_or_si128(_mm_subs_epu16(lo01, max01), _mm_subs_epu16(min01, hi01));
+
+            let a2 = _mm_unpacklo_epi64(lo2, _mm_set1_epi16(min[2] as i16));
+            let b2 = _mm_unpacklo_epi64(_mm_set1_epi16(max[2] as i16), hi2);
+            let d2 = _mm_subs_epu16(a2, b2);
+
+            let combined = _mm_or_si128(d01, d2);
+            let total = _mm_or_si128(combined, _mm_srli_si128::<8>(combined));
+            let zero = _mm_setzero_si128();
+            let eq = _mm_cmpeq_epi16(total, zero);
+            let packed = _mm_packs_epi16(eq, zero);
+            (_mm_movemask_epi8(packed) as u32) & 0xF
+        }
+    }
+
+    #[inline(always)]
+    fn load_u16x4_f32(&self, v: &[u16; 4]) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        // `v` points to 4 `u16` elements (8 bytes), matching `_mm_loadl_epi64`.
+        unsafe {
+            let raw = _mm_loadl_epi64(v.as_ptr().cast::<__m128i>());
+            let wide = _mm_unpacklo_epi16(raw, _mm_setzero_si128());
+            _mm_cvtepi32_ps(wide)
+        }
+    }
 }
 
 impl Simd4Ext for Sse2Token {
