@@ -186,6 +186,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     prev_substep_h: f32,
     gravity: Vec2,
     config: SolverConfig,
+    limits: Option<(usize, usize, usize)>,
     /// Tier-0 CoW structural directory (mutated only on create/destroy/attach/detach).
     user_pool: baryx_foundation::cow::CowPagePool<u64, 512>,
     slot_pool: baryx_foundation::cow::CowPagePool<BodySlot, 256>,
@@ -414,6 +415,7 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
             prev_substep_h: self.prev_substep_h,
             gravity: self.gravity,
             config: self.config,
+            limits: self.limits,
             slot_pool: Default::default(),
             user_pool: Default::default(),
             body_slots: self.body_slots.clone(),
@@ -518,6 +520,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             prev_substep_h: 0.0,
             gravity,
             config,
+            limits: None,
             empty_roots: Box::default(),
             reconcile_checkpoint: None,
             slot_pool: Default::default(),

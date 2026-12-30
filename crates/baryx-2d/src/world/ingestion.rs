@@ -15,6 +15,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let fixtures = items.iter().try_fold(self.shape_ids.live_count(), |n, x| {
             n.checked_add(x.shapes.len()).ok_or(capacity)
         })?;
+        if self
+            .limits
+            .is_some_and(|l| items.len() > l.0.saturating_sub(self.body_count()) || fixtures > l.1)
+        {
+            return Err(capacity);
+        }
         if items.len() > baryx_core::MAX_DENSE_SLOTS.saturating_sub(self.body_count())
             || fixtures > baryx_core::MAX_DENSE_SLOTS
         {

@@ -642,6 +642,20 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::InvalidParameter);
         }
         if !self.bodies[i].awake {
+            let root = self.bodies[i].island_root;
+            if self
+                .custom
+                .sleep_preventing_bodies(&self.body_ids, &self.bodies)
+                .any(|b| {
+                    b == id
+                        || self
+                            .bodies
+                            .get(b.index as usize)
+                            .is_some_and(|body| !body.awake && body.island_root == root)
+                })
+            {
+                return Err(PhysicsError::InvalidParameter);
+            }
             return Ok(());
         }
         let teleported = |c: &ContactRecord2d, bodies: &crate::world::BodyStore<Pos>| {

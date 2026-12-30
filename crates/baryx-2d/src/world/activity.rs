@@ -288,10 +288,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         };
         // Reuse sorted order only after exact comparison of the entire
         // freshly filtered stream. No historical fat bounds decide membership.
+        let pair_limit = self.limits.map_or(usize::MAX, |l| l.2);
         let raw = &mut self.islands.raw_pairs;
         let mut count = 0;
         let mut same = true;
+        let mut overflow = false;
         let mut emit = |pair| {
+            if overflow {
+                return;
+            }
+            if count == pair_limit {
+                overflow = true;
+                return;
+            }
             if let Some(old) = raw.get_mut(count) {
                 if *old != pair {
                     same = false;
@@ -326,6 +335,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     emit((a, b));
                 }
             });
+        }
+        if overflow {
+            return Err(PhysicsError::CapacityExceeded);
         }
         if !same || count != raw.len() || count != self.candidate_pairs.len() {
             raw.truncate(count);

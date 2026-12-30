@@ -181,6 +181,17 @@ impl ActiveIslands {
     pub(super) fn islands(&self) -> &[IslandRecord] {
         &self.records
     }
+    pub(super) fn try_reserve_snapshot_fields(
+        &mut self,
+        bodies: usize,
+    ) -> Result<(), PhysicsError> {
+        self.record_by_member
+            .try_reserve(bodies.saturating_sub(self.record_by_member.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        self.records
+            .try_reserve(bodies.saturating_sub(self.records.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)
+    }
     // Only the canonical last solve is observable. Keep each destination's graph
     // and edge cache together. The next solve reconciles them with its own input.
     pub(super) fn copy_into(&self, dst: &mut Self) {

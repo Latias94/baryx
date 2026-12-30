@@ -1090,6 +1090,17 @@ fn anti_dos_all_coincident_broadphase_bomb_2d_and_3d() {
     world3
         .reserve_rollback_capacity(COUNT, COUNT, 64, 1)
         .unwrap();
+    let reserved2_digest = world2.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(
+        world2.step(DT),
+        Err(PhysicsError::CapacityExceeded),
+        "2D step must reject the 18,336-pair broadphase bomb under a 64-pair rollback cap"
+    );
+    assert_eq!(
+        world2.state_digest(DigestMode::ExactInternal).unwrap(),
+        reserved2_digest,
+        "2D failed broadphase-bomb step must atomically preserve exact internal state"
+    );
     let reserved3_digest = world3.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(
         world3.step(DT),

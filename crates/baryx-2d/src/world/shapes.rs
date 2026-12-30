@@ -76,6 +76,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if body_type == BodyType::Dynamic && !shape.is_sensor {
             self.recompute_body_mass(&mut body, &shape, false)?;
         }
+        if self
+            .limits
+            .is_some_and(|l| self.shape_ids.live_count() >= l.1)
+        {
+            return Err(PhysicsError::CapacityExceeded);
+        }
         if self.shape_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
             return Err(PhysicsError::CapacityExceeded);
         }

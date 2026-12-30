@@ -622,6 +622,9 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
                     return Ok(ReconcileOutcome::ExceededThreshold);
                 }
             }
+            if VehicleConstraint::<P>::frame_prevents_sleep(&frame, &self.core.desc) {
+                return Err(PhysicsError::InvalidParameter);
+            }
             // Update both chassis and vehicle wheel frame before `set_body_sleeping(true)` so
             // `VehicleConstraint::prevents_sleep()` observes the authoritative wheel speeds, and
             // roll back both atomically if sleep is still prevented (e.g. spinning wheels).

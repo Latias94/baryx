@@ -142,6 +142,17 @@ impl<P: WorldPos3 + 'static> Clone for VehicleConstraint<P> {
         self.work.active = false;
     }
 }
+impl<P: WorldPos3> VehicleConstraint<P> {
+    pub(crate) fn frame_prevents_sleep(frame: &Frame<P>, desc: &VehicleDesc3d) -> bool {
+        frame.drive.drive_active > 0.
+            || frame.shift_time > 0.
+            || frame.drivetrain.engine_rpm > desc.engine.idle_rpm + 1.
+            || frame.wheels[..desc.wheels.len()]
+                .iter()
+                .any(|w| abs_f32(w.angular_velocity) > 0.17)
+    }
+}
+
 impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
     fn quarantine_on_solver_error(&self) -> bool {
         true
@@ -154,12 +165,7 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         self.binding.block_order
     }
     fn prevents_sleep(&self) -> bool {
-        self.frame.drive.drive_active > 0.
-            || self.frame.shift_time > 0.
-            || self.frame.drivetrain.engine_rpm > self.binding.desc.engine.idle_rpm + 1.
-            || self.frame.wheels[..self.binding.desc.wheels.len()]
-                .iter()
-                .any(|w| abs_f32(w.angular_velocity) > 0.17)
+        Self::frame_prevents_sleep(&self.frame, &self.binding.desc)
     }
     fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
         for (c, w) in self.frame.corners[..self.binding.desc.wheels.len()]

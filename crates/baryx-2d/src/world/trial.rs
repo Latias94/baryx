@@ -62,6 +62,27 @@ pub(super) struct Undo {
 }
 
 impl Undo {
+    pub fn try_reserve(
+        &mut self,
+        bodies: usize,
+        pairs: usize,
+        joints: usize,
+    ) -> Result<(), PhysicsError> {
+        let cap = PhysicsError::CapacityExceeded;
+        self.bodies
+            .try_reserve(bodies.saturating_sub(self.bodies.len()))
+            .map_err(|_| cap)?;
+        self.positions
+            .try_reserve(bodies.saturating_sub(self.positions.len()))
+            .map_err(|_| cap)?;
+        self.joints
+            .try_reserve(joints.saturating_sub(self.joints.len()))
+            .map_err(|_| cap)?;
+        self.parked
+            .try_reserve(pairs.saturating_sub(self.parked.len()))
+            .map_err(|_| cap)
+    }
+
     pub fn save_parked(&mut self, contacts: &[ContactRecord2d]) {
         if self.recording && !self.saved_parked {
             self.parked.clear();
@@ -72,6 +93,59 @@ impl Undo {
 }
 
 impl StepTrial {
+    pub(super) fn try_reserve(
+        &mut self,
+        bodies: usize,
+        pairs: usize,
+        joints: usize,
+    ) -> Result<(), PhysicsError> {
+        let cap = PhysicsError::CapacityExceeded;
+        let res = |v: &mut Vec<usize>, n: usize| {
+            v.try_reserve(n.saturating_sub(v.len())).map_err(|_| cap)
+        };
+        res(&mut self.active, bodies)?;
+        res(&mut self.changed_statics, bodies)?;
+        self.pending_sleep
+            .try_reserve(bodies.saturating_sub(self.pending_sleep.len()))
+            .map_err(|_| cap)?;
+        self.unstepped_start_asleep
+            .try_reserve(bodies.saturating_sub(self.unstepped_start_asleep.len()))
+            .map_err(|_| cap)?;
+        self.contacts
+            .try_reserve(pairs.saturating_sub(self.contacts.len()))
+            .map_err(|_| cap)?;
+        self.passages
+            .try_reserve(pairs.saturating_sub(self.passages.len()))
+            .map_err(|_| cap)?;
+        self.latches
+            .try_reserve(pairs.saturating_sub(self.latches.len()))
+            .map_err(|_| cap)?;
+        self.islands.try_reserve_snapshot_fields(bodies)?;
+        self.isolated
+            .try_reserve(bodies.saturating_sub(self.isolated.len()))
+            .map_err(|_| cap)?;
+        self.events
+            .contacts
+            .try_reserve(pairs.saturating_sub(self.events.contacts.len()))
+            .map_err(|_| cap)?;
+        self.events
+            .sensors
+            .try_reserve(pairs.saturating_sub(self.events.sensors.len()))
+            .map_err(|_| cap)?;
+        self.events
+            .quarantined
+            .try_reserve(bodies.saturating_sub(self.events.quarantined.len()))
+            .map_err(|_| cap)?;
+        self.events
+            .broken_joints
+            .try_reserve(joints.saturating_sub(self.events.broken_joints.len()))
+            .map_err(|_| cap)?;
+        self.pending.try_reserve(pairs)?;
+        self.moved
+            .try_reserve(bodies.saturating_sub(self.moved.len()))
+            .map_err(|_| cap)
+    }
+
     pub(super) fn swap_outputs(&mut self, w: &mut World2dCore<impl WorldPos2>) {
         core::mem::swap(&mut self.events, &mut w.events);
         core::mem::swap(&mut self.moved, &mut w.moved_bodies);

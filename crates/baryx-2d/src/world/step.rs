@@ -77,6 +77,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             || self.friction_combiner.is_some()
             || self.restitution_combiner.is_some()
             || !self.custom.is_empty()
+            || self.limits.is_some()
         {
             self.step_trial(tick, dt, scheduler, filter, hooks)?;
         } else {

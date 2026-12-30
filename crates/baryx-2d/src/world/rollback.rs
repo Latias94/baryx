@@ -15,6 +15,7 @@ pub struct World2dCoreSnapshot<Pos: WorldPos2 = Vec2> {
     pub(super) prev_substep_h: f32,
     pub(super) gravity: Vec2,
     pub(super) config: SolverConfig,
+    pub(super) limits: Option<(usize, usize, usize)>,
     /// Tier-0 CoW structural body slots (`Arc` pages shared unless bodies are added/removed).
     pub(super) body_slots: PagedCowVec<BodySlot, 256>,
     pub(super) body_user_data: PagedCowVec<u64, 512>,
@@ -102,6 +103,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         dst.prev_substep_h = self.prev_substep_h;
         dst.gravity = self.gravity;
         dst.config = self.config;
+        dst.limits = self.limits;
         dst.body_slots.restore_from(&self.body_slots);
         dst.body_user_data.restore_from(&self.body_user_data);
         self.body_ids.copy_into(&mut dst.body_ids);
@@ -264,11 +266,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     let Some(o) = self.shapes.get(other as usize) else {
                         return;
                     };
-                    if require_sensor && !s.is_sensor && !o.is_sensor {
+                    if !o.alive || o.body_id == s.body_id {
                         return;
                     }
-                    let key = ContactKey2d::new(id, other);
-                    if self.allowed_pair(key, &AllowAllContactFilter).is_none() {
+                    let ob = &self.bodies[o.body_id.index as usize];
+                    if ob.disabled || ob.quarantined || !s.filter.matches(o.filter) {
+                        return;
+                    }
+                    if require_sensor && !s.is_sensor && !o.is_sensor {
                         return;
                     }
                     let other_aabb = o.shape.compute_aabb(self.fixture_transform(o));
@@ -439,6 +444,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         self.bodies.restore_from(&snapshot.bodies);
         self.config = snapshot.config;
+        self.limits = snapshot.limits;
         self.body_slots
             .restore_from_pooled(&snapshot.body_slots, &mut self.slot_pool);
         self.body_user_data
@@ -627,6 +633,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         {
             return Err(PhysicsError::InvalidParameter);
         }
+        let limit_bodies = bodies;
+        let limit_shapes = shapes;
         let bodies = bodies.max(self.bodies.len());
         let shapes = shapes.max(self.shapes.len());
         if Pos::DOUBLE {
@@ -686,13 +694,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.events.contacts, pairs)?;
         reserve(&mut self.events.sensors, pairs)?;
         self.pending_lifecycle_events.try_reserve(pairs)?;
+        let joint_budget = self.joints.len().max(pairs);
+        self.trial.try_reserve(bodies, pairs, joint_budget)?;
+        self.undo.try_reserve(bodies, pairs, joint_budget)?;
         self.user_pool.try_reserve_pages_only(pages)?;
         self.user_pool
             .try_reserve_directories(pages, bodies.div_ceil(512))?;
         self.slot_pool.try_reserve_pages_only(pages)?;
         // Each dirty page may belong to a distinct live branch.
         self.slot_pool
-            .try_reserve_directories(pages, bodies.div_ceil(256))
+            .try_reserve_directories(pages, bodies.div_ceil(256))?;
+        self.limits = Some((limit_bodies, limit_shapes, pairs));
+        Ok(())
     }
 }
 

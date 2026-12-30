@@ -325,6 +325,21 @@ impl<P: WorldPos3> World3dCore<P> {
             return self.wake_body(id);
         }
         if slot.set_index >= FIRST_SLEEPING_SET {
+            check(slot.flags() & body_flags::ENABLE_SLEEP != 0)?;
+            let slab = self
+                .s
+                .sets
+                .sleeping_directory()
+                .get((slot.set_index - FIRST_SLEEPING_SET) as usize)
+                .and_then(Option::as_ref)
+                .ok_or(BAD)?;
+            check(
+                !self
+                    .s
+                    .custom
+                    .sleep_preventing_bodies(&self.s)
+                    .any(|b| slab.bodies.binary_search_by_key(&b, |s| s.id).is_ok()),
+            )?;
             return Ok(());
         }
         self.resolve_custom_supports();

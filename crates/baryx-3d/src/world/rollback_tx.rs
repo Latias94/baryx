@@ -85,10 +85,6 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                         return;
                     }
-                    let other_dyn = oslot.body_type() == BodyType::Dynamic;
-                    if !dynamic && !other_dyn && !da.is_sensor && !do_shape.is_sensor {
-                        return;
-                    }
                     if !bounds.intersects(self.s.bounds(other)) {
                         return;
                     }
@@ -110,11 +106,6 @@ impl<P: WorldPos3> World3dCore<P> {
                                 return;
                             };
                             if oslot.set_index == SET_DISABLED {
-                                return;
-                            }
-                            let do_shape = other.data();
-                            let other_dyn = oslot.body_type() == BodyType::Dynamic;
-                            if !dynamic && !other_dyn && !da.is_sensor && !do_shape.is_sensor {
                                 return;
                             }
                             if !bounds.intersects(self.s.bounds(other)) {

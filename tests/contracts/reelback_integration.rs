@@ -200,6 +200,167 @@ fn p0_count_awake_candidate_pairs_and_validate_rollback_capacity_2d_and_3d() {
 }
 
 #[test]
+fn kinematic_static_overlaps_match_rollback_budget_and_2d_enforces_hard_limits() {
+    // 1. 3D: 1 static box + 2 non-overlapping kinematic boxes each overlapping the static box.
+    //    Broadphase `ingest`/`detect` counts both Kinematic <-> Static pairs against `pairs`.
+    let mut w3 = World3d::new();
+    let static3 = w3
+        .create_body(d3::BodyDesc3d::static_at(d3::Vec3::ZERO))
+        .unwrap();
+    w3.attach_shape(
+        static3,
+        d3::ShapeDesc3d::new(d3::Shape3d::Box(
+            d3::Box3d::try_new(d3::Vec3::new(10.0, 0.5, 2.0)).unwrap(),
+        )),
+    )
+    .unwrap();
+    for x in [-4.0, 4.0] {
+        let kin = w3
+            .create_body(d3::BodyDesc3d::kinematic_at(d3::Vec3::new(x, 0.0, 0.0)))
+            .unwrap();
+        w3.attach_shape(
+            kin,
+            d3::ShapeDesc3d::new(d3::Shape3d::Box(
+                d3::Box3d::try_new(d3::Vec3::splat(0.5)).unwrap(),
+            )),
+        )
+        .unwrap();
+    }
+    w3.sync_queries().unwrap();
+    assert_eq!(w3.count_awake_candidate_pairs_up_to(8), Ok(2));
+    assert_eq!(
+        w3.validate_rollback_capacity(4, 4, 1, 4),
+        Err(d3::PhysicsError::CapacityExceeded)
+    );
+    w3.validate_rollback_capacity(4, 4, 2, 4).unwrap();
+    w3.reserve_rollback_capacity(4, 4, 1, 4).unwrap();
+    let before3 = w3.state_digest(d3::DigestMode::ExactInternal).unwrap();
+    assert_eq!(w3.step(DT), Err(d3::PhysicsError::CapacityExceeded));
+    assert_eq!(
+        w3.state_digest(d3::DigestMode::ExactInternal).unwrap(),
+        before3
+    );
+    w3.reserve_rollback_capacity(4, 4, 2, 4).unwrap();
+    w3.step(DT).unwrap();
+    w3.validate_invariants().unwrap();
+
+    // 3D HalfSpace still follows the `(dynamic || is_sensor)` predicate for kinematic bodies.
+    let mut w3_plane = World3d::new();
+    let plane = w3_plane
+        .create_body(d3::BodyDesc3d::static_at(d3::Vec3::ZERO))
+        .unwrap();
+    w3_plane
+        .attach_shape(
+            plane,
+            d3::ShapeDesc3d::new(d3::Shape3d::HalfSpace(
+                d3::HalfSpace3d::try_new(d3::Vec3::Y, 0.0).unwrap(),
+            )),
+        )
+        .unwrap();
+    let kin_plane = w3_plane
+        .create_body(d3::BodyDesc3d::kinematic_at(d3::Vec3::new(0.0, 0.25, 0.0)))
+        .unwrap();
+    w3_plane
+        .attach_shape(
+            kin_plane,
+            d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    w3_plane.sync_queries().unwrap();
+    assert_eq!(w3_plane.count_awake_candidate_pairs_up_to(8), Ok(0));
+    w3_plane.reserve_rollback_capacity(4, 4, 0, 2).unwrap();
+    w3_plane.step(DT).unwrap();
+
+    // 2. 2D: exact symmetric Kinematic <-> Static pair budget + hard bodies/shapes/pairs limits.
+    let mut w2 = World2d::new();
+    let static2 = w2
+        .create_body(d2::BodyDesc2d::static_at(d2::Vec2::ZERO))
+        .unwrap();
+    w2.attach_shape(
+        static2,
+        d2::ShapeDesc2d::new(d2::Shape2d::Box(
+            d2::Box2d::try_new(d2::Vec2::new(10.0, 0.5)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut kin2 = Vec::new();
+    for x in [-4.0, 4.0] {
+        let k = w2
+            .create_body(d2::BodyDesc2d::kinematic_at(d2::Vec2::new(x, 0.0)))
+            .unwrap();
+        w2.attach_shape(
+            k,
+            d2::ShapeDesc2d::new(d2::Shape2d::Box(
+                d2::Box2d::try_new(d2::Vec2::splat(0.5)).unwrap(),
+            )),
+        )
+        .unwrap();
+        kin2.push(k);
+    }
+    w2.sync_queries().unwrap();
+    assert_eq!(w2.count_awake_candidate_pairs_up_to(8), Ok(2));
+    assert_eq!(
+        w2.validate_rollback_capacity(3, 3, 1, 4),
+        Err(d2::PhysicsError::CapacityExceeded)
+    );
+    w2.validate_rollback_capacity(3, 3, 2, 4).unwrap();
+
+    // Hard body/shape/pair limits enforced atomically on World2d.
+    w2.reserve_rollback_capacity(3, 3, 1, 4).unwrap();
+    let before2 = w2.state_digest(d2::DigestMode::ExactInternal).unwrap();
+    assert_eq!(
+        w2.create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::Y * 5.0)),
+        Err(d2::PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(
+        w2.attach_shape(
+            static2,
+            d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.25).unwrap()))
+        ),
+        Err(d2::PhysicsError::CapacityExceeded)
+    );
+    let mut batch_out = Vec::new();
+    let batch_shape = [d2::ShapeDesc2d::new(d2::Shape2d::Circle(
+        d2::Circle2d::try_new(0.25).unwrap(),
+    ))];
+    assert_eq!(
+        w2.create_bodies_batch(
+            &[d2::BodyBatchItem2d {
+                body: d2::BodyDesc2d::dynamic_at(d2::Vec2::Y * 6.0),
+                shapes: &batch_shape,
+                enabled: true,
+            }],
+            &mut batch_out,
+        ),
+        Err(d2::PhysicsError::CapacityExceeded)
+    );
+    assert!(batch_out.is_empty());
+    assert_eq!(w2.step(DT), Err(d2::PhysicsError::CapacityExceeded));
+    assert_eq!(
+        w2.state_digest(d2::DigestMode::ExactInternal).unwrap(),
+        before2
+    );
+
+    // Raising the pair limit allows stepping and single-body reconcile + sync_queries cleanly.
+    w2.reserve_rollback_capacity(3, 3, 2, 4).unwrap();
+    w2.step(DT).unwrap();
+    let pose = w2.body_transform(kin2[0]).unwrap();
+    w2.reconcile_body_state(
+        kin2[0],
+        d2::Transform2 {
+            p: pose.p + d2::Vec2::new(0.01, 0.0),
+            q: pose.q,
+        },
+        d2::Vec2::ZERO,
+        0.0,
+        d2::ReconcilePolicy::default(),
+    )
+    .unwrap();
+    w2.sync_queries().unwrap();
+    w2.validate_invariants().unwrap();
+}
+
+#[test]
 fn p0_try_sync_transaction_distinguishes_custom_error_without_from_physics_error() {
     #[derive(Debug, PartialEq, Eq)]
     struct HostAbort(&'static str);
@@ -622,6 +783,62 @@ fn p0_and_p2_vehicle_reconcile_reject_without_mutation_sleep_and_wheel_tolerance
         Ok(d3::ReconcileOutcome::SoftReconciled)
     );
     assert_eq!(world.is_body_awake(chassis), Some(false));
+
+    // 4b. While the chassis is ALREADY sleeping, authoritative_sleeping = Some(true) with
+    //     spinning wheels MUST still reject atomically (under both tight and wide tolerances),
+    //     whereas an over-threshold pose under RejectWithoutMutation still short-circuits cleanly.
+    let sleeping_digest = world.state_digest(d3::DigestMode::ExactInternal).unwrap();
+    let sleeping_car = car.capture_state(&world).unwrap();
+    let mut spinning_wheels = stopped_wheels.clone();
+    spinning_wheels[0].angular_velocity = 12.0;
+    for tol in [
+        WheelReconcileTolerance::DEFAULT_SOFT,
+        WheelReconcileTolerance {
+            spin_angle: 100.0,
+            angular_velocity: 100.0,
+            compression: 1.0,
+        },
+    ] {
+        assert_eq!(
+            car.reconcile_state_with_sleep(
+                &mut world,
+                pose,
+                d3::Vec3::ZERO,
+                d3::Vec3::ZERO,
+                &spinning_wheels,
+                d3::ReconcilePolicy::default(),
+                Some(true),
+                tol,
+            ),
+            Err(d3::PhysicsError::InvalidParameter),
+            "spinning wheels must not be committed onto an already-sleeping chassis"
+        );
+        assert_eq!(
+            world.state_digest(d3::DigestMode::ExactInternal).unwrap(),
+            sleeping_digest
+        );
+        assert_eq!(car.capture_state(&world).unwrap(), sleeping_car);
+        assert_eq!(world.is_body_awake(chassis), Some(false));
+    }
+    assert_eq!(
+        car.reconcile_state_with_sleep(
+            &mut world,
+            far_pose,
+            d3::Vec3::ZERO,
+            d3::Vec3::ZERO,
+            &spinning_wheels,
+            reject_policy,
+            Some(true),
+            WheelReconcileTolerance::DEFAULT_SOFT,
+        ),
+        Ok(d3::ReconcileOutcome::ExceededThreshold)
+    );
+    assert_eq!(
+        world.state_digest(d3::DigestMode::ExactInternal).unwrap(),
+        sleeping_digest
+    );
+    assert_eq!(car.capture_state(&world).unwrap(), sleeping_car);
+
     assert_eq!(
         car.reconcile_state_with_sleep(
             &mut world,
@@ -636,6 +853,7 @@ fn p0_and_p2_vehicle_reconcile_reject_without_mutation_sleep_and_wheel_tolerance
         Ok(d3::ReconcileOutcome::SoftReconciled)
     );
     assert_eq!(world.is_body_awake(chassis), Some(true));
+    world.sync_queries().unwrap();
 }
 
 fn exercise_generic_2d_host<Pos: WorldPos2>(
