@@ -331,13 +331,11 @@ fn explosion_walls_respect_masks_shape_and_all_five_body_exclusions() {
     let mut w = world();
     let wall = w.create_body(BodyDesc2d::static_at(Vec2::X)).unwrap();
     let s = w
-        .attach_shape(
-            wall,
-            ShapeDesc2d {
-                filter: CollisionFilter::new(2, u32::MAX),
-                ..circle(0.25)
-            },
-        )
+        .attach_shape(wall, {
+            let mut desc = circle(0.25);
+            desc.filter = CollisionFilter::new(2, u32::MAX);
+            desc
+        })
         .unwrap();
     let target = w.create_body(BodyDesc2d::dynamic_at(Vec2::X * 2.)).unwrap();
     w.attach_shape(target, circle(0.25)).unwrap();

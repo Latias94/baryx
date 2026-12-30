@@ -101,7 +101,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let steps = self
                 .config
                 .substeps
-                .saturating_add(self.config.extra_substeps)
+                .saturating_add(self.config.extra_substeps.max(u32::from(b.extra_substeps)))
                 .max(1);
             let h = dt / (steps as f32);
             let sub_theta = delta_theta / (steps as f32);
@@ -236,7 +236,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             angular_damping: 0.,
             ..*b
         };
-        let steps = self.config.substeps + self.config.extra_substeps;
+        let steps =
+            self.config.substeps + self.config.extra_substeps.max(u32::from(b.extra_substeps));
         let h = dt / steps as f32;
         for _ in 0..steps {
             if kind == BodyType::Dynamic {

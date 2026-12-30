@@ -2012,6 +2012,7 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
     };
     let hit = w
         .cast_ray(ray, QueryFilter2d::ALL)
+        .unwrap()
         .expect("World2d::shift_origin must sync_queries automatically");
     assert_eq!(hit.shape_id, shape_id);
 

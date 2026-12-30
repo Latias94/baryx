@@ -491,7 +491,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
 }
-impl World2d {
+impl<P: WorldPos2> World2dCore<P> {
     /// Emit selected layers without mutating simulation or query state.
     pub fn debug_draw(&self, flags: DebugDrawFlags, sink: &mut dyn DebugDraw2d) {
         self.debug_draw_in_bounds(None, flags, sink);
@@ -504,13 +504,13 @@ impl World2d {
         flags: DebugDrawFlags,
         sink: &mut dyn DebugDraw2d,
     ) {
-        self.debug_draw_relative_to_in_bounds(Vec2::ZERO, bounds, flags, sink);
+        self.debug_draw_relative_to_in_bounds(P::default(), bounds, flags, sink);
     }
 
     /// Emit selected debug layers relative to `origin`, subtracting `origin` from world coordinates.
     pub fn debug_draw_relative_to(
         &self,
-        origin: Vec2,
+        origin: P,
         flags: DebugDrawFlags,
         sink: &mut dyn DebugDraw2d,
     ) {
@@ -521,52 +521,53 @@ impl World2d {
     /// `bounds` (specified in the `origin`-relative frame).
     pub fn debug_draw_relative_to_in_bounds(
         &self,
-        origin: Vec2,
+        origin: P,
         bounds: Option<Aabb2>,
         flags: DebugDrawFlags,
         sink: &mut dyn DebugDraw2d,
     ) {
-        self.debug_draw_core(bounds, flags, sink, origin.into(), origin);
+        self.debug_draw_core(
+            bounds,
+            flags,
+            sink,
+            origin.into(),
+            origin.sub_to_f32(self.origin),
+        );
     }
-}
-
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Draw in absolute world coordinates. Use debug_draw_relative_to for distant cameras.
-    pub fn debug_draw(&self, flags: DebugDrawFlags, sink: &mut dyn DebugDraw2d) {
-        self.debug_draw_relative_to(DVec2::ZERO, flags, sink);
-    }
-    /// Draw with optional absolute world bounds.
-    pub fn debug_draw_in_bounds(
+    /// Draw in camera-relative bounds.
+    pub fn debug_draw_in_bounds_relative_to(
         &self,
+        origin: P,
         bounds: Option<Aabb2>,
         flags: DebugDrawFlags,
         sink: &mut dyn DebugDraw2d,
     ) {
-        self.debug_draw_relative_to_in_bounds(DVec2::ZERO, bounds, flags, sink);
+        self.debug_draw_relative_to_in_bounds(origin, bounds, flags, sink);
     }
-
-    /// Emit selected debug layers relative to `origin`, subtracting in `f64` before narrowing to `f32`.
-    pub fn debug_draw_relative_to(
+    /// Visit active and sleeping contact witnesses relative to a world-space camera.
+    pub fn visit_relative_contacts(
         &self,
         origin: DVec2,
-        flags: DebugDrawFlags,
-        sink: &mut dyn DebugDraw2d,
+        mut visit: impl FnMut(ShapeId, ShapeId, &Manifold2d),
     ) {
-        self.debug_draw_relative_to_in_bounds(origin, None, flags, sink);
-    }
-
-    /// Emit selected debug layers relative to `origin`, optionally culling geometry outside
-    /// `bounds` (specified in the `origin`-relative `f32` frame).
-    pub fn debug_draw_relative_to_in_bounds(
-        &self,
-        origin: DVec2,
-        bounds: Option<Aabb2>,
-        flags: DebugDrawFlags,
-        sink: &mut dyn DebugDraw2d,
-    ) {
-        let bvh_offset = origin.sub_to_f32(self.origin);
-        self.debug_draw_core(bounds, flags, sink, origin, bvh_offset);
+        for c in self
+            .contacts
+            .iter()
+            .chain(&self.sleeping_contacts)
+            .filter(|c| !c.retired)
+        {
+            let witness = |id: BodyId, anchor: Vec2| {
+                self.body_offset(id, anchor, origin).sub_to_f32(DVec2::ZERO)
+            };
+            let mut manifold = c.manifold;
+            for pt in manifold.points_mut() {
+                let a = witness(c.body_a, pt.local_anchor_a);
+                let b = witness(c.body_b, pt.local_anchor_b);
+                pt.point = a + (b - a) * 0.5;
+                pt.separation = (b - a).dot(c.manifold.normal);
+            }
+            visit(c.shape_a, c.shape_b, &manifold);
+        }
     }
 }
 

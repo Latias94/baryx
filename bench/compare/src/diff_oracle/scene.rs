@@ -1356,7 +1356,7 @@ pub fn scene2d_to_rust_snippet(s: &Scene2d) -> String {
         for q in &s.queries {
             match q {
                 QuerySpec2d::Raycast { origin, dir, max_t } => out.push_str(&format!(
-                    "    let _hit = w.cast_ray(Ray2d {{ origin: Vec2::new({:?}, {:?}), dir: Vec2::new({:?}, {:?}), max_t: {max_t:?} }}, QueryFilter2d::ALL);\n",
+                    "    let _hit = w.cast_ray(Ray2d {{ origin: Vec2::new({:?}, {:?}), dir: Vec2::new({:?}, {:?}), max_t: {max_t:?} }}, QueryFilter2d::ALL).unwrap();\n",
                     origin[0], origin[1], dir[0], dir[1]
                 )),
                 QuerySpec2d::CircleSweep {

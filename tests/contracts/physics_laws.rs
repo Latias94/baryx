@@ -826,7 +826,7 @@ fn translation_invariance_and_cancelling_offset_law() {
         };
         let wall_shape_id = w.attach_shape(wall_body, wall_shape).unwrap();
         let proj = w
-            .project_point_within(DVec2::new(2.45, 0.0), 0.1, QueryFilter2d::ALL)
+            .project_point(DVec2::new(2.45, 0.0), 0.1, QueryFilter2d::ALL)
             .unwrap()
             .expect("project_point_within must find cancelling-offset circle boundary");
         assert_eq!(proj.body, wall_body);
@@ -837,6 +837,7 @@ fn translation_invariance_and_cancelling_offset_law() {
         );
         let ray = w
             .cast_ray_f64(DVec2::new(1.0, 0.0), Vec2::X, 5.0, QueryFilter2d::ALL)
+            .unwrap()
             .expect("raycast must hit cancelling-offset circle");
         assert_eq!(ray.body_id, wall_body);
         assert!((ray.t - 1.5).abs() <= 1e-4, "ray.t={}", ray.t);

@@ -94,7 +94,7 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
             dir: -Vec2::Y,
             max_t: 8.,
         };
-        assert_eq!(w.cast_ray(ray, f).unwrap().shape_id, s);
+        assert_eq!(w.cast_ray(ray, f).unwrap().unwrap().shape_id, s);
         let q = w.query_view().unwrap();
         q.collide_shape_with_collector(&ball, pose, 0.1, f, &mut collector, 0.5, &mut contacts)
             .unwrap();
@@ -106,7 +106,11 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
                 .unwrap()
                 .is_some()
         );
-        assert!(q.project_point(Vec2::ZERO, f).unwrap().is_some());
+        assert!(
+            q.project_point(Vec2::ZERO, f32::INFINITY, f)
+                .unwrap()
+                .is_some()
+        );
     };
     for _ in 0..8 {
         tick()
@@ -117,6 +121,7 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
     }
     assert_eq!(before, crate::ALLOC.counts());
     warmed_joint_colors_do_not_allocate();
+    warmed_mixed_budgets_do_not_allocate();
     warmed_bullet_wake_and_replay_do_not_allocate();
     sleeping_snapshot_round_trips_do_not_allocate();
     alternating_schema_capture_does_not_allocate();
@@ -512,6 +517,45 @@ fn warmed_parallel_ccd_tumbler_and_rollback_do_not_allocate() {
     let before = crate::ALLOC.counts();
     for _ in 0..24 {
         replay();
+    }
+    assert_eq!(before, crate::ALLOC.counts());
+}
+
+fn warmed_mixed_budgets_do_not_allocate() {
+    let mut w = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..8 {
+        let id = w
+            .create_body(BodyDesc2d {
+                extra_substeps: i % 3,
+                extra_solver_iterations: i % 2,
+                ..BodyDesc2d::dynamic_at(Vec2::X * f32::from(i))
+            })
+            .unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap())),
+        )
+        .unwrap();
+    }
+    let mut snap = World2dSnapshot::default();
+    let mut tick = || {
+        w.step(1. / 60.).unwrap();
+        w.capture_snapshot(&mut snap);
+        w.restore_snapshot(&snap).unwrap();
+    };
+    for _ in 0..4 {
+        tick();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..16 {
+        tick();
     }
     assert_eq!(before, crate::ALLOC.counts());
 }

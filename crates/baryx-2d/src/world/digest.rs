@@ -200,6 +200,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 h.push_f32(b.inv_inertia)?;
                 h.push_f32(b.linear_damping)?;
                 h.push_f32(b.angular_damping)?;
+                if b.extra_substeps != 0 || b.extra_solver_iterations != 0 {
+                    h.push_u32(
+                        0x4255_0000
+                            | (u32::from(b.extra_substeps) << 8)
+                            | u32::from(b.extra_solver_iterations),
+                    );
+                }
                 h.push_f32(b.gravity_scale)?;
                 h.push_f32(b.sleep_time)?;
                 if b.sleep_drift != [Vec2::ZERO; 2] {

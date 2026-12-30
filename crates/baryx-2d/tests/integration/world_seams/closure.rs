@@ -627,6 +627,7 @@ fn dynamic_last_mass_change_is_atomic() {
             QueryFilter2d::ALL,
         )
         .unwrap()
+        .unwrap()
         .shape_id;
     let hash = exact(&w);
     assert_eq!(w.detach_shape(solid), Err(PhysicsError::InvalidParameter));
@@ -655,7 +656,9 @@ fn far_sweep_keeps_endpoint_gap() {
     {
         use baryx_2d::foundation::math::{DVec2, WorldTransform2F64};
         let mut w = World2dF64::new();
-        let a = w.create_body(BodyDesc2d::static_at(V::X * 2.)).unwrap();
+        let a = w
+            .create_body(BodyDesc2d::static_at((V::X * 2.).into()))
+            .unwrap();
         w.attach_shape(a, disk(0.5)).unwrap();
         w.sync_queries().unwrap();
         assert!(
@@ -746,7 +749,7 @@ fn dirty_queries_ignore_reused_leaves() {
             dir: -V::Y,
             max_t: 2.,
         };
-        assert_eq!(w.cast_ray(ray, f).map(|h| h.shape_id), expected);
+        assert_eq!(w.cast_ray(ray, f).unwrap().map(|h| h.shape_id), expected);
         w.query_aabb(
             Aabb2::new(p - V::splat(0.2), p + V::splat(0.2)),
             f,
@@ -770,11 +773,13 @@ fn distant_hybrid_ray_uses_fixture_origin() {
     w.sync_queries().unwrap();
     let hit = w
         .cast_ray_f64(DVec2::new(1e8 + 3., 0.), -V::X, 10., QueryFilter2d::ALL)
+        .unwrap()
         .unwrap();
     assert_eq!(hit.t, 2.5);
     assert_eq!(hit.point.x, 1e8 + 0.5);
     let distant = w
         .cast_ray_f64(DVec2::ZERO, V::X, 1e8, QueryFilter2d::ALL)
+        .unwrap()
         .unwrap();
     assert_eq!(distant.t, 1e8 - 0.5);
     assert_eq!(distant.point.x, distant.t);
@@ -803,7 +808,9 @@ fn nonlinear_collector_skips_nearer_surface() {
         use baryx_2d::foundation::math::{DVec2, WorldTransform2F64};
         let mut w = World2dF64::new();
         for y in [0., 2.] {
-            let a = w.create_body(BodyDesc2d::static_at(V::Y * y)).unwrap();
+            let a = w
+                .create_body(BodyDesc2d::static_at((V::Y * y).into()))
+                .unwrap();
             w.attach_shape(a, platform()).unwrap();
         }
         w.sync_queries().unwrap();
@@ -848,16 +855,20 @@ fn hybrid_continuous_failure_restores_earlier_body() {
     use baryx_2d::foundation::math::DVec2;
     let mut w =
         World2dF64::try_with_origin(DVec2::new(1e8, 1e8), V::ZERO, Default::default()).unwrap();
-    let first = w.create_body(BodyDesc2d::dynamic_at(V::X * 10.)).unwrap();
+    let first = w
+        .create_body(BodyDesc2d::dynamic_at(w.origin().offset(V::X * 10.)))
+        .unwrap();
     w.attach_shape(first, disk(0.5)).unwrap();
     w.set_body_velocity(first, V::X, 0.).unwrap();
-    let floor = w.create_body(BodyDesc2d::static_at(V::ZERO)).unwrap();
+    let floor = w
+        .create_body(BodyDesc2d::static_at(w.origin().offset(V::ZERO)))
+        .unwrap();
     w.attach_shape(floor, platform()).unwrap();
     let b = w
         .create_body(BodyDesc2d {
             is_bullet: true,
             linear_velocity: -V::Y * 240.,
-            ..BodyDesc2d::dynamic_at(V::Y * 2.)
+            ..BodyDesc2d::dynamic_at(w.origin().offset(V::Y * 2.))
         })
         .unwrap();
     w.attach_shape(b, disk(0.5)).unwrap();

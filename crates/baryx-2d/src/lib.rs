@@ -32,7 +32,7 @@
 //! world.step(1.0 / 60.0)?;
 //! let center = world.body_transform(id).unwrap().p;
 //! let ray = Ray2d { origin: center, dir: Vec2::X, max_t: 2.0 };
-//! let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap();
+//! let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap().unwrap();
 //! assert!(hit.started_inside && hit.t == 0.0);
 //! # Ok(()) }
 //! ```

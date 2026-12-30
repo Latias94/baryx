@@ -384,12 +384,14 @@ fn hybrid_sleeping_queries_tie_break_and_replay_through_rebase() {
         assert_eq!(
             w.cast_ray_f64(origin.offset(start), Vec2::X, 4., CollisionFilter::ALL)
                 .unwrap()
+                .unwrap()
                 .shape_id,
             ids[0].1
         );
         w.set_origin(origin.offset(Vec2::Y)).unwrap();
         assert_eq!(
             w.cast_ray_f64(origin.offset(start), Vec2::X, 4., CollisionFilter::ALL)
+                .unwrap()
                 .unwrap()
                 .shape_id,
             ids[0].1
@@ -616,8 +618,8 @@ fn shifted_manifolds_and_moves_round_trip_in_both_frames() {
         assert_eq!(points(w), initial.map(|p| p - delta));
         assert_eq!(w.moved_bodies().len(), moves.len());
         for (old, new) in moves.iter().zip(w.moved_bodies()) {
-            assert_eq!(new.prev_transform.p, old.prev_transform.p - delta);
-            assert_eq!(new.transform.p, old.transform.p - delta);
+            assert_eq!(new.prev_pose.p, old.prev_pose.p - delta);
+            assert_eq!(new.pose.p, old.pose.p - delta);
         }
     };
     let mode = DigestMode::ExactInternal;
@@ -650,8 +652,8 @@ fn shifted_manifolds_and_moves_round_trip_in_both_frames() {
             initial[1] - delta
         );
         for (old, new) in moves.iter().zip(&hybrid.moved_bodies) {
-            assert_eq!(new.prev_transform.p, old.prev_transform.p - delta);
-            assert_eq!(new.transform.p, old.transform.p - delta);
+            assert_eq!(new.prev_pose.p, old.prev_pose.p - delta);
+            assert_eq!(new.pose.p, old.pose.p - delta);
         }
         hybrid.set_origin(DVec2::ZERO).unwrap();
         assert_eq!(hybrid.state_digest(mode).unwrap(), before);
@@ -688,14 +690,11 @@ fn hybrid_sub_ulp_kinematic_motion_is_published_and_logged() {
         assert!(w.targets.is_empty());
         assert_eq!(w.moved_bodies_f64().len(), 1);
         let m = w.moved_bodies_f64()[0];
-        assert_eq!(
-            (m.body_id, m.prev_transform.p, m.transform.p),
-            (b, start, end)
-        );
+        assert_eq!((m.body_id, m.prev_pose.p, m.pose.p), (b, start, end));
         let log = w.last_determinism_log().entries().to_vec();
         w.set_origin(start).unwrap();
-        assert_eq!(w.moved_bodies[0].prev_transform.p, Vec2::ZERO);
-        assert_eq!(w.moved_bodies[0].transform.p, Vec2::X * dx as f32);
+        assert_eq!(w.moved_bodies[0].prev_pose.p, Vec2::ZERO);
+        assert_eq!(w.moved_bodies[0].pose.p, Vec2::X * dx as f32);
         assert_eq!(w.moved_bodies_f64(), [m]);
         log
     };
@@ -806,6 +805,7 @@ fn m4_p0_5_world2d_f64_raycast_visits_sublinear_leaves_and_matches_bruteforce() 
             visited += 1;
             true
         })
+        .unwrap()
         .expect("f64 diagonal ray should hit grid");
     assert!(
         visited < 64,
@@ -814,6 +814,7 @@ fn m4_p0_5_world2d_f64_raycast_visits_sublinear_leaves_and_matches_bruteforce() 
 
     let closest = w
         .cast_ray_f64(ray_origin, dir, max_t, QueryFilter2d::ALL)
+        .unwrap()
         .unwrap();
     assert_eq!(closest.shape_id, pred_hit.shape_id);
     assert!((closest.t - pred_hit.t).abs() < 1.0e-9);
@@ -869,20 +870,22 @@ fn m4_p1_6_bounded_project_point_visits_sublinear_leaves_and_matches_bruteforce(
         "expected O(log N) project_point leaf visits on 1024-box grid, visited {leaf_visits}"
     );
 
-    let proj = w.project_point(query, QueryFilter2d::ALL).unwrap().unwrap();
+    let proj = w
+        .project_point(query, f32::INFINITY, QueryFilter2d::ALL)
+        .unwrap()
+        .unwrap();
     // Nearest box is centered at (20, 12) with half_extents 0.5 -> right face x = 20.5, dist = 0.3.
     assert!((proj.distance - 0.3).abs() < 1.0e-5);
     assert!((proj.point - Vec2::new(20.5, 12.1)).length() < 1.0e-5);
 
     // Bounded max_distance smaller than 0.3 returns None; larger returns exact same hit.
     assert!(
-        w.project_point_within(query, 0.2, QueryFilter2d::ALL)
+        w.project_point(query, 0.2, QueryFilter2d::ALL)
             .unwrap()
             .is_none()
     );
     assert_eq!(
-        w.project_point_within(query, 0.5, QueryFilter2d::ALL)
-            .unwrap(),
+        w.project_point(query, 0.5, QueryFilter2d::ALL).unwrap(),
         Some(proj)
     );
 }
@@ -1203,6 +1206,7 @@ fn rollback_restages_reparked_sleepers_and_shares_unchanged_sets() {
             },
             CollisionFilter::ALL,
         )
+        .unwrap()
         .map(|h| h.shape_id)
     };
     assert_eq!(ray(&world), Some(shape));
@@ -1284,7 +1288,10 @@ fn deferred_bvh_publication_batches_sah_and_exposes_unsynced_queries() {
         max_t: 200.0,
     };
     assert_eq!(
-        w.cast_ray(ray, QueryFilter2d::ALL).unwrap().shape_id,
+        w.cast_ray(ray, QueryFilter2d::ALL)
+            .unwrap()
+            .unwrap()
+            .shape_id,
         first_shape
     );
     let mut hits = Vec::new();
@@ -1296,7 +1303,7 @@ fn deferred_bvh_publication_batches_sah_and_exposes_unsynced_queries() {
     .unwrap();
     assert_eq!(hits, [first_shape]);
     assert_eq!(
-        w.project_point(Vec2::new(-0.8, 0.0), QueryFilter2d::ALL)
+        w.project_point(Vec2::new(-0.8, 0.0), f32::INFINITY, QueryFilter2d::ALL)
             .unwrap()
             .unwrap()
             .shape,
@@ -1312,6 +1319,7 @@ fn deferred_bvh_publication_batches_sah_and_exposes_unsynced_queries() {
             visited += 1;
             true
         })
+        .unwrap()
         .unwrap();
     assert_eq!(synced_hit.shape_id, first_shape);
     assert!(
@@ -1328,12 +1336,12 @@ fn deferred_bvh_publication_batches_sah_and_exposes_unsynced_queries() {
         },
     )
     .unwrap();
-    let moved_hit = w.cast_ray(ray, QueryFilter2d::ALL).unwrap();
+    let moved_hit = w.cast_ray(ray, QueryFilter2d::ALL).unwrap().unwrap();
     assert_eq!(moved_hit.shape_id, first_shape);
     assert!((moved_hit.t - 2.5).abs() < 1e-4);
 
     w.destroy_body(first_body).unwrap();
-    let after_destroy = w.cast_ray(ray, QueryFilter2d::ALL).unwrap();
+    let after_destroy = w.cast_ray(ray, QueryFilter2d::ALL).unwrap().unwrap();
     assert_ne!(after_destroy.shape_id, first_shape);
     assert!((after_destroy.t - 8.5).abs() < 1e-4);
     w.query_aabb(
@@ -1427,7 +1435,7 @@ fn quarantine_rebuild_commits_zero_duration_sleep_in_slot_order() {
     );
     assert_eq!(w.moved_bodies.len(), 1);
     assert_eq!(w.moved_bodies[0].body_id, b);
-    assert!(w.moved_bodies[0].fell_asleep);
+    assert!(w.moved_bodies[0].went_to_sleep);
     assert!(!w.bodies[b.index as usize].awake);
 }
 
@@ -1617,7 +1625,7 @@ fn material_geometry_and_checked_mobility() {
     let mut d = circle();
     d.user_data = u64::MAX;
     d.local_transform.p = Vec2::X;
-    d.material = 9;
+    d.material_id = 9;
     let shape = w.attach_shape(id, d).unwrap();
     assert!(matches!(
         w.query_view(),
@@ -1640,7 +1648,7 @@ fn material_geometry_and_checked_mobility() {
         (0.5, 0.2, 0.3, 4.)
     );
     assert_eq!(
-        (d.local_transform.p, d.user_data, d.material),
+        (d.local_transform.p, d.user_data, d.material_id),
         (Vec2::X, u64::MAX, 9)
     );
     assert!(w.query_view().is_err());
@@ -1658,7 +1666,7 @@ fn material_geometry_and_checked_mobility() {
     assert!(
         w.moved_bodies()
             .iter()
-            .any(|m| m.body_id == id && m.fell_asleep)
+            .any(|m| m.body_id == id && m.went_to_sleep)
     );
     w.set_body_velocity(id, Vec2::ZERO, 0.).unwrap();
     assert_eq!(w.is_body_awake(id), Some(true));

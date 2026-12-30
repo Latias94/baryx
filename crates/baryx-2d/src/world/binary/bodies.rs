@@ -53,6 +53,8 @@ fn read_body(r: &mut BinaryReader<'_>) -> Result<BodyData2d, PhysicsError> {
         linear_damping: r.finite_f32()?,
         angular_damping: r.finite_f32()?,
         gravity_scale: r.finite_f32()?,
+        extra_substeps: 0,
+        extra_solver_iterations: 0,
         sleep_time: r.finite_f32()?,
         sleep_drift: [Vec2::ZERO; 2],
         awake: read_bool(r)?,
@@ -130,8 +132,14 @@ pub(super) fn encode(
         .enumerate()
         .filter(|(_, b)| b.velocity_limits != BodyData2d::UNLIMITED);
     let n = capped.clone().count();
-    // BODY v1 flags select the position array and sparse velocity limits.
-    w.u8(u8::from(hybrid) | (u8::from(n != 0) << 1))?;
+    // Keep the v1 layout byte-identical when no body requests extra work.
+    let budgets = world
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.extra_substeps != 0 || b.extra_solver_iterations != 0);
+    let budget_count = budgets.clone().count();
+    w.u8(u8::from(hybrid) | (u8::from(n != 0) << 1) | (u8::from(budget_count != 0) << 2))?;
     if hybrid {
         write_len(&mut w, world.bodies.len())?;
         for i in 0..world.bodies.len() {
@@ -145,6 +153,14 @@ pub(super) fn encode(
             w.u32(i as u32)?;
             w.finite_f32(b.velocity_limits.0)?;
             w.finite_f32(b.velocity_limits.1)?;
+        }
+    }
+    if budget_count != 0 {
+        write_len(&mut w, budget_count)?;
+        for (i, b) in budgets {
+            w.u32(i as u32)?;
+            w.u8(b.extra_substeps)?;
+            w.u8(b.extra_solver_iterations)?;
         }
     }
     Ok(())
@@ -295,7 +311,7 @@ pub(super) fn decode(
         world.unstepped_start_asleep.push(index);
     }
     let flags = r.u8()?;
-    if flags & !3 != 0 || (flags & 1 != 0) != f64_world {
+    if flags & !7 != 0 || (flags & 1 != 0) != f64_world {
         return Err(PhysicsError::BinaryMalformed);
     }
     let positions = if f64_world {
@@ -331,6 +347,29 @@ pub(super) fn decode(
                 return Err(PhysicsError::BinaryMalformed);
             }
             world.bodies[i].velocity_limits = caps;
+            prev = Some(i);
+        }
+    }
+    if flags & 4 != 0 {
+        let n = count(&mut r, slots, 6)?;
+        if n == 0 {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        let mut prev = None;
+        for _ in 0..n {
+            let i = r.u32()? as usize;
+            let steps = r.u8()?;
+            let iterations = r.u8()?;
+            if prev.is_some_and(|p| p >= i)
+                || !world.body_slots.get(i).is_some_and(|s| s.is_alive())
+                || steps > 64
+                || iterations > 64
+                || (steps == 0 && iterations == 0)
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            world.bodies[i].extra_substeps = steps;
+            world.bodies[i].extra_solver_iterations = iterations;
             prev = Some(i);
         }
     }

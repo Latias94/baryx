@@ -87,7 +87,7 @@ fn restoring_fork_replaces_sleeping_proxies_with_equal_disabled_counts() {
             dir: Vec2::X,
             max_t: 2.,
         };
-        let hit = left.cast_ray(ray, CollisionFilter::ALL);
+        let hit = left.cast_ray(ray, CollisionFilter::ALL).unwrap();
         assert_eq!(hit.map(|h| h.body_id), expected);
         left.overlap_point(p, CollisionFilter::ALL, &mut overlaps)
             .unwrap();
@@ -136,9 +136,9 @@ fn restoring_awake_over_disabled_republishes_queries_contacts_and_ccd() {
         dir: Vec2::X,
         max_t: 2.,
     };
-    assert!(w.cast_ray(ray, CollisionFilter::ALL).is_none());
+    assert!(w.cast_ray(ray, CollisionFilter::ALL).unwrap().is_none());
     w.restore_snapshot(&awake).unwrap();
-    let hit = w.cast_ray(ray, CollisionFilter::ALL).unwrap();
+    let hit = w.cast_ray(ray, CollisionFilter::ALL).unwrap().unwrap();
     assert_eq!(hit.body_id, body);
     let mut found = Vec::new();
     w.query_aabb(
@@ -526,12 +526,15 @@ fn cancelling_fixture_offset_keeps_world_and_local_query_center() {
         assert_eq!(out, [id]);
         w.overlap_point_local(local, f, &mut out).unwrap();
         assert_eq!(out, [id]);
-        let hit = w.cast_ray_f64(DVec2::ZERO, Vec2::X, 5., f).unwrap();
+        let hit = w
+            .cast_ray_f64(DVec2::ZERO, Vec2::X, 5., f)
+            .unwrap()
+            .unwrap();
         assert_eq!((hit.shape_id, hit.t), (id, 2.5));
         let surface = DVec2::new(3.5, 0.);
         for projection in [
-            w.project_point(surface, QueryFilter2d::ALL),
-            w.project_point_within(surface, 0.1, QueryFilter2d::ALL),
+            w.project_point(surface, f32::INFINITY, QueryFilter2d::ALL),
+            w.project_point(surface, 0.1, QueryFilter2d::ALL),
         ] {
             let h = projection.unwrap().unwrap();
             assert_eq!((h.shape, h.point, h.distance), (id, surface, 0.));
@@ -649,7 +652,7 @@ mod fixture_precision {
         w.attach_shape(b, circle()).unwrap();
         let mut reference = w.clone();
         let wall = reference
-            .create_body(BodyDesc2d::static_at(Vec2::X * 3.))
+            .create_body(BodyDesc2d::static_at((Vec2::X * 3.).into()))
             .unwrap();
         reference.attach_shape(wall, circle()).unwrap();
         cancelling_static(&mut w);
@@ -673,13 +676,15 @@ mod fixture_precision {
         let k = w
             .create_body(BodyDesc2d {
                 linear_velocity: Vec2::X * 120.,
-                ..BodyDesc2d::kinematic_at(-Vec2::X)
+                ..BodyDesc2d::kinematic_at((-Vec2::X).into())
             })
             .unwrap();
         let mut shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.125).unwrap()));
         shape.is_sensor = true;
         let sensor = w.attach_shape(k, shape).unwrap();
-        let b = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let b = w
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO.into()))
+            .unwrap();
         let visitor = w.attach_shape(b, circle()).unwrap();
         let shift = DVec2::new(LARGE, 0.);
         w.shift_origin(shift).unwrap();
@@ -699,8 +704,8 @@ mod fixture_precision {
     fn generated_contact_recovers_offset_after_inverse_shift() {
         let mut w = scene(DVec2::ZERO);
         for d in [
-            BodyDesc2d::static_at(Vec2::ZERO),
-            BodyDesc2d::dynamic_at(Vec2::X * 0.75),
+            BodyDesc2d::static_at(DVec2::ZERO),
+            BodyDesc2d::dynamic_at(DVec2::new(0.75, 0.)),
         ] {
             let b = w.create_body(d).unwrap();
             w.attach_shape(b, circle()).unwrap();
@@ -719,7 +724,7 @@ mod fixture_precision {
         let b = w
             .create_body(BodyDesc2d {
                 rotation: Rot2::from_radians(0.7),
-                ..BodyDesc2d::dynamic_at(Vec2::new(-80_000_000., -60_000_000.))
+                ..BodyDesc2d::dynamic_at((Vec2::new(-80_000_000., -60_000_000.)).into())
             })
             .unwrap();
         w.set_body_mass_properties(b, 1., Vec2::new(100_000_000., 3.), 1.)
@@ -778,6 +783,7 @@ mod fixture_precision {
             let start = DVec2::from(center).offset(-Vec2::X * 2.);
             let hit = w
                 .cast_ray_f64(start, Vec2::X, 4., CollisionFilter::ALL)
+                .unwrap()
                 .unwrap();
             assert_eq!(hit.shape_id, id);
             assert!((hit.t - 1.5).abs() < 1e-6);
@@ -787,7 +793,7 @@ mod fixture_precision {
             assert_eq!(out, [id]);
             let mut discrete = w.clone();
             let b = discrete
-                .create_body(BodyDesc2d::dynamic_at(center + Vec2::X * 0.75))
+                .create_body(BodyDesc2d::dynamic_at((center + Vec2::X * 0.75).into()))
                 .unwrap();
             discrete.attach_shape(b, circle()).unwrap();
             discrete.step(DT).unwrap();
@@ -811,14 +817,14 @@ mod fixture_precision {
     fn local_projection_and_ccd_cancel_both_translation_residuals() {
         let mut w = scene(DVec2::ZERO);
         let wall = w
-            .create_body(BodyDesc2d::static_at(Vec2::X * 1.75))
+            .create_body(BodyDesc2d::static_at((Vec2::X * 1.75).into()))
             .unwrap();
         w.attach_shape(wall, circle()).unwrap();
         let body = w
             .create_body(BodyDesc2d {
                 is_bullet: true,
                 linear_velocity: Vec2::X * 120.,
-                ..BodyDesc2d::dynamic_at(Vec2::X * 0.25)
+                ..BodyDesc2d::dynamic_at((Vec2::X * 0.25).into())
             })
             .unwrap();
         w.attach_shape(body, circle()).unwrap();
@@ -839,10 +845,12 @@ mod fixture_precision {
     #[test]
     fn coincident_high_words_preserve_pair_separation_and_joint_sleep() {
         let mut w = scene(DVec2::ZERO);
-        let wall = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let wall = w
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO.into()))
+            .unwrap();
         w.attach_shape(wall, circle()).unwrap();
         let body = w
-            .create_body(BodyDesc2d::dynamic_at(Vec2::X * 0.75))
+            .create_body(BodyDesc2d::dynamic_at((Vec2::X * 0.75).into()))
             .unwrap();
         w.attach_shape(body, circle()).unwrap();
         let shift = DVec2::new(LARGE, 0.);
@@ -850,8 +858,12 @@ mod fixture_precision {
         w.step(DT).unwrap();
         assert_eq!(w.contacts[0].manifold.points()[0].separation, -0.25);
         let mut w = scene(DVec2::ZERO);
-        let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
-        let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+        let a = w
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO.into()))
+            .unwrap();
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::X.into()))
+            .unwrap();
         w.attach_shape(b, circle()).unwrap();
         let mut desc = JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.);
         if let JointKind2d::Distance {
@@ -876,8 +888,8 @@ mod fixture_precision {
     fn fractional_rebases_restore_contact_residuals_and_digest() {
         let mut w = scene(DVec2::ZERO);
         for desc in [
-            BodyDesc2d::static_at(Vec2::ZERO),
-            BodyDesc2d::dynamic_at(Vec2::X * 0.75),
+            BodyDesc2d::static_at(DVec2::ZERO),
+            BodyDesc2d::dynamic_at(DVec2::new(0.75, 0.)),
         ] {
             let b = w.create_body(desc).unwrap();
             w.attach_shape(b, circle()).unwrap();
@@ -898,7 +910,7 @@ mod fixture_precision {
         let b = w
             .create_body(BodyDesc2d {
                 linear_velocity: Vec2::X * 15.,
-                ..BodyDesc2d::dynamic_at(Vec2::X * 0.25)
+                ..BodyDesc2d::dynamic_at((Vec2::X * 0.25).into())
             })
             .unwrap();
         w.step(DT).unwrap();
@@ -919,8 +931,8 @@ mod fixture_precision {
         for world in [&mut w, &mut replay] {
             world.shift_origin(-delta).unwrap();
             let m = &world.moved_bodies()[0];
-            assert_eq!(m.prev_transform.p.x, 0.25);
-            assert_eq!(m.transform.p.x, 0.5);
+            assert_eq!(m.prev_pose.p.x, 0.25);
+            assert_eq!(m.pose.p.x, 0.5);
             assert_eq!(world.body_transform(b).unwrap().p.x, 0.);
         }
     }
@@ -933,6 +945,7 @@ mod fixture_precision {
             w.sync_queries().unwrap();
             let hit = w
                 .cast_ray_f64(origin, dir, 2., CollisionFilter::ALL)
+                .unwrap()
                 .unwrap();
             assert_eq!((hit.shape_id, hit.t), (id, 0.5));
             let mut out = Vec::new();
@@ -982,7 +995,7 @@ mod fixture_precision {
             let b = w
                 .create_body(BodyDesc2d {
                     start_asleep: true,
-                    ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+                    ..BodyDesc2d::dynamic_at(w.origin().offset(Vec2::ZERO))
                 })
                 .unwrap();
             w.attach_shape(
@@ -1008,7 +1021,7 @@ mod fixture_precision {
                 .create_body(BodyDesc2d {
                     is_bullet: true,
                     linear_velocity: dir * 60.,
-                    ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+                    ..BodyDesc2d::dynamic_at(w.origin().offset(Vec2::ZERO))
                 })
                 .unwrap();
             w.attach_shape(
@@ -1028,7 +1041,7 @@ mod fixture_precision {
         let b = w
             .create_body(BodyDesc2d {
                 linear_velocity: Vec2::Y * 60.,
-                ..BodyDesc2d::dynamic_at(Vec2::X * 0.25)
+                ..BodyDesc2d::dynamic_at((Vec2::X * 0.25).into())
             })
             .unwrap();
         let shift = DVec2::new(LARGE, 0.);
@@ -1046,8 +1059,8 @@ mod fixture_precision {
     fn sub_ulp_motion_accumulates_for_dynamic_and_kinematic_poses() {
         let shift = DVec2::new(LARGE, 0.);
         for desc in [
-            BodyDesc2d::dynamic_at(Vec2::ZERO),
-            BodyDesc2d::kinematic_at(Vec2::ZERO),
+            BodyDesc2d::dynamic_at(DVec2::ZERO),
+            BodyDesc2d::kinematic_at(DVec2::ZERO),
         ] {
             let mut w = scene(DVec2::ZERO);
             let b = w
@@ -1076,7 +1089,7 @@ mod fixture_precision {
             .create_body(BodyDesc2d {
                 is_bullet: true,
                 linear_velocity: Vec2::X * 240.,
-                ..BodyDesc2d::dynamic_at(Vec2::X)
+                ..BodyDesc2d::dynamic_at(Vec2::X.into())
             })
             .unwrap();
         w.attach_shape(b, circle()).unwrap();
@@ -1095,7 +1108,7 @@ mod fixture_precision {
         let b = w
             .create_body(BodyDesc2d {
                 start_asleep: true,
-                ..BodyDesc2d::dynamic_at(Vec2::X * 3.25)
+                ..BodyDesc2d::dynamic_at((Vec2::X * 3.25).into())
             })
             .unwrap();
         w.attach_shape(b, circle()).unwrap();
@@ -1108,7 +1121,9 @@ mod fixture_precision {
     #[test]
     fn cancelling_kinematic_sensor_crosses_stationary_visitor() {
         let mut w = scene(DVec2::ZERO);
-        let visitor = w.create_body(BodyDesc2d::static_at(Vec2::X)).unwrap();
+        let visitor = w
+            .create_body(BodyDesc2d::static_at(Vec2::X.into()))
+            .unwrap();
         w.attach_shape(visitor, circle()).unwrap();
         let k = w
             .create_body_f64(
@@ -1135,7 +1150,9 @@ mod fixture_precision {
     fn huge_origin_preserves_sub_ulp_fixture_offset() {
         let origin = DVec2::new(18_014_398_509_481_984., 0.);
         let mut w = scene(origin);
-        let b = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let b = w
+            .create_body(BodyDesc2d::static_at(w.origin().offset(Vec2::ZERO)))
+            .unwrap();
         let mut s = circle();
         s.local_transform.p = Vec2::X;
         let id = w.attach_shape(b, s).unwrap();
@@ -1150,6 +1167,7 @@ mod fixture_precision {
         assert_eq!(
             w.cast_ray_f64(origin, Vec2::X, 2., CollisionFilter::ALL)
                 .unwrap()
+                .unwrap()
                 .t,
             0.5
         );
@@ -1158,8 +1176,8 @@ mod fixture_precision {
     fn contact_publication_survives_origin_round_trip() {
         let mut w = scene(DVec2::ZERO);
         for desc in [
-            BodyDesc2d::static_at(Vec2::ZERO),
-            BodyDesc2d::dynamic_at(Vec2::X * 0.75),
+            BodyDesc2d::static_at(DVec2::ZERO),
+            BodyDesc2d::dynamic_at(DVec2::new(0.75, 0.)),
         ] {
             let b = w.create_body(desc).unwrap();
             w.attach_shape(b, circle()).unwrap();
@@ -1188,8 +1206,8 @@ mod fixture_precision {
         assert_eq!(w.contacts[0].manifold.points()[0].point, point);
         assert_eq!(diff_world_state_2d_f64(&before, &w), None);
         for (original, shifted) in before.moved_bodies().iter().zip(w.moved_bodies()) {
-            assert_eq!(original.transform.p, shifted.transform.p);
-            assert_eq!(original.prev_transform.p, shifted.prev_transform.p);
+            assert_eq!(original.pose.p, shifted.pose.p);
+            assert_eq!(original.prev_pose.p, shifted.prev_pose.p);
         }
         assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), digest);
     }

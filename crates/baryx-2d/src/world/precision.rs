@@ -62,9 +62,6 @@ mod sealed {
         where
             Self: WorldPos2;
         fn center(local: Vec2, precise: impl FnOnce() -> DVec2) -> Self;
-        fn create(world: &mut World2dCore<Self>, desc: BodyDesc2d) -> Result<BodyId, PhysicsError>
-        where
-            Self: WorldPos2;
         fn sync(
             world: &mut World2dCore<Self>,
             id: BodyId,
@@ -168,7 +165,16 @@ mod sealed {
 }
 /// Sealed position types supported by the 2D solver. Velocities and rotations remain f32.
 pub trait WorldPos2:
-    sealed::Sealed + Copy + Default + core::fmt::Debug + PartialEq + Send + Sync + 'static
+    sealed::Sealed
+    + Into<DVec2>
+    + core::ops::Sub<Output = Self>
+    + Copy
+    + Default
+    + core::fmt::Debug
+    + PartialEq
+    + Send
+    + Sync
+    + 'static
 {
     /// Additional position storage per solver row. Empty for local f32 positions.
     type History: Copy
@@ -180,6 +186,16 @@ pub trait WorldPos2:
         + Sync;
     /// Whether authoritative positions use double precision.
     const DOUBLE: bool;
+    /// Whether world positions use f64 components.
+    const IS_F64: bool = Self::DOUBLE;
+    /// Convert an absolute double-precision position.
+    fn from_dvec2(v: DVec2) -> Self;
+    /// Add a local displacement in world precision.
+    fn add_f32(self, delta: Vec2) -> Self;
+    /// Narrow the difference after subtracting in world precision.
+    fn sub_to_f32(self, origin: Self) -> Vec2;
+    /// Assemble an authoritative pose.
+    fn pose_from_parts(p: Self, q: Rot2) -> Self::Transform;
     /// Widen an absolute position.
     fn to_dvec2(self) -> DVec2;
     /// Split an authoritative transform into position and rotation.
@@ -188,6 +204,18 @@ pub trait WorldPos2:
     type Transform: Copy + Default + core::fmt::Debug + PartialEq + Send + Sync;
 }
 impl WorldPos2 for Vec2 {
+    fn from_dvec2(v: DVec2) -> Self {
+        v.sub_to_f32(DVec2::ZERO)
+    }
+    fn add_f32(self, delta: Vec2) -> Self {
+        self + delta
+    }
+    fn sub_to_f32(self, origin: Self) -> Vec2 {
+        self - origin
+    }
+    fn pose_from_parts(p: Self, q: Rot2) -> Self::Transform {
+        Transform2 { p, q }
+    }
     type History = [PoseHistory2d; 0];
     const DOUBLE: bool = false;
     fn to_dvec2(self) -> DVec2 {
@@ -204,9 +232,6 @@ impl sealed::Sealed for Vec2 {
     }
     fn center(local: Vec2, _: impl FnOnce() -> DVec2) -> Self {
         local
-    }
-    fn create(world: &mut World2d, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
-        world.local_create_body(desc)
     }
     fn sync(
         world: &mut World2d,
@@ -302,6 +327,18 @@ impl sealed::Sealed for Vec2 {
 }
 #[cfg(feature = "f64-world")]
 impl WorldPos2 for DVec2 {
+    fn from_dvec2(v: DVec2) -> Self {
+        v
+    }
+    fn add_f32(self, delta: Vec2) -> Self {
+        self.offset(delta)
+    }
+    fn sub_to_f32(self, origin: Self) -> Vec2 {
+        DVec2::sub_to_f32(self, origin)
+    }
+    fn pose_from_parts(p: Self, q: Rot2) -> Self::Transform {
+        WorldTransform2F64 { p, q }
+    }
     // The f32 specialization keeps the same accessors with zero storage.
     type History = [PoseHistory2d; 1];
     const DOUBLE: bool = true;
@@ -327,18 +364,6 @@ impl sealed::Sealed for DVec2 {
     }
     fn center(_: Vec2, precise: impl FnOnce() -> DVec2) -> Self {
         precise()
-    }
-    fn create(world: &mut World2dF64, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
-        let position = WidePosition2d::from(world.origin).shifted(-DVec2::from(desc.position));
-        if !position.hi.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        let id = world.local_create_body(desc)?;
-        *world.bodies.history_mut(id.index as usize) = PoseHistory2d {
-            current: position,
-            previous: position,
-        };
-        Ok(id)
     }
     fn sync(
         world: &mut World2dF64,
@@ -527,22 +552,42 @@ impl<P: WorldPos2> BodyStore<P> {
 }
 impl<P: WorldPos2> storage::World2d<P> {
     pub(super) fn fixture_offset(&self, s: &ShapeRecord2d, anchor: DVec2) -> DVec2 {
-        let i = s.body_id.index as usize;
+        self.body_offset(s.body_id, s.local_transform.p, anchor)
+    }
+    pub(super) fn body_offset(&self, id: BodyId, offset: Vec2, anchor: DVec2) -> DVec2 {
+        let i = id.index as usize;
         if !P::DOUBLE {
             let tf = self.bodies[i].transform;
-            return compensated_offset_2d(tf.p.into(), tf.q.rotate(s.local_transform.p), anchor);
+            return compensated_offset_2d(tf.p.into(), tf.q.rotate(offset), anchor);
         }
-        self.bodies
-            .fixture_frame(i, anchor, false)
-            .position(s.local_transform.p)
+        self.bodies.fixture_frame(i, anchor, false).position(offset)
     }
     pub(super) fn fixture_transform(&self, s: &ShapeRecord2d) -> Transform2 {
         self.bodies
             .relocated_fixture_transform(s, self.local_origin())
     }
-    /// Create a rigid body. The descriptor position is relative to the solver origin.
-    pub fn create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
-        P::create(self, desc)
+    /// Create a body at its authoritative world position.
+    pub fn create_body(&mut self, desc: BodyDesc2d<P>) -> Result<BodyId, PhysicsError> {
+        let (local, absolute) = self.local_descriptor(desc)?;
+        let id = self.local_create_body(local)?;
+        if let Some(p) = absolute {
+            self.bodies.init_position(id.index as usize, p);
+        }
+        Ok(id)
+    }
+    pub(super) fn local_descriptor(
+        &self,
+        desc: BodyDesc2d<P>,
+    ) -> Result<(BodyDesc2d, Option<DVec2>), PhysicsError> {
+        let p = desc.position.to_dvec2();
+        if !p.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let absolute = P::DOUBLE.then(|| canonical_position(p));
+        Ok((
+            desc.with_position(absolute.unwrap_or(p).sub_to_f32(self.local_origin())),
+            absolute,
+        ))
     }
     /// Current authoritative pose of this generation.
     pub fn body_transform(&self, id: BodyId) -> Option<P::Transform> {
@@ -662,16 +707,9 @@ impl World2dF64 {
     pub fn create_body_f64(
         &mut self,
         world_pos: DVec2,
-        mut desc: BodyDesc2d,
+        desc: BodyDesc2d,
     ) -> Result<BodyId, PhysicsError> {
-        if !world_pos.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        let world_pos = canonical_position(world_pos);
-        desc.position = world_pos.sub_to_f32(self.origin);
-        let id = self.local_create_body(desc)?;
-        self.bodies.init_position(id.index as usize, world_pos);
-        Ok(id)
+        self.create_body(desc.with_position(world_pos))
     }
 
     /// Teleports `body_id` to an authoritative `f64` world transform.
@@ -742,9 +780,10 @@ impl World2dF64 {
         let new_origin = canonical_position(new_origin);
         let shifted = |p: DVec2| canonical_position(p - shift);
         if !shift.is_finite()
-            || self.moves.iter().any(|m| {
-                !shifted(m.prev_transform.p).is_finite() || !shifted(m.transform.p).is_finite()
-            })
+            || self
+                .moves
+                .iter()
+                .any(|m| !shifted(m.prev_pose.p).is_finite() || !shifted(m.pose.p).is_finite())
         {
             return Err(PhysicsError::NonFinite);
         }
@@ -800,25 +839,25 @@ impl World2dF64 {
                 let [current, previous] = errors[i];
                 (
                     WidePosition2d {
-                        hi: record.prev_transform.p,
+                        hi: record.prev_pose.p,
                         lo: previous,
                     }
                     .shifted(shift)
                     .local(new_origin),
                     WidePosition2d {
-                        hi: record.transform.p,
+                        hi: record.pose.p,
                         lo: current,
                     }
                     .shifted(shift)
                     .local(new_origin),
                 )
             } else {
-                (m.prev_transform.p - delta, m.transform.p - delta)
+                (m.prev_pose.p - delta, m.pose.p - delta)
             }
         })?;
         for (m, e) in self.moves.iter_mut().zip(&mut self.move_errors) {
-            (m.transform.p, e[0]) = translated(m.transform.p, e[0], shift);
-            (m.prev_transform.p, e[1]) = translated(m.prev_transform.p, e[1], shift);
+            (m.pose.p, e[0]) = translated(m.pose.p, e[0], shift);
+            (m.prev_pose.p, e[1]) = translated(m.prev_pose.p, e[1], shift);
         }
         for t in &mut self.targets {
             (t.world, t.error) = translated(t.world, t.error, shift);
@@ -870,17 +909,17 @@ impl World2dF64 {
             BodyMoveRecord2d {
                 body_id: m.body_id,
                 user_data: m.user_data,
-                prev_transform: WorldTransform2F64 {
+                prev_pose: WorldTransform2F64 {
                     p: self.bodies.previous(i),
-                    q: m.prev_transform.q,
+                    q: m.prev_pose.q,
                 },
-                transform: WorldTransform2F64 {
+                pose: WorldTransform2F64 {
                     p: self.bodies.position(i),
-                    q: m.transform.q,
+                    q: m.pose.q,
                 },
                 linear_velocity: m.linear_velocity,
                 angular_velocity: m.angular_velocity,
-                fell_asleep: m.fell_asleep,
+                went_to_sleep: m.went_to_sleep,
                 teleported: m.teleported,
                 woke_up: m.woke_up,
             }

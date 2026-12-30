@@ -230,7 +230,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         self.query_context().overlap_shape(a, t, f, out)
     }
-    /// Nearest boundary within a finite search radius (best-first BVH pruned, zero alloc).
+    /// Nearest boundary within a search radius (infinity is unbounded) (best-first BVH pruned, zero alloc).
     pub fn project_point<'a>(
         &self,
         p: P,
@@ -471,7 +471,7 @@ impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
     ) -> Res {
         self.query_context().overlap_shape(a, t, f, out)
     }
-    /// Nearest boundary within a finite search radius (best-first BVH pruned, zero alloc).
+    /// Nearest boundary within a search radius (infinity is unbounded) (best-first BVH pruned, zero alloc).
     pub fn project_point<'a>(
         &self,
         p: P,

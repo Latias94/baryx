@@ -149,6 +149,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             linear_damping: flush_subnormal_f32(desc.linear_damping),
             angular_damping: flush_subnormal_f32(desc.angular_damping),
             gravity_scale: flush_subnormal_f32(desc.gravity_scale),
+            velocity_limits: (
+                flush_subnormal_f32(desc.max_linear_velocity),
+                flush_subnormal_f32(desc.max_angular_velocity),
+            ),
+            extra_substeps: desc.extra_substeps,
+            extra_solver_iterations: desc.extra_solver_iterations,
             awake: desc.body_type != BodyType::Static,
             ..BodyData2d::default()
         };
@@ -492,7 +498,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
         for (i, m) in self.moved_bodies.iter_mut().enumerate() {
-            (m.prev_transform.p, m.transform.p) = moved(&self.moves, &self.move_errors, i, m);
+            (m.prev_pose.p, m.pose.p) = moved(&self.moves, &self.move_errors, i, m);
         }
         Ok(())
     }
@@ -532,7 +538,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.rebase_publications(
             DVec2::from(delta).into(),
             DVec2::from(delta),
-            |_, _, _, m| (m.prev_transform.p - delta, m.transform.p - delta),
+            |_, _, _, m| (m.prev_pose.p - delta, m.pose.p - delta),
         )?;
         for idx in 0..self.bodies.len() {
             if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
@@ -641,11 +647,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             || !desc.linear_damping.is_finite()
             || !desc.angular_damping.is_finite()
             || !desc.gravity_scale.is_finite()
+            || !desc.max_linear_velocity.is_finite()
+            || !desc.max_angular_velocity.is_finite()
         {
             return Err(PhysicsError::NonFinite);
         }
         if desc.locked_axes.0 > LockedAxes2d::ALL_LOCKED.0
             || (desc.start_asleep && (desc.body_type != BodyType::Dynamic || !desc.enable_sleep))
+            || desc.max_linear_velocity < 0.0
+            || desc.max_angular_velocity < 0.0
+            || desc.extra_substeps > 64
+            || desc.extra_solver_iterations > 64
             || desc.linear_damping < 0.0
             || desc.angular_damping < 0.0
         {

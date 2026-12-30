@@ -57,6 +57,7 @@ fn static_churn() {
             .unwrap()
             .cast_ray(ray, QueryFilter2d::ALL)
             .unwrap()
+            .unwrap()
             .shape_id,
         last.unwrap()
     );
@@ -85,7 +86,10 @@ fn static_churn() {
         w.step(DT).unwrap();
         assert_eq!(w.stats().sleeping_dynamic_body_count, 500);
         assert_eq!(
-            w.cast_ray(ray, QueryFilter2d::ALL).unwrap().shape_id,
+            w.cast_ray(ray, QueryFilter2d::ALL)
+                .unwrap()
+                .unwrap()
+                .shape_id,
             last.unwrap()
         );
         assert_eq!(w.stats().static_bvh_rebuilds, initial);

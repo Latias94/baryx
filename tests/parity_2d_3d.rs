@@ -367,7 +367,7 @@ fn parity_reconcile_sleeping_body_respects_policy_across_all_worlds() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Zero-direction raycast returns None cleanly without panicking in 2D & 3D
+// 4. Zero-direction raycast returns an error without panicking in 2D & 3D
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -380,7 +380,7 @@ fn parity_zero_direction_ray_handled_cleanly() {
     )
     .unwrap();
     w2.sync_queries().unwrap();
-    assert!(
+    assert_eq!(
         w2.cast_ray(
             Ray2d {
                 origin: Vec2::ZERO,
@@ -389,7 +389,8 @@ fn parity_zero_direction_ray_handled_cleanly() {
             },
             QueryFilter2d::ALL
         )
-        .is_none()
+        .unwrap_err(),
+        PhysicsError::InvalidParameter
     );
 
     let mut w3 = World3d::new();
@@ -1283,7 +1284,7 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
 
     // 3. WorldStateDiff::value() parity for counts, step index, and DigestUnavailable
     assert_eq!(
-        WorldStateDiff2d::BodyCount { a: 5, b: 6 }.value(),
+        WorldStateDiff2d::<Vec2>::BodyCount { a: 5, b: 6 }.value(),
         Some(DiffValue::Int { a: 5, b: 6 })
     );
     assert_eq!(
@@ -1291,14 +1292,14 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
         Some(DiffValue::Int { a: 5, b: 6 })
     );
     assert_eq!(
-        WorldStateDiff2d::StepIndex { a: 9, b: 10 }.value(),
+        WorldStateDiff2d::<Vec2>::StepIndex { a: 9, b: 10 }.value(),
         Some(DiffValue::U64 { a: 9, b: 10 })
     );
     assert_eq!(
         WorldStateDiff3d::<Vec3>::StepIndex { a: 9, b: 10 }.value(),
         Some(DiffValue::U64 { a: 9, b: 10 })
     );
-    assert_eq!(WorldStateDiff2d::DigestUnavailable.value(), None);
+    assert_eq!(WorldStateDiff2d::<Vec2>::DigestUnavailable.value(), None);
     assert_eq!(WorldStateDiff3d::<Vec3>::DigestUnavailable.value(), None);
 }
 
@@ -1402,4 +1403,61 @@ fn unified_break_limits_and_pull_step_hooks_parity_2d_3d() {
     step3.finish_step().unwrap();
     assert!(hooks3.0.load(Ordering::Relaxed) > 0);
     assert_eq!(w3.user_constraint_count(), 0);
+}
+
+#[test]
+fn parity_projection_radius_including_unbounded_snapshots() {
+    let mut w2 = World2dF64::new();
+    let p = DVec2::new(1e10, 0.);
+    w2.set_origin(p).unwrap();
+    let mut commands = CommandBuffer2d::new(1, 0, 0);
+    let handle = commands.create_body(BodyDesc2d::static_at(p.offset(Vec2::X * 3.)));
+    w2.apply_batch_ordered(core::slice::from_mut(&mut commands))
+        .unwrap();
+    let b = commands.resolve(handle).unwrap();
+    w2.attach_shape(
+        b,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.).unwrap())),
+    )
+    .unwrap();
+    w2.sync_queries().unwrap();
+    let mut w3 = World3d::new();
+    let b = w3.create_body(BodyDesc3d::static_at(Vec3::X * 3.)).unwrap();
+    w3.attach_shape(
+        b,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+    )
+    .unwrap();
+    w3.sync_queries().unwrap();
+    let snapshot = w3.capture_query_snapshot();
+    for (radius, expected) in [
+        (f32::INFINITY, Ok(Some(2.))),
+        (2., Ok(Some(2.))),
+        (1., Ok(None)),
+        (f32::NAN, Err(PhysicsError::NonFinite)),
+        (-1., Err(PhysicsError::InvalidParameter)),
+        (f32::NEG_INFINITY, Err(PhysicsError::InvalidParameter)),
+    ] {
+        assert_eq!(
+            w2.project_point(p, radius, Filter2d::ALL)
+                .map(|h| h.map(|v| v.distance)),
+            expected
+        );
+        assert_eq!(
+            w3.project_point(Vec3::ZERO, radius, Filter3d::ALL)
+                .map(|h| h.map(|v| v.distance)),
+            expected
+        );
+        assert_eq!(
+            snapshot
+                .project_point(Vec3::ZERO, radius, Filter3d::ALL)
+                .map(|h| h.map(|v| v.distance)),
+            expected
+        );
+    }
+    let hit = w2
+        .cast_ray_f64(p, Vec2::X, 4., Filter2d::ALL)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.point, p.offset(Vec2::X * 2.));
 }

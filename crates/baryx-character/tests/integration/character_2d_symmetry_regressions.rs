@@ -264,17 +264,17 @@ fn character_2d_root_motion_wall_clip_rotation_and_error_atomicity() {
             let mut world = $world;
             let point = $point;
             let floor = world
-                .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.1))
+                .create_body(BodyDesc2d::static_at(point(0.,-0.1)))
                 .unwrap();
             let mut deck = slab(6., 0.1);
-            deck.material = 17;
+            deck.material_id = 17;
             world.attach_shape(floor, deck).unwrap();
             let wall = world
-                .create_body(BodyDesc2d::static_at(Vec2::X * 1.5))
+                .create_body(BodyDesc2d::static_at(point(1.5,0.)))
                 .unwrap();
             world.attach_shape(wall, slab(0.1, 3.)).unwrap();
             let proxy = world
-                .create_body(BodyDesc2d::kinematic_at(Vec2::ZERO))
+                .create_body(BodyDesc2d::kinematic_at(point(0.,0.)))
                 .unwrap();
             let fixture = world
                 .attach_shape(proxy, ShapeDesc2d::new(circle(0.3)))

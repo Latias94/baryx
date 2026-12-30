@@ -90,13 +90,11 @@ fn destruction_queues_both_ends_once_across_slot_reuse_and_rollback() {
         .create_body(BodyDesc2d::static_at(Vec2::ZERO))
         .unwrap();
     let s = world
-        .attach_shape(
-            sensor,
-            ShapeDesc2d {
-                is_sensor: true,
-                ..circle(2.0)
-            },
-        )
+        .attach_shape(sensor, {
+            let mut desc = circle(2.0);
+            desc.is_sensor = true;
+            desc
+        })
         .unwrap();
     world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(world.events().contacts[0].kind, ContactEventKind::Begin);
@@ -201,25 +199,28 @@ fn exact_internal_distinguishes_descriptors_and_free_generations() {
     check(&build(body, circle(0.6), 1.0));
     check(&build(
         body,
-        ShapeDesc2d {
-            density: 3.0,
-            ..shape.clone()
+        {
+            let mut desc = shape.clone();
+            desc.density = 3.0;
+            desc
         },
         1.0,
     ));
     check(&build(
         body,
-        ShapeDesc2d {
-            enable_hit_events: true,
-            ..shape.clone()
+        {
+            let mut desc = shape.clone();
+            desc.enable_hit_events = true;
+            desc
         },
         1.0,
     ));
     check(&build(
         body,
-        ShapeDesc2d {
-            user_data: 44,
-            ..shape.clone()
+        {
+            let mut desc = shape.clone();
+            desc.user_data = 44;
+            desc
         },
         1.0,
     ));
@@ -284,13 +285,11 @@ fn hybrid_digest_preserves_world_precision_and_pending_exits() {
     let sensor = w
         .create_body_f64(p, BodyDesc2d::static_at(Vec2::ZERO))
         .unwrap();
-    w.attach_shape(
-        sensor,
-        ShapeDesc2d {
-            is_sensor: true,
-            ..circle(1.0)
-        },
-    )
+    w.attach_shape(sensor, {
+        let mut desc = circle(1.0);
+        desc.is_sensor = true;
+        desc
+    })
     .unwrap();
     w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     w.destroy_body(sensor).unwrap();

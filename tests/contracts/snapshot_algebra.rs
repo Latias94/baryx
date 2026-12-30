@@ -166,6 +166,8 @@ macro_rules! scene2 {
         }
         impl $name {
             fn new(mut world: $world, _start: $pos) -> Self {
+                let origin = world.local_origin();
+                let at = |p| <$pos as baryx::d2::WorldPos2>::from_dvec2(origin.offset(p));
                 let mut add = |desc, size| {
                     let id = world.create_body(desc).unwrap();
                     world
@@ -177,22 +179,25 @@ macro_rules! scene2 {
                     id
                 };
                 let floor = add(
-                    BodyDesc2d::static_at(Vec2::new(0., -0.5)),
+                    BodyDesc2d::static_at(at(Vec2::new(0., -0.5))),
                     Vec2::new(15., 0.5),
                 );
                 let low = add(
-                    BodyDesc2d::dynamic_at(Vec2::new(-3., 0.5)),
+                    BodyDesc2d::dynamic_at(at(Vec2::new(-3., 0.5))),
                     Vec2::splat(0.5),
                 );
                 let high = add(
-                    BodyDesc2d::dynamic_at(Vec2::new(-3., 1.5)),
+                    BodyDesc2d::dynamic_at(at(Vec2::new(-3., 1.5))),
                     Vec2::splat(0.5),
                 );
-                let active = add(BodyDesc2d::dynamic_at(Vec2::new(0., 0.5)), Vec2::splat(0.5));
-                let mut rotated = BodyDesc2d::dynamic_at(Vec2::new(0., 1.6));
+                let active = add(
+                    BodyDesc2d::dynamic_at(at(Vec2::new(0., 0.5))),
+                    Vec2::splat(0.5),
+                );
+                let mut rotated = BodyDesc2d::dynamic_at(at(Vec2::new(0., 1.6)));
                 rotated.rotation = Rot2::from_radians(0.23);
                 add(rotated, Vec2::splat(0.5));
-                rotated.position = Vec2::new(3., 2.);
+                rotated.position = at(Vec2::new(3., 2.));
                 let bob = add(rotated, Vec2::splat(0.3));
                 world
                     .create_joint(JointDesc2d::distance(
@@ -885,7 +890,7 @@ fn axiom4_dirty_slot_cross_history_restore_and_error_atomicity() {
     };
     for _ in 0..8 {
         w2.restore_snapshot(&snap_awake).unwrap();
-        let hit = w2.cast_ray(ray2, QueryFilter2d::ALL);
+        let hit = w2.cast_ray(ray2, QueryFilter2d::ALL).unwrap();
         assert_eq!(hit.map(|h| h.body_id), Some(body_a));
         let mut found = Vec::new();
         w2.query_aabb(
@@ -896,7 +901,7 @@ fn axiom4_dirty_slot_cross_history_restore_and_error_atomicity() {
         .unwrap();
         assert_eq!(found.len(), 1);
         w2.restore_snapshot(&snap_disabled).unwrap();
-        assert!(w2.cast_ray(ray2, QueryFilter2d::ALL).is_none());
+        assert!(w2.cast_ray(ray2, QueryFilter2d::ALL).unwrap().is_none());
     }
 
     // Pollute via shape-slot reuse on a different body with identical AABB, then restore.
@@ -920,12 +925,16 @@ fn axiom4_dirty_slot_cross_history_restore_and_error_atomicity() {
             reused2.state_digest(DigestMode::ExactInternal).unwrap()
         );
         assert_eq!(
-            fresh2.cast_ray(ray2, QueryFilter2d::ALL).map(|h| h.body_id),
+            fresh2
+                .cast_ray(ray2, QueryFilter2d::ALL)
+                .unwrap()
+                .map(|h| h.body_id),
             Some(body_a)
         );
         assert_eq!(
             reused2
                 .cast_ray(ray2, QueryFilter2d::ALL)
+                .unwrap()
                 .map(|h| h.body_id),
             Some(body_a)
         );
@@ -980,12 +989,16 @@ fn axiom5_y_forked_branch_rollback_and_cross_world_pool_boundedness() {
         max_t: 6.0,
     };
     assert!(
-        branch_a.cast_ray(ray_a, QueryFilter2d::ALL).is_none(),
+        branch_a
+            .cast_ray(ray_a, QueryFilter2d::ALL)
+            .unwrap()
+            .is_none(),
         "stale proxy for A survived Y-forked restore"
     );
     assert_eq!(
         branch_a
             .cast_ray(ray_b, QueryFilter2d::ALL)
+            .unwrap()
             .map(|h| h.body_id),
         Some(b),
         "live proxy for B missing after Y-forked restore"

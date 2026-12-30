@@ -10,9 +10,9 @@ use alloc::sync::Arc;
 #[cfg(test)]
 use alloc::vec::Vec;
 use baryx_2d::{
-    BodyDesc2d, Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, JointDesc2d,
-    JointKind2d, LimitSpring2d, LockedAxes2d, Rot2, ScaledShape2d, Segment2d, Shape2d, ShapeDesc2d,
-    Transform2, Vec2,
+    BodyDesc2d, Box2d, Capsule2d, ChainSegment2d, Circle2d, CoefficientCombineRule,
+    ConvexPolygon2d, JointDesc2d, JointKind2d, LimitSpring2d, LockedAxes2d, Rot2, ScaledShape2d,
+    Segment2d, Shape2d, ShapeDesc2d, Transform2, Vec2,
 };
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
@@ -100,7 +100,17 @@ pub(super) fn write_body_desc_2d(
     if d.locked_axes.0 > LockedAxes2d::ALL_LOCKED.0 {
         return Err(PhysicsError::InvalidParameter);
     }
-    w.u8(u8::from(d.fixed_rotation) | (d.locked_axes.0 << 1))?;
+    let extended = d.max_linear_velocity != f32::MAX
+        || d.max_angular_velocity != f32::MAX
+        || d.extra_substeps != 0
+        || d.extra_solver_iterations != 0;
+    w.u8(u8::from(d.fixed_rotation) | (d.locked_axes.0 << 1) | (u8::from(extended) << 4))?;
+    if extended {
+        w.finite_f32(d.max_linear_velocity)?;
+        w.finite_f32(d.max_angular_velocity)?;
+        w.u8(d.extra_substeps)?;
+        w.u8(d.extra_solver_iterations)?;
+    }
     write_bool(w, d.is_bullet)?;
     w.u64(d.user_data)
 }
@@ -114,10 +124,20 @@ pub(super) fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, 
     let ([linear_damping, angular_damping, gravity_scale], [enable_sleep, start_asleep]) =
         read_body_motion(r)?;
     let locks = r.u8()?;
-    if locks > 15 {
+    if locks > 31 {
         return Err(PhysicsError::BinaryMalformed);
     }
+    let (max_linear_velocity, max_angular_velocity, extra_substeps, extra_solver_iterations) =
+        if locks & 16 != 0 {
+            (r.finite_f32()?, r.finite_f32()?, r.u8()?, r.u8()?)
+        } else {
+            (f32::MAX, f32::MAX, 0, 0)
+        };
     Ok(BodyDesc2d {
+        max_linear_velocity,
+        max_angular_velocity,
+        extra_substeps,
+        extra_solver_iterations,
         body_type,
         position,
         rotation,
@@ -129,7 +149,7 @@ pub(super) fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, 
         enable_sleep,
         start_asleep,
         fixed_rotation: locks & 1 != 0,
-        locked_axes: LockedAxes2d(locks >> 1),
+        locked_axes: LockedAxes2d((locks >> 1) & 7),
         is_bullet: read_bool(r)?,
         user_data: r.u64()?,
     })
@@ -254,13 +274,21 @@ pub(super) fn write_shape_desc_2d(
     d: &ShapeDesc2d,
 ) -> Result<(), PhysicsError> {
     write_shape_2d(w, &d.shape)?;
-    w.u16(d.material)?;
+    w.u16(d.material_id)?;
     write_tf2(w, d.local_transform)?;
     w.finite_f32(d.density)?;
     w.finite_f32(d.friction)?;
     w.finite_f32(d.restitution)?;
-    write_opt_combine_rule(w, d.friction_combine_rule)?;
-    write_opt_combine_rule(w, d.restitution_combine_rule)?;
+    write_opt_combine_rule(
+        w,
+        (d.friction_combine_rule != CoefficientCombineRule::DEFAULT_FRICTION)
+            .then_some(d.friction_combine_rule),
+    )?;
+    write_opt_combine_rule(
+        w,
+        (d.restitution_combine_rule != CoefficientCombineRule::DEFAULT_RESTITUTION)
+            .then_some(d.restitution_combine_rule),
+    )?;
     w.finite_f32(d.rolling_resistance)?;
     w.finite_f32(d.tangent_speed)?;
     write_filter(w, d.filter)?;
@@ -284,22 +312,23 @@ pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d
     let is_sensor = read_bool(r)?;
     let enable_hit_events = read_bool(r)?;
     let user_data = r.u64()?;
-    Ok(ShapeDesc2d {
-        shape,
-        material,
-        local_transform,
-        density,
-        friction,
-        restitution,
-        friction_combine_rule,
-        restitution_combine_rule,
-        rolling_resistance,
-        tangent_speed,
-        filter,
-        is_sensor,
-        enable_hit_events,
-        user_data,
-    })
+    let mut d = ShapeDesc2d::new(shape);
+    d.material_id = material;
+    d.local_transform = local_transform;
+    d.density = density;
+    d.friction = friction;
+    d.restitution = restitution;
+    d.friction_combine_rule =
+        friction_combine_rule.unwrap_or(CoefficientCombineRule::DEFAULT_FRICTION);
+    d.restitution_combine_rule =
+        restitution_combine_rule.unwrap_or(CoefficientCombineRule::DEFAULT_RESTITUTION);
+    d.rolling_resistance = rolling_resistance;
+    d.tangent_speed = tangent_speed;
+    d.filter = filter;
+    d.is_sensor = is_sensor;
+    d.enable_hit_events = enable_hit_events;
+    d.user_data = user_data;
+    Ok(d)
 }
 
 const JOINT_EXTENSION_BIT: u8 = 1 << 1;

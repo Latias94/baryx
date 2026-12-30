@@ -305,20 +305,24 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 }
 
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
+impl<P: WorldPos2> World2dCore<P> {
     /// Apply a world-space impulse at an authoritative world point.
     pub fn apply_impulse_at_point(
         &mut self,
         id: BodyId,
         impulse: Vec2,
-        world_point: DVec2,
+        world_point: P,
     ) -> Result<(), PhysicsError> {
+        let world_point = world_point.to_dvec2();
         if !world_point.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
         let i = self.dynamic_index(id)?;
-        let arm = -self.bodies.center_offset(i, world_point);
+        let arm = if P::DOUBLE {
+            -self.bodies.center_offset(i, world_point)
+        } else {
+            world_point.sub_to_f32(DVec2::ZERO) - self.bodies[i].world_center
+        };
         self.apply_impulse_with_arm(id, impulse, arm)
     }
 }

@@ -988,6 +988,7 @@ fn m4_p1_7_world_raycast_tiny_directions() {
             },
             QueryFilter2d::ALL,
         )
+        .unwrap()
         .expect("tiny-direction world ray must hit");
     assert_eq!(hit.body_id, b);
     assert!((hit.t - 9.5e12).abs() / 9.5e12 < 1.0e-4);

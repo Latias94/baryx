@@ -523,10 +523,11 @@ fn analytical_oracles_freefall_bounce_pendulum_and_ghost_free_chain() {
                 },
                 CollisionFilter::ALL,
             )
+            .unwrap()
             .expect("expected world raycast hit");
         assert_eq!(hit.shape_id, sid);
         assert_eq!(hit.body_id, target);
-        assert!(abs_f32(hit.t - 4.0) < 1.0e-4);
+        assert!((hit.t - 4.0).abs() < 1.0e-4);
     }
 }
 
@@ -602,6 +603,7 @@ fn world2d_f64_preserves_submillimeter_stacking_at_100000km() {
     world.sync_queries().unwrap();
     let hit = world
         .cast_ray_f64(DVec2::new(-5.0, 0.5), Vec2::X, 10.0, CollisionFilter::ALL)
+        .unwrap()
         .expect("cast_ray_f64 should hit probe");
     assert_eq!(hit.body_id, probe);
     world.set_origin(origin).unwrap();
@@ -1060,9 +1062,10 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
                 },
                 CollisionFilter::ALL,
             )
+            .unwrap()
             .expect("post-rollback raycast must hit restored static circle at x=5");
         assert_eq!(hit.body_id, st);
-        assert!(abs_f32(hit.t - 4.0) < 1.0e-4);
+        assert!((hit.t - 4.0).abs() < 1.0e-4);
     }
 }
 
@@ -1129,7 +1132,10 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
                 assert!(w.events().sensors.is_empty());
             }
             assert_eq!(
-                w.cast_ray(ray, CollisionFilter::ALL).unwrap().body_id,
+                w.cast_ray(ray, CollisionFilter::ALL)
+                    .unwrap()
+                    .unwrap()
+                    .body_id,
                 ids[2]
             );
             w.query_aabb(bounds, CollisionFilter::ALL, &mut out)

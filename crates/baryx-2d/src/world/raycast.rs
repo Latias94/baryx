@@ -4,11 +4,12 @@ use super::*;
 
 /// Exact raycast hit returned by [`World2d::cast_ray`].
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct WorldRayHit2d {
+#[non_exhaustive]
+pub struct WorldRayHit2d<P = Vec2> {
     /// Hit ray parameter `t` in `[0.0, ray.max_t]`.
-    pub t: f32,
+    pub t: f64,
     /// Hit point in world coordinates.
-    pub point: Vec2,
+    pub point: P,
     /// True for an origin contained in the solid, including its boundary.
     pub started_inside: bool,
     /// Surface normal. An inside hit uses a fallback direction with no unique surface normal.
@@ -19,28 +20,26 @@ pub struct WorldRayHit2d {
     pub body_id: BodyId,
     /// Shape user data.
     pub user_data: u64,
+    /// Reverse side of a surface, including convex exits.
+    pub back_face: bool,
+    /// Primitive within the fixture.
+    pub subshape_id: u32,
+    /// Host material identifier.
+    pub material: u16,
 }
-
-/// Ray hit with an authoritative double-precision world point.
+/// Ray hit in an authoritative double-precision world.
 #[cfg(feature = "f64-world")]
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct WorldRayHit2dF64 {
-    /// Double-precision parameter along the input ray.
-    pub t: f64,
-    /// World-space hit point.
-    pub point: DVec2,
-    /// True for an origin contained in the solid, including its boundary.
-    pub started_inside: bool,
-    /// Surface normal. An inside hit uses a fallback direction with no unique surface normal.
-    pub normal: Vec2,
-    /// Hit shape.
-    pub shape_id: ShapeId,
-    /// Owner of the hit shape.
-    pub body_id: BodyId,
-    /// Hit shape's user data.
-    pub user_data: u64,
+pub type WorldRayHit2dF64 = WorldRayHit2d<DVec2>;
+/// Early-out control returned by raycast callbacks during BVH traversal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CastControl2d {
+    /// Keep the current search limit and continue visiting candidates.
+    Continue,
+    /// Tighten the ray search limit to `t` (monotonically clamped to `[0.0, current_limit]`).
+    Clip(f64),
+    /// Stop traversal immediately.
+    Stop,
 }
-
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Queries all shapes whose exact AABB overlaps `aabb` and matches `filter` (**0 allocations**
     /// once caller's `out` buffer has capacity).
@@ -108,7 +107,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 return false;
             };
             let w_tf = self.fixture_transform(srec);
-            point_in_shape_2d(&srec.shape, w_tf, point)
+            point_matches(&srec.shape, w_tf, point, filter, self.config.simd_mode)
         });
         Ok(())
     }
@@ -141,30 +140,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Pos::overlap_point(self, point, filter.into(), out)
     }
 }
-impl World2d {
-    /// Deterministic nearest 2D raycast across all three trees (**0 allocations**).
-    pub fn cast_ray<'a>(
-        &self,
-        ray: Ray2d,
-        filter: impl Into<QueryFilter2d<'a>>,
-    ) -> Option<WorldRayHit2d> {
-        self.cast_ray_impl::<true>(ray, filter.into(), |_, _| true)
-    }
-
-    /// Deterministic nearest 2D raycast with a read-only filter predicate.
-    pub fn cast_ray_with_predicate<'a, P>(
-        &self,
-        ray: Ray2d,
-        filter: impl Into<QueryFilter2d<'a>>,
-        predicate: P,
-    ) -> Option<WorldRayHit2d>
-    where
-        P: FnMut(ShapeId, BodyId) -> bool,
-    {
-        self.cast_ray_impl::<false>(ray, filter.into(), predicate)
-    }
-}
-
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
     /// Queries all shapes whose exact authoritative bounds overlap the double-precision box
@@ -266,64 +241,185 @@ impl World2dF64 {
         out.retain(|id| {
             let s = &self.shapes[id.index as usize];
             let tf = self.bodies.relocated_fixture_transform(s, p);
-            point_in_shape_2d(&s.shape, tf, Vec2::ZERO)
+            point_matches(&s.shape, tf, Vec2::ZERO, filter, self.config.simd_mode)
         });
         Ok(())
     }
 }
 
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Raycast relative to each authoritative fixture position using conservative `f64`-slab
-    /// BVH traversal with dynamic `limit` tightening and `f64` maximum distance.
+fn point_matches(
+    shape: &Shape2d,
+    tf: Transform2,
+    p: Vec2,
+    filter: QueryFilter2d<'_>,
+    mode: crate::SimdMode,
+) -> bool {
+    if filter.treat_convex_as_solid {
+        point_in_shape_2d(shape, tf, p)
+    } else {
+        baryx_geom2d::project_point_2d(shape, tf, p, mode).distance == 0.
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WorldRay {
+    Single(Ray2d),
+    Double(DVec2, Vec2, f64),
+}
+impl WorldRay {
+    fn parts(self) -> (DVec2, Vec2, f64) {
+        match self {
+            Self::Single(r) => (r.origin.into(), r.dir, r.max_t.into()),
+            Self::Double(o, d, t) => (o, d, t),
+        }
+    }
+}
+impl<P: WorldPos2> World2dCore<P> {
+    /// Return the nearest hit, breaking equal parameters by shape handle.
+    pub fn cast_ray<'a>(
+        &self,
+        ray: Ray2d,
+        filter: impl Into<QueryFilter2d<'a>>,
+    ) -> Result<Option<WorldRayHit2d<P>>, PhysicsError> {
+        self.closest_ray(WorldRay::Single(ray), filter.into(), |_, _| true, |_| true)
+    }
+    /// Filter candidate handles before narrowphase.
+    pub fn cast_ray_with_predicate<'a>(
+        &self,
+        ray: Ray2d,
+        filter: impl Into<QueryFilter2d<'a>>,
+        predicate: impl FnMut(ShapeId, BodyId) -> bool,
+    ) -> Result<Option<WorldRayHit2d<P>>, PhysicsError> {
+        self.closest_ray(WorldRay::Single(ray), filter.into(), predicate, |_| true)
+    }
+    /// Return the nearest accepted ray intersection.
+    pub fn cast_ray_with_collector<'a>(
+        &self,
+        ray: Ray2d,
+        filter: impl Into<QueryFilter2d<'a>>,
+        accept: impl FnMut(&WorldRayHit2d<P>) -> bool,
+    ) -> Result<Option<WorldRayHit2d<P>>, PhysicsError> {
+        self.closest_ray(WorldRay::Single(ray), filter.into(), |_, _| true, accept)
+    }
+    /// Visit intersections with explicit clipping and early termination.
+    pub fn cast_ray_with_control<'a>(
+        &self,
+        ray: Ray2d,
+        filter: impl Into<QueryFilter2d<'a>>,
+        visit: impl FnMut(&WorldRayHit2d<P>) -> CastControl2d,
+    ) -> Result<(), PhysicsError> {
+        self.visit_ray(WorldRay::Single(ray), filter.into(), |_, _| true, visit)
+    }
+    /// Return the nearest hit, breaking equal parameters by shape handle.
     pub fn cast_ray_f64<'a>(
         &self,
-        world_origin: DVec2,
+        origin: DVec2,
         dir: Vec2,
         max_t: f64,
         filter: impl Into<QueryFilter2d<'a>>,
-    ) -> Option<WorldRayHit2dF64> {
-        self.cast_ray_f64_impl::<true>(world_origin, dir, max_t, filter.into(), |_, _| true)
+    ) -> Result<Option<WorldRayHit2d<P>>, PhysicsError> {
+        self.closest_ray(
+            WorldRay::Double(origin, dir, max_t),
+            filter.into(),
+            |_, _| true,
+            |_| true,
+        )
     }
-
-    /// Raycast relative to each authoritative fixture position with a read-only predicate
-    /// and `f64` maximum distance.
-    pub fn cast_ray_f64_with_predicate<'a, P>(
+    /// Filter candidate handles before narrowphase.
+    pub fn cast_ray_f64_with_predicate<'a>(
         &self,
-        world_origin: DVec2,
+        origin: DVec2,
         dir: Vec2,
         max_t: f64,
         filter: impl Into<QueryFilter2d<'a>>,
-        predicate: P,
-    ) -> Option<WorldRayHit2dF64>
-    where
-        P: FnMut(ShapeId, BodyId) -> bool,
-    {
-        self.cast_ray_f64_impl::<false>(world_origin, dir, max_t, filter.into(), predicate)
+        predicate: impl FnMut(ShapeId, BodyId) -> bool,
+    ) -> Result<Option<WorldRayHit2d<P>>, PhysicsError> {
+        self.closest_ray(
+            WorldRay::Double(origin, dir, max_t),
+            filter.into(),
+            predicate,
+            |_| true,
+        )
     }
-
-    pub(super) fn cast_ray_f64_impl<const CLOSEST: bool>(
+    /// Return the nearest accepted ray intersection.
+    pub fn cast_ray_f64_with_collector<'a>(
         &self,
-        world_origin: DVec2,
+        origin: DVec2,
         dir: Vec2,
         max_t: f64,
+        filter: impl Into<QueryFilter2d<'a>>,
+        accept: impl FnMut(&WorldRayHit2d<P>) -> bool,
+    ) -> Result<Option<WorldRayHit2d<P>>, PhysicsError> {
+        self.closest_ray(
+            WorldRay::Double(origin, dir, max_t),
+            filter.into(),
+            |_, _| true,
+            accept,
+        )
+    }
+    /// Visit intersections with explicit clipping and early termination.
+    pub fn cast_ray_f64_with_control<'a>(
+        &self,
+        origin: DVec2,
+        dir: Vec2,
+        max_t: f64,
+        filter: impl Into<QueryFilter2d<'a>>,
+        visit: impl FnMut(&WorldRayHit2d<P>) -> CastControl2d,
+    ) -> Result<(), PhysicsError> {
+        self.visit_ray(
+            WorldRay::Double(origin, dir, max_t),
+            filter.into(),
+            |_, _| true,
+            visit,
+        )
+    }
+    fn closest_ray(
+        &self,
+        ray: WorldRay,
+        filter: QueryFilter2d<'_>,
+        predicate: impl FnMut(ShapeId, BodyId) -> bool,
+        mut accept: impl FnMut(&WorldRayHit2d<P>) -> bool,
+    ) -> Result<Option<WorldRayHit2d<P>>, PhysicsError> {
+        let mut best: Option<WorldRayHit2d<P>> = None;
+        self.visit_ray(ray, filter, predicate, |hit| {
+            if accept(hit)
+                && best.is_none_or(|old| (hit.t, hit.shape_id.raw()) < (old.t, old.shape_id.raw()))
+            {
+                best = Some(*hit);
+                CastControl2d::Clip(hit.t)
+            } else {
+                CastControl2d::Continue
+            }
+        })?;
+        Ok(best)
+    }
+    fn visit_ray(
+        &self,
+        ray: WorldRay,
         filter: QueryFilter2d<'_>,
         mut predicate: impl FnMut(ShapeId, BodyId) -> bool,
-    ) -> Option<WorldRayHit2dF64> {
-        if !world_origin.is_finite()
-            || !dir.is_finite()
-            || (dir.x == 0.0 && dir.y == 0.0)
-            || !max_t.is_finite()
-            || max_t < 0.0
-        {
-            return None;
+        mut visit: impl FnMut(&WorldRayHit2d<P>) -> CastControl2d,
+    ) -> Result<(), PhysicsError> {
+        let (world_origin, dir, max_t) = ray.parts();
+        if !world_origin.is_finite() || !dir.is_finite() || !max_t.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if dir == Vec2::ZERO || max_t < 0. || filter.body_types & !7 != 0 {
+            return Err(PhysicsError::InvalidParameter);
         }
         let direction = RayDirection2d::new(dir);
-        let mut best: Option<WorldRayHit2dF64> = None;
+        let single = match ray {
+            WorldRay::Single(r) if !P::DOUBLE => Some(r),
+            _ => None,
+        };
+        let mut cutoff = max_t;
+        let mut stopped = false;
         let dx = f64::from(dir.x);
         let dy = f64::from(dir.y);
-        let mut limit = max_t;
         let mut test = |i: u32, cur_limit: f64| -> Option<f64> {
+            if stopped {
+                return Some(0.);
+            }
             let s = &self.shapes[i as usize];
             if !s.alive || !filter.accepts(self, i, s) {
                 return None;
@@ -338,58 +434,129 @@ impl World2dF64 {
             if !predicate(shape_id, s.body_id) {
                 return None;
             }
-            let tf = Transform2 {
-                p: Vec2::ZERO,
-                q: b.transform.q * s.local_transform.q,
-            };
-            let pos = self.fixture_offset(s, world_origin);
-            let (x, y) = (-pos.x, -pos.y);
-            let bounds = s.shape.compute_aabb(tf);
-            let mut base = 0_f64;
-            for (o, d, lo, hi) in [
-                (x, dx, bounds.min.x, bounds.max.x),
-                (y, dy, bounds.min.y, bounds.max.y),
-            ] {
-                if d != 0. {
-                    let near = if d > 0. { lo } else { hi };
-                    let t = (f64::from(near) - o) / d - 1. / d.abs();
-                    if t > base {
-                        base = t
+            let (tf, origin, base, local_max_t) = if let Some(r) = single {
+                let tf = if s.local_transform == Transform2::IDENTITY {
+                    b.transform
+                } else {
+                    self.fixture_transform(s)
+                };
+                (tf, r.origin, 0., r.max_t)
+            } else {
+                let tf = Transform2 {
+                    p: Vec2::ZERO,
+                    q: b.transform.q * s.local_transform.q,
+                };
+                let pos = self.fixture_offset(s, world_origin);
+                let (x, y) = (-pos.x, -pos.y);
+                let bounds = s.shape.compute_aabb(tf);
+                let mut base = 0_f64;
+                for (o, d, lo, hi) in [
+                    (x, dx, bounds.min.x, bounds.max.x),
+                    (y, dy, bounds.min.y, bounds.max.y),
+                ] {
+                    if d != 0. {
+                        let near = if d > 0. { lo } else { hi };
+                        let t = (f64::from(near) - o) / d - 1. / d.abs();
+                        if t > base {
+                            base = t
+                        }
                     }
                 }
-            }
-            if base > cur_limit {
-                return None;
-            }
-            let origin = Vec2::new((x + dx * base) as f32, (y + dy * base) as f32);
-            // Another fixture's rounded hit must never truncate the normalized cast.
-            let local_max_t = baryx_foundation::math::narrow_up_f32(
-                baryx_foundation::math::min_f64(max_t - base, f64::from(f32::MAX)),
-            );
+                if base > cur_limit {
+                    return None;
+                }
+                let origin = Vec2::new((x + dx * base) as f32, (y + dy * base) as f32);
+                // Another fixture's rounded hit must never truncate the normalized cast.
+                let local_max_t = baryx_foundation::math::narrow_up_f32(
+                    baryx_foundation::math::min_f64(max_t - base, f64::from(f32::MAX)),
+                );
+                (tf, origin, base, local_max_t)
+            };
             let hit = direction.cast(&s.shape, tf, origin, local_max_t)?;
-            let t = base + f64::from(hit.t);
-            if t > cur_limit
-                || (t == cur_limit && best.is_some_and(|old| old.shape_id.raw() <= shape_id.raw()))
-            {
+            let inside = base == 0. && hit.t == 0. && point_in_shape_2d(&s.shape, tf, origin);
+            let exit = inside
+                && !filter.treat_convex_as_solid
+                && !matches!(
+                    s.shape.primitive(),
+                    Shape2d::Segment(_) | Shape2d::ChainSegment(_)
+                );
+            let back_face = exit || baryx_geom2d::target_surface_2d(&s.shape, tf, hit.normal).1;
+            if back_face && filter.back_face_mode == BackFaceMode::IgnoreBackFaces {
                 return None;
             }
-            if best.is_none_or(|old| (t, shape_id.raw()) < (old.t, old.shape_id.raw())) {
-                best = Some(WorldRayHit2dF64 {
-                    started_inside: base == 0. && point_in_shape_2d(&s.shape, tf, origin),
-                    t,
-                    point: DVec2::new(world_origin.x + dx * t, world_origin.y + dy * t),
-                    normal: hit.normal,
-                    shape_id,
-                    body_id: s.body_id,
-                    user_data: s.user_data,
-                });
+            let (t, normal) = if exit {
+                convex_exit(&s.shape, tf, origin, dir)?
+            } else {
+                (base + f64::from(hit.t), hit.normal)
+            };
+            if t > cutoff || t > cur_limit {
+                return None;
             }
-            Some(t)
+            let point = if single.is_some() && !exit {
+                P::from_dvec2(hit.point.into())
+            } else {
+                P::from_dvec2(DVec2::new(world_origin.x + dx * t, world_origin.y + dy * t))
+            };
+            if !point.to_dvec2().is_finite() {
+                return None;
+            }
+            let sample = WorldRayHit2d {
+                t,
+                point,
+                normal,
+                started_inside: inside && !exit,
+                back_face,
+                shape_id,
+                body_id: s.body_id,
+                subshape_id: 0,
+                material: s.material,
+                user_data: s.user_data,
+            };
+            match visit(&sample) {
+                CastControl2d::Continue => None,
+                CastControl2d::Clip(next) if next.is_finite() && next < cutoff => {
+                    cutoff = baryx_foundation::math::max_f64(0., next);
+                    Some(cutoff)
+                }
+                CastControl2d::Clip(_) => None,
+                CastControl2d::Stop => {
+                    stopped = true;
+                    Some(0.)
+                }
+            }
         };
-        let local_origin = DVec2::new(
-            world_origin.x - self.origin.x,
-            world_origin.y - self.origin.y,
-        );
+        if let Some(ray) = single {
+            let mut test = |i, t: f32| test(i, t.into()).map(baryx_foundation::math::narrow_up_f32);
+            // Widen for normalization and the two rounded projections.
+            let clip = |t: f32| min_f32(ray.max_t, (t * (1. + 8. * f32::EPSILON)).next_up());
+            let layers = [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh];
+            if (ray.dir.x == 0. || ray.dir.y == 0.) && layers.iter().all(|tree| !tree.has_pending())
+            {
+                let mut limit = ray.max_t;
+                for layer in layers {
+                    let tree = layer.committed();
+                    if tree.node_count() == 0 {
+                        continue;
+                    }
+                    tree.visit_aabb_sweep_closest(
+                        Aabb2::new(ray.origin, ray.origin),
+                        ray.dir,
+                        limit,
+                        filter.collision,
+                        self.config.simd_mode,
+                        |i| {
+                            limit = min_f32(limit, clip(test(i, limit)?));
+                            Some(limit)
+                        },
+                    );
+                }
+            } else {
+                self.visit_ray_layers(ray, filter.collision, true, clip, test);
+            }
+            return Ok(());
+        }
+        let local_origin = world_origin - self.local_origin();
+        let mut limit = max_t;
         if !local_origin.is_finite() {
             for i in 0..self.shapes.len() {
                 if let Some(t) = test(i as u32, limit)
@@ -411,94 +578,50 @@ impl World2dF64 {
                 dir,
                 limit,
                 filter.collision,
-                CLOSEST,
+                true,
                 clip,
                 test,
             );
         }
-        best
+        Ok(())
     }
 }
 
-impl<P: WorldPos2> storage::World2d<P> {
-    pub(super) fn cast_ray_impl<const CLOSEST: bool>(
-        &self,
-        ray: Ray2d,
-        filter: QueryFilter2d<'_>,
-        mut predicate: impl FnMut(ShapeId, BodyId) -> bool,
-    ) -> Option<WorldRayHit2d> {
-        if ray.dir == Vec2::ZERO {
-            return None;
-        }
-        let direction = RayDirection2d::new(ray.dir);
-        let unrestricted = filter.unrestricted();
-        let mut best: Option<(baryx_geom2d::query::RayCandidate2d, ShapeId, Transform2)> = None;
-        let mut test = |index: u32, max_t: f32| {
-            let s = self.shapes.get(index as usize)?;
-            if !s.alive || (!unrestricted && !filter.accepts(self, index, s)) {
-                return None;
-            }
-            let b = self.bodies.get(s.body_id.index as usize)?;
-            let id = ShapeId::from_raw(index, self.shape_ids.generation_of(index)?);
-            if b.quarantined || b.disabled || !predicate(id, s.body_id) {
-                return None;
-            }
-            let tf = if !P::DOUBLE && s.local_transform == Transform2::IDENTITY {
-                b.transform
-            } else {
-                self.fixture_transform(s)
-            };
-            // Preserve the original normalization endpoint even after pruning.
-            let hit = direction.candidate(&s.shape, tf, ray.origin, ray.max_t)?;
-            if hit.t > max_t {
-                return None;
-            }
-            if best.is_none_or(|(old, prev, _)| (hit.t, id.raw()) < (old.t, prev.raw())) {
-                best = Some((hit, id, tf));
-            }
-            Some(hit.t)
-        };
-        // Widen for normalization and the two rounded projections.
-        let clip = |t: f32| min_f32(ray.max_t, (t * (1. + 8. * f32::EPSILON)).next_up());
-        let layers = [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh];
-        if CLOSEST
-            && (ray.dir.x == 0. || ray.dir.y == 0.)
-            && layers.iter().all(|tree| !tree.has_pending())
-        {
-            let mut limit = ray.max_t;
-            for layer in layers {
-                let tree = layer.committed();
-                if tree.node_count() == 0 {
-                    continue;
-                }
-                tree.visit_aabb_sweep_closest(
-                    Aabb2::new(ray.origin, ray.origin),
-                    ray.dir,
-                    limit,
-                    filter.collision,
-                    self.config.simd_mode,
-                    |i| {
-                        limit = min_f32(limit, clip(test(i, limit)?));
-                        Some(limit)
-                    },
-                );
-            }
+// Reverse a ray from outside the convex bounds. Its first entry is the
+// original ray's exit, including for rounded polygons and capsules.
+fn convex_exit(shape: &Shape2d, tf: Transform2, origin: Vec2, dir: Vec2) -> Option<(f64, Vec2)> {
+    let origin = origin - tf.p;
+    let tf = Transform2 {
+        p: Vec2::ZERO,
+        ..tf
+    };
+    let bounds = shape.compute_aabb(tf);
+    let scale = max_f32(dir.x.abs(), dir.y.abs());
+    let d = Vec2::new(dir.x / scale, dir.y / scale);
+    let distance = |v: f32, lo: f32, hi: f32| {
+        if v > 0. {
+            hi / v
+        } else if v < 0. {
+            lo / v
         } else {
-            self.visit_ray_layers(ray, filter.collision, CLOSEST, clip, test);
+            f32::INFINITY
         }
-        let (candidate, shape_id, tf) = best?;
-        let h = candidate.finish()?;
-        let s = &self.shapes[shape_id.index as usize];
-        Some(WorldRayHit2d {
-            started_inside: point_in_shape_2d(&s.shape, tf, ray.origin),
-            t: h.t,
-            point: h.point,
-            normal: h.normal,
-            shape_id,
-            body_id: s.body_id,
-            user_data: s.user_data,
-        })
+    };
+    let lo = bounds.min - origin;
+    let hi = bounds.max - origin;
+    let span = min_f32(distance(d.x, lo.x, hi.x), distance(d.y, lo.y, hi.y));
+    if span <= 0. {
+        return Some((
+            0.,
+            baryx_geom2d::project_point_2d(shape, tf, origin, crate::SimdMode::Scalar4).normal,
+        ));
     }
+    let span = span * 2.;
+    let hit = RayDirection2d::new(-d).cast(shape, tf, origin + d * span, span.next_up())?;
+    Some((
+        f64::from(max_f32(0., span - hit.t)) / f64::from(scale),
+        hit.normal,
+    ))
 }
 
 #[cfg(test)]
@@ -513,8 +636,8 @@ mod tests {
             dir: Vec2::X * 25.,
             max_t: 100_000.,
         };
-        let t = x / ray.dir.x;
-        assert!(f64::from(t) * 25. < f64::from(x));
+        let t = f64::from(x / ray.dir.x);
+        assert!(t * 25. < f64::from(x));
         for vertical_first in [true, false] {
             let mut world = World2d::new();
             let mut attach = |vertical: bool| {
@@ -540,13 +663,15 @@ mod tests {
                 for id in [first, second] {
                     let hit = world
                         .cast_ray_with_predicate(ray, QueryFilter2d::ALL, |s, _| s == id)
+                        .unwrap()
                         .unwrap();
                     assert_eq!(hit.t, t);
                 }
-                let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap();
+                let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap().unwrap();
                 assert_eq!((hit.t, hit.shape_id), (t, first));
                 let pred_hit = world
                     .cast_ray_with_predicate(ray, QueryFilter2d::ALL, |_, _| true)
+                    .unwrap()
                     .unwrap();
                 assert_eq!((pred_hit.t, pred_hit.shape_id), (t, first));
             }
@@ -569,8 +694,8 @@ mod tests {
             )
             .unwrap()
         };
-        let first = attach(BodyDesc2d::kinematic_at(p));
-        let second = attach(BodyDesc2d::static_at(p));
+        let first = attach(BodyDesc2d::kinematic_at(p.into()));
+        let second = attach(BodyDesc2d::static_at(p.into()));
         let dir = Vec2::new(5., 11.);
         for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
             w.config.simd_mode = mode;
@@ -579,15 +704,18 @@ mod tests {
                     s == id
                 })
                 .unwrap()
+                .unwrap()
             };
             let t = only(first).t;
             assert_eq!(only(second).t, t);
             let hit = w
                 .cast_ray_f64(DVec2::ZERO, dir, 1., CollisionFilter::ALL)
+                .unwrap()
                 .unwrap();
             assert_eq!((hit.t, hit.shape_id), (t, first));
             assert!(
                 w.cast_ray_f64(DVec2::ZERO, dir, t.next_down(), CollisionFilter::ALL)
+                    .unwrap()
                     .is_none()
             );
         }
@@ -620,11 +748,12 @@ mod tests {
             for id in [second, first] {
                 let h = w
                     .cast_ray_with_predicate(ray, CollisionFilter::ALL, |s, _| s == id)
+                    .unwrap()
                     .unwrap();
-                assert!(f64::from(h.t.next_up()) * 5. < f64::from(pos.x));
+                assert!(f64::from((h.t as f32).next_up()) * 5. < f64::from(pos.x));
                 assert_eq!(*t.get_or_insert(h.t), h.t);
             }
-            let h = w.cast_ray(ray, CollisionFilter::ALL).unwrap();
+            let h = w.cast_ray(ray, CollisionFilter::ALL).unwrap().unwrap();
             assert_eq!((h.shape_id, Some(h.t)), (first, t));
         }
     }
@@ -636,5 +765,211 @@ mod tests {
     #[test]
     fn closest_ray_breaks_rounded_segment_ties_across_trees() {
         check_segment_tie(true);
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use crate::prelude::*;
+    use alloc::vec::Vec;
+    #[test]
+    fn surface_exits_clipping_rejection_and_validation() {
+        let mut w = World2d::new();
+        let mut add = |x, material_id| {
+            let body = w.create_body(BodyDesc2d::static_at(Vec2::X * x)).unwrap();
+            let mut desc = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.).unwrap()));
+            desc.material_id = material_id;
+            w.attach_shape(body, desc).unwrap()
+        };
+        let near = add(0., 7);
+        let far = add(4., 11);
+        let r = Ray2d {
+            origin: Vec2::ZERO,
+            dir: Vec2::X * 2.,
+            max_t: 4.,
+        };
+        let hollow = QueryFilter2d {
+            treat_convex_as_solid: false,
+            ..QueryFilter2d::ALL
+        };
+        for synced in [false, true] {
+            if synced {
+                w.sync_queries().unwrap();
+            }
+            let h = w.cast_ray(r, hollow).unwrap().unwrap();
+            assert_eq!(
+                (h.shape_id, h.t, h.point, h.normal, h.material),
+                (near, 0.5, Vec2::X, Vec2::X, 7)
+            );
+            assert!(h.back_face && !h.started_inside);
+            let front = QueryFilter2d {
+                back_face_mode: BackFaceMode::IgnoreBackFaces,
+                ..hollow
+            };
+            assert_eq!(w.cast_ray(r, front).unwrap().unwrap().shape_id, far);
+            let accepted = w
+                .cast_ray_with_collector(r, hollow, |h| h.material == 11)
+                .unwrap()
+                .unwrap();
+            assert_eq!(accepted.shape_id, far);
+            let mut count = 0;
+            w.cast_ray_f64_with_control(DVec2::ZERO, r.dir, 4., hollow, |_| {
+                count += 1;
+                CastControl2d::Stop
+            })
+            .unwrap();
+            assert_eq!(count, 1);
+            w.cast_ray_with_control(r, hollow, |_| {
+                count += 1;
+                CastControl2d::Continue
+            })
+            .unwrap();
+            assert_eq!(count, 3);
+            let mut clipped = false;
+            w.cast_ray_with_control(r, hollow, |hit| {
+                if clipped {
+                    assert!(hit.t <= 0.25);
+                }
+                clipped = true;
+                CastControl2d::Clip(0.25)
+            })
+            .unwrap();
+            assert!(clipped);
+        }
+        for (ray, error) in [
+            (
+                Ray2d {
+                    origin: Vec2::splat(f32::NAN),
+                    ..r
+                },
+                PhysicsError::NonFinite,
+            ),
+            (
+                Ray2d {
+                    dir: Vec2::splat(f32::INFINITY),
+                    ..r
+                },
+                PhysicsError::NonFinite,
+            ),
+            (
+                Ray2d {
+                    dir: Vec2::ZERO,
+                    ..r
+                },
+                PhysicsError::InvalidParameter,
+            ),
+            (
+                Ray2d {
+                    max_t: f32::INFINITY,
+                    ..r
+                },
+                PhysicsError::NonFinite,
+            ),
+            (Ray2d { max_t: -1., ..r }, PhysicsError::InvalidParameter),
+        ] {
+            assert_eq!(w.cast_ray(ray, CollisionFilter::ALL), Err(error));
+        }
+        assert_eq!(
+            w.cast_ray(
+                r,
+                QueryFilter2d {
+                    body_types: 8,
+                    ..hollow
+                }
+            ),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let mut ids = Vec::new();
+        let query = Shape2d::Circle(Circle2d::try_new(0.25).unwrap());
+        w.overlap_shape(&query, Transform2::IDENTITY, hollow, &mut ids)
+            .unwrap();
+        assert!(ids.is_empty());
+        w.overlap_shape(&query, Transform2::IDENTITY, CollisionFilter::ALL, &mut ids)
+            .unwrap();
+        assert_eq!(ids, [near]);
+        w.overlap_point(Vec2::ZERO, hollow, &mut ids).unwrap();
+        assert!(ids.is_empty());
+        w.overlap_point(Vec2::X, hollow, &mut ids).unwrap();
+        assert_eq!(ids, [near]);
+        let tf = Transform2::IDENTITY;
+        let front = QueryFilter2d {
+            back_face_mode: BackFaceMode::IgnoreBackFaces,
+            ..hollow
+        };
+        for angle in [0., 0.5] {
+            let cast = |d, filter| {
+                w.cast_shape_nonlinear(&query, tf, d, angle, filter)
+                    .unwrap()
+            };
+            assert!(cast(Vec2::X * 0.5, hollow).is_none());
+            assert!(cast(Vec2::X, front).is_none());
+            let hit = cast(Vec2::X, hollow).unwrap();
+            assert!(hit.back_face);
+            assert!((hit.fraction - 0.75).abs() < 1e-5);
+            assert_eq!(hit.contact_normal, -Vec2::X);
+            assert_eq!(hit.witness_target, Vec2::X);
+        }
+        let mut contacts = Vec::new();
+        w.collide_shape(&query, tf, 0.74, hollow, &mut contacts)
+            .unwrap();
+        assert!(contacts.is_empty());
+        w.collide_shape(&query, tf, 0.75, hollow, &mut contacts)
+            .unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert!(contacts[0].back_face);
+        assert_eq!(contacts[0].separation, 0.75);
+    }
+
+    #[test]
+    fn oriented_segments_share_back_face_policy_across_queries() {
+        let mut w = World2d::new();
+        let body = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let edge = Shape2d::Segment(Segment2d::try_new(-Vec2::X, Vec2::X).unwrap());
+        w.attach_shape(body, ShapeDesc2d::new(edge)).unwrap();
+        w.sync_queries().unwrap();
+        let query = Shape2d::Circle(Circle2d::try_new(0.25).unwrap());
+        let front_only = QueryFilter2d {
+            back_face_mode: BackFaceMode::IgnoreBackFaces,
+            ..QueryFilter2d::ALL
+        };
+        for side in [-1., 1.] {
+            let origin = Vec2::Y * side;
+            let ray = Ray2d {
+                origin,
+                dir: -origin,
+                max_t: 2.,
+            };
+            let front = side > 0.;
+            assert_eq!(
+                w.cast_ray(ray, CollisionFilter::ALL)
+                    .unwrap()
+                    .unwrap()
+                    .back_face,
+                !front
+            );
+            assert_eq!(w.cast_ray(ray, front_only).unwrap().is_some(), front);
+            assert_eq!(
+                w.project_point(origin, 1., front_only).unwrap().is_some(),
+                front
+            );
+            let pose = |p| Transform2 {
+                p,
+                q: Rot2::IDENTITY,
+            };
+            assert_eq!(
+                w.cast_shape(&query, pose(origin), -origin, front_only)
+                    .unwrap()
+                    .is_some(),
+                front
+            );
+            let mut contacts = Vec::new();
+            let mut overlaps = Vec::new();
+            w.collide_shape(&query, pose(origin * 0.2), 0., front_only, &mut contacts)
+                .unwrap();
+            w.overlap_shape(&query, pose(origin * 0.2), front_only, &mut overlaps)
+                .unwrap();
+            assert_eq!(!contacts.is_empty(), front);
+            assert_eq!(!overlaps.is_empty(), front);
+        }
     }
 }

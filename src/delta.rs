@@ -634,7 +634,7 @@ mod engine {
                 encode_delta_2d_into,
                 decode_delta_2d_into,
                 P::moves,
-                fell_asleep,
+                went_to_sleep,
                 body_transform
             );
 

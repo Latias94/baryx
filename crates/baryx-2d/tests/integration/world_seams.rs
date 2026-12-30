@@ -34,7 +34,7 @@ fn platform() -> ShapeDesc2d {
         .unwrap()
         .into(),
     ));
-    s.material = 12;
+    s.material_id = 12;
     s
 }
 fn policy() -> Option<OneWaySurface2d> {
@@ -50,14 +50,18 @@ macro_rules! query_suite {
     ($world:expr,$pose:expr,$snap:ty) => {{
         let mut w = $world;
         let at = $pose;
-        let ground = w.create_body(BodyDesc2d::static_at(V::ZERO)).unwrap();
+        let ground = w.create_body(BodyDesc2d::static_at(at(V::ZERO).p)).unwrap();
         let floor = w.attach_shape(ground, platform()).unwrap();
-        let k = w.create_body(BodyDesc2d::kinematic_at(V::Y * 2.)).unwrap();
+        let k = w
+            .create_body(BodyDesc2d::kinematic_at(at(V::Y * 2.).p))
+            .unwrap();
         let mut sensor = platform();
         sensor.is_sensor = true;
         let trigger = w.attach_shape(k, sensor).unwrap();
         w.set_body_velocity(k, V::Y, 2.).unwrap();
-        let body = w.create_body(BodyDesc2d::dynamic_at(V::X * 6.)).unwrap();
+        let body = w
+            .create_body(BodyDesc2d::dynamic_at(at(V::X * 6.).p))
+            .unwrap();
         w.attach_shape(body, ShapeDesc2d::new(ball())).unwrap();
         assert!(matches!(
             w.query_view(),
@@ -105,7 +109,7 @@ macro_rules! query_suite {
             )
         }
         assert!(
-            view.cast_shape(&a, start, d, CollisionFilter::NONE.into())
+            view.cast_shape(&a, start, d, CollisionFilter::NONE)
                 .unwrap()
                 .is_none()
         );
@@ -141,7 +145,10 @@ macro_rules! query_suite {
         view.overlap_shape(&a, at(V::Y * 0.6), all, &mut ids)
             .unwrap();
         assert_eq!(ids, [floor]);
-        let p = view.project_point(at(V::Y * 0.1).p, all).unwrap().unwrap();
+        let p = view
+            .project_point(at(V::Y * 0.1).p, f32::INFINITY, all)
+            .unwrap()
+            .unwrap();
         assert!(p.inside);
         assert_eq!(p.shape, floor);
         assert_eq!(p.normal, V::Y);
@@ -477,13 +484,15 @@ fn hybrid_platform_extension_and_constraint_replay() {
     use baryx_2d::foundation::math::DVec2;
     let origin = DVec2::new(1e8, 1e8);
     let mut w = World2dF64::try_with_origin(origin, -V::Y * 10., Default::default()).unwrap();
-    let k = w.create_body(BodyDesc2d::kinematic_at(V::ZERO)).unwrap();
+    let k = w
+        .create_body(BodyDesc2d::kinematic_at(w.origin().offset(V::ZERO)))
+        .unwrap();
     let s = w.attach_shape(k, platform()).unwrap();
     w.set_one_way_surface(s, policy()).unwrap();
     let b = w
         .create_body(BodyDesc2d {
             is_bullet: true,
-            ..BodyDesc2d::dynamic_at(V::Y * 0.75)
+            ..BodyDesc2d::dynamic_at(w.origin().offset(V::Y * 0.75))
         })
         .unwrap();
     w.attach_shape(b, ShapeDesc2d::new(ball())).unwrap();
@@ -548,6 +557,7 @@ fn query_ties_and_hook_disable_are_stable() {
             },
             f
         )
+        .unwrap()
         .unwrap()
         .shape_id,
         s
@@ -656,15 +666,16 @@ fn shared_ray_limit_keeps_equal_hits_and_predicate_order() {
     };
     for tick in [0, 1, 60] {
         advance(&mut w, tick);
-        let hit = w.cast_ray(ray, CollisionFilter::ALL).unwrap();
+        let hit = w.cast_ray(ray, CollisionFilter::ALL).unwrap().unwrap();
         assert_eq!(hit.shape_id, shapes[0]);
-        assert_eq!(hit.t.to_bits(), 1.5f32.to_bits());
+        assert_eq!(hit.t.to_bits(), 1.5f64.to_bits());
         let mut visited = Vec::new();
         let selected = w
             .cast_ray_with_predicate(ray, CollisionFilter::ALL, |id, _| {
                 visited.push(id);
                 id == shapes[2]
             })
+            .unwrap()
             .unwrap();
         assert_eq!(selected.shape_id, shapes[2]);
         assert_eq!(visited.len(), 3);

@@ -234,13 +234,11 @@ fn checked_poses_and_sleep() {
     };
     assert!(
         world
-            .attach_shape(
-                body,
-                ShapeDesc2d {
-                    local_transform: invalid,
-                    ..disk()
-                }
-            )
+            .attach_shape(body, {
+                let mut desc = disk();
+                desc.local_transform = invalid;
+                desc
+            })
             .is_err()
     );
     world.attach_shape(body, disk()).unwrap();
@@ -260,9 +258,9 @@ fn checked_poses_and_sleep() {
         dir: Vec2::ZERO,
         max_t: 5.,
     };
-    assert!(world.cast_ray(ray, QueryFilter2d::ALL).is_none());
+    assert!(world.cast_ray(ray, QueryFilter2d::ALL).is_err());
     world.sync_queries().unwrap();
-    assert!(world.cast_ray(ray, QueryFilter2d::ALL).is_none());
+    assert!(world.cast_ray(ray, QueryFilter2d::ALL).is_err());
     world.set_body_sleeping(body, true).unwrap();
     for (position, outcome) in [
         (Vec2::ZERO, ReconcileOutcome::Skipped),
@@ -643,6 +641,7 @@ fn hybrid() {
     assert_eq!(
         world
             .cast_ray_f64(origin, Vec2::X, f64::MAX, QueryFilter2d::ALL)
+            .unwrap()
             .unwrap()
             .shape_id,
         shape

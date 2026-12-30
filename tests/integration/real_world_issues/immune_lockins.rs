@@ -88,10 +88,15 @@ fn box2d_1005_zero_length_capsule_and_replace_shape_2d() {
             },
             QueryFilter2d::ALL,
         )
+        .unwrap()
         .expect("raycast missed zero-length capsule");
     assert!(ray_hit.t.is_finite() && ray_hit.normal.is_finite());
     let proj = world
-        .project_point(Vec2::new(tf.p.x + 1.0, tf.p.y), QueryFilter2d::ALL)
+        .project_point(
+            Vec2::new(tf.p.x + 1.0, tf.p.y),
+            f32::INFINITY,
+            QueryFilter2d::ALL,
+        )
         .unwrap()
         .expect("project_point missed zero-length capsule");
     assert!(proj.point.is_finite());

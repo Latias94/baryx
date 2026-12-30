@@ -286,6 +286,7 @@ pub(crate) enum MotionBounds {
 /// Pre-allocated solver scratch workspace reused across steps (zero steady-state heap allocations).
 #[derive(Clone, Debug)]
 pub(crate) struct ScratchSolver2d {
+    pub groups: crate::world::SolveGroups2d,
     invariants: Vec<prepare::BodyInfo>,
     pub motion_bounds: Vec<MotionBounds>,
     pub dynamic_awake_bodies: Vec<u32>,
@@ -322,6 +323,7 @@ impl Default for ScratchSolver2d {
         let mut joint_colors = Vec::with_capacity(OVERFLOW_COLOR_INDEX);
         joint_colors.resize_with(OVERFLOW_COLOR_INDEX, JointColor::default);
         Self {
+            groups: Default::default(),
             invariants: Vec::new(),
             motion_bounds: Vec::new(),
             dynamic_awake_bodies: Vec::new(),

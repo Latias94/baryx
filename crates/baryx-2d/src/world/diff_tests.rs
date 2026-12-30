@@ -6,34 +6,36 @@ fn typed_field_values_preserve_width_and_flags() {
     let a = 0x1234_0000_0000_0001;
     let b = u64::MAX;
     assert_eq!(
-        check_bits_global("target.world.x", a, b).unwrap().value(),
+        check_bits_global::<Vec2>("target.world.x", a, b)
+            .unwrap()
+            .value(),
         Some(F64 { a, b })
     );
     assert_eq!(
-        check_bits_body(BodyId::NULL, "sleep_drift.com", a, b)
+        check_bits_body::<Vec2>(BodyId::NULL, "sleep_drift.com", a, b)
             .unwrap()
             .value(),
         Some(U64 { a, b })
     );
     assert_eq!(
-        check_bits_shape(ShapeId::NULL, "filter.filters", 12, 35)
+        check_bits_shape::<Vec2>(ShapeId::NULL, "filter.filters", 12, 35)
             .unwrap()
             .value(),
         Some(Int { a: 12, b: 35 })
     );
     assert_eq!(
-        check_bits_joint(JointId::NULL, "enable_motor", 1, 0)
+        check_bits_joint::<Vec2>(JointId::NULL, "enable_motor", 1, 0)
             .unwrap()
             .value(),
         Some(Bool { a: true, b: false })
     );
     assert_eq!(
-        check_bits_contact([ShapeId::NULL; 2], "point.separation", 1, 2)
+        check_bits_contact::<Vec2>([ShapeId::NULL; 2], "point.separation", 1, 2)
             .unwrap()
             .value(),
         Some(F32 { a: 1, b: 2 })
     );
-    assert_eq!(WorldStateDiff2d::DigestUnavailable.value(), None);
+    assert_eq!(WorldStateDiff2d::<Vec2>::DigestUnavailable.value(), None);
 }
 
 #[test]
@@ -42,7 +44,7 @@ fn diff_values_cover_all_scalar_count_and_handle_variants() {
     use baryx_core::DiffValue as V;
     let (a, b) = (1, 2);
     for d in [
-        BodyCount { a, b },
+        WorldStateDiff2d::<Vec2>::BodyCount { a, b },
         ShapeCount { a, b },
         JointCount { a, b },
         ContactCount { a, b },
@@ -55,7 +57,7 @@ fn diff_values_cover_all_scalar_count_and_handle_variants() {
     let other = BodyId::from_raw(3, 5);
     let (a, b) = (body.raw(), other.raw());
     for d in [
-        StepIndex { a, b },
+        WorldStateDiff2d::<Vec2>::StepIndex { a, b },
         BodyHandle {
             slot: 3,
             a: body,
@@ -81,7 +83,9 @@ fn diff_values_cover_all_scalar_count_and_handle_variants() {
             a_bits,
             b_bits,
         },
-        BodyField {
+        BodyPosition {
+            a: Vec2::ZERO,
+            b: Vec2::X,
             id: body,
             field: "position.x",
             a_bits,

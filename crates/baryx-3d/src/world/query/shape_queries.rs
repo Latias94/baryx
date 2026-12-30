@@ -1025,14 +1025,14 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
 
         Ok(())
     }
-    /// Nearest boundary within a finite search radius (best-first BVH pruned, zero alloc).
+    /// Nearest boundary within a search radius (infinity is unbounded) (best-first BVH pruned, zero alloc).
     pub fn project_point<'a>(
         &self,
         p: P,
         radius: f32,
         f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldPointProjection3d<P>>> {
-        finite(valid_pos(p) && radius.is_finite())?;
+        finite(valid_pos(p) && !radius.is_nan())?;
         check(radius >= 0.)?;
         let f = f.into().validated()?;
         let p_dvec = p.to_dvec3();
@@ -1045,7 +1045,8 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             let plane = planes::relative(b, desc, p_dvec);
             let (shape, tf) = relative_shape(b, p, desc, plane.as_ref());
             let x = geom::project_point_bounded_3d(shape, tf, Vec3::ZERO, *limit, mode);
-            if x.distance <= *limit
+            if x.distance.is_finite()
+                && x.distance <= *limit
                 && best.as_ref().is_none_or(|old| {
                     (x.distance, sh.id, x.subshape) < (old.distance, old.shape, old.subshape)
                 })

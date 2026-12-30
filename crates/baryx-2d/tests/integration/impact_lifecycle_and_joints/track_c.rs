@@ -84,16 +84,15 @@ fn dirty_shape_queries_match_synced_after_slot_reuse_and_motion() {
             .cast_shape(&probe, at(p + Vec2::Y), -Vec2::Y, f)
             .unwrap()
             .unwrap();
-        let projection = w.project_point(p + Vec2::Y, f).unwrap().unwrap();
+        let projection = w
+            .project_point(p + Vec2::Y, f32::INFINITY, f)
+            .unwrap()
+            .unwrap();
         assert_eq!(overlap, [id]);
         assert_eq!(contacts[0].shape, id);
         assert_eq!(cast.shape, id);
         assert_eq!(projection.shape, id);
-        assert!(
-            w.project_point_within(Vec2::ZERO, 0.5, f)
-                .unwrap()
-                .is_none()
-        );
+        assert!(w.project_point(Vec2::ZERO, 0.5, f).unwrap().is_none());
         (overlap, contacts, cast, projection)
     };
     let dirty = read(&w);

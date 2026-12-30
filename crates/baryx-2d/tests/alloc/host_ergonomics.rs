@@ -42,7 +42,7 @@ fn filtered_queries() {
         ids.push(id);
     }
     w.sync_queries().unwrap();
-    let cast = |f: QueryFilter2d| w.cast_ray(ray(), f);
+    let cast = |f: QueryFilter2d| w.cast_ray(ray(), f).unwrap();
     let all = QueryFilter2d::ALL;
     assert!(cast(all).unwrap().started_inside);
     let trigger = cast(QueryFilter2d {
@@ -243,7 +243,7 @@ fn steady_state() {
     let mut run = || {
         w.capture_snapshot(&mut snapshot);
         w.step(DT).unwrap();
-        assert!(w.cast_ray(ray(), QueryFilter2d::ALL).is_some());
+        assert!(w.cast_ray(ray(), QueryFilter2d::ALL).unwrap().is_some());
         w.restore_snapshot(&snapshot).unwrap();
     };
     for _ in 0..8 {
@@ -288,7 +288,7 @@ fn dimension_specific() {
     let mut snap = World2dSnapshot::default();
     w.capture_snapshot(&mut snap);
     let hash = digest(&w);
-    assert!(w.cast_ray(ray(), QueryFilter2d::ALL).is_none());
+    assert!(w.cast_ray(ray(), QueryFilter2d::ALL).unwrap().is_none());
     w.step(DT).unwrap();
     assert_eq!(w.body_transform(id).unwrap().p, Vec2::ZERO);
     w.set_body_enabled(id, true).unwrap();
@@ -300,7 +300,7 @@ fn dimension_specific() {
     assert_eq!(digest(&w), hash);
     assert_eq!(w.is_body_enabled(id), Some(false));
     assert_eq!(w.body_type(id), Some(BodyType::Dynamic));
-    assert!(w.cast_ray(ray(), QueryFilter2d::ALL).is_none());
+    assert!(w.cast_ray(ray(), QueryFilter2d::ALL).unwrap().is_none());
 }
 
 #[test]
@@ -757,7 +757,9 @@ fn debug_draw_stats_profile_and_diff_2d() {
     w_pos.set_body_transform(dyn_far, tf).unwrap();
     assert_eq!(
         diff_world_state_2d(&w, &w_pos),
-        Some(WorldStateDiff2d::BodyField {
+        Some(WorldStateDiff2d::BodyPosition {
+            a: w.body_transform(dyn_far).unwrap().p,
+            b: tf.p,
             id: dyn_far,
             field: "position.x",
             a_bits: u64::from(orig_bits),
@@ -864,9 +866,11 @@ fn debug_draw_stats_profile_and_diff_2d() {
         wf2.set_body_transform_f64(b_near, tf64).unwrap();
         assert_eq!(
             diff_world_state_2d_f64(&wf, &wf2),
-            Some(WorldStateDiff2d::BodyField {
+            Some(WorldStateDiff2d::BodyPosition {
+                a: wf.body_transform(b_near).unwrap().p,
+                b: tf64.p,
                 id: b_near,
-                field: "world_position.x",
+                field: "position.x",
                 a_bits: x64_bits,
                 b_bits: x64_bits + 1,
             })
@@ -993,7 +997,7 @@ fn ray_skips_sixteen_borrowed_bodies_without_allocating() {
         ..ray()
     };
     let filter = QueryFilter2d::ALL.exclude_bodies(&ids[..16]);
-    let cast = |f: QueryFilter2d<'_>| w.cast_ray(ray, f);
+    let cast = |f: QueryFilter2d<'_>| w.cast_ray(ray, f).unwrap();
     assert_eq!(cast(filter).unwrap().body_id, ids[16]);
     let before = crate::ALLOC.counts();
     for n in [0, 5, 15, 16] {

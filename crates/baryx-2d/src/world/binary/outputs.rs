@@ -64,11 +64,11 @@ pub(super) fn encode(
     for m in &world.moved_bodies {
         w.u64(m.body_id.raw())?;
         w.u64(m.user_data)?;
-        write_transform(&mut w, m.prev_transform)?;
-        write_transform(&mut w, m.transform)?;
+        write_transform(&mut w, m.prev_pose)?;
+        write_transform(&mut w, m.pose)?;
         write_vec2(&mut w, m.linear_velocity)?;
         w.finite_f32(m.angular_velocity)?;
-        w.u8(m.fell_asleep as u8)?;
+        w.u8(m.went_to_sleep as u8)?;
         w.u8((m.teleported as u8) | ((m.woke_up as u8) << 1))?;
     }
     #[cfg(feature = "f64-world")]
@@ -79,8 +79,8 @@ pub(super) fn encode(
         }
         write_len(&mut w, h.moves.len())?;
         for m in &h.moves {
-            write_dvec2(&mut w, m.prev_transform.p)?;
-            write_dvec2(&mut w, m.transform.p)?;
+            write_dvec2(&mut w, m.prev_pose.p)?;
+            write_dvec2(&mut w, m.pose.p)?;
         }
         // Sparse low parts in body, target, active and sleeping contact order.
         let bodies = (0..h.bodies.len()).map(|i| {
@@ -179,7 +179,7 @@ pub(super) fn decode(
         let transform = read_transform(&mut r)?;
         let linear_velocity = read_vec2(&mut r)?;
         let angular_velocity = r.finite_f32()?;
-        let fell_asleep = read_bool(&mut r)?;
+        let went_to_sleep = read_bool(&mut r)?;
         let flags = r.u8()?;
         if flags & !0x03 != 0 {
             return Err(PhysicsError::BinaryMalformed);
@@ -187,11 +187,11 @@ pub(super) fn decode(
         world.moved_bodies.push(BodyMoveRecord2d {
             body_id,
             user_data,
-            prev_transform,
-            transform,
+            prev_pose: prev_transform,
+            pose: transform,
             linear_velocity,
             angular_velocity,
-            fell_asleep,
+            went_to_sleep,
             teleported: (flags & 0x01) != 0,
             woke_up: (flags & 0x02) != 0,
         });
@@ -216,17 +216,17 @@ pub(super) fn decode(
             hybrid.moves.push(BodyMoveRecord2d {
                 body_id: m.body_id,
                 user_data: m.user_data,
-                prev_transform: WorldTransform2F64 {
+                prev_pose: WorldTransform2F64 {
                     p: read_dvec2(&mut r)?,
-                    q: m.prev_transform.q,
+                    q: m.prev_pose.q,
                 },
-                transform: WorldTransform2F64 {
+                pose: WorldTransform2F64 {
                     p: read_dvec2(&mut r)?,
-                    q: m.transform.q,
+                    q: m.pose.q,
                 },
                 linear_velocity: m.linear_velocity,
                 angular_velocity: m.angular_velocity,
-                fell_asleep: m.fell_asleep,
+                went_to_sleep: m.went_to_sleep,
                 teleported: m.teleported,
                 woke_up: m.woke_up,
             });
@@ -263,9 +263,7 @@ pub(super) fn decode(
             } else if i >= first_move {
                 let j = i - first_move;
                 let m = hybrid.moves.get(j).ok_or(PhysicsError::BinaryMalformed)?;
-                if m.transform.p + errors[0] != m.transform.p
-                    || m.prev_transform.p + errors[1] != m.prev_transform.p
-                {
+                if m.pose.p + errors[0] != m.pose.p || m.prev_pose.p + errors[1] != m.prev_pose.p {
                     return Err(PhysicsError::BinaryMalformed);
                 }
                 world.move_errors[j] = errors;

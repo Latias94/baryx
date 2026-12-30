@@ -645,7 +645,9 @@ fn exercise_generic_2d_host<Pos: WorldPos2>(
     query_point_of: impl Fn(Pos::Transform) -> Pos,
 ) {
     let body = world
-        .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 1.0)))
+        .create_body(d2::BodyDesc2d::dynamic_at(Pos::from_dvec2(
+            world.local_origin().offset(d2::Vec2::Y),
+        )))
         .unwrap();
     let shape = world
         .attach_shape(

@@ -269,7 +269,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         scheduler: &dyn TaskScheduler,
     ) -> Result<(bool, crate::solver::PreparedStep2d), PhysicsError> {
         let cacheable = self.stage_islands(tick, dt, scheduler)?;
-        let prep = self.prepare_solver(tick, dt, scheduler, None)?;
+        let prep = self.prepare_solver(tick, dt, self.config, scheduler, None)?;
         Ok((cacheable, prep))
     }
     fn stage_islands(
@@ -307,13 +307,53 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.profile.islands = self.islands.islands().len();
         self.profile.mark(2);
 
-        // Stage 4: Build awake solver states + 32-color `ConstraintGraph`.
-        self.build_constraint_graph_and_states(reuse, scheduler)?;
-        let total_substeps = self
-            .config
-            .substeps
-            .saturating_add(self.config.extra_substeps)
-            .max(1);
+        // Capture before any group writes joint impulses, including on trial retries.
+        if self.undo.recording {
+            for &ji in &self.active_joints {
+                self.undo.joints.push((ji, self.joints[ji]));
+            }
+        }
+
+        self.plan_solve_groups();
+        let grouped = !self.solver_scratch.groups.budgets.is_empty();
+        let base = (
+            self.config.extra_substeps,
+            self.config.extra_solver_iterations,
+        );
+        for i in 0..self.solver_scratch.groups.budgets.len() {
+            let budget = self.solver_scratch.groups.budgets[i];
+            let cfg = SolverConfig {
+                extra_substeps: budget.0,
+                extra_solver_iterations: budget.1,
+                ..self.config
+            };
+            self.build_constraint_graph_and_states(false, scheduler, Some(budget))?;
+            self.prepare_custom(tick, dt, &cfg)?;
+            let digest = self.solve_group(tick, dt, &cfg, scheduler, None)?;
+            self.collect_breakage();
+            self.save_group(digest);
+        }
+        self.build_constraint_graph_and_states(
+            reuse && !grouped,
+            scheduler,
+            grouped.then_some(base),
+        )?;
+        let config = self.config;
+        self.prepare_custom(tick, dt, &config)?;
+        self.profile.awake_bodies = self.solver_scratch.dynamic_awake_bodies.len();
+        self.profile.active_joints = self.active_joints.len();
+        self.profile.mark(3);
+        self.record_stage_digest(tick, DeterminismStage::IslandsAndColoring);
+
+        Ok(cacheable && !grouped)
+    }
+    fn prepare_custom(
+        &mut self,
+        tick: u64,
+        dt: f32,
+        config: &SolverConfig,
+    ) -> Result<(), PhysicsError> {
+        let total_substeps = config.substeps + config.extra_substeps;
         let substep_h = dt / (total_substeps as f32);
         self.custom.prepare(
             &self.body_ids,
@@ -325,24 +365,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             tick,
             substep_h,
             total_substeps,
-            self.config.enable_warm_starting,
-        )?;
-        self.profile.awake_bodies = self.solver_scratch.dynamic_awake_bodies.len();
-        self.profile.active_joints = self.active_joints.len();
-        self.profile.mark(3);
-        self.record_stage_digest(tick, DeterminismStage::IslandsAndColoring);
-
-        if self.undo.recording {
-            for &ji in &self.active_joints {
-                self.undo.joints.push((ji, self.joints[ji]));
-            }
-        }
-        Ok(cacheable)
+            config.enable_warm_starting,
+        )
     }
     fn prepare_solver(
         &mut self,
         tick: u64,
         dt: f32,
+        config: SolverConfig,
         scheduler: &dyn TaskScheduler,
         session: Option<&mut baryx_core::disjoint::SolverGang<'_>>,
     ) -> Result<crate::solver::PreparedStep2d, PhysicsError> {
@@ -351,7 +381,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             dt,
             self.prev_substep_h,
             self.gravity,
-            &self.config,
+            &config,
             &mut self.bodies,
             &self.shapes,
             &self.contacts,
@@ -383,6 +413,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .saturating_add(self.config.extra_substeps)
             .max(1);
         self.profile.substeps = total_substeps;
+        let post_warm_digest = self.merge_solve_groups(post_warm_digest, scheduler)?;
         self.profile.mark(4);
         if self.config.enable_determinism_log {
             self.last_log
@@ -429,41 +460,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let shared = self.active_joints.is_empty()
             && self.contacts.len() >= self.config.min_parallel_color_constraints.max(256)
             && scheduler.worker_count() > 1;
+        let config = self.config;
         let mut digest = None;
-        let mut solve = |mut session: Option<&mut baryx_core::disjoint::SolverGang<'_>>| {
-            let mut prep = self.prepare_solver(tick, dt, scheduler, session.as_deref_mut())?;
-            // Stage 5: TGS Soft wide-SIMD substep solver.
-            let substeps = prep.substeps;
-            crate::solver::solve_2d_substep_range_in(
-                &mut prep,
-                0..substeps,
-                &self.config,
-                &mut self.bodies,
-                &self.graph,
-                &mut self.solver_scratch,
-                &self.pairs_by_color,
-                &mut self.custom,
-                scheduler,
-                session.as_deref_mut(),
-            )?;
-            let post_warm_digest = crate::solver::finish_2d_step_in(
-                &prep,
-                &self.config,
-                &mut self.bodies,
-                &mut self.contacts,
-                if self.active_joints.is_empty() {
-                    &mut []
-                } else {
-                    &mut self.joints
-                },
-                &self.graph,
-                &mut self.solver_scratch,
-                &self.pairs_by_color,
-                &mut self.custom,
-                scheduler,
-                session,
-            )?;
-            digest = Some(post_warm_digest);
+        let mut solve = |session: Option<&mut baryx_core::disjoint::SolverGang<'_>>| {
+            digest = Some(self.solve_group(tick, dt, &config, scheduler, session)?);
             Ok(())
         };
         if shared {
@@ -486,13 +486,57 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         )
     }
 
+    fn solve_group(
+        &mut self,
+        tick: u64,
+        dt: f32,
+        config: &SolverConfig,
+        scheduler: &dyn TaskScheduler,
+        mut session: Option<&mut baryx_core::disjoint::SolverGang<'_>>,
+    ) -> Result<[u8; 32], PhysicsError> {
+        let mut prep = self.prepare_solver(tick, dt, *config, scheduler, session.as_deref_mut())?;
+        // Stage 5: TGS Soft wide-SIMD substep solver.
+        let substeps = prep.substeps;
+        crate::solver::solve_2d_substep_range_in(
+            &mut prep,
+            0..substeps,
+            config,
+            &mut self.bodies,
+            &self.graph,
+            &mut self.solver_scratch,
+            &self.pairs_by_color,
+            &mut self.custom,
+            scheduler,
+            session.as_deref_mut(),
+        )?;
+        crate::solver::finish_2d_step_in(
+            &prep,
+            config,
+            &mut self.bodies,
+            &mut self.contacts,
+            if self.active_joints.is_empty() {
+                &mut []
+            } else {
+                &mut self.joints
+            },
+            &self.graph,
+            &mut self.solver_scratch,
+            &self.pairs_by_color,
+            &mut self.custom,
+            scheduler,
+            session,
+        )
+    }
     pub(super) fn build_constraint_graph_and_states(
         &mut self,
         reuse: bool,
         scheduler: &dyn TaskScheduler,
+        budget: Option<(u32, u32)>,
     ) -> Result<(), PhysicsError> {
         let scratch = &mut self.solver_scratch;
-        scratch.reset_reaction_iterations(self.config.extra_solver_iterations as usize);
+        scratch.reset_reaction_iterations(
+            budget.map_or(self.config.extra_solver_iterations, |b| b.1) as usize,
+        );
         scratch.reuse_joint_graph = reuse;
         scratch.need_sweep = self.one_way_count != 0;
         scratch
@@ -548,6 +592,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         scratch.target_angles.clear();
 
         for &idx in &self.active {
+            if let Some(key) = budget
+                && scratch.groups.by_dense[self.dense[idx] as usize] != key
+            {
+                scratch.body_to_encoded[idx] = STATIC_DUMMY_ENCODED;
+                continue;
+            }
             let Some(slot) = self.body_slots.get(idx).copied() else {
                 continue;
             };

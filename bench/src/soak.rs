@@ -1184,14 +1184,16 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
                     .unwrap();
             }
             for &(o, dir, max_t) in &rays_2d {
-                let _ = w2.cast_ray(
-                    Ray2d {
-                        origin: o - origin_offset_2d,
-                        dir,
-                        max_t,
-                    },
-                    QueryFilter2d::ALL,
-                );
+                let _ = w2
+                    .cast_ray(
+                        Ray2d {
+                            origin: o - origin_offset_2d,
+                            dir,
+                            max_t,
+                        },
+                        QueryFilter2d::ALL,
+                    )
+                    .unwrap();
             }
             sleepers_locked = true;
         } else if sleepers_locked {
@@ -1289,6 +1291,7 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
                         },
                         QueryFilter2d::ALL,
                     )
+                    .unwrap()
                     .is_some()
                 {
                     hits_2d += 1;

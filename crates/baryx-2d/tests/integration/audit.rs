@@ -39,14 +39,12 @@ fn bullet_scene(y: f32) -> (World2d, BodyId, BodyId) {
             ..BodyDesc2d::static_at(Vec2::ZERO)
         })
         .unwrap();
-    w.attach_shape(
-        wall,
-        ShapeDesc2d {
-            filter: CollisionFilter::new(1, 1),
-            user_data: 7,
-            ..circle(0.1)
-        },
-    )
+    w.attach_shape(wall, {
+        let mut desc = circle(0.1);
+        desc.filter = CollisionFilter::new(1, 1);
+        desc.user_data = 7;
+        desc
+    })
     .unwrap();
     let b = w
         .create_body(BodyDesc2d {
@@ -80,13 +78,11 @@ impl PureParallelContactFilter for Deny {
 #[test]
 fn bullet_respects_callback() {
     let (mut w, b, _) = bullet_scene(0.0);
-    w.attach_shape(
-        b,
-        ShapeDesc2d {
-            user_data: 9,
-            ..circle(0.1)
-        },
-    )
+    w.attach_shape(b, {
+        let mut desc = circle(0.1);
+        desc.user_data = 9;
+        desc
+    })
     .unwrap();
     w.step_with_filter(DT, &InlineScheduler, &Deny).unwrap();
     assert!(w.body_transform(b).unwrap().p.x > 0.99);
@@ -115,13 +111,11 @@ fn bullet_respects_noncolliding_joint() {
 fn bullet_checks_bilateral_masks_per_shape() {
     let (mut w, b, _) = bullet_scene(0.0);
     for filter in [CollisionFilter::new(1, 2), CollisionFilter::new(2, 1)] {
-        w.attach_shape(
-            b,
-            ShapeDesc2d {
-                filter,
-                ..circle(0.1)
-            },
-        )
+        w.attach_shape(b, {
+            let mut desc = circle(0.1);
+            desc.filter = filter;
+            desc
+        })
         .unwrap();
     }
     w.step_with_scheduler(DT, &InlineScheduler).unwrap();
@@ -281,13 +275,11 @@ fn extreme_density_fails_atomically() {
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
     let old = w.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(
-        w.attach_shape(
-            b,
-            ShapeDesc2d {
-                density: f32::MAX,
-                ..circle(1.0)
-            }
-        ),
+        w.attach_shape(b, {
+            let mut desc = circle(1.0);
+            desc.density = f32::MAX;
+            desc
+        }),
         Err(PhysicsError::NonFinite)
     );
     assert_eq!(old, w.state_digest(DigestMode::ExactInternal).unwrap());
@@ -302,13 +294,11 @@ fn high_friction_remains_encodable() {
         BodyDesc2d::dynamic_at(Vec2::X),
     ] {
         let b = w.create_body(desc).unwrap();
-        w.attach_shape(
-            b,
-            ShapeDesc2d {
-                friction: 1e20,
-                ..circle(0.5)
-            },
-        )
+        w.attach_shape(b, {
+            let mut desc = circle(0.5);
+            desc.friction = 1e20;
+            desc
+        })
         .unwrap();
     }
     w.step_with_scheduler(DT, &InlineScheduler).unwrap();
@@ -320,13 +310,11 @@ fn high_friction_remains_encodable() {
 fn tiny_mass_has_physical_inverse() {
     let mut w = world();
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
-    w.attach_shape(
-        b,
-        ShapeDesc2d {
-            density: 1e-9,
-            ..circle(1.0)
-        },
-    )
+    w.attach_shape(b, {
+        let mut desc = circle(1.0);
+        desc.density = 1e-9;
+        desc
+    })
     .unwrap();
     w.apply_impulse(b, Vec2::X * (core::f32::consts::PI * 1e-9))
         .unwrap();
@@ -545,6 +533,7 @@ fn hybrid_raycast_returns_world_point_after_rebase() {
         w.set_origin(origin.offset(Vec2::X * shift)).unwrap();
         let hit: WorldRayHit2dF64 = w
             .cast_ray_f64(origin, Vec2::X, 5.0, CollisionFilter::ALL)
+            .unwrap()
             .unwrap();
         assert_eq!(hit.point, origin.offset(Vec2::X * 2.5));
         assert_eq!(hit.body_id, b);
@@ -598,13 +587,11 @@ fn rejected_zero_mass_and_overflowing_compound_leave_body_intact() {
     let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     for density in [0.0, f32::from_bits(1)] {
         assert!(
-            w.attach_shape(
-                b,
-                ShapeDesc2d {
-                    density,
-                    ..circle(0.1)
-                }
-            )
+            w.attach_shape(b, {
+                let mut desc = circle(0.1);
+                desc.density = density;
+                desc
+            })
             .is_err()
         );
         assert_eq!(before, w.state_digest(DigestMode::ExactInternal).unwrap());
@@ -652,13 +639,11 @@ fn rotating_offset_bullet_cannot_sweep_through_static_circle() {
 fn filtered_static_overlap_leaves_sleepers_alone() {
     let (mut w, b) = sleeper(1.0);
     let wall = w.create_body(BodyDesc2d::static_at(Vec2::X * 0.8)).unwrap();
-    w.attach_shape(
-        wall,
-        ShapeDesc2d {
-            filter: CollisionFilter::NONE,
-            ..circle(0.5)
-        },
-    )
+    w.attach_shape(wall, {
+        let mut desc = circle(0.5);
+        desc.filter = CollisionFilter::NONE;
+        desc
+    })
     .unwrap();
     w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));

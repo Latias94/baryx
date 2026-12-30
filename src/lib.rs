@@ -263,7 +263,9 @@ mod public_reexport_tests {
                 let _: fn(
                     &crate::d2::World2dF64,
                     &crate::d2::World2dF64,
-                ) -> Option<crate::d2::WorldStateDiff2d> = crate::d2::diff_world_state_2d_f64;
+                )
+                    -> Option<crate::d2::WorldStateDiff2d<crate::math::DVec2>> =
+                    crate::d2::diff_world_state_2d_f64;
                 let _ = ::core::any::type_name::<crate::recording::WorldRecorder2dF64>();
                 let _ = ::core::any::type_name::<crate::recording::WorldReplayer2dF64<'_>>();
                 let _ = crate::recording::diff_recordings_2d_f64 as fn(&[u8], &[u8]) -> _;

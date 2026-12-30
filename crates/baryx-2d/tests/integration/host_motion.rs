@@ -238,7 +238,7 @@ fn batch_failures_preserve_output_publication_and_generations() {
 #[cfg(feature = "std")]
 #[test]
 fn mixed_lock_contacts_are_bit_exact_across_workers_and_widths() {
-    let run = |simd_mode, pool: &dyn TaskScheduler| {
+    let run = |mixed: bool, simd_mode, pool: &dyn TaskScheduler| {
         let mut w = World2d::try_with_config(
             Vec2::new(1., -4.),
             SolverConfig {
@@ -252,7 +252,11 @@ fn mixed_lock_contacts_are_bit_exact_across_workers_and_widths() {
             let p = Vec2::Y * (row as f32 * 3.);
             for i in 0..2 {
                 let id = w
-                    .create_body(BodyDesc2d::dynamic_at(p + Vec2::new(0.8, 0.5) * i as f32))
+                    .create_body(BodyDesc2d {
+                        extra_substeps: if mixed && i == 0 { row % 3 } else { 0 },
+                        extra_solver_iterations: if mixed && i == 1 { row % 2 } else { 0 },
+                        ..BodyDesc2d::dynamic_at(p + Vec2::new(0.8, 0.5) * i as f32)
+                    })
                     .unwrap();
                 w.attach_shape(id, disk()).unwrap();
                 w.set_body_locked_axes(id, Locks((row + i) % 4)).unwrap();
@@ -266,11 +270,13 @@ fn mixed_lock_contacts_are_bit_exact_across_workers_and_widths() {
         }
         w.state_digest(DigestMode::ExactInternal).unwrap()
     };
-    let expected = run(SimdMode::Scalar4, &InlineScheduler);
-    for workers in 1..=16 {
-        let pool = ResidentThreadPool::new(workers);
-        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
-            assert_eq!(run(mode, &pool), expected, "{mode:?}, {workers}");
+    for mixed in [false, true] {
+        let expected = run(mixed, SimdMode::Scalar4, &InlineScheduler);
+        for workers in 1..=16 {
+            let pool = ResidentThreadPool::new(workers);
+            for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+                assert_eq!(run(mixed, mode, &pool), expected, "{mode:?}, {workers}");
+            }
         }
     }
 }
@@ -307,8 +313,8 @@ fn hybrid_batch_options_and_moves_preserve_absolute_coordinates() {
     let mut moves = Vec::new();
     w.copy_moved_bodies_into(&mut moves);
     assert_eq!(moves, w.moved_bodies_f64());
-    assert_eq!(moves[0].transform.p.y, pos.y);
-    assert!(moves[0].transform.p.x > pos.x);
+    assert_eq!(moves[0].pose.p.y, pos.y);
+    assert!(moves[0].pose.p.x > pos.x);
     assert_eq!(w.body_velocity(id), Some((Vec2::X * 2., 1.)));
     let mut snapshot = World2dF64Snapshot::default();
     w.capture_snapshot(&mut snapshot);
@@ -361,5 +367,154 @@ fn locked_kinematic_targets_and_rotation_alias_preserve_v1_layout() {
     assert_eq!(
         b.set_body_velocity_limits(id, 1., 2.),
         Err(PhysicsError::InvalidParameter)
+    );
+}
+
+#[test]
+fn island_requests_match_uniform_reference_and_do_not_change_free_neighbors() {
+    fn scene(steps: u8, iters: u8, uniform: bool) -> (World2d, [BodyId; 3]) {
+        let mut w = World2d::try_with_config(
+            -Vec2::Y * 10.,
+            SolverConfig {
+                extra_substeps: if uniform { steps.into() } else { 0 },
+                extra_solver_iterations: if uniform { iters.into() } else { 0 },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut add = |p, s, i| {
+            let id = w
+                .create_body(BodyDesc2d {
+                    extra_substeps: if uniform { 0 } else { s },
+                    extra_solver_iterations: if uniform { 0 } else { i },
+                    linear_damping: 0.7,
+                    angular_velocity: 2.,
+                    linear_velocity: Vec2::X,
+                    max_linear_velocity: 0.9,
+                    max_angular_velocity: 1.,
+                    ..BodyDesc2d::dynamic_at(p)
+                })
+                .unwrap();
+            w.attach_shape(id, disk()).unwrap();
+            id
+        };
+        let a = add(Vec2::ZERO, steps, 0);
+        let b = add(Vec2::Y * 0.98, 0, iters);
+        let free = add(Vec2::X * 10., 0, 0);
+        w.create_joint(JointDesc2d::revolute(a, b, Vec2::Y * 0.5, -Vec2::Y * 0.5))
+            .unwrap();
+        (w, [a, b, free])
+    }
+    let (mut mixed, [a, b, free]) = scene(3, 2, false);
+    let (mut refined, _) = scene(3, 2, true);
+    let (mut baseline, _) = scene(0, 0, false);
+    assert_eq!(mixed.body_velocity_limits(a), Some((0.9, 1.)));
+    let mut replay = World2d::new();
+    let initial = bytes(&mixed);
+    replay.decode_binary_state(&initial).unwrap();
+    assert_eq!(initial, bytes(&replay));
+    for _ in 0..6 {
+        mixed.step(DT).unwrap();
+        refined.step(DT).unwrap();
+        baseline.step(DT).unwrap();
+        replay.begin_step(DT).unwrap().finish_step().unwrap();
+        assert_eq!(mixed.step_profile().substeps, 7);
+        assert_eq!(diff_world_state_2d(&mixed, &replay), None);
+        for id in [a, b, free] {
+            let expected = if id == free { &baseline } else { &refined };
+            assert_eq!(mixed.body_transform(id), expected.body_transform(id));
+            assert_eq!(mixed.body_velocity(id), expected.body_velocity(id));
+        }
+    }
+    assert_ne!(mixed.body_transform(free), refined.body_transform(free));
+    let before = bytes(&mixed);
+    for (desc, err) in [
+        (
+            BodyDesc2d {
+                extra_substeps: 65,
+                ..Default::default()
+            },
+            PhysicsError::InvalidParameter,
+        ),
+        (
+            BodyDesc2d {
+                extra_solver_iterations: 65,
+                ..Default::default()
+            },
+            PhysicsError::InvalidParameter,
+        ),
+        (
+            BodyDesc2d {
+                max_linear_velocity: -1.,
+                ..Default::default()
+            },
+            PhysicsError::InvalidParameter,
+        ),
+        (
+            BodyDesc2d {
+                max_angular_velocity: f32::NAN,
+                ..Default::default()
+            },
+            PhysicsError::NonFinite,
+        ),
+    ] {
+        assert_eq!(mixed.create_body(desc), Err(err));
+    }
+    assert_eq!(bytes(&mixed), before);
+}
+
+#[test]
+fn descriptor_limits_survive_round_trip_for_each_body_type() {
+    for mut desc in [
+        BodyDesc2d::static_at(Vec2::ZERO),
+        BodyDesc2d::kinematic_at(Vec2::ZERO),
+        BodyDesc2d::dynamic_at(Vec2::ZERO),
+    ] {
+        desc.max_linear_velocity = 3.;
+        desc.max_angular_velocity = 4.;
+        let mut w = World2d::new();
+        let id = w.create_body(desc).unwrap();
+        assert_eq!(w.body_velocity_limits(id), Some((3., 4.)));
+        let mut restored = World2d::new();
+        restored.decode_binary_state(&bytes(&w)).unwrap();
+        assert_eq!(restored.body_velocity_limits(id), Some((3., 4.)));
+    }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn relative_contacts_keep_sub_meter_witnesses_in_both_worlds() {
+    fn check<P: WorldPos2>(mut w: World2dCore<P>, origin: DVec2) {
+        let a = w
+            .create_body(BodyDesc2d::static_at(P::from_dvec2(origin)))
+            .unwrap();
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(P::from_dvec2(
+                origin.offset(Vec2::Y * 0.875),
+            )))
+            .unwrap();
+        let mut sensor = disk();
+        sensor.is_sensor = true;
+        w.attach_shape(a, sensor).unwrap();
+        w.attach_shape(b, disk()).unwrap();
+        w.step(DT).unwrap();
+        let mut points = 0;
+        w.visit_relative_contacts(origin.offset(Vec2::X * 0.125), |_, _, m| {
+            for p in m.points() {
+                assert_eq!(p.point, Vec2::new(-0.125, 0.4375));
+                assert_eq!(p.separation, -0.125);
+                points += 1;
+            }
+        });
+        assert_eq!(points, 1);
+    }
+    check(
+        World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap(),
+        DVec2::new(1e7, 0.),
+    );
+    let origin = DVec2::new(1e12, -1e12);
+    check(
+        World2dF64::try_with_origin(origin, Vec2::ZERO, Default::default()).unwrap(),
+        origin,
     );
 }

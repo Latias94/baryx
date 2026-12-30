@@ -21,9 +21,9 @@ only_2d = [
     "detach_chain",
     "set_chain_all_materials",
     "set_chain_segment_material",
-    # 2D predicates & distance-bounded point projection
+    # 2D pre-narrowphase shape and body predicates
     "cast_ray_with_predicate",
-    "project_point_within",
+    "cast_ray_f64_with_predicate",
     # 2D spring joint APIs
     "joint_spring",
     "set_joint_spring",
@@ -153,12 +153,7 @@ only_3d = [
     "split_compound_with_spares",
     # 3D extended scene queries, collectors & scratch sweeps
     "cast_ray_all_targets",
-    "cast_ray_f64",
     "cast_ray_f64_all_targets",
-    "cast_ray_f64_with_collector",
-    "cast_ray_f64_with_control",
-    "cast_ray_with_collector",
-    "cast_ray_with_control",
     "cast_shape_all_targets",
     # Mixed rigid and articulation owners are specific to the 3D engine.
     "query_aabb_all_targets",
@@ -167,8 +162,6 @@ only_3d = [
     "cast_shape_nonlinear_with_scratch",
     "cast_shape_with_scratch",
     "set_shape_twist_resistance", # Spin about a contact normal is specific to 3D.
-    # 3D relative contact iteration
-    "visit_relative_contacts",
 ]
 
 [character_virtual]

@@ -43,6 +43,15 @@ macro_rules! write_field {
     };
 }
 
+// The legacy hybrid local opcode stores an offset from the current solver origin.
+macro_rules! create_recorded_body {
+    (CreateBodyLocal, $world:ident, $desc:ident) => {
+        $world.create_body_f64($world.origin().offset($desc.position), *$desc)
+    };
+    ($local:ident, $world:ident, $desc:ident) => {
+        $world.create_body(*$desc)
+    };
+}
 macro_rules! define_recording_ops {
     (
         $dim:ident, $(#[$derive:meta])* $command:ident $(<$p:ident: $bound:ident = $default:ty>)?,
@@ -158,7 +167,7 @@ macro_rules! define_recording_ops {
                 for cmd in commands {
                     match cmd {
                         Self::$local { desc, shapes } => {
-                            let id = world.create_body(*desc)?;
+                            let id = create_recorded_body!($local, world, desc)?;
                             for shape in shapes { world.attach_shape(id, shape.clone())?; }
                         }
                         $(Self::$absolute { position, desc, shapes } => {

@@ -380,86 +380,31 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 }
 
-impl World2d {
+impl<P: WorldPos2> World2dCore<P> {
     /// Measure solid fixtures without waking the body. Overlapping areas add independently.
     pub fn query_buoyancy(
         &self,
         body: BodyId,
-        surface: &BuoyancySurface2d<Vec2>,
-    ) -> Res<BuoyancyResult2d<Vec2>> {
-        let origin = self
-            .body_transform(body)
-            .ok_or(PhysicsError::InvalidHandle)?
-            .p;
-        self.displacement(body.index as usize, DVec2::from(origin), surface, narrow)
-    }
-    /// Sample and submit buoyancy for the next tick, preserving sleeping bodies.
-    pub fn apply_buoyancy_impulse(
-        &mut self,
-        body: BodyId,
-        surface: &BuoyancySurface2d<Vec2>,
-        dt: f32,
-    ) -> Res<BuoyancyResult2d<Vec2>> {
-        let result = self.query_buoyancy(body, surface)?;
-        self.apply_buoyancy_impulse_from_area(body, result, surface, dt)
-    }
-    /// Apply a sample from the current pose without repeating shape clipping.
-    pub fn apply_buoyancy_impulse_from_area(
-        &mut self,
-        body: BodyId,
-        result: BuoyancyResult2d<Vec2>,
-        surface: &BuoyancySurface2d<Vec2>,
-        dt: f32,
-    ) -> Res<BuoyancyResult2d<Vec2>> {
-        self.apply_buoyancy_with_options(
-            body,
-            result,
-            surface,
-            dt,
-            BuoyancyWakePolicy::PreserveSleep,
-            0.,
-        )
-    }
-    /// Integrate hydrostatic force and coupled drag together. Pure drag is immediate.
-    /// Quadratic drag uses the projected width of the local bounding box.
-    pub fn apply_buoyancy_with_options(
-        &mut self,
-        body: BodyId,
-        result: BuoyancyResult2d<Vec2>,
-        surface: &BuoyancySurface2d<Vec2>,
-        dt: f32,
-        wake: BuoyancyWakePolicy,
-        quadratic_drag: f32,
-    ) -> Res<BuoyancyResult2d<Vec2>> {
-        self.apply_sample(body, result, surface, dt, wake, quadratic_drag)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Measure solid fixtures without waking the body. Overlapping areas add independently.
-    pub fn query_buoyancy(
-        &self,
-        body: BodyId,
-        surface: &BuoyancySurface2d<DVec2>,
-    ) -> Res<BuoyancyResult2d<DVec2>> {
-        let origin = self
-            .body_transform_f64(body)
-            .ok_or(PhysicsError::InvalidHandle)?
-            .p;
+        surface: &BuoyancySurface2d<P>,
+    ) -> Res<BuoyancyResult2d<P>> {
+        let (origin, _) = P::pose_parts(
+            self.body_transform(body)
+                .ok_or(PhysicsError::InvalidHandle)?,
+        );
         self.displacement(
             body.index as usize,
-            origin,
+            origin.to_dvec2(),
             surface,
-            core::convert::identity,
+            P::from_dvec2,
         )
     }
     /// Sample and submit buoyancy for the next tick, preserving sleeping bodies.
     pub fn apply_buoyancy_impulse(
         &mut self,
         body: BodyId,
-        surface: &BuoyancySurface2d<DVec2>,
+        surface: &BuoyancySurface2d<P>,
         dt: f32,
-    ) -> Res<BuoyancyResult2d<DVec2>> {
+    ) -> Res<BuoyancyResult2d<P>> {
         let result = self.query_buoyancy(body, surface)?;
         self.apply_buoyancy_impulse_from_area(body, result, surface, dt)
     }
@@ -467,10 +412,10 @@ impl World2dF64 {
     pub fn apply_buoyancy_impulse_from_area(
         &mut self,
         body: BodyId,
-        result: BuoyancyResult2d<DVec2>,
-        surface: &BuoyancySurface2d<DVec2>,
+        result: BuoyancyResult2d<P>,
+        surface: &BuoyancySurface2d<P>,
         dt: f32,
-    ) -> Res<BuoyancyResult2d<DVec2>> {
+    ) -> Res<BuoyancyResult2d<P>> {
         self.apply_buoyancy_with_options(
             body,
             result,
@@ -485,12 +430,12 @@ impl World2dF64 {
     pub fn apply_buoyancy_with_options(
         &mut self,
         body: BodyId,
-        result: BuoyancyResult2d<DVec2>,
-        surface: &BuoyancySurface2d<DVec2>,
+        result: BuoyancyResult2d<P>,
+        surface: &BuoyancySurface2d<P>,
         dt: f32,
         wake: BuoyancyWakePolicy,
         quadratic_drag: f32,
-    ) -> Res<BuoyancyResult2d<DVec2>> {
+    ) -> Res<BuoyancyResult2d<P>> {
         self.apply_sample(body, result, surface, dt, wake, quadratic_drag)
     }
 }

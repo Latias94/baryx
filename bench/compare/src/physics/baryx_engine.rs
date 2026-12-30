@@ -167,7 +167,8 @@ fn ray3(w: &World3d, r: Ray3d) -> Result<f32> {
         .map_or(-1., |h| h.t as f32))
 }
 fn ray2(w: &World2d, r: Ray2d) -> Result<f32> {
-    Ok(w.cast_ray(r, QueryFilter2d::ALL).map_or(-1., |h| h.t))
+    Ok(w.cast_ray(r, QueryFilter2d::ALL)?
+        .map_or(-1., |h| h.t as f32))
 }
 macro_rules! dimension {
     ($world:ty,$body:ident,$desc:ident,$geom:ident,$vec:ident,$array:ident,$rot:expr,$ang:expr,$outrot:expr,$outang:expr,$joint:ident,$step:ident,$ray:ident,$cast:ident,$tf:ident,$filter:ident,$shape:ident,$box:ident,$cap:ident) => {

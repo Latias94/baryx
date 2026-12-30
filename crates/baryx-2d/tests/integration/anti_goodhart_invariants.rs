@@ -354,6 +354,12 @@ fn breakage_wake_updates_sleep_profile_and_queries() {
             dir: Vec2::X,
             max_t: 2.,
         };
-        assert_eq!(w.cast_ray(ray, QueryFilter2d::ALL).unwrap().shape_id, shape);
+        assert_eq!(
+            w.cast_ray(ray, QueryFilter2d::ALL)
+                .unwrap()
+                .unwrap()
+                .shape_id,
+            shape
+        );
     }
 }

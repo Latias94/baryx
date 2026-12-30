@@ -335,7 +335,8 @@ pub fn run_baryx_2d(scene: &Scene2d) -> EngineResult<RunOutcome2d> {
                         },
                         QueryFilter2d::ALL,
                     )
-                    .map(|h| h.t),
+                    .map_err(|e| format!("baryx2d cast_ray: {e:?}"))?
+                    .map(|h| h.t as f32),
                 QuerySpec2d::CircleSweep {
                     origin,
                     dir,

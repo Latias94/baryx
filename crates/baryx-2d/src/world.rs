@@ -63,6 +63,8 @@ mod contacts;
 mod core_tests;
 mod finalize;
 mod islands;
+mod solve_groups;
+pub(crate) use solve_groups::SolveGroups2d;
 mod joints;
 mod precision;
 mod raycast;
@@ -83,9 +85,9 @@ pub type World2dSnapshot = World2dCoreSnapshot<Vec2>;
 /// Reusable snapshot of the double-precision world.
 #[cfg(feature = "f64-world")]
 pub type World2dF64Snapshot = World2dCoreSnapshot<DVec2>;
-pub use raycast::WorldRayHit2d;
 #[cfg(feature = "f64-world")]
 pub use raycast::WorldRayHit2dF64;
+pub use raycast::{CastControl2d, WorldRayHit2d};
 pub use rollback::{
     CoreCheckpoint2d, SyncTransactionScratch2d, World2dCoreCheckpoint, World2dCoreSnapshot,
 };

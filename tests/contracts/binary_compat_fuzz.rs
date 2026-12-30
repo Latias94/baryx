@@ -429,7 +429,7 @@ fn build_2d_f64_golden_world(simd_mode: SimdMode) -> World2dF64 {
     let mut w = World2dF64::try_with_origin(origin, GRAVITY_2D, cfg).unwrap();
 
     let ground = w
-        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+        .create_body(BodyDesc2d::static_at(origin.offset(Vec2::new(0.0, -0.5))))
         .unwrap();
     w.attach_shape(
         ground,
@@ -438,7 +438,7 @@ fn build_2d_f64_golden_world(simd_mode: SimdMode) -> World2dF64 {
     .unwrap();
 
     let box_a = w
-        .create_body(BodyDesc2d::dynamic_at(Vec2::new(-1.5, 0.55)))
+        .create_body(BodyDesc2d::dynamic_at(origin.offset(Vec2::new(-1.5, 0.55))))
         .unwrap();
     w.attach_shape(
         box_a,
@@ -447,7 +447,7 @@ fn build_2d_f64_golden_world(simd_mode: SimdMode) -> World2dF64 {
     .unwrap();
 
     let ball_b = w
-        .create_body(BodyDesc2d::dynamic_at(Vec2::new(1.2, 2.4)))
+        .create_body(BodyDesc2d::dynamic_at(origin.offset(Vec2::new(1.2, 2.4))))
         .unwrap();
     w.attach_shape(
         ball_b,

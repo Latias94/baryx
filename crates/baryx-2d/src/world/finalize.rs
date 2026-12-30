@@ -56,11 +56,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             BodyMoveRecord2d {
                 body_id: BodyId::from_raw(0, 0),
                 user_data: 0,
-                transform: Transform2::default(),
-                prev_transform: Transform2::default(),
+                pose: Transform2::default(),
+                prev_pose: Transform2::default(),
                 linear_velocity: Vec2::ZERO,
                 angular_velocity: 0.,
-                fell_asleep: false,
+                went_to_sleep: false,
                 teleported: false,
                 woke_up: false,
             },
@@ -148,11 +148,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     *movement = BodyMoveRecord2d {
                         body_id: BodyId::from_raw(body_idx, generation),
                         user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
-                        prev_transform: b.prev_transform,
-                        transform: b.transform,
+                        prev_pose: b.prev_transform,
+                        pose: b.transform,
                         linear_velocity: b.lin_vel,
                         angular_velocity: b.ang_vel,
-                        fell_asleep: ready,
+                        went_to_sleep: ready,
                         teleported: b.teleported,
                         woke_up: b.woke_up,
                     };
@@ -213,7 +213,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let any_eligible = eligible.into_inner();
         if any_eligible {
             for m in &self.moved_bodies {
-                if m.fell_asleep {
+                if m.went_to_sleep {
                     self.islands.try_register_dynamic(
                         self.dense[m.body_id.index as usize],
                         true,
@@ -247,11 +247,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         self.moved_bodies.push(BodyMoveRecord2d {
                             body_id: BodyId::from_raw(idx as u32, gen_val),
                             user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
-                            prev_transform: b.prev_transform,
-                            transform: b.transform,
+                            prev_pose: b.prev_transform,
+                            pose: b.transform,
                             linear_velocity: Vec2::ZERO,
                             angular_velocity: 0.0,
-                            fell_asleep: false,
+                            went_to_sleep: false,
                             teleported: true,
                             woke_up: false,
                         });
@@ -313,11 +313,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     self.moved_bodies.push(BodyMoveRecord2d {
                         body_id: BodyId::from_raw(idx as u32, gen_val),
                         user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
-                        prev_transform: b.prev_transform,
-                        transform: b.transform,
+                        prev_pose: b.prev_transform,
+                        pose: b.transform,
                         linear_velocity: b.lin_vel,
                         angular_velocity: b.ang_vel,
-                        fell_asleep: false,
+                        went_to_sleep: false,
                         teleported: b.teleported,
                         woke_up: b.woke_up,
                     });
@@ -389,14 +389,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             for m in &mut self.moved_bodies {
                 let body_idx = m.body_id.index;
                 let idx = body_idx as usize;
-                if !(m.fell_asleep
+                if !(m.went_to_sleep
                     || rebuilt && is_dynamic_state(self.solver_scratch.body_to_encoded[idx]))
                 {
                     continue;
                 }
-                m.fell_asleep =
+                m.went_to_sleep =
                     self.dense[idx] != u32::MAX && !self.islands.is_island_awake(self.dense[idx]);
-                if !m.fell_asleep {
+                if !m.went_to_sleep {
                     continue;
                 }
                 let b = &mut self.bodies[idx];
@@ -436,7 +436,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if self.sleeping_bvh_dirty {
             for j in 0..self.moved_bodies.len() {
                 let m = &self.moved_bodies[j];
-                if m.fell_asleep {
+                if m.went_to_sleep {
                     let i = m.body_id.index as usize;
                     if self.bodies[i].island_root == m.body_id.index {
                         self.bodies.park(i);
@@ -457,16 +457,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if let Ok(k) =
                 self.moved_bodies[..sorted].binary_search_by_key(&id.raw(), |m| m.body_id.raw())
             {
-                self.moved_bodies[k].fell_asleep = true;
+                self.moved_bodies[k].went_to_sleep = true;
             } else {
                 self.moved_bodies.push(BodyMoveRecord2d {
                     body_id: id,
                     user_data: self.body_user_data.get(i).copied().unwrap_or_default(),
-                    prev_transform: b.transform,
-                    transform: b.transform,
+                    prev_pose: b.transform,
+                    pose: b.transform,
                     linear_velocity: b.lin_vel,
                     angular_velocity: b.ang_vel,
-                    fell_asleep: true,
+                    went_to_sleep: true,
                     teleported: false,
                     woke_up: b.awake,
                 });

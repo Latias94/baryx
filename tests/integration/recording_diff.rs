@@ -392,17 +392,18 @@ mod d2_tests {
             }
         ));
         match report.state_diff {
-            Some(d2::WorldStateDiff2d::BodyField {
+            Some(d2::WorldStateDiff2d::BodyPosition {
                 id,
                 field,
                 a_bits,
                 b_bits,
+                ..
             }) => {
                 assert_eq!(id, target_a);
                 assert_eq!(field, "position.x");
                 assert_eq!(ulp_distance_f32(a_bits as u32, b_bits as u32), Some(1));
             }
-            other => panic!("expected 2D BodyField position.x, got {other:?}"),
+            other => panic!("expected 2D BodyPosition position.x, got {other:?}"),
         }
     }
 
@@ -1895,13 +1896,26 @@ mod i4b_closure_tests {
         // Attach & replace shape with explicit combine rules.
         let mut sdesc =
             d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap()));
-        assert_eq!(sdesc.friction_combine_rule, None);
-        assert_eq!(sdesc.restitution_combine_rule, None);
-        sdesc.friction_combine_rule = Some(CoefficientCombineRule::Min);
-        sdesc.restitution_combine_rule = Some(CoefficientCombineRule::Multiply);
+        assert_eq!(
+            sdesc.friction_combine_rule,
+            CoefficientCombineRule::DEFAULT_FRICTION
+        );
+        assert_eq!(
+            sdesc.restitution_combine_rule,
+            CoefficientCombineRule::DEFAULT_RESTITUTION
+        );
+        sdesc.friction_combine_rule = CoefficientCombineRule::Min;
+        sdesc.restitution_combine_rule = CoefficientCombineRule::Multiply;
+        sdesc.material_id = 17;
 
         let cmd = RecordedCommand2d::CreateBody {
-            desc: d2::BodyDesc2d::dynamic_at(d2::Vec2::new(1.0, 2.0)),
+            desc: d2::BodyDesc2d {
+                max_linear_velocity: 4.,
+                max_angular_velocity: 2.,
+                extra_substeps: 3,
+                extra_solver_iterations: 1,
+                ..d2::BodyDesc2d::dynamic_at(d2::Vec2::new(1.0, 2.0))
+            },
             shapes: vec![sdesc.clone()],
         };
         let mut wire = Vec::new();
@@ -1912,13 +1926,10 @@ mod i4b_closure_tests {
         apply_commands_2d(&mut world, &decoded).unwrap();
         let mut sid = None;
         world.visit_shapes(|id, _, desc| {
-            assert_eq!(
-                desc.friction_combine_rule,
-                Some(CoefficientCombineRule::Min)
-            );
+            assert_eq!(desc.friction_combine_rule, CoefficientCombineRule::Min);
             assert_eq!(
                 desc.restitution_combine_rule,
-                Some(CoefficientCombineRule::Multiply)
+                CoefficientCombineRule::Multiply
             );
             sid = Some(id);
         });
@@ -1934,14 +1945,14 @@ mod i4b_closure_tests {
         let mut replacement = d2::ShapeDesc2d::new(d2::Shape2d::Box(
             d2::Box2d::try_new(d2::Vec2::splat(0.4)).unwrap(),
         ));
-        replacement.friction_combine_rule = Some(CoefficientCombineRule::Max);
-        replacement.restitution_combine_rule = Some(CoefficientCombineRule::Average);
+        replacement.friction_combine_rule = CoefficientCombineRule::Max;
+        replacement.restitution_combine_rule = CoefficientCombineRule::Average;
         world.replace_shape(sid, replacement.shape).unwrap();
         world
             .set_shape_combine_rules(
                 sid,
-                replacement.friction_combine_rule.unwrap(),
-                replacement.restitution_combine_rule.unwrap(),
+                replacement.friction_combine_rule,
+                replacement.restitution_combine_rule,
             )
             .unwrap();
         assert_eq!(
@@ -2329,17 +2340,18 @@ mod i4b_closure_tests {
         ));
         assert_eq!(report.note_b.as_deref(), Some("+1 ULP f64 x"));
         match report.state_diff {
-            Some(d2::WorldStateDiff2d::BodyField {
+            Some(d2::WorldStateDiff2d::BodyPosition {
                 id,
                 field,
                 a_bits,
                 b_bits,
+                ..
             }) => {
                 assert_eq!(id, ba);
-                assert_eq!(field, "world_position.x");
+                assert_eq!(field, "position.x");
                 assert_eq!(ulp_distance_f64(a_bits, b_bits), Some(1));
             }
-            other => panic!("expected f64 world_position.x BodyField, got {other:?}"),
+            other => panic!("expected f64 position.x BodyPosition, got {other:?}"),
         }
     }
 

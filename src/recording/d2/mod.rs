@@ -167,11 +167,11 @@ impl<'a> WorldReplayer2dF64<'a> {
 }
 /// Dual-peer 2D desync report combining frame-level divergence with exact 1-ULP state diff.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RecordingDiffReport2d {
+pub struct RecordingDiffReport2d<P = Vec2> {
     /// First frame-level divergence between peer A and peer B.
     pub divergence: RecordingDivergence,
     /// Exact bit-level world state difference at the first diverging frame, when decodable.
-    pub state_diff: Option<WorldStateDiff2d>,
+    pub state_diff: Option<WorldStateDiff2d<P>>,
     /// Reason field-level restoration did not produce a state diff.
     pub diff_error: Option<PhysicsError>,
     /// Optional annotation on peer A at the diverging frame.
@@ -182,7 +182,7 @@ pub struct RecordingDiffReport2d {
 
 /// Hybrid 2D diff report including authoritative positions.
 #[cfg(feature = "f64-world")]
-pub type RecordingDiffReport2dF64 = RecordingDiffReport2d;
+pub type RecordingDiffReport2dF64 = RecordingDiffReport2d<DVec2>;
 fn diff_recordings_2d_core<P: CommandPosition2d>(
     a_bytes: &[u8],
     b_bytes: &[u8],
@@ -190,7 +190,7 @@ fn diff_recordings_2d_core<P: CommandPosition2d>(
     world_b: &mut World2dCore<P>,
     registry: &CustomConstraintRegistry2d,
     limits: RecordingLimits,
-) -> Result<Option<RecordingDiffReport2d>, PhysicsError> {
+) -> Result<Option<RecordingDiffReport2d<P>>, PhysicsError> {
     let ra = WorldReplayer2dCore::<P>::from_bytes_with_limits(a_bytes, limits)?;
     let rb = WorldReplayer2dCore::<P>::from_bytes_with_limits(b_bytes, limits)?;
     let view_a = ra.archive_ref();

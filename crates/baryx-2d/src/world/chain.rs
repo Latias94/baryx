@@ -227,13 +227,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             };
             let sdesc = ShapeDesc2d {
                 shape: Shape2d::ChainSegment(seg),
-                material: mat.material,
+                material_id: mat.material,
                 local_transform: desc.local_transform,
                 density: 0.0,
                 friction: mat.friction,
                 restitution: mat.restitution,
-                friction_combine_rule: Some(mat.friction_combine_rule),
-                restitution_combine_rule: Some(mat.restitution_combine_rule),
+                friction_combine_rule: mat.friction_combine_rule,
+                restitution_combine_rule: mat.restitution_combine_rule,
                 rolling_resistance: mat.rolling_resistance,
                 tangent_speed: mat.tangent_speed,
                 filter: desc.filter,

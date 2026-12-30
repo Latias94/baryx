@@ -195,7 +195,9 @@ fn f64_origin_is_part_of_the_authenticated_state() {
 #[test]
 fn f64_restore_clears_branch_previous_positions() {
     let mut world = World2dF64::new();
-    world.create_body(BodyDesc2d::static_at(Vec2::Y)).unwrap();
+    world
+        .create_body(BodyDesc2d::static_at(Vec2::Y.into()))
+        .unwrap();
     world
         .step_with_scheduler(1. / 60., &InlineScheduler)
         .unwrap();
@@ -241,7 +243,9 @@ macro_rules! populate {
     ($w:ident) => {{
         let w = &mut $w;
         let ground = w
-            .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+            .create_body(BodyDesc2d::static_at(baryx_2d::WorldPos2::from_dvec2(
+                w.local_origin().offset(-Vec2::Y * 0.5),
+            )))
             .unwrap();
         let floor = w
             .attach_shape(ground, ShapeDesc2d::new(rect(35., 0.5)))
@@ -255,21 +259,27 @@ macro_rules! populate {
         )
         .unwrap();
         let deck = w
-            .create_body(BodyDesc2d::kinematic_at(Vec2::new(10., 4.)))
+            .create_body(BodyDesc2d::kinematic_at(baryx_2d::WorldPos2::from_dvec2(
+                w.local_origin().offset(Vec2::new(10., 4.)),
+            )))
             .unwrap();
         let mut desc = ShapeDesc2d::new(rect(1., 0.1));
-        desc.material = 12;
+        desc.material_id = 12;
         desc.user_data = 88;
         w.attach_shape(deck, desc).unwrap();
         let sleeper = w
-            .create_body(BodyDesc2d::dynamic_at(Vec2::new(-3., 0.5)))
+            .create_body(BodyDesc2d::dynamic_at(baryx_2d::WorldPos2::from_dvec2(
+                w.local_origin().offset(Vec2::new(-3., 0.5)),
+            )))
             .unwrap();
         w.attach_shape(sleeper, ball()).unwrap();
         let active = w
             .create_body(BodyDesc2d {
                 enable_sleep: false,
                 user_data: 42,
-                ..BodyDesc2d::dynamic_at(Vec2::new(0., 0.5))
+                ..BodyDesc2d::dynamic_at(baryx_2d::WorldPos2::from_dvec2(
+                    w.local_origin().offset(Vec2::new(0., 0.5)),
+                ))
             })
             .unwrap();
         let mut solid = ShapeDesc2d::new(rect(0.5, 0.5));
@@ -300,7 +310,11 @@ macro_rules! populate {
         }
         for i in 0..5 {
             let p = Vec2::new(4. + 2. * i as f32, 8.);
-            let body = w.create_body(BodyDesc2d::dynamic_at(p)).unwrap();
+            let body = w
+                .create_body(BodyDesc2d::dynamic_at(baryx_2d::WorldPos2::from_dvec2(
+                    w.local_origin().offset(p),
+                )))
+                .unwrap();
             w.attach_shape(body, ball()).unwrap();
             let a = p + Vec2::Y * 0.5;
             let mut joint = match i {
@@ -343,7 +357,9 @@ macro_rules! populate {
             let mut ids = Vec::new();
             for _ in 0..2 {
                 let id = w
-                    .create_body(BodyDesc2d::dynamic_at(Vec2::Y * 20.))
+                    .create_body(BodyDesc2d::dynamic_at(baryx_2d::WorldPos2::from_dvec2(
+                        w.local_origin().offset(Vec2::Y * 20.),
+                    )))
                     .unwrap();
                 w.attach_shape(id, ball()).unwrap();
                 w.create_joint(JointDesc2d::revolute(ground, id, Vec2::ZERO, Vec2::ZERO))
@@ -426,7 +442,9 @@ macro_rules! replay {
                 let mut handles = Vec::new();
                 for w in [&mut $a, &mut $b] {
                     let id = w
-                        .create_body(BodyDesc2d::dynamic_at(Vec2::new(1., 3.)))
+                        .create_body(BodyDesc2d::dynamic_at(baryx_2d::WorldPos2::from_dvec2(
+                            w.local_origin().offset(Vec2::new(1., 3.)),
+                        )))
                         .unwrap();
                     let shape = w.attach_shape(id, ball()).unwrap();
                     let j = w
@@ -471,14 +489,16 @@ macro_rules! replay {
 fn replay_1000_f32() {
     let (mut a, [s, m]) = scene(SimdMode::Scalar4);
     let mut b = World2d::new();
-    replay!(a, b, s, m, Vec2::X, |w: &World2d| w.cast_ray(
-        Ray2d {
-            origin: Vec2::new(-3., 10.),
-            dir: -Vec2::Y,
-            max_t: 20.
-        },
-        QueryFilter2d::ALL
-    ));
+    replay!(a, b, s, m, Vec2::X, |w: &World2d| w
+        .cast_ray(
+            Ray2d {
+                origin: Vec2::new(-3., 10.),
+                dir: -Vec2::Y,
+                max_t: 20.
+            },
+            QueryFilter2d::ALL
+        )
+        .unwrap());
 }
 #[cfg(feature = "f64-world")]
 fn hybrid_scene(mode: SimdMode, base: DVec2) -> (World2dF64, [baryx_foundation::id::BodyId; 2]) {
@@ -502,7 +522,8 @@ fn replay_1000_hybrid() {
             -Vec2::Y,
             20.,
             QueryFilter2d::ALL
-        ));
+        )
+        .unwrap());
     assert_eq!(a.moved_bodies_f64(), b.moved_bodies_f64());
 }
 #[test]
@@ -676,7 +697,8 @@ fn nonempty_failures_are_atomic() {
     #[cfg(feature = "f64-world")]
     {
         let mut h = World2dF64::new();
-        h.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
+        h.create_body(BodyDesc2d::dynamic_at(Vec2::Y.into()))
+            .unwrap();
         reject!(h, h.decode_binary_state(&bytes), BinarySchema);
         let frame = bytes!(h);
         let bad = corrupt(&frame, WorldKind::World2dF64, b"BODY", |s| {

@@ -360,7 +360,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
 
-    #[cfg(feature = "f64-world")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn visit_hybrid_ray_layers(
         &self,

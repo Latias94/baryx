@@ -102,6 +102,16 @@ impl<P: WorldPos3> World3dCore<P> {
     ) {
         self.debug_draw_relative_to_in_bounds(P::default(), bounds, flags, sink);
     }
+    /// Draw in origin-relative bounds using the same frame as debug_draw_relative_to.
+    pub fn debug_draw_in_bounds_relative_to(
+        &self,
+        origin: P,
+        bounds: Option<Aabb3>,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw3d,
+    ) {
+        self.debug_draw_relative_to_in_bounds(origin, bounds, flags, sink);
+    }
     /// Subtract the camera origin before narrowing poses and contact witnesses to f32.
     /// BVH bounds are conservative f32 world bounds and retain their original rounding.
     pub fn debug_draw_relative_to(

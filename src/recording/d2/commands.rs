@@ -96,7 +96,7 @@ pub trait CommandPosition2d: WorldPos2 {
         commands: &[Self::Command],
         handler: impl FnMut(&mut World2dCore<Self>, u32, &[u8]) -> Result<(), PhysicsError>,
     ) -> Result<(), PhysicsError>;
-    fn diff(a: &World2dCore<Self>, b: &World2dCore<Self>) -> Option<WorldStateDiff2d>;
+    fn diff(a: &World2dCore<Self>, b: &World2dCore<Self>) -> Option<WorldStateDiff2d<Self>>;
 }
 
 macro_rules! command_position {
@@ -133,7 +133,10 @@ macro_rules! command_position {
                 world.decode_binary_state_with_registry_and_limits(bytes, registry, limits)
             }
 
-            fn diff(a: &World2dCore<Self>, b: &World2dCore<Self>) -> Option<WorldStateDiff2d> {
+            fn diff(
+                a: &World2dCore<Self>,
+                b: &World2dCore<Self>,
+            ) -> Option<WorldStateDiff2d<Self>> {
                 $diff(a, b)
             }
 

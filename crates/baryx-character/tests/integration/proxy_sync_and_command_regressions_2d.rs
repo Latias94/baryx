@@ -79,9 +79,7 @@ fn wide_proxy_preserves_absolute_pose_and_rejects_local_overflow() {
     let mut world = World2dF64::new();
     let pos = DVec2::new(1e9, 0.);
     world.set_origin(pos).unwrap();
-    let proxy = world
-        .create_body(BodyDesc2d::kinematic_at(Vec2::ZERO))
-        .unwrap();
+    let proxy = world.create_body(BodyDesc2d::kinematic_at(pos)).unwrap();
     let mut player = CharacterVirtual2dF64::new(
         CharacterSettings2d {
             enable_inner_body: Some(proxy),
@@ -313,8 +311,8 @@ fn ordered_poses_use_the_staged_fixture_and_local_coordinates() {
         ($world:expr, $point:expr) => {{
             let mut w = $world;
             let point = $point;
-            let a = w.create_body(BodyDesc2d::kinematic_at(Vec2::ZERO)).unwrap();
-            let b = w.create_body(BodyDesc2d::kinematic_at(Vec2::ZERO)).unwrap();
+            let a = w.create_body(BodyDesc2d::kinematic_at(point(0.))).unwrap();
+            let b = w.create_body(BodyDesc2d::kinematic_at(point(0.))).unwrap();
             let id = w.attach_shape(b, ShapeDesc2d::new(circle(4.))).unwrap();
             let mut commands = CommandBuffer2d::default();
             commands.push(b, BodyWrite2d::SetShape(id, circle(0.25)));

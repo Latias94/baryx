@@ -239,13 +239,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let s = self.shapes.get(id.index as usize)?;
         Some(ShapeDesc2d {
             shape: s.shape.clone(),
-            material: s.material,
+            material_id: s.material,
             local_transform: s.local_transform,
             density: s.density,
             friction: s.friction,
             restitution: s.restitution,
-            friction_combine_rule: Some(s.friction_combine_rule),
-            restitution_combine_rule: Some(s.restitution_combine_rule),
+            friction_combine_rule: s.friction_combine_rule,
+            restitution_combine_rule: s.restitution_combine_rule,
             rolling_resistance: s.rolling_resistance,
             tangent_speed: s.tangent_speed,
             filter: s.filter,
@@ -768,14 +768,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.step_with_scheduler(dt, &baryx_core::scheduler::InlineScheduler)
     }
 }
-impl World2d {
-    /// Apply a world impulse and its angular moment about the current mass center.
-    pub fn apply_impulse_at_point(&mut self, id: BodyId, impulse: Vec2, world_point: Vec2) -> Res {
-        let i = self.dynamic_index(id)?;
-        self.apply_impulse_with_arm(id, impulse, world_point - self.bodies[i].world_center)
-    }
-}
-
 /// A hinge or slider velocity target and its effort budget.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JointDrive2d {

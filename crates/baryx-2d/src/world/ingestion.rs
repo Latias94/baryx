@@ -3,11 +3,10 @@ use super::*;
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Append handles in caller order. A failure leaves the world and output unchanged.
-    pub(super) fn local_create_bodies_batch(
+    pub fn create_bodies_batch(
         &mut self,
-        items: &[BodyBatchItem2d<'_>],
+        items: &[BodyBatchItem2d<'_, Pos>],
         out: &mut Vec<BodyId>,
-        absolute: impl Fn(usize) -> Option<DVec2>,
     ) -> Result<(), PhysicsError> {
         if items.is_empty() {
             return Ok(());
@@ -41,8 +40,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         out.try_reserve(items.len()).map_err(|_| capacity)?;
         self.shapes.try_reserve(count).map_err(|_| capacity)?;
         let stage = (|| {
-            for (ordinal, item) in items.iter().enumerate() {
-                let desc = item.body;
+            for item in items {
+                let (desc, absolute) = self.local_descriptor(item.body)?;
                 let (mut body, flags) = Self::prepare_body(desc, Self::validate_body_desc(&desc)?);
                 let (index, generation) = bodies.try_alloc()?;
                 let id = BodyId::from_raw(index, generation);
@@ -57,7 +56,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         &body,
                         precision::FixtureFrame {
                             body: body.transform,
-                            precise: absolute(ordinal).map(|p| (p.into(), self.local_origin())),
+                            precise: absolute.map(|p| (p.into(), self.local_origin())),
                         },
                     )?;
                     if desc.body_type == BodyType::Dynamic && !shape.is_sensor {
@@ -82,7 +81,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     body.disabled = true;
                     body.awake = false;
                 }
-                prepared.push((id, body, flags));
+                prepared.push((id, body, flags, desc, absolute));
             }
             let len = bodies.high_water_mark();
             self.bodies
@@ -106,15 +105,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             Arc::make_mut(&mut self.shape_revision);
         }
         let mut slots = slots.into_iter().enumerate();
-        for (ordinal, (item, (id, mut body, flags))) in items.iter().zip(prepared).enumerate() {
+        for (item, (id, mut body, flags, desc, absolute)) in items.iter().zip(prepared) {
             for (i, slot) in slots.by_ref().take(item.shapes.len()) {
                 let mut s = core::mem::take(&mut self.shapes[base + i]);
                 s.next_body_shape = body.first_shape;
                 body.first_shape = slot;
                 self.shapes[slot as usize] = s;
             }
-            self.insert_prepared_body(id, item.body, body, flags);
-            if let Some(p) = absolute(ordinal) {
+            self.insert_prepared_body(id, desc, body, flags);
+            if let Some(p) = absolute {
                 self.bodies.init_position(id.index as usize, p);
             }
             if !item.shapes.is_empty() {
@@ -148,63 +147,5 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.destroy_body(id)?;
         }
         Ok(())
-    }
-}
-impl World2d {
-    /// Append handles in caller order. A failure leaves the world and output unchanged.
-    pub fn create_bodies_batch(
-        &mut self,
-        items: &[BodyBatchItem2d<'_>],
-        out: &mut Vec<BodyId>,
-    ) -> Result<(), PhysicsError> {
-        self.local_create_bodies_batch(items, out, |_| None)
-    }
-}
-
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Append handles in input order, preserving absolute double-precision positions.
-    pub fn create_bodies_batch(
-        &mut self,
-        items: &[BodyBatchItem2d<'_, DVec2>],
-        out: &mut Vec<BodyId>,
-    ) -> Result<(), PhysicsError> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let capacity = PhysicsError::CapacityExceeded;
-        let mut local = Vec::new();
-        local.try_reserve(items.len()).map_err(|_| capacity)?;
-        for item in items {
-            if !item.body.position.is_finite() {
-                return Err(PhysicsError::NonFinite);
-            }
-            let position =
-                precision::canonical_position(item.body.position).sub_to_f32(self.origin);
-            let body = BodyDesc2d {
-                position,
-                body_type: item.body.body_type,
-                rotation: item.body.rotation,
-                linear_velocity: item.body.linear_velocity,
-                angular_velocity: item.body.angular_velocity,
-                linear_damping: item.body.linear_damping,
-                angular_damping: item.body.angular_damping,
-                gravity_scale: item.body.gravity_scale,
-                enable_sleep: item.body.enable_sleep,
-                start_asleep: item.body.start_asleep,
-                fixed_rotation: item.body.fixed_rotation,
-                locked_axes: item.body.locked_axes,
-                is_bullet: item.body.is_bullet,
-                user_data: item.body.user_data,
-            };
-            local.push(BodyBatchItem2d {
-                body,
-                shapes: item.shapes,
-                enabled: item.enabled,
-            });
-        }
-        self.local_create_bodies_batch(&local, out, |i| {
-            Some(precision::canonical_position(items[i].body.position))
-        })
     }
 }

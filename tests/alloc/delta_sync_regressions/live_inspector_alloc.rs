@@ -134,8 +134,10 @@ fn warmed_2d_capture_contacts_and_binary_reuse() {
             let mut world = $world;
             let origin = $origin;
             for desc in [
-                BodyDesc2d::dynamic_at(Vec2::Y * 0.99),
-                BodyDesc2d::static_at(Vec2::ZERO),
+                BodyDesc2d::dynamic_at(WorldPos2::from_dvec2(
+                    world.local_origin().offset(Vec2::Y * 0.99),
+                )),
+                BodyDesc2d::static_at(WorldPos2::from_dvec2(world.local_origin())),
             ] {
                 let id = world.create_body(desc).unwrap();
                 world

@@ -97,6 +97,14 @@ pub struct BodyDesc2d<P = Vec2> {
     pub angular_damping: f32,
     /// Multiplier applied to world gravity (`1.0` default).
     pub gravity_scale: f32,
+    /// Maximum speed in meters per second.
+    pub max_linear_velocity: f32,
+    /// Maximum speed in radians per second.
+    pub max_angular_velocity: f32,
+    /// Additional island substeps (at most 64).
+    pub extra_substeps: u8,
+    /// Additional island iterations (at most 64).
+    pub extra_solver_iterations: u8,
     /// Allow island sleeping when resting (`true` default).
     pub enable_sleep: bool,
     /// Create a sleeping dynamic body with zero velocity. Requires sleep permission.
@@ -111,6 +119,31 @@ pub struct BodyDesc2d<P = Vec2> {
     pub user_data: u64,
 }
 
+impl<P> BodyDesc2d<P> {
+    pub(crate) fn with_position<Q>(self, position: Q) -> BodyDesc2d<Q> {
+        BodyDesc2d {
+            position,
+            body_type: self.body_type,
+            rotation: self.rotation,
+            linear_velocity: self.linear_velocity,
+            angular_velocity: self.angular_velocity,
+            linear_damping: self.linear_damping,
+            angular_damping: self.angular_damping,
+            gravity_scale: self.gravity_scale,
+            max_linear_velocity: self.max_linear_velocity,
+            max_angular_velocity: self.max_angular_velocity,
+            extra_substeps: self.extra_substeps,
+            extra_solver_iterations: self.extra_solver_iterations,
+            enable_sleep: self.enable_sleep,
+            start_asleep: self.start_asleep,
+            fixed_rotation: self.fixed_rotation,
+            locked_axes: self.locked_axes,
+            is_bullet: self.is_bullet,
+            user_data: self.user_data,
+        }
+    }
+}
+
 impl<P: Default> Default for BodyDesc2d<P> {
     fn default() -> Self {
         Self {
@@ -122,6 +155,10 @@ impl<P: Default> Default for BodyDesc2d<P> {
             linear_damping: 0.0,
             angular_damping: 0.0,
             gravity_scale: 1.0,
+            max_linear_velocity: f32::MAX,
+            max_angular_velocity: f32::MAX,
+            extra_substeps: 0,
+            extra_solver_iterations: 0,
             enable_sleep: true,
             start_asleep: false,
             fixed_rotation: false,
@@ -166,11 +203,12 @@ impl<P: Default> BodyDesc2d<P> {
 
 /// Builder descriptor for attaching a shape to a 2D rigid body (`1:N` topology).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ShapeDesc2d {
     /// Validated collision shape geometry.
     pub shape: Shape2d,
     /// Stable host material for surface selection and seam welding.
-    pub material: u16,
+    pub material_id: u16,
     /// Shape offset in body-local coordinates.
     pub local_transform: Transform2,
     /// Area density (`kg / m^2`, default `1.0`).
@@ -179,12 +217,10 @@ pub struct ShapeDesc2d {
     pub friction: f32,
     /// Restitution (bounciness in `[0.0, 1.0]`, default `0.0`).
     pub restitution: f32,
-    /// Optional per-shape friction combine rule (`None` defaults to
-    /// [`CoefficientCombineRule::DEFAULT_FRICTION`], i.e. `GeometricMean`).
-    pub friction_combine_rule: Option<CoefficientCombineRule>,
-    /// Optional per-shape restitution combine rule (`None` defaults to
-    /// [`CoefficientCombineRule::DEFAULT_RESTITUTION`], i.e. `Max`).
-    pub restitution_combine_rule: Option<CoefficientCombineRule>,
+    /// Friction mixing rule, defaulting to geometric mean.
+    pub friction_combine_rule: CoefficientCombineRule,
+    /// Restitution mixing rule, defaulting to maximum.
+    pub restitution_combine_rule: CoefficientCombineRule,
     /// Rolling resistance coefficient (`>= 0.0`, default `0.0`).
     pub rolling_resistance: f32,
     /// Conveyor surface tangent speed (m/s, default `0.0`).
@@ -206,12 +242,12 @@ impl ShapeDesc2d {
         Self {
             shape,
             local_transform: Transform2::default(),
-            material: 0,
+            material_id: 0,
             density: 1.0,
             friction: 0.6,
             restitution: 0.0,
-            friction_combine_rule: None,
-            restitution_combine_rule: None,
+            friction_combine_rule: CoefficientCombineRule::DEFAULT_FRICTION,
+            restitution_combine_rule: CoefficientCombineRule::DEFAULT_RESTITUTION,
             rolling_resistance: 0.0,
             tangent_speed: 0.0,
             filter: CollisionFilter::ALL,
@@ -287,6 +323,10 @@ pub(crate) struct BodyData2d {
     pub angular_damping: f32,
     /// Gravity multiplier.
     pub gravity_scale: f32,
+    /// Additional island substeps (at most 64).
+    pub extra_substeps: u8,
+    /// Additional island iterations (at most 64).
+    pub extra_solver_iterations: u8,
     /// Accumulated continuous rest time (seconds).
     pub sleep_time: f32,
     /// COM drift and change of the rotated unit X axis from the rest window start.
@@ -332,6 +372,8 @@ impl Default for BodyData2d {
             linear_damping: 0.0,
             angular_damping: 0.0,
             gravity_scale: 1.0,
+            extra_substeps: 0,
+            extra_solver_iterations: 0,
             sleep_time: 0.0,
             sleep_drift: [Vec2::ZERO; 2],
             awake: false,
@@ -430,15 +472,15 @@ pub struct BodyMoveRecord2d<T = Transform2> {
     /// Caller entity handle.
     pub user_data: u64,
     /// Transform at start of step.
-    pub prev_transform: T,
+    pub prev_pose: T,
     /// Transform at end of step.
-    pub transform: T,
+    pub pose: T,
     /// Post-step linear velocity.
     pub linear_velocity: Vec2,
     /// Post-step angular velocity.
     pub angular_velocity: f32,
     /// `true` if the body transitioned to sleep on this step.
-    pub fell_asleep: bool,
+    pub went_to_sleep: bool,
     /// `true` if the body was teleported directly by the user.
     pub teleported: bool,
     /// Woke from sleep since the last published step.

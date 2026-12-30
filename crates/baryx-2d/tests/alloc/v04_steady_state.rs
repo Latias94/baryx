@@ -281,7 +281,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
         dir: -Vec2::Y,
         max_t: 10.0,
     };
-    let _ = world.cast_ray(ray, QueryFilter2d::ALL);
+    let _ = world.cast_ray(ray, QueryFilter2d::ALL).unwrap();
 
     // Measure steady-state allocations: MUST be 0 across all hot operations including
     // alternating concrete custom-constraint snapshot restores and RAII pull-step drop-rollback!
@@ -297,7 +297,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
         while step.continue_step().unwrap() {}
         step.finish_step().unwrap();
     }
-    let hit = world.cast_ray(ray, QueryFilter2d::ALL);
+    let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap();
     assert!(hit.is_some());
     world.restore_snapshot(&snap_alt).unwrap();
     world.step_with_scheduler(dt, &InlineScheduler).unwrap();

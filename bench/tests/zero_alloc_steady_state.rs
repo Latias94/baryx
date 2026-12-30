@@ -62,9 +62,13 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
     }
     world.capture_snapshot(&mut snap);
     world.restore_snapshot(&snap).unwrap();
-    let _ = world.cast_ray(ray, CollisionFilter::ALL);
-    world.query_aabb(query_box, CollisionFilter::ALL, &mut query_out);
-    world.overlap_point(Vec2::new(0.0, -0.5), CollisionFilter::ALL, &mut query_out);
+    let _ = world.cast_ray(ray, CollisionFilter::ALL).unwrap();
+    world
+        .query_aabb(query_box, CollisionFilter::ALL, &mut query_out)
+        .unwrap();
+    world
+        .overlap_point(Vec2::new(0.0, -0.5), CollisionFilter::ALL, &mut query_out)
+        .unwrap();
 
     // Warm the entire rollback interval, including the contact high-water mark
     // reached after tick 40. Audit exactly the same frames and operations.
@@ -73,11 +77,15 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
     let mut replay = |world: &mut World2d| {
         for _ in 0..10 {
             world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
-            let hit = world.cast_ray(ray, CollisionFilter::ALL);
+            let hit = world.cast_ray(ray, CollisionFilter::ALL).unwrap();
             assert!(hit.is_some());
-            world.query_aabb(query_box, CollisionFilter::ALL, &mut query_out);
+            world
+                .query_aabb(query_box, CollisionFilter::ALL, &mut query_out)
+                .unwrap();
             assert!(!query_out.is_empty());
-            world.overlap_point(Vec2::new(0.0, -0.5), CollisionFilter::ALL, &mut query_out);
+            world
+                .overlap_point(Vec2::new(0.0, -0.5), CollisionFilter::ALL, &mut query_out)
+                .unwrap();
             assert!(!query_out.is_empty());
         }
         world.capture_snapshot(&mut snap);
@@ -85,7 +93,7 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
             world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         }
         world.restore_snapshot(&snap).unwrap();
-        let post_rb_hit = world.cast_ray(ray, CollisionFilter::ALL);
+        let post_rb_hit = world.cast_ray(ray, CollisionFilter::ALL).unwrap();
         assert!(post_rb_hit.is_some());
         for _ in 0..5 {
             world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();

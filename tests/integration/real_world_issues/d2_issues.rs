@@ -1163,7 +1163,7 @@ fn rapier_1097_moving_disabled_body_and_dt_bounds_2d() {
     // Disabled body remains invisible to spatial queries at its moved location.
     assert!(
         world
-            .project_point(Vec2::new(-39.0, 0.0), QueryFilter2d::ALL)
+            .project_point(Vec2::new(-39.0, 0.0), f32::INFINITY, QueryFilter2d::ALL)
             .unwrap()
             .is_none_or(|hit| hit.body != disabled),
         "Rapier #1097: moved disabled body leaked into spatial query"

@@ -198,7 +198,7 @@ fn assert_invariants_2d(w: &mut World2d, shadow: &Shadow, seed: u64, step: usize
         dir: Vec2::X,
         max_t: 24.0,
     };
-    if let Some(hit) = w.cast_ray(ray, QueryFilter2d::ALL) {
+    if let Some(hit) = w.cast_ray(ray, QueryFilter2d::ALL).unwrap() {
         assert!(hit.t.is_finite() && hit.point.is_finite() && hit.normal.is_finite());
         assert!(
             shadow.live.contains_key(&hit.body_id),

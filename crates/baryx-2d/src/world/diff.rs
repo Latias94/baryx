@@ -9,7 +9,7 @@ fn f64_bits(v: f64) -> u64 {
 
 /// First exact bit-level divergence detected between two 2D worlds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorldStateDiff2d {
+pub enum WorldStateDiff2d<Pos = Vec2> {
     /// Neither world could provide a deterministic digest, so equality is unknown.
     DigestUnavailable,
     /// Simulation step indices differ.
@@ -43,6 +43,21 @@ pub enum WorldStateDiff2d {
         a: BodyId,
         /// Body handle in world B (`BodyId::NULL` if vacant).
         b: BodyId,
+    },
+    /// A body's world position differs bit-for-bit on the named axis.
+    BodyPosition {
+        /// Divergent body handle.
+        id: BodyId,
+        /// Divergent axis (`"position.x"`, `"position.y"`).
+        field: &'static str,
+        /// Full world position in world A.
+        a: Pos,
+        /// Full world position in world B.
+        b: Pos,
+        /// Exact component bit value in world A (`f32::to_bits` or `f64::to_bits`).
+        a_bits: u64,
+        /// Exact component bit value in world B.
+        b_bits: u64,
     },
     /// A body's pose, velocity, sleep state, mass, or flags differ bit-for-bit.
     BodyField {
@@ -147,7 +162,7 @@ pub enum WorldStateDiff2d {
     },
 }
 
-impl WorldStateDiff2d {
+impl<Pos: WorldPos2> WorldStateDiff2d<Pos> {
     /// Typed bit values for scalar fields. Structural differences have no field value.
     pub fn value(&self) -> Option<baryx_core::DiffValue> {
         use baryx_core::DiffValue::*;
@@ -156,6 +171,12 @@ impl WorldStateDiff2d {
                 field,
                 a_bits,
                 b_bits,
+            }
+            | Self::BodyPosition {
+                field,
+                a_bits,
+                b_bits,
+                ..
             }
             | Self::BodyField {
                 field,
@@ -214,6 +235,7 @@ impl WorldStateDiff2d {
             }
         };
         Some(match field {
+            "position.x" | "position.y" if Pos::DOUBLE => F64 { a, b },
             "position_error.x"
             | "position_error.y"
             | "prev_position_error.x"
@@ -270,6 +292,8 @@ impl WorldStateDiff2d {
             | "islands"
             | "pending_ends" => U64 { a, b },
             "config.substeps"
+            | "extra_substeps"
+            | "extra_solver_iterations"
             | "config.extra_substeps"
             | "config.extra_solver_iterations"
             | "config.restitution_iterations"
@@ -315,7 +339,7 @@ fn f32_bits(v: f32) -> u64 {
 }
 
 #[inline]
-fn check_bits_global(field: &'static str, a: u64, b: u64) -> Option<WorldStateDiff2d> {
+fn check_bits_global<Pos>(field: &'static str, a: u64, b: u64) -> Option<WorldStateDiff2d<Pos>> {
     (a != b).then_some(WorldStateDiff2d::GlobalField {
         field,
         a_bits: a,
@@ -324,7 +348,12 @@ fn check_bits_global(field: &'static str, a: u64, b: u64) -> Option<WorldStateDi
 }
 
 #[inline]
-fn check_bits_body(id: BodyId, field: &'static str, a: u64, b: u64) -> Option<WorldStateDiff2d> {
+fn check_bits_body<Pos>(
+    id: BodyId,
+    field: &'static str,
+    a: u64,
+    b: u64,
+) -> Option<WorldStateDiff2d<Pos>> {
     (a != b).then_some(WorldStateDiff2d::BodyField {
         id,
         field,
@@ -334,7 +363,12 @@ fn check_bits_body(id: BodyId, field: &'static str, a: u64, b: u64) -> Option<Wo
 }
 
 #[inline]
-fn check_bits_shape(id: ShapeId, field: &'static str, a: u64, b: u64) -> Option<WorldStateDiff2d> {
+fn check_bits_shape<Pos>(
+    id: ShapeId,
+    field: &'static str,
+    a: u64,
+    b: u64,
+) -> Option<WorldStateDiff2d<Pos>> {
     (a != b).then_some(WorldStateDiff2d::ShapeField {
         id,
         field,
@@ -344,7 +378,12 @@ fn check_bits_shape(id: ShapeId, field: &'static str, a: u64, b: u64) -> Option<
 }
 
 #[inline]
-fn check_bits_joint(id: JointId, field: &'static str, a: u64, b: u64) -> Option<WorldStateDiff2d> {
+fn check_bits_joint<Pos>(
+    id: JointId,
+    field: &'static str,
+    a: u64,
+    b: u64,
+) -> Option<WorldStateDiff2d<Pos>> {
     (a != b).then_some(WorldStateDiff2d::JointField {
         id,
         field,
@@ -354,12 +393,12 @@ fn check_bits_joint(id: JointId, field: &'static str, a: u64, b: u64) -> Option<
 }
 
 #[inline]
-fn check_bits_contact(
+fn check_bits_contact<Pos>(
     shapes: [ShapeId; 2],
     field: &'static str,
     a: u64,
     b: u64,
-) -> Option<WorldStateDiff2d> {
+) -> Option<WorldStateDiff2d<Pos>> {
     (a != b).then_some(WorldStateDiff2d::ContactField {
         shapes,
         field,
@@ -374,7 +413,7 @@ fn check_bits_contact(
 pub fn diff_world_state_2d<Pos: WorldPos2>(
     a: &World2dCore<Pos>,
     b: &World2dCore<Pos>,
-) -> Option<WorldStateDiff2d> {
+) -> Option<WorldStateDiff2d<Pos>> {
     if Pos::DOUBLE {
         if a.step_index != b.step_index {
             return Some(WorldStateDiff2d::StepIndex {
@@ -402,16 +441,16 @@ pub fn diff_world_state_2d<Pos: WorldPos2>(
 /// Compare two [`World2dF64`] instances read-only without heap allocation, including their
 /// floating origins and double-precision authoritative body positions.
 #[cfg(feature = "f64-world")]
-pub fn diff_world_state_2d_f64(a: &World2dF64, b: &World2dF64) -> Option<WorldStateDiff2d> {
+pub fn diff_world_state_2d_f64(a: &World2dF64, b: &World2dF64) -> Option<WorldStateDiff2d<DVec2>> {
     diff_world_state_2d(a, b)
 }
 
 // Report the first divergent digest byte, even if the common prefix is long.
-fn diff_hash(
+fn diff_hash<Pos>(
     field: &'static str,
     a: Result<[u8; 32], PhysicsError>,
     b: Result<[u8; 32], PhysicsError>,
-) -> Option<WorldStateDiff2d> {
+) -> Option<WorldStateDiff2d<Pos>> {
     match (a, b) {
         (Ok(a), Ok(b)) => a
             .into_iter()
@@ -422,7 +461,7 @@ fn diff_hash(
     }
 }
 
-fn diff_config(a: &SolverConfig, b: &SolverConfig) -> Option<WorldStateDiff2d> {
+fn diff_config<Pos>(a: &SolverConfig, b: &SolverConfig) -> Option<WorldStateDiff2d<Pos>> {
     // Match hash_config's exclusion of SIMD selection and diagnostics.
     macro_rules! compare {
         ($bits:expr, $($name:ident),+) => {$(
@@ -481,7 +520,7 @@ macro_rules! first_diff {
 fn diff_world_2d_core<Pos: WorldPos2>(
     a: &World2dCore<Pos>,
     b: &World2dCore<Pos>,
-) -> Option<WorldStateDiff2d> {
+) -> Option<WorldStateDiff2d<Pos>> {
     if a.step_index != b.step_index {
         return Some(WorldStateDiff2d::StepIndex {
             a: a.step_index,
@@ -570,22 +609,45 @@ fn diff_world_2d_core<Pos: WorldPos2>(
             "flags" => u64::from(sa.flags()), u64::from(sb.flags()),
             "locked_axes" => u64::from(sa.locked_axes().0), u64::from(sb.locked_axes().0),
             "pending_wake" => u64::from(ba.motion_flags_v1() >> 1), u64::from(bb.motion_flags_v1() >> 1),
+            "extra_substeps" => u64::from(ba.extra_substeps), u64::from(bb.extra_substeps),
+            "extra_solver_iterations" => u64::from(ba.extra_solver_iterations), u64::from(bb.extra_solver_iterations),
             "awake" => u64::from(ba.awake), u64::from(bb.awake),
             "disabled" => u64::from(ba.disabled), u64::from(bb.disabled),
             "quarantined" => u64::from(ba.quarantined), u64::from(bb.quarantined),
         ) {
             return Some(d);
         }
+        let pa = Pos::center(ba.transform.p, || a.bodies.position(i));
+        let pb = Pos::center(bb.transform.p, || b.bodies.position(i));
+        let bits = |v: f64| {
+            if Pos::DOUBLE {
+                f64_bits(v)
+            } else {
+                f32_bits(v as f32)
+            }
+        };
+        let (x, y) = (pa.to_dvec2(), pb.to_dvec2());
+        for (field, a_bits, b_bits) in [
+            ("position.x", bits(x.x), bits(y.x)),
+            ("position.y", bits(x.y), bits(y.y)),
+        ] {
+            if a_bits != b_bits {
+                return Some(WorldStateDiff2d::BodyPosition {
+                    id,
+                    field,
+                    a: pa,
+                    b: pb,
+                    a_bits,
+                    b_bits,
+                });
+            }
+        }
         if Pos::DOUBLE {
-            let pa = a.bodies.position(i);
-            let pb = b.bodies.position(i);
             let prev_a = a.bodies.previous(i);
             let prev_b = b.bodies.previous(i);
             let [ea, pa_err] = a.bodies.history(i).errors();
             let [eb, pb_err] = b.bodies.history(i).errors();
             if let Some(d) = first_diff!(check_bits_body, id;
-                "world_position.x" => f64_bits(pa.x), f64_bits(pb.x),
-                "world_position.y" => f64_bits(pa.y), f64_bits(pb.y),
                 "prev_world_position.x" => f64_bits(prev_a.x), f64_bits(prev_b.x),
                 "prev_world_position.y" => f64_bits(prev_a.y), f64_bits(prev_b.y),
                 "position_error.x" => f64_bits(ea.x),f64_bits(eb.x),
@@ -597,8 +659,8 @@ fn diff_world_2d_core<Pos: WorldPos2>(
             }
         }
         if let Some(d) = first_diff!(check_bits_body, id;
-            "position.x" => f32_bits(ba.transform.p.x), f32_bits(bb.transform.p.x),
-            "position.y" => f32_bits(ba.transform.p.y), f32_bits(bb.transform.p.y),
+            "local_position.x" => f32_bits(ba.transform.p.x), f32_bits(bb.transform.p.x),
+            "local_position.y" => f32_bits(ba.transform.p.y), f32_bits(bb.transform.p.y),
             "rotation.cos" => f32_bits(ba.transform.q.cos), f32_bits(bb.transform.q.cos),
             "rotation.sin" => f32_bits(ba.transform.q.sin), f32_bits(bb.transform.q.sin),
             "linear_velocity.x" => f32_bits(ba.lin_vel.x), f32_bits(bb.lin_vel.x),
@@ -899,13 +961,13 @@ fn canonical_contacts<P: WorldPos2>(w: &World2dCore<P>) -> impl Iterator<Item = 
     })
 }
 
-fn diff_shape_record_2d(
+fn diff_shape_record_2d<Pos>(
     id: ShapeId,
     a: &ShapeRecord2d,
     b: &ShapeRecord2d,
     rank_a: u32,
     rank_b: u32,
-) -> Option<WorldStateDiff2d> {
+) -> Option<WorldStateDiff2d<Pos>> {
     if let Some(d) = first_diff!(check_bits_shape, id;
         "one_way" => a.one_way.is_some().into(), b.one_way.is_some().into(),
         "attached_at" => rank_a.into(), rank_b.into(),
@@ -959,7 +1021,11 @@ fn shape_tag_2d(s: &Shape2d) -> u64 {
     }
 }
 
-fn diff_shape_geometry_2d(id: ShapeId, a: &Shape2d, b: &Shape2d) -> Option<WorldStateDiff2d> {
+fn diff_shape_geometry_2d<Pos>(
+    id: ShapeId,
+    a: &Shape2d,
+    b: &Shape2d,
+) -> Option<WorldStateDiff2d<Pos>> {
     if let Some(d) = check_bits_shape(id, "shape.kind", shape_tag_2d(a), shape_tag_2d(b)) {
         return Some(d);
     }
@@ -1028,344 +1094,13 @@ fn diff_shape_geometry_2d(id: ShapeId, a: &Shape2d, b: &Shape2d) -> Option<World
     }
 }
 
-fn joint_kind_tag_2d(k: JointKind2d) -> u64 {
-    match k {
-        JointKind2d::Revolute { .. } => 0,
-        JointKind2d::Distance { .. } => 1,
-        JointKind2d::Weld { .. } => 2,
-        JointKind2d::Prismatic { .. } => 3,
-        JointKind2d::Motor { .. } => 4,
-        JointKind2d::Wheel { .. } => 5,
-        JointKind2d::Filter => 6,
-        JointKind2d::Mover { .. } => 7,
-        JointKind2d::Pogo { .. } => 8,
-    }
-}
-
-fn diff_joint_record_2d(
-    id: JointId,
-    a: &JointRecord2d,
-    b: &JointRecord2d,
-) -> Option<WorldStateDiff2d> {
-    if let Some(d) = check_bits_joint(id, "last_h", f32_bits(a.last_h), f32_bits(b.last_h)) {
-        return Some(d);
-    }
-    let (da, db) = (&a.desc, &b.desc);
-    if let Some(d) = first_diff!(check_bits_joint, id;
-        "body_a" => da.body_a.raw(), db.body_a.raw(),
-        "body_b" => da.body_b.raw(), db.body_b.raw(),
-        "kind" => joint_kind_tag_2d(da.kind), joint_kind_tag_2d(db.kind),
-        "break_force" => f32_bits(da.break_force.unwrap_or(0.)), f32_bits(db.break_force.unwrap_or(0.)),
-        "break_torque" => f32_bits(da.break_torque.unwrap_or(0.)), f32_bits(db.break_torque.unwrap_or(0.)),
-        "break_impulse" => f32_bits(da.break_impulse.unwrap_or(0.)), f32_bits(db.break_impulse.unwrap_or(0.)),
-        "limit_hertz" => f32_bits(da.limit_spring.map_or(0., |s| s.hertz)), f32_bits(db.limit_spring.map_or(0., |s| s.hertz)),
-        "limit_damping_ratio" => f32_bits(da.limit_spring.map_or(0., |s| s.damping_ratio)), f32_bits(db.limit_spring.map_or(0., |s| s.damping_ratio)),
-        "hertz" => f32_bits(da.hertz), f32_bits(db.hertz),
-        "damping_ratio" => f32_bits(da.damping_ratio), f32_bits(db.damping_ratio),
-        "collide_connected" => u64::from(da.collide_connected), u64::from(db.collide_connected),
-        "user_data" => da.user_data, db.user_data,
-    ) {
-        return Some(d);
-    }
-
-    match (da.kind, db.kind) {
-        (
-            JointKind2d::Revolute {
-                local_anchor_a: la1,
-                local_anchor_b: lb1,
-                reference_angle: ra1,
-                enable_limit: el1,
-                lower_angle: lo1,
-                upper_angle: hi1,
-                enable_motor: em1,
-                motor_speed: ms1,
-                max_motor_torque: mt1,
-            },
-            JointKind2d::Revolute {
-                local_anchor_a: la2,
-                local_anchor_b: lb2,
-                reference_angle: ra2,
-                enable_limit: el2,
-                lower_angle: lo2,
-                upper_angle: hi2,
-                enable_motor: em2,
-                motor_speed: ms2,
-                max_motor_torque: mt2,
-            },
-        ) => {
-            if let Some(d) = first_diff!(check_bits_joint, id;
-                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
-                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
-                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
-                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
-                "reference_angle" => f32_bits(ra1), f32_bits(ra2),
-                "enable_limit" => u64::from(el1), u64::from(el2),
-                "lower_angle" => f32_bits(lo1), f32_bits(lo2),
-                "upper_angle" => f32_bits(hi1), f32_bits(hi2),
-                "enable_motor" => u64::from(em1), u64::from(em2),
-                "motor_speed" => f32_bits(ms1), f32_bits(ms2),
-                "max_motor_torque" => f32_bits(mt1), f32_bits(mt2),
-            ) {
-                return Some(d);
-            }
-        }
-        (
-            JointKind2d::Distance {
-                local_anchor_a: la1,
-                local_anchor_b: lb1,
-                length: l1,
-                min_length: mn1,
-                max_length: mx1,
-            },
-            JointKind2d::Distance {
-                local_anchor_a: la2,
-                local_anchor_b: lb2,
-                length: l2,
-                min_length: mn2,
-                max_length: mx2,
-            },
-        ) => {
-            if let Some(d) = first_diff!(check_bits_joint, id;
-                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
-                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
-                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
-                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
-                "length" => f32_bits(l1), f32_bits(l2),
-                "min_length" => f32_bits(mn1), f32_bits(mn2),
-                "max_length" => f32_bits(mx1), f32_bits(mx2),
-            ) {
-                return Some(d);
-            }
-        }
-        (
-            JointKind2d::Weld {
-                local_anchor_a: la1,
-                local_anchor_b: lb1,
-                reference_angle: ra1,
-            },
-            JointKind2d::Weld {
-                local_anchor_a: la2,
-                local_anchor_b: lb2,
-                reference_angle: ra2,
-            },
-        ) => {
-            if let Some(d) = first_diff!(check_bits_joint, id;
-                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
-                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
-                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
-                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
-                "reference_angle" => f32_bits(ra1), f32_bits(ra2),
-            ) {
-                return Some(d);
-            }
-        }
-        (
-            JointKind2d::Prismatic {
-                local_anchor_a: la1,
-                local_anchor_b: lb1,
-                local_axis_a: ax1,
-                reference_angle: ra1,
-                enable_limit: el1,
-                lower_translation: lo1,
-                upper_translation: hi1,
-                enable_motor: em1,
-                motor_speed: ms1,
-                max_motor_force: mf1,
-            },
-            JointKind2d::Prismatic {
-                local_anchor_a: la2,
-                local_anchor_b: lb2,
-                local_axis_a: ax2,
-                reference_angle: ra2,
-                enable_limit: el2,
-                lower_translation: lo2,
-                upper_translation: hi2,
-                enable_motor: em2,
-                motor_speed: ms2,
-                max_motor_force: mf2,
-            },
-        ) => {
-            if let Some(d) = first_diff!(check_bits_joint, id;
-                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
-                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
-                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
-                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
-                "local_axis_a.x" => f32_bits(ax1.x), f32_bits(ax2.x),
-                "local_axis_a.y" => f32_bits(ax1.y), f32_bits(ax2.y),
-                "reference_angle" => f32_bits(ra1), f32_bits(ra2),
-                "enable_limit" => u64::from(el1), u64::from(el2),
-                "lower_translation" => f32_bits(lo1), f32_bits(lo2),
-                "upper_translation" => f32_bits(hi1), f32_bits(hi2),
-                "enable_motor" => u64::from(em1), u64::from(em2),
-                "motor_speed" => f32_bits(ms1), f32_bits(ms2),
-                "max_motor_force" => f32_bits(mf1), f32_bits(mf2),
-            ) {
-                return Some(d);
-            }
-        }
-        (
-            JointKind2d::Motor {
-                linear_offset: lo1,
-                angular_offset: ao1,
-                max_force: mf1,
-                max_torque: mt1,
-                correction_factor: cf1,
-            },
-            JointKind2d::Motor {
-                linear_offset: lo2,
-                angular_offset: ao2,
-                max_force: mf2,
-                max_torque: mt2,
-                correction_factor: cf2,
-            },
-        ) => {
-            if let Some(d) = first_diff!(check_bits_joint, id;
-                "linear_offset.x" => f32_bits(lo1.x), f32_bits(lo2.x),
-                "linear_offset.y" => f32_bits(lo1.y), f32_bits(lo2.y),
-                "angular_offset" => f32_bits(ao1), f32_bits(ao2),
-                "max_force" => f32_bits(mf1), f32_bits(mf2),
-                "max_torque" => f32_bits(mt1), f32_bits(mt2),
-                "correction_factor" => f32_bits(cf1), f32_bits(cf2),
-            ) {
-                return Some(d);
-            }
-        }
-        (
-            JointKind2d::Wheel {
-                local_anchor_a: la1,
-                local_anchor_b: lb1,
-                local_axis_a: ax1,
-                enable_limit: el1,
-                lower_translation: lo1,
-                upper_translation: hi1,
-                enable_motor: em1,
-                motor_speed: ms1,
-                max_motor_torque: mt1,
-                spring_hertz: sh1,
-                spring_damping_ratio: sd1,
-            },
-            JointKind2d::Wheel {
-                local_anchor_a: la2,
-                local_anchor_b: lb2,
-                local_axis_a: ax2,
-                enable_limit: el2,
-                lower_translation: lo2,
-                upper_translation: hi2,
-                enable_motor: em2,
-                motor_speed: ms2,
-                max_motor_torque: mt2,
-                spring_hertz: sh2,
-                spring_damping_ratio: sd2,
-            },
-        ) => {
-            if let Some(d) = first_diff!(check_bits_joint, id;
-                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
-                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
-                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
-                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
-                "local_axis_a.x" => f32_bits(ax1.x), f32_bits(ax2.x),
-                "local_axis_a.y" => f32_bits(ax1.y), f32_bits(ax2.y),
-                "enable_limit" => u64::from(el1), u64::from(el2),
-                "lower_translation" => f32_bits(lo1), f32_bits(lo2),
-                "upper_translation" => f32_bits(hi1), f32_bits(hi2),
-                "enable_motor" => u64::from(em1), u64::from(em2),
-                "motor_speed" => f32_bits(ms1), f32_bits(ms2),
-                "max_motor_torque" => f32_bits(mt1), f32_bits(mt2),
-                "spring_hertz" => f32_bits(sh1), f32_bits(sh2),
-                "spring_damping_ratio" => f32_bits(sd1), f32_bits(sd2),
-            ) {
-                return Some(d);
-            }
-        }
-        (
-            JointKind2d::Mover {
-                target_linear_velocity: tv1,
-                max_force: mf1,
-            },
-            JointKind2d::Mover {
-                target_linear_velocity: tv2,
-                max_force: mf2,
-            },
-        ) => {
-            if let Some(d) = first_diff!(check_bits_joint, id;
-                "target_linear_velocity.x" => f32_bits(tv1.x), f32_bits(tv2.x),
-                "target_linear_velocity.y" => f32_bits(tv1.y), f32_bits(tv2.y),
-                "max_force.x" => f32_bits(mf1.x), f32_bits(mf2.x),
-                "max_force.y" => f32_bits(mf1.y), f32_bits(mf2.y),
-            ) {
-                return Some(d);
-            }
-        }
-        (
-            JointKind2d::Pogo {
-                local_anchor_a: la1,
-                local_anchor_b: lb1,
-                local_axis_a: ax1,
-                rest_length: rl1,
-                spring_hertz: sh1,
-                spring_damping_ratio: sd1,
-            },
-            JointKind2d::Pogo {
-                local_anchor_a: la2,
-                local_anchor_b: lb2,
-                local_axis_a: ax2,
-                rest_length: rl2,
-                spring_hertz: sh2,
-                spring_damping_ratio: sd2,
-            },
-        ) => {
-            if let Some(d) = first_diff!(check_bits_joint, id;
-                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
-                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
-                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
-                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
-                "local_axis_a.x" => f32_bits(ax1.x), f32_bits(ax2.x),
-                "local_axis_a.y" => f32_bits(ax1.y), f32_bits(ax2.y),
-                "rest_length" => f32_bits(rl1), f32_bits(rl2),
-                "spring_hertz" => f32_bits(sh1), f32_bits(sh2),
-                "spring_damping_ratio" => f32_bits(sd1), f32_bits(sd2),
-            ) {
-                return Some(d);
-            }
-        }
-        _ => {}
-    }
-
-    if let Some(d) = check_bits_joint(
-        id,
-        "spring.present",
-        u64::from(a.spring.is_some()),
-        u64::from(b.spring.is_some()),
-    ) {
-        return Some(d);
-    }
-    if let (Some(sa), Some(sb)) = (a.spring, b.spring)
-        && let Some(d) = first_diff!(check_bits_joint, id;
-            "spring.hertz" => f32_bits(sa.hertz), f32_bits(sb.hertz),
-            "spring.damping_ratio" => f32_bits(sa.damping_ratio), f32_bits(sb.damping_ratio),
-            "spring.target" => f32_bits(sa.target), f32_bits(sb.target),
-            "spring.max_effort_present" => u64::from(sa.max_effort.is_some()), u64::from(sb.max_effort.is_some()),
-            "spring.max_effort" => f32_bits(sa.max_effort.unwrap_or(0.0)), f32_bits(sb.max_effort.unwrap_or(0.0)),
-        )
-    {
-        return Some(d);
-    }
-
-    first_diff!(check_bits_joint, id;
-        "linear_impulse.x" => f32_bits(a.linear_impulse.x), f32_bits(b.linear_impulse.x),
-        "linear_impulse.y" => f32_bits(a.linear_impulse.y), f32_bits(b.linear_impulse.y),
-        "angular_impulse" => f32_bits(a.angular_impulse), f32_bits(b.angular_impulse),
-        "motor_impulse" => f32_bits(a.motor_impulse), f32_bits(b.motor_impulse),
-        "limit_impulse" => f32_bits(a.limit_impulse), f32_bits(b.limit_impulse),
-        "spring_impulse" => f32_bits(a.spring_impulse), f32_bits(b.spring_impulse),
-    )
-}
-
-fn diff_contact_record_2d(
+mod joints;
+use joints::diff_joint_record_2d;
+fn diff_contact_record_2d<Pos>(
     shapes: [ShapeId; 2],
     a: &ContactRecord2d,
     b: &ContactRecord2d,
-) -> Option<WorldStateDiff2d> {
+) -> Option<WorldStateDiff2d<Pos>> {
     for (field, x, y) in [
         ("body_a", a.body_a.raw(), b.body_a.raw()),
         ("body_b", a.body_b.raw(), b.body_b.raw()),

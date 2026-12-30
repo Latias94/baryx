@@ -229,17 +229,13 @@ fn projected_width_2d(shape: &Shape2d, tf: Transform2, perp: Vec2) -> f32 {
 }
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    #[allow(clippy::too_many_arguments)]
-    fn explode_core<P>(
+    fn explode_core(
         &mut self,
-        blast_world: DVec2,
-        world_origin: Option<DVec2>,
-        blast_local: Vec2,
-
-        desc: ExplosionDesc2d<'_, P>,
-        scratch: &mut ExplosionScratch2d<P>,
-        point: impl Fn(Vec2) -> P,
+        desc: ExplosionDesc2d<'_, Pos>,
+        scratch: &mut ExplosionScratch2d<Pos>,
     ) -> Result<usize, PhysicsError> {
+        let blast_world = desc.position.to_dvec2();
+        let blast_local = desc.position.sub_to_f32(self.origin);
         scratch.samples.clear();
         scratch.candidates.clear();
         scratch.pending.clear();
@@ -273,18 +269,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if filter.body_types == 0 {
             return Ok(0);
         }
-        let blast_local_f64 = if let Some(orig) = world_origin {
-            DVec2::new(blast_world.x - orig.x, blast_world.y - orig.y)
-        } else {
-            DVec2::new(f64::from(blast_local.x), f64::from(blast_local.y))
-        };
+        let blast_local_f64 = blast_world - self.local_origin();
         if !blast_local_f64.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
         // In `World2dF64`, use a conservative outward-rounded `f32` broadphase query AABB so
         // far-origin explosions (e.g. `1e8 m` from local origin) never lose candidates to ULP
         // rounding before exact `f64`-rebased distance evaluation.
-        let query_box = if world_origin.is_some() {
+        let query_box = if Pos::DOUBLE {
             let ext64 = f64::from(extent);
             let min_x = blast_local_f64.x - ext64;
             let max_x = blast_local_f64.x + ext64;
@@ -397,15 +389,29 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         ..desc.filter
                     };
                     let max_t = max_f32(ray_len - 1.0e-4, 0.0);
-                    let occluded = self.cast_occlusion_ray(
-                        blast_world,
-                        blast_local_f64,
-                        blast_local,
-                        ray_dir,
-                        max_t,
-                        occ_filter,
-                        Some(body_id),
-                    );
+                    let exclude_target = |_, body| body != body_id;
+                    let occluded = if Pos::DOUBLE {
+                        let limit = f64::from(max_t);
+                        self.cast_ray_f64_with_predicate(
+                            blast_world,
+                            ray_dir,
+                            limit,
+                            occ_filter,
+                            exclude_target,
+                        )?
+                        .is_some_and(|hit| hit.t < limit)
+                    } else {
+                        self.cast_ray_with_predicate(
+                            Ray2d {
+                                origin: blast_local,
+                                dir: ray_dir,
+                                max_t,
+                            },
+                            occ_filter,
+                            exclude_target,
+                        )?
+                        .is_some()
+                    };
                     if occluded {
                         continue;
                     }
@@ -447,7 +453,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 scratch.samples.push(ExplosionDamageSample2d {
                     body: body_id,
                     shape: ShapeId::from_raw(s_idx, generation),
-                    point: point(closest_rel),
+                    point: desc.position.add_f32(closest_rel),
                     impulse,
                     local_point: b.transform.q.inv_rotate(closest_rel - body_p_rel),
                     local_impulse: b.transform.q.inv_rotate(impulse),
@@ -501,78 +507,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             b.ang_vel = final_w;
         }
         Ok(committed.len())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn cast_occlusion_ray(
-        &self,
-        blast_world: DVec2,
-        blast_local_f64: DVec2,
-        blast_local: Vec2,
-
-        dir: Vec2,
-        max_t: f32,
-        filter: QueryFilter2d<'_>,
-        extra: Option<BodyId>,
-    ) -> bool {
-        if Pos::DOUBLE {
-            let direction = RayDirection2d::new(dir);
-            let max_t_f64 = f64::from(max_t);
-            let test = |s_idx: u32| -> bool {
-                let Some(s) = self.shapes.get(s_idx as usize) else {
-                    return false;
-                };
-                if !s.alive || Some(s.body_id) == extra || !filter.accepts(self, s_idx, s) {
-                    return false;
-                }
-                let bi = s.body_id.index as usize;
-                let b = &self.bodies[bi];
-                if b.quarantined {
-                    return false;
-                }
-                let tf = Transform2 {
-                    p: Vec2::ZERO,
-                    q: b.transform.q * s.local_transform.q,
-                };
-                let rel_origin = -self.fixture_offset(s, blast_world).sub_to_f32(DVec2::ZERO);
-                if !rel_origin.is_finite() {
-                    return false;
-                }
-                direction
-                    .cast(&s.shape, tf, rel_origin, max_t)
-                    .is_some_and(|h| f64::from(h.t) < max_t_f64)
-            };
-            {
-                let mut hit = false;
-                bvh::visit_hybrid_ray(
-                    self.static_bvh.committed(),
-                    blast_local_f64,
-                    dir,
-                    max_t_f64,
-                    filter.collision,
-                    self.config.simd_mode,
-                    |id, _| {
-                        if !hit && test(id) {
-                            hit = true;
-                            return Some(0.0);
-                        }
-                        None
-                    },
-                );
-                hit
-            }
-        } else {
-            let ray = Ray2d {
-                origin: blast_local,
-                dir,
-                max_t,
-            };
-            match extra {
-                Some(id) => self.cast_ray_impl::<false>(ray, filter, |_, body| body != id),
-                None => self.cast_ray_impl::<true>(ray, filter, |_, _| true),
-            }
-            .is_some()
-        }
     }
 
     fn wind_inv_dt(&self) -> f32 {
@@ -891,7 +825,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(())
     }
 }
-impl World2d {
+impl<P: WorldPos2> World2dCore<P> {
     /// Applies a radial blast impulse to all dynamic bodies matching `desc.filter` within
     /// `desc.radius + desc.falloff`, returning the number of distinct bodies affected.
     ///
@@ -902,7 +836,7 @@ impl World2d {
     /// Returns [`PhysicsError::NonFinite`] if any numeric parameter or resulting velocity is
     /// non-finite, or [`PhysicsError::InvalidParameter`] if `radius < 0.0`, `falloff < 0.0`,
     /// or `desc.filter.body_types` contains unknown bits.
-    pub fn explode(&mut self, desc: ExplosionDesc2d<'_, Vec2>) -> Result<usize, PhysicsError> {
+    pub fn explode(&mut self, desc: ExplosionDesc2d<'_, P>) -> Result<usize, PhysicsError> {
         Ok(self
             .explode_with_scratch(desc, &mut ExplosionScratch2d::default())?
             .affected_bodies)
@@ -910,17 +844,10 @@ impl World2d {
     /// Apply a blast with reusable buffers and optional per-fixture samples.
     pub fn explode_with_scratch(
         &mut self,
-        desc: ExplosionDesc2d<'_>,
-        scratch: &mut ExplosionScratch2d,
+        desc: ExplosionDesc2d<'_, P>,
+        scratch: &mut ExplosionScratch2d<P>,
     ) -> Result<ExplosionReport2d, PhysicsError> {
-        let result = self.explode_core(
-            desc.position.into(),
-            None,
-            desc.position,
-            desc,
-            scratch,
-            |v| desc.position + v,
-        );
+        let result = self.explode_core(desc, scratch);
         scratch.finish(result)
     }
 }
@@ -964,34 +891,6 @@ fn accumulate_polygon_wind(
         let edge_lever = body_q.rotate(edge_body_local - body_local_center);
         *total_force += f_edge;
         *total_torque += edge_lever.perp_dot(f_edge);
-    }
-}
-
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Applies a radial blast impulse in authoritative `f64` world coordinates, returning the
-    /// number of distinct dynamic bodies affected.
-    pub fn explode(&mut self, desc: ExplosionDesc2d<'_, DVec2>) -> Result<usize, PhysicsError> {
-        Ok(self
-            .explode_with_scratch(desc, &mut ExplosionScratch2d::default())?
-            .affected_bodies)
-    }
-    /// Apply a blast in absolute coordinates using reusable buffers.
-    pub fn explode_with_scratch(
-        &mut self,
-        desc: ExplosionDesc2d<'_, DVec2>,
-        scratch: &mut ExplosionScratch2d<DVec2>,
-    ) -> Result<ExplosionReport2d, PhysicsError> {
-        let result = self.explode_core(
-            desc.position,
-            Some(self.origin),
-            desc.position.sub_to_f32(self.origin),
-            desc,
-            scratch,
-            |v| desc.position.offset(v),
-        );
-
-        scratch.finish(result)
     }
 }
 

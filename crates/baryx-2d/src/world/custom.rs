@@ -456,6 +456,31 @@ impl Custom2d {
         }
     }
 
+    pub(super) fn visit_solve_edges(
+        &self,
+        ids: &IdPool,
+        bodies: &BodyStore<impl WorldPos2>,
+        mut join: impl FnMut(BodyId, BodyId),
+        dense: impl Fn(BodyId) -> Option<usize>,
+    ) {
+        for block in &self.blocks {
+            if !block.block_is_active(ids, bodies) {
+                continue;
+            }
+            let mut active = block
+                .object
+                .bodies()
+                .iter()
+                .chain(&block.supports)
+                .copied()
+                .filter(|id| ids.is_valid(id.index, id.generation) && dense(*id).is_some());
+            if let Some(first) = active.next() {
+                for id in active {
+                    join(first, id);
+                }
+            }
+        }
+    }
     pub(super) fn connect(
         &self,
         islands: &mut ActiveIslands,

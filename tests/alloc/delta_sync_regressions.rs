@@ -122,7 +122,7 @@ mod two {
             fn pair() -> ($world, $world, BodyId) {
                 let mut src = <$world>::try_with_config(Vec2::ZERO, Default::default()).unwrap();
                 let mut dst = <$world>::try_with_config(Vec2::ZERO, Default::default()).unwrap();
-                let desc = BodyDesc2d::dynamic_at(Vec2::ZERO);
+                let desc = BodyDesc2d::dynamic_at(Default::default());
                 let id = src.create_body(desc).unwrap();
                 assert_eq!(dst.create_body(desc).unwrap(), id);
                 (src, dst, id)
@@ -216,7 +216,7 @@ mod two {
             fn reusable_delta_frame_matches_wire_decoder_and_rejects_corruption() {
                 let _guard = crate::MEASURE.lock().unwrap();
                 let (mut src, mut dst, id) = pair();
-                let desc = BodyDesc2d::dynamic_at(Vec2::X);
+                let desc = BodyDesc2d::dynamic_at(WorldPos2::from_dvec2(Vec2::X.into()));
                 let removed = src.create_body(desc).unwrap();
                 assert_eq!(dst.create_body(desc).unwrap(), removed);
                 let mut enc = <$encoder>::new();
