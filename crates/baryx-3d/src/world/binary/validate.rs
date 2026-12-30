@@ -371,3 +371,207 @@ pub(super) fn restore<P: WorldPos3>(
     }
     w.publish()
 }
+
+fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
+    let s = &w.s;
+    finite(s.gravity.is_finite())?;
+    for state in &s.sets.awake_set.states {
+        finite(state.lin_vel.is_finite() && state.ang_vel.is_finite())?;
+    }
+    check(s.sets.awake_set.sims.len() == s.sets.awake_set.states.len())?;
+    check(s.sets.awake_set.sims.len() == s.sets.awake_set.body_indices.len())?;
+
+    // Validate all three dynamic broadphase layers plus mounted static chunk TLAS/BLAS trees.
+    w.layers.awake.validate_invariants()?;
+    w.layers.sleeping.validate_invariants()?;
+    w.layers.static_tree.validate_invariants()?;
+    s.chunks.tree.validate_invariants()?;
+    let mut non_empty_chunks = 0usize;
+    for c in &s.chunks.entries {
+        c.blas.tree.validate_invariants()?;
+        if c.blas.tree.leaf_count() > 0 {
+            non_empty_chunks += 1;
+        }
+    }
+    check(s.chunks.tree.leaf_count() == non_empty_chunks)?;
+
+    // Validate shape -> proxy bijection and active counts across all 3 spatial layers.
+    let mut awake_count = 0usize;
+    let mut sleeping_count = 0usize;
+    let mut static_count = 0usize;
+    let span = s.shapes.len().max(w.proxies_by_shape.len());
+    for i in 0..span {
+        let sh = s.shapes.get(i);
+        let proxy = w.proxies_by_shape.get(i).copied().flatten();
+        let owner = sh
+            .filter(|sh| !sh.id.is_null())
+            .map_or(ProxyOwner::Disabled, |sh| sh.proxy_owner);
+        match (owner, proxy) {
+            (ProxyOwner::Disabled, None) => {}
+            (ProxyOwner::Awake | ProxyOwner::Sleeping | ProxyOwner::Static, Some(pid)) => {
+                let sh = sh.ok_or(BAD)?;
+                let tree = w.layers.tree(owner);
+                let p = tree.proxy(pid).ok_or(BAD)?;
+                check(p.leaf_id == i as u32 && p.filter == sh.data().filter)?;
+                match owner {
+                    ProxyOwner::Awake => awake_count += 1,
+                    ProxyOwner::Sleeping => sleeping_count += 1,
+                    ProxyOwner::Static => static_count += 1,
+                    ProxyOwner::Disabled => {}
+                }
+            }
+            _ => return Err(BAD),
+        }
+    }
+    check(
+        awake_count == w.layers.awake.active_count()
+            && sleeping_count == w.layers.sleeping.active_count()
+            && static_count == w.layers.static_tree.active_count(),
+    )?;
+
+    // Validate ignored body pairs, mass overrides, compounds, passage tables, and sensor cache.
+    let mut prev_ignored = None;
+    for (&(a, b), &mask) in s.ignored.entries().iter().zip(s.ignored.masks()) {
+        s.slot(a)?;
+        s.slot(b)?;
+        check(a < b && mask != 0 && prev_ignored.is_none_or(|p| p < (a, b)))?;
+        prev_ignored = Some((a, b));
+    }
+    let mut prev_override = None;
+    for &(id, (center, inv_mass, inertia)) in &s.ids.overrides {
+        let slot = s.slot(id)?;
+        check(
+            slot.body_type() == BodyType::Dynamic
+                && inv_mass >= 0.0
+                && prev_override.is_none_or(|p| p < id),
+        )?;
+        finite(center.is_finite() && inv_mass.is_finite())?;
+        if inv_mass > 0.0 {
+            check(valid_inertia(inertia))?;
+        } else {
+            check(inertia == SymMat3::ZERO)?;
+        }
+        prev_override = Some(id);
+    }
+    let mut bound = BTreeSet::new();
+    let mut prev_handle: Option<CompoundHandle3d> = None;
+    for b in &s.ids.compounds.0 {
+        s.editable(b.handle.body)?;
+        check(
+            prev_handle.is_none_or(|p| p < b.handle) && b.shapes.len() == b.ids.generations().len(),
+        )?;
+        for (&g, &sid) in b.ids.generations().iter().zip(&b.shapes) {
+            check((g & 1 == 0) == sid.is_none())?;
+            if let Some(id) = sid {
+                check(s.shape(id)?.owner == b.handle.body && bound.insert(id))?;
+            }
+        }
+        prev_handle = Some(b.handle);
+    }
+    let p = &s.passage;
+    for (idx, &(sid, bid, n, _)) in p.surfaces.iter().enumerate() {
+        let sh = s.shape(sid)?;
+        let owner_slot = s.slot(bid)?;
+        let norm_sq = n.length_squared();
+        check(
+            sh.owner == bid
+                && !sh.data().is_sensor
+                && owner_slot.body_type() != BodyType::Dynamic
+                && norm_sq.is_finite()
+                && (0.98..=1.02).contains(&norm_sq)
+                && (idx == 0 || p.surfaces[idx - 1].0 < sid),
+        )?;
+    }
+    for list in [&p.active, &p.requests] {
+        for (idx, &x) in list.iter().enumerate() {
+            check(
+                p.surfaces.binary_search_by_key(&x.0, |y| y.0).is_ok()
+                    && s.shape(x.2)?.owner == x.1
+                    && (idx == 0 || list[idx - 1] < x),
+            )?;
+        }
+    }
+    for (idx, &(pair, v)) in p.latches.iter().enumerate() {
+        check(v != 0 && pair[0] != pair[1] && (idx == 0 || p.latches[idx - 1].0 < pair))?;
+        for id in pair {
+            if id.generation & 1 != 0 {
+                s.shape(id)?;
+            } else {
+                #[cfg(feature = "articulation")]
+                check(s.trees.has_collider(id))?;
+                #[cfg(not(feature = "articulation"))]
+                return Err(BAD);
+            }
+        }
+    }
+    for e in &s.sensors.prev {
+        check(e.sensor_shape != e.visitor_shape && e.sensor_body != e.visitor_body)?;
+    }
+    #[cfg(feature = "articulation")]
+    s.trees.validate_invariants(s)?;
+    if !w.broad.relink {
+        for &i in &s.sets.awake_set.body_indices {
+            if s.slots.get(i as usize).ok_or(BAD)?.body_type() == BodyType::Dynamic {
+                check(w.islands.island_of(i).is_some())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    /// Verifies internal topology, solver-set storage, broadphase BVH4 layers, proxy ownership,
+    /// streaming chunks, constraints, articulations, and handle-generation invariants without
+    /// mutating the world.
+    pub fn validate_invariants(&self) -> Res {
+        bodies(self)?;
+        constraints(&self.s)?;
+        chunks(&self.s)?;
+        live_bindings_and_proxies(self)
+    }
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+    use geom::{Box3d, Sphere3d};
+
+    #[test]
+    fn live_validate_invariants_accepts_healthy_and_rejects_corrupted_state() {
+        let mut w = World3d::new();
+        let floor = w
+            .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        w.attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(10.0, 0.5, 10.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+        let dyn_body = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5, 0.0)))
+            .unwrap();
+        w.attach_shape(
+            dyn_body,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w.validate_invariants().unwrap();
+        w.step(1.0 / 60.0).unwrap();
+        w.validate_invariants().unwrap();
+
+        // Corrupt proxy bijection -> must fail.
+        let saved = w.proxies_by_shape[0].take();
+        assert!(w.validate_invariants().is_err());
+        w.proxies_by_shape[0] = saved;
+        w.validate_invariants().unwrap();
+
+        // Corrupt awake velocity with NaN -> must fail.
+        let prev_v = w.s.sets.awake_set.states[0].lin_vel;
+        w.s.sets.awake_set.states[0].lin_vel = Vec3::new(f32::NAN, 0.0, 0.0);
+        assert!(w.validate_invariants().is_err());
+        w.s.sets.awake_set.states[0].lin_vel = prev_v;
+        w.validate_invariants().unwrap();
+    }
+}

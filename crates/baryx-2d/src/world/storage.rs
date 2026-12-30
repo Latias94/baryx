@@ -527,6 +527,116 @@ impl<P: WorldPos2> BodyStore<P> {
             self.pool.slabs.push(slab);
         }
     }
+
+    pub(super) fn validate_invariants(
+        &self,
+        slots: &PagedCowVec<BodySlot, 256>,
+        active: &[usize],
+    ) -> Result<(), PhysicsError> {
+        use PhysicsError::InvalidHandle;
+        if self.locations.len() != slots.len() {
+            return Err(InvalidHandle);
+        }
+        let awake = &self.sets.awake_set;
+        if awake.sims.len() != awake.body_indices.len()
+            || awake.sims.len() != awake.states.len()
+            || awake.sims.len() != active.len()
+        {
+            return Err(InvalidHandle);
+        }
+        let mut statics_seen = 0usize;
+        let mut disabled_seen = 0usize;
+        for i in 0..self.locations.len() {
+            let slot = *slots.get(i).ok_or(InvalidHandle)?;
+            let loc = *self.locations.get(i).ok_or(InvalidHandle)?;
+            if !slot.is_alive() {
+                if P::DOUBLE {
+                    if loc.set != SET_DISABLED || loc.local != i as u32 {
+                        return Err(InvalidHandle);
+                    }
+                } else if loc.set != NULL_INDEX || loc.local != NULL_INDEX {
+                    return Err(InvalidHandle);
+                }
+                continue;
+            }
+            let b = self.get(i).ok_or(InvalidHandle)?;
+            if b.disabled || b.quarantined {
+                if loc.set != SET_DISABLED || loc.local != i as u32 {
+                    return Err(InvalidHandle);
+                }
+                disabled_seen += usize::from(b.disabled);
+            } else if slot.body_type() == BodyType::Static {
+                if loc.set != SET_STATIC || loc.local != i as u32 {
+                    return Err(InvalidHandle);
+                }
+                statics_seen += 1;
+            } else if b.awake {
+                if loc.set != SET_AWAKE
+                    || awake.body_indices.get(loc.local as usize) != Some(&(i as u32))
+                {
+                    return Err(InvalidHandle);
+                }
+            } else {
+                if loc.set < FIRST_SLEEPING_SET {
+                    return Err(InvalidHandle);
+                }
+                let slab = self
+                    .sets
+                    .sleeping_directory()
+                    .get((loc.set - FIRST_SLEEPING_SET) as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(InvalidHandle)?;
+                if slab.body_indices.get(loc.local as usize) != Some(&(i as u32)) {
+                    return Err(InvalidHandle);
+                }
+            }
+        }
+        let mut root_counts = alloc::vec![0u32; self.roots.members.len()];
+        let mut distinct = 0usize;
+        for (local, (&body_idx, &root)) in awake.body_indices.iter().zip(&awake.states).enumerate()
+        {
+            let loc = *self.locations.get(body_idx as usize).ok_or(InvalidHandle)?;
+            if loc.set != SET_AWAKE || loc.local as usize != local {
+                return Err(InvalidHandle);
+            }
+            if root != NULL_INDEX {
+                let r = root as usize;
+                let count = root_counts.get_mut(r).ok_or(InvalidHandle)?;
+                distinct += usize::from(*count == 0);
+                *count += 1;
+            }
+        }
+        if distinct != self.roots.distinct || root_counts != self.roots.members {
+            return Err(InvalidHandle);
+        }
+        let mut islands_seen = 0usize;
+        let mut sleeping_seen = 0usize;
+        for (d, entry) in self.sets.sleeping_directory().iter().enumerate() {
+            let Some(slab) = entry else {
+                continue;
+            };
+            if slab.sims.is_empty() || slab.sims.len() != slab.body_indices.len() {
+                return Err(InvalidHandle);
+            }
+            let set = FIRST_SLEEPING_SET + d as u32;
+            islands_seen += 1;
+            sleeping_seen += slab.sims.len();
+            for (local, &body_idx) in slab.body_indices.iter().enumerate() {
+                let loc = *self.locations.get(body_idx as usize).ok_or(InvalidHandle)?;
+                if loc.set != set || loc.local as usize != local {
+                    return Err(InvalidHandle);
+                }
+            }
+        }
+        if statics_seen != self.cold.statics
+            || disabled_seen != self.disabled
+            || islands_seen != self.islands
+            || sleeping_seen != self.sleeping
+        {
+            return Err(InvalidHandle);
+        }
+        Ok(())
+    }
 }
 impl<P: WorldPos2> Index<usize> for BodyStore<P> {
     type Output = BodyData2d;

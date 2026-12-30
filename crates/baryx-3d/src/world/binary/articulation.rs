@@ -319,6 +319,95 @@ impl<P: WorldPos3> Trees<P> {
     pub(in crate::world) fn has_collider(&self, id: ShapeId) -> bool {
         self.shape_ids.is_valid(id.index, !id.generation)
     }
+    pub(in crate::world) fn validate_invariants(&self, s: &State<P>) -> Res {
+        self.link_bvh.validate_invariants()?;
+        check(self.entries.len() == self.ids.live_count())?;
+        let mut seen_shapes = BTreeSet::new();
+        let mut prev_id: Option<ArticulationId> = None;
+        for e in &self.entries {
+            check(
+                self.ids.is_valid(e.id.0, e.id.1)
+                    && prev_id.is_none_or(|p| p < e.id)
+                    && e.sleep_time.is_finite()
+                    && e.sleep_time >= 0.0,
+            )?;
+            finite(valid_pos(e.origin))?;
+            let count = e.tree.link_count();
+            check(
+                count > 0
+                    && e.tree.states.len() == count
+                    && e.tree.drives.len() == count
+                    && e.tree.wrenches.len() == count
+                    && e.tree.soft_limits.len() == count
+                    && e.tree.feedforward_tau.len() == count
+                    && e.tree.soft_twist_branch.len() == count
+                    && e.tree.max_mass.is_finite()
+                    && e.tree.max_mass >= 0.0
+                    && e.tree.min_mass_moment.is_finite()
+                    && e.tree.min_mass_moment > 0.0
+                    && e.tree.gravity_compensation.is_finite()
+                    && (0.0..=1.0).contains(&e.tree.gravity_compensation),
+            )?;
+            let mut prev_pair = None;
+            for &(a, b) in &e.tree.disabled_pairs {
+                check(a < b && b < count && prev_pair.is_none_or(|p| p < (a, b)))?;
+                prev_pair = Some((a, b));
+            }
+            for (i, (link, st)) in e.tree.links.iter().zip(&e.tree.states).enumerate() {
+                check(link.parent < i.max(1))?;
+                finite(
+                    link.rest.p.is_finite()
+                        && link.com.is_finite()
+                        && st.world.p.is_finite()
+                        && st.v.linear.is_finite()
+                        && st.v.angular.is_finite()
+                        && st.joint.position.is_finite()
+                        && st.joint.velocity.is_finite(),
+                )?;
+                rotation(link.rest.q)?;
+                rotation(st.world.q)?;
+                rotation(st.joint.orientation)?;
+                for m in [&link.inertia, &link.st, &st.x] {
+                    finite(m.0.iter().flatten().all(|x| x.is_finite()))?;
+                }
+            }
+            let owner = e.id.body();
+            for c in e.shapes.iter() {
+                check(
+                    self.has_collider(c.id)
+                        && seen_shapes.insert(c.id)
+                        && c.link < count
+                        && self.shape_owners.get(c.id.index as usize) == Some(&owner),
+                )?;
+                validate_shape(&mut c.desc.clone(), BodyType::Dynamic)?;
+            }
+            prev_id = Some(e.id);
+        }
+        check(seen_shapes.len() == self.shape_ids.live_count())?;
+        for c in &self.cache {
+            let Key([a, b], _, _) = c.key;
+            check(a != b && (self.has_collider(a) || self.has_collider(b)))?;
+            for id in [a, b] {
+                if !self.has_collider(id) {
+                    check(
+                        id.generation & 1 == 1
+                            && s.ids
+                                .shape
+                                .generation_of(id.index)
+                                .is_some_and(|g| g == 0 || id.generation <= g),
+                    )?;
+                }
+            }
+            finite(
+                c.n.is_finite()
+                    && c.lambda.is_finite()
+                    && c.tangent.is_finite()
+                    && c.angular.is_finite()
+                    && c.last_h.is_finite(),
+            )?;
+        }
+        Ok(())
+    }
     pub(in crate::world) fn encode(
         &self,
         w: &mut BinaryWriter<'_>,

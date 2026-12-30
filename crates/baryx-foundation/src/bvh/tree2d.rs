@@ -77,12 +77,23 @@ pub struct Bvh4BuildScratch2d {
 }
 
 /// Compact 2D 4-wide `Bvh4` tree with inline bilateral 32-bit filters.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Bvh4Tree2d {
     pub(super) nodes: NodeStorage,
     pub(super) leaves: Vec<Bvh4Leaf2d>,
     pub(super) root_bounds: Aabb2,
     pub(super) root_filter: CollisionFilter,
+}
+
+impl Default for Bvh4Tree2d {
+    fn default() -> Self {
+        Self {
+            nodes: NodeStorage::default(),
+            leaves: Vec::new(),
+            root_bounds: Aabb2::EMPTY,
+            root_filter: CollisionFilter::NONE,
+        }
+    }
 }
 
 /// Immutable `Arc`-sharable 2D static chunk BLAS anchored to a discrete `f64` chunk origin.
@@ -131,6 +142,13 @@ fn longest_axis(ext: Vec2) -> usize {
 fn metric(area: Aabb2) -> f32 {
     area.half_perimeter()
 }
+#[inline(always)]
+fn area_contains(outer: Aabb2, inner: Aabb2) -> bool {
+    inner.min.x >= outer.min.x
+        && inner.min.y >= outer.min.y
+        && inner.max.x <= outer.max.x
+        && inner.max.y <= outer.max.y
+}
 
 impl Tree {
     pub(super) fn reserve_nodes(&mut self, n: usize) -> Result<(), PhysicsError> {
@@ -158,6 +176,10 @@ impl Tree {
     // The SIMD mask already includes both halves of the inline filter.
     #[inline(always)]
     fn accepts_lane(&self, _i: usize, _k: usize, _filter: CollisionFilter) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn node_filters_len_ok(&self) -> bool {
         true
     }
     /// Sweep a box along `dir` and refine each candidate against the current best hit.

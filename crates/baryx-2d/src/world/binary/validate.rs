@@ -1,6 +1,35 @@
-//! Cross-record invariants checked before any traversal by the engine.
+//! Cross-record invariants shared by binary decoding and live runtime validation.
 use super::*;
 use PhysicsError::{BinaryMalformed, InvalidHandle, InvalidParameter};
+
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Decoded {
+        origin: Option<DVec2>,
+        positions: &'a [DVec2],
+    },
+    Live,
+}
+
+impl Mode<'_> {
+    fn allow_retired_contacts(self, w: &World2dCore<impl WorldPos2>) -> bool {
+        matches!(self, Self::Live) && w.removals.retired
+    }
+
+    fn origin<Pos: WorldPos2>(self, w: &World2dCore<Pos>) -> Option<DVec2> {
+        match self {
+            Self::Decoded { origin, .. } => origin,
+            Self::Live => Pos::DOUBLE.then(|| w.origin.to_dvec2()),
+        }
+    }
+
+    fn position<Pos: WorldPos2>(self, w: &World2dCore<Pos>, i: usize) -> DVec2 {
+        match self {
+            Self::Decoded { positions, .. } => positions[i],
+            Self::Live => w.bodies.position(i),
+        }
+    }
+}
 
 // Published events and queued exits retain their original generations on reuse.
 pub(super) fn historical(pool: &IdPool, index: u32, generation: u32) -> Result<(), PhysicsError> {
@@ -36,16 +65,24 @@ fn shape(w: &World2dCore<impl WorldPos2>, id: ShapeId) -> Result<&ShapeRecord2d,
     }
     w.shapes.get(id.index as usize).ok_or(InvalidHandle)
 }
-fn contacts(w: &World2dCore<impl WorldPos2>) -> Result<(), PhysicsError> {
-    for stream in [&w.contacts, &w.sleeping_contacts] {
+fn contacts(w: &World2dCore<impl WorldPos2>, mode: Mode<'_>) -> Result<(), PhysicsError> {
+    let allow_retired = mode.allow_retired_contacts(w);
+    let mut live_sleeping_contacts = 0usize;
+    let mut live_sleeping_points = 0usize;
+    for (stream_idx, stream) in [&w.contacts, &w.sleeping_contacts].into_iter().enumerate() {
         if !stream.is_sorted_by(|a, b| a.key < b.key) {
             return Err(BinaryMalformed);
         }
         for c in stream {
+            if c.retired {
+                if !allow_retired {
+                    return Err(InvalidHandle);
+                }
+                continue;
+            }
             let a = shape(w, c.shape_a)?;
             let b = shape(w, c.shape_b)?;
-            if c.retired
-                || c.shape_a.index >= c.shape_b.index
+            if c.shape_a.index >= c.shape_b.index
                 || c.key != ContactKey2d::new(c.shape_a.index, c.shape_b.index)
                 || c.body_a == c.body_b
                 || c.body_a != a.body_id
@@ -65,12 +102,23 @@ fn contacts(w: &World2dCore<impl WorldPos2>) -> Result<(), PhysicsError> {
             {
                 return Err(BinaryMalformed);
             }
+            if stream_idx == 1 {
+                live_sleeping_contacts += 1;
+                live_sleeping_points += c.manifold.points().len();
+            }
         }
     }
-    if w.sleeping_contacts
-        .iter()
-        .any(|c| w.contacts.binary_search_by_key(&c.key, |v| v.key).is_ok())
+    if matches!(mode, Mode::Live)
+        && w.sleeping_totals != (live_sleeping_contacts, live_sleeping_points)
     {
+        return Err(BinaryMalformed);
+    }
+    if w.sleeping_contacts.iter().any(|c| {
+        !c.retired
+            && w.contacts
+                .binary_search_by_key(&c.key, |v| v.key)
+                .is_ok_and(|idx| !w.contacts[idx].retired)
+    }) {
         return Err(BinaryMalformed);
     }
     if !w.latches.is_sorted_by(|a, b| (a.a, a.b) < (b.a, b.b))
@@ -112,11 +160,8 @@ fn contacts(w: &World2dCore<impl WorldPos2>) -> Result<(), PhysicsError> {
     Ok(())
 }
 
-fn fixtures(
-    w: &World2dCore<impl WorldPos2>,
-    origin: Option<DVec2>,
-    positions: &[DVec2],
-) -> Result<(), PhysicsError> {
+fn fixtures<Pos: WorldPos2>(w: &World2dCore<Pos>, mode: Mode<'_>) -> Result<(), PhysicsError> {
+    let origin = mode.origin(w);
     let mut seen = alloc::vec![false; w.shapes.len()];
     for (i, b) in w.bodies.iter().enumerate() {
         let slot = w.body_slots.get(i).ok_or(InvalidHandle)?;
@@ -156,7 +201,7 @@ fn fixtures(
                 precise: origin.map(|o| {
                     (
                         precision::WidePosition2d {
-                            hi: positions[i],
+                            hi: mode.position(w, i),
                             lo: w.bodies.history(i).current.lo,
                         },
                         o,
@@ -196,11 +241,8 @@ fn fixtures(
     Ok(())
 }
 
-pub(super) fn topology(
-    w: &World2dCore<impl WorldPos2>,
-    origin: Option<DVec2>,
-    positions: &[DVec2],
-) -> Result<(), PhysicsError> {
+fn core_topology<Pos: WorldPos2>(w: &World2dCore<Pos>, mode: Mode<'_>) -> Result<(), PhysicsError> {
+    let origin = mode.origin(w);
     let n = w.bodies.len();
     let mut active = alloc::vec![false; n];
     for &i in &w.active {
@@ -209,6 +251,7 @@ pub(super) fn topology(
         }
     }
     let mut joint_counts = alloc::vec![0u32; n];
+    let mut live_joints = 0usize;
     for (i, j) in w.joints.iter().enumerate() {
         if j.alive != (w.joint_ids.generations()[i] & 1 != 0) {
             return Err(InvalidHandle);
@@ -226,6 +269,7 @@ pub(super) fn topology(
                 joint_counts[id.index as usize] += u32::from(!d.collide_connected);
             }
         }
+        live_joints += usize::from(j.alive);
         if d.hertz < 0.
             || d.damping_ratio < 0.
             || (matches!(d.kind, JointKind2d::Filter) && d.collide_connected)
@@ -235,6 +279,7 @@ pub(super) fn topology(
         validate_joint_kind(&d.kind)?;
     }
     let mut visited = alloc::vec![false; n];
+    let mut live_bodies = 0usize;
     for (i, b) in w.bodies.iter().enumerate() {
         let slot = *w.body_slots.get(i).ok_or(InvalidHandle)?;
         if slot.is_alive() != (w.body_ids.generations()[i] & 1 != 0)
@@ -255,6 +300,16 @@ pub(super) fn topology(
             return Err(InvalidHandle);
         }
         if slot.is_alive() {
+            live_bodies += 1;
+            if !b.transform.p.is_finite()
+                || !b.transform.q.is_finite()
+                || !b.lin_vel.is_finite()
+                || !b.ang_vel.is_finite()
+                || !b.sleep_drift[0].is_finite()
+                || !b.sleep_drift[1].is_finite()
+            {
+                return Err(PhysicsError::NonFinite);
+            }
             if slot.body_type() != BodyType::Dynamic {
                 if b.mass != 0. || b.inv_mass != 0. || b.inertia != 0. || b.inv_inertia != 0. {
                     return Err(InvalidParameter);
@@ -289,7 +344,7 @@ pub(super) fn topology(
             b.sleep_time,
         ]
         .iter()
-        .any(|&x| x < 0.)
+        .any(|&x| x < 0. || !x.is_finite())
         {
             return Err(InvalidParameter);
         }
@@ -297,7 +352,7 @@ pub(super) fn topology(
             && slot.is_alive()
             && !b.quarantined
             && (precision::WidePosition2d {
-                hi: positions[i],
+                hi: mode.position(w, i),
                 lo: w.bodies.history(i).current.lo,
             })
             .local(o)
@@ -334,6 +389,9 @@ pub(super) fn topology(
             return Err(InvalidHandle);
         }
     }
+    if live_bodies != w.body_ids.live_count() || live_joints != w.joint_ids.live_count() {
+        return Err(InvalidHandle);
+    }
     for &i in &w.changed_statics {
         if !w
             .body_slots
@@ -363,6 +421,149 @@ pub(super) fn topology(
             return Err(InvalidHandle);
         }
     }
-    fixtures(w, origin, positions)?;
-    contacts(w)
+    fixtures(w, mode)?;
+    contacts(w, mode)
+}
+
+pub(super) fn topology(
+    w: &World2dCore<impl WorldPos2>,
+    origin: Option<DVec2>,
+    positions: &[DVec2],
+) -> Result<(), PhysicsError> {
+    core_topology(w, Mode::Decoded { origin, positions })
+}
+
+fn live_aux<Pos: WorldPos2>(w: &World2dCore<Pos>) -> Result<(), PhysicsError> {
+    if !w.gravity.is_finite() || !w.prev_substep_h.is_finite() || w.prev_substep_h < 0.0 {
+        return Err(PhysicsError::NonFinite);
+    }
+    if w.shapes.iter().filter(|s| s.alive).count() != w.shape_ids.live_count() {
+        return Err(InvalidHandle);
+    }
+    for &id in &w.pending_sleep {
+        if w.body_type(id) != Some(BodyType::Dynamic) {
+            return Err(InvalidHandle);
+        }
+        let b = &w.bodies[id.index as usize];
+        if b.disabled || b.quarantined {
+            return Err(InvalidHandle);
+        }
+    }
+    for &idx in &w.unstepped_start_asleep {
+        let slot = *w.body_slots.get(idx as usize).ok_or(InvalidHandle)?;
+        let b = w.bodies.get(idx as usize).ok_or(InvalidHandle)?;
+        if !slot.is_alive()
+            || slot.body_type() != BodyType::Dynamic
+            || b.awake
+            || b.disabled
+            || b.quarantined
+        {
+            return Err(InvalidHandle);
+        }
+    }
+    let mut prev_pair = None;
+    for (&(a, b), &mask) in w.ignored.entries().iter().zip(w.ignored.masks()) {
+        if a >= b
+            || mask == 0
+            || prev_pair.is_some_and(|p| p >= (a, b))
+            || !w.body_ids.is_valid(a.index, a.generation)
+            || !w.body_ids.is_valid(b.index, b.generation)
+        {
+            return Err(InvalidHandle);
+        }
+        prev_pair = Some((a, b));
+    }
+    let mut bound = alloc::vec![false; w.shapes.len()];
+    let mut prev_handle: Option<CompoundHandle2d> = None;
+    for b in &w.compounds.0 {
+        if !w
+            .body_ids
+            .is_valid(b.handle.body.index, b.handle.body.generation)
+            || prev_handle.is_some_and(|prev| prev >= b.handle)
+            || b.shapes.len() != b.ids.generations().len()
+        {
+            return Err(InvalidHandle);
+        }
+        for (&g, &sid) in b.ids.generations().iter().zip(&b.shapes) {
+            if (g & 1 == 0) != sid.is_none() {
+                return Err(InvalidHandle);
+            }
+            if let Some(id) = sid {
+                let s = shape(w, id)?;
+                if s.body_id != b.handle.body
+                    || core::mem::replace(&mut bound[id.index as usize], true)
+                {
+                    return Err(InvalidHandle);
+                }
+            }
+        }
+        prev_handle = Some(b.handle);
+    }
+    Ok(())
+}
+
+impl<Pos: WorldPos2> World2dCore<Pos> {
+    /// Verifies internal topology, solver-set storage, broadphase BVH4, proxy ownership,
+    /// contact/joint graph, and handle-generation invariants without mutating the world.
+    pub fn validate_invariants(&self) -> Result<(), PhysicsError> {
+        core_topology(self, Mode::Live)?;
+        self.bodies
+            .validate_invariants(&self.body_slots, &self.active)?;
+        self.validate_proxies()?;
+        live_aux(self)
+    }
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+    use baryx_geom2d::{Box2d, Circle2d};
+
+    #[test]
+    fn live_validate_invariants_accepts_healthy_and_rejects_corrupted_state() {
+        let mut w = World2d::new();
+        let floor = w
+            .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+            .unwrap();
+        w.attach_shape(
+            floor,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(10.0, 0.5)).unwrap())),
+        )
+        .unwrap();
+        let dyn_body = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.5)))
+            .unwrap();
+        w.attach_shape(
+            dyn_body,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        let sensor_body = w
+            .create_body(BodyDesc2d::static_at(Vec2::new(0.0, 0.5)))
+            .unwrap();
+        let mut sd = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.6).unwrap()));
+        sd.is_sensor = true;
+        w.attach_shape(sensor_body, sd).unwrap();
+
+        w.validate_invariants().unwrap();
+        w.step(1.0 / 60.0).unwrap();
+        w.validate_invariants().unwrap();
+        w.destroy_body(dyn_body).unwrap();
+        // Retired contact before next step must still pass live invariant validation.
+        w.validate_invariants().unwrap();
+        w.step(1.0 / 60.0).unwrap();
+        w.validate_invariants().unwrap();
+
+        // Corrupt sensor counter -> must fail.
+        let orig = w.sensor_count;
+        w.sensor_count = orig + 1;
+        assert!(w.validate_invariants().is_err());
+        w.sensor_count = orig;
+
+        // Corrupt active proxy mapping -> must fail.
+        let saved_proxy = w.shape_proxies[0].take();
+        assert!(w.validate_invariants().is_err());
+        w.shape_proxies[0] = saved_proxy;
+        w.validate_invariants().unwrap();
+    }
 }

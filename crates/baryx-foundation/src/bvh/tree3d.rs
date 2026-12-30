@@ -81,7 +81,7 @@ pub struct Bvh4BuildScratch3d {
 }
 
 /// Shared static and dynamic 3D 4-wide `Bvh4` tree.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Bvh4Tree3d {
     pub(super) dynamic: bool,
     pub(super) nodes: NodeStorage,
@@ -90,6 +90,19 @@ pub struct Bvh4Tree3d {
     pub(super) leaves: Vec<Bvh4Leaf3d>,
     pub(super) root_bounds: Aabb3,
     pub(super) root_filter: CollisionFilter,
+}
+
+impl Default for Bvh4Tree3d {
+    fn default() -> Self {
+        Self {
+            dynamic: false,
+            nodes: NodeStorage::default(),
+            node_filters: Vec::new(),
+            leaves: Vec::new(),
+            root_bounds: Aabb3::EMPTY,
+            root_filter: CollisionFilter::NONE,
+        }
+    }
 }
 
 /// Closest deterministic 3D raycast hit with full `f64` global distance (ADR-0011).
@@ -145,6 +158,15 @@ fn longest_axis(ext: Vec3) -> usize {
 #[inline(always)]
 fn metric(area: Aabb3) -> f32 {
     area.half_area()
+}
+#[inline(always)]
+fn area_contains(outer: Aabb3, inner: Aabb3) -> bool {
+    inner.min.x >= outer.min.x
+        && inner.min.y >= outer.min.y
+        && inner.min.z >= outer.min.z
+        && inner.max.x <= outer.max.x
+        && inner.max.y <= outer.max.y
+        && inner.max.z <= outer.max.z
 }
 
 impl Tree {
@@ -398,6 +420,11 @@ impl Tree {
             Vec3::new(n.min_x[slot], n.min_y[slot], n.min_z[slot]),
             Vec3::new(n.max_x[slot], n.max_y[slot], n.max_z[slot]),
         )
+    }
+
+    #[inline(always)]
+    fn node_filters_len_ok(&self) -> bool {
+        self.node_filters.len() == self.nodes.len()
     }
 }
 

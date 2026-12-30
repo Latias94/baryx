@@ -39,6 +39,94 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
 
+    fn manager_ref(&self, layer: Layer) -> &DynamicBvh4_2d {
+        match layer {
+            Layer::Static => &self.static_bvh,
+            Layer::Sleeping => &self.sleeping_bvh,
+            Layer::Awake => &self.awake_bvh,
+        }
+    }
+
+    pub(super) fn validate_proxies(&self) -> Result<(), PhysicsError> {
+        use PhysicsError::{BinaryMalformed, InvalidHandle};
+        self.static_bvh.validate_invariants()?;
+        self.awake_bvh.validate_invariants()?;
+        self.sleeping_bvh.validate_invariants()?;
+
+        let mut static_count = 0usize;
+        let mut sleeping_count = 0usize;
+        let mut awake_count = 0usize;
+        let mut inactive_sensors = 0usize;
+        let mut sensor_count = 0usize;
+        let mut one_way_count = 0usize;
+
+        let span = self.shapes.len().max(self.shape_proxies.len());
+        for i in 0..span {
+            let proxy = self.shape_proxies.get(i).copied().flatten();
+            let expected = if let Some(s) = self.shapes.get(i).filter(|s| s.alive) {
+                sensor_count += usize::from(s.is_sensor);
+                one_way_count += usize::from(s.one_way.is_some());
+                let bi = s.body_id.index as usize;
+                let b = &self.bodies[bi];
+                if b.disabled || b.quarantined || !s.filter.matches(CollisionFilter::ALL) {
+                    None
+                } else {
+                    let a = s.shape.compute_aabb(self.fixture_transform(s));
+                    if !a.min.is_finite() || !a.max.is_finite() {
+                        None
+                    } else if b.awake {
+                        Some((Layer::Awake, s))
+                    } else if self
+                        .body_slots
+                        .get(bi)
+                        .is_some_and(|slot| slot.body_type() == BodyType::Static)
+                    {
+                        Some((Layer::Static, s))
+                    } else {
+                        Some((Layer::Sleeping, s))
+                    }
+                }
+            } else {
+                None
+            };
+            match (proxy, expected) {
+                (None, None) => {}
+                (Some(p), Some((layer, s))) => {
+                    if p.layer != layer || p.owner != s.body_id || p.sensor != s.is_sensor {
+                        return Err(InvalidHandle);
+                    }
+                    let tree = self.manager_ref(layer);
+                    let entry = tree.proxy(p.handle).ok_or(InvalidHandle)?;
+                    if entry.leaf_id != i as u32 || entry.filter != s.filter {
+                        return Err(BinaryMalformed);
+                    }
+                    match layer {
+                        Layer::Static => static_count += 1,
+                        Layer::Sleeping => sleeping_count += 1,
+                        Layer::Awake => awake_count += 1,
+                    }
+                    if p.sensor && layer != Layer::Awake {
+                        if self.inactive_sensors.get(p.sensor_index) != Some(&(i as u32)) {
+                            return Err(InvalidHandle);
+                        }
+                        inactive_sensors += 1;
+                    }
+                }
+                _ => return Err(InvalidHandle),
+            }
+        }
+        if static_count != self.static_bvh.active_count()
+            || sleeping_count != self.sleeping_bvh.active_count()
+            || awake_count != self.awake_bvh.active_count()
+            || inactive_sensors != self.inactive_sensors.len()
+            || sensor_count != self.sensor_count
+            || one_way_count != self.one_way_count
+        {
+            return Err(BinaryMalformed);
+        }
+        Ok(())
+    }
+
     fn leaf(&mut self, id: u32) -> Option<(Layer, Bvh4Leaf2d, bool)> {
         let s = self.shapes.get(id as usize)?;
         if !s.alive {

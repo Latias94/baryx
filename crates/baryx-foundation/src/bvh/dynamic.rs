@@ -305,6 +305,162 @@ impl Manager {
     pub fn has_pending(&self) -> bool {
         self.topology_dirty || !self.pending.is_empty()
     }
+
+    /// Verifies proxy directory, pending/free queues, fat-bounds containment, and published BVH4
+    /// topology consistency.
+    pub fn validate_invariants(&self) -> Result<(), PhysicsError> {
+        let t = self.committed();
+        t.validate_invariants()?;
+        let links = &self.links;
+        if links.node_parent.len() != t.node_count()
+            || links.room.len() != t.node_count()
+            || links.leaf_parent.len() != t.leaf_count()
+            || links.leaf_proxy.len() != t.leaf_count()
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        let mut removed_leaves = alloc::vec![false; t.leaf_count()];
+        for &slot in &self.removed {
+            if slot >= t.leaf_count() || core::mem::replace(&mut removed_leaves[slot], true) {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+        }
+        let mut seen_active = alloc::vec![false; self.proxies.len()];
+        let mut seen_free = alloc::vec![false; self.proxies.len()];
+        let mut seen_pending = alloc::vec![false; self.proxies.len()];
+        for (idx, &id) in self.active.iter().enumerate() {
+            let slot = id.0 as usize;
+            let Some(p) = self.proxies.get(slot).and_then(Option::as_ref) else {
+                return Err(PhysicsError::InvalidHandle);
+            };
+            if core::mem::replace(&mut seen_active[slot], true)
+                || p.active != idx
+                || !p.tight_aabb.min.is_finite()
+                || !p.tight_aabb.max.is_finite()
+                || !p.tight_aabb.intersects(p.tight_aabb)
+                || !p.fat_aabb.min.is_finite()
+                || !p.fat_aabb.max.is_finite()
+                || !p.fat_aabb.intersects(p.fat_aabb)
+                || !contains_aabb(p.fat_aabb, p.tight_aabb)
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            if p.leaf != usize::MAX {
+                if p.leaf >= t.leaf_count()
+                    || removed_leaves[p.leaf]
+                    || links.leaf_proxy[p.leaf] != id
+                {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                let leaf = t.leaves()[p.leaf];
+                if leaf.leaf_id != p.leaf_id
+                    || leaf.filter != p.filter
+                    || (!p.moved && leaf.bounds != p.fat_aabb)
+                {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+            } else if !self.has_pending() {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+        }
+        for &id in &self.free {
+            let slot = id.0 as usize;
+            if slot >= self.proxies.len()
+                || self.proxies[slot].is_some()
+                || core::mem::replace(&mut seen_free[slot], true)
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+        }
+        for (slot, &id) in self.pending.iter().enumerate() {
+            let idx = id.0 as usize;
+            let Some(p) = self.proxies.get(idx).and_then(Option::as_ref) else {
+                return Err(PhysicsError::InvalidHandle);
+            };
+            if core::mem::replace(&mut seen_pending[idx], true)
+                || !p.moved
+                || p.pending_slot as usize != slot
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+        }
+        for (i, entry) in self.proxies.iter().enumerate() {
+            match entry {
+                Some(p) => {
+                    if !seen_active[i] || seen_free[i] || p.moved != seen_pending[i] {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                }
+                None => {
+                    if seen_active[i] || !seen_free[i] || seen_pending[i] {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                }
+            }
+        }
+        if !self.has_pending() && (!self.removed.is_empty() || t.leaf_count() != self.active.len())
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        if t.node_count() > 0 {
+            let mut seen_nodes = alloc::vec![false; t.node_count()];
+            let mut seen_leaves = alloc::vec![false; t.leaf_count()];
+            let mut stack = alloc::vec![0usize];
+            while let Some(i) = stack.pop() {
+                if i >= t.node_count() || core::mem::replace(&mut seen_nodes[i], true) {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                let n = &t.nodes()[i];
+                let mut room = u8::MAX;
+                for (k, &child) in n.child_id.iter().enumerate() {
+                    if child == EMPTY_SLOT {
+                        room = 1;
+                        continue;
+                    }
+                    let j = (child & CHILD_INDEX_MASK) as usize;
+                    let parent = if child & IS_LEAF_BIT == 0 {
+                        if j >= t.node_count() {
+                            return Err(PhysicsError::BinaryMalformed);
+                        }
+                        room = room.min(1 + links.room[j]);
+                        stack.push(j);
+                        links.node_parent[j]
+                    } else {
+                        if j >= t.leaf_count() || core::mem::replace(&mut seen_leaves[j], true) {
+                            return Err(PhysicsError::BinaryMalformed);
+                        }
+                        room = room.min(2);
+                        if removed_leaves[j] {
+                            if self.proxy_for_leaf(j).is_some() {
+                                return Err(PhysicsError::BinaryMalformed);
+                            }
+                        } else {
+                            let Some(pid) = self.proxy_for_leaf(j) else {
+                                return Err(PhysicsError::BinaryMalformed);
+                            };
+                            let Some(p) = self.proxy(pid) else {
+                                return Err(PhysicsError::BinaryMalformed);
+                            };
+                            if !p.moved && bounds(n, k) != p.fat_aabb {
+                                return Err(PhysicsError::BinaryMalformed);
+                            }
+                        }
+                        links.leaf_parent[j]
+                    };
+                    if parent.node as usize != i || parent.slot as usize != k {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                }
+                if room != links.room[i] {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+            }
+            if !seen_nodes.into_iter().all(|v| v) || !seen_leaves.into_iter().all(|v| v) {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+        }
+        Ok(())
+    }
     /// Live proxies inserted or requeued since the last commit, without duplicates.
     pub fn pending_proxies(&self) -> impl Iterator<Item = &Proxy> + '_ {
         self.pending.iter().filter_map(|&id| self.proxy(id))
@@ -1078,44 +1234,19 @@ mod incremental_tests {
     }
 
     fn validate(tree: &Manager) {
+        tree.validate_invariants().unwrap();
         let t = tree.committed();
-        let links = &tree.links;
-        assert_eq!(links.node_parent.len(), t.node_count());
-        assert_eq!(links.room.len(), t.node_count());
-        assert_eq!(links.leaf_parent.len(), t.leaf_count());
-        let mut seen = alloc::vec![false; t.node_count()];
-        let mut leaves = alloc::vec![false; t.leaf_count()];
-        let mut stack = alloc::vec![(0, 1)];
-        while let Some((i, depth)) = stack.pop() {
-            assert!(depth <= 8); // At most 4096 leaves grown from a single root.
-            assert!(!seen[i]);
-            seen[i] = true;
-            let n = &t.nodes()[i];
-            let mut room = u8::MAX;
-            for (k, &child) in n.child_id.iter().enumerate() {
-                if child == EMPTY_SLOT {
-                    room = 1;
-                    continue;
+        if t.node_count() > 0 {
+            let mut stack = alloc::vec![(0usize, 1usize)];
+            while let Some((i, depth)) = stack.pop() {
+                assert!(depth <= 8); // At most 4096 leaves grown from a single root.
+                for &child in &t.nodes()[i].child_id {
+                    if child != EMPTY_SLOT && child & IS_LEAF_BIT == 0 {
+                        stack.push(((child & CHILD_INDEX_MASK) as usize, depth + 1));
+                    }
                 }
-                let j = (child & CHILD_INDEX_MASK) as usize;
-                let parent = if child & IS_LEAF_BIT == 0 {
-                    room = room.min(1 + links.room[j]);
-                    stack.push((j, depth + 1));
-                    links.node_parent[j]
-                } else {
-                    room = room.min(2);
-                    assert!(!leaves[j]);
-                    leaves[j] = true;
-                    let id = tree.proxy_for_leaf(j).unwrap();
-                    assert_eq!(bounds(n, k), tree.proxy(id).unwrap().fat_aabb);
-                    links.leaf_parent[j]
-                };
-                assert_eq!((parent.node as usize, parent.slot as usize), (i, k));
             }
-            assert_eq!(room, links.room[i]);
         }
-        assert!(seen.into_iter().all(|v| v));
-        assert!(leaves.into_iter().all(|v| v));
     }
 
     #[test]

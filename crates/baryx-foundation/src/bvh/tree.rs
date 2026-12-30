@@ -262,6 +262,98 @@ impl Tree {
         &self.nodes
     }
 
+    /// Verifies structural BVH4 hierarchy, reachability, bounds containment, and filter invariants.
+    pub fn validate_invariants(&self) -> Result<(), PhysicsError> {
+        if !self.node_filters_len_ok() {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        if self.leaves.is_empty() {
+            if !self.nodes.is_empty()
+                || self.root_bounds.intersects(self.root_bounds)
+                || self.root_filter != CollisionFilter::NONE
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            return Ok(());
+        }
+        if self.nodes.is_empty()
+            || !self.root_bounds.min.is_finite()
+            || !self.root_bounds.max.is_finite()
+            || !self.root_bounds.intersects(self.root_bounds)
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        let mut seen_nodes = alloc::vec![false; self.nodes.len()];
+        let mut seen_leaves = alloc::vec![false; self.leaves.len()];
+        let mut stack: Vec<(usize, Area, CollisionFilter)> =
+            alloc::vec![(0, self.root_bounds, self.root_filter)];
+        while let Some((node_idx, parent_bounds, parent_filter)) = stack.pop() {
+            if node_idx >= self.nodes.len() || core::mem::replace(&mut seen_nodes[node_idx], true) {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let node = &self.nodes[node_idx];
+            let mut occupied = false;
+            for k in 0..4 {
+                let cid = node.child_id[k];
+                if cid == EMPTY_SLOT {
+                    let empty = self.slot_aabb(node_idx, k);
+                    if empty.intersects(empty) || node.memberships[k] != 0 {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                    continue;
+                }
+                occupied = true;
+                let slot_aabb = self.slot_aabb(node_idx, k);
+                if !slot_aabb.min.is_finite()
+                    || !slot_aabb.max.is_finite()
+                    || !slot_aabb.intersects(slot_aabb)
+                    || !area_contains(parent_bounds, slot_aabb)
+                {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                let slot_filter = self.slot_filter(node_idx, k);
+                if ((cid & ALL_FILTERS_OPEN_BIT) != 0 && slot_filter.filters != u32::MAX)
+                    || (slot_filter.memberships & !parent_filter.memberships) != 0
+                    || (slot_filter.filters & !parent_filter.filters) != 0
+                {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                let child = (cid & CHILD_INDEX_MASK) as usize;
+                if (cid & IS_LEAF_BIT) != 0 {
+                    if child >= self.leaves.len()
+                        || core::mem::replace(&mut seen_leaves[child], true)
+                    {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                    let leaf = self.leaves[child];
+                    if !leaf.bounds.min.is_finite()
+                        || !leaf.bounds.max.is_finite()
+                        || !leaf.bounds.intersects(leaf.bounds)
+                        || !area_contains(slot_aabb, leaf.bounds)
+                        || (leaf.filter.memberships & !slot_filter.memberships) != 0
+                        || (leaf.filter.filters & !slot_filter.filters) != 0
+                        || (self.nodes.all_leaves_accept_all_filters
+                            && !leaf.filter.matches(CollisionFilter::ALL))
+                    {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                } else {
+                    if child >= self.nodes.len() || seen_nodes[child] {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                    stack.push((child, slot_aabb, slot_filter));
+                }
+            }
+            if !occupied {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+        }
+        if !seen_nodes.into_iter().all(|v| v) || !seen_leaves.into_iter().all(|v| v) {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        Ok(())
+    }
+
     /// 4-wide SIMD AABB overlap query invoking `visit` for each matching `leaf_id` with zero alloc.
     pub fn query_aabb_with<F>(
         &self,
