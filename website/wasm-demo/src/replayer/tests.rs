@@ -22,6 +22,8 @@ fn butterfly_1_ulp_presets_diverge_visibly_and_preserve_tiny_delta() {
             "preset {preset} tick 16 truncated 1-ULP delta to zero: {s16}"
         );
         assert!(s16.contains("\"compareState\":\"mismatch\""), "{s16}");
+        assert!(s16.contains("\"diffKind\":\"BodyPosition\""), "{s16}");
+        assert!(s16.contains("\"diffField\":\"position.x\""), "{s16}");
         assert!(s16.contains("\"ulp\":1"), "{s16}");
         assert!(s16.contains("\"joints\":0"), "{s16}");
         assert!(s16.contains("\"profile\":{\"broadphase_us\":"), "{s16}");

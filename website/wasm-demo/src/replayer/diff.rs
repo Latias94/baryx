@@ -374,6 +374,12 @@ pub(super) fn format_diff_2d(
             target.push_str("World");
             field.push_str(f);
         }
+        WorldStateDiff2d::BodyPosition { id, field: f, .. } => {
+            *primary_body = Some(id.raw());
+            *kind = "BodyPosition";
+            let _ = write!(target, "Body({}:{})", id.index, id.generation);
+            field.push_str(f);
+        }
         WorldStateDiff2d::BodyField { id, field: f, .. } => {
             *primary_body = Some(id.raw());
             *kind = "BodyField";
