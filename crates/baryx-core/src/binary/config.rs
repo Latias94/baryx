@@ -7,7 +7,7 @@ use baryx_foundation::{
     error::PhysicsError,
 };
 
-/// Encodes every simulation-affecting [`SolverConfig`] field in the canonical flat 70-byte v1 order.
+/// Encodes every simulation-affecting [`SolverConfig`] field in the canonical flat 71-byte v1 order.
 pub fn encode_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<(), PhysicsError> {
     c.validate()?;
     let min_parallel = u32::try_from(c.min_parallel_color_constraints)
@@ -30,7 +30,7 @@ fn encode_config(
     min_parallel: u32,
 ) -> Result<(), PhysicsError> {
     // Reserve the entire v1 record before the first write, including when appending.
-    out.try_reserve(70)
+    out.try_reserve(71)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
     let mut w = BinaryWriter::new(out);
     for x in [
@@ -73,6 +73,7 @@ fn encode_config(
     w.u8(c.enable_restitution_propagation as u8)?;
     w.u32(c.restitution_iterations)?;
     w.u8(c.enable_dynamic_ccd as u8)?;
+    w.u8(c.enable_kinematic_containment as u8)?;
     Ok(())
 }
 /// Decodes and validates a [`SolverConfig`] without mutating a world.
@@ -114,6 +115,7 @@ pub fn decode_solver_config(bytes: &[u8]) -> Result<SolverConfig, PhysicsError> 
     let enable_restitution_propagation = flag(&mut r)?;
     let restitution_iterations = r.u32()?;
     let enable_dynamic_ccd = flag(&mut r)?;
+    let enable_kinematic_containment = flag(&mut r)?;
     if r.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -131,6 +133,7 @@ pub fn decode_solver_config(bytes: &[u8]) -> Result<SolverConfig, PhysicsError> 
         enable_restitution_propagation,
         restitution_iterations,
         enable_dynamic_ccd,
+        enable_kinematic_containment,
         speculative_distance,
         linear_slop,
         sleep_linear_threshold,
@@ -151,7 +154,7 @@ mod tests {
 
     #[test]
     fn both_config_encoders_append_one_complete_record_in_reserved_space() {
-        let mut out = Vec::with_capacity(141);
+        let mut out = Vec::with_capacity(143);
         out.push(42);
         let ptr = out.as_ptr();
         let config = SolverConfig::default();
@@ -159,9 +162,9 @@ mod tests {
         assert_eq!(encode_world_solver_config(&mut out, config), Ok(0));
         assert_eq!(out.as_ptr(), ptr);
         assert_eq!(out[0], 42);
-        assert_eq!(out.len(), 141);
-        assert_eq!(&out[1..71], &out[71..]);
-        assert_eq!(decode_solver_config(&out[71..]), Ok(config));
+        assert_eq!(out.len(), 143);
+        assert_eq!(&out[1..72], &out[72..]);
+        assert_eq!(decode_solver_config(&out[72..]), Ok(config));
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -187,10 +190,10 @@ mod tests {
     }
 
     #[test]
-    fn solver_config_flat_70_byte_v1_roundtrip() {
+    fn solver_config_flat_71_byte_v1_roundtrip() {
         let mut default_bytes = Vec::new();
         encode_solver_config(&mut default_bytes, SolverConfig::default()).unwrap();
-        assert_eq!(default_bytes.len(), 70);
+        assert_eq!(default_bytes.len(), 71);
         assert_eq!(
             decode_solver_config(&default_bytes).unwrap(),
             SolverConfig::default()
@@ -201,11 +204,12 @@ mod tests {
             enable_restitution_propagation: true,
             restitution_iterations: 4,
             enable_dynamic_ccd: false,
+            enable_kinematic_containment: false,
             ..SolverConfig::default()
         };
         let mut custom_bytes = Vec::new();
         encode_solver_config(&mut custom_bytes, cfg).unwrap();
-        assert_eq!(custom_bytes.len(), 70);
+        assert_eq!(custom_bytes.len(), 71);
         assert_eq!(decode_solver_config(&custom_bytes).unwrap(), cfg);
     }
 
@@ -213,10 +217,10 @@ mod tests {
     fn solver_config_rejects_truncated_and_trailing_bytes() {
         let mut bytes = Vec::new();
         encode_solver_config(&mut bytes, SolverConfig::default()).unwrap();
-        assert_eq!(bytes.len(), 70);
+        assert_eq!(bytes.len(), 71);
 
-        // Truncated payloads (including legacy 60-byte frames) must be rejected.
-        for len in [0usize, 59, 60, 69] {
+        // Truncated payloads (including legacy 60/70-byte frames) must be rejected.
+        for len in [0usize, 59, 60, 70] {
             assert_eq!(
                 decode_solver_config(&bytes[..len]),
                 Err(PhysicsError::BinaryMalformed)
@@ -238,10 +242,16 @@ mod tests {
             decode_solver_config(&bad_flag),
             Err(PhysicsError::BinaryMalformed)
         );
-        let mut bad_ccd_flag = bytes;
+        let mut bad_ccd_flag = bytes.clone();
         bad_ccd_flag[69] = 2;
         assert_eq!(
             decode_solver_config(&bad_ccd_flag),
+            Err(PhysicsError::BinaryMalformed)
+        );
+        let mut bad_kin_flag = bytes;
+        bad_kin_flag[70] = 2;
+        assert_eq!(
+            decode_solver_config(&bad_kin_flag),
             Err(PhysicsError::BinaryMalformed)
         );
     }

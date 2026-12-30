@@ -67,11 +67,7 @@ pub(super) struct CcdExtraScratch {
     pub kinematic_bvh: Bvh4Tree2d,
     pub sweep_chunks: Vec<Vec<Impact>>,
     pub blocked_bounds: Vec<Aabb2>,
-    pub carried_moved: Vec<bool>,
-    pub carried_frontier: Vec<usize>,
-    pub carried_next: Vec<bool>,
-    pub carried_next_list: Vec<usize>,
-    pub carried_wall_pairs: Vec<(u32, u32)>,
+    carried: carried::CarriedFrontier,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,11 +121,7 @@ impl RecastScratch {
         reserve_vec(&mut self.extra.kinematic_bvh_leaves, shapes)?;
         reserve_vec(&mut self.extra.blocked_bounds, bodies)?;
         reserve_vec(&mut self.extra.sweep_chunks, bodies.div_ceil(CCD_BLOCK))?;
-        reserve_vec(&mut self.extra.carried_moved, bodies)?;
-        reserve_vec(&mut self.extra.carried_frontier, bodies)?;
-        reserve_vec(&mut self.extra.carried_next, bodies)?;
-        reserve_vec(&mut self.extra.carried_next_list, bodies)?;
-        reserve_vec(&mut self.extra.carried_wall_pairs, pairs)?;
+        self.extra.carried.try_reserve(bodies, pairs)?;
         Ok(())
     }
 }

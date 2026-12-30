@@ -545,6 +545,7 @@ pub fn diff_world_state_3d<P: WorldPos3>(
         enable_warm_starting,
         enable_sleeping,
         enable_dynamic_ccd,
+        enable_kinematic_containment,
         enable_restitution_propagation,
         restitution_iterations
     );

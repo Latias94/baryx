@@ -31,6 +31,7 @@
 - **统一 RAII 拉取步进与对称求解器缝**：若需将物理计算编排进纤程或任务窃取（work-stealing）调度图而不阻塞线程，2D（`WorldStep2d` / `WorldStep2dF64`）与 3D（`WorldStep3d` / `WorldStep3dF64`）共享完全一致的 RAII 步进契约：`begin_step`、`begin_step_with_hooks`、`begin_step_with_options`、`continue_step`、`continue_step_batched` 与 `finish_step`，提前 `drop` 即逐比特回滚。自定义用户约束（`register_user_constraint` / `user_constraint` / `user_constraint_mut` / `remove_user_constraint` / `user_constraint_count`）与可断裂关节限位（`set_joint_break_limits` / `joint_break_limits`）在 2D/3D 之间命名完全一致；在 3D 自定义约束或扩展中可调用 `world.body_mobility_world(id)` 以 O(1) 获取含轴锁的 `(com, inv_mass_vec3, world_inv_inertia)`。
 - **原子批处理生命周期与隔离事件监控**：批量生成或销毁刚体波次时优先使用 `world.create_bodies_batch(&items)` 与 `world.destroy_bodies_batch(&ids)`，按调用顺序原子发布；每步之后检查 `world.events().quarantined`（`QuarantineEvent`），及时记录或回收出现数值异常的刚体与铰接树，避免异常对象静默停摆。
 - **稀疏写回、插值与瞬移处理**：遍历 `world.moved_bodies()` 而非世界中的全部刚体——休眠刚体与静态刚体不会产生任何移动记录。将完整的宿主实体句柄存入 `BodyDesc::user_data`，写回前校验实体存活。使用累加器余数 `alpha` 在 `record.prev_pose` 与 `record.pose` 之间平滑插值，遇到 `record.teleported == true` 或刚完成回滚恢复时立即贴合目标位姿，避免拖影。
+- **运动学防挤压投影的权衡开关（`SolverConfig::enable_kinematic_containment`）**：默认开启（`true`），当移动中的运动学边界把多层动态刚体压缩超过 `linear_slop` 时，Baryx 会在 CCD 后执行有界（最多 16 轮）的墙面优先脏边沿 NGS 位置投影（无超限挤压时第 0 轮立即退出、零动态传播）。压碎机、紧凑电梯、高密旋转滚筒等需要严格零逃逸的场景建议保持 `true`；若场景中存在大量移动运动学平台且更看重 Box2D v3 / Box3D / Jolt 风格的纯 TGS Soft + bullet CCD 极限吞吐（通过厚墙、更高 `substeps` 或马达动态体承压），可将其设为 `false` 以跳过后处理位置投影。
 
 ## 大世界、流式地形与相对渲染原点桥接
 

@@ -645,8 +645,7 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch.order.clear();
         scratch.recast_count.clear();
         scratch.recast_count.resize(len, 0);
-        scratch.carried_bodies.clear();
-        scratch.carried_bodies.resize(len, false);
+        scratch.carried.reset_ccd_marks(len);
         scratch.clamped.clear();
         scratch.clamped.resize(len, false);
         for (i, result) in scratch.hits.iter().enumerate() {
@@ -734,7 +733,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 None
             };
             if !entry.secondary && hit.carry != Vec3::ZERO {
-                self.broad.ccd.carried_bodies[i] = true;
+                self.broad.ccd.carried.mark_ccd_carried(i);
             }
             self.commit_hit(hit, &b, &mut v)?;
             self.broad.ccd.versions[i] += 1;
@@ -838,7 +837,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         scratch.order.clear();
-        if self.solver.tracks.kinematic {
+        if self.s.config.enable_kinematic_containment && self.solver.tracks.kinematic {
             self.limit_carried_pairs(filter, hooks)?;
         }
         self.finalize_ccd_contacts(prev_contacts);
@@ -989,7 +988,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let n = self.s.sets.awake_set.sims.len();
                 self.broad.ccd.states.resize(n, BodyState3d::default());
                 self.broad.ccd.hits.resize(n, Ok(None));
-                self.broad.ccd.carried_bodies.resize(n, false);
+                self.broad.ccd.carried.resize_ccd_marks(n);
                 self.broad.ccd.clamped.resize(n, false);
                 self.broad.ccd.recast_count.resize(n, 0);
                 self.broad.ccd.versions.resize(n, 0);

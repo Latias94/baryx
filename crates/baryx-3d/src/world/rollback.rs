@@ -777,6 +777,7 @@ impl<P: WorldPos3> World3dCore<P> {
             h.push_u32(u32::from(c.enable_restitution_propagation));
             h.push_u32(c.restitution_iterations);
             h.push_u32(u32::from(c.enable_dynamic_ccd));
+            h.push_u32(u32::from(c.enable_kinematic_containment));
             for pool in [&s.ids.body, &s.ids.shape, &s.ids.joint, &s.chunks.ids] {
                 h.push_u64(pool.epoch());
                 h.push_u64(pool.high_water_mark() as u64);

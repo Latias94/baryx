@@ -30,6 +30,24 @@ pub(super) fn penetration_budget(a: &Shape2d, b: &Shape2d, slop: f32) -> f32 {
     min_f32(slop, 0.25 * min_f32(width(a), width(b)))
 }
 
+/// Core penetration allowance for an already-overlapping (`InitialOverlap`)
+/// non-bullet body against a static or kinematic surface.
+///
+/// Mirrors Box2D v3's `0.5 * minExtent` (`= 0.25 * min_width`) core-cast
+/// invariant: normal settling/rolling compression solved by discrete TGS Soft
+/// is never falsely clamped, while thin walls and core-crossing impacts remain
+/// bounded against tunneling. Subtracting any existing penetration keeps the
+/// total overlap within the core cap (floored at `slop_budget`).
+pub(super) fn initial_overlap_budget(
+    a: &Shape2d,
+    b: &Shape2d,
+    slop_budget: f32,
+    existing_penetration: f32,
+) -> f32 {
+    let core_cap = 0.25 * min_f32(width(a), width(b));
+    max_f32(slop_budget, core_cap - max_f32(0.0, existing_penetration))
+}
+
 // A separating witness can switch corners during a rotation. Track the
 // support envelope in the original contact normal throughout the sweep.
 #[derive(Clone, Copy)]

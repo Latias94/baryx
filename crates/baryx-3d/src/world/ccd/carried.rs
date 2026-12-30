@@ -1,4 +1,145 @@
+//! Optional post-CCD wall-first dirty-frontier kinematic containment projection.
+//!
+//! # Why `limit_carried_pairs` Exists (and Trade-offs vs Box3D / Jolt / PhysX)
+//!
+//! Standard TGS Soft with speculative contacts (`4 substeps`) resolves gentle kinematic supports
+//! inside the velocity solver. Under dense multi-layer dynamic piles compressed by an
+//! infinite-mass moving kinematic wall (e.g. crushers, compactors, or rotating tumblers),
+//! 4 substeps cannot instantaneously propagate wall impulses across deep chains, which in
+//! Box3D, Jolt, PhysX, and Rapier leads to transient wall intrusion (`> 150 mm`) or escapes
+//! through thin walls.
+//!
+//! When [`SolverConfig::enable_kinematic_containment`] is `true` (default), Baryx runs a
+//! bounded (up to 16-iteration) wall-first dirty-frontier non-linear Gauss-Seidel (NGS)
+//! projection over the proposed end poses, followed by a wall recast on projected bodies:
+//! - **Idle fast exit:** Moving kinematic walls are queried first with exact `Box3d` local OBB
+//!   culling; when no wall pair exceeds `penetration_budget` and no body was seeded, iteration 0
+//!   exits immediately with zero dynamic propagation.
+//! - **Two explicit iter-0 seeds:**
+//!   1. *Boundary-pushed contacts* (`seed_fast_carried_contacts`): dynamic bodies in discrete
+//!      contact with a moving kinematic whose own displacement exceeds `speculative_distance`
+//!      (e.g. a fast piston co-moving with box A into box B).
+//!   2. *High relative speed inside kinematic envelope* (`begin_carried_projection`): non-bullet
+//!      dynamics inside a matching moving kinematic's swept AABB whose velocity relative to that
+//!      kinematic exceeds `1.5 * speculative_distance` (free-falling/rebounding inside a drum).
+//! - **Trade-offs & host control:** Guarantees hard containment (`<= linear_slop` excess, zero
+//!   escapes) at the cost of extra post-CCD work when moving kinematics actively compress piles
+//!   and position-only endpoint adjustments. Hosts that prefer pure TGS Soft + bullet CCD
+//!   throughput (using thick walls, higher `substeps`, or motorized dynamic bodies) can disable
+//!   this pass via `SolverConfig { enable_kinematic_containment: false, ..Default::default() }`.
 use super::*;
+
+/// Reusable active-set state for post-CCD kinematic containment projection.
+///
+/// Encapsulates CCD-carried marks, pre-projection baselines, dirty frontier
+/// masks, two-sided dynamic gather invalidation metadata, and candidate pair
+/// buffers so reservation, per-step resets, shift tracking, and iteration swaps
+/// remain atomic across steps.
+#[derive(Default)]
+pub(super) struct CarriedFrontier {
+    ccd_carried: Vec<bool>,
+    wall_pairs: Vec<(ShapeId, ShapeId)>,
+    dyn_pairs: Vec<(ShapeId, ShapeId)>,
+    before_projection: Vec<Vec3>,
+    moved: Vec<bool>,
+    next: Vec<bool>,
+    gathered: Vec<bool>,
+    gather_pos: Vec<Vec3>,
+    gather_shift: Vec<f32>,
+    max_shift: f32,
+}
+
+impl CarriedFrontier {
+    pub(super) fn reserve(&mut self, bodies: usize, shapes: usize) -> Res {
+        reserve(&mut self.ccd_carried, bodies)?;
+        reserve(&mut self.before_projection, bodies)?;
+        reserve(&mut self.moved, bodies)?;
+        reserve(&mut self.next, bodies)?;
+        reserve(&mut self.gathered, bodies)?;
+        reserve(&mut self.gather_pos, bodies)?;
+        reserve(&mut self.gather_shift, bodies)?;
+        reserve(&mut self.wall_pairs, shapes)?;
+        reserve(&mut self.dyn_pairs, shapes)?;
+        Ok(())
+    }
+
+    pub(super) fn reset_ccd_marks(&mut self, len: usize) {
+        self.ccd_carried.clear();
+        self.ccd_carried.resize(len, false);
+    }
+
+    pub(super) fn resize_ccd_marks(&mut self, len: usize) {
+        self.ccd_carried.resize(len, false);
+    }
+
+    #[inline]
+    pub(super) fn mark_ccd_carried(&mut self, idx: usize) {
+        if let Some(slot) = self.ccd_carried.get_mut(idx) {
+            *slot = true;
+        }
+    }
+
+    fn begin_projection(&mut self, states: &[BodyState3d]) {
+        let len = states.len();
+        self.before_projection.clear();
+        self.before_projection
+            .extend(states.iter().map(|v| v.delta_pos));
+        self.moved.clone_from(&self.ccd_carried);
+        self.next.clear();
+        self.next.resize(len, false);
+        self.gathered.clear();
+        self.gathered.resize(len, false);
+        self.gather_pos.clear();
+        self.gather_pos.resize(len, Vec3::ZERO);
+        self.gather_shift.clear();
+        self.gather_shift.resize(len, 0.0);
+        self.max_shift = 0.0;
+        self.dyn_pairs.clear();
+    }
+
+    #[inline]
+    fn begin_iteration(&mut self) {
+        self.next.fill(false);
+    }
+
+    #[inline]
+    fn advance_iteration(&mut self) {
+        ::core::mem::swap(&mut self.moved, &mut self.next);
+    }
+
+    #[inline]
+    fn any_moved(&self) -> bool {
+        self.moved.iter().any(|&m| m)
+    }
+
+    #[inline]
+    fn record_shift(&mut self, idx: usize, new_delta_pos: Vec3) {
+        self.next[idx] = true;
+        self.moved[idx] = true;
+        let shift = (new_delta_pos - self.before_projection[idx]).length();
+        self.max_shift = max_f32(self.max_shift, shift);
+    }
+
+    #[inline]
+    fn needs_dynamic_gather(
+        &self,
+        idx: usize,
+        cur_pos: Vec3,
+        quarter_spec_sq: f32,
+        quarter_spec: f32,
+    ) -> bool {
+        !(self.gathered[idx]
+            && (cur_pos - self.gather_pos[idx]).length_squared() <= quarter_spec_sq
+            && self.max_shift <= self.gather_shift[idx] + quarter_spec)
+    }
+
+    #[inline]
+    fn mark_gathered(&mut self, idx: usize, cur_pos: Vec3) {
+        self.gathered[idx] = true;
+        self.gather_pos[idx] = cur_pos;
+        self.gather_shift[idx] = self.max_shift;
+    }
+}
 
 impl<P: WorldPos3> World3dCore<P> {
     // A moving support can drive a chain of non-bullets together beyond
@@ -19,34 +160,34 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut any_projected = false;
         for iter in 0..16 {
             let mut worst = 0.;
-            self.broad.ccd.carried_next.fill(false);
+            self.broad.ccd.carried.begin_iteration();
             // Iter 0: run wall pass FIRST from individual kinematic walls outward
             // (with local OBB culling for Box3d walls) plus any CCD-carried bodies.
             // Subsequent iterations only test bodies shifted in the dirty frontier.
             self.gather_carried_walls(iter == 0, filter)?;
-            for k in 0..self.broad.ccd.carried.len() {
-                let pair = self.broad.ccd.carried[k];
+            for k in 0..self.broad.ccd.carried.wall_pairs.len() {
+                let pair = self.broad.ccd.carried.wall_pairs[k];
                 let ex = self.project_carried_pair(pair, hooks)?;
                 if ex > 0. {
                     any_projected = true;
                     worst = max_f32(worst, ex);
                 }
             }
-            if iter == 0 && !any_projected && !self.broad.ccd.carried_moved.iter().any(|&m| m) {
+            if iter == 0 && !any_projected && !self.broad.ccd.carried.any_moved() {
                 return Ok(());
             }
-            // Dynamic propagation: ONLY bodies in `carried_moved` (shifted by excess > 0
-            // or CCD-carried) query dynamic neighbors, caching active-frontier pairs until
-            // a body's cumulative shift since last gather exceeds speculative_distance * 0.5.
+            // Dynamic propagation: ONLY bodies in the dirty frontier (`carried.moved`)
+            // query dynamic neighbors, caching active-frontier pairs until either body's
+            // cumulative shift invalidates the two-sided gather pad.
             self.gather_carried_dynamics(filter)?;
-            for k in 0..self.broad.ccd.carried_dyn_pairs.len() {
-                let pair = self.broad.ccd.carried_dyn_pairs[k];
+            for k in 0..self.broad.ccd.carried.dyn_pairs.len() {
+                let pair = self.broad.ccd.carried.dyn_pairs[k];
                 let (sa, sb) = (
                     self.s.slot(self.s.by_index(pair.0.index).owner)?,
                     self.s.slot(self.s.by_index(pair.1.index).owner)?,
                 );
                 let (ia, ib) = (sa.local_index as usize, sb.local_index as usize);
-                if !self.broad.ccd.carried_moved[ia] && !self.broad.ccd.carried_moved[ib] {
+                if !self.broad.ccd.carried.moved[ia] && !self.broad.ccd.carried.moved[ib] {
                     continue;
                 }
                 let ex = self.project_carried_pair(pair, hooks)?;
@@ -58,10 +199,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if worst <= tol {
                 break;
             }
-            ::core::mem::swap(
-                &mut self.broad.ccd.carried_moved,
-                &mut self.broad.ccd.carried_next,
-            );
+            self.broad.ccd.carried.advance_iteration();
         }
         if !any_projected {
             return Ok(());
@@ -102,10 +240,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 let idx = slot.local_index as usize;
                 if slot.body_type() == BodyType::Dynamic
                     && slot.set_index == SET_AWAKE
-                    && idx < scratch.carried_bodies.len()
-                    && scratch.states[idx].delta_pos.length_squared() > spec_sq
+                    && scratch
+                        .states
+                        .get(idx)
+                        .is_some_and(|st| st.delta_pos.length_squared() > spec_sq)
                 {
-                    scratch.carried_bodies[idx] = true;
+                    scratch.carried.mark_ccd_carried(idx);
                 }
             };
             if is_moving_kin(sa) {
@@ -118,12 +258,7 @@ impl<P: WorldPos3> World3dCore<P> {
 
     fn begin_carried_projection(&mut self) -> Res {
         let scratch = &mut self.broad.ccd;
-        let state_len = scratch.states.len();
-        scratch.before_projection.clear();
-        scratch
-            .before_projection
-            .extend(scratch.states.iter().map(|v| v.delta_pos));
-        scratch.carried_moved.clone_from(&scratch.carried_bodies);
+        scratch.carried.begin_projection(&scratch.states);
         // Seed fast free-falling / high-relative-speed non-bullet dynamics inside
         // a matching-filter moving kinematic region whose displacement relative
         // to that specific matching moving kinematic exceeds 1.5x speculative_distance
@@ -138,7 +273,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let fast_rel_sq = fast_rel * fast_rel;
             let kin_bodies = &scratch.moving.moving_kinematic_bodies;
             for (i, b) in awake.sims.iter().enumerate() {
-                if scratch.carried_moved[i] {
+                if scratch.carried.moved[i] {
                     continue;
                 }
                 let slot = self.s.slot(b.id)?;
@@ -178,23 +313,13 @@ impl<P: WorldPos3> World3dCore<P> {
                         let r = b.position.sub_to_f32(kb.position);
                         let kin_step = kst.delta_pos + (kst.delta_rot.rotate(r) - r);
                         if (dp - kin_step).length_squared() > fast_rel_sq {
-                            scratch.carried_moved[i] = true;
+                            scratch.carried.moved[i] = true;
                             break 'shapes;
                         }
                     }
                 }
             }
         }
-        scratch.carried_next.clear();
-        scratch.carried_next.resize(state_len, false);
-        scratch.carried_gathered.clear();
-        scratch.carried_gathered.resize(state_len, false);
-        scratch.carried_gather_pos.clear();
-        scratch.carried_gather_pos.resize(state_len, Vec3::ZERO);
-        scratch.carried_gather_shift.clear();
-        scratch.carried_gather_shift.resize(state_len, 0.0);
-        scratch.carried_max_shift = 0.0;
-        scratch.carried_dyn_pairs.clear();
         Ok(())
     }
 
@@ -203,7 +328,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let slop = self.s.config.linear_slop;
         let scratch = &mut self.broad.ccd;
         let moving = &scratch.moving;
-        let pairs = &mut scratch.carried;
+        let pairs = &mut scratch.carried.wall_pairs;
         pairs.clear();
         let awake_sims = &self.s.sets.awake_set.sims;
         if first {
@@ -294,11 +419,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 );
             }
         }
-        // Also check bodies in the dirty frontier (`carried_moved`) against kinematic walls
+        // Also check bodies in the dirty frontier (`carried.moved`) against kinematic walls
         // at their current endpoints (covers CCD-carried bodies whose endpoints moved outside
         // their original swept AABBs on iter 0, and shifted bodies on iter > 0).
         for (i, b) in awake_sims.iter().enumerate() {
-            if !scratch.carried_moved[i] {
+            if !scratch.carried.moved[i] {
                 continue;
             }
             let slot = self.s.slot(b.id)?;
@@ -392,22 +517,21 @@ impl<P: WorldPos3> World3dCore<P> {
         let quarter_spec = spec * 0.25;
         let quarter_spec_sq = quarter_spec * quarter_spec;
         let scratch = &mut self.broad.ccd;
-        let max_shift = scratch.carried_max_shift;
+        let max_shift = scratch.carried.max_shift;
         // `proxy_bounds(d)` expands each side by `d * 0.5`; passing `2 * (spec + max_shift)`
         // guarantees per-side padding >= `spec + max_shift`, covering two-sided shifts.
         let gather_pad = 2.0 * (spec + max_shift);
         let moving = &scratch.moving;
-        let pairs = &mut scratch.carried_dyn_pairs;
         let awake_sims = &self.s.sets.awake_set.sims;
         let mut added = false;
         for (i, b) in awake_sims.iter().enumerate() {
-            if !scratch.carried_moved[i] {
+            if !scratch.carried.moved[i] {
                 continue;
             }
             let cur_pos = scratch.states[i].delta_pos;
-            if scratch.carried_gathered[i]
-                && (cur_pos - scratch.carried_gather_pos[i]).length_squared() <= quarter_spec_sq
-                && max_shift <= scratch.carried_gather_shift[i] + quarter_spec
+            if !scratch
+                .carried
+                .needs_dynamic_gather(i, cur_pos, quarter_spec_sq, quarter_spec)
             {
                 continue;
             }
@@ -415,9 +539,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if slot.body_type() != BodyType::Dynamic || slot.flags() & body_flags::IS_BULLET != 0 {
                 continue;
             }
-            scratch.carried_gathered[i] = true;
-            scratch.carried_gather_pos[i] = cur_pos;
-            scratch.carried_gather_shift[i] = max_shift;
+            scratch.carried.mark_gathered(i, cur_pos);
             let mut body = *b;
             (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
             let mut cursor = b.head;
@@ -466,7 +588,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 b.data().user_data,
                             )
                         {
-                            pairs.push((a.id, b.id));
+                            scratch.carried.dyn_pairs.push((a.id, b.id));
                             added = true;
                         }
                     },
@@ -474,8 +596,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         if added {
-            pairs.sort_unstable();
-            pairs.dedup();
+            scratch.carried.dyn_pairs.sort_unstable();
+            scratch.carried.dyn_pairs.dedup();
         }
         Ok(())
     }
@@ -602,19 +724,13 @@ impl<P: WorldPos3> World3dCore<P> {
         )?;
         if da_shift != Vec3::ZERO {
             self.broad.ccd.states[i].delta_pos -= da_shift;
-            self.broad.ccd.carried_next[i] = true;
-            self.broad.ccd.carried_moved[i] = true;
-            let shift_a =
-                (self.broad.ccd.states[i].delta_pos - self.broad.ccd.before_projection[i]).length();
-            self.broad.ccd.carried_max_shift = max_f32(self.broad.ccd.carried_max_shift, shift_a);
+            let new_pos = self.broad.ccd.states[i].delta_pos;
+            self.broad.ccd.carried.record_shift(i, new_pos);
         }
         if db_shift != Vec3::ZERO {
             self.broad.ccd.states[j].delta_pos += db_shift;
-            self.broad.ccd.carried_next[j] = true;
-            self.broad.ccd.carried_moved[j] = true;
-            let shift_b =
-                (self.broad.ccd.states[j].delta_pos - self.broad.ccd.before_projection[j]).length();
-            self.broad.ccd.carried_max_shift = max_f32(self.broad.ccd.carried_max_shift, shift_b);
+            let new_pos = self.broad.ccd.states[j].delta_pos;
+            self.broad.ccd.carried.record_shift(j, new_pos);
         }
         Ok(())
     }
@@ -633,7 +749,7 @@ impl<P: WorldPos3> World3dCore<P> {
             || !self.s.ids.planes.is_empty()
             || !self.s.chunks.entries.is_empty();
         for i in 0..state_len {
-            let start = self.broad.ccd.before_projection[i];
+            let start = self.broad.ccd.carried.before_projection[i];
             let v = self.broad.ccd.states[i];
             let delta = v.delta_pos - start;
             if delta == Vec3::ZERO {

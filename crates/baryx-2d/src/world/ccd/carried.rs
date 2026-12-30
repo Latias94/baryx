@@ -1,4 +1,27 @@
-//! Prescribed support motion, follow-up sweeps and end-pose containment.
+//! Prescribed support motion, follow-up sweeps, and optional post-CCD kinematic containment.
+//!
+//! # Why `limit_carried_pairs` Exists (and Trade-offs vs Box2D v3 / Jolt)
+//!
+//! Standard TGS Soft with speculative contacts (`4 substeps`) solves gentle kinematic supports
+//! inside the velocity solver. Under heavy multi-layer piles compressed by an infinite-mass
+//! moving kinematic wall (e.g. crushers, compactors, or dense rotating tumblers), impulse
+//! propagation across deep chains can lag within 4 substeps and allow transient wall intrusion
+//! (`> 100 mm`) or escapes through thin walls—an intentional trade-off accepted by Box2D v3,
+//! Box3D, Jolt, and PhysX, which omit a post-CCD position projection pass.
+//!
+//! When [`SolverConfig::enable_kinematic_containment`] is `true` (default), Baryx runs a
+//! bounded (up to 16-iteration) wall-first dirty-frontier non-linear Gauss-Seidel (NGS)
+//! projection over the proposed end poses:
+//! - **Idle fast exit:** Moving kinematic walls are queried first with local OBB culling; if no
+//!   pair exceeds `penetration_budget`, iteration 0 returns immediately with zero dynamic
+//!   propagation.
+//! - **Bounded active set:** Subsequent iterations expand only around bodies shifted on the
+//!   previous iteration, keeping cost proportional to the compressed boundary layer.
+//! - **Trade-offs & host control:** This guarantees hard containment (`<= linear_slop` excess,
+//!   zero escapes) at the cost of extra post-CCD work when moving kinematics compress piles and
+//!   position-only endpoint corrections. Hosts that prefer pure TGS Soft + bullet CCD throughput
+//!   (using thick walls, higher `substeps`, or motorized dynamic bodies) can disable this pass
+//!   via `SolverConfig { enable_kinematic_containment: false, ..Default::default() }`.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6,6 +29,78 @@ enum KinFilter {
     None,
     StationaryOnly,
     All,
+}
+
+/// Reusable active-set state for post-CCD kinematic containment projection.
+///
+/// Keeps dense frontier/next masks, sparse active body lists, and initial
+/// kinematic wall pairs synchronized so reservation, iteration swaps, and
+/// cleanup remain atomic across steps.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CarriedFrontier {
+    frontier_mask: Vec<bool>,
+    frontier: Vec<usize>,
+    next_mask: Vec<bool>,
+    next_list: Vec<usize>,
+    wall_pairs: Vec<(u32, u32)>,
+}
+
+impl CarriedFrontier {
+    pub(super) fn try_reserve(&mut self, bodies: usize, pairs: usize) -> Result<(), PhysicsError> {
+        reserve_vec(&mut self.frontier_mask, bodies)?;
+        reserve_vec(&mut self.frontier, bodies)?;
+        reserve_vec(&mut self.next_mask, bodies)?;
+        reserve_vec(&mut self.next_list, bodies)?;
+        reserve_vec(&mut self.wall_pairs, pairs)?;
+        Ok(())
+    }
+
+    fn prepare(&mut self, n_bodies: usize) {
+        if self.frontier_mask.len() < n_bodies {
+            self.frontier_mask.resize(n_bodies, false);
+        }
+        if self.next_mask.len() < n_bodies {
+            self.next_mask.resize(n_bodies, false);
+        }
+        self.frontier.clear();
+        self.next_list.clear();
+        self.wall_pairs.clear();
+    }
+
+    #[inline]
+    fn mark_frontier(&mut self, bi: usize) {
+        mark_body(&mut self.frontier_mask, &mut self.frontier, bi);
+    }
+
+    #[inline]
+    fn mark_next(&mut self, bi: usize) {
+        mark_body(&mut self.next_mask, &mut self.next_list, bi);
+    }
+
+    fn promote_next_to_frontier(&mut self) {
+        for bi in self.next_list.drain(..) {
+            self.next_mask[bi] = false;
+            mark_body(&mut self.frontier_mask, &mut self.frontier, bi);
+        }
+    }
+
+    fn advance_iteration(&mut self) -> bool {
+        for i in self.frontier.drain(..) {
+            self.frontier_mask[i] = false;
+        }
+        core::mem::swap(&mut self.frontier_mask, &mut self.next_mask);
+        core::mem::swap(&mut self.frontier, &mut self.next_list);
+        !self.frontier.is_empty()
+    }
+
+    fn clear_masks(&mut self) {
+        for i in self.frontier.drain(..) {
+            self.frontier_mask[i] = false;
+        }
+        for i in self.next_list.drain(..) {
+            self.next_mask[i] = false;
+        }
+    }
 }
 
 #[inline]
@@ -368,21 +463,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<(), PhysicsError> {
         let mut pairs = core::mem::take(&mut self.candidate_pairs);
         let base = pairs.len();
-        let mut wall_pairs = core::mem::take(&mut self.recasts.extra.carried_wall_pairs);
-        wall_pairs.clear();
-        let mut frontier_mask = core::mem::take(&mut self.recasts.extra.carried_moved);
-        let mut frontier = core::mem::take(&mut self.recasts.extra.carried_frontier);
-        let mut next_mask = core::mem::take(&mut self.recasts.extra.carried_next);
-        let mut next_list = core::mem::take(&mut self.recasts.extra.carried_next_list);
-        let n_bodies = self.bodies.len();
-        if frontier_mask.len() < n_bodies {
-            frontier_mask.resize(n_bodies, false);
-        }
-        if next_mask.len() < n_bodies {
-            next_mask.resize(n_bodies, false);
-        }
-        frontier.clear();
-        next_list.clear();
+        let mut state = core::mem::take(&mut self.recasts.extra.carried);
+        state.prepare(self.bodies.len());
 
         let result = (|| -> Result<(), PhysicsError> {
             let spec_scalar = max_f32(self.config.speculative_distance, self.config.linear_slop);
@@ -433,7 +515,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             && s.one_way.is_none()
                             && rough_region.intersects(bounds(s.aabb, com, st.delta_pos, travel))
                         {
-                            mark_body(&mut frontier_mask, &mut frontier, bi);
+                            state.mark_frontier(bi);
                             break;
                         }
                         sid = s.next_body_shape;
@@ -443,7 +525,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
             // 1b. Seed awake dynamic bodies that had an active discrete or impulse-bearing
             // contact with a moving kinematic body (e.g. lifted/bounced off a rising wall
-            // during TGS Soft, matching 3D `seed_carried_bodies`).
+            // during TGS Soft, matching 3D `seed_fast_carried_contacts`).
             for c in &self.contacts {
                 if c.is_sensor || (!c.touching && c.total_normal_impulse <= 0.0) {
                     continue;
@@ -459,9 +541,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     }
                 };
                 if moving_kin(ba, enc_a) && is_dynamic_state(enc_b) && !self.is_bullet(bb) {
-                    mark_body(&mut frontier_mask, &mut frontier, bb);
+                    state.mark_frontier(bb);
                 } else if moving_kin(bb, enc_b) && is_dynamic_state(enc_a) && !self.is_bullet(ba) {
-                    mark_body(&mut frontier_mask, &mut frontier, ba);
+                    state.mark_frontier(ba);
                 }
             }
 
@@ -526,8 +608,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
                                 return;
                             }
-                            mark_body(&mut frontier_mask, &mut frontier, bi_a);
-                            wall_pairs.push((key.shape_a, key.shape_b));
+                            state.mark_frontier(bi_a);
+                            state.wall_pairs.push((key.shape_a, key.shape_b));
                         },
                     );
                 } else {
@@ -569,13 +651,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
                                 return;
                             }
-                            mark_body(&mut frontier_mask, &mut frontier, bi_a);
+                            state.mark_frontier(bi_a);
                             let ta = self.swept_pose(sa);
                             let aabb_a = sa.shape.compute_aabb(ta);
                             if !end_pad.intersects(aabb_a) {
                                 return;
                             }
-                            wall_pairs.push((key.shape_a, key.shape_b));
+                            state.wall_pairs.push((key.shape_a, key.shape_b));
                         },
                     );
                 }
@@ -583,33 +665,29 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
             // 3. A discrete or impulse-bearing speculative contact can transmit a moving wall's
             // impulse into the next layer during TGS Soft before CCD runs. Expand the iter 0
-            // seed by one exact hop across active dynamic-dynamic contacts (matching 3D
-            // `begin_carried_projection`).
-            if !frontier.is_empty() {
+            // seed by one exact hop across active dynamic-dynamic contacts.
+            if !state.frontier.is_empty() {
                 for c in &self.contacts {
                     if c.is_sensor || (!c.touching && c.total_normal_impulse <= 0.0) {
                         continue;
                     }
                     let ba = c.body_a.index as usize;
                     let bb = c.body_b.index as usize;
-                    if frontier_mask[ba]
-                        && !frontier_mask[bb]
+                    if state.frontier_mask[ba]
+                        && !state.frontier_mask[bb]
                         && !self.is_bullet(bb)
                         && is_dynamic_state(self.solver_scratch.body_to_encoded[bb])
                     {
-                        mark_body(&mut next_mask, &mut next_list, bb);
-                    } else if frontier_mask[bb]
-                        && !frontier_mask[ba]
+                        state.mark_next(bb);
+                    } else if state.frontier_mask[bb]
+                        && !state.frontier_mask[ba]
                         && !self.is_bullet(ba)
                         && is_dynamic_state(self.solver_scratch.body_to_encoded[ba])
                     {
-                        mark_body(&mut next_mask, &mut next_list, ba);
+                        state.mark_next(ba);
                     }
                 }
-                for bi in next_list.drain(..) {
-                    next_mask[bi] = false;
-                    mark_body(&mut frontier_mask, &mut frontier, bi);
-                }
+                state.promote_next_to_frontier();
             }
 
             // 4. Any dynamic-dynamic pair without a discrete contact (`dist_0 > spec_scalar`)
@@ -620,7 +698,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let half_spec = 0.5 * spec_scalar;
             for &body_idx in &self.solver_scratch.dynamic_awake_bodies {
                 let bi = body_idx as usize;
-                if frontier_mask[bi] || self.is_bullet(bi) {
+                if state.frontier_mask[bi] || self.is_bullet(bi) {
                     continue;
                 }
                 let (st, travel) = self.motion(bi);
@@ -637,7 +715,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         && s.one_way.is_none()
                         && rough_region.intersects(bounds(s.aabb, com, st.delta_pos, travel))
                     {
-                        mark_body(&mut frontier_mask, &mut frontier, bi);
+                        state.mark_frontier(bi);
                         break;
                     }
                     sid = s.next_body_shape;
@@ -646,24 +724,24 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
             // Iter 0a: Project moving kinematic walls against overlapping dynamics first.
             let mut worst = 0.0_f32;
-            sort_dedup_pairs(&mut wall_pairs, 0);
+            sort_dedup_pairs(&mut state.wall_pairs, 0);
             if let Some(hooks) = hooks {
-                self.run_carried_hooks(&wall_pairs, hooks)?;
+                self.run_carried_hooks(&state.wall_pairs, hooks)?;
             }
             worst = max_f32(
                 worst,
                 self.project_carried_pairs(
-                    &wall_pairs,
+                    &state.wall_pairs,
                     hooks.is_some(),
                     None,
-                    &mut next_mask,
-                    &mut next_list,
+                    &mut state.next_mask,
+                    &mut state.next_list,
                     &mut dyn_pad,
                 ),
             );
 
             // Iter 0b: Check dynamic-dynamic and static pairs touching seeded bodies.
-            if !frontier.is_empty() {
+            if !state.frontier.is_empty() {
                 let iter0_kin = if has_stationary_kin {
                     KinFilter::StationaryOnly
                 } else {
@@ -671,8 +749,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 };
                 pairs.truncate(base);
                 self.gather_frontier_pairs(
-                    &frontier,
-                    &frontier_mask,
+                    &state.frontier,
+                    &state.frontier_mask,
                     iter0_kin,
                     dyn_pad,
                     spec_pad,
@@ -691,8 +769,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             &pairs[base..],
                             hooks.is_some(),
                             Some(static_pass),
-                            &mut next_mask,
-                            &mut next_list,
+                            &mut state.next_mask,
+                            &mut state.next_list,
                             &mut dyn_pad,
                         ),
                     );
@@ -700,24 +778,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
 
             // Zero-work fast exit when no pair exceeded penetration_budget on iter 0.
-            if worst <= 0.0 || next_list.is_empty() {
+            if worst <= 0.0 || state.next_list.is_empty() {
                 return Ok(());
             }
 
             // Iterations 1..16: Dirty-frontier Gauss-Seidel over only shifted bodies.
             for _ in 1..16 {
-                for i in frontier.drain(..) {
-                    frontier_mask[i] = false;
-                }
-                core::mem::swap(&mut frontier_mask, &mut next_mask);
-                core::mem::swap(&mut frontier, &mut next_list);
-                if frontier.is_empty() {
+                if !state.advance_iteration() {
                     break;
                 }
                 pairs.truncate(base);
                 self.gather_frontier_pairs(
-                    &frontier,
-                    &frontier_mask,
+                    &state.frontier,
+                    &state.frontier_mask,
                     KinFilter::All,
                     dyn_pad,
                     spec_pad,
@@ -738,32 +811,23 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             &pairs[base..],
                             hooks.is_some(),
                             Some(static_pass),
-                            &mut next_mask,
-                            &mut next_list,
+                            &mut state.next_mask,
+                            &mut state.next_list,
                             &mut dyn_pad,
                         ),
                     );
                 }
-                if iter_worst <= self.config.linear_slop || next_list.is_empty() {
+                if iter_worst <= self.config.linear_slop || state.next_list.is_empty() {
                     break;
                 }
             }
             Ok(())
         })();
 
-        for i in frontier.drain(..) {
-            frontier_mask[i] = false;
-        }
-        for i in next_list.drain(..) {
-            next_mask[i] = false;
-        }
+        state.clear_masks();
         pairs.truncate(base);
         self.candidate_pairs = pairs;
-        self.recasts.extra.carried_wall_pairs = wall_pairs;
-        self.recasts.extra.carried_moved = frontier_mask;
-        self.recasts.extra.carried_frontier = frontier;
-        self.recasts.extra.carried_next = next_mask;
-        self.recasts.extra.carried_next_list = next_list;
+        self.recasts.extra.carried = state;
         result
     }
 

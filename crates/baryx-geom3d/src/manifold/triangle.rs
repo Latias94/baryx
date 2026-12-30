@@ -689,86 +689,16 @@ fn sphere_triangle_patch(
         return Manifold3d::default();
     }
 
-    let ab = b0 - a0;
-    let ac = c0 - a0;
-    let max_edge = ab.abs().max(ac.abs());
-    let ab_sq = ab.length_squared();
-    let ac_sq = ac.length_squared();
-    let ill_conditioned = max_edge.x > 64.0
-        || max_edge.y > 64.0
-        || max_edge.z > 64.0
-        || !(ab_sq * ac_sq).is_finite()
-        || ab.cross(ac).length_squared() <= 1.0e-4 * ab_sq * ac_sq;
-    let f64_closest = || {
-        let (q, feat) =
-            crate::precision::closest_point_on_triangle_f64(wide(p), wide(a0), wide(b0), wide(c0));
-        match feat {
-            crate::precision::TriFeature::Face => (narrow(q), true, 0u8),
-            crate::precision::TriFeature::Edge(i) => (narrow(q), false, i as u8),
-            crate::precision::TriFeature::Vertex(i) => (narrow(q), false, i as u8),
-        }
-    };
-    let (closest, is_face, feat_idx) = if ill_conditioned {
-        f64_closest()
-    } else {
-        let ap = p - a0;
-        let d1 = ab.dot(ap);
-        let d2 = ac.dot(ap);
-        if d1 <= 0.0 && d2 <= 0.0 {
-            (a0, false, 0u8)
-        } else {
-            let bp = p - b0;
-            let d3 = ab.dot(bp);
-            let d4 = ac.dot(bp);
-            if d3 >= 0.0 && d4 <= d3 {
-                (b0, false, 1u8)
-            } else {
-                let vc = d1 * d4 - d3 * d2;
-                let vc_tol = 64.0 * f32::EPSILON * (abs_f32(d1 * d4) + abs_f32(d3 * d2));
-                if abs_f32(vc) <= vc_tol {
-                    f64_closest()
-                } else if vc < 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-                    let t = d1 / (d1 - d3);
-                    (a0 + ab * t, false, 0u8)
-                } else {
-                    let cp = p - c0;
-                    let d5 = ab.dot(cp);
-                    let d6 = ac.dot(cp);
-                    if d6 >= 0.0 && d5 <= d6 {
-                        (c0, false, 2u8)
-                    } else {
-                        let vb = d5 * d2 - d1 * d6;
-                        let vb_tol = 64.0 * f32::EPSILON * (abs_f32(d5 * d2) + abs_f32(d1 * d6));
-                        if abs_f32(vb) <= vb_tol {
-                            f64_closest()
-                        } else if vb < 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-                            let w = d2 / (d2 - d6);
-                            (a0 + ac * w, false, 2u8)
-                        } else {
-                            let va = d3 * d6 - d5 * d4;
-                            let va_tol =
-                                64.0 * f32::EPSILON * (abs_f32(d3 * d6) + abs_f32(d5 * d4));
-                            if abs_f32(va) <= va_tol {
-                                f64_closest()
-                            } else if va < 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-                                let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-                                (b0 + (c0 - b0) * w, false, 1u8)
-                            } else {
-                                let sum = va + vb + vc;
-                                if sum > 0.0 && sum.is_finite() {
-                                    let denom = 1.0 / sum;
-                                    let v_bary = vb * denom;
-                                    let w_bary = vc * denom;
-                                    (a0 + ab * v_bary + ac * w_bary, true, 0u8)
-                                } else {
-                                    f64_closest()
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // After the cheap f32 plane-distance early-out, delegate Voronoi closest-point
+    // evaluation directly to the f64 SSOT so skinny or large-extent triangles never
+    // suffer f32 barycentric cancellation.
+    let (closest64, feat) =
+        crate::precision::closest_point_on_triangle_f64(wide(p), wide(a0), wide(b0), wide(c0));
+    let closest = narrow(closest64);
+    let (is_face, feat_idx) = match feat {
+        crate::precision::TriFeature::Face => (true, 0u8),
+        crate::precision::TriFeature::Edge(i) => (false, i as u8),
+        crate::precision::TriFeature::Vertex(i) => (false, i as u8),
     };
 
     let delta_local = closest - p;

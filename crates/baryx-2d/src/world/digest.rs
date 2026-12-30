@@ -461,6 +461,7 @@ fn hash_config(h: &mut CanonicalHasher, c: &SolverConfig) -> Result<(), PhysicsE
     h.push_u32(u32::from(c.enable_restitution_propagation));
     h.push_u32(c.restitution_iterations);
     h.push_u32(u32::from(c.enable_dynamic_ccd));
+    h.push_u32(u32::from(c.enable_kinematic_containment));
     Ok(())
 }
 

@@ -153,6 +153,24 @@ pub(super) fn penetration_budget(a: &Shape3d, b: &Shape3d, slop: f32) -> f32 {
     min_f32(slop, 0.25 * min_f32(width(a), width(b)))
 }
 
+/// Core penetration allowance for an already-overlapping (`initial_overlap`)
+/// non-bullet body against a static or kinematic surface.
+///
+/// Mirrors Box2D v3's `0.5 * minExtent` (`= 0.25 * min_width`) core-cast
+/// invariant: normal settling/rolling compression solved by discrete TGS Soft
+/// is never falsely clamped, while thin walls and core-crossing impacts remain
+/// bounded against tunneling. Subtracting any existing penetration keeps the
+/// total overlap within the core cap (floored at `slop_budget`).
+pub(super) fn initial_overlap_budget(
+    a: &Shape3d,
+    b: &Shape3d,
+    slop_budget: f32,
+    existing_penetration: f32,
+) -> f32 {
+    let core_cap = 0.25 * min_f32(width(a), width(b));
+    max_f32(slop_budget, core_cap - max_f32(0.0, existing_penetration))
+}
+
 pub(super) fn turn(a: Quat, b: Quat) -> Vec3 {
     if a == b {
         Vec3::ZERO
@@ -403,8 +421,9 @@ pub(super) fn smooth_support_within_budget(
         return false;
     }
     // When strictly penetrating at t = 0 (guaranteed InitialOverlap in the
-    // non-bullet static sweep), allow the same quarter-width overlap_budget
-    // that search.rs applies instead of re-casting smooth landing compression.
+    // non-bullet static sweep), allow the same `0.25 * width` total core cap
+    // enforced by `initial_overlap_budget` in `search.rs` instead of re-casting
+    // smooth landing compression (`0.5 * min_component(half) == 0.25 * width`).
     let allow = if prev < -pad {
         max_f32(budget, 0.5 * min_component(half))
     } else {

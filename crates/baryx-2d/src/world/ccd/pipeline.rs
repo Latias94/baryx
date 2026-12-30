@@ -538,7 +538,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.hook_cache.sort_unstable_by_key(|e| e.0);
         }
         self.recasts.restore_active(recasts);
-        if let Some(region) = region {
+        if self.config.enable_kinematic_containment
+            && let Some(region) = region
+        {
             self.limit_carried_pairs(region, kin_pad, filter, hooks)?;
         }
         if self.sensor_count > 0 {

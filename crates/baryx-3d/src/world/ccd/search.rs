@@ -553,28 +553,36 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         arm,
                                         base: ta.q,
                                     });
-                                let overlap_budget = if hit.initial_overlap
+                                // Stage 1 (Core Gate): non-bullet InitialOverlap uses Box2D v3's
+                                // `0.25 * min_width` core tolerance to skip benign TGS Soft
+                                // resting/rolling compression while still catching core-crossing
+                                // violent, thin-wall, or high-spin impacts.
+                                if hit.initial_overlap
                                     && !bullet
                                     && s.body_type() != BodyType::Dynamic
                                 {
-                                    // For an already-touching non-bullet body solved by discrete
-                                    // TGS Soft contacts against static or kinematic supports,
-                                    // allow up to `min(0.25 * width, speculative_distance)` so
-                                    // resting/rolling wall contacts do not falsely clamp while
-                                    // high-speed single-substep impacts still trigger CCD.
-                                    max_f32(
+                                    let core_budget = initial_overlap_budget(
+                                        &da.shape,
+                                        frame.shape(dc),
                                         budget,
-                                        min_f32(
-                                            0.25 * min_f32(
-                                                width(&da.shape),
-                                                width(frame.shape(dc)),
-                                            ),
-                                            max_f32(budget, self.s.config.speculative_distance),
-                                        ),
-                                    )
-                                } else {
-                                    budget
-                                };
+                                        -hit.separation,
+                                    );
+                                    if core_budget > budget
+                                        && fraction_plus_slop(
+                                            (toi, a_hit, b_hit),
+                                            ::core::iter::once(sample).chain(grid.clone()),
+                                            hit.normal,
+                                            ra,
+                                            rb,
+                                            plane_query,
+                                            core_budget,
+                                        ) >= 1.
+                                    {
+                                        return;
+                                    }
+                                }
+                                // Stage 2 (Skin Resolve): once CCD engages, resolve cleanly at
+                                // `linear_slop` so thin walls and violent impacts clamp tightly.
                                 let allow = fraction_plus_slop(
                                     (toi, a_hit, b_hit),
                                     ::core::iter::once(sample).chain(grid.clone()),
@@ -582,7 +590,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     ra,
                                     rb,
                                     plane_query,
-                                    overlap_budget,
+                                    budget,
                                 );
                                 if allow >= 1. {
                                     return;

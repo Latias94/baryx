@@ -230,6 +230,7 @@ impl WorldStateDiff2d {
             | "config.enable_sleeping"
             | "config.enable_restitution_propagation"
             | "config.enable_dynamic_ccd"
+            | "config.enable_kinematic_containment"
             | "pending_wake"
             | "awake"
             | "disabled"
@@ -439,7 +440,8 @@ fn diff_config(a: &SolverConfig, b: &SolverConfig) -> Option<WorldStateDiff2d> {
         enable_sleeping,
         enable_restitution_propagation,
         restitution_iterations,
-        enable_dynamic_ccd
+        enable_dynamic_ccd,
+        enable_kinematic_containment
     );
     compare!(
         f32_bits,

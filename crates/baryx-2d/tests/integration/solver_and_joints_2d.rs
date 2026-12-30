@@ -435,38 +435,78 @@ fn short_slide_catches_high_speed_bullet_and_single_substep_initial_overlap_caps
         "bullet tunneled past short-sliding circle A: bullet_pos={bp:?}"
     );
 
-    // 2. Single-substep 240 m/s circle starting with 1 mm InitialOverlap against static floor
-    // must be capped by CCD rather than sinking > 100 mm.
-    let mut w2 = World2d::try_with_config(
+    // 2. Non-bullet InitialOverlap obeys the Box2D v3 core invariant (`0.25 * min_width`):
+    //    (a) against a thin static wall (thickness = 0.04 m), core budget is 10 mm -> no tunneling;
+    //    (b) against a thick floor at extreme 2400 m/s (`substeps = 1`), advances smoothly to the
+    //        core ceiling (<= 0.25 * width = 0.25 m) without tunneling or stalling at t = 0;
+    //    (c) with `is_bullet = true`, 240 m/s stays tightly clamped within `linear_slop`.
+    let run_overlap = |floor_half_y: f32, speed: f32, is_bullet: bool| -> f32 {
+        let mut w2 = World2d::try_with_config(
+            Vec2::ZERO,
+            SolverConfig {
+                substeps: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = w2
+            .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -floor_half_y)))
+            .unwrap();
+        w2.attach_shape(floor, solid(Vec2::new(5.0, floor_half_y)))
+            .unwrap();
+        let fast = w2
+            .create_body(BodyDesc2d {
+                is_bullet,
+                linear_velocity: Vec2::new(0.0, -speed),
+                ..BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.499))
+            })
+            .unwrap();
+        w2.attach_shape(
+            fast,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w2.step(DT).unwrap();
+        0.5 - w2.body_transform(fast).unwrap().p.y
+    };
+    let thin_pen = run_overlap(0.02, 240.0, false);
+    assert!(
+        thin_pen <= 0.015,
+        "thin-wall non-bullet InitialOverlap tunneled past core cap: pen={thin_pen:.4}m"
+    );
+    let thick_extreme_pen = run_overlap(1.0, 2400.0, false);
+    assert!(
+        thick_extreme_pen <= 0.015,
+        "extreme core-crossing non-bullet InitialOverlap must clamp cleanly: pen={thick_extreme_pen:.4}m"
+    );
+    let bullet_pen = run_overlap(1.0, 240.0, true);
+    assert!(
+        bullet_pen <= 0.01,
+        "bullet InitialOverlap must stay within linear_slop: pen={bullet_pen:.4}m"
+    );
+
+    // 3. `enable_kinematic_containment` host toggle round-trips via snapshot/binary/diff
+    //    and cleanly bypasses post-CCD carried projection when disabled.
+    let w_off = World2d::try_with_config(
         Vec2::ZERO,
         SolverConfig {
-            substeps: 1,
+            enable_kinematic_containment: false,
             ..Default::default()
         },
     )
     .unwrap();
-    let floor = w2
-        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -1.0)))
-        .unwrap();
-    w2.attach_shape(floor, solid(Vec2::new(5.0, 1.0))).unwrap();
-    let fast = w2
-        .create_body(BodyDesc2d {
-            linear_velocity: Vec2::new(0.0, -240.0),
-            ..BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.499))
-        })
-        .unwrap();
-    w2.attach_shape(
-        fast,
-        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
-    )
-    .unwrap();
-    w2.step(DT).unwrap();
-    let py = w2.body_transform(fast).unwrap().p.y;
-    let pen = 0.5 - py;
-    assert!(
-        pen <= 0.025,
-        "high-speed initial-overlap circle penetrated too deeply: pen={pen:.4}m (y={py:.4})"
+    let w_on = World2d::new();
+    assert!(diff_world_state_2d(&w_off, &w_on).is_some());
+    assert_ne!(
+        w_off.state_digest(DigestMode::ExactInternal).unwrap(),
+        w_on.state_digest(DigestMode::ExactInternal).unwrap()
     );
+    let mut bytes = Vec::new();
+    w_off.encode_binary_state(&mut bytes).unwrap();
+    let mut restored = World2d::new();
+    restored.decode_binary_state(&bytes).unwrap();
+    assert!(!restored.config().enable_kinematic_containment);
+    assert_eq!(diff_world_state_2d(&restored, &w_off), None);
 }
 
 #[test]

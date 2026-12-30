@@ -54,16 +54,7 @@ pub(super) struct CcdScratch {
     recast_count: Vec<u8>,
     pushes: Vec<Option<SweepHit>>,
     passed: Vec<(ShapeId, ShapeId)>,
-    carried_bodies: Vec<bool>,
-    carried: Vec<(ShapeId, ShapeId)>,
-    before_projection: Vec<Vec3>,
-    carried_moved: Vec<bool>,
-    carried_next: Vec<bool>,
-    carried_gathered: Vec<bool>,
-    carried_gather_pos: Vec<Vec3>,
-    carried_gather_shift: Vec<f32>,
-    carried_max_shift: f32,
-    carried_dyn_pairs: Vec<(ShapeId, ShapeId)>,
+    carried: carried::CarriedFrontier,
 }
 
 #[derive(Clone, Copy)]
@@ -275,13 +266,7 @@ impl CcdScratch {
         reserve(&mut self.moving.moving_kinematic_bodies, bodies)?;
         reserve(&mut self.moving.kinematic_leaves, shapes)?;
         reserve(&mut self.pushes, bodies)?;
-        reserve(&mut self.carried_bodies, bodies)?;
-        reserve(&mut self.before_projection, bodies)?;
-        reserve(&mut self.carried_moved, bodies)?;
-        reserve(&mut self.carried_next, bodies)?;
-        reserve(&mut self.carried_gathered, bodies)?;
-        reserve(&mut self.carried_gather_pos, bodies)?;
-        reserve(&mut self.carried_gather_shift, bodies)?;
+        self.carried.reserve(bodies, shapes)?;
         reserve(&mut self.moving_sensors, shapes)?;
         reserve(&mut self.sensor_candidates, shapes)?;
         reserve(&mut self.moving.leaves, shapes)?;
@@ -297,8 +282,6 @@ impl CcdScratch {
             )
             .map_err(|_| PhysicsError::CapacityExceeded)?;
         reserve(&mut self.passed, shapes)?;
-        reserve(&mut self.carried, shapes)?;
-        reserve(&mut self.carried_dyn_pairs, shapes)?;
         Ok(())
     }
 }

@@ -557,3 +557,123 @@ fn symmetric_two_sided_carried_push_resolves_inner_pair_and_ignores_unrelated_ki
     };
     assert_eq!(run(false), run(true));
 }
+
+#[test]
+fn initial_overlap_core_policy_and_kinematic_containment_toggle_3d() {
+    const DT: f32 = 1. / 60.;
+    let run_overlap = |floor_half_y: f32, speed: f32, is_bullet: bool| -> f32 {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = w
+            .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -floor_half_y, 0.0)))
+            .unwrap();
+        w.attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(5.0, floor_half_y, 5.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+        let fast = w
+            .create_body(BodyDesc3d {
+                is_bullet,
+                linear_velocity: Vec3::new(0.0, -speed, 0.0),
+                ..BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.499, 0.0))
+            })
+            .unwrap();
+        w.attach_shape(
+            fast,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w.step(DT).unwrap();
+        0.5 - w.body_transform(fast).unwrap().p.y
+    };
+    let thin_pen = run_overlap(0.02, 240.0, false);
+    assert!(
+        thin_pen <= 0.015,
+        "3D thin-wall non-bullet InitialOverlap tunneled past core cap: pen={thin_pen:.4}m"
+    );
+    let thick_extreme_pen = run_overlap(1.0, 2400.0, false);
+    assert!(
+        thick_extreme_pen <= 0.015,
+        "3D extreme core-crossing non-bullet InitialOverlap must clamp cleanly: pen={thick_extreme_pen:.4}m"
+    );
+    let bullet_pen = run_overlap(1.0, 240.0, true);
+    assert!(
+        bullet_pen <= 0.01,
+        "3D bullet InitialOverlap must stay within linear_slop: pen={bullet_pen:.4}m"
+    );
+
+    // `enable_kinematic_containment` round-trips through snapshot, binary, digest, and diff,
+    // and cleanly bypasses post-CCD carried projection when disabled.
+    let mut w_off = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            enable_kinematic_containment: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let w_on = World3d::new();
+    assert!(diff_world_state_3d(&w_off, &w_on).is_some());
+    assert_ne!(
+        w_off.state_digest(DigestMode::ExactInternal).unwrap(),
+        w_on.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+    let mut bytes = Vec::new();
+    w_off.encode_binary_state(&mut bytes).unwrap();
+    let mut restored = World3d::new();
+    restored.decode_binary_state(&bytes).unwrap();
+    assert!(!restored.config().enable_kinematic_containment);
+    assert!(diff_world_state_3d(&restored, &w_on).is_some());
+    assert_eq!(diff_world_state_3d(&restored, &w_off), None);
+
+    // Disabling kinematic containment skips the post-CCD two-sided projection pass cleanly.
+    let sp = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap()));
+    let mut ids = [BodyId::from_raw(0, 0); 4];
+    for (k, (x, y)) in [
+        (-0.191, -0.01),
+        (-0.061, -0.01),
+        (0.061, 0.01),
+        (0.191, 0.01),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ids[k] = w_off
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(x, y, 0.0)))
+            .unwrap();
+        w_off.attach_shape(ids[k], sp.clone()).unwrap();
+    }
+    for (sign, x0) in [(-1.0f32, -0.771f32), (1.0f32, 0.771f32)] {
+        let plate = w_off
+            .create_body(BodyDesc3d {
+                linear_velocity: Vec3::X * (-sign * 0.088 * 60.0),
+                ..BodyDesc3d::kinematic_at(Vec3::X * x0)
+            })
+            .unwrap();
+        w_off
+            .attach_shape(
+                plate,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(0.5, 1.0, 1.0)).unwrap(),
+                )),
+            )
+            .unwrap();
+    }
+    w_off.step(DT).unwrap();
+    // Without post-CCD containment, the kinematic plate (inner face at x = -0.183)
+    // embeds into outer sphere `ids[0]` instead of projecting the 4-sphere chain inward.
+    let wall_pen_off = (-0.183 + 0.05) - w_off.body_transform(ids[0]).unwrap().p.x;
+    assert!(
+        wall_pen_off > 0.015,
+        "disabling enable_kinematic_containment should skip post-CCD wall projection (wall_pen={wall_pen_off:.5}m)"
+    );
+}

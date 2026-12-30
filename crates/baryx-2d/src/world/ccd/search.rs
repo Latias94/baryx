@@ -843,36 +843,31 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 angle,
             });
             let budget = penetration_budget(&moving.shape, shape, self.config.linear_slop);
-            // For an already-touching non-bullet body solved by discrete TGS Soft contacts,
-            // allow up to `min(0.25 * width, speculative_distance)` total compression so
-            // resting/rolling wall contacts do not falsely clamp while high-speed single-substep
-            // impacts still trigger CCD cleanly.
-            let overlap_budget = if hit.status == ShapeCastStatus2d::InitialOverlap
+            // Stage 1 (Core Gate): non-bullet InitialOverlap uses Box2D v3's `0.25 * min_width`
+            // core tolerance to distinguish benign TGS Soft resting/rolling compression (skip CCD)
+            // from genuine core-crossing violent, thin-wall, or high-spin corner-switch impacts.
+            if hit.status == ShapeCastStatus2d::InitialOverlap
                 && !opt.bullet
                 && last.is_none()
                 && slot.body_type() != BodyType::Dynamic
             {
-                let cap = min_f32(
-                    0.25 * min_f32(swept::width(&moving.shape), swept::width(shape)),
-                    max_f32(budget, self.config.speculative_distance),
-                );
-                let existing = max_f32(0.0, -hit.separation);
-                max_f32(budget, cap - existing)
-            } else {
-                budget
-            };
-            if overlap_budget > budget
-                && fraction_plus_slop(
-                    &hit,
-                    rel,
-                    (ra, angle),
-                    (support_arm, other_angle),
-                    plane_query,
-                    overlap_budget,
-                ) >= 1.
-            {
-                return None;
+                let core_budget =
+                    swept::initial_overlap_budget(&moving.shape, shape, budget, -hit.separation);
+                if core_budget > budget
+                    && fraction_plus_slop(
+                        &hit,
+                        rel,
+                        (ra, angle),
+                        (support_arm, other_angle),
+                        plane_query,
+                        core_budget,
+                    ) >= 1.
+                {
+                    return None;
+                }
             }
+            // Stage 2 (Skin Resolve): once CCD engages, resolve cleanly at `linear_slop` so
+            // switching corners, thin walls, and ballistic impacts stay tightly clamped.
             let allow = fraction_plus_slop(
                 &hit,
                 rel,

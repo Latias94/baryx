@@ -475,6 +475,24 @@ pub struct SolverConfig {
     pub restitution_iterations: u32,
     /// Enables dynamic continuous collision detection sweeps (default: `true`, matching v0.3).
     pub enable_dynamic_ccd: bool,
+    /// Enables post-CCD wall-first dirty-frontier position projection for moving kinematic
+    /// boundaries (default: `true`).
+    ///
+    /// **Principle:** After discrete TGS Soft substeps and chronological CCD, runs up to 16
+    /// iterations of active-set non-linear Gauss-Seidel (NGS) position projection starting from
+    /// moving kinematic walls outward, followed by a wall recast on projected bodies. When no
+    /// dynamic body penetrates a moving kinematic wall beyond `linear_slop`, iteration 0 exits
+    /// immediately with zero dynamic propagation.
+    ///
+    /// **When to keep `true` (default):** Moving kinematic crushers, compactors, tight elevators,
+    /// or dense rotating tumblers where strict wall containment (`<= linear_slop` excess, zero
+    /// escapes) is required even under heavy multi-layer dynamic piles.
+    ///
+    /// **When to set `false`:** Scenes with many moving kinematic bodies where Box2D v3 / Box3D /
+    /// Jolt-style pure TGS Soft + speculative contacts + bullet CCD is preferred (relying on thick
+    /// walls, higher `substeps`, or motorized dynamic bodies) for peak throughput and zero
+    /// position-only post-CCD overrides.
+    pub enable_kinematic_containment: bool,
     /// Speculative contact margin in meters (default: `0.02`).
     pub speculative_distance: f32,
     /// Linear slop tolerance in meters (default: `0.005`).
@@ -543,6 +561,7 @@ impl Default for SolverConfig {
             enable_restitution_propagation: false,
             restitution_iterations: 1,
             enable_dynamic_ccd: true,
+            enable_kinematic_containment: true,
             speculative_distance: 0.02,
             linear_slop: 0.005,
             sleep_linear_threshold: 0.05,
