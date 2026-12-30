@@ -92,16 +92,16 @@ impl TriangleRay {
         }
     }
     #[inline(always)]
-    pub(crate) fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
-        let [i, j, k] = self.axes;
-        let [di, dj, dk] = self.direction;
-        let [a, b, c] = vertices.map(|v| {
-            let v = wide(v) - self.origin;
-            let p = [v.x, v.y, v.z];
-            [p[i] * dk - p[k] * di, p[j] * dk - p[k] * dj, p[k]]
-        });
-        let edge = |a: [f64; 3], b: [f64; 3]| a[0] * b[1] - a[1] * b[0];
-        let (u, v, w) = (edge(b, c), edge(c, a), edge(a, b));
+    fn resolve_t(
+        u: f64,
+        v: f64,
+        w: f64,
+        az: f64,
+        bz: f64,
+        cz: f64,
+        dk: f64,
+        limit: f64,
+    ) -> Option<f64> {
         if (u < 0. || v < 0. || w < 0.) && (u > 0. || v > 0. || w > 0.) {
             return None;
         }
@@ -112,13 +112,31 @@ impl TriangleRay {
         // Cancel the opposite area at a vertex so all incident triangles
         // produce exactly the same time for the packed-ID tie break.
         let t = match (u == 0., v == 0., w == 0.) {
-            _ if a[2] == b[2] && b[2] == c[2] => a[2] / dk,
-            (_, true, true) => a[2] / dk,
-            (true, _, true) => b[2] / dk,
-            (true, true, _) => c[2] / dk,
-            _ => (u * a[2] + v * b[2] + w * c[2]) / (det * dk),
+            _ if az == bz && bz == cz => az / dk,
+            (_, true, true) => az / dk,
+            (true, _, true) => bz / dk,
+            (true, true, _) => cz / dk,
+            _ => (u * az + v * bz + w * cz) / (det * dk),
         };
-        (t >= 0. && t <= self.limit).then_some(t)
+        if t >= 0. && t <= limit {
+            Some(if t == 0. { 0. } else { t })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
+        let [i, j, k] = self.axes;
+        let [di, dj, dk] = self.direction;
+        let [a, b, c] = vertices.map(|v| {
+            let v = wide(v) - self.origin;
+            let p = [v.x, v.y, v.z];
+            [p[i] * dk - p[k] * di, p[j] * dk - p[k] * dj, p[k]]
+        });
+        let edge = |a: [f64; 3], b: [f64; 3]| a[0] * b[1] - a[1] * b[0];
+        let (u, v, w) = (edge(b, c), edge(c, a), edge(a, b));
+        Self::resolve_t(u, v, w, a[2], b[2], c[2], dk, self.limit)
     }
 
     #[inline(always)]
@@ -143,21 +161,7 @@ impl TriangleRay {
         let u = bx * cy - by * cx;
         let v_ = cx * ay - cy * ax;
         let w = ax * by - ay * bx;
-        if (u < 0. || v_ < 0. || w < 0.) && (u > 0. || v_ > 0. || w > 0.) {
-            return None;
-        }
-        let det = u + v_ + w;
-        if det == 0. {
-            return None;
-        }
-        let t = match (u == 0., v_ == 0., w == 0.) {
-            _ if az == bz && bz == cz => az / dk,
-            (_, true, true) => az / dk,
-            (true, _, true) => bz / dk,
-            (true, true, _) => cz / dk,
-            _ => (u * az + v_ * bz + w * cz) / (det * dk),
-        };
-        (t >= 0. && t <= limit).then_some(t)
+        Self::resolve_t(u, v_, w, az, bz, cz, dk, limit)
     }
 }
 

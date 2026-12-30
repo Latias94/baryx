@@ -407,20 +407,35 @@ impl Cast<'_> {
         let axis_base = base[AXIS];
         let axis_step = step[AXIS];
         let axis_top = axis_base + axis_step * f32::from(u16::MAX);
+        let axis_span = f64::from(axis_top - axis_base).abs()
+            + f64::from(axis_base).abs().max(f64::from(axis_top).abs());
+        // Single conservative axial endpoint bound covering both `o + dk * t`
+        // and barycentric `t` rounding error for initial quantization and post-hit tightening.
+        let axial_end_slack = |limit: f64| -> f64 {
+            32.0 * f64::EPSILON * (1.0 + o[AXIS].abs() + (dk * limit).abs() + axis_span)
+        };
         let (seg_lo, seg_hi) = if NEGATIVE {
+            let slack = axial_end_slack(self.limit);
             let end = if self.limit == 0.0 {
-                o[AXIS]
+                o[AXIS] - slack
             } else {
-                (o[AXIS] + (dk * self.limit).next_down()).next_down()
+                ((o[AXIS] + (dk * self.limit).next_down()).next_down() - slack).next_down()
             };
-            (narrow_down_f32(end), narrow_up_f32(o[AXIS]))
+            (
+                narrow_down_f32(end),
+                narrow_up_f32((o[AXIS] + slack).next_up()),
+            )
         } else {
+            let slack = axial_end_slack(self.limit);
             let end = if self.limit == 0.0 {
-                o[AXIS]
+                o[AXIS] + slack
             } else {
-                (o[AXIS] + (dk * self.limit).next_up()).next_up()
+                ((o[AXIS] + (dk * self.limit).next_up()).next_up() + slack).next_up()
             };
-            (narrow_down_f32(o[AXIS]), narrow_up_f32(end))
+            (
+                narrow_down_f32((o[AXIS] - slack).next_down()),
+                narrow_up_f32(end),
+            )
         };
         let (min_k, max_k) = quantize_interval(axis_base, axis_step, seg_lo, seg_hi)?;
 
@@ -464,11 +479,13 @@ impl Cast<'_> {
                     &mut best,
                 );
                 if self.limit < old_limit && axis_step != 0.0 {
+                    let slack = axial_end_slack(self.limit);
                     if NEGATIVE {
                         let end = if self.limit == 0.0 {
-                            o[AXIS]
+                            o[AXIS] - slack
                         } else {
-                            (o[AXIS] + (dk * self.limit).next_down()).next_down()
+                            ((o[AXIS] + (dk * self.limit).next_down()).next_down() - slack)
+                                .next_down()
                         };
                         let lo = narrow_down_f32(end);
                         if lo > axis_top {
@@ -481,9 +498,9 @@ impl Cast<'_> {
                         };
                     } else {
                         let end = if self.limit == 0.0 {
-                            o[AXIS]
+                            o[AXIS] + slack
                         } else {
-                            (o[AXIS] + (dk * self.limit).next_up()).next_up()
+                            ((o[AXIS] + (dk * self.limit).next_up()).next_up() + slack).next_up()
                         };
                         let hi = narrow_up_f32(end);
                         if hi < axis_base {
@@ -950,5 +967,99 @@ mod tests {
         assert_eq!(mesh.surface_by_subshape(1), Some((Vec3::Y, 22)));
         assert_eq!(mesh.surface_by_subshape(2), None);
         assert_eq!(mesh.surface_by_subshape(u32::MAX), None);
+    }
+
+    #[test]
+    fn axial_shared_edge_tiebreak_and_zero_distance_sign_parity() {
+        // 5-triangle mesh where SAH places face 0 in lane 0 and faces 1..4 in lane 1;
+        // shared edge at z=0 ties at t=6.999999999999998 and face 0 must win (and remain
+        // reachable on inclusive re-query at that exact t).
+        let verts = vec![
+            Vec3::new(0.0, -1.0, 2.0),
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(0.0, 0.125, 0.0),
+            Vec3::new(5.0, 0.125, 0.0),
+            Vec3::new(0.0, 0.25, 0.0),
+            Vec3::new(5.0, 0.25, 0.0),
+            Vec3::new(0.0, 0.375, 0.0),
+            Vec3::new(5.0, 0.375, 0.0),
+        ];
+        let idx = vec![[0, 1, 2], [3, 2, 1], [3, 4, 5], [3, 6, 7], [3, 8, 9]];
+        let mesh = Arc::new(
+            TriMesh3d::try_new(verts, idx)
+                .unwrap()
+                .with_triangle_materials(vec![10, 20, 30, 40, 50])
+                .unwrap(),
+        );
+        let shape = crate::Shape3d::TriMesh(mesh.clone());
+        let origin = DVec3::new(0.4, 0.0, -7.0);
+        let dir = Vec3::Z;
+        let face = BackFaceMode::CollideWithBackFaces;
+        let mut oracle = None;
+        crate::visit_surface_ray_3d_with_mode(
+            &shape,
+            Transform3::IDENTITY,
+            origin,
+            dir,
+            10.0,
+            face,
+            |t, n, id, b| {
+                if oracle.is_none_or(|(ot, _, oi, _)| (t, id) < (ot, oi)) {
+                    oracle = Some((t, n, id, b));
+                }
+            },
+        );
+        let (expected_t, _, expected_id, _) = oracle.expect("oracle hit");
+        assert_eq!(expected_id, 0);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            let hit = mesh
+                .closest_ray_f64_with_mode(Transform3::IDENTITY, origin, dir, 10.0, face, mode)
+                .expect("axial hit");
+            assert_eq!(hit.2, 0, "face 0 must win shared-edge tie");
+            assert_eq!(hit.0.to_bits(), expected_t.to_bits());
+            // Inclusive re-query at the exact returned `t` must still find face 0.
+            let requery = mesh
+                .closest_ray_f64_with_mode(Transform3::IDENTITY, origin, dir, hit.0, face, mode)
+                .expect("inclusive requery hit");
+            assert_eq!(requery.2, 0);
+            assert_eq!(requery.0.to_bits(), hit.0.to_bits());
+        }
+
+        // Zero-distance hit with `-0.0` transverse direction must yield canonical `+0.0`
+        // across both axial (`limit = 1.0`) and general (`limit = 1e31`) paths.
+        let single = TriMesh3d::try_new(
+            vec![
+                Vec3::new(-1.0, -1.0, -1.0),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            ],
+            vec![[0, 1, 2]],
+        )
+        .unwrap();
+        let neg_zero_dir = Vec3::new(0.0, -0.0, -1.0);
+        let fast = single
+            .closest_ray_f64_with_mode(
+                Transform3::IDENTITY,
+                DVec3::ZERO,
+                neg_zero_dir,
+                1.0,
+                face,
+                SimdMode::Wide4,
+            )
+            .expect("zero-dist fast hit");
+        let acc = single
+            .closest_ray_f64_with_mode(
+                Transform3::IDENTITY,
+                DVec3::ZERO,
+                neg_zero_dir,
+                1.0e31,
+                face,
+                SimdMode::Wide4,
+            )
+            .expect("zero-dist accurate hit");
+        assert_eq!(fast.0.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(acc.0.to_bits(), 0.0_f64.to_bits());
     }
 }

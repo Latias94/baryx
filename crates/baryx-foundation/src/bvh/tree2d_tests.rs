@@ -450,3 +450,86 @@ fn slot_queries_match_leaf_id_queries_across_modes_and_filters() {
         }
     }
 }
+
+#[test]
+fn sweep_slot_visitor_matches_id_visitor_closed_boundary_and_tie_order() {
+    // 1. Closed-interval boundary just past `max_t = 1.0` must be rejected by both visitors.
+    let single = Bvh4Tree2d::build_sah(alloc::vec![Bvh4Leaf2d {
+        bounds: Aabb2::new(Vec2::new(1.0_f32.next_up(), 1.0), Vec2::new(2.0, 2.0)),
+        leaf_id: 7,
+        tie_key: 7,
+        filter: CollisionFilter::ALL,
+    }]);
+    let zero_box = Aabb2::new(Vec2::ZERO, Vec2::ZERO);
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+        let mut ids = Vec::new();
+        single.visit_aabb_sweep_closest(
+            zero_box,
+            Vec2::new(1.0, 1.0),
+            1.0,
+            CollisionFilter::ALL,
+            mode,
+            |id| {
+                ids.push(id);
+                None
+            },
+        );
+        let mut slots = Vec::new();
+        single.visit_aabb_sweep_closest_slots(
+            zero_box,
+            Vec2::new(1.0, 1.0),
+            1.0,
+            CollisionFilter::ALL,
+            mode,
+            |slot| {
+                slots.push(single.leaves()[slot as usize].leaf_id);
+                None
+            },
+        );
+        assert!(ids.is_empty());
+        assert_eq!(slots, ids);
+    }
+
+    // 2. Identical entry times must emit in exact identical order (without sorting).
+    let tied = Bvh4Tree2d::build_sah(alloc::vec![
+        Bvh4Leaf2d {
+            bounds: Aabb2::new(Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0)),
+            leaf_id: 10,
+            tie_key: 10,
+            filter: CollisionFilter::ALL,
+        },
+        Bvh4Leaf2d {
+            bounds: Aabb2::new(Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0)),
+            leaf_id: 20,
+            tie_key: 20,
+            filter: CollisionFilter::ALL,
+        },
+    ]);
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+        let mut ids = Vec::new();
+        tied.visit_aabb_sweep_closest(
+            zero_box,
+            Vec2::new(1.0, 1.0),
+            5.0,
+            CollisionFilter::ALL,
+            mode,
+            |id| {
+                ids.push(id);
+                None
+            },
+        );
+        let mut slots = Vec::new();
+        tied.visit_aabb_sweep_closest_slots(
+            zero_box,
+            Vec2::new(1.0, 1.0),
+            5.0,
+            CollisionFilter::ALL,
+            mode,
+            |slot| {
+                slots.push(tied.leaves()[slot as usize].leaf_id);
+                None
+            },
+        );
+        assert_eq!(slots, ids);
+    }
+}

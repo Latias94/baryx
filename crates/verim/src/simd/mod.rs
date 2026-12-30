@@ -857,4 +857,55 @@ mod u16x4_tests {
             assert_eq!(wide, expected);
         }
     }
+
+    /// Directly exercise native SSE2 unaligned 16B/8B `u16` loads (including under Miri,
+    /// where `SimdLevel::resolve(Wide4)` falls back to `Scalar4`).
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn sse2_u16x4_unaligned_loads_are_sound_and_match_scalar() {
+        let sse = super::x86::Sse2Token;
+        let sc = super::scalar::Scalar4Token;
+
+        // Place arrays at odd `u16` offsets (2-byte alignment only, NOT 8/16-byte aligned).
+        #[repr(C)]
+        struct UnalignedPair {
+            _pad: u16,
+            lo: [[u16; 4]; 3],
+            _pad2: u16,
+            hi: [[u16; 4]; 3],
+            _pad3: u16,
+            vals: [u16; 4],
+        }
+        let pair = UnalignedPair {
+            _pad: 0xDEAD,
+            lo: [
+                [0, 100, 32_768, 65_535],
+                [10, 20, 30, 40],
+                [0, 32_767, 32_768, 65_534],
+            ],
+            _pad2: 0xBEEF,
+            hi: [
+                [50, 200, 40_000, 65_535],
+                [15, 25, 35, 45],
+                [1, 32_768, 65_535, 65_535],
+            ],
+            _pad3: 0xCAFE,
+            vals: [0, 1, 32_768, 65_535],
+        };
+        for (min, max) in [
+            ([0, 0, 0], [u16::MAX, u16::MAX, u16::MAX]),
+            ([50, 15, 1], [100, 20, 32_767]),
+            ([32_768, 30, 32_768], [65_535, 45, 65_535]),
+            ([51, 0, 0], [99, u16::MAX, u16::MAX]),
+        ] {
+            let expected = sc.aabb_overlap_u16x4(&pair.lo, &pair.hi, min, max);
+            let got = sse.aabb_overlap_u16x4(&pair.lo, &pair.hi, min, max);
+            assert_eq!(got, expected);
+        }
+        let mut out_sc = [0.0f32; 4];
+        let mut out_sse = [0.0f32; 4];
+        sc.store_f32s(sc.load_u16x4_f32(&pair.vals), &mut out_sc);
+        sse.store_f32s(sse.load_u16x4_f32(&pair.vals), &mut out_sse);
+        assert_eq!(out_sse.map(f32::to_bits), out_sc.map(f32::to_bits));
+    }
 }

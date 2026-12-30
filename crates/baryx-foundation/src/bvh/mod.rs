@@ -122,10 +122,23 @@ fn distance_lower_bound<const N: usize>(axes: [(f32, f32); N]) -> f32 {
 #[inline(always)]
 fn visit_ordered<L>(
     leaves: &[L],
+    limit: f32,
+    bound: impl Fn(f32) -> f32,
+    children: impl FnMut(usize, f32) -> ([u32; 4], [f32; 4], u32),
+    mut visit: impl FnMut(&L, f32, f32) -> VisitControl,
+) {
+    visit_ordered_indexed(leaves, limit, bound, children, |_, leaf, entry, max| {
+        visit(leaf, entry, max)
+    });
+}
+
+#[inline(always)]
+fn visit_ordered_indexed<L>(
+    leaves: &[L],
     mut limit: f32,
     bound: impl Fn(f32) -> f32,
     mut children: impl FnMut(usize, f32) -> ([u32; 4], [f32; 4], u32),
-    mut visit: impl FnMut(&L, f32, f32) -> VisitControl,
+    mut visit: impl FnMut(u32, &L, f32, f32) -> VisitControl,
 ) {
     let mut stack = TraversalStack::new();
     let mut cutoff = bound(limit);
@@ -134,7 +147,7 @@ fn visit_ordered<L>(
         if entry <= cutoff {
             let index = (child & CHILD_INDEX_MASK) as usize;
             if child & IS_LEAF_BIT != 0 {
-                match visit(&leaves[index], entry, limit) {
+                match visit(index as u32, &leaves[index], entry, limit) {
                     VisitControl::Stop => return,
                     VisitControl::Clip(next) if next >= 0.0 && next < limit => {
                         limit = crate::math::canonicalize_zero_f32(next);

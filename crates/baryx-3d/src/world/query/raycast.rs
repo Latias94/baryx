@@ -1322,3 +1322,46 @@ fn ray_and_overlap_preserve_both_fixture_cancellation_orders() {
         }
     }
 }
+
+#[test]
+fn static_raycast_fast_path_respects_partial_open_query_filter() {
+    let mut w = World3d::new();
+    let b0 = w
+        .create_body(BodyDesc3d::static_at(Vec3::new(2.0, 2.0, 0.0)))
+        .unwrap();
+    let mut d0 = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+    d0.filter = CollisionFilter::new(1, 0);
+    let _s0 = w.attach_shape(b0, d0).unwrap();
+
+    let b1 = w
+        .create_body(BodyDesc3d::static_at(Vec3::new(4.0, 4.0, 0.0)))
+        .unwrap();
+    let mut d1 = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+    d1.filter = CollisionFilter::new(1, 1);
+    let s1 = w.attach_shape(b1, d1).unwrap();
+
+    w.sync_queries().unwrap();
+
+    let qf = QueryFilter3d {
+        collision: CollisionFilter::new(u32::MAX, 1),
+        ..QueryFilter3d::ALL
+    };
+    let ray = Ray3d {
+        origin: Vec3::ZERO,
+        dir: Vec3::new(1.0, 1.0, 0.0),
+        max_t: 10.0,
+    };
+    let hit = w
+        .cast_ray(ray, qf)
+        .unwrap()
+        .expect("should hit b1 and skip b0");
+    assert_eq!(hit.body_id, b1);
+    assert_eq!(hit.shape_id, s1);
+
+    let collector_hit = w
+        .cast_ray_with_collector(ray, qf, |_| true)
+        .unwrap()
+        .expect("collector hit");
+    assert_eq!(collector_hit.shape_id, s1);
+    assert_eq!(collector_hit.body_id, b1);
+}

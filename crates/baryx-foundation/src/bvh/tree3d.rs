@@ -524,7 +524,7 @@ impl<const PASS_SLOT: bool, F: FnMut(u32) -> Option<f32>> Simd4Dispatch
         let proven = all && self.tree.nodes.all_leaves_accept_all_filters;
         let filters = s.splat_u32(self.filter.filters);
         let zero_u = s.splat_u32(0);
-        let check_node_filters = self.filter.memberships != u32::MAX;
+        let check_node_filters = !all;
         let dir = self.dir;
         let px = dir.x == 0.0;
         let py = dir.y == 0.0;

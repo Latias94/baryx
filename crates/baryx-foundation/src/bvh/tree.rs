@@ -443,10 +443,29 @@ impl Tree {
         mode: SimdMode,
         mut visit: impl FnMut(&Leaf, f32, f32) -> VisitControl,
     ) {
+        self.visit_ray_bounded_indexed::<ROUNDED_HITS>(
+            ray,
+            upper,
+            limit,
+            filter,
+            mode,
+            |_, leaf, lower, max| visit(leaf, lower, max),
+        );
+    }
+
+    fn visit_ray_bounded_indexed<const ROUNDED_HITS: bool>(
+        &self,
+        ray: Ray,
+        upper: Vector,
+        limit: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut visit: impl FnMut(u32, &Leaf, f32, f32) -> VisitControl,
+    ) {
         let origin = axes(ray.origin, upper).map(|(lo, hi)| (f64::from(lo), f64::from(hi)));
         let direction = components(ray.dir).map(f64::from);
         let mut tied_entry = None;
-        self.visit_candidates(ray, upper, limit, filter, mode, |leaf, _, max| {
+        self.visit_candidates_indexed(ray, upper, limit, filter, mode, |slot, leaf, _, max| {
             let b = leaf.bounds;
             let Some((entry, _)) = super::slab::ray_interval(
                 origin,
@@ -467,7 +486,7 @@ impl Tree {
             // Keep equal exact entries eligible when refinement returns the
             // directed lower neighbor itself. External clips never get widened.
             let lower = canonicalize_zero_f32(narrow_down_f32(entry));
-            let control = visit(leaf, lower, max);
+            let control = visit(slot, leaf, lower, max);
             if ROUNDED_HITS
                 && let VisitControl::Clip(t) = control
                 && t < max
@@ -486,7 +505,21 @@ impl Tree {
         limit: f32,
         filter: CollisionFilter,
         mode: SimdMode,
-        visit: impl FnMut(&Leaf, f32, f32) -> VisitControl,
+        mut visit: impl FnMut(&Leaf, f32, f32) -> VisitControl,
+    ) {
+        self.visit_candidates_indexed(ray, upper, limit, filter, mode, |_, leaf, entry, max| {
+            visit(leaf, entry, max)
+        });
+    }
+
+    fn visit_candidates_indexed(
+        &self,
+        ray: Ray,
+        upper: Vector,
+        limit: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        visit: impl FnMut(u32, &Leaf, f32, f32) -> VisitControl,
     ) {
         if self.nodes.is_empty()
             || !limit.is_finite()
@@ -1000,13 +1033,13 @@ struct RayQuery<'a, F> {
     visit: F,
 }
 
-impl<F: FnMut(&Leaf, f32, f32) -> VisitControl> Simd4Dispatch for RayQuery<'_, F> {
+impl<F: FnMut(u32, &Leaf, f32, f32) -> VisitControl> Simd4Dispatch for RayQuery<'_, F> {
     type Output = ();
 
     #[inline(always)]
     fn call<S: Simd4>(self, s: S) {
         let intersect = self.tree.ray_kernel(s, self.ray, self.upper, self.filter);
-        visit_ordered(
+        super::visit_ordered_indexed(
             &self.tree.leaves,
             self.ray.max_t,
             |t| padded_limit(crate::math::min_f32(t, self.limit)),

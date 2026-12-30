@@ -795,3 +795,67 @@ fn bfs_top_levels_preserve_parent_before_child_and_slot_queries_match_leaf_ids()
         }
     }
 }
+
+#[test]
+fn partial_open_query_filter_enforces_bilateral_leaf_rejection() {
+    // Regression: query `(u32::MAX, 1)` against leaves `(1, 0)` and `(1, 1)` must reject `(1, 0)`
+    // across oblique rays, axial rays, and zero-length overlap queries for both ID & slot visitors.
+    let leaves = vec![
+        Bvh4Leaf3d {
+            bounds: Aabb3::new(Vec3::new(1.5, 1.5, -0.5), Vec3::new(2.5, 2.5, 0.5)),
+            leaf_id: 0,
+            tie_key: 0,
+            filter: CollisionFilter::new(1, 0),
+        },
+        Bvh4Leaf3d {
+            bounds: Aabb3::new(Vec3::new(3.5, 3.5, -0.5), Vec3::new(4.5, 4.5, 0.5)),
+            leaf_id: 1,
+            tie_key: 1,
+            filter: CollisionFilter::new(1, 1),
+        },
+    ];
+    let tree = Bvh4Tree3d::build_sah(leaves);
+    let query_filter = CollisionFilter::new(u32::MAX, 1);
+    for mode in [
+        SimdMode::Scalar4,
+        SimdMode::Wide4,
+        SimdMode::Auto,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        for (start, dir, max_t) in [
+            (
+                Aabb3::new(Vec3::ZERO, Vec3::ZERO),
+                Vec3::new(1.0, 1.0, 0.0),
+                10.0,
+            ),
+            (
+                Aabb3::new(Vec3::new(1.0, 1.0, -1.0), Vec3::new(5.0, 5.0, 1.0)),
+                Vec3::ZERO,
+                0.0,
+            ),
+            (
+                Aabb3::new(Vec3::new(1.0, 1.0, -1.0), Vec3::new(5.0, 5.0, 1.0)),
+                Vec3::new(1.0, 1.0, 0.0),
+                0.0,
+            ),
+        ] {
+            let mut ids = Vec::new();
+            tree.visit_aabb_sweep_closest(start, dir, max_t, query_filter, mode, |id| {
+                ids.push(id);
+                None
+            });
+            let mut slot_ids = Vec::new();
+            tree.visit_aabb_sweep_closest_slots(start, dir, max_t, query_filter, mode, |slot| {
+                slot_ids.push(tree.leaves()[slot as usize].leaf_id);
+                None
+            });
+            assert_eq!(ids, vec![1], "id visitor failed mode={mode:?} dir={dir:?}");
+            assert_eq!(
+                slot_ids,
+                vec![1],
+                "slot visitor failed mode={mode:?} dir={dir:?}"
+            );
+        }
+    }
+}
