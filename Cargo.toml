@@ -13,6 +13,7 @@ keywords = ["physics", "gamedev", "simd", "deterministic", "wasm"]
 categories = ["game-engines", "simulation", "wasm", "no-std"]
 include = [
     "/src/**",
+    "/docs/host-integration.md",
     "/examples/**",
     "/tests/**",
     "/README.md",
