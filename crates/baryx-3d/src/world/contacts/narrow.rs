@@ -491,16 +491,7 @@ impl NarrowBlock {
                             let scale = local_box.min.abs().max(local_box.max.abs()).length();
                             let pad = Vec3::splat(16. * f32::EPSILON * (1. + scale));
                             let local_area = Aabb3::new(local_box.min - pad, local_box.max + pad);
-                            if !mesh.local_bounds().intersects(local_area) {
-                                return;
-                            }
-                            // Pre-filter once per manifold before per-point raycasts
-                            // (swaps to early-out TriMesh3d::overlaps_local_aabb once merged).
-                            let mut any_tri = false;
-                            mesh.query_aabb_triangles(local_area, mode, |_| {
-                                any_tri = true;
-                            });
-                            if !any_tri {
+                            if !mesh.overlaps_local_aabb(local_area, mode) {
                                 return;
                             }
                         }
