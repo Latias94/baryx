@@ -437,10 +437,10 @@ pub fn visit_pivot_hits_3d(
             }
             return;
         }
+        let full_bounds = b.compute_aabb(Transform3::default());
+        motion.target_full_radius = full_bounds.min.abs().max(full_bounds.max.abs()).length();
         if b.is_concave() {
-            let bounds = b.compute_aabb(Transform3::default());
-            motion.target_radius =
-                bounds.min.abs().max(bounds.max.abs()).length() + target_arm.length();
+            motion.target_radius = motion.target_full_radius + target_arm.length();
         } else {
             // Exact maximum perpendicular lever radius around `target_angular`
             // (eliminates triangle-inequality inflation on offset rotating walls).
@@ -730,11 +730,14 @@ pub(super) fn linear_sphere_triangle_time(
     }
     let mut best = f64::INFINITY;
     for &vk in &tri {
-        let b = -vel.dot(vk);
-        let c = vk.length_squared() - r2;
-        let disc = b * b - v2 * c;
-        if disc >= -1.0e-12 * v2 * (1.0 + r2) {
-            let t = (-b - crate::precision::sqrt(max_f64(0.0, disc))) / v2;
+        // Shift quadratic to closest-approach time `t_mid` so `r^2 - |res|^2`
+        // preserves full f64 precision even at very large sweep distances.
+        let t_mid = vel.dot(vk) / v2;
+        let res = vel * t_mid - vk;
+        let rem = r2 - res.length_squared();
+        if rem >= -1.0e-12 * (1.0 + r2) {
+            let dt = crate::precision::sqrt(max_f64(0.0, rem) / v2);
+            let t = t_mid - dt;
             if t >= 0.0 && t <= end && t < best {
                 best = t;
             }
@@ -756,11 +759,12 @@ pub(super) fn linear_sphere_triangle_time(
         if a <= 1.0e-24 * v2 {
             continue;
         }
-        let b = up.dot(vp);
-        let c = up.length_squared() - r2;
-        let disc = b * b - a * c;
-        if disc >= -1.0e-12 * a * (1.0 + r2) {
-            let t = (-b - crate::precision::sqrt(max_f64(0.0, disc))) / a;
+        let t_mid = -up.dot(vp) / a;
+        let res = up + vp * t_mid;
+        let rem = r2 - res.length_squared();
+        if rem >= -1.0e-12 * (1.0 + r2) {
+            let dt = crate::precision::sqrt(max_f64(0.0, rem) / a);
+            let t = t_mid - dt;
             if t >= 0.0 && t <= end && t < best {
                 let s = (u_dot_e + v_dot_e * t) * inv_e2;
                 if (0.0..=1.0).contains(&s) {

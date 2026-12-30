@@ -61,6 +61,8 @@ pub(super) struct CcdScratch {
     carried_next: Vec<bool>,
     carried_gathered: Vec<bool>,
     carried_gather_pos: Vec<Vec3>,
+    carried_gather_shift: Vec<f32>,
+    carried_max_shift: f32,
     carried_dyn_pairs: Vec<(ShapeId, ShapeId)>,
 }
 
@@ -83,7 +85,7 @@ struct PreparedBody {
 #[derive(Default)]
 struct MovingShapes {
     moving_kinematic_bounds: Option<Aabb3>,
-    moving_kinematic_bodies: Vec<(Aabb3, CollisionFilter)>,
+    moving_kinematic_bodies: Vec<(Aabb3, CollisionFilter, usize)>,
     kinematic_leaves: Vec<Bvh4Leaf3d>,
     leaves: Vec<Bvh4Leaf3d>,
     local_bounds: Vec<Aabb3>,
@@ -279,6 +281,7 @@ impl CcdScratch {
         reserve(&mut self.carried_next, bodies)?;
         reserve(&mut self.carried_gathered, bodies)?;
         reserve(&mut self.carried_gather_pos, bodies)?;
+        reserve(&mut self.carried_gather_shift, bodies)?;
         reserve(&mut self.moving_sensors, shapes)?;
         reserve(&mut self.sensor_candidates, shapes)?;
         reserve(&mut self.moving.leaves, shapes)?;
@@ -447,8 +450,8 @@ impl MovingShapes {
                 } else if let Some(p) = item.entry {
                     push_shape(p, &mut kin_body, &mut inflation);
                 }
-                if let Some(entry) = kin_body {
-                    self.moving_kinematic_bodies.push(entry);
+                if let Some((bounds, filter)) = kin_body {
+                    self.moving_kinematic_bodies.push((bounds, filter, i));
                 }
             }
         } else {
@@ -468,8 +471,8 @@ impl MovingShapes {
                         push_shape(p, &mut kin_body, &mut inflation);
                     }
                 }
-                if let Some(entry) = kin_body {
-                    self.moving_kinematic_bodies.push(entry);
+                if let Some((bounds, filter)) = kin_body {
+                    self.moving_kinematic_bodies.push((bounds, filter, i));
                 }
             }
         }

@@ -692,10 +692,14 @@ fn sphere_triangle_patch(
     let ab = b0 - a0;
     let ac = c0 - a0;
     let max_edge = ab.abs().max(ac.abs());
-    let (closest, is_face, feat_idx) = if max_edge.x > 64.0
+    let ab_sq = ab.length_squared();
+    let ac_sq = ac.length_squared();
+    let ill_conditioned = max_edge.x > 64.0
         || max_edge.y > 64.0
         || max_edge.z > 64.0
-    {
+        || !(ab_sq * ac_sq).is_finite()
+        || ab.cross(ac).length_squared() <= 1.0e-4 * ab_sq * ac_sq;
+    let f64_closest = || {
         let (q, feat) =
             crate::precision::closest_point_on_triangle_f64(wide(p), wide(a0), wide(b0), wide(c0));
         match feat {
@@ -703,6 +707,9 @@ fn sphere_triangle_patch(
             crate::precision::TriFeature::Edge(i) => (narrow(q), false, i as u8),
             crate::precision::TriFeature::Vertex(i) => (narrow(q), false, i as u8),
         }
+    };
+    let (closest, is_face, feat_idx) = if ill_conditioned {
+        f64_closest()
     } else {
         let ap = p - a0;
         let d1 = ab.dot(ap);
@@ -717,7 +724,10 @@ fn sphere_triangle_patch(
                 (b0, false, 1u8)
             } else {
                 let vc = d1 * d4 - d3 * d2;
-                if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                let vc_tol = 64.0 * f32::EPSILON * (abs_f32(d1 * d4) + abs_f32(d3 * d2));
+                if abs_f32(vc) <= vc_tol {
+                    f64_closest()
+                } else if vc < 0.0 && d1 >= 0.0 && d3 <= 0.0 {
                     let t = d1 / (d1 - d3);
                     (a0 + ab * t, false, 0u8)
                 } else {
@@ -728,12 +738,19 @@ fn sphere_triangle_patch(
                         (c0, false, 2u8)
                     } else {
                         let vb = d5 * d2 - d1 * d6;
-                        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                        let vb_tol = 64.0 * f32::EPSILON * (abs_f32(d5 * d2) + abs_f32(d1 * d6));
+                        if abs_f32(vb) <= vb_tol {
+                            f64_closest()
+                        } else if vb < 0.0 && d2 >= 0.0 && d6 <= 0.0 {
                             let w = d2 / (d2 - d6);
                             (a0 + ac * w, false, 2u8)
                         } else {
                             let va = d3 * d6 - d5 * d4;
-                            if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                            let va_tol =
+                                64.0 * f32::EPSILON * (abs_f32(d3 * d6) + abs_f32(d5 * d4));
+                            if abs_f32(va) <= va_tol {
+                                f64_closest()
+                            } else if va < 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
                                 let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
                                 (b0 + (c0 - b0) * w, false, 1u8)
                             } else {
@@ -744,23 +761,7 @@ fn sphere_triangle_patch(
                                     let w_bary = vc * denom;
                                     (a0 + ab * v_bary + ac * w_bary, true, 0u8)
                                 } else {
-                                    let (q, feat) = crate::precision::closest_point_on_triangle_f64(
-                                        wide(p),
-                                        wide(a0),
-                                        wide(b0),
-                                        wide(c0),
-                                    );
-                                    match feat {
-                                        crate::precision::TriFeature::Face => {
-                                            (narrow(q), true, 0u8)
-                                        }
-                                        crate::precision::TriFeature::Edge(i) => {
-                                            (narrow(q), false, i as u8)
-                                        }
-                                        crate::precision::TriFeature::Vertex(i) => {
-                                            (narrow(q), false, i as u8)
-                                        }
-                                    }
+                                    f64_closest()
                                 }
                             }
                         }
@@ -1181,4 +1182,156 @@ pub(super) fn prepared_triangle_patch(
         };
     }
     m
+}
+
+#[cfg(test)]
+mod audit_c_geom_tests {
+    use crate::{
+        BackFaceMode, Box3d, Capsule3d, Shape3d, Sphere3d, TriMesh3d,
+        manifold::collide_shapes_3d,
+        sweep::{cast_shape_3d, visit_pivot_hits_3d},
+    };
+    use alloc::sync::Arc;
+    use alloc::vec;
+    use baryx_foundation::{
+        math::{Quat, Transform3, Vec3},
+        simd::SimdMode,
+    };
+
+    fn at(p: Vec3) -> Transform3 {
+        Transform3 {
+            p,
+            q: Quat::IDENTITY,
+        }
+    }
+
+    #[test]
+    fn skinny_triangle_sphere_contact_and_sweep_do_not_miss() {
+        let tri = [
+            Vec3::ZERO,
+            Vec3::new(32.0, 0.0, 0.0),
+            Vec3::new(32.0, 0.005, 0.0),
+        ];
+        let mesh = Arc::new(TriMesh3d::try_new(tri.to_vec(), vec![[0, 1, 2]]).unwrap());
+        let sphere = Shape3d::Sphere(Sphere3d::try_new(0.005).unwrap());
+        let shape_mesh = Shape3d::TriMesh(mesh);
+
+        // Discrete contact strictly inside the skinny triangle face.
+        let m = collide_shapes_3d(
+            &sphere,
+            at(Vec3::new(24.0, 0.001, 0.00495)),
+            &shape_mesh,
+            Transform3::IDENTITY,
+            0.0,
+            SimdMode::Scalar4,
+        );
+        assert!(
+            m.point_count > 0,
+            "skinny triangle f32 Voronoi cancellation missed real sphere contact"
+        );
+
+        // Linear sweep from +Z onto the skinny triangle face.
+        let hit = cast_shape_3d(
+            &sphere,
+            at(Vec3::new(24.0, 0.001, 1.0)),
+            Vec3::new(0.0, 0.0, -2.0),
+            &shape_mesh,
+            Transform3::IDENTITY,
+            1.0,
+            SimdMode::Scalar4,
+        );
+        assert!(
+            hit.is_some(),
+            "linear sweep onto skinny triangle face must not miss"
+        );
+    }
+
+    #[test]
+    fn long_distance_sphere_triangle_edge_sweep_preserves_precision() {
+        let mesh = Arc::new(
+            TriMesh3d::try_new(vec![Vec3::ZERO, Vec3::Y, Vec3::Z], vec![[0, 1, 2]])
+                .unwrap()
+                .with_back_face_mode(BackFaceMode::CollideWithBackFaces),
+        );
+        let sphere = Shape3d::Sphere(Sphere3d::try_new(0.01).unwrap());
+        let hit = cast_shape_3d(
+            &sphere,
+            at(Vec3::new(262_144.0, -0.0098, 0.5)),
+            Vec3::new(-524_288.0, 0.0, 0.0),
+            &Shape3d::TriMesh(mesh),
+            Transform3::IDENTITY,
+            1.0,
+            SimdMode::Scalar4,
+        )
+        .expect("long-distance sphere vs triangle edge sweep must hit");
+        let hit_x = 262_144.0f64 - 524_288.0f64 * f64::from(hit.fraction);
+        // `ShapeCastHit3d::fraction` is `f32` (half-ULP at 0.5 times 524_288 is 0.015625 m).
+        assert!(
+            hit_x >= 0.0 && hit_x <= 0.02,
+            "unexpected edge hit_x={hit_x} (fraction={})",
+            hit.fraction
+        );
+        assert!(
+            hit.witness_target.x.abs() < 1.0e-4 && hit.witness_target.y.abs() < 1.0e-4,
+            "expected witness on y=0 edge, got {:?}",
+            hit.witness_target
+        );
+    }
+
+    #[test]
+    fn grazing_capsule_near_long_rotated_box_survives_inverse_rotation() {
+        let bx = Shape3d::Box(Box3d::try_new(Vec3::new(1000.0, 0.005, 1.0)).unwrap());
+        let cap = Shape3d::Capsule(
+            Capsule3d::try_from_segment(
+                Vec3::new(-0.125, 0.0, 0.0),
+                Vec3::new(0.125, 0.0, 0.0),
+                0.005,
+            )
+            .unwrap(),
+        );
+        let m = collide_shapes_3d(
+            &bx,
+            Transform3 {
+                p: Vec3::ZERO,
+                q: Quat::from_xyzw(0.5, 0.5, 0.5, 0.5),
+            },
+            &cap,
+            at(Vec3::new(0.0, 500.0, 0.00999)),
+            0.0,
+            SimdMode::Scalar4,
+        );
+        assert!(
+            m.point_count > 0,
+            "grazing capsule near long rotated box was falsely culled"
+        );
+    }
+
+    #[test]
+    fn pivot_sweep_bounds_axial_target_quaternion_normalization_defect() {
+        let q_sphere = Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap());
+        let t_sphere =
+            Shape3d::Sphere(Sphere3d::try_new_at(Vec3::new(0.0, 10.0, 0.0), 0.1).unwrap());
+        let mut hits = 0usize;
+        visit_pivot_hits_3d(
+            &q_sphere,
+            at(Vec3::new(0.0, -10.195, 0.0)),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &t_sphere,
+            Transform3 {
+                p: Vec3::ZERO,
+                q: Quat::from_xyzw(0.0, 0.0, 0.99975, 0.0),
+            },
+            Vec3::Y,
+            Vec3::ZERO,
+            1.0,
+            SimdMode::Scalar4,
+            |_| hits += 1,
+        );
+        assert!(
+            hits > 0,
+            "axial target quaternion normalization jump must not be missed"
+        );
+    }
 }

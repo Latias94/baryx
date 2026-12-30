@@ -173,6 +173,7 @@ pub(super) struct Motion<'a> {
     pub(super) target_arm: Vec3,
     pub(super) target_angular: Vec3,
     pub(super) target_radius: f32,
+    pub(super) target_full_radius: f32,
     end: f32,
     iterations: u32,
     mode: SimdMode,
@@ -248,6 +249,7 @@ impl<'a> Motion<'a> {
             target_arm: Vec3::ZERO,
             target_angular: Vec3::ZERO,
             target_radius: 0.,
+            target_full_radius: 0.,
             end,
             iterations: iterations.min(4096),
             mode,
@@ -1117,7 +1119,7 @@ impl<'a> Motion<'a> {
                     let tq = self.target.q;
                     let [x, y, z, w] = [tq.x, tq.y, tq.z, tq.w].map(f64::from);
                     let norm_sq = (x * x + y * y) + (z * z + w * w);
-                    2. * (1. - norm_sq).abs() * f64::from(self.target_radius)
+                    2. * (1. - norm_sq).abs() * f64::from(self.target_full_radius)
                 } else {
                     0.
                 };

@@ -366,13 +366,13 @@ impl<P: WorldPos3> World3dCore<P> {
                             if bits & 56 != 56 && sample_rotation(sh, b.center, angle, threshold) {
                                 return true;
                             }
-                            // Under semi-implicit Euler with any damping >= 0, free linear
-                            // chord sagitta / reversal overshoot is <= (1/8) * |a| * dt^2 and
-                            // round-trip excess travel is <= (1/4) * |a| * dt^2, independent
-                            // of initial linear velocity.
-                            let arc = budget_out.linear * (0.25 * dt * dt);
-                            let arc_sq = arc.length_squared();
-                            if arc_sq == 0. {
+                            // Bound nonlinear linear-motion chord sagitta across substeps:
+                            // both external acceleration and exponential linear damping
+                            // (`|v0| * linear_damping`) bend `x(t)` away from its chord.
+                            let linear_accel =
+                                budget_out.linear.length() + v.lin_vel.length() * b.linear_damping;
+                            let arc = linear_accel * (0.25 * dt * dt);
+                            if arc == 0. {
                                 return false;
                             }
                             let mut min_threshold = if sh.data().shape.is_empty() {
@@ -390,7 +390,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 }
                                 next = nsh.next;
                             }
-                            arc_sq >= min_threshold * min_threshold
+                            arc >= min_threshold
                         })
                 };
                 *sample |= budget_out.sample;

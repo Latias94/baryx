@@ -978,23 +978,35 @@ fn mesh_drop_steady_contacts_use_independent_static_batches() {
 
 #[test]
 fn independent_static_fuses_multi_manifold_ridge_contacts_with_bit_exact_parity() {
-    // Steep V-valley mesh whose two flanks sit in distinct normal clusters
-    // (dot < 0.996), guaranteeing `extra_len > 0` for a straddling box.
+    // Mixed terrain with a flat shelf + steep V-valley so a 10-body batch mixes
+    // single-manifold and multi-manifold (`extra_len > 0`) dynamic lanes across
+    // both W4 and W8 SIMD groups, varied friction, and rollback replay.
     let mesh = Arc::new(
         TriMesh3d::try_new(
             alloc::vec![
-                Vec3::new(-2., 0.5, -2.),
-                Vec3::new(-2., 0.5, 2.),
-                Vec3::new(0., 0., -2.),
-                Vec3::new(0., 0., 2.),
-                Vec3::new(2., 0.5, -2.),
-                Vec3::new(2., 0.5, 2.),
+                Vec3::new(-4., 0.5, -25.),
+                Vec3::new(-4., 0.5, 25.),
+                Vec3::new(0., 0., -25.),
+                Vec3::new(0., 0., 25.),
+                Vec3::new(4., 0.5, -25.),
+                Vec3::new(4., 0.5, 25.),
+                Vec3::new(4., 0.5, -25.),
+                Vec3::new(4., 0.5, 25.),
+                Vec3::new(12., 0.5, -25.),
+                Vec3::new(12., 0.5, 25.),
             ],
-            alloc::vec![[0, 1, 2], [2, 1, 3], [2, 3, 4], [4, 3, 5]],
+            alloc::vec![
+                [0, 1, 2],
+                [2, 1, 3],
+                [2, 3, 4],
+                [4, 3, 5],
+                [6, 7, 8],
+                [8, 7, 9],
+            ],
         )
         .unwrap(),
     );
-    let run = |mode: SimdMode, workers: usize, det_log: bool| {
+    let run = |mode: SimdMode, sched: &dyn baryx_core::scheduler::TaskScheduler, det_log: bool| {
         let mut w = World3d::try_with_config(
             -Vec3::Y * 9.81,
             SolverConfig {
@@ -1009,55 +1021,108 @@ fn independent_static_fuses_multi_manifold_ridge_contacts_with_bit_exact_parity(
         w.attach_shape(floor, ShapeDesc3d::new(Shape3d::TriMesh(mesh.clone())))
             .unwrap();
         let box_shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.4, 0.2, 0.3)).unwrap());
-        let id = w
-            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0., 0.22, 0.)))
+        // 12 independent non-overlapping boxes: k=0,2,4,6 straddle the V-valley (extra_len > 0)
+        // while k=1,3,5,7 and k=8..12 sit on the flat shelf (extra_len == 0), so both W4 and W8
+        // exercise mixed single+multi lanes inside one batch AND a pure single-manifold batch.
+        for k in 0..12 {
+            let z = (k as f32 - 5.5) * 3.5;
+            let (x, y) = if k < 8 && k % 2 == 0 {
+                (0.0, 0.22)
+            } else {
+                (8.0, 0.72)
+            };
+            let id = w
+                .create_body(BodyDesc3d::dynamic_at(Vec3::new(x, y, z)))
+                .unwrap();
+            let mut desc = ShapeDesc3d::new(box_shape.clone());
+            desc.friction = 0.35 + 0.04 * k as f32;
+            w.attach_shape(id, desc).unwrap();
+            w.set_body_velocity(
+                id,
+                Vec3::new(0.05 * (k as f32 - 5.5), 0.0, 0.0),
+                Vec3::new(0.2, 0.3, -0.15),
+            )
             .unwrap();
-        let mut desc = ShapeDesc3d::new(box_shape);
-        desc.friction = 0.6;
-        w.attach_shape(id, desc).unwrap();
-        w.set_body_velocity(id, Vec3::ZERO, Vec3::new(0.2, 0.3, -0.15))
-            .unwrap();
-        let pool = ResidentThreadPool::new(workers);
+        }
+        let use_w8 = baryx_foundation::simd::SimdLevel::resolve(crate::world::solver_mode(mode))
+            .lanes()
+            == 8;
         let mut saw_multi_fused = false;
-        for _ in 0..30 {
-            w.step_with_scheduler(1. / 60., &pool).unwrap();
+        let mut saw_single_and_multi = false;
+        let mut snap = Snapshot::default();
+        for tick in 0..30 {
+            if tick == 15 {
+                w.capture_snapshot(&mut snap);
+            }
+            w.step_with_scheduler(1. / 60., sched).unwrap();
             if !det_log {
-                let is_multi_fused = if mode == SimdMode::Avx2 {
+                let (has_multi, has_single) = if use_w8 {
                     let plan = &w.solver.w8.islands;
-                    plan.count > 0
-                        && plan.groups[0].fused
-                        && plan.groups[0].contacts.items[..plan.groups[0].contacts.len]
-                            .iter()
-                            .any(|b| b.data.extra_len > 0)
+                    let mut m = false;
+                    let mut s = false;
+                    for g in &plan.groups[..plan.count] {
+                        if g.fused {
+                            for b in &g.contacts.items[..g.contacts.len] {
+                                m |= b.data.extra_len > 0;
+                                s |= b.data.extra_len == 0;
+                            }
+                        }
+                    }
+                    (m, s)
                 } else {
                     let plan = &w.solver.w4.islands;
-                    plan.count > 0
-                        && plan.groups[0].fused
-                        && plan.groups[0].contacts.items[..plan.groups[0].contacts.len]
-                            .iter()
-                            .any(|b| b.data.extra_len > 0)
+                    let mut m = false;
+                    let mut s = false;
+                    for g in &plan.groups[..plan.count] {
+                        if g.fused {
+                            for b in &g.contacts.items[..g.contacts.len] {
+                                m |= b.data.extra_len > 0;
+                                s |= b.data.extra_len == 0;
+                            }
+                        }
+                    }
+                    (m, s)
                 };
-                if is_multi_fused {
-                    saw_multi_fused = true;
-                }
+                saw_multi_fused |= has_multi;
+                saw_single_and_multi |= has_multi && has_single;
             }
         }
         if !det_log {
             assert!(
-                saw_multi_fused,
-                "expected fused IndependentStaticBatch with extra_len > 0 (mode={mode:?})"
+                saw_multi_fused && saw_single_and_multi,
+                "expected fused IndependentStaticBatch mixing extra_len == 0 and > 0 (mode={mode:?})"
             );
         }
-        w.state_digest(DigestMode::ExactInternal).unwrap()
+        let end_digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+        // Verify exact rollback replay from tick 15 matches tick 30 bit-for-bit.
+        w.restore_snapshot(&snap).unwrap();
+        for _ in 15..30 {
+            w.step_with_scheduler(1. / 60., sched).unwrap();
+        }
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            end_digest,
+            "rollback replay diverged (mode={mode:?})"
+        );
+        end_digest
     };
-    let oracle_unfused = run(SimdMode::Scalar4, 1, true);
+    let inline = baryx_core::scheduler::InlineScheduler;
+    let oracle_unfused = run(SimdMode::Scalar4, &inline, true);
     for mode in [
         SimdMode::Scalar4,
         SimdMode::Wide4,
         #[cfg(target_arch = "x86_64")]
         SimdMode::Avx2,
     ] {
-        assert_eq!(run(mode, 1, false), oracle_unfused, "mode={mode:?} w=1");
-        assert_eq!(run(mode, 4, false), oracle_unfused, "mode={mode:?} w=4");
+        assert_eq!(
+            run(mode, &inline, false),
+            oracle_unfused,
+            "mode={mode:?} inline"
+        );
+        #[cfg(feature = "std")]
+        {
+            let pool = ResidentThreadPool::new(4);
+            assert_eq!(run(mode, &pool, false), oracle_unfused, "mode={mode:?} w=4");
+        }
     }
 }

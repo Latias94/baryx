@@ -382,3 +382,178 @@ fn smooth_kinematic_rotation_collapses_track_while_large_turn_samples() {
     // Large turn (>= pi/2 per tick) retains multi-substep sampling for the kinematic drum.
     assert!(build(::core::f32::consts::PI * 60.).0 > 0);
 }
+
+#[test]
+fn damped_dynamic_retains_substep_track_and_hits_moving_thin_wall() {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ball = w
+        .create_body(BodyDesc3d {
+            linear_damping: 240.0,
+            linear_velocity: Vec3::X * 96.0,
+            ..BodyDesc3d::dynamic_at(Vec3::ZERO)
+        })
+        .unwrap();
+    w.attach_shape(
+        ball,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.01).unwrap())),
+    )
+    .unwrap();
+    let wall = w
+        .create_body(BodyDesc3d {
+            linear_velocity: Vec3::X * (0.4 * 60.0),
+            ..BodyDesc3d::kinematic_at(Vec3::X * 0.06)
+        })
+        .unwrap();
+    w.attach_shape(
+        wall,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.01, 2.0, 2.0)).unwrap(),
+        )),
+    )
+    .unwrap();
+    w.step(1. / 60.).unwrap();
+    assert!(
+        w.solver.path(0).len() >= 4,
+        "high-damping dynamic must retain substep track"
+    );
+    assert!(
+        w.broad.ccd.clamped[0],
+        "damped dynamic crossing moving thin wall mid-frame must be caught by CCD"
+    );
+}
+
+#[test]
+fn kinematic_push_sweeps_small_spheres_without_tunneling() {
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let sphere = |filter: CollisionFilter| {
+        let mut d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.003).unwrap()));
+        d.filter = filter;
+        d
+    };
+    let s1 = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    w.attach_shape(s1, sphere(CollisionFilter::new(0b01, 0b11)))
+        .unwrap();
+    let s2 = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::X * 0.009))
+        .unwrap();
+    w.attach_shape(s2, sphere(CollisionFilter::new(0b10, 0b01)))
+        .unwrap();
+    let plate = w
+        .create_body(BodyDesc3d {
+            linear_velocity: Vec3::X * (0.055 * 60.0),
+            ..BodyDesc3d::kinematic_at(Vec3::X * -0.54)
+        })
+        .unwrap();
+    let mut pd = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(0.5, 1.0, 1.0)).unwrap(),
+    ));
+    pd.filter = CollisionFilter::new(0b100, 0b01);
+    w.attach_shape(plate, pd).unwrap();
+    w.step(1. / 60.).unwrap();
+    let x1 = w.body_transform(s1).unwrap().p.x;
+    let x2 = w.body_transform(s2).unwrap().p.x;
+    assert!(
+        x1 <= x2,
+        "small pushed sphere s1 tunneled past s2: x1={x1:.5}, x2={x2:.5}"
+    );
+}
+
+#[test]
+fn symmetric_two_sided_carried_push_resolves_inner_pair_and_ignores_unrelated_kinematic() {
+    // 1. Two-sided push of 4 staggered spheres must resolve the inner pair within linear_slop.
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let sp = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap()));
+    let mut ids = [BodyId::from_raw(0, 0); 4];
+    for (k, (x, y)) in [
+        (-0.191, -0.01),
+        (-0.061, -0.01),
+        (0.061, 0.01),
+        (0.191, 0.01),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ids[k] = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(x, y, 0.0)))
+            .unwrap();
+        w.attach_shape(ids[k], sp.clone()).unwrap();
+    }
+    for (sign, x0) in [(-1.0f32, -0.771f32), (1.0f32, 0.771f32)] {
+        let plate = w
+            .create_body(BodyDesc3d {
+                linear_velocity: Vec3::X * (-sign * 0.088 * 60.0),
+                ..BodyDesc3d::kinematic_at(Vec3::X * x0)
+            })
+            .unwrap();
+        w.attach_shape(
+            plate,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(0.5, 1.0, 1.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+    }
+    w.step(1. / 60.).unwrap();
+    let dist = (w.body_transform(ids[2]).unwrap().p - w.body_transform(ids[1]).unwrap().p).length();
+    let pen = 0.1 - dist;
+    assert!(
+        pen <= 0.006,
+        "two-sided carried push missed inner pair: pen={pen:.5}m (dist={dist:.5}m)"
+    );
+
+    // 2. Adding a faraway filtered-out kinematic must not alter local carried dynamics.
+    let run = |with_far_kin: bool| {
+        let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let kin = w
+            .create_body(BodyDesc3d {
+                linear_velocity: Vec3::X * (0.07 * 60.0),
+                ..BodyDesc3d::kinematic_at(Vec3::ZERO)
+            })
+            .unwrap();
+        for sy in [-1.0, 1.0] {
+            let mut wd = ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(0.5, 0.1, 0.5)).unwrap(),
+            ));
+            wd.local_transform.p = Vec3::Y * sy;
+            wd.filter = CollisionFilter::new(0b01, 0b01);
+            w.attach_shape(kin, wd).unwrap();
+        }
+        let a = w
+            .create_body(BodyDesc3d {
+                linear_velocity: Vec3::X * (0.07 * 60.0),
+                ..BodyDesc3d::dynamic_at(Vec3::ZERO)
+            })
+            .unwrap();
+        let mut sd = sp.clone();
+        sd.filter = CollisionFilter::new(0b01, 0b01);
+        w.attach_shape(a, sd.clone()).unwrap();
+        let b = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::X * 0.16))
+            .unwrap();
+        w.attach_shape(b, sd).unwrap();
+        if with_far_kin {
+            let far = w
+                .create_body(BodyDesc3d {
+                    linear_velocity: Vec3::Y * 5.0,
+                    ..BodyDesc3d::kinematic_at(Vec3::new(100.0, 0.0, 0.0))
+                })
+                .unwrap();
+            let mut fd = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+            fd.filter = CollisionFilter::new(0b1000, 0b1000);
+            w.attach_shape(far, fd).unwrap();
+        }
+        w.step(1. / 60.).unwrap();
+        (
+            w.body_transform(a).unwrap().p,
+            w.body_transform(b).unwrap().p,
+        )
+    };
+    assert_eq!(run(false), run(true));
+}

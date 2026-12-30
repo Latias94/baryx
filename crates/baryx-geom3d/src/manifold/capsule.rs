@@ -201,17 +201,21 @@ pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
     }
     // Transform the sphere center (1 vec) or capsule endpoints (2 vecs) into A's
     // local frame once so face, edge, and clipping loops perform zero rotations.
-    let p = local(a.tf, pw);
-    let q = if is_sphere { p } else { local(a.tf, qw) };
-    let local_line = [p, q];
-    let u = q - p;
+    // Re-evaluate in f64 if a face gap lands inside the f32 inverse-rotation error band
+    // (e.g. grazing capsules near long rotated boxes).
+    let mut p = local(a.tf, pw);
+    let mut q = if is_sphere { p } else { local(a.tf, qw) };
     let max_gap = limit + a.margin() + b.r;
+    let rel_scale = (pw - a.tf.p).abs().max((qw - a.tf.p).abs()).length();
+    let rot_err = 32.0 * f32::EPSILON * (1.0 + rel_scale + max_f32(a.margin(), b.r));
+    let mut refined_f64 = false;
     let mut face = FaceAxis {
         gap: f32::NEG_INFINITY,
         n: Vec3::ZERO,
         index: 0,
     };
-    for i in 0..a.face_count() {
+    let mut i = 0usize;
+    while i < a.face_count() {
         let n = a.local_normal(i);
         let v = a.local_vertex(i, 0);
         let gap = if is_sphere {
@@ -220,12 +224,34 @@ pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
             min_f32((p - v).dot(n), (q - v).dot(n))
         };
         if gap > max_gap {
+            if !refined_f64 && gap <= max_gap + rot_err {
+                let inv_q = a.tf.q.conjugate();
+                p = crate::precision::narrow(crate::precision::rotate(
+                    inv_q,
+                    wide(pw) - wide(a.tf.p),
+                ));
+                q = if is_sphere {
+                    p
+                } else {
+                    crate::precision::narrow(crate::precision::rotate(
+                        inv_q,
+                        wide(qw) - wide(a.tf.p),
+                    ))
+                };
+                refined_f64 = true;
+                face.gap = f32::NEG_INFINITY;
+                i = 0;
+                continue;
+            }
             return Manifold3d::default();
         }
         if gap > face.gap {
             face = FaceAxis { gap, n, index: i }
         }
+        i += 1;
     }
+    let local_line = [p, q];
+    let u = q - p;
     let mut best_gap = face.gap;
     let mut edge_axis = None;
     if !is_sphere {

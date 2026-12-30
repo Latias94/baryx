@@ -126,29 +126,16 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch.carried_moved.clone_from(&scratch.carried_bodies);
         // Seed fast free-falling / high-relative-speed non-bullet dynamics inside
         // a matching-filter moving kinematic region whose displacement relative
-        // to that moving kinematic frame exceeds 1.5x speculative_distance (so
-        // bodies co-moving smoothly with a rotating tumbler stay excluded,
-        // filtered-out kinematics never disturb unrelated bodies, and fast
-        // interior impacts that jump past speculative range are projected cleanly).
+        // to that specific matching moving kinematic exceeds 1.5x speculative_distance
+        // (evaluating per matching kinematic avoids action-at-a-distance from unrelated
+        // faraway kinematics while excluding bodies co-moving with a rotating tumbler).
         if let Some(region) = scratch.moving.moving_kinematic_bounds {
             let awake = &self.s.sets.awake_set;
-            let mut single_kin = None;
-            let mut kin_count = 0usize;
-            for (i, b) in awake.sims.iter().enumerate() {
-                if self.s.slot(b.id)?.body_type() == BodyType::Kinematic {
-                    let st = scratch.states[i];
-                    if st.delta_pos != Vec3::ZERO || st.delta_rot != Quat::IDENTITY {
-                        single_kin = Some((b.position, st.delta_pos, st.delta_rot));
-                        kin_count += 1;
-                    }
-                }
-            }
             let fast_rel = max_f32(
                 self.s.config.speculative_distance * 1.5,
                 self.s.config.linear_slop * 2.0,
             );
             let fast_rel_sq = fast_rel * fast_rel;
-            let kin_frame = if kin_count == 1 { single_kin } else { None };
             let kin_bodies = &scratch.moving.moving_kinematic_bodies;
             for (i, b) in awake.sims.iter().enumerate() {
                 if scratch.carried_moved[i] {
@@ -161,18 +148,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     continue;
                 }
                 let dp = scratch.states[i].delta_pos;
-                let rel = if let Some((kp, kdp, kdq)) = kin_frame {
-                    let r = b.position.sub_to_f32(kp);
-                    let kin_step = kdp + (kdq.rotate(r) - r);
-                    dp - kin_step
-                } else {
-                    dp
-                };
-                if rel.length_squared() <= fast_rel_sq {
-                    continue;
-                }
                 let mut cursor = b.head;
-                while let Some(id) = cursor {
+                'shapes: while let Some(id) = cursor {
                     let sh = self.s.by_index(id.index);
                     cursor = sh.next;
                     let d = sh.data();
@@ -180,13 +157,30 @@ impl<P: WorldPos3> World3dCore<P> {
                         continue;
                     }
                     let sb = self.s.bounds(sh);
-                    if region.intersects(sb)
-                        && kin_bodies.iter().any(|(bounds, filter)| {
-                            filter.matches(d.filter) && bounds.intersects(sb)
-                        })
-                    {
-                        scratch.carried_moved[i] = true;
-                        break;
+                    if !region.intersects(sb) {
+                        continue;
+                    }
+                    for &(bounds, filter, ki) in kin_bodies {
+                        if !filter.matches(d.filter) || !bounds.intersects(sb) {
+                            continue;
+                        }
+                        let kb = &awake.sims[ki];
+                        if self.s.ignored.contains(b.id, kb.id)
+                            || self
+                                .broad
+                                .suppressed
+                                .binary_search(&sorted(b.id, kb.id))
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        let kst = scratch.states[ki];
+                        let r = b.position.sub_to_f32(kb.position);
+                        let kin_step = kst.delta_pos + (kst.delta_rot.rotate(r) - r);
+                        if (dp - kin_step).length_squared() > fast_rel_sq {
+                            scratch.carried_moved[i] = true;
+                            break 'shapes;
+                        }
                     }
                 }
             }
@@ -197,6 +191,9 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch.carried_gathered.resize(state_len, false);
         scratch.carried_gather_pos.clear();
         scratch.carried_gather_pos.resize(state_len, Vec3::ZERO);
+        scratch.carried_gather_shift.clear();
+        scratch.carried_gather_shift.resize(state_len, 0.0);
+        scratch.carried_max_shift = 0.0;
         scratch.carried_dyn_pairs.clear();
         Ok(())
     }
@@ -385,13 +382,20 @@ impl<P: WorldPos3> World3dCore<P> {
 
     fn gather_carried_dynamics(&mut self, filter: &dyn PureParallelContactFilter) -> Res {
         let mode = self.s.config.simd_mode;
-        let half_spec = self.s.config.speculative_distance * 0.5;
-        let half_spec_sq = half_spec * half_spec;
-        let gather_pad = max_f32(
+        let spec = max_f32(
             self.s.config.linear_slop,
             self.s.config.speculative_distance,
         );
+        // Re-gather when either this body moved > 0.25*spec since its last gather OR
+        // the global max projection shift grew by > 0.25*spec (so opposing two-sided pushes
+        // always expand the query against pre-projection swept leaves before colliding).
+        let quarter_spec = spec * 0.25;
+        let quarter_spec_sq = quarter_spec * quarter_spec;
         let scratch = &mut self.broad.ccd;
+        let max_shift = scratch.carried_max_shift;
+        // `proxy_bounds(d)` expands each side by `d * 0.5`; passing `2 * (spec + max_shift)`
+        // guarantees per-side padding >= `spec + max_shift`, covering two-sided shifts.
+        let gather_pad = 2.0 * (spec + max_shift);
         let moving = &scratch.moving;
         let pairs = &mut scratch.carried_dyn_pairs;
         let awake_sims = &self.s.sets.awake_set.sims;
@@ -402,7 +406,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let cur_pos = scratch.states[i].delta_pos;
             if scratch.carried_gathered[i]
-                && (cur_pos - scratch.carried_gather_pos[i]).length_squared() <= half_spec_sq
+                && (cur_pos - scratch.carried_gather_pos[i]).length_squared() <= quarter_spec_sq
+                && max_shift <= scratch.carried_gather_shift[i] + quarter_spec
             {
                 continue;
             }
@@ -412,6 +417,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             scratch.carried_gathered[i] = true;
             scratch.carried_gather_pos[i] = cur_pos;
+            scratch.carried_gather_shift[i] = max_shift;
             let mut body = *b;
             (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
             let mut cursor = b.head;
@@ -598,11 +604,17 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.ccd.states[i].delta_pos -= da_shift;
             self.broad.ccd.carried_next[i] = true;
             self.broad.ccd.carried_moved[i] = true;
+            let shift_a =
+                (self.broad.ccd.states[i].delta_pos - self.broad.ccd.before_projection[i]).length();
+            self.broad.ccd.carried_max_shift = max_f32(self.broad.ccd.carried_max_shift, shift_a);
         }
         if db_shift != Vec3::ZERO {
             self.broad.ccd.states[j].delta_pos += db_shift;
             self.broad.ccd.carried_next[j] = true;
             self.broad.ccd.carried_moved[j] = true;
+            let shift_b =
+                (self.broad.ccd.states[j].delta_pos - self.broad.ccd.before_projection[j]).length();
+            self.broad.ccd.carried_max_shift = max_f32(self.broad.ccd.carried_max_shift, shift_b);
         }
         Ok(())
     }
