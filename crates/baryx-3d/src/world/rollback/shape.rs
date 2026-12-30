@@ -96,9 +96,14 @@ pub(in crate::world) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> 
         }
         Shape3d::Voxels(v) => {
             h.push_u32(8);
-            h.push_u32(u32::from(
-                v.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces,
-            ));
+            let has_materials = v.has_nonzero_materials();
+            let halo = v.boundary_halo().filter(|halo| !halo.is_all_empty());
+            let has_halo_edges = halo.is_some_and(VoxelBoundaryHalo3d::has_nonzero_edges);
+            let flags = u32::from(v.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces)
+                | (u32::from(has_materials) << 1)
+                | (u32::from(halo.is_some()) << 2)
+                | (u32::from(has_halo_edges) << 3);
+            h.push_u32(flags);
             for n in v.dims() {
                 h.push_u32(n);
             }
@@ -106,11 +111,27 @@ pub(in crate::world) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> 
             for &byte in v.occupied() {
                 h.push_u32(byte.into());
             }
-            let [nx, ny, nz] = v.dims();
-            for z in 0..nz {
-                for y in 0..ny {
-                    for x in 0..nx {
-                        h.push_u32(v.cell_material(x, y, z).into());
+            if has_materials {
+                let [nx, ny, nz] = v.dims();
+                for z in 0..nz {
+                    for y in 0..ny {
+                        for x in 0..nx {
+                            h.push_u32(v.cell_material(x, y, z).into());
+                        }
+                    }
+                }
+            }
+            if let Some(halo) = halo {
+                for face in halo.faces() {
+                    for &byte in face {
+                        h.push_u32(byte.into());
+                    }
+                }
+                if has_halo_edges && let Some(edges) = halo.edges() {
+                    for edge in edges {
+                        for &byte in edge {
+                            h.push_u32(byte.into());
+                        }
                     }
                 }
             }

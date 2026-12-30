@@ -769,7 +769,13 @@ pub(super) fn flat_grid(
         (Shape3d::HeightField(grid), Shape3d::Box(b)) if grid.is_planar_rectangle() => {
             (grid.local_aabb(), b.half_extents, false)
         }
-        (Shape3d::Voxels(grid), _) if grid.is_filled() => {
+        (Shape3d::Voxels(grid), _)
+            if grid.is_filled()
+                && grid.has_exposed_surface()
+                && grid.boundary_halo().is_none_or(|h| {
+                    h.faces()[2].iter().all(|&b| b == 0) && h.faces()[3].iter().all(|&b| b == 0)
+                }) =>
+        {
             let (h, cap) = match other {
                 Shape3d::Box(b) => (b.half_extents, false),
                 Shape3d::Cylinder(c) => (Vec3::new(c.radius, c.half_height, c.radius), true),

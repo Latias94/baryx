@@ -511,6 +511,14 @@ pub struct CoreCheckpoint2d<Pos: WorldPos2 = Vec2> {
     before: World2dCoreSnapshot<Pos>,
     publication: Option<SyncPublication>,
 }
+impl<Pos: WorldPos2> core::fmt::Debug for CoreCheckpoint2d<Pos> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CoreCheckpoint2d")
+            .field("moves", &self.moves.len())
+            .field("has_publication", &self.publication.is_some())
+            .finish()
+    }
+}
 /// Scratch for [World2d::try_core_transaction].
 pub type World2dCoreCheckpoint = CoreCheckpoint2d;
 impl<Pos: WorldPos2> CoreCheckpoint2d<Pos> {

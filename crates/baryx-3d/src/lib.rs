@@ -149,7 +149,7 @@ pub use foundation::{
 pub use geom::{
     Box3d, Capsule3d, CompoundChild3d, CompoundChildId, ConvexHull3d, Cylinder3d, EmptyShape3d,
     HalfSpace3d, MutableCompoundShape3d, OffsetCenterOfMassShape3d, Shape3d, Sphere3d,
-    TaperedCapsule3d, TaperedCylinder3d, TriMesh3d, VoxelGrid3d,
+    TaperedCapsule3d, TaperedCylinder3d, TriMesh3d, VoxelBoundaryHalo3d, VoxelGrid3d,
 };
 #[cfg(feature = "articulation")]
 pub mod articulation;
@@ -279,3 +279,19 @@ pub type ExplosionDamageSample3dF64 = ExplosionDamageSample3d<DVec3>;
 /// Double-precision world positions for [ExplosionScratch3d].
 #[cfg(feature = "f64-world")]
 pub type ExplosionScratch3dF64 = ExplosionScratch3d<DVec3>;
+
+/// Double-precision pull-model step guard for [World3dF64].
+#[cfg(feature = "f64-world")]
+pub type WorldStep3dF64<'a> = WorldStep3d<'a, DVec3>;
+
+/// Double-precision pull-model step executor for [World3dF64].
+#[cfg(feature = "f64-world")]
+pub type WorldStepExecutor3dF64<'a> = WorldStepExecutor3d<'a, DVec3>;
+
+/// Double-precision raycast hit for [World3dF64].
+#[cfg(feature = "f64-world")]
+pub type WorldRayHit3dF64 = WorldRayHit3d<DVec3>;
+
+/// Double-precision lock-free read-during-step query snapshot for [World3dF64].
+#[cfg(feature = "f64-world")]
+pub type ReadOnlyQuerySnapshot3dF64 = ReadOnlyQuerySnapshot3d<DVec3>;

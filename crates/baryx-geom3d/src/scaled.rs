@@ -256,7 +256,7 @@ impl ScaledShape3d {
         Self::finish_baked(shape, scale)
     }
     fn finish_baked(shape: Shape3d, scale: Vec3) -> Result<Self, PhysicsError> {
-        if matches!(shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_)) {
+        if shape.is_empty() || matches!(shape.baked(), Shape3d::HalfSpace(_)) {
             shape.validate()?;
             return Ok(Self { shape, scale });
         }
@@ -322,6 +322,29 @@ impl ScaledShape3d {
             return Err(InvalidParameter);
         };
         Arc::make_mut(vg_arc).try_modify_cells(edits)
+    }
+    /// Atomically modifies voxel occupancy and replaces the 1-cell boundary halo on a scaled
+    /// [`crate::VoxelGrid3d`] in place (copy-on-write on shared `Arc` handles).
+    pub fn try_modify_voxel_cells_with_halo(
+        &mut self,
+        edits: &[([u32; 3], bool)],
+        halo: Option<crate::VoxelBoundaryHalo3d>,
+    ) -> Result<Aabb3, PhysicsError> {
+        let Shape3d::Voxels(vg_arc) = &mut self.shape else {
+            return Err(InvalidParameter);
+        };
+        Arc::make_mut(vg_arc).try_modify_cells_with_halo(edits, halo)
+    }
+    /// Replaces the 1-cell boundary halo on a scaled [`crate::VoxelGrid3d`] in place
+    /// (copy-on-write on shared `Arc` handles).
+    pub fn try_set_voxel_boundary_halo(
+        &mut self,
+        halo: Option<crate::VoxelBoundaryHalo3d>,
+    ) -> Result<Aabb3, PhysicsError> {
+        let Shape3d::Voxels(vg_arc) = &mut self.shape else {
+            return Err(InvalidParameter);
+        };
+        Arc::make_mut(vg_arc).try_set_boundary_halo(halo)
     }
     /// World bounds of the baked asset.
     pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {

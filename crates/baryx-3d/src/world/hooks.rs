@@ -741,6 +741,9 @@ pub(super) fn support_height(shape: &Shape3d, n: Vec3) -> f32 {
             return high;
         }
         Shape3d::Voxels(grid) => {
+            if !grid.has_exposed_surface() {
+                return f32::NEG_INFINITY;
+            }
             let [nx, ny, nz] = grid.dims();
             let size = grid.voxel_size();
             let corner = Vec3::ZERO.max(n).dot(size);

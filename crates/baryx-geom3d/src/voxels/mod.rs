@@ -17,16 +17,37 @@ use baryx_foundation::{
 const BLOCK: u32 = 4;
 type Cell = [u32; 3];
 
+fn mask_tail(bytes: &mut [u8], bit_count: usize) {
+    if bit_count & 7 != 0 {
+        bytes[bit_count / 8] &= (1 << (bit_count % 8)) - 1;
+    }
+}
+
+fn is_canonical_empty(b: Aabb3) -> bool {
+    b.min == Aabb3::EMPTY.min && b.max == Aabb3::EMPTY.max
+}
+
+mod halo;
+pub use halo::VoxelBoundaryHalo3d;
+#[cfg(test)]
+mod tests;
+
 /// Two-sided terrain surface of a solid-cell bitset. A cell spans integer corners
 /// (x, y, z) to (x+1, y+1, z+1), multiplied by the signed voxel size.
 /// Faces are numbered -X, +X, -Y, +Y, -Z, +Z before scaling. Only exposed
 /// faces collide. Like other terrain, the surface has no containment predicate.
+///
+/// An all-air chunk (`is_empty()`) or a chunk whose exterior faces are completely sealed by a
+/// [`VoxelBoundaryHalo3d`] (`!has_exposed_surface()`) is a valid empty surface with
+/// `local_aabb() == Aabb3::EMPTY`, allowing in-place mining, refilling, and rollback without
+/// destroying or replacing the owning shape handle.
 #[derive(Clone, Debug)]
 pub struct VoxelGrid3d {
     dims: [u32; 3],
     voxel_size: Vec3,
     occupied: Vec<u8>,
     materials: Option<Vec<u16>>,
+    halo: Option<VoxelBoundaryHalo3d>,
     blocks: TerrainBvh4,
     bounds: Aabb3,
     mirrored: bool,
@@ -73,13 +94,27 @@ fn neighbor(mut cell: Cell, face: u8) -> Cell {
 }
 
 impl VoxelGrid3d {
-    /// Builds a nonempty grid with positive cell dimensions. Occupancy is LSB first,
-    /// one bit per (z * ny + y) * nx + x. Materials use the same order, including air.
+    /// Builds a voxel grid with positive cell dimensions. Occupancy is LSB first,
+    /// one bit per `(z * ny + y) * nx + x`. Materials use the same order, including air.
+    /// An all-zero occupancy bitset is accepted as a legal empty chunk (`local_aabb() == Aabb3::EMPTY`).
     pub fn try_new(
         dims: [u32; 3],
         voxel_size: Vec3,
         occupied: Vec<u8>,
         materials: Option<Vec<u16>>,
+    ) -> Result<Self, PhysicsError> {
+        Self::try_new_with_boundary_halo(dims, voxel_size, occupied, materials, None)
+    }
+
+    /// Builds a voxel grid with an optional read-only 1-cell [`VoxelBoundaryHalo3d`] so faces
+    /// bordering solid neighbor chunks are culled and dihedral angles match a seamless multi-chunk
+    /// terrain without mutating neighboring entities.
+    pub fn try_new_with_boundary_halo(
+        dims: [u32; 3],
+        voxel_size: Vec3,
+        occupied: Vec<u8>,
+        materials: Option<Vec<u16>>,
+        halo: Option<VoxelBoundaryHalo3d>,
     ) -> Result<Self, PhysicsError> {
         if !voxel_size.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -87,7 +122,7 @@ impl VoxelGrid3d {
         if voxel_size.x <= 0. || voxel_size.y <= 0. || voxel_size.z <= 0. {
             return Err(PhysicsError::InvalidParameter);
         }
-        Self::bake(dims, voxel_size, occupied, materials)
+        Self::bake(dims, voxel_size, occupied, materials, halo)
     }
 
     /// Infers dimensions from the largest occupied coordinates. Duplicates are ignored.
@@ -120,7 +155,22 @@ impl VoxelGrid3d {
         self.back_face_mode
     }
 
-    /// Bakes a signed component-wise scale, preserving cell and triangle IDs.
+    /// Returns a clone with its boundary halo replaced and affected boundary blocks refitted.
+    pub fn with_boundary_halo(
+        &self,
+        halo: Option<VoxelBoundaryHalo3d>,
+    ) -> Result<Self, PhysicsError> {
+        let mut copy = self.clone();
+        copy.try_set_boundary_halo(halo)?;
+        Ok(copy)
+    }
+
+    /// Optional read-only 1-cell boundary halo around this chunk.
+    pub fn boundary_halo(&self) -> Option<&VoxelBoundaryHalo3d> {
+        self.halo.as_ref()
+    }
+
+    /// Bakes a signed component-wise scale, preserving cell, halo, and triangle IDs.
     pub fn scaled(&self, s: Vec3) -> Result<Self, PhysicsError> {
         let v = self.voxel_size;
         let mut out = Self::bake(
@@ -128,6 +178,7 @@ impl VoxelGrid3d {
             Vec3::new(v.x * s.x, v.y * s.y, v.z * s.z),
             self.occupied.clone(),
             self.materials.clone(),
+            self.halo.clone(),
         )?;
         out.back_face_mode = self.back_face_mode;
         Ok(out)
@@ -138,20 +189,17 @@ impl VoxelGrid3d {
         voxel_size: Vec3,
         mut occupied: Vec<u8>,
         materials: Option<Vec<u16>>,
+        halo: Option<VoxelBoundaryHalo3d>,
     ) -> Result<Self, PhysicsError> {
         use PhysicsError::*;
         let count = capacity(dims)? as usize;
         if occupied.len() != count.div_ceil(8)
             || materials.as_ref().is_some_and(|m| m.len() != count)
+            || halo.as_ref().is_some_and(|h| h.dims() != dims)
         {
             return Err(InvalidParameter);
         }
-        if count & 7 != 0 {
-            occupied[count / 8] &= (1 << (count % 8)) - 1;
-        }
-        if occupied.iter().all(|&b| b == 0) {
-            return Err(DegenerateShape);
-        }
+        mask_tail(&mut occupied, count);
         let s = voxel_size.abs();
         for (n, step) in dims.into_iter().zip([s.x, s.y, s.z]) {
             if !(n as f32 * step * 2.).is_finite() {
@@ -171,6 +219,7 @@ impl VoxelGrid3d {
             voxel_size,
             occupied,
             materials,
+            halo,
             blocks: TerrainBvh4::default(),
             bounds: Aabb3::EMPTY,
             mirrored: (voxel_size.x < 0.) ^ (voxel_size.y < 0.) ^ (voxel_size.z < 0.),
@@ -209,11 +258,7 @@ impl VoxelGrid3d {
         #[cfg(test)]
         grid.blocks.reset_refits();
         grid.bounds = grid.blocks.root_bounds;
-        let b = grid.bounds;
-        if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
-        {
-            return Err(NonFinite);
-        }
+        Self::check_bounds(grid.bounds)?;
 
         Ok(grid)
     }
@@ -221,6 +266,34 @@ impl VoxelGrid3d {
     /// Whether the entire grid is one unperforated rectangular solid.
     pub fn is_filled(&self) -> bool {
         self.solid_count == self.dims.into_iter().product::<u32>() as usize
+    }
+    /// Whether the grid currently contains zero solid cells.
+    pub fn is_empty(&self) -> bool {
+        self.solid_count == 0
+    }
+    /// Number of currently solid cells in this grid.
+    pub fn solid_count(&self) -> usize {
+        self.solid_count
+    }
+    /// Whether at least one cell face is exposed (not air and not sealed by an internal or halo
+    /// neighbor). Both mined-empty chunks and fully buried chunks sealed on all 6 halo faces
+    /// return `false` and skip BVH/query/narrowphase work in O(1).
+    pub fn has_exposed_surface(&self) -> bool {
+        self.bounds.intersects(self.bounds)
+    }
+    /// Whether this grid stores a per-cell material array.
+    pub fn has_materials(&self) -> bool {
+        self.materials.is_some()
+    }
+    /// Whether any cell carries a non-zero per-cell material ID.
+    pub fn has_nonzero_materials(&self) -> bool {
+        self.materials
+            .as_ref()
+            .is_some_and(|m| m.iter().any(|&id| id != 0))
+    }
+    /// Optional per-cell material IDs in `(z * ny + y) * nx + x` order.
+    pub fn materials(&self) -> Option<&[u16]> {
+        self.materials.as_deref()
     }
     /// Number of cells along X, Y and Z.
     pub fn dims(&self) -> [u32; 3] {
@@ -234,7 +307,7 @@ impl VoxelGrid3d {
     pub fn occupied(&self) -> &[u8] {
         &self.occupied
     }
-    /// Tight bounds over occupied cells.
+    /// Tight bounds over exposed occupied cells (`Aabb3::EMPTY` when empty or fully halo-sealed).
     pub fn local_aabb(&self) -> Aabb3 {
         self.bounds
     }
@@ -256,7 +329,7 @@ impl VoxelGrid3d {
         }
     }
     fn refit_block(&mut self, origin: Cell) {
-        let bounds = self.exposed_bounds(origin, |c| self.solid(c));
+        let bounds = self.exposed_bounds(origin, |c| self.solid_or_halo(c));
         self.blocks.refit(self.ordinal(origin), bounds);
     }
     fn exposed_bounds(&self, [x, y, z]: Cell, solid: impl Fn(Cell) -> bool) -> Aabb3 {
@@ -275,19 +348,22 @@ impl VoxelGrid3d {
         bounds
     }
     fn check_bounds(b: Aabb3) -> Result<(), PhysicsError> {
-        if !b.intersects(b) {
-            return Err(PhysicsError::DegenerateShape);
+        if is_canonical_empty(b) {
+            return Ok(());
         }
         if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
         {
             return Err(PhysicsError::NonFinite);
         }
+        if !b.intersects(b) {
+            return Err(PhysicsError::DegenerateShape);
+        }
         Ok(())
     }
     /// Read-only preflight for [`Self::try_modify_cells`].
     ///
-    /// Validates all coordinates, checks whether occupancy actually changes, verifies the grid
-    /// remains non-empty with finite bounds, and returns per-4x4x4-block dirty local AABBs
+    /// Validates all coordinates, checks whether occupancy actually changes, verifies resulting
+    /// bounds (including legal empty `Aabb3::EMPTY`), and returns per-4x4x4-block dirty local AABBs
     /// (preserving disjoint edit regions) plus the proposed total local AABB.
     ///
     /// Returns `Ok(None)` when `edits` is empty or leaves every cell's occupancy unchanged.
@@ -295,7 +371,29 @@ impl VoxelGrid3d {
         &self,
         edits: &[([u32; 3], bool)],
     ) -> Result<Option<(Vec<Aabb3>, Aabb3)>, PhysicsError> {
+        self.preflight_modify_cells_with_halo(edits, self.halo.as_ref())
+    }
+
+    /// Read-only preflight for [`Self::try_set_boundary_halo`].
+    pub fn preflight_set_boundary_halo(
+        &self,
+        halo: Option<&VoxelBoundaryHalo3d>,
+    ) -> Result<Option<(Vec<Aabb3>, Aabb3)>, PhysicsError> {
+        self.preflight_modify_cells_with_halo(&[], halo)
+    }
+
+    /// Read-only preflight for [`Self::try_modify_cells_with_halo`].
+    ///
+    /// Returns `Ok(None)` when neither occupancy nor semantic boundary halo state changes.
+    pub fn preflight_modify_cells_with_halo(
+        &self,
+        edits: &[([u32; 3], bool)],
+        halo: Option<&VoxelBoundaryHalo3d>,
+    ) -> Result<Option<(Vec<Aabb3>, Aabb3)>, PhysicsError> {
         use alloc::collections::BTreeMap;
+        if halo.is_some_and(|h| h.dims() != self.dims) {
+            return Err(PhysicsError::InvalidParameter);
+        }
         let mut values = BTreeMap::new();
         for &(c, solid) in edits {
             self.cell(c).ok_or(PhysicsError::InvalidParameter)?;
@@ -313,14 +411,33 @@ impl VoxelGrid3d {
                 dirty.insert(self.ordinal(origin), origin);
             });
         }
-        if dirty.is_empty() {
+        let mut halo_changed = false;
+        let is_solid_after = |c: Cell| values.get(&c).copied().unwrap_or_else(|| self.solid(c));
+        halo::visit_halo_diff(self.dims, self.halo.as_ref(), halo, |c, is_face| {
+            halo_changed = true;
+            if self.solid(c) || is_solid_after(c) {
+                let b = regions.entry(self.ordinal(c)).or_insert(Aabb3::EMPTY);
+                *b = b.union(self.cell_bounds(c));
+                if is_face {
+                    let origin = c.map(|x| x / BLOCK * BLOCK);
+                    dirty.insert(self.ordinal(origin), origin);
+                }
+            }
+        });
+        if dirty.is_empty() && regions.is_empty() && !halo_changed {
             return Ok(None);
         }
         let bounds = self.blocks.preview(dirty.into_iter().map(|(i, c)| {
             (
                 i,
                 self.exposed_bounds(c, |q| {
-                    values.get(&q).copied().unwrap_or_else(|| self.solid(q))
+                    if let Some(&v) = values.get(&q) {
+                        v
+                    } else if self.cell(q).is_some() {
+                        self.solid(q)
+                    } else {
+                        halo.is_some_and(|h| h.solid_at(q))
+                    }
                 }),
             )
         }));
@@ -328,9 +445,97 @@ impl VoxelGrid3d {
         Ok(Some((regions.into_values().collect(), bounds)))
     }
 
-    /// Applies a last-write-wins batch with no heap allocation. Only changed
-    /// cells and neighboring blocks can gain or lose exposed faces. Empty or
-    /// invalid results leave occupancy and bounds unchanged.
+    /// Replaces the 1-cell boundary halo in place, refitting only boundary blocks whose exterior
+    /// exposure changed. Returns the local dirty AABB covering modified boundary cells.
+    pub fn try_set_boundary_halo(
+        &mut self,
+        halo: Option<VoxelBoundaryHalo3d>,
+    ) -> Result<Aabb3, PhysicsError> {
+        self.try_modify_cells_with_halo(&[], halo)
+    }
+
+    /// Atomically applies cell edits and replaces the 1-cell boundary halo, refitting only
+    /// affected 4x4x4 blocks. Transitioning to an empty or fully halo-sealed surface is legal and
+    /// produces `local_aabb() == Aabb3::EMPTY`.
+    pub fn try_modify_cells_with_halo(
+        &mut self,
+        edits: &[(Cell, bool)],
+        halo: Option<VoxelBoundaryHalo3d>,
+    ) -> Result<Aabb3, PhysicsError> {
+        if halo.as_ref().is_some_and(|h| h.dims() != self.dims) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if edits.iter().any(|&(c, _)| self.cell(c).is_none()) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let old_halo = core::mem::replace(&mut self.halo, halo);
+        let mut dirty = Aabb3::EMPTY;
+        let mut halo_blocks = Vec::new();
+        halo::visit_halo_diff(
+            self.dims,
+            old_halo.as_ref(),
+            self.halo.as_ref(),
+            |c, is_face| {
+                if is_face {
+                    let origin = c.map(|x| x / BLOCK * BLOCK);
+                    halo_blocks.push(origin);
+                }
+                dirty = dirty.union(self.cell_bounds(c));
+            },
+        );
+        for &(c, value) in edits {
+            let i = index(self.dims, c) as usize;
+            let mask = 1 << (i % 8);
+            if self.solid(c) != value {
+                self.occupied[i / 8] ^= mask;
+                self.changes[i / 8] ^= mask;
+                if value {
+                    self.solid_count += 1;
+                } else {
+                    self.solid_count -= 1;
+                }
+            }
+        }
+        dirty = dirty.union(self.refit_changes(edits));
+        halo_blocks.sort_unstable();
+        halo_blocks.dedup();
+        for &origin in &halo_blocks {
+            self.refit_block(origin);
+        }
+        let result = Self::check_bounds(self.blocks.root_bounds);
+        if result.is_err() {
+            self.halo = old_halo;
+            for &(c, _) in edits {
+                let i = index(self.dims, c) as usize;
+                let mask = 1 << (i % 8);
+                if self.changes[i / 8] & mask != 0 {
+                    self.occupied[i / 8] ^= mask;
+                    self.changes[i / 8] &= !mask;
+                    if self.solid(c) {
+                        self.solid_count += 1;
+                    } else {
+                        self.solid_count -= 1;
+                    }
+                }
+            }
+            for &(c, _) in edits {
+                self.refit_neighbors(c);
+            }
+            for &origin in &halo_blocks {
+                self.refit_block(origin);
+            }
+            result?;
+        }
+        for &(c, _) in edits {
+            self.changes[index(self.dims, c) as usize / 8] = 0;
+        }
+        self.bounds = self.blocks.root_bounds;
+        Ok(dirty)
+    }
+
+    /// Applies a last-write-wins batch with no heap allocation, preserving any existing boundary
+    /// halo. Only changed cells and neighboring blocks can gain or lose exposed faces. Mining the
+    /// final solid cell transitions legally to an empty grid (`local_aabb() == Aabb3::EMPTY`).
     pub fn try_modify_cells(&mut self, edits: &[(Cell, bool)]) -> Result<Aabb3, PhysicsError> {
         if edits.iter().any(|&(c, _)| self.cell(c).is_none()) {
             return Err(PhysicsError::InvalidParameter);
@@ -415,6 +620,16 @@ impl VoxelGrid3d {
         self.cell(c)
             .is_some_and(|i| self.occupied[(i / 8) as usize] & (1 << (i % 8)) != 0)
     }
+    #[inline]
+    fn solid_or_halo(&self, c: Cell) -> bool {
+        if let Some(i) = self.cell(c) {
+            self.occupied[(i / 8) as usize] & (1 << (i % 8)) != 0
+        } else if let Some(halo) = &self.halo {
+            halo.solid_at(c)
+        } else {
+            false
+        }
+    }
     /// Returns false outside the grid.
     pub fn is_solid(&self, x: u32, y: u32, z: u32) -> bool {
         self.solid([x, y, z])
@@ -442,6 +657,9 @@ impl VoxelGrid3d {
         Vec3::new(x as f32 * s.x, y as f32 * s.y, z as f32 * s.z).flush_subnormal()
     }
     pub(crate) fn contains_cell_point(&self, p: Vec3) -> bool {
+        if self.solid_count == 0 {
+            return false;
+        }
         let s = self.voxel_size;
         let indices = |v: f32, d: f32| {
             let i = (v / d) as u32;
@@ -464,7 +682,12 @@ impl VoxelGrid3d {
         if !self.bounds.intersects(b) {
             return;
         }
-        if self.is_filled() {
+        if self.is_filled()
+            && self
+                .halo
+                .as_ref()
+                .is_none_or(VoxelBoundaryHalo3d::is_all_empty)
+        {
             f(self.bounds);
             return;
         }
@@ -526,7 +749,7 @@ impl VoxelGrid3d {
         (vertices.map(|p| self.vertex(p)), edges)
     }
     fn exposed(&self, c: Cell, face: u8, tri: u8) -> bool {
-        face < 6 && tri < 2 && self.solid(c) && !self.solid(neighbor(c, face))
+        face < 6 && tri < 2 && self.solid(c) && !self.solid_or_halo(neighbor(c, face))
     }
     /// Outward-wound vertices, or None for invalid, empty or internal faces.
     pub fn face_triangle(&self, x: u32, y: u32, z: u32, face: u8, tri: u8) -> Option<[Vec3; 3]> {
@@ -542,9 +765,9 @@ impl VoxelGrid3d {
                 return -1;
             }
             let side = neighbor(c, u);
-            let adjacent = if self.solid(neighbor(side, face)) {
+            let adjacent = if self.solid_or_halo(neighbor(side, face)) {
                 -self.normal(u)
-            } else if self.solid(side) {
+            } else if self.solid_or_halo(side) {
                 return -1;
             } else {
                 self.normal(u)
@@ -588,7 +811,7 @@ impl VoxelGrid3d {
                 return;
             }
             for face in 0..6 {
-                if self.solid(neighbor(c, face)) {
+                if self.solid_or_halo(neighbor(c, face)) {
                     continue;
                 }
                 for tri in 0..2 {
@@ -615,6 +838,9 @@ impl VoxelGrid3d {
         });
     }
     pub(crate) fn visit(&self, b: Aabb3, mode: SimdMode, mut visit: impl FnMut(SurfaceTriangle)) {
+        if !self.has_exposed_surface() {
+            return;
+        }
         self.blocks
             .query_aabb_with(b, mode, |id| self.visit_block(id, Some(b), &mut visit));
     }
@@ -625,6 +851,9 @@ impl VoxelGrid3d {
         max_dist_sq: f64,
         mode: SimdMode,
     ) -> Option<(f64, DVec3, Vec3, u32)> {
+        if !self.has_exposed_surface() {
+            return None;
+        }
         let mut best_d2 = max_dist_sq;
         let mut best = None;
         crate::heightfield::visit_nearest(
@@ -649,6 +878,9 @@ impl VoxelGrid3d {
         vertex_radius: f32,
         triangle_thickness: f32,
     ) -> Option<crate::SoftBodyVertexHit3d> {
+        if !self.has_exposed_surface() {
+            return None;
+        }
         let mut acc = crate::softbody::SoftBodyTriAccumulator::new(
             vertex_radius,
             triangle_thickness,
@@ -677,6 +909,9 @@ impl VoxelGrid3d {
     }
     /// Visits every exposed triangle with its packed ID in block traversal order.
     pub fn visit_triangles(&self, mut visit: impl FnMut(u32, [Vec3; 3])) {
+        if !self.has_exposed_surface() {
+            return;
+        }
         for leaf in self.blocks.leaves() {
             self.visit_block(leaf.leaf_id, None, |f| visit(f.id, f.vertices));
         }
@@ -684,7 +919,7 @@ impl VoxelGrid3d {
     /// Resolves a local contact witness to its supporting face normal and material.
     /// At a rim, prefer the closest face aligned with the contact, then the lowest ID.
     pub fn surface_at(&self, p: Vec3, direction: Vec3) -> Option<(Vec3, u16)> {
-        if !p.is_finite() || !direction.is_finite() {
+        if !self.has_exposed_surface() || !p.is_finite() || !direction.is_finite() {
             return None;
         }
         let pad = p.abs() * (4. * f32::EPSILON) + Vec3::splat(1e-4);
@@ -697,7 +932,7 @@ impl VoxelGrid3d {
                     return;
                 }
                 for face in 0..6 {
-                    if self.solid(neighbor(c, face)) {
+                    if self.solid_or_halo(neighbor(c, face)) {
                         continue;
                     }
                     let n = self.normal(face);
@@ -716,337 +951,5 @@ impl VoxelGrid3d {
         let ((_, _, id, _), n) = best?;
         let [x, y, z] = self.coords(id);
         Some((n, self.cell_material(x, y, z)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        ScaledShape3d, Shape3d, Sphere3d, TriMesh3d, cast_shape_voxels_3d, collide_shape_voxels_3d,
-        point_in_shape_3d, project_point_3d, raycast_shape_3d, raycast_voxels_3d,
-    };
-    use baryx_foundation::{bvh::Ray3d, math::Quat};
-    const I: Transform3 = Transform3::IDENTITY;
-    const MODE: SimdMode = SimdMode::Auto;
-
-    #[test]
-    fn validation_precedes_allocation_and_rejects_collapsed_cells() {
-        use PhysicsError::*;
-        let s = Vec3::splat(1.);
-        let new = VoxelGrid3d::try_new;
-        for (size, e) in [
-            (Vec3::ZERO, InvalidParameter),
-            (-s, InvalidParameter),
-            (s * 0.001, DegenerateShape),
-            (s * f32::NAN, NonFinite),
-            (s * f32::INFINITY, NonFinite),
-            (s * f32::MAX, NonFinite),
-            (s * 1.1e19, NonFinite),
-        ] {
-            assert_eq!(new([1; 3], size, vec![1], None).unwrap_err(), e);
-        }
-        assert_eq!(
-            new([1, 0, 1], s, vec![], None).unwrap_err(),
-            InvalidParameter
-        );
-        for dims in [[1 << 25, 1, 1], [1024, 1024, 342], [u32::MAX; 3]] {
-            assert_eq!(new(dims, s, vec![], None).unwrap_err(), CapacityExceeded);
-        }
-        for (bits, mats, e) in [
-            (vec![], None, InvalidParameter),
-            (vec![1, 0], None, InvalidParameter),
-            (vec![1], Some(vec![1]), InvalidParameter),
-            (vec![0xfc], None, DegenerateShape),
-        ] {
-            assert_eq!(new([2, 1, 1], s, bits, mats).unwrap_err(), e);
-        }
-        assert_eq!(
-            VoxelGrid3d::try_from_coords(s, &[]).unwrap_err(),
-            DegenerateShape
-        );
-        assert_eq!(
-            VoxelGrid3d::try_from_coords(s, &[[u32::MAX, 0, 0]]).unwrap_err(),
-            CapacityExceeded
-        );
-        let v = VoxelGrid3d::try_from_coords(s, &[[0; 3]]).unwrap();
-        assert_eq!(v.scaled(Vec3::ZERO).unwrap_err(), DegenerateShape);
-        assert_eq!(v.scaled(Vec3::splat(f32::NAN)).unwrap_err(), NonFinite);
-        // The first duplicate is near 2^24 / 1.5. The last two need not coincide.
-        let n = 12_000_000;
-        assert_eq!(
-            new([1, n, 1], s * 1.5, vec![1; n as usize / 8], None).unwrap_err(),
-            DegenerateShape
-        );
-    }
-
-    #[test]
-    fn sparse_grid_canonical_bits_bounds_and_reserved_ids() {
-        let s = Vec3::new(2., 3., 4.);
-        let g = VoxelGrid3d::try_from_coords(s, &[[1, 1, 1], [2, 1, 1], [1, 1, 1]]).unwrap();
-        assert_eq!(g.dims(), [3, 2, 2]);
-        assert_eq!(g.occupied(), [0, 12]);
-        let v = VoxelGrid3d::try_new(g.dims(), s, vec![0, 252], Some((1..=12).collect())).unwrap();
-        assert_eq!(v.occupied(), g.occupied());
-        assert_eq!(v.cell_material(2, 1, 1), 12);
-        assert_eq!(v.cell_material(u32::MAX, 0, 0), 0);
-        assert!(!v.is_solid(3, 1, 1));
-        assert_eq!(v.local_aabb().min, s);
-        assert_eq!(v.local_aabb().max, Vec3::new(6., 6., 8.));
-        assert_eq!(v.subshape_id(2, 1, 1, 5, 1), Some(143));
-        for i in 0..144 {
-            let (x, y, z, f, t) = v.decode_subshape_id(i).unwrap();
-            assert_eq!(v.subshape_id(x, y, z, f, t), Some(i));
-        }
-        assert!(v.decode_subshape_id(144).is_none());
-        assert!(v.subshape_id(2, 1, 1, 6, 0).is_none());
-        assert!(v.face_triangle(0, 0, 0, 0, 0).is_none());
-        assert!(v.edge_angles(2, 1, 1, 5, 2).is_none());
-        let tf = Transform3 {
-            p: Vec3::new(1e6, 17., -1e6),
-            q: Quat::from_axis_angle(Vec3::Y, 0.7),
-        };
-        let b = v.world_aabb(tf);
-        v.visit_triangles(|_, tri| {
-            for p in tri {
-                let p = tf.transform_point(p);
-                assert!(b.intersects(Aabb3::new(p, p)));
-            }
-        });
-    }
-
-    #[test]
-    fn culls_six_internal_directions_and_buried_blocks() {
-        let g = VoxelGrid3d::try_new([2; 3], Vec3::splat(1.), vec![255], None).unwrap();
-        let mut seen = [0; 6];
-        g.visit(g.local_aabb(), MODE, |f| {
-            let (x, y, z, face, t) = g.decode_subshape_id(f.id).unwrap();
-            let axis = usize::from(face / 2);
-            assert_eq!([x, y, z][axis], u32::from(face % 2));
-            assert_eq!(g.face_triangle(x, y, z, face, t), Some(f.vertices));
-            assert!(g.face_triangle(x, y, z, face ^ 1, t).is_none());
-            assert!(g.edge_angles(x, y, z, face ^ 1, t).is_none());
-            seen[face as usize] += 1;
-        });
-        assert_eq!(seen, [8; 6]);
-        let g = VoxelGrid3d::try_new([12; 3], Vec3::splat(1.), vec![255; 216], None).unwrap();
-        assert_eq!(
-            g.blocks
-                .leaves()
-                .iter()
-                .filter(|l| l.bounds.intersects(l.bounds))
-                .count(),
-            26
-        );
-        let mut count = 0;
-        g.visit_triangles(|_, _| count += 1);
-        assert_eq!(count, 12 * 12 * 12);
-    }
-
-    #[test]
-    fn every_fold_matches_indexed_mesh_under_all_reflections() {
-        // Three mutually perpendicular arms expose convex, concave and flat edges.
-        let base = VoxelGrid3d::try_from_coords(
-            Vec3::splat(1.),
-            &[[0; 3], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
-        )
-        .unwrap();
-        for mask in 0..8 {
-            let sign = |bit| if mask & bit == 0 { 1. } else { -1. };
-            let scale = Vec3::new(sign(1), 2. * sign(2), 3. * sign(4));
-            let scaled =
-                ScaledShape3d::try_new(Shape3d::Voxels(base.clone().into()), scale).unwrap();
-            let Shape3d::Voxels(g) = scaled.shape() else {
-                panic!()
-            };
-            assert_eq!(g.voxel_size(), scale);
-            let mut vertices = Vec::new();
-            let mut indices = Vec::new();
-            let mut codes = Vec::new();
-            g.visit(g.local_aabb(), MODE, |f| {
-                let (x, y, z, face, t) = g.decode_subshape_id(f.id).unwrap();
-                let [a, b, c] = f.vertices;
-                let center = (g.vertex([x, y, z]) + g.vertex([x + 1, y + 1, z + 1])) * 0.5;
-                assert!((b - a).cross(c - a).dot(a - center) > 0.);
-                let angles = g.edge_angles(x, y, z, face, t).unwrap();
-                assert!(angles.contains(&-1));
-                assert_eq!(angles, f.angles);
-                indices.push(f.vertices.map(|v| {
-                    let i = vertices.iter().position(|&p| p == v).unwrap_or_else(|| {
-                        vertices.push(v);
-                        vertices.len() - 1
-                    });
-                    i as u32
-                }));
-                codes.push(f.angles);
-            });
-            let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
-            assert_eq!(codes, mesh.edge_angles());
-            assert!(codes.iter().flatten().any(|&a| a < -1));
-            assert!(codes.iter().flatten().any(|&a| a > 0));
-            assert!(
-                codes
-                    .iter()
-                    .any(|a| a.iter().filter(|&&x| x == -1).count() >= 2)
-            );
-        }
-    }
-
-    #[test]
-    fn watertight_ray_ties_on_block_seams_and_corners() {
-        let g = VoxelGrid3d::try_new([8, 1, 8], Vec3::splat(1.), vec![255; 8], None).unwrap();
-        let shape = Shape3d::Voxels(g.clone().into());
-        for (x, z, owner) in [
-            (4., 4., [3, 3]),
-            (4., 3.5, [3, 3]),
-            (0., 0., [0, 0]),
-            (8., 8., [7, 7]),
-        ] {
-            let p = Vec3::new(x, 1., z);
-            for dir in [-Vec3::Y, Vec3::new(0.25, -1., -0.125)] {
-                let ray = Ray3d {
-                    origin: p - dir * 2.,
-                    dir,
-                    max_t: 2.,
-                };
-                let hit = raycast_voxels_3d(&g, I, ray, 2.).unwrap();
-                // Oblique rays also intersect the side at an outer corner.
-                // Both X faces precede +Y in the packed ID order.
-                let (face, tri, normal) = if dir.x != 0. && x == 0. {
-                    (0, 1, -Vec3::X)
-                } else if dir.x != 0. && x == 8. {
-                    (1, 0, -Vec3::X)
-                } else {
-                    (3, u8::from(x != z), Vec3::Y)
-                };
-                assert_eq!((hit.point, hit.normal, hit.t), (p, normal, 2.));
-                assert_eq!(
-                    g.decode_subshape_id(hit.subshape_id),
-                    Some((owner[0], 0, owner[1], face, tri))
-                );
-                assert_eq!(raycast_shape_3d(&shape, I, ray, MODE), Some(hit));
-                assert!(raycast_voxels_3d(&g, I, ray, 1.99).is_none());
-            }
-        }
-        assert!(!point_in_shape_3d(&shape, I, Vec3::splat(0.5)));
-        let ray = Ray3d {
-            origin: Vec3::splat(0.5),
-            dir: Vec3::X,
-            max_t: 8.,
-        };
-        assert_eq!(raycast_voxels_3d(&g, I, ray, 8.).unwrap().t, 7.5);
-    }
-
-    #[test]
-    fn projection_sweep_and_contacts_use_exposed_triangles() {
-        let grid = VoxelGrid3d::try_from_coords(Vec3::splat(1.), &[[0; 3], [1, 0, 0]]).unwrap();
-        let shape = Shape3d::Voxels(grid.clone().into());
-        let at = |y| Transform3 {
-            p: Vec3::new(1., y, 0.5),
-            ..I
-        };
-        let p = project_point_3d(&shape, I, at(3.).p, MODE);
-        assert_eq!(
-            (p.point, p.normal, p.distance, p.inside),
-            (at(1.).p, Vec3::Y, 2., false)
-        );
-        assert_eq!(grid.decode_subshape_id(p.subshape).unwrap().3, 3);
-        assert_eq!(project_point_3d(&shape, I, at(0.5).p, MODE).distance, 0.5);
-        let ball = Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap());
-        let cast = |end| cast_shape_voxels_3d(&ball, at(3.25), -Vec3::Y * 4., &grid, I, end, MODE);
-        assert!(cast(0.4).is_none());
-        let hit = cast(1.).unwrap();
-        assert!((hit.fraction - 0.5).abs() < 1e-5);
-        assert_eq!(hit.surface_normal, Vec3::Y);
-        let mut out = Vec::new();
-        collide_shape_voxels_3d(&ball, at(1.24), &grid, I, 0.01, MODE, &mut out);
-        assert_eq!(out.len(), 2);
-        assert!(out[0].0 < out[1].0);
-        assert!(out.iter().all(|(_, m)| m.normal == -Vec3::Y));
-        collide_shape_voxels_3d(&ball, at(1.24), &grid, I, f32::NAN, MODE, &mut out);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn voxel_hot_update_refits_locally_preserves_disjoint_clusters_and_is_atomic() {
-        // Populate two solid blocks far apart plus cells inside block 0 so toggling one cell
-        // preserves block topology and exercises local BVH4 refit.
-        let mut coords = Vec::new();
-        for x in 0..104u32 {
-            coords.push([x, 0, 0]);
-        }
-        let mut grid = VoxelGrid3d::try_from_coords(Vec3::splat(1.0), &coords).unwrap();
-        assert_eq!(grid.blocks.leaves().len(), 26);
-        assert_eq!(grid.blocks.refit_count(), 0);
-
-        // Empty and unchanged / self-canceling edits are pure no-ops.
-        assert!(grid.preflight_modify_cells(&[]).unwrap().is_none());
-        let noop = grid
-            .try_modify_cells(&[([0, 0, 0], false), ([0, 0, 0], true)])
-            .unwrap();
-        assert!(!noop.intersects(noop));
-        assert_eq!(grid.blocks.leaves().len(), 26);
-        assert_eq!(grid.blocks.refit_count(), 0);
-
-        // Disjoint edits at x=0 and x=100 stay separate dirty AABBs (never covering x=50).
-        let (regions, _new_bounds) = grid
-            .preflight_modify_cells(&[([0, 0, 0], false), ([100, 0, 0], false)])
-            .unwrap()
-            .expect("disjoint edits should produce dirty regions");
-        assert_eq!(regions.len(), 2, "expected 2 disjoint dirty clusters");
-        let mid_probe = Aabb3::new(Vec3::new(49.5, -1.0, -1.0), Vec3::new(50.5, 2.0, 2.0));
-        assert!(
-            regions.iter().all(|r| !r.intersects(mid_probe)),
-            "disjoint dirty regions must not merge across x=50: {regions:?}"
-        );
-
-        // Mutating boundary cells inside populated 4x4x4 blocks shrinks their block AABBs and
-        // refits locally up to the root without rebuilding SAH.
-        let dirty = grid
-            .try_modify_cells(&[([0, 0, 0], false), ([103, 0, 0], false)])
-            .unwrap();
-        assert!(dirty.intersects(dirty));
-        assert_eq!(grid.blocks.leaves().len(), 26);
-        assert!(grid.blocks.refit_count() >= 1);
-        assert!(!grid.is_solid(0, 0, 0));
-        assert!(!grid.is_solid(103, 0, 0));
-
-        // Clearing the final solid cell fails atomically without mutating occupied state.
-        let mut tiny = VoxelGrid3d::try_from_coords(Vec3::splat(1.0), &[[0, 0, 0]]).unwrap();
-        let before_occ = tiny.occupied.clone();
-        let before_bounds = tiny.bounds;
-        assert_eq!(
-            tiny.try_modify_cells(&[([0, 0, 0], false)]),
-            Err(PhysicsError::DegenerateShape)
-        );
-        assert_eq!(tiny.occupied, before_occ);
-        assert_eq!(tiny.bounds, before_bounds);
-    }
-
-    #[test]
-    fn activating_and_emptying_blocks_matches_fresh_grid() {
-        let mut g = VoxelGrid3d::try_new(
-            [64, 1, 1],
-            Vec3::splat(1.),
-            vec![1, 0, 0, 0, 0, 0, 0, 128],
-            None,
-        )
-        .unwrap();
-        let slots = g.blocks.nodes().as_ptr();
-        for edits in [
-            [([0, 0, 0], false), ([4, 0, 0], true)],
-            [([4, 0, 0], false), ([3, 0, 0], true)],
-            [([63, 0, 0], false), ([44, 0, 0], true)],
-        ] {
-            let (_, expected) = g.preflight_modify_cells(&edits).unwrap().unwrap();
-            g.try_modify_cells(&edits).unwrap();
-            let fresh =
-                VoxelGrid3d::try_new(g.dims, g.voxel_size, g.occupied.clone(), None).unwrap();
-            assert_eq!(slots, g.blocks.nodes().as_ptr());
-            assert_eq!(expected, g.local_aabb());
-            assert_eq!(g.local_aabb(), fresh.local_aabb());
-            assert_eq!(g.blocks.nodes(), fresh.blocks.nodes());
-            assert_eq!(g.blocks.leaves(), fresh.blocks.leaves());
-        }
     }
 }

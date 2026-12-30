@@ -130,6 +130,9 @@ mod articulated;
 
 #[cfg(feature = "articulation")]
 pub use articulated::ArticulatedRagdoll3d;
+/// Reduced-coordinate articulated ragdoll with double-precision world positions.
+#[cfg(all(feature = "articulation", feature = "f64-world"))]
+pub type ArticulatedRagdoll3dF64 = ArticulatedRagdoll3d<baryx_3d::DVec3>;
 pub use asset::{
     AdditionalJointDesc3d, RagdollAsset3d, RagdollBoneDesc3d, RagdollDrive3d, RagdollJointDesc3d,
     RagdollJointLimits3d, RagdollMaterial3d, StabilizeParams,

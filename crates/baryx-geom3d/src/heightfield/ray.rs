@@ -69,6 +69,11 @@ pub(crate) fn raycast_grid_3d(
     {
         return None;
     }
+    if let Grid::Voxels(v) = grid
+        && !v.has_exposed_surface()
+    {
+        return None;
+    }
     let max_t = min_f32(ray.max_t, max_t);
     let limit = max_t as f64 + (max_t as f64 - max_t.next_down() as f64) * 0.5;
     let mut best: Option<(f64, u32, Vec3, bool)> = None;

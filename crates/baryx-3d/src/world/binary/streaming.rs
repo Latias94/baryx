@@ -108,7 +108,6 @@ pub(super) fn decode_stream<P: WorldPos3>(
                 },
             });
         }
-        check(ln > 0)?;
         for leaf in &leaves {
             let area = Aabb3::from_f64_offset(leaf.bounds, o);
             check(
@@ -120,7 +119,6 @@ pub(super) fn decode_stream<P: WorldPos3>(
             )?;
         }
         let leaf_n = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 12)?;
-        check(ln == leaf_n)?;
         let mut mapped = vec_reserve(leaf_n)?;
         for _ in 0..leaf_n {
             mapped.push((r.u32()?, shape_id(r)?));
@@ -134,6 +132,14 @@ pub(super) fn decode_stream<P: WorldPos3>(
         } else {
             None
         };
+        let empty_stream = stream
+            .as_ref()
+            .is_some_and(|(_, _, blob)| blob.binary_parts().1.is_empty());
+        if empty_stream {
+            check(ln == 0 && leaf_n == 1)?;
+        } else {
+            check(ln > 0 && ln == leaf_n)?;
+        }
         entries.push(Chunk {
             id,
             body: b,

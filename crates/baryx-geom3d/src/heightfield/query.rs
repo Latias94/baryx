@@ -81,7 +81,8 @@ pub(crate) fn visit_nearest(
                 ));
                 for l in 0..4 {
                     let cid = node.child_id[l];
-                    if cid == EMPTY_SLOT || active & (1 << l) == 0 {
+                    if cid == EMPTY_SLOT || active & (1 << l) == 0 || node.min_x[l] > node.max_x[l]
+                    {
                         continue;
                     }
                     let dx = max_f64(
@@ -161,7 +162,7 @@ pub(crate) fn project_triangle_into(
     }
 }
 pub(crate) fn grid_world_aabb(b: Aabb3, tf: Transform3) -> Aabb3 {
-    if !valid_tf(tf) {
+    if !valid_tf(tf) || !b.intersects(b) {
         return Aabb3::EMPTY;
     }
     let mut out = Aabb3::EMPTY;

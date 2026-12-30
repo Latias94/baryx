@@ -153,8 +153,10 @@ only_3d = [
     "material",
     "modify_heightfield_samples",
     "modify_voxel_cells",
+    "modify_voxel_cells_with_halo",
     "register_material",
     "remove_material",
+    "set_voxel_boundary_halo",
     "split_compound_with_spares",
     # 3D extended scene queries, collectors & scratch sweeps
     "cast_ray_all_targets",

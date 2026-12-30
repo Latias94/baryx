@@ -467,8 +467,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     if let Some((_, _, blob)) = &mut c.stream {
                         Arc::make_mut(blob).set_origin(c.blas.origin);
                     }
-                    let bounds = c.blas.world_bounds_f32();
-                    finite(bounds.min.is_finite() && bounds.max.is_finite())?;
+                    if c.blas.tree.leaf_count() > 0 {
+                        let bounds = c.blas.world_bounds_f32();
+                        finite(bounds.min.is_finite() && bounds.max.is_finite())?;
+                    } else {
+                        finite(c.blas.origin.is_finite())?;
+                    }
                 }
                 chunks.rebuild();
                 world.broad.chunks_changed = true;

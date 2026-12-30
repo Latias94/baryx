@@ -415,7 +415,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         {
             return Ok(ReconcileOutcome::ExceededThreshold);
         }
-        self.try_core_transaction(&mut Default::default(), |world| {
+        let mut checkpoint = self
+            .reconcile_checkpoint
+            .take()
+            .unwrap_or_else(|| Box::new(rollback::CoreCheckpoint2d::default()));
+        let result = self.try_core_transaction(&mut checkpoint, |world| {
             let outcome = world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)?;
             if outcome == ReconcileOutcome::ExceededThreshold {
                 return Ok(outcome);
@@ -427,7 +431,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             } else {
                 outcome
             })
-        })
+        });
+        self.reconcile_checkpoint = Some(checkpoint);
+        result
     }
 
     /// Apply an authoritative pose and velocities to a live movable body. Small

@@ -37,5 +37,6 @@ mod physics_laws;
 mod reelback_integration;
 mod snapshot_algebra;
 mod stateful_fuzz;
+mod voxel_halo_and_empty;
 
 pub(crate) const DT: f32 = 1.0 / 60.0;

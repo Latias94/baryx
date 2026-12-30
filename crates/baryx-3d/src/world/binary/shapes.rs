@@ -74,22 +74,39 @@ pub(super) fn encode_shape(w: &mut BinaryWriter<'_>, s: &Shape3d) -> Result<(), 
         }
         Shape3d::Voxels(x) => {
             w.u32(8)?;
-            w.u8(u8::from(
-                x.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces,
-            ))?;
+            let has_materials = x.has_nonzero_materials();
+            let halo = x.boundary_halo().filter(|h| !h.is_all_empty());
+            let has_halo_edges = halo.is_some_and(VoxelBoundaryHalo3d::has_nonzero_edges);
+            let flags = u8::from(x.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces)
+                | (u8::from(has_materials) << 1)
+                | (u8::from(halo.is_some()) << 2)
+                | (u8::from(has_halo_edges) << 3);
+            w.u8(flags)?;
             for n in x.dims() {
                 w.u32(n)?;
             }
             v3w(w, x.voxel_size())?;
             w.u64(x.occupied().len() as u64)?;
             w.bytes(x.occupied())?;
-            let n =
-                (u64::from(x.dims()[0]) * u64::from(x.dims()[1]) * u64::from(x.dims()[2])) as usize;
-            w.u64(n as u64)?;
-            for z in 0..x.dims()[2] {
-                for y in 0..x.dims()[1] {
-                    for a in 0..x.dims()[0] {
-                        w.u16(x.cell_material(a, y, z))?;
+            if has_materials {
+                let n = (u64::from(x.dims()[0]) * u64::from(x.dims()[1]) * u64::from(x.dims()[2]))
+                    as usize;
+                w.u64(n as u64)?;
+                for z in 0..x.dims()[2] {
+                    for y in 0..x.dims()[1] {
+                        for a in 0..x.dims()[0] {
+                            w.u16(x.cell_material(a, y, z))?;
+                        }
+                    }
+                }
+            }
+            if let Some(h) = halo {
+                for face in h.faces() {
+                    w.bytes(face)?;
+                }
+                if has_halo_edges && let Some(edges) = h.edges() {
+                    for edge in edges {
+                        w.bytes(edge)?;
                     }
                 }
             }
@@ -242,8 +259,22 @@ fn decode_geometry(
             )?)))
         }
         8 => {
-            let mode = back_face_mode(r)?;
+            let flags = r.u8()?;
+            if flags & !0x0f != 0 || (flags & 0x08 != 0 && flags & 0x04 == 0) {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let mode = if flags & 0x01 != 0 {
+                geom::BackFaceMode::CollideWithBackFaces
+            } else {
+                geom::BackFaceMode::IgnoreBackFaces
+            };
+            let has_materials = flags & 0x02 != 0;
+            let has_halo = flags & 0x04 != 0;
+            let has_halo_edges = flags & 0x08 != 0;
             let d = [r.u32()?, r.u32()?, r.u32()?];
+            if d.contains(&0) {
+                return Err(PhysicsError::InvalidParameter);
+            }
             let size = v3r(r)?;
             let expected = d
                 .into_iter()
@@ -251,31 +282,79 @@ fn decode_geometry(
                 .ok_or(PhysicsError::CapacityExceeded)?;
             let expected_bits = expected.div_ceil(8);
             let nb_u64 = r.u64()?;
-            let nb_check = usize::try_from(nb_u64).unwrap_or(usize::MAX);
-            check_limit(
-                BinaryLimitKind::Vertices,
-                budget
-                    .used(BinaryLimitKind::Vertices)
-                    .saturating_add(nb_check),
-                budget.limits().max_vertices,
-            )?;
             let nb = usize::try_from(nb_u64).map_err(|_| PhysicsError::CapacityExceeded)?;
+            budget.charge(BinaryLimitKind::Vertices, nb)?;
             if nb != expected_bits || nb > r.remaining() {
                 return Err(PhysicsError::BinaryMalformed);
             }
             let raw_bits = r.bytes(nb)?;
             let mut bits = vec_reserve(raw_bits.len())?;
             bits.extend_from_slice(raw_bits);
-            let nc = r.budget_records(budget, BinaryLimitKind::Vertices, 2)?;
-            if nc != expected {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            let mut m = vec_reserve(nc)?;
-            for _ in 0..nc {
-                m.push(r.u16()?);
-            }
-            let mats = m.iter().any(|&x| x != 0).then_some(m);
-            let mut grid = VoxelGrid3d::try_new(d, size.abs(), bits, mats)?;
+            let mats = if has_materials {
+                let nc = r.budget_records(budget, BinaryLimitKind::Vertices, 2)?;
+                if nc != expected {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                let mut m = vec_reserve(nc)?;
+                for _ in 0..nc {
+                    m.push(r.u16()?);
+                }
+                m.iter().any(|&x| x != 0).then_some(m)
+            } else {
+                None
+            };
+            let halo = if has_halo {
+                let mut face_lens = [0usize; 6];
+                let mut total_halo_bytes = 0usize;
+                for (f, slot) in face_lens.iter_mut().enumerate() {
+                    let len = VoxelBoundaryHalo3d::face_byte_len(d, f as u8)
+                        .ok_or(PhysicsError::CapacityExceeded)?;
+                    *slot = len;
+                    total_halo_bytes = total_halo_bytes
+                        .checked_add(len)
+                        .ok_or(PhysicsError::CapacityExceeded)?;
+                }
+                let mut edge_lens = [0usize; 12];
+                if has_halo_edges {
+                    for (e, slot) in edge_lens.iter_mut().enumerate() {
+                        let len = VoxelBoundaryHalo3d::edge_byte_len(d, e as u8)
+                            .ok_or(PhysicsError::CapacityExceeded)?;
+                        *slot = len;
+                        total_halo_bytes = total_halo_bytes
+                            .checked_add(len)
+                            .ok_or(PhysicsError::CapacityExceeded)?;
+                    }
+                }
+                budget.charge(BinaryLimitKind::Vertices, total_halo_bytes)?;
+                if total_halo_bytes > r.remaining() {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                let mut faces: [Vec<u8>; 6] = ::core::array::from_fn(|_| Vec::new());
+                for (f, &len) in face_lens.iter().enumerate() {
+                    let raw = r.bytes(len)?;
+                    let mut buf = vec_reserve(len)?;
+                    buf.extend_from_slice(raw);
+                    faces[f] = buf;
+                }
+                if has_halo_edges {
+                    let mut edges: [Vec<u8>; 12] = ::core::array::from_fn(|_| Vec::new());
+                    for (e, &len) in edge_lens.iter().enumerate() {
+                        let raw = r.bytes(len)?;
+                        let mut buf = vec_reserve(len)?;
+                        buf.extend_from_slice(raw);
+                        edges[e] = buf;
+                    }
+                    Some(VoxelBoundaryHalo3d::try_from_faces_and_edges(
+                        d, faces, edges,
+                    )?)
+                } else {
+                    Some(VoxelBoundaryHalo3d::try_from_faces(d, faces)?)
+                }
+            } else {
+                None
+            };
+            let mut grid =
+                VoxelGrid3d::try_new_with_boundary_halo(d, size.abs(), bits, mats, halo)?;
             if size != size.abs() {
                 grid = grid.scaled(Vec3::new(size.x.signum(), size.y.signum(), size.z.signum()))?;
             }

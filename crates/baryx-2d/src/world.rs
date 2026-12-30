@@ -177,6 +177,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     moves: Vec<BodyMoveRecord2d<Pos::Transform>>,
     move_errors: Vec<[DVec2; 2]>,
     empty_roots: Box<reconcile::EmptyRoots<Pos>>,
+    reconcile_checkpoint: Option<Box<rollback::CoreCheckpoint2d<Pos>>>,
     custom: custom::Custom2d,
     friction_combiner: Option<MaterialCombiner2d>,
     restitution_combiner: Option<MaterialCombiner2d>,
@@ -400,6 +401,7 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
             moves: self.moves.clone(),
             move_errors: self.move_errors.clone(),
             empty_roots: self.empty_roots.clone(),
+            reconcile_checkpoint: None,
             custom: {
                 let mut copy = self.custom.clone();
                 copy.adopt_handles();
@@ -517,6 +519,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             gravity,
             config,
             empty_roots: Box::default(),
+            reconcile_checkpoint: None,
             slot_pool: Default::default(),
             user_pool: Default::default(),
             body_slots: PagedCowVec::new(),

@@ -56,6 +56,7 @@ impl Chunks {
             self.entries
                 .iter()
                 .enumerate()
+                .filter(|(_, c)| c.blas.tree.leaf_count() > 0)
                 .map(|(i, c)| Bvh4Leaf3d {
                     bounds: c.blas.world_bounds_f32(),
                     leaf_id: i as u32,

@@ -67,6 +67,11 @@ pub fn prepare_static_chunk_voxels(
     prepare(Shape3d::Voxels(grid.into()), origin)
 }
 fn prepare(shape: Shape3d, origin: DVec3) -> Res<Arc<StaticChunkBlob3d>> {
+    if shape.is_empty() {
+        finite(origin.is_finite())?;
+        let blas = StaticChunkBvh4_3d::prepare(origin, Vec::new());
+        return Ok(Arc::new(StaticChunkBlob3d { blas, shape }));
+    }
     let bounds = shape.compute_aabb(Transform3::default());
     let area = Aabb3::from_f64_offset(bounds, origin);
     finite(origin.is_finite() && area.min.is_finite() && area.max.is_finite())?;
@@ -267,7 +272,9 @@ impl<P: WorldPos3> World3dCore<P> {
             leaves: alloc::vec![(0, shape)],
             stream: Some((key, rev, blob.clone())),
         });
-        self.broad.chunk_dirty_bounds.push(bounds);
+        if bounds.intersects(bounds) {
+            self.broad.chunk_dirty_bounds.push(bounds);
+        }
         self.dirty = true;
         Ok(())
     }
@@ -462,8 +469,14 @@ impl Operation {
         if let Some(blob) = &mut self.blob {
             let blas = &mut Arc::make_mut(blob).blas;
             blas.origin = P::from_dvec3(host::subtract(blas.origin, delta)).to_dvec3();
-            let bounds = blas.world_bounds_f32();
-            finite(blas.origin.is_finite() && bounds.min.is_finite() && bounds.max.is_finite())?;
+            if blas.tree.leaf_count() > 0 {
+                let bounds = blas.world_bounds_f32();
+                finite(
+                    blas.origin.is_finite() && bounds.min.is_finite() && bounds.max.is_finite(),
+                )?;
+            } else {
+                finite(blas.origin.is_finite())?;
+            }
         }
         Ok(())
     }

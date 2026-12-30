@@ -276,10 +276,22 @@ fn chunks<P: WorldPos3>(s: &State<P>) -> Res {
                 && slot.shape_count as usize == c.leaves.len()
                 && c.blas.origin == s.sim(slot).position.to_dvec3(),
         )?;
+        let empty_stream = c
+            .stream
+            .as_ref()
+            .is_some_and(|(_, _, blob)| blob.binary_parts().1.is_empty());
         check(
-            c.blas.tree.leaves().len() == c.leaves.len()
+            ((empty_stream && c.blas.tree.leaves().is_empty() && c.leaves.len() == 1)
+                || (!empty_stream
+                    && !c.blas.tree.leaves().is_empty()
+                    && c.blas.tree.leaves().len() == c.leaves.len()))
                 && c.leaves.windows(2).all(|x| x[0].0 < x[1].0),
         )?;
+        if empty_stream {
+            let id = c.leaves[0].1;
+            let sh = s.shape(id)?;
+            check(sh.owner == c.body && sh.data().shape.is_empty())?;
+        }
         let mut seen = BTreeSet::new();
         for leaf in c.blas.tree.leaves() {
             let i = c

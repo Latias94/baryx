@@ -605,6 +605,23 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
             )
         };
         if authoritative_sleeping == Some(true) {
+            if chassis_policy.on_exceed_threshold
+                == baryx_3d::OverThresholdAction::RejectWithoutMutation
+            {
+                let d = pose.p.to_dvec3() - old.p.to_dvec3();
+                let angle = if q == old.q {
+                    0.0
+                } else {
+                    let r = old.q.inv_mul(q);
+                    2.0 * baryx_3d::foundation::math::atan2(
+                        Vec3::new(r.x, r.y, r.z).length(),
+                        abs_f32(r.w),
+                    )
+                };
+                if !chassis_policy.allows_soft(d.length_squared(), angle) {
+                    return Ok(ReconcileOutcome::ExceededThreshold);
+                }
+            }
             // Update both chassis and vehicle wheel frame before `set_body_sleeping(true)` so
             // `VehicleConstraint::prevents_sleep()` observes the authoritative wheel speeds, and
             // roll back both atomically if sleep is still prevented (e.g. spinning wheels).

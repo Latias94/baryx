@@ -1274,7 +1274,10 @@ fn cumulative_budget_blocks_shape_geometry_amplification() {
         );
     }
 
-    // 4. 6 distinct small VoxelGrids (each 2x2x2 -> 8 cells -> 48 verts cumulative).
+    // 4. 6 distinct small VoxelGrids:
+    //    - without materials: each charges only its 1-byte occupancy bitset (6 total).
+    //    - with materials: each charges 1-byte occupancy + 8 cell material entries (54 total).
+    //    - with a 6-face halo (no materials): each charges 1-byte occupancy + 6 face bytes (14 for 2).
     {
         let mut w = World3d::new();
         let host = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
@@ -1290,7 +1293,7 @@ fn cumulative_budget_blocks_shape_geometry_amplification() {
         w.encode_binary_state(&mut bytes).unwrap();
 
         let exact = BinaryLimits {
-            max_vertices: 48,
+            max_vertices: 6,
             ..BinaryLimits::default()
         };
         World3d::new()
@@ -1300,14 +1303,101 @@ fn cumulative_budget_blocks_shape_geometry_amplification() {
             World3d::new().decode_binary_state_with_limits(
                 &bytes,
                 BinaryLimits {
-                    max_vertices: 47,
+                    max_vertices: 5,
                     ..exact
                 }
             ),
             Err(PhysicsError::BinaryLimitExceeded {
                 kind: BinaryLimitKind::Vertices,
-                limit: 47,
-                requested: 48,
+                limit: 5,
+                requested: 6,
+            })
+        );
+
+        let mut w_mats = World3d::new();
+        let host_m = w_mats
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        for i in 0..6 {
+            let vg = Arc::new(
+                VoxelGrid3d::try_new(
+                    [2, 2, 2],
+                    Vec3::splat(1.0),
+                    vec![1u8 << (i % 7)],
+                    Some(vec![1; 8]),
+                )
+                .unwrap(),
+            );
+            w_mats
+                .attach_shape(host_m, ShapeDesc3d::new(Shape3d::Voxels(vg)))
+                .unwrap();
+        }
+        let mut mat_bytes = Vec::new();
+        w_mats.encode_binary_state(&mut mat_bytes).unwrap();
+        let exact_mats = BinaryLimits {
+            max_vertices: 54,
+            ..BinaryLimits::default()
+        };
+        World3d::new()
+            .decode_binary_state_with_limits(&mat_bytes, exact_mats)
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &mat_bytes,
+                BinaryLimits {
+                    max_vertices: 53,
+                    ..exact_mats
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Vertices,
+                limit: 53,
+                requested: 54,
+            })
+        );
+
+        let mut w_halo = World3d::new();
+        let host_h = w_halo
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        for i in 0..2 {
+            let mut halo = VoxelBoundaryHalo3d::try_empty([2, 2, 2]).unwrap();
+            halo.set_face_solid(1, 0, 0, true).unwrap();
+            let vg = Arc::new(
+                VoxelGrid3d::try_new_with_boundary_halo(
+                    [2, 2, 2],
+                    Vec3::splat(1.0),
+                    vec![1u8 << i],
+                    None,
+                    Some(halo),
+                )
+                .unwrap(),
+            );
+            w_halo
+                .attach_shape(host_h, ShapeDesc3d::new(Shape3d::Voxels(vg)))
+                .unwrap();
+        }
+        let mut halo_bytes = Vec::new();
+        w_halo.encode_binary_state(&mut halo_bytes).unwrap();
+        let exact_halo = BinaryLimits {
+            max_vertices: 14,
+            ..BinaryLimits::default()
+        };
+        World3d::new()
+            .decode_binary_state_with_limits(&halo_bytes, exact_halo)
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &halo_bytes,
+                BinaryLimits {
+                    max_vertices: 13,
+                    ..exact_halo
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Vertices,
+                limit: 13,
+                requested: 14,
             })
         );
     }

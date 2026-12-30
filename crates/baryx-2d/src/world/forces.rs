@@ -44,6 +44,14 @@ pub struct ExplosionScratch2d<P = Vec2> {
     samples: Vec<ExplosionDamageSample2d<P>>,
     collect_damage: bool,
 }
+
+/// Double-precision world positions for [`ExplosionDamageSample2d`].
+#[cfg(feature = "f64-world")]
+pub type ExplosionDamageSample2dF64 = ExplosionDamageSample2d<DVec2>;
+
+/// Double-precision world positions for [`ExplosionScratch2d`].
+#[cfg(feature = "f64-world")]
+pub type ExplosionScratch2dF64 = ExplosionScratch2d<DVec2>;
 impl<P> ExplosionScratch2d<P> {
     /// Ensure room for the indicated numbers of candidate shapes and bodies.
     pub fn reserve(&mut self, shapes: usize, bodies: usize) -> Result<(), PhysicsError> {

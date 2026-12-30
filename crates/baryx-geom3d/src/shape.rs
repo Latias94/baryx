@@ -361,10 +361,15 @@ impl Shape3d {
             _ => self,
         }
     }
-    /// Whether this shape is an [`EmptyShape3d`] placeholder (generates no contacts or query hits).
+    /// Whether this shape currently has no colliding surface (either an [`EmptyShape3d`]
+    /// placeholder or a [`VoxelGrid3d`](crate::VoxelGrid3d) with zero exposed faces).
     #[inline]
     pub fn is_empty(&self) -> bool {
-        matches!(self.baked(), Self::Empty(_))
+        match self.baked() {
+            Self::Empty(_) => true,
+            Self::Voxels(v) => !v.has_exposed_surface(),
+            _ => false,
+        }
     }
     /// World-space bounds after applying the instance transform.
     pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {

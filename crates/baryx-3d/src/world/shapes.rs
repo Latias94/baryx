@@ -581,6 +581,10 @@ impl<P: WorldPos3> World3dCore<P> {
     /// in place (copy-on-write for rollback snapshots), refits affected BVH4 blocks, refreshes
     /// broadphase proxies, and wakes sleeping dynamic bodies overlapping each modified cluster.
     ///
+    /// Mining the final solid cell legally transitions the shape to an empty surface
+    /// (`local_aabb() == Aabb3::EMPTY`, broadphase proxy removed) while keeping `shape_id` live
+    /// so later refills and rollback restores happen in place with zero handle churn.
+    ///
     /// # Errors
     /// - [`PhysicsError::InvalidHandle`] if `shape_id` is not a live shape handle or its owner
     ///   body is not editable.
@@ -630,6 +634,67 @@ impl<P: WorldPos3> World3dCore<P> {
             },
         )
     }
+
+    /// Atomically modifies voxel occupancy and replaces the read-only 1-cell
+    /// [`VoxelBoundaryHalo3d`] on a [`VoxelGrid3d`] (or `Scaled(VoxelGrid3d)`) in place,
+    /// copy-on-write for rollback snapshots.
+    pub fn modify_voxel_cells_with_halo(
+        &mut self,
+        shape_id: ShapeId,
+        edits: &[([u32; 3], bool)],
+        halo: Option<VoxelBoundaryHalo3d>,
+    ) -> Res {
+        let sh = self.s.shape(shape_id)?;
+        let owner = sh.owner;
+        let slot = self.s.editable(owner)?;
+        let sim = *self.s.sim(slot);
+        let filter = sh.data().filter;
+        let local_tf = sh.data().local_transform;
+        let vg = match &sh.data().shape {
+            Shape3d::Voxels(vg) => vg,
+            Shape3d::Scaled(sc) => match sc.shape() {
+                Shape3d::Voxels(vg) => vg,
+                _ => return Err(PhysicsError::InvalidParameter),
+            },
+            _ => return Err(PhysicsError::InvalidParameter),
+        };
+        let Some((dirty_regions, new_local_bounds)) =
+            vg.preflight_modify_cells_with_halo(edits, halo.as_ref())?
+        else {
+            return Ok(());
+        };
+        self.commit_terrain_hot_update(
+            shape_id,
+            owner,
+            slot,
+            sim,
+            filter,
+            local_tf,
+            &dirty_regions,
+            new_local_bounds,
+            |desc| match &mut desc.shape {
+                Shape3d::Voxels(vg_arc) => {
+                    Arc::make_mut(vg_arc).try_modify_cells_with_halo(edits, halo)?;
+                    Ok(())
+                }
+                Shape3d::Scaled(sc_arc) => {
+                    Arc::make_mut(sc_arc).try_modify_voxel_cells_with_halo(edits, halo)?;
+                    Ok(())
+                }
+                _ => Err(PhysicsError::InvalidParameter),
+            },
+        )
+    }
+
+    /// Replaces the read-only 1-cell [`VoxelBoundaryHalo3d`] on a [`VoxelGrid3d`] (or
+    /// `Scaled(VoxelGrid3d)`) in place without altering internal cell occupancy.
+    pub fn set_voxel_boundary_halo(
+        &mut self,
+        shape_id: ShapeId,
+        halo: Option<VoxelBoundaryHalo3d>,
+    ) -> Res {
+        self.modify_voxel_cells_with_halo(shape_id, &[], halo)
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_terrain_hot_update(
         &mut self,
@@ -660,15 +725,19 @@ impl<P: WorldPos3> World3dCore<P> {
             out
         };
         // Validate proposed world bounds BEFORE mutating any terrain state.
-        let proposed_rel = transform_aabb(new_local_bounds);
-        let pad_proxy = Vec3::splat(self.s.config.speculative_distance * 0.5);
-        let proposed_world = sim.position.conservative_world_aabb(Aabb3::new(
-            proposed_rel.min - pad_proxy,
-            proposed_rel.max + pad_proxy,
-        ));
-        finite(proposed_world.min.is_finite() && proposed_world.max.is_finite())?;
-        if !proposed_world.intersects(proposed_world) {
-            return Err(PhysicsError::DegenerateShape);
+        // Legal empty/halo-sealed voxel chunks report canonical Aabb3::EMPTY and remove their
+        // broadphase proxy without destroying `shape_id`.
+        if new_local_bounds.min != Aabb3::EMPTY.min || new_local_bounds.max != Aabb3::EMPTY.max {
+            let proposed_rel = transform_aabb(new_local_bounds);
+            let pad_proxy = Vec3::splat(self.s.config.speculative_distance * 0.5);
+            let proposed_world = sim.position.conservative_world_aabb(Aabb3::new(
+                proposed_rel.min - pad_proxy,
+                proposed_rel.max + pad_proxy,
+            ));
+            finite(proposed_world.min.is_finite() && proposed_world.max.is_finite())?;
+            if !proposed_world.intersects(proposed_world) {
+                return Err(PhysicsError::DegenerateShape);
+            }
         }
 
         self.broad.wakes.clear();
