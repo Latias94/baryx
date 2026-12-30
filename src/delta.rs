@@ -541,54 +541,26 @@ mod engine {
     #[cfg(feature = "2d")]
     mod two {
         use super::*;
-        use baryx_2d::{
-            BodyMoveRecord2d, CoreCheckpoint2d, Rot2, Transform2, Vec2, World2dCore, WorldPos2,
-        };
         #[cfg(feature = "f64-world")]
-        use baryx_2d::{DVec2, WorldTransform2F64};
+        use baryx_2d::DVec2;
+        use baryx_2d::{CoreCheckpoint2d, Rot2, Vec2, World2dCore, WorldPos2};
         vector_velocity!(Vec2, x, y);
-
-        pub trait DeltaPosition: WorldPos2 {
-            fn moves(world: &World2dCore<Self>) -> &[BodyMoveRecord2d<Self::Transform>];
-            fn pose(position: Self, rotation: Rot2) -> Self::Transform;
-            fn resolve(delta: DeltaPosition2d, base: Self, bits: u8) -> Res<Self>;
-        }
-
-        impl DeltaPosition for Vec2 {
-            fn moves(world: &World2dCore<Self>) -> &[BodyMoveRecord2d<Self::Transform>] {
-                world.moved_bodies()
-            }
-            fn pose(position: Self, rotation: Rot2) -> Self::Transform {
-                Transform2 {
-                    p: position,
-                    q: rotation,
-                }
-            }
-            fn resolve(delta: DeltaPosition2d, base: Self, bits: u8) -> Res<Self> {
-                delta.resolve_vec2(base, bits)
-            }
-        }
-
-        #[cfg(feature = "f64-world")]
-        impl DeltaPosition for DVec2 {
-            fn moves(world: &World2dCore<Self>) -> &[BodyMoveRecord2d<Self::Transform>] {
-                world.moved_bodies()
-            }
-            fn pose(position: Self, rotation: Rot2) -> Self::Transform {
-                WorldTransform2F64 {
-                    p: position,
-                    q: rotation,
-                }
-            }
-            fn resolve(delta: DeltaPosition2d, base: Self, bits: u8) -> Res<Self> {
-                delta.resolve_dvec2(base, bits)
-            }
-        }
 
         #[derive(Clone, Copy, Debug)]
         pub struct Two<P>(PhantomData<P>);
 
-        impl<P: DeltaPosition> Two<P> {
+        impl<P: WorldPos2> Two<P> {
+            fn resolve(delta: DeltaPosition2d, base: P, bits: u8) -> Res<P> {
+                if P::IS_F64 {
+                    Ok(P::from_dvec2(delta.resolve_dvec2(base.to_dvec2(), bits)?))
+                } else {
+                    Ok(P::from_dvec2(
+                        delta
+                            .resolve_vec2(base.sub_to_f32(P::default()), bits)?
+                            .into(),
+                    ))
+                }
+            }
             fn pack(rotation: Rot2, _: QuatPrecision) -> Res<u16> {
                 Ok(pack_rot2_u16(rotation))
             }
@@ -603,18 +575,18 @@ mod engine {
             ) -> Res {
                 let (position, rotation) = P::pose_parts(pose);
                 let position = match body.position {
-                    Some(delta) => P::resolve(delta, position, bits)?,
+                    Some(delta) => Self::resolve(delta, position, bits)?,
                     None => position,
                 };
                 world.sync_body_transform(
                     body.body_id,
-                    <P as DeltaPosition>::pose(position, body.rotation.unwrap_or(rotation)),
+                    P::pose_from_parts(position, body.rotation.unwrap_or(rotation)),
                     body.flags.teleported,
                 )
             }
         }
 
-        impl<P: DeltaPosition<Transform: Default>> DeltaWorld for Two<P> {
+        impl<P: WorldPos2> DeltaWorld for Two<P> {
             type World = World2dCore<P>;
             type Checkpoint = CoreCheckpoint2d<P>;
             type Pos = P;
@@ -633,7 +605,7 @@ mod engine {
                 DeltaPosition2d,
                 encode_delta_2d_into,
                 decode_delta_2d_into,
-                P::moves,
+                World2dCore::moved_bodies,
                 went_to_sleep,
                 body_transform
             );
@@ -646,7 +618,7 @@ mod engine {
             }
             fn quantize_pos(pos: P, bits: u8) -> Res<P> {
                 let delta = DeltaPosition2d::absolute_dvec2(pos.to_dvec2(), bits)?;
-                P::resolve(delta, P::default(), bits)
+                Self::resolve(delta, P::default(), bits)
             }
             fn position(base: Option<P>, pos: P, bits: u8) -> Res<(P, Option<DeltaPosition2d>)> {
                 let delta = match base {
@@ -659,69 +631,46 @@ mod engine {
                 if matches!(delta, DeltaPosition2d::Relative([0, 0])) {
                     Ok((base, None))
                 } else {
-                    Ok((P::resolve(delta, base, bits)?, Some(delta)))
+                    Ok((Self::resolve(delta, base, bits)?, Some(delta)))
                 }
             }
         }
-        fn shift_baseline<D: DeltaWorld>(
-            committed: &mut [(BodyId, Sample<D>)],
-            delta: D::Pos,
-        ) -> Res
-        where
-            D::Pos: baryx_2d::WorldPos2 + core::ops::Sub<Output = D::Pos> + core::ops::SubAssign,
-        {
-            use baryx_2d::WorldPos2;
-            if !delta.to_dvec2().is_finite()
-                || committed
-                    .iter()
-                    .any(|(_, s)| !(s.pos - delta).to_dvec2().is_finite())
-            {
-                return Err(PhysicsError::NonFinite);
-            }
-            for (_, s) in committed {
-                s.pos -= delta;
-            }
-            Ok(())
-        }
+        /// 2D encoder specialized by position precision.
+        pub type DeltaEncoder2dCore<P> = Encoder<Two<P>>;
+        /// 2D decoder specialized by position precision.
+        pub type DeltaDecoder2dCore<P> = Decoder<Two<P>>;
         /// Single-precision 2D encoder.
-        pub type DeltaEncoder2d = Encoder<Two<Vec2>>;
+        pub type DeltaEncoder2d = DeltaEncoder2dCore<Vec2>;
         /// Single-precision 2D decoder.
-        pub type DeltaDecoder2d = Decoder<Two<Vec2>>;
-        impl DeltaEncoder2d {
-            /// Creates an encoder using the default lattice.
-            pub fn new() -> Self {
-                Self::default()
-            }
-            /// Rebases the committed positions atomically after a shared origin shift.
-            pub fn shift_origin(&mut self, delta: Vec2) -> Res {
-                shift_baseline(&mut self.state.committed, delta)
-            }
-        }
-        impl DeltaDecoder2d {
-            /// Creates a strict decoder with default limits.
-            pub const fn new() -> Self {
-                Self::strict()
-            }
-        }
+        pub type DeltaDecoder2d = DeltaDecoder2dCore<Vec2>;
         /// Hybrid 2D encoder tracking authoritative world coordinates.
         #[cfg(feature = "f64-world")]
-        pub type DeltaEncoder2dF64 = Encoder<Two<DVec2>>;
+        pub type DeltaEncoder2dF64 = DeltaEncoder2dCore<DVec2>;
         /// Hybrid 2D decoder.
         #[cfg(feature = "f64-world")]
-        pub type DeltaDecoder2dF64 = Decoder<Two<DVec2>>;
-        #[cfg(feature = "f64-world")]
-        impl DeltaEncoder2dF64 {
+        pub type DeltaDecoder2dF64 = DeltaDecoder2dCore<DVec2>;
+        impl<P: WorldPos2> DeltaEncoder2dCore<P> {
             /// Creates an encoder using the default lattice.
             pub fn new() -> Self {
                 Self::default()
             }
             /// Rebases the committed positions atomically after a shared origin shift.
-            pub fn shift_origin(&mut self, delta: DVec2) -> Res {
-                shift_baseline(&mut self.state.committed, delta)
+            pub fn shift_origin(&mut self, delta: P) -> Res {
+                let committed = &mut self.state.committed;
+                if !delta.to_dvec2().is_finite()
+                    || committed
+                        .iter()
+                        .any(|(_, s)| !(s.pos - delta).to_dvec2().is_finite())
+                {
+                    return Err(PhysicsError::NonFinite);
+                }
+                for (_, s) in committed {
+                    s.pos = s.pos - delta;
+                }
+                Ok(())
             }
         }
-        #[cfg(feature = "f64-world")]
-        impl DeltaDecoder2dF64 {
+        impl<P: WorldPos2> DeltaDecoder2dCore<P> {
             /// Creates a strict decoder with default limits.
             pub const fn new() -> Self {
                 Self::strict()
@@ -729,7 +678,7 @@ mod engine {
         }
     }
     #[cfg(feature = "2d")]
-    pub use two::{DeltaDecoder2d, DeltaEncoder2d};
+    pub use two::{DeltaDecoder2d, DeltaDecoder2dCore, DeltaEncoder2d, DeltaEncoder2dCore};
     #[cfg(all(feature = "2d", feature = "f64-world"))]
     pub use two::{DeltaDecoder2dF64, DeltaEncoder2dF64};
 
@@ -870,7 +819,7 @@ mod engine {
     pub use three::{DeltaDecoder3dF64, DeltaEncoder3dF64};
 }
 #[cfg(feature = "2d")]
-pub use engine::{DeltaDecoder2d, DeltaEncoder2d};
+pub use engine::{DeltaDecoder2d, DeltaDecoder2dCore, DeltaEncoder2d, DeltaEncoder2dCore};
 #[cfg(all(feature = "2d", feature = "f64-world"))]
 pub use engine::{DeltaDecoder2dF64, DeltaEncoder2dF64};
 #[cfg(feature = "3d")]
@@ -880,3 +829,6 @@ pub use engine::{DeltaDecoder3dF64, DeltaEncoder3dF64};
 /// Both 2D precisions share the same lattice representation.
 #[cfg(all(feature = "2d", feature = "f64-world"))]
 pub type DeltaFrame2dF64 = DeltaFrame2d;
+/// Both 3D precisions share the same lattice representation.
+#[cfg(all(feature = "3d", feature = "f64-world"))]
+pub type DeltaFrame3dF64 = DeltaFrame3d;

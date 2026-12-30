@@ -16,7 +16,7 @@ pub struct CharacterMotionInput3d {
     /// Displacement in meters and incremental local rotation.
     pub root_delta: Transform3,
     /// Optional foot-preserving shape change before movement.
-    pub stance: Option<CharacterShapeId>,
+    pub target_shape: Option<CharacterShapeId>,
     /// Application tags passed through to the result.
     pub flags: u32,
 }
@@ -28,6 +28,8 @@ pub struct CharacterMotionResult3d {
     pub applied_delta: Transform3,
     /// Unconsumed translation and rotation relative to the applied orientation.
     pub residual_delta: Transform3,
+    /// Whether the requested profile was installed.
+    pub shape_switched: bool,
     /// Material of the resulting support, or zero.
     pub ground_material: u32,
     /// Caller tags from the input.
@@ -59,13 +61,15 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         self.validate_proxy(query)?;
         validate_peers_3d(peers)?;
         let mut initial = self.state;
-        if let Some(id) = input.stance.filter(|id| *id != initial.profile) {
+        if let Some(id) = input.target_shape.filter(|id| *id != initial.profile) {
             let depth = self.static_cfg.tolerance;
             initial = self
                 .current_motion(query, peers)?
                 .stage_shape(id, depth, Some(dt), listener)?
                 .unwrap_or(initial);
         }
+        let shape_switched = initial.profile != self.state.profile;
+        let proxy = self.prepare_proxy_sync(query, initial.profile)?;
         let q = self.rotation;
         let mut applied = Transform3::IDENTITY;
         if delta != Quat::IDENTITY {
@@ -99,13 +103,14 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             q: validate_rotation(applied.q.inv_mul(delta))?,
         };
         finite(applied.p.is_finite() && residual.p.is_finite())?;
-        self.commit_motion(solved, query, commands)?;
+        self.commit_motion(solved, query, proxy, commands);
         if self.state.crushed {
             listener.on_crushed();
         }
         Ok(CharacterMotionResult3d {
             applied_delta: applied,
             residual_delta: residual,
+            shape_switched,
             ground_material: self.ground_material(),
             flags: input.flags,
         })

@@ -5,7 +5,6 @@ mod geometry;
 mod actions;
 mod controller;
 mod peer_batch;
-mod precision;
 mod root_motion;
 mod scene;
 mod update;
@@ -13,7 +12,7 @@ pub use root_motion::{CharacterMotionInput2d, CharacterMotionResult2d};
 
 pub use peer_batch::{CharacterPairImpulse2d, CharacterPeerBatch2d, CharacterPushPeer2d};
 #[cfg(feature = "f64-world")]
-pub use peer_batch::{CharacterPeerBatch2dF64, CharacterPushPeer2dF64};
+pub use peer_batch::{CharacterPairImpulse2dF64, CharacterPeerBatch2dF64, CharacterPushPeer2dF64};
 
 pub use self::controller::{CharacterSnapshot2d, CharacterVirtual2d};
 #[cfg(feature = "f64-world")]
@@ -23,7 +22,7 @@ use self::geometry::rotation_valid;
 use crate::state::*;
 use alloc::vec::Vec;
 use baryx_2d::{
-    BackFaceMode2d, OneWaySurface2d, QueryFilter2d,
+    BackFaceMode2d, OneWaySurface2d, QueryFilter2d, WorldPos2,
     geom::{Capsule2d, Shape2d},
 };
 #[cfg(feature = "f64-world")]
@@ -59,7 +58,7 @@ pub type SwimmingState2d = SwimmingState<Vec2>;
 /// Supply a slice sorted strictly ascending by `id` to [`CharacterVirtual2d::extended_update_with`]
 /// or [`CharacterVirtual2d::update_with`]. Peers whose `id` matches `self.peer_id()` are skipped.
 #[derive(Clone, Copy, Debug)]
-pub struct CharacterPeer2d<'a, P = Vec2> {
+pub struct CharacterPeer2d<'a, P: WorldPos2 = Vec2> {
     /// Stable unique peer identifier for deterministic tie-breaking and self-exclusion.
     pub id: u64,
     /// Active solid convex shape of the peer character.

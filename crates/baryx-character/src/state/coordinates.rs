@@ -68,7 +68,6 @@ impl Read<'_> {
         Ok(value)
     }
 
-    #[cfg(any(feature = "3d", feature = "f64-world"))]
     fn coordinate(&mut self, wide: bool) -> Result<f64> {
         let value = f64::from_bits(self.wide()?);
         finite(value.is_finite())?;
@@ -77,7 +76,6 @@ impl Read<'_> {
     }
 }
 
-#[cfg(any(feature = "3d", feature = "f64-world"))]
 fn canonical_coordinate(value: f64, wide: bool) -> f64 {
     if !wide {
         f64::from(flush_subnormal_f32(value as f32))
@@ -272,61 +270,52 @@ pub(crate) trait Position<V: Vector>: Copy + Default {
 }
 
 #[cfg(feature = "2d")]
-impl Position<baryx_foundation::math::Vec2> for baryx_foundation::math::Vec2 {
-    fn shifted(self, delta: Self) -> Self {
-        (self + delta).clean()
+impl<P: baryx_2d::WorldPos2> Position<baryx_2d::Vec2> for P {
+    fn shifted(self, delta: baryx_2d::Vec2) -> Self {
+        let p = self.add_f32(delta);
+        if P::IS_F64 {
+            p
+        } else {
+            P::from_dvec2(p.sub_to_f32(P::default()).flush_subnormal().into())
+        }
     }
-    fn difference(self, origin: Self) -> Self {
-        self - origin
-    }
-    fn distance_squared(self, origin: Self) -> f64 {
-        let x = f64::from(self.x) - f64::from(origin.x);
-        let y = f64::from(self.y) - f64::from(origin.y);
-        x * x + y * y
-    }
-    fn finite(self) -> bool {
-        self.is_finite()
-    }
-    fn write(self, out: &mut impl Write) {
-        Vector::write(self, out);
-    }
-    fn read(input: &mut Read<'_>) -> Result<Self> {
-        Vector::read(input)
-    }
-    fn total_cmp_coords(self, other: Self) -> CmpOrdering {
-        Vector::total_cmp_coords(self, other)
-    }
-}
-
-#[cfg(all(feature = "2d", feature = "f64-world"))]
-impl Position<baryx_foundation::math::Vec2> for baryx_foundation::math::DVec2 {
-    fn shifted(self, delta: baryx_foundation::math::Vec2) -> Self {
-        self.offset(delta)
-    }
-    fn difference(self, origin: Self) -> baryx_foundation::math::Vec2 {
+    fn difference(self, origin: Self) -> baryx_2d::Vec2 {
         self.sub_to_f32(origin)
     }
     fn distance_squared(self, origin: Self) -> f64 {
-        let d = self - origin;
+        let d = self.to_dvec2() - origin.to_dvec2();
         d.x * d.x + d.y * d.y
     }
     fn finite(self) -> bool {
-        self.is_finite()
+        self.to_dvec2().is_finite()
     }
     fn write(self, out: &mut impl Write) {
-        for value in [self.x, self.y] {
-            out.wide(canonical_coordinate(value, true).to_bits());
+        let p = self.to_dvec2();
+        for value in [p.x, p.y] {
+            if P::IS_F64 {
+                out.wide(canonical_coordinate(value, true).to_bits());
+            } else {
+                out.float(value as f32);
+            }
         }
     }
     fn read(input: &mut Read<'_>) -> Result<Self> {
-        let point = Self::new(input.coordinate(true)?, input.coordinate(true)?);
-        finite(point.is_finite())?;
-        Ok(point)
+        let mut component = || {
+            if P::IS_F64 {
+                input.coordinate(true)
+            } else {
+                input.float().map(f64::from)
+            }
+        };
+        Ok(P::from_dvec2(baryx_2d::DVec2::new(
+            component()?,
+            component()?,
+        )))
     }
     fn total_cmp_coords(self, other: Self) -> CmpOrdering {
-        self.x
-            .total_cmp(&other.x)
-            .then_with(|| self.y.total_cmp(&other.y))
+        let a = self.to_dvec2();
+        let b = other.to_dvec2();
+        a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
     }
 }
 

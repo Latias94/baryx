@@ -34,28 +34,39 @@ impl baryx_2d::DebugDraw2d for LiveInspectorFrame {
 impl LiveInspectorFrame {
     /// Append 2D debug lines in the same camera-relative XY plane as frame capture.
     #[cfg(feature = "2d")]
-    pub fn push_debug_draw_2d<'a>(
+    pub fn push_debug_draw_2d<P: baryx_2d::WorldPos2>(
         &mut self,
-        world: impl Into<LiveInspectorWorld2d<'a>>,
+        world: &baryx_2d::World2dCore<P>,
         origin: DVec2,
         flags: baryx_2d::DebugDrawFlags,
     ) -> Result<(), PhysicsError> {
         if !origin.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        match world.into() {
-            LiveInspectorWorld2d::Single(world) => {
-                let origin = origin.sub_to_f32(DVec2::ZERO);
-                if !origin.is_finite() {
-                    return Err(PhysicsError::NonFinite);
-                }
-                world.debug_draw_relative_to(origin, flags, self);
-            }
-            #[cfg(feature = "f64-world")]
-            LiveInspectorWorld2d::Hybrid(world) => {
-                world.debug_draw_relative_to(origin, flags, self)
-            }
+        let origin = P::from_dvec2(origin);
+        if !origin.to_dvec2().is_finite() {
+            return Err(PhysicsError::NonFinite);
         }
+        world.debug_draw_relative_to(origin, flags, self);
+        Ok(())
+    }
+
+    /// Append 3D debug lines relative to the same camera origin as frame capture.
+    #[cfg(feature = "3d")]
+    pub fn push_debug_draw_3d<P: baryx_3d::WorldPos3>(
+        &mut self,
+        world: &baryx_3d::World3dCore<P>,
+        origin: baryx_foundation::math::DVec3,
+        flags: baryx_3d::DebugDrawFlags,
+    ) -> Result<(), PhysicsError> {
+        if !origin.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let origin = P::from_dvec3(origin);
+        if !origin.to_dvec3().is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        world.debug_draw_relative_to(origin, flags, self);
         Ok(())
     }
 
@@ -94,44 +105,9 @@ pub struct LiveInspectorScratch2d {
     bounds: Vec<Option<baryx_foundation::math::Aabb2>>,
 }
 
-/// Source of authoritative world coordinates for shared 2D capture.
-///
-/// Downstream matches must include a fallback arm even with only the single
-/// precision feature enabled. This keeps them valid if another dependency
-/// later enables hybrid worlds.
-///
-/// ```compile_fail,E0004
-/// use baryx::live_inspector::LiveInspectorWorld2d;
-/// fn check(source: LiveInspectorWorld2d<'_>) {
-///     match source {
-///         LiveInspectorWorld2d::Single(_) => (),
-///         #[cfg(feature = "f64-world")]
-///         LiveInspectorWorld2d::Hybrid(_) => (),
-///     }
-/// }
-/// ```
-#[cfg(feature = "2d")]
-#[derive(Clone, Copy)]
-#[non_exhaustive]
-pub enum LiveInspectorWorld2d<'a> {
-    /// Single-precision source.
-    Single(&'a baryx_2d::World2d),
-    #[cfg(feature = "f64-world")]
-    /// Hybrid double-precision source.
-    Hybrid(&'a baryx_2d::World2dF64),
-}
-#[cfg(feature = "2d")]
-impl<'a> From<&'a baryx_2d::World2d> for LiveInspectorWorld2d<'a> {
-    fn from(w: &'a baryx_2d::World2d) -> Self {
-        Self::Single(w)
-    }
-}
-#[cfg(all(feature = "2d", feature = "f64-world"))]
-impl<'a> From<&'a baryx_2d::World2dF64> for LiveInspectorWorld2d<'a> {
-    fn from(w: &'a baryx_2d::World2dF64) -> Self {
-        Self::Hybrid(w)
-    }
-}
+/// Reusable 3D capture buffers.
+#[cfg(feature = "3d")]
+pub type LiveInspectorScratch3d = LiveInspectorScratch;
 
 /// Capture a single-precision 2D world at the zero origin.
 #[cfg(feature = "2d")]
@@ -140,13 +116,13 @@ pub fn capture_live_frame_2d(
     label: &str,
     fixed_dt: f32,
 ) -> Result<LiveInspectorFrame, PhysicsError> {
-    try_capture_live_frame_2d_relative(world, DVec2::ZERO, label, fixed_dt)
+    capture_live_frame_2d_relative(world, DVec2::ZERO, label, fixed_dt)
 }
 
 /// Project a 2D world about a finite camera origin before narrowing to f32.
 #[cfg(feature = "2d")]
-pub fn try_capture_live_frame_2d_relative<'a>(
-    world: impl Into<LiveInspectorWorld2d<'a>>,
+pub fn capture_live_frame_2d_relative<P: baryx_2d::WorldPos2>(
+    world: &baryx_2d::World2dCore<P>,
     origin: DVec2,
     label: &str,
     fixed_dt: f32,
@@ -171,14 +147,14 @@ pub fn capture_live_frame_2d_f64(
     label: &str,
     fixed_dt: f32,
 ) -> Result<LiveInspectorFrame, PhysicsError> {
-    try_capture_live_frame_2d_relative(world, origin, label, fixed_dt)
+    capture_live_frame_2d_relative(world, origin, label, fixed_dt)
 }
 
 /// Refill a 2D frame, reusing all capacities. Validation and digest errors
 /// leave the previous frame intact. Accepts references to either 2D world.
 #[cfg(feature = "2d")]
-pub fn capture_live_frame_2d_into<'a>(
-    world: impl Into<LiveInspectorWorld2d<'a>>,
+pub fn capture_live_frame_2d_into<P: baryx_2d::WorldPos2>(
+    world: &baryx_2d::World2dCore<P>,
     origin: DVec2,
     label: &str,
     fixed_dt: f32,
@@ -189,31 +165,11 @@ pub fn capture_live_frame_2d_into<'a>(
     if !origin.is_finite() {
         return Err(PhysicsError::NonFinite);
     }
-    let source = world.into();
-    out.digest = match source {
-        LiveInspectorWorld2d::Single(w) => w.state_digest(ExactInternal)?,
-        #[cfg(feature = "f64-world")]
-        LiveInspectorWorld2d::Hybrid(w) => w.state_digest(ExactInternal)?,
-    };
-    fill_2d(source, origin, label, fixed_dt, scratch, out);
+    out.digest = world.state_digest(ExactInternal)?;
+    fill_world_2d(world, origin, label, fixed_dt, scratch, out);
     Ok(())
 }
 
-#[cfg(feature = "2d")]
-fn fill_2d(
-    source: LiveInspectorWorld2d<'_>,
-    origin: DVec2,
-    label: &str,
-    fixed_dt: f32,
-    scratch: &mut LiveInspectorScratch2d,
-    out: &mut LiveInspectorFrame,
-) {
-    match source {
-        LiveInspectorWorld2d::Single(w) => fill_world_2d(w, origin, label, fixed_dt, scratch, out),
-        #[cfg(feature = "f64-world")]
-        LiveInspectorWorld2d::Hybrid(w) => fill_world_2d(w, origin, label, fixed_dt, scratch, out),
-    }
-}
 #[cfg(feature = "2d")]
 fn fill_world_2d<P: baryx_2d::WorldPos2>(
     world: &baryx_2d::World2dCore<P>,
@@ -680,19 +636,15 @@ mod tests {
         let mut shape = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap()));
         shape.local_transform.p = Vec2::X * 0.5;
         world.attach_shape(body, shape).unwrap();
-        let frame = try_capture_live_frame_2d_relative(
-            &world,
-            DVec2::new(1.0e8 + 0.25, 2.),
-            "relative",
-            0.01,
-        )
-        .unwrap();
+        let frame =
+            capture_live_frame_2d_relative(&world, DVec2::new(1.0e8 + 0.25, 2.), "relative", 0.01)
+                .unwrap();
         assert_eq!(frame.bodies[0].pos, [-0.25, 2., 0.]);
         assert_eq!(frame.bodies[0].local_center, [0.5, 0., 0.]);
         assert_eq!(frame.bodies[0].center(), [0.25, 2., 0.]);
         assert_eq!(
             capture_live_frame_2d(&world, "zero", 0.01).unwrap(),
-            try_capture_live_frame_2d_relative(&world, DVec2::ZERO, "zero", 0.01).unwrap()
+            capture_live_frame_2d_relative(&world, DVec2::ZERO, "zero", 0.01).unwrap()
         );
     }
 

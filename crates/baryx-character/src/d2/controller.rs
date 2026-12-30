@@ -7,7 +7,7 @@ use crate::{
     state::*,
 };
 use alloc::{vec, vec::Vec};
-use baryx_2d::{BackFaceMode2d, QueryFilter2d, ShapeDesc2d, geom::Shape2d};
+use baryx_2d::{BackFaceMode2d, QueryFilter2d, ShapeDesc2d, WorldPos2, geom::Shape2d};
 
 #[cfg(feature = "f64-world")]
 use baryx_foundation::math::DVec2;
@@ -55,7 +55,7 @@ pub(super) fn validate_proxy_shape(
 
 /// Query-driven character with world-precision positions and local f32 motion.
 /// Fixed ticks emit kinematic targets. Manual synchronization teleports the proxy.
-pub struct CharacterVirtual2d<P = Vec2> {
+pub struct CharacterVirtual2d<P: WorldPos2 = Vec2> {
     pub(super) static_cfg: StaticConfig,
     pub(super) filter: QueryFilter2d<'static>,
     pub(super) excluded_bodies: Vec<BodyId>,
@@ -99,13 +99,13 @@ struct CharacterSnapshotInner2d<P> {
 /// [`CharacterVirtual2d::encode_binary_state`] / [`CharacterVirtual2d::decode_binary_state`]
 /// for portable network checkpoints.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CharacterSnapshot2d<P = Vec2> {
+pub struct CharacterSnapshot2d<P: WorldPos2 = Vec2> {
     inner: Option<CharacterSnapshotInner2d<P>>,
     active_contacts: Vec<CharacterContact2d<P>>,
     passages: Vec<Surface>,
 }
 
-impl<P> Default for CharacterSnapshot2d<P> {
+impl<P: WorldPos2> Default for CharacterSnapshot2d<P> {
     fn default() -> Self {
         Self {
             inner: None,
@@ -115,7 +115,7 @@ impl<P> Default for CharacterSnapshot2d<P> {
     }
 }
 
-impl<P> CharacterSnapshot2d<P> {
+impl<P: WorldPos2> CharacterSnapshot2d<P> {
     /// Returns whether this slot currently holds a captured character snapshot.
     pub fn is_valid(&self) -> bool {
         self.inner.is_some()
@@ -133,7 +133,7 @@ impl<P> CharacterSnapshot2d<P> {
 /// Typed rollback snapshot for [`CharacterVirtual2dF64`].
 pub type CharacterSnapshot2dF64 = CharacterSnapshot2d<DVec2>;
 
-impl<P: Copy> Clone for CharacterVirtual2d<P> {
+impl<P: WorldPos2> Clone for CharacterVirtual2d<P> {
     fn clone(&self) -> Self {
         let capacity = self.surfaces.entries.len();
         let mut passages = Vec::with_capacity(capacity);
@@ -162,9 +162,7 @@ impl<P: Copy> Clone for CharacterVirtual2d<P> {
     }
 }
 
-// Position is sealed by the supported precision modes.
-#[allow(private_bounds)]
-impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtual2d<P> {
+impl<P: WorldPos2> CharacterVirtual2d<P> {
     /// Creates a controller with local Y aligned to up, or identity in top-down mode.
     pub fn new(settings: CharacterSettings2d, position: P) -> Result<Self> {
         finite(Position::finite(position))?;
@@ -427,9 +425,7 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
     }
 }
 
-impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> baryx_core::RollbackParticipant<P>
-    for CharacterVirtual2d<P>
-{
+impl<P: WorldPos2> baryx_core::RollbackParticipant<P> for CharacterVirtual2d<P> {
     rollback_payload!(P);
 }
 

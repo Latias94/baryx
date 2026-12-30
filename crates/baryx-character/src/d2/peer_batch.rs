@@ -1,17 +1,17 @@
-use super::{CharacterPeer2d, CharacterVirtual2d};
+use super::CharacterVirtual2d;
 use crate::{
     peer_sweep::{self, Body, PeerSweep},
-    state::{Result, check, finite},
+    state::{Position, Result, check, finite},
 };
 use alloc::vec::Vec;
-use baryx_2d::{PhysicsError, SimdMode, Transform2, Vec2};
+use baryx_2d::{SimdMode, Transform2, Vec2, WorldPos2};
 use baryx_foundation::fp_guard::DeterministicFpGuard;
 use baryx_geom2d::{ShapeCastHit2d, collide_shape_2d};
 
 /// One participant. Its controller must have a unique peer ID.
-pub struct CharacterPushPeer2d<'a, C = CharacterVirtual2d> {
+pub struct CharacterPushPeer2d<'a, P: WorldPos2 = Vec2> {
     /// Live controller to receive the solved relative velocity.
-    pub controller: &'a mut C,
+    pub controller: &'a mut CharacterVirtual2d<P>,
     /// Positive effective mass multiplier (normally one).
     pub resistance: f32,
     /// Preserve this peer's velocity while allowing it to push others.
@@ -20,7 +20,7 @@ pub struct CharacterPushPeer2d<'a, C = CharacterVirtual2d> {
 
 /// A push participant with a double-precision world position.
 #[cfg(feature = "f64-world")]
-pub type CharacterPushPeer2dF64<'a> = CharacterPushPeer2d<'a, super::CharacterVirtual2dF64>;
+pub type CharacterPushPeer2dF64<'a> = CharacterPushPeer2d<'a, baryx_2d::DVec2>;
 
 /// Equal and opposite impulse at the deepest witness of a canonical pair.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,7 +40,7 @@ pub struct CharacterPairImpulse2d<P = Vec2> {
 /// Reusable contact and velocity storage. Resolve before individual sliding
 /// updates, while the incoming velocities still contain the closing speed.
 #[derive(Default)]
-pub struct CharacterPeerBatch2d<P = Vec2> {
+pub struct CharacterPeerBatch2d<P: WorldPos2 = Vec2> {
     #[cfg(test)]
     narrow_pairs: usize,
     sweep: PeerSweep<2>,
@@ -48,58 +48,19 @@ pub struct CharacterPeerBatch2d<P = Vec2> {
     indices: Vec<(usize, usize)>,
     impulses: Vec<CharacterPairImpulse2d<P>>,
 }
-
 /// Reusable batch for a world with double-precision positions.
 #[cfg(feature = "f64-world")]
 pub type CharacterPeerBatch2dF64 = CharacterPeerBatch2d<baryx_2d::DVec2>;
+/// Pair impulse with a double-precision world point.
+#[cfg(feature = "f64-world")]
+pub type CharacterPairImpulse2dF64 = CharacterPairImpulse2d<baryx_2d::DVec2>;
 
-// Preserve the public controller parameter and its associated point type.
-pub trait PushController {
-    type Point: Copy;
-    fn coordinates(p: Self::Point) -> [f64; 2];
-    fn difference(a: Self::Point, b: Self::Point) -> Vec2;
-    fn shifted(point: Self::Point, delta: Vec2) -> Self::Point;
-    fn point_finite(point: Self::Point) -> bool;
-    fn snapshot(&self) -> Result<CharacterPeer2d<'_, Self::Point>>;
-    fn validate_delta(&self, delta: Vec2) -> Result;
-    fn apply_delta(&mut self, delta: Vec2) -> Result;
-}
-impl<P: super::precision::Precision> PushController for CharacterVirtual2d<P> {
-    type Point = P;
-    fn coordinates(p: P) -> [f64; 2] {
-        let p = p.to_dvec2();
-        [p.x, p.y]
-    }
-    fn difference(a: P, b: P) -> Vec2 {
-        a.difference(b)
-    }
-    fn shifted(point: P, delta: Vec2) -> P {
-        point.shifted(delta)
-    }
-    fn point_finite(point: P) -> bool {
-        point.finite()
-    }
-    fn snapshot(&self) -> Result<CharacterPeer2d<'_, P>> {
-        Ok(self.as_peer(self.peer_id().ok_or(PhysicsError::InvalidParameter)?))
-    }
-    fn validate_delta(&self, delta: Vec2) -> Result {
-        let v = self.relative_velocity() + delta;
-        finite(v.is_finite() && (v + self.state.carry()).is_finite())
-    }
-    fn apply_delta(&mut self, delta: Vec2) -> Result {
-        self.set_relative_velocity(self.relative_velocity() + delta)
-    }
-}
-
-impl<P> CharacterPeerBatch2d<P> {
+impl<P: WorldPos2> CharacterPeerBatch2d<P> {
     /// Alternate projected passes over canonical ID order. Input order is preserved.
-    pub fn resolve<C: PushController<Point = P>>(
+    pub fn resolve(
         &mut self,
-        peers: &mut [CharacterPushPeer2d<'_, C>],
-    ) -> Result<&[CharacterPairImpulse2d<P>]>
-    where
-        P: Copy,
-    {
+        peers: &mut [CharacterPushPeer2d<'_, P>],
+    ) -> Result<&[CharacterPairImpulse2d<P>]> {
         let _fp = DeterministicFpGuard::enter();
         #[cfg(test)]
         {
@@ -109,29 +70,31 @@ impl<P> CharacterPeerBatch2d<P> {
         self.indices.clear();
         self.impulses.clear();
         for (index, p) in peers.iter().enumerate() {
-            let snapshot = p.controller.snapshot()?;
-            let id = snapshot.id;
-            let mass = snapshot.mass * p.resistance;
+            let id = p
+                .controller
+                .peer_id()
+                .ok_or(baryx_2d::PhysicsError::InvalidParameter)?;
+            let mass = p.controller.mass() * p.resistance;
             self.bodies.push(Body::new(
                 id,
                 index,
                 mass,
                 p.locked,
-                snapshot.linear_velocity,
+                p.controller.linear_velocity(),
             )?);
         }
         self.bodies.sort_unstable_by_key(|b| b.id);
         check(self.bodies.windows(2).all(|w| w[0].id != w[1].id))?;
         self.sweep.clear();
         for a in &self.bodies {
-            let pa = peers[a.index].controller.snapshot()?;
+            let pa = peers[a.index].controller.as_peer(a.id);
             let bounds = pa.shape.compute_aabb(Transform2 {
                 p: Vec2::ZERO,
                 q: pa.rotation,
             });
-
+            let p = pa.position.to_dvec2();
             self.sweep.add(
-                C::coordinates(pa.position),
+                [p.x, p.y],
                 [bounds.min.x, bounds.min.y],
                 [bounds.max.x, bounds.max.y],
                 pa.padding,
@@ -139,15 +102,15 @@ impl<P> CharacterPeerBatch2d<P> {
         }
         for &(i, j) in self.sweep.candidates() {
             let (a, b) = (&self.bodies[i], &self.bodies[j]);
-            let pa = peers[a.index].controller.snapshot()?;
+            let pa = peers[a.index].controller.as_peer(a.id);
             let ta = Transform2 {
                 p: Vec2::ZERO,
                 q: pa.rotation,
             };
 
-            let pb = peers[b.index].controller.snapshot()?;
+            let pb = peers[b.index].controller.as_peer(b.id);
             let tb = Transform2 {
-                p: C::difference(pb.position, pa.position),
+                p: pb.position.difference(pa.position),
                 q: pb.rotation,
             };
             if !tb.p.is_finite() {
@@ -167,7 +130,9 @@ impl<P> CharacterPeerBatch2d<P> {
                     && h.separation < depth
                 {
                     depth = h.separation;
-                    let point = C::shifted(pa.position, (h.witness_query + h.witness_target) * 0.5);
+                    let point = pa
+                        .position
+                        .shifted((h.witness_query + h.witness_target) * 0.5);
                     best = Some(CharacterPairImpulse2d {
                         a: a.id,
                         b: b.id,
@@ -178,7 +143,7 @@ impl<P> CharacterPeerBatch2d<P> {
                 }
             }
             if let Some(pair) = best {
-                finite(C::point_finite(pair.point) && pair.normal.is_finite())?;
+                finite(pair.point.finite() && pair.normal.is_finite())?;
                 self.indices.push((i, j));
                 self.impulses.push(pair);
             }
@@ -190,11 +155,14 @@ impl<P> CharacterPeerBatch2d<P> {
             |pair| (pair.normal, &mut pair.impulse),
         )?;
         for b in &self.bodies {
-            peers[b.index].controller.validate_delta(b.delta)?;
+            let p = &peers[b.index].controller;
+            let v = p.relative_velocity() + b.delta;
+            finite(v.is_finite() && (v + p.state.carry()).is_finite())?;
         }
         for b in &self.bodies {
             if b.delta != Vec2::ZERO {
-                peers[b.index].controller.apply_delta(b.delta)?;
+                let p = &mut peers[b.index].controller;
+                p.set_relative_velocity(p.relative_velocity() + b.delta)?;
             }
         }
         Ok(&self.impulses)

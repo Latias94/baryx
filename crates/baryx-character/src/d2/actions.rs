@@ -1,13 +1,12 @@
 use super::geometry::{head_submerged_2d, validate_peers_2d, validate_rotation};
-use super::precision::Precision;
 use super::{CharacterPeer2d, CharacterVirtual2d, LedgeHit2d, SwimmingState2d};
 use crate::{motion, state::*};
 use baryx_2d::CommandBuffer2d;
+use baryx_2d::WorldPos2;
 use baryx_2d::{BuoyancySurface2d, QueryView2d, World2dCore, geom::submerged_area_relative_2d};
 use baryx_foundation::math::{Rot2, Transform2, Vec2};
 
-#[allow(private_bounds)]
-impl<P: Precision> CharacterVirtual2d<P> {
+impl<P: WorldPos2> CharacterVirtual2d<P> {
     controller_accessors!(@actions
         Vec2, QueryView2d<'_, World2dCore<P>>, CharacterPeer2d, CommandBuffer2d, validate_peers_2d,
         LedgeHit2d, BuoyancySurface2d, SwimmingState2d;

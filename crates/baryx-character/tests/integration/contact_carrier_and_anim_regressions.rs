@@ -217,7 +217,7 @@ fn failed_solve_after_stance_restores_participant_state_and_contacts() {
     let mut before = Vec::new();
     player.capture_state(&mut before);
     let input = CharacterMotionInput3d {
-        stance: Some(stance),
+        target_shape: Some(stance),
         root_delta: Transform3 {
             p: Vec3::X * 2.,
             q: Quat::IDENTITY,
@@ -415,12 +415,16 @@ fn character_rollback_rejects_noncanonical_targets() {
         .windows(8)
         .position(|b| b == 13.25f64.to_le_bytes())
         .unwrap();
+    // Squared length differs by about 4e-5, within the shared 1e-4 tolerance.
+    let mut tolerated = bytes.clone();
+    tolerated[rotation + 12..rotation + 16].copy_from_slice(&1.00002f32.to_le_bytes());
+    subject.validate_state(&tolerated).unwrap();
     for (offset, bad) in [
         (0, -0.0f32),
         (4, f32::from_bits(1)),
         (12, -1.),
         (12, 2.),
-        (12, 1.00002),
+        (12, 1.00006),
         (16, -0.),
         (20, 1e-25),
     ] {

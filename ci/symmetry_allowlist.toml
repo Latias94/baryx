@@ -12,6 +12,11 @@ only_2d = [
     # Explicit local fixture checks and absolute poses for the hybrid inspector.
     "body_local_transform",
     "local_origin",
+    # Hybrid worlds maintain a movable local simulation origin in 2D.
+    "origin", "set_origin", "try_with_origin", "rebase_local_origin", "overlap_point_local",
+    # Explicit absolute-coordinate compatibility helpers on World2dF64.
+    "body_transform_f64", "create_body_f64", "moved_bodies_f64", "query_aabb_f64",
+    "set_body_transform_f64", "sync_body_transform_f64", "visit_bodies_f64",
     # 2D area-based buoyancy & 2D planar wind helpers
     "apply_buoyancy_impulse_from_area",
     "apply_wind",
@@ -164,6 +169,17 @@ only_3d = [
     "set_shape_twist_resistance", # Spin about a contact normal is specific to 3D.
 ]
 
+# Exact non-receiver argument counts in [2D, 3D] order.
+[world_signature_exceptions]
+# Planar casts accept an extra hit predicate.
+cast_shape_with_options = [6, 5]
+cast_shape_nonlinear_with_options = [7, 6]
+collide_shape_with_collector = [7, 6] # Explicit 2D edge welding radius.
+collide_shape_with_options = [6, 7] # Explicit 3D collector scratch.
+# A single planar transform corresponds to separate 3D position and rotation.
+set_body_transform = [2, 3]
+sync_body_transform = [3, 4]
+
 [character_virtual]
 # CharacterVirtual2d vs CharacterVirtual3d
 only_2d = [
@@ -175,50 +191,48 @@ only_2d = [
 only_3d = []
 
 [delta_encoder]
-# DeltaEncoder2d vs DeltaEncoder3dCore (100% symmetric)
 only_2d = []
 only_3d = []
 
 [delta_decoder]
-# DeltaDecoder2d vs DeltaDecoder3dCore (100% symmetric)
 only_2d = []
 only_3d = []
 
 [world_recorder]
-# WorldRecorder2d vs WorldRecorder3dCore (100% symmetric)
 only_2d = []
 only_3d = []
 
 [streaming_world_recorder]
-# StreamingWorldRecorder2d vs StreamingWorldRecorder3dCore (100% symmetric)
 only_2d = []
 only_3d = []
 
 [world_replayer]
-# WorldReplayer2d vs WorldReplayer3dCore (100% symmetric)
 only_2d = []
 only_3d = []
 
-[delta_encoder_2d_f64]
-only_f32 = []
-only_f64 = []
+[geom_static_scene]
+only_2d = []
+only_3d = [
+    "project_points", # Batched projections use the 3D scene traversal.
+    "query_frustum", # Six-plane camera frustum.
+]
 
-[delta_decoder_2d_f64]
-# DeltaDecoder2d vs DeltaDecoder2dF64 (100% symmetric)
-only_f32 = []
-only_f64 = []
+# 3D rays additionally specify triangle back-face handling.
+[geom_static_scene.arity_exceptions]
+raycast_any = [3, 4]
+raycast_closest = [3, 4]
+raycast_all = [4, 5]
+raycast_batch = [4, 5]
+raycast_with_collector = [4, 5]
 
-[world_recorder_2d_f64]
-# WorldRecorder2d vs WorldRecorder2dF64 (100% symmetric)
-only_f32 = []
-only_f64 = []
+[character_snapshot]
+only_2d = []
+only_3d = []
 
-[streaming_world_recorder_2d_f64]
-# StreamingWorldRecorder2d vs StreamingWorldRecorder2dF64 (100% symmetric)
-only_f32 = []
-only_f64 = []
+[character_peer_batch]
+only_2d = []
+only_3d = []
 
-[world_replayer_2d_f64]
-# WorldReplayer2d vs WorldReplayer2dF64 (100% symmetric)
-only_f32 = []
-only_f64 = []
+[live_inspector_frame]
+only_2d = []
+only_3d = []

@@ -730,9 +730,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn movable(&mut self, id: BodyId) -> Res<BodySlot> {
         self.wake_body(id)?;
         let s = self.s.slot(id)?;
-        if s.set_index != SET_AWAKE {
-            return Err(BAD);
-        }
+        check(s.set_index == SET_AWAKE)?;
         Ok(s)
     }
     /// Set velocity at the centre of mass.

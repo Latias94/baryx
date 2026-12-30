@@ -194,9 +194,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Borrow a coherent publication. Pending writes require sync_queries first.
     pub fn query_view(&self) -> Res<QueryView3d<'_, P>> {
-        if self.dirty {
-            return Err(BAD);
-        }
+        check(!self.dirty)?;
         Ok(QueryView3d {
             world: self,
             epoch: self.epoch,

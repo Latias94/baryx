@@ -55,7 +55,7 @@ fn platform_and_wall() {
                 p: Vec3::X * meters,
                 q: Quat::from_axis_angle(Vec3::Y, 0.1),
             },
-            stance: Some(stance),
+            target_shape: Some(stance),
             flags: 17,
         };
         let result = player

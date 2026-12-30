@@ -1,5 +1,4 @@
 use super::geometry::{bottom, shape_center_local_2d, validate_peers_2d};
-use super::precision::Precision;
 use super::scene::{Scene2d, VelView2d};
 use super::{CharacterPeer2d, CharacterUpdateSettings2d, CharacterVirtual2d};
 use crate::{
@@ -7,6 +6,7 @@ use crate::{
     state::*,
 };
 use baryx_2d::CommandBuffer2d;
+use baryx_2d::WorldPos2;
 use baryx_2d::geom::Shape2d;
 use baryx_2d::{BodyWrite2d, QueryFilter2d, QueryView2d, ShapeDesc2d, World2dCore};
 use baryx_core::{SensorMode, solver_sets::BodyType};
@@ -17,7 +17,7 @@ use baryx_foundation::{
 
 pub(super) type Proxy2d<T> = Option<ProxySync<T, ShapeDesc2d>>;
 
-impl<'a, P: Precision> motion::CharacterSpace<'a, Vec2, P> for Scene2d<'a, P> {
+impl<'a, P: WorldPos2> motion::CharacterSpace<'a, Vec2, P> for Scene2d<'a, P> {
     type Shape = Shape2d;
     type Effects = Option<Surface>;
     fn finish(&mut self, position: P, dt: f32) -> Result<Self::Effects> {
@@ -41,8 +41,7 @@ fn radius(shape: &Shape2d, rotation: Rot2) -> f32 {
     });
     (bounds.max - bounds.min).length() * 0.5
 }
-#[allow(private_bounds)]
-impl<P: Precision> CharacterVirtual2d<P> {
+impl<P: WorldPos2> CharacterVirtual2d<P> {
     controller_accessors!(@update
         Vec2, QueryView2d<'_, World2dCore<P>>, CharacterPeer2d, CommandBuffer2d, validate_peers_2d,
         CharacterUpdateSettings2d, VelView2d, super::CharacterMotionInput2d, super::CharacterMotionResult2d;
@@ -164,15 +163,7 @@ impl<P: Precision> CharacterVirtual2d<P> {
                     sensor_mode: SensorMode::Exclude,
                     ..QueryFilter2d::ALL
                 };
-                P::overlap(
-                    query,
-                    shape,
-                    current,
-                    0.01,
-                    filter,
-                    None,
-                    &mut self.query_scratch.hits,
-                )?;
+                query.collide_shape(shape, current, 0.01, filter, &mut self.query_scratch.hits)?;
                 self.query_scratch
                     .hits
                     .iter()

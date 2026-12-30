@@ -70,8 +70,11 @@ pub fn capture_step_profile_3d<P: WorldPos3>(world: &World3dCore<P>) -> Recordin
     }
 }
 
-impl<P: WorldPos3> session::RecordableWorld for World3dCore<P> {
+impl<P: WorldPos3> session::RecordingKind for World3dCore<P> {
     const KIND: WorldKind = world_kind_3d::<P>();
+}
+
+impl<P: WorldPos3> session::RecordableWorld for World3dCore<P> {
     world_io!(
         RecordedCommand3d<P>,
         CustomConstraintRegistry3d,

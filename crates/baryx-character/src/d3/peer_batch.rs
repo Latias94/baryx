@@ -39,7 +39,7 @@ pub struct CharacterPairImpulse3d<P = Vec3> {
 /// Reusable contact and velocity storage. Resolve before individual sliding
 /// updates, while the incoming velocities still contain the closing speed.
 #[derive(Default)]
-pub struct CharacterPeerBatch3d<P = Vec3> {
+pub struct CharacterPeerBatch3d<P: WorldPos3 = Vec3> {
     #[cfg(test)]
     narrow_pairs: usize,
     sweep: PeerSweep<3>,
@@ -47,6 +47,13 @@ pub struct CharacterPeerBatch3d<P = Vec3> {
     indices: Vec<(usize, usize)>,
     impulses: Vec<CharacterPairImpulse3d<P>>,
 }
+/// Reusable batch for a world with double-precision positions.
+#[cfg(feature = "f64-world")]
+pub type CharacterPeerBatch3dF64 = CharacterPeerBatch3d<baryx_3d::DVec3>;
+/// Pair impulse with a double-precision world point.
+#[cfg(feature = "f64-world")]
+pub type CharacterPairImpulse3dF64 = CharacterPairImpulse3d<baryx_3d::DVec3>;
+
 impl<P: WorldPos3> CharacterPeerBatch3d<P> {
     /// Alternate projected passes over canonical ID order. Input order is preserved.
     pub fn resolve(

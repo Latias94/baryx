@@ -216,7 +216,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             input.float()?,
         );
         check(
-            (rotation.dot(rotation) - 1.).abs() <= 1e-5
+            (rotation.dot(rotation) - 1.).abs() <= 1e-4
                 && rotation == rotation.canonical_hemisphere(),
         )?;
         let decoded = Decoded::<Vec3, P>::read(&mut input, self.static_cfg, &self.profiles, false)?;

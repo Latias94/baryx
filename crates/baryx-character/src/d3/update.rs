@@ -162,7 +162,23 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                     .find(|hit| hit.body == body)
                     .map(|hit| hit.shape)
             };
-            target.map(|id| (id, shape.clone()))
+            if let Some(id) = target {
+                let local = query
+                    .shape(id)
+                    .ok_or(PhysicsError::InvalidHandle)?
+                    .local_transform;
+                // Keep the translation in world precision until the bounds are rounded.
+                let center = current.p.add_f32(current.q.rotate(local.p));
+                let bounds =
+                    center.conservative_world_aabb(shape.compute_aabb(baryx_3d::Transform3 {
+                        p: Vec3::ZERO,
+                        q: current.q * local.q,
+                    }));
+                finite(bounds.min.is_finite() && bounds.max.is_finite())?;
+                Some((id, shape.clone()))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -228,11 +244,12 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         check((1e-8..=1e3).contains(&dt))?;
         self.validate_proxy(query)?;
         validate_peers_3d(peers)?;
+        let proxy = self.prepare_proxy_sync(query, self.state.profile)?;
         let state = self.state;
         let solved = self
             .motion(query, peers, state.profile, self.rotation)?
             .solve(state, dt, gravity, settings, listener)?;
-        self.commit_motion(solved, query, commands)?;
+        self.commit_motion(solved, query, proxy, commands);
         if self.state.crushed {
             listener.on_crushed();
         }
@@ -243,9 +260,9 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         &mut self,
         solved: motion::Solved<Vec3, P, Quat>,
         query: &QueryView3d<'_, P>,
+        proxy: Proxy3d<P>,
         commands: &mut CommandBuffer3d<P>,
-    ) -> Result {
-        let proxy = self.prepare_proxy_sync(query, solved.state.profile)?;
+    ) {
         solved.publish(
             &mut self.state,
             &mut self.rotation,
@@ -273,6 +290,5 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             }
         }
         self.emit_proxy_sync(proxy, commands, true);
-        Ok(())
     }
 }

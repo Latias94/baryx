@@ -1,10 +1,10 @@
-use super::precision::Precision;
 use super::{
     CharacterPeer2d, CharacterVirtual2d,
     geometry::{validate_peers_2d, validate_rotation},
 };
 use crate::state::*;
 use baryx_2d::CommandBuffer2d;
+use baryx_2d::WorldPos2;
 use baryx_2d::{QueryView2d, World2dCore};
 
 use baryx_foundation::math::{Rot2, Vec2, atan2};
@@ -35,6 +35,8 @@ pub struct CharacterMotionResult2d {
     pub residual_delta: Vec2,
     /// Applied incremental rotation.
     pub applied_rotation: Rot2,
+    /// Unconsumed local rotation relative to the applied orientation.
+    pub residual_rotation: Rot2,
     /// Whether the requested profile was installed.
     pub shape_switched: bool,
     /// Material of the resulting support.
@@ -43,8 +45,7 @@ pub struct CharacterMotionResult2d {
     pub flags: u32,
 }
 
-#[allow(private_bounds)]
-impl<P: Precision> CharacterVirtual2d<P> {
+impl<P: WorldPos2> CharacterVirtual2d<P> {
     /// Includes peers and listener filtering in every sweep. The listener may
     /// also run during the wish-only solve. Only a successful combined solve
     /// publishes controller state, pushes and proxy commands.
@@ -105,6 +106,7 @@ impl<P: Precision> CharacterVirtual2d<P> {
                 .solve(state, dt, gravity, UpdateSettings::default(), listener)
         })?;
         finite(applied_delta.is_finite() && residual_delta.is_finite())?;
+        let residual_rotation = validate_rotation(applied_rotation.inv_mul(delta))?;
         self.commit_motion(solved, proxy, commands);
         if self.state.crushed {
             listener.on_crushed();
@@ -113,6 +115,7 @@ impl<P: Precision> CharacterVirtual2d<P> {
             applied_delta,
             residual_delta,
             applied_rotation,
+            residual_rotation,
             shape_switched,
             ground_material: self.ground_material(),
             flags: input.flags,

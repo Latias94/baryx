@@ -5,7 +5,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_2d::{
-    BuoyancySurface2d, InternalEdgeRemovingCollector2d, WorldShapeCastHit2d,
+    BuoyancySurface2d, InternalEdgeRemovingCollector2d, WorldPos2, WorldShapeCastHit2d,
     geom::{Capsule2d, Circle2d, Shape2d},
 };
 use baryx_foundation::{
@@ -184,7 +184,7 @@ pub(super) fn conveyor_velocity_2d(
     (Vec2::new(n.y, -n.x) * desc.tangent_speed).flush_subnormal()
 }
 
-pub(super) fn validate_peers_2d<P: Position<Vec2>>(peers: &[CharacterPeer2d<'_, P>]) -> Result {
+pub(super) fn validate_peers_2d<P: WorldPos2>(peers: &[CharacterPeer2d<'_, P>]) -> Result {
     let mut prev_id: Option<u64> = None;
     for peer in peers {
         if let Some(prev) = prev_id {

@@ -115,12 +115,9 @@ mod draw2d {
         }
     }
 
-    #[allow(private_bounds)]
-    impl<P: crate::state::Position<Vec2> + PartialEq + core::ops::Sub<Output = P>>
-        CharacterVirtual2d<P>
-    {
+    impl<P: baryx_2d::WorldPos2> CharacterVirtual2d<P> {
         fn draw_relative(&self, origin: P, sink: &mut dyn DebugDraw2d) {
-            let pos = self.position().difference(origin);
+            let pos = self.position().sub_to_f32(origin);
             let rot = self.rotation();
             let color = state_color(self.ground_state());
             let shape_tf = Transform2 {
@@ -139,12 +136,12 @@ mod draw2d {
                 draw_arrow_2d(pos, pos + vel * 0.25, VELOCITY, sink);
             }
             if let Some(support) = self.ground_contact() {
-                let sp = support.position.difference(origin);
+                let sp = support.position.sub_to_f32(origin);
                 sink.point(sp, 5.0, SUPPORT_NORMAL);
                 draw_arrow_2d(sp, sp + support.surface_normal * 0.4, SUPPORT_NORMAL, sink);
             }
             for c in self.active_contacts() {
-                let cp = c.position.difference(origin);
+                let cp = c.position.sub_to_f32(origin);
                 let cc = if c.is_sensor {
                     CONTACT_SENSOR
                 } else {

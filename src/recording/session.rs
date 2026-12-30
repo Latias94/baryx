@@ -26,10 +26,15 @@ impl<W, R> Default for ReplayOptions<'_, W, R> {
     }
 }
 
-pub trait RecordableWorld: Sized {
+// Opening an archive only needs its world tag. The two 2D command formats
+// have distinct enums and are selected when recording or replaying commands.
+pub trait RecordingKind {
+    const KIND: WorldKind;
+}
+
+pub trait RecordableWorld: RecordingKind + Sized {
     type Command;
     type Registry: Default;
-    const KIND: WorldKind;
     fn tick(&self) -> u64;
     fn digest(&self) -> Res<[u8; 32]>;
     fn profile(&self) -> RecordingStepProfile;
@@ -141,7 +146,7 @@ impl<T> core::fmt::Debug for Recorder<T> {
         self.core.fmt(f)
     }
 }
-impl<T: RecordableWorld> Recorder<T> {
+impl<T: RecordingKind> Recorder<T> {
     pub(super) fn open(fixed_dt: f32, label: &str) -> Res<Self> {
         Ok(Self {
             core: RecorderCore::try_new(T::KIND, fixed_dt, label)?,
@@ -163,6 +168,8 @@ impl<T: RecordableWorld> Recorder<T> {
         self.core.set_compression(enabled);
         self
     }
+}
+impl<T: RecordableWorld> Recorder<T> {
     /// Records the current tick.
     pub fn record_frame(&mut self, world: &T, note: Option<&str>) -> Res {
         self.record_frame_with_registry(world, &Default::default(), note)
@@ -248,6 +255,8 @@ impl<T: RecordableWorld> Recorder<T> {
         )
     }
     step_methods!(PhysicsError, append_step);
+}
+impl<T> Recorder<T> {
     /// Encodes the accumulated recording into `out` atomically.
     ///
     /// # Errors
@@ -312,7 +321,7 @@ pub struct Stream<W: std::io::Write, T> {
     marker: PhantomData<fn() -> T>,
 }
 #[cfg(feature = "std")]
-impl<W: std::io::Write, T: RecordableWorld> Stream<W, T> {
+impl<W: std::io::Write, T: RecordingKind> Stream<W, T> {
     pub(super) fn open(
         writer: W,
         fixed_dt: f32,
@@ -334,6 +343,9 @@ impl<W: std::io::Write, T: RecordableWorld> Stream<W, T> {
         self.core.set_profile_capture(enabled);
         self
     }
+}
+#[cfg(feature = "std")]
+impl<W: std::io::Write, T: RecordableWorld> Stream<W, T> {
     /// Streams the current tick with its optional pre-step commands.
     pub fn record_frame(
         &mut self,
@@ -372,6 +384,9 @@ impl<W: std::io::Write, T: RecordableWorld> Stream<W, T> {
         )
     }
     step_methods!(StreamingRecordingError, append, ensure_writable);
+}
+#[cfg(feature = "std")]
+impl<W: std::io::Write, T> Stream<W, T> {
     /// Writes the authenticated footer and returns the writer.
     pub fn finish(self) -> Result<W, StreamingRecordingError> {
         self.core.finish()
@@ -401,7 +416,7 @@ impl<T> core::fmt::Debug for Replayer<'_, T> {
             .finish()
     }
 }
-impl<'a, T: RecordableWorld> Replayer<'a, T> {
+impl<'a, T: RecordingKind> Replayer<'a, T> {
     /// Opens a trusted recording without resource ceilings. Wire validation still applies.
     ///
     /// # Errors
@@ -497,7 +512,8 @@ impl<'a, T: RecordableWorld> Replayer<'a, T> {
     pub fn find_tick(&self, tick: u64) -> Option<usize> {
         self.storage.find_tick(tick)
     }
-
+}
+impl<'a, T: RecordableWorld> Replayer<'a, T> {
     /// Restores and verifies a frame atomically with default options.
     pub fn restore_frame(&self, index: usize, world: &mut T) -> Res<u64> {
         self.restore_frame_with_options(index, world, Default::default())

@@ -47,7 +47,11 @@ pub(super) fn validate_peers_3d<P: WorldPos3>(peers: &[CharacterPeer3d<'_, P>]) 
             (peer.rotation.dot(peer.rotation) - 1.).abs() <= 1e-4
                 && peer.padding >= 0.
                 && peer.mass > 0.
-                && !peer.shape.is_concave(),
+                && !peer.shape.is_concave()
+                && !matches!(
+                    peer.shape.baked(),
+                    Shape3d::HalfSpace(_) | Shape3d::Empty(_)
+                ),
         )?;
         peer.shape.validate()?;
     }

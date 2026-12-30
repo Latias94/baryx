@@ -13,7 +13,9 @@ pub use commands::{
 };
 
 use super::*;
-use baryx_2d::{CustomConstraintRegistry2d, Vec2, World2d, World2dCore, WorldStateDiff2d};
+use baryx_2d::{
+    CustomConstraintRegistry2d, Vec2, World2d, World2dCore, WorldPos2, WorldStateDiff2d,
+};
 #[cfg(feature = "f64-world")]
 use baryx_2d::{DVec2, World2dF64};
 use baryx_core::scheduler::InlineScheduler;
@@ -22,9 +24,7 @@ use commands::CommandPosition2d;
 
 /// Captures a [`RecordingStepProfile`] from `world.step_profile()`, `world.stats()`,
 /// `world.user_constraint_count()`, and active/sleeping contact manifolds.
-pub fn capture_step_profile_2d(
-    world: &baryx_2d::World2dCore<impl baryx_2d::WorldPos2>,
-) -> RecordingStepProfile {
+pub fn capture_step_profile_2d<P: WorldPos2>(world: &World2dCore<P>) -> RecordingStepProfile {
     let prof = world.step_profile();
     let stats = world.stats();
     let broadphase_us = prof.broadphase_ns().saturating_add(prof.republish_ns()) / 1_000;
@@ -60,12 +60,15 @@ pub fn capture_step_profile_2d(
     }
 }
 
-impl<P: CommandPosition2d> session::RecordableWorld for World2dCore<P> {
+impl<P: WorldPos2> session::RecordingKind for World2dCore<P> {
     const KIND: WorldKind = if P::DOUBLE {
         WorldKind::World2dF64
     } else {
         WorldKind::World2d
     };
+}
+
+impl<P: CommandPosition2d> session::RecordableWorld for World2dCore<P> {
     world_io!(
         P::Command,
         CustomConstraintRegistry2d,
@@ -113,14 +116,14 @@ pub type WorldReplayer2dF64<'a> = WorldReplayer2dCore<'a, DVec2>;
 #[cfg(feature = "f64-world")]
 pub type ReplayOptions2dF64<'a> = ReplayOptions<'a, World2dF64, CustomConstraintRegistry2d>;
 
-impl WorldRecorder2d {
+impl<P: WorldPos2> WorldRecorder2dCore<P> {
     /// Validates the fixed time step and session label. Every frame initially includes a keyframe.
     pub fn try_new(fixed_dt: f32, label: &str) -> Result<Self, PhysicsError> {
         Self::open(fixed_dt, label)
     }
 }
 #[cfg(feature = "std")]
-impl<W: std::io::Write> StreamingWorldRecorder2d<W> {
+impl<W: std::io::Write, P: WorldPos2> StreamingWorldRecorder2dCore<W, P> {
     /// Validates stream settings and writes the authenticated header.
     pub fn try_new(
         writer: W,
@@ -131,40 +134,13 @@ impl<W: std::io::Write> StreamingWorldRecorder2d<W> {
         Self::open(writer, fixed_dt, label, config)
     }
 }
-impl<'a> WorldReplayer2d<'a> {
+impl<'a, P: WorldPos2> WorldReplayer2dCore<'a, P> {
     /// Validates and opens a recording under default resource limits.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, PhysicsError> {
         Self::from_bytes_with_limits(bytes, RecordingLimits::default())
     }
 }
 
-#[cfg(feature = "f64-world")]
-impl WorldRecorder2dF64 {
-    /// Validates the fixed time step and session label. Every frame initially includes a keyframe.
-    pub fn try_new(fixed_dt: f32, label: &str) -> Result<Self, PhysicsError> {
-        Self::open(fixed_dt, label)
-    }
-}
-#[cfg(feature = "f64-world")]
-#[cfg(feature = "std")]
-impl<W: std::io::Write> StreamingWorldRecorder2dF64<W> {
-    /// Validates stream settings and writes the authenticated header.
-    pub fn try_new(
-        writer: W,
-        fixed_dt: f32,
-        label: &str,
-        config: StreamChunkConfig,
-    ) -> Result<Self, StreamingRecordingError> {
-        Self::open(writer, fixed_dt, label, config)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl<'a> WorldReplayer2dF64<'a> {
-    /// Validates and opens a recording under default resource limits.
-    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, PhysicsError> {
-        Self::from_bytes_with_limits(bytes, RecordingLimits::default())
-    }
-}
 /// Dual-peer 2D desync report combining frame-level divergence with exact 1-ULP state diff.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordingDiffReport2d<P = Vec2> {

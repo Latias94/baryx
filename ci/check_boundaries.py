@@ -417,7 +417,7 @@ def _find_matching(code: str, open_idx: int, open_ch: str, close_ch: str) -> int
         c = code[i]
         if c == open_ch:
             depth += 1
-        elif c == close_ch:
+        elif c == close_ch and (close_ch != ">" or code[i - 1] != "-"):
             depth -= 1
         i += 1
     return i - 1 if depth == 0 else n
@@ -526,7 +526,7 @@ def _count_fn_params(params: str) -> int:
     parts: list[str] = []
     cur: list[str] = []
     depth = 0
-    for c in s:
+    for c in s.replace("->", "  "):
         if c in "([{<":
             depth += 1
             cur.append(c)
@@ -552,9 +552,30 @@ def _count_fn_params(params: str) -> int:
     return count
 
 
-def _extract_pub_fns_from_body(body: str) -> dict[str, set[int]]:
-    """Extract top-level `pub ... fn <name>(...) -> arity` inside an impl/macro body."""
-    fns: dict[str, set[int]] = {}
+# Parameter count (excluding self), receiver and return wrappers.
+Signature = tuple[int, str, str]
+
+
+def _signature(params: str, tail: str) -> Signature:
+    receiver = re.match(r"\s*(&\s*(?:'\w+\s+)?)?(mut\s+)?self\b", params)
+    kind = "associated"
+    if receiver:
+        kind = "self"
+        if receiver[1]:
+            kind = "&mut self" if receiver[2] else "&self"
+    # Treat the engines' Res<T> and Res (= Res<()>) aliases as Result.
+    wrapper = re.match(r"\s*->\s*(?:::)?(?:\w+::)*(Result|Res|Option)\b", tail)
+    result = "plain"
+    if wrapper:
+        result = "Option" if wrapper[1] == "Option" else "Result"
+        if result == "Result" and re.match(r"\s*<\s*(?:\w+::)*Option\b", tail[wrapper.end():]):
+            result = "Result<Option>"
+    return _count_fn_params(params), kind, result
+
+
+def _extract_pub_fns_from_body(body: str) -> dict[str, set[Signature]]:
+    """Extract top-level `pub ... fn <name>(...) -> signature` inside an impl/macro body."""
+    fns: dict[str, set[Signature]] = {}
     fn_re = re.compile(
         r"\bpub(?!\s*\()\s+(?:(?:const|async|unsafe)\s+)*(?:extern\s+)?fn\s+([a-zA-Z0-9_]+)\b"
     )
@@ -585,8 +606,8 @@ def _extract_pub_fns_from_body(body: str) -> dict[str, set[int]]:
                     k += 1
                 if k < n and body[k] == "(":
                     close_p = _find_matching(body, k, "(", ")")
-                    arity = _count_fn_params(body[k + 1 : close_p])
-                    fns.setdefault(name, set()).add(arity)
+                    signature = _signature(body[k + 1 : close_p], body[close_p + 1 :])
+                    fns.setdefault(name, set()).add(signature)
                     j = close_p + 1
                     continue
                 j = fm.end()
@@ -601,9 +622,9 @@ def extract_impl_pub_fns(
     paths: list[pathlib.Path],
     type_patterns: list[str],
     extra_macro_sources: list[tuple[pathlib.Path, str]] | None = None,
-) -> dict[str, set[int]]:
-    """Extract inherent `pub ... fn` names and non-self arities from impl blocks matching `type_patterns`."""
-    fns: dict[str, set[int]] = {}
+) -> dict[str, set[Signature]]:
+    """Extract inherent `pub ... fn` names and signatures from impl blocks matching `type_patterns`."""
+    fns: dict[str, set[Signature]] = {}
     compiled = [re.compile(pat) for pat in type_patterns]
     impl_kw_re = re.compile(r"\bimpl\b")
 
@@ -662,8 +683,8 @@ def extract_impl_pub_fns(
                 continue
             if not any(pat.search(header) for pat in compiled):
                 continue
-            for name, arities in _extract_pub_fns_from_body(body).items():
-                fns.setdefault(name, set()).update(arities)
+            for name, signatures in _extract_pub_fns_from_body(body).items():
+                fns.setdefault(name, set()).update(signatures)
 
     # Optionally scan named macro_rules! bodies (e.g. `controller_accessors!` in api.rs)
     # when both dimensions invoke the macro inside their `impl` blocks.
@@ -686,8 +707,8 @@ def extract_impl_pub_fns(
                     break
                 a_open = arm_idx + am.end() - 1
                 a_close = _find_matching(m_body, a_open, "{", "}")
-                for name, arities in _extract_pub_fns_from_body(m_body[a_open + 1 : a_close]).items():
-                    fns.setdefault(name, set()).update(arities)
+                for name, signatures in _extract_pub_fns_from_body(m_body[a_open + 1 : a_close]).items():
+                    fns.setdefault(name, set()).update(signatures)
                 arm_idx = a_close + 1
     return fns
 
@@ -710,172 +731,49 @@ def check_2d_3d_symmetry(errors: list[str]) -> None:
 
     char_api_macros = [(ROOT / "crates" / "baryx-character" / "src" / "api.rs", "controller_accessors")]
 
-    families: list[
-        tuple[
-            str,
-            tuple[str, str],
-            list[pathlib.Path],
-            list[str],
-            list[tuple[pathlib.Path, str]],
-            list[pathlib.Path],
-            list[str],
-            list[tuple[pathlib.Path, str]],
-            bool,
-        ]
-    ] = [
-        (
-            "world",
-            ("only_2d", "only_3d"),
-            list((ROOT / "crates" / "baryx-2d" / "src").rglob("*.rs")),
-            [r"\bWorld2dCore\b", r"\bWorld2d\b", r"\$world\b"],
-            [],
-            list((ROOT / "crates" / "baryx-3d" / "src").rglob("*.rs")),
-            [r"\bWorld3dCore\b", r"\bWorld3d\b"],
-            [],
-            False,  # 2D & 3D intentionally differ in arity on a few signatures (e.g. step(dt, sched) vs step(dt))
-        ),
-        (
-            "character_virtual",
-            ("only_2d", "only_3d"),
-            list((ROOT / "crates" / "baryx-character" / "src" / "d2").rglob("*.rs"))
-            + [ROOT / "crates" / "baryx-character" / "src" / "lib.rs"],
-            [r"\bCharacterVirtual2d\b", r"\$controller\b"],
-            char_api_macros,
-            list((ROOT / "crates" / "baryx-character" / "src" / "d3").rglob("*.rs"))
-            + [ROOT / "crates" / "baryx-character" / "src" / "lib.rs"],
-            [r"\bCharacterVirtual3d\b", r"\$controller\b"],
-            char_api_macros,
-            True,
-        ),
-        (
-            "delta_encoder",
-            ("only_2d", "only_3d"),
-            [ROOT / "src" / "delta.rs"],
-            [r"\bDeltaEncoder2d\b"],
-            [],
-            [ROOT / "src" / "delta.rs"],
-            [r"\bDeltaEncoder3dCore\b"],
-            [],
-            True,
-        ),
-        (
-            "delta_decoder",
-            ("only_2d", "only_3d"),
-            [ROOT / "src" / "delta.rs"],
-            [r"\bDeltaDecoder2d\b"],
-            [],
-            [ROOT / "src" / "delta.rs"],
-            [r"\bDeltaDecoder3dCore\b"],
-            [],
-            True,
-        ),
-        (
-            "world_recorder",
-            ("only_2d", "only_3d"),
-            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
-            [r"\bWorldRecorder2d\b"],
-            [],
-            list((ROOT / "src" / "recording" / "d3").rglob("*.rs")),
-            [r"\bWorldRecorder3dCore\b", r"\bWorldRecorder3d\b"],
-            [],
-            True,
-        ),
-        (
-            "streaming_world_recorder",
-            ("only_2d", "only_3d"),
-            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
-            [r"\bStreamingWorldRecorder2d\b"],
-            [],
-            list((ROOT / "src" / "recording" / "d3").rglob("*.rs")),
-            [r"\bStreamingWorldRecorder3dCore\b", r"\bStreamingWorldRecorder3d\b"],
-            [],
-            True,
-        ),
-        (
-            "world_replayer",
-            ("only_2d", "only_3d"),
-            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
-            [r"\bWorldReplayer2d\b"],
-            [],
-            list((ROOT / "src" / "recording" / "d3").rglob("*.rs")),
-            [r"\bWorldReplayer3dCore\b", r"\bWorldReplayer3d\b"],
-            [],
-            True,
-        ),
-        (
-            "delta_encoder_2d_f64",
-            ("only_f32", "only_f64"),
-            [ROOT / "src" / "delta.rs"],
-            [r"\bDeltaEncoder2d\b"],
-            [],
-            [ROOT / "src" / "delta.rs"],
-            [r"\bDeltaEncoder2dF64\b"],
-            [],
-            True,
-        ),
-        (
-            "delta_decoder_2d_f64",
-            ("only_f32", "only_f64"),
-            [ROOT / "src" / "delta.rs"],
-            [r"\bDeltaDecoder2d\b"],
-            [],
-            [ROOT / "src" / "delta.rs"],
-            [r"\bDeltaDecoder2dF64\b"],
-            [],
-            True,
-        ),
-        (
-            "world_recorder_2d_f64",
-            ("only_f32", "only_f64"),
-            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
-            [r"\bWorldRecorder2d\b"],
-            [],
-            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
-            [r"\bWorldRecorder2dF64\b"],
-            [],
-            True,
-        ),
-        (
-            "streaming_world_recorder_2d_f64",
-            ("only_f32", "only_f64"),
-            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
-            [r"\bStreamingWorldRecorder2d\b"],
-            [],
-            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
-            [r"\bStreamingWorldRecorder2dF64\b"],
-            [],
-            True,
-        ),
-        (
-            "world_replayer_2d_f64",
-            ("only_f32", "only_f64"),
-            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
-            [r"\bWorldReplayer2d\b"],
-            [],
-            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
-            [r"\bWorldReplayer2dF64\b"],
-            [],
-            True,
-        ),
-    ]
+    def methods(family: str, dim: int) -> dict[str, set[Signature]]:
+        crates = ROOT / "crates"
+        src = ROOT / "src"
+        character = crates / "baryx-character" / "src"
+        recording = src / "recording" / f"d{dim}"
+        suffix = f"{dim}d"
+        if family == "world":
+            paths = list((crates / f"baryx-{suffix}" / "src").rglob("*.rs"))
+            return extract_impl_pub_fns(paths, [rf"\bWorld{suffix}(?:Core|F64)?\b", r"\$world\b"])
+        if family == "live_inspector_frame":
+            paths = list((src / "live_inspector").rglob("*.rs"))
+            frame = extract_impl_pub_fns(paths, [r"\bLiveInspectorFrame\b"])
+            # Shared wire methods have no dimension. Compare paired capture helpers.
+            return {name.replace(f"_{suffix}", ""): sig for name, sig in frame.items()
+                    if f"_{suffix}" in name}
+        if family == "character_virtual":
+            paths = list((character / f"d{dim}").rglob("*.rs")) + [character / "lib.rs", character / "debug.rs"]
+            return extract_impl_pub_fns(paths, [rf"\bCharacterVirtual{suffix}\b", r"\$controller\b"], char_api_macros)
+        root, target = {
+            "geom_static_scene": (crates / f"baryx-geom{suffix}" / "src", f"StaticScene{suffix}"),
+            "character_snapshot": (character / f"d{dim}", f"CharacterSnapshot{suffix}"),
+            "character_peer_batch": (character / f"d{dim}", f"CharacterPeerBatch{suffix}"),
+            "delta_encoder": (src / "delta.rs", f"DeltaEncoder{suffix}Core"),
+            "delta_decoder": (src / "delta.rs", f"DeltaDecoder{suffix}Core"),
+            "world_recorder": (recording, f"WorldRecorder{suffix}Core"),
+            "streaming_world_recorder": (recording, f"StreamingWorldRecorder{suffix}Core"),
+            "world_replayer": (recording, f"WorldReplayer{suffix}Core"),
+        }[family]
+        paths = [root] if root.is_file() else list(root.rglob("*.rs"))
+        return extract_impl_pub_fns(paths, [rf"\b{target}\b"])
 
-    for (
-        family,
-        (key_a, key_b),
-        paths_a,
-        pats_a,
-        macros_a,
-        paths_b,
-        pats_b,
-        macros_b,
-        check_arity,
-    ) in families:
+    for family in (
+        "world", "character_virtual", "character_snapshot", "character_peer_batch",
+        "geom_static_scene", "delta_encoder", "delta_decoder", "world_recorder",
+        "streaming_world_recorder", "world_replayer", "live_inspector_frame",
+    ):
+        key_a, key_b = "only_2d", "only_3d"
         cfg = allow.get(family)
         if not isinstance(cfg, dict):
             errors.append(f"[SYMMETRY] missing `[{family}]` section in ci/symmetry_allowlist.toml")
             continue
-        map_a = extract_impl_pub_fns(paths_a, pats_a, macros_a)
-        map_b = extract_impl_pub_fns(paths_b, pats_b, macros_b)
+        map_a = methods(family, 2)
+        map_b = methods(family, 3)
         fns_a = set(map_a)
         fns_b = set(map_b)
         if not fns_a or not fns_b:
@@ -915,22 +813,25 @@ def check_2d_3d_symmetry(errors: list[str]) -> None:
                 f"(remove from ci/symmetry_allowlist.toml)"
             )
 
-        if check_arity:
-            arity_allow = set(cfg.get("arity_exceptions", []))
-            mismatched_arities: list[str] = []
-            for name in sorted(fns_a & fns_b):
-                if map_a[name] != map_b[name]:
-                    mismatched_arities.append(name)
-                    if name not in arity_allow:
-                        errors.append(
-                            f"[SYMMETRY] `{family}` shared pub fn `{name}` arity mismatch: "
-                            f"A={sorted(map_a[name])} vs B={sorted(map_b[name])}"
-                        )
-            stale_arity = sorted(arity_allow - set(mismatched_arities))
-            if stale_arity:
-                errors.append(
-                    f"[SYMMETRY] `{family}.arity_exceptions` has stale entry/entries: {stale_arity}"
-                )
+        # Exceptions pin the exact argument counts. Receiver and return checks always apply.
+        exceptions = (allow.get("world_signature_exceptions", {}) if family == "world"
+                      else cfg.get("arity_exceptions", {}))
+        used = set()
+        for name in sorted(fns_a & fns_b):
+            if map_a[name] == map_b[name]:
+                continue
+            if name in exceptions:
+                a, b = exceptions[name]
+                if ({arity for arity, *_ in map_a[name]} == {a}
+                        and {(b, *rest) for _, *rest in map_a[name]} == map_b[name]):
+                    used.add(name)
+                    continue
+            errors.append(
+                f"[SYMMETRY] {family}.{name} signature mismatch (arity, receiver, return): "
+                f"2D={sorted(map_a[name])} vs 3D={sorted(map_b[name])}"
+            )
+        if unused := sorted(set(exceptions) - used):
+            errors.append(f"[SYMMETRY] {family} stale arity exceptions: {unused}")
 
 
 def main() -> int:

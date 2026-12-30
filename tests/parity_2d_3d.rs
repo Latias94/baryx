@@ -903,7 +903,7 @@ fn binary_2d_preserves_per_contact_last_h_and_woke_up_flag() {
 #[test]
 fn delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() {
     use baryx::delta::{DeltaLimits, decode_delta_2d};
-    use baryx::live_inspector::try_capture_live_frame_2d_relative;
+    use baryx::live_inspector::capture_live_frame_2d_relative;
     use baryx::recording::{
         RecordedCommand2dF64, RecordingLimits, StreamChunkConfig, StreamingWorldRecorder2dF64,
         decode_recording_owned,
@@ -929,7 +929,7 @@ fn delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() 
     assert_eq!(wire, reference);
 
     assert_eq!(
-        try_capture_live_frame_2d_relative(&w2, DVec2::new(f64::NAN, 0.0), "nan-origin", DT)
+        capture_live_frame_2d_relative(&w2, DVec2::new(f64::NAN, 0.0), "nan-origin", DT)
             .unwrap_err(),
         PhysicsError::NonFinite,
     );
@@ -1172,6 +1172,7 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
     // 2. ConstraintStageContext.substeps + DigestUnavailable parity across 2D & 3D
     #[derive(Clone)]
     struct SubstepProbe2d {
+        anchor: DVec2,
         body: [BodyId2d; 1],
         max_seen_substeps: u32,
         stages: u32,
@@ -1190,6 +1191,10 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
         }
     }
     impl UserConstraint2d for SubstepProbe2d {
+        fn shift_origin(&mut self, delta: DVec2) -> Result<(), PhysicsError> {
+            self.anchor -= delta;
+            Ok(())
+        }
         fn jacobian(&self, _: usize, _: BodyId2d) -> (Vec2, f32) {
             (Vec2::X, 0.0)
         }
@@ -1200,6 +1205,7 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
 
     #[derive(Clone)]
     struct SubstepProbe3d {
+        anchor: DVec3,
         body: [BodyId3d; 1],
         max_seen_substeps: u32,
         stages: u32,
@@ -1218,6 +1224,10 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
         }
     }
     impl UserConstraint3d for SubstepProbe3d {
+        fn shift_origin(&mut self, delta: DVec3) -> Result<(), PhysicsError> {
+            self.anchor -= delta;
+            Ok(())
+        }
         fn jacobian(&self, _: usize, _: BodyId3d) -> (Vec3, Vec3) {
             (Vec3::X, Vec3::ZERO)
         }
@@ -1236,12 +1246,14 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
     let b2b = w2b.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
     let c2 = w2a
         .register_user_constraint(SubstepProbe2d {
+            anchor: DVec2::ZERO,
             body: [b2a],
             max_seen_substeps: 0,
             stages: 0,
         })
         .unwrap();
     w2b.register_user_constraint(SubstepProbe2d {
+        anchor: DVec2::ZERO,
         body: [b2b],
         max_seen_substeps: 0,
         stages: 0,
@@ -1249,7 +1261,10 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
     .unwrap();
     w2a.step(DT).unwrap();
     w2b.step(DT).unwrap();
+    w2a.shift_origin(Vec2::X).unwrap();
+    w2b.shift_origin(Vec2::X).unwrap();
     let p2 = w2a.user_constraint::<SubstepProbe2d>(c2).unwrap();
+    assert_eq!(p2.anchor, DVec2::from(-Vec2::X));
     assert_eq!((p2.max_seen_substeps, p2.stages), (4, 0b11111));
     assert_eq!(
         diff_world_state_2d(&w2a, &w2b),
@@ -1262,12 +1277,14 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
     let b3b = w3b.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
     let c3 = w3a
         .register_user_constraint(SubstepProbe3d {
+            anchor: DVec3::ZERO,
             body: [b3a],
             max_seen_substeps: 0,
             stages: 0,
         })
         .unwrap();
     w3b.register_user_constraint(SubstepProbe3d {
+        anchor: DVec3::ZERO,
         body: [b3b],
         max_seen_substeps: 0,
         stages: 0,
@@ -1275,7 +1292,10 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
     .unwrap();
     w3a.step(DT).unwrap();
     w3b.step(DT).unwrap();
+    w3a.shift_origin(Vec3::X).unwrap();
+    w3b.shift_origin(Vec3::X).unwrap();
     let p3 = w3a.user_constraint::<SubstepProbe3d>(c3).unwrap();
+    assert_eq!(p3.anchor, DVec3::from(-Vec3::X));
     assert_eq!((p3.max_seen_substeps, p3.stages), (4, 0b11111));
     assert_eq!(
         diff_world_state_3d(&w3a, &w3b),
@@ -1304,7 +1324,7 @@ fn parity_shape_group_filter_substep_context_and_diff_values() {
 }
 
 #[test]
-fn unified_break_limits_and_pull_step_hooks_parity_2d_3d() {
+fn parity_unified_break_limits_and_pull_step_hooks_2d_3d() {
     use baryx::core::scheduler::InlineScheduler;
     use baryx::d2::{Box2d, ContactContext2d, JointDesc2d, PhysicsHooks2d, SolverContact2d};
     use baryx::d3::{Box3d, JointDesc3d, JointFrame3d, PhysicsHooks3d, SolverContact3d};
@@ -1360,6 +1380,8 @@ fn unified_break_limits_and_pull_step_hooks_parity_2d_3d() {
         .unwrap();
     while step2.continue_step().unwrap() {}
     step2.finish_step().unwrap();
+    assert!(hooks2.0.swap(0, Ordering::Relaxed) > 0);
+    w2.step_with_hooks(DT, &InlineScheduler, &hooks2).unwrap();
     assert!(hooks2.0.load(Ordering::Relaxed) > 0);
     assert_eq!(w2.user_constraint_count(), 0);
 
@@ -1401,6 +1423,8 @@ fn unified_break_limits_and_pull_step_hooks_parity_2d_3d() {
         .unwrap();
     while step3.continue_step().unwrap() {}
     step3.finish_step().unwrap();
+    assert!(hooks3.0.swap(0, Ordering::Relaxed) > 0);
+    w3.step_with_hooks(DT, &InlineScheduler, &hooks3).unwrap();
     assert!(hooks3.0.load(Ordering::Relaxed) > 0);
     assert_eq!(w3.user_constraint_count(), 0);
 }
@@ -1460,4 +1484,625 @@ fn parity_projection_radius_including_unbounded_snapshots() {
         .unwrap()
         .unwrap();
     assert_eq!(hit.point, p.offset(Vec2::X * 2.));
+}
+
+#[test]
+fn parity_geometry_witnesses_rays_and_projection() {
+    use baryx::{d2::SimdMode, geom2d as g2, geom3d as g3, math::Transform3};
+    let mode = SimdMode::Auto;
+    let a = Shape2d::Circle(Circle2d::try_new(1.).unwrap());
+    let b = Shape3d::Sphere(Sphere3d::try_new(1.).unwrap());
+    let t = Transform2::IDENTITY;
+    let u = Transform3::IDENTITY;
+    for (x, distance) in [(1., 0.), (4., 2.)] {
+        let p = Transform2 {
+            p: Vec2::X * x,
+            ..t
+        };
+        let q = Transform3 {
+            p: Vec3::X * x,
+            ..u
+        };
+        assert_eq!(
+            g2::closest_points_2d(&a, t, &a, p).unwrap().distance,
+            distance
+        );
+        assert_eq!(
+            g3::closest_points_3d(&b, u, &b, q, mode).unwrap().distance,
+            distance
+        );
+        assert_eq!(g2::shape_distance_2d(&a, t, &a, p), Some(distance));
+        assert_eq!(g3::shape_distance_3d(&b, u, &b, q, mode), Some(distance));
+        assert_eq!(g2::intersection_test_2d(&a, t, &a, p), distance == 0.);
+        assert_eq!(g3::intersection_test_3d(&b, u, &b, q, mode), distance == 0.);
+    }
+    for (limit, distance) in [
+        (2., 2.),
+        (1., f32::INFINITY),
+        (f32::NAN, f32::INFINITY),
+        (-1., f32::INFINITY),
+    ] {
+        assert_eq!(
+            g2::project_point_bounded_2d(&a, t, Vec2::X * 3., limit, mode).distance,
+            distance
+        );
+        assert_eq!(
+            g3::project_point_bounded_3d(&b, u, Vec3::X * 3., limit, mode).distance,
+            distance
+        );
+    }
+    let ray2 = |x| {
+        g2::raycast_shape_2d(
+            &a,
+            t,
+            Ray2d {
+                origin: Vec2::ZERO,
+                dir: Vec2::X * x,
+                max_t: 1.,
+            },
+        )
+    };
+    let ray3 = |x| {
+        g3::raycast_shape_3d(
+            &b,
+            u,
+            Ray3d {
+                origin: Vec3::ZERO,
+                dir: Vec3::X * x,
+                max_t: 1.,
+            },
+            mode,
+        )
+    };
+    assert!(ray2(f32::NAN).is_none() && ray3(f32::NAN).is_none());
+    for (x, n2, n3) in [(2., -Vec2::X, -Vec3::X), (0., Vec2::Y, Vec3::Y)] {
+        let h = ray2(x).unwrap();
+        let k = ray3(x).unwrap();
+        assert_eq!((h.t, h.normal), (0., n2));
+        assert_eq!((k.t, k.normal), (0., n3));
+    }
+}
+
+#[test]
+fn parity_static_scene_and_mutable_compound() {
+    use baryx::{d2::SimdMode, geom2d as g2, geom3d as g3, math::Transform3};
+    let mode = SimdMode::Auto;
+    let a = Shape2d::Circle(Circle2d::try_new(1.).unwrap());
+    let b = Shape3d::Sphere(Sphere3d::try_new(1.).unwrap());
+    let t = Transform2::IDENTITY;
+    let u = Transform3::IDENTITY;
+    let ray2 = Ray2d {
+        origin: Vec2::ZERO,
+        dir: Vec2::X,
+        max_t: 6.,
+    };
+    let ray3 = Ray3d {
+        origin: Vec3::ZERO,
+        dir: Vec3::X,
+        max_t: 6.,
+    };
+    let item2 = |x| g2::StaticSceneItem2d {
+        shape: a.clone(),
+        transform: Transform2 {
+            p: Vec2::X * x,
+            ..t
+        },
+        filter: Filter2d::ALL,
+        user_data: 99,
+    };
+    let item3 = |x| {
+        g3::StaticSceneItem3d::new(
+            b.clone(),
+            Transform3 {
+                p: Vec3::X * x,
+                ..u
+            },
+            Filter3d::ALL,
+            99,
+        )
+    };
+    let scene2 = g2::StaticScene2d::try_new(vec![item2(-4.), item2(4.)]).unwrap();
+    let scene3 = g3::StaticScene3d::try_new(vec![item3(-4.), item3(4.)]).unwrap();
+    assert!(scene2.raycast_any(ray2, Filter2d::ALL, mode));
+    assert!(scene3.raycast_any(ray3, Filter3d::ALL, g3::BackFaceMode::DoubleSided, mode));
+    let cast2 = |limit| scene2.cast_shape(&a, t, Vec2::X * 4., limit, Filter2d::ALL, mode);
+    let cast3 = |limit| scene3.cast_shape(&b, u, Vec3::X * 4., limit, Filter3d::ALL, mode);
+    assert!(cast2(0.25).is_none() && cast3(0.25).is_none());
+    let h = cast2(0.75).unwrap();
+    let k = cast3(0.75).unwrap();
+    assert_eq!((h.item_index, h.hit.target_id), (1, 1));
+    assert_eq!((k.item_index, k.hit.target_id), (1, 1));
+    assert_eq!(
+        g2::Capsule2d::try_vertical(f32::MAX, 1.).unwrap_err(),
+        PhysicsError::NonFinite
+    );
+    assert_eq!(
+        g3::Capsule3d::try_vertical(f32::MAX, 1.).unwrap_err(),
+        PhysicsError::NonFinite
+    );
+    macro_rules! compound {
+        ($compound:expr,$shape:ident,$pose:expr,$ray:expr,$tf:ident) => {{
+            let mut c = $compound;
+            assert_eq!(
+                c.add_child($shape.clone(), $pose, f32::MAX),
+                Err(PhysicsError::NonFinite)
+            );
+            let id = c.add_child($shape.clone(), $pose, 1.).unwrap();
+            let mut ids = Vec::new();
+            c.query_aabb($shape.compute_aabb($pose), mode, |i, _| ids.push(i));
+            assert_eq!(ids, [id]);
+            assert_eq!(c.raycast($tf, $ray, mode).unwrap().0, id);
+        }};
+    }
+    compound!(
+        g2::MutableCompoundShape2d::new(),
+        a,
+        item2(4.).transform,
+        ray2,
+        t
+    );
+    compound!(
+        g3::MutableCompoundShape3d::new(),
+        b,
+        item3(4.).transform,
+        ray3,
+        u
+    );
+}
+
+#[test]
+fn parity_world_edits_queries_and_step_rollback() {
+    use baryx::core::solver_sets::BodyType;
+    macro_rules! check_world {
+        ($world:ty, $body:ident, $desc:ident, $ball:expr, $vec:ident, $angular:expr, $inertia:expr, $ray:ident, $filter:ident) => {{
+            let mut w = <$world>::new();
+            let id = w.create_body($body::static_at($vec::ZERO)).unwrap();
+            let sid = w.attach_shape(id, $desc::new($ball(1.))).unwrap();
+            assert!(matches!(
+                w.query_view(),
+                Err(PhysicsError::InvalidParameter)
+            ));
+            w.set_shape_material(sid, 0.3, 0.2, 0.1).unwrap();
+            w.replace_shape(sid, $ball(0.75)).unwrap();
+            let s = w.shape(sid).unwrap();
+            assert_eq!(
+                (s.friction, s.restitution, s.rolling_resistance),
+                (0.3, 0.2, 0.1)
+            );
+            w.sync_queries().unwrap();
+            assert!(w.query_view().is_ok());
+            for (dir, max_t, err) in [
+                ($vec::ZERO, 1., PhysicsError::InvalidParameter),
+                ($vec::X, -1., PhysicsError::InvalidParameter),
+                ($vec::X * f32::NAN, 1., PhysicsError::NonFinite),
+                ($vec::X, f32::NAN, PhysicsError::NonFinite),
+            ] {
+                assert_eq!(
+                    w.cast_ray(
+                        $ray {
+                            origin: $vec::ZERO,
+                            dir,
+                            max_t
+                        },
+                        $filter::ALL
+                    )
+                    .unwrap_err(),
+                    err
+                );
+            }
+            let before = w.state_digest(DigestMode2d::Semantic).unwrap();
+            w.set_gravity($vec::X).unwrap();
+            let gravity = w.state_digest(DigestMode2d::Semantic).unwrap();
+            assert_ne!(before, gravity);
+            w.set_body_type(id, BodyType::Kinematic).unwrap();
+            assert_ne!(gravity, w.state_digest(DigestMode2d::Semantic).unwrap());
+            w.set_body_type(id, BodyType::Static).unwrap();
+            let moving = w.create_body($body::dynamic_at($vec::Y)).unwrap();
+            w.attach_shape(moving, $desc::new($ball(0.75))).unwrap();
+            w.set_body_enabled(moving, false).unwrap();
+            for body in [id, moving] {
+                assert_eq!(
+                    w.set_body_velocity(body, $vec::X, $angular),
+                    Err(PhysicsError::InvalidParameter)
+                );
+                assert_eq!(
+                    w.apply_force(body, $vec::X),
+                    Err(PhysicsError::InvalidParameter)
+                );
+                let (_, linear, angular) = w.body_mobility_world(body).unwrap();
+                assert_eq!((linear, angular), ($vec::ZERO, $inertia));
+            }
+            w.set_body_enabled(moving, true).unwrap();
+            w.set_friction_combiner(Some(|_, _, _, _| -1.)).unwrap();
+            assert_eq!(w.step(DT), Err(PhysicsError::InvalidParameter));
+            w.set_friction_combiner(None).unwrap();
+            w.set_restitution_combiner(Some(|_, _, _, _| 1.1)).unwrap();
+            assert_eq!(w.step(DT), Err(PhysicsError::InvalidParameter));
+            w.set_restitution_combiner(None).unwrap();
+            let digest = w.state_digest(DigestMode2d::ExactInternal).unwrap();
+            let mut step = w.begin_step(DT).unwrap();
+            assert!(step.continue_step().unwrap());
+            step.abort_step().unwrap();
+            assert_eq!(w.state_digest(DigestMode2d::ExactInternal).unwrap(), digest);
+            w.step(DT).unwrap();
+        }};
+    }
+    check_world!(
+        World2d,
+        BodyDesc2d,
+        ShapeDesc2d,
+        |r| Shape2d::Circle(Circle2d::try_new(r).unwrap()),
+        Vec2,
+        0.,
+        0.,
+        Ray2d,
+        QueryFilter2d
+    );
+    check_world!(
+        World3d,
+        BodyDesc3d,
+        ShapeDesc3d,
+        |r| Shape3d::Sphere(Sphere3d::try_new(r).unwrap()),
+        Vec3,
+        Vec3::ZERO,
+        SymMat3::ZERO,
+        Ray3d,
+        QueryFilter3d
+    );
+}
+
+#[test]
+fn parity_quarantine_persists_until_destroyed() {
+    macro_rules! quarantine {
+        ($world:ty,$body:ident,$desc:ident,$shape:expr,$vec:ident,$angular:expr,$inertia:expr,$ray:ident,$filter:ident) => {{
+            let mut w = <$world>::new();
+            let id = w.create_body($body::dynamic_at($vec::ZERO)).unwrap();
+            w.attach_shape(id, $desc::new($shape)).unwrap();
+            // Valid inputs overflow only when combined during integration.
+            w.set_gravity($vec::X * f32::MAX).unwrap();
+            w.set_body_gravity_scale(id, f32::MAX).unwrap();
+            w.step(DT).unwrap();
+            assert_eq!(w.is_body_quarantined(id), Some(true));
+            w.set_gravity($vec::ZERO).unwrap();
+            let mut snapshot = Default::default();
+            w.capture_snapshot(&mut snapshot);
+            let mut bytes = Vec::new();
+            w.encode_binary_state(&mut bytes).unwrap();
+            for binary in [false, true] {
+                let mut restored = <$world>::new();
+                if binary {
+                    restored.decode_binary_state(&bytes).unwrap();
+                } else {
+                    restored.restore_snapshot(&snapshot).unwrap();
+                }
+                assert_eq!(restored.is_body_quarantined(id), Some(true));
+                assert_eq!(
+                    restored.set_body_velocity(id, $vec::X, $angular),
+                    Err(PhysicsError::InvalidParameter)
+                );
+                assert_eq!(
+                    restored.apply_force(id, $vec::X),
+                    Err(PhysicsError::InvalidParameter)
+                );
+                assert_eq!(
+                    restored.set_body_enabled(id, true),
+                    Err(PhysicsError::InvalidParameter)
+                );
+                let (_, linear, angular) = restored.body_mobility_world(id).unwrap();
+                assert_eq!((linear, angular), ($vec::ZERO, $inertia));
+                let pose = restored.body_transform(id).unwrap();
+                restored.step(DT).unwrap();
+                assert_eq!(restored.body_transform(id).unwrap(), pose);
+                assert!(restored.events().quarantined.is_empty());
+                restored.sync_queries().unwrap();
+                assert!(
+                    restored
+                        .cast_ray(
+                            $ray {
+                                origin: -$vec::X * 2.,
+                                dir: $vec::X,
+                                max_t: 4.
+                            },
+                            $filter::ALL
+                        )
+                        .unwrap()
+                        .is_none()
+                );
+                restored.destroy_body(id).unwrap();
+                assert_eq!(restored.is_body_quarantined(id), None);
+                assert_eq!(
+                    restored.set_body_velocity(id, $vec::X, $angular),
+                    Err(PhysicsError::InvalidHandle)
+                );
+            }
+        }};
+    }
+    quarantine!(
+        World2d,
+        BodyDesc2d,
+        ShapeDesc2d,
+        Shape2d::Circle(Circle2d::try_new(1.).unwrap()),
+        Vec2,
+        0.,
+        0.,
+        Ray2d,
+        QueryFilter2d
+    );
+    quarantine!(
+        World3d,
+        BodyDesc3d,
+        ShapeDesc3d,
+        Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()),
+        Vec3,
+        Vec3::ZERO,
+        SymMat3::ZERO,
+        Ray3d,
+        QueryFilter3d
+    );
+}
+
+#[test]
+fn parity_character_profiles_peers_and_snapshots_all_precisions() {
+    use baryx::{
+        character::*,
+        d2::{World2dCore, WorldPos2},
+        d3::{World3dCore, WorldPos3},
+        geom2d::Segment2d,
+        geom3d::{EmptyShape3d, HalfSpace3d},
+        math::Transform3,
+    };
+    fn planar<P: WorldPos2>() {
+        let mut world = World2dCore::<P>::new();
+        let query = world.sync_queries().unwrap();
+        let mut commands = CommandBuffer2d::new(0, 0, 1);
+        let mut player = CharacterVirtual2d::new(Default::default(), P::default())
+            .unwrap()
+            .with_peer_id(1);
+        let mut other = player.clone().with_peer_id(2);
+        let segment = Shape2d::Segment(Segment2d::try_new(Vec2::ZERO, Vec2::X).unwrap());
+        let peer = CharacterPeer2d {
+            shape: &segment,
+            ..other.as_peer(2)
+        };
+        assert_eq!(
+            player.update_with(
+                DT,
+                Vec2::ZERO,
+                &query,
+                &[peer],
+                &mut DefaultContactListener,
+                &mut commands
+            ),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let target = player
+            .register_shape(Shape2d::Circle(Circle2d::try_new(0.25).unwrap()))
+            .unwrap();
+        let mut snap = CharacterSnapshot2d::<P>::default();
+        let start = player.shape_id();
+        player.capture_snapshot(&mut snap);
+        let input = CharacterMotionInput2d {
+            target_shape: Some(target),
+            root_rotation: Rot2::from_radians(0.2),
+            ..Default::default()
+        };
+        let result = player
+            .update_with_root_motion(DT, Vec2::ZERO, input, &query, &mut commands)
+            .unwrap();
+        assert!(result.shape_switched);
+        assert_eq!(player.shape_id(), target);
+        assert!(result.residual_rotation.sin.abs() < 1e-5 && result.residual_rotation.cos > 0.9999);
+        assert!((result.applied_rotation.sin - input.root_rotation.sin).abs() < 1e-5);
+        player.restore_snapshot(&snap).unwrap();
+        assert_eq!(
+            (player.position(), player.shape_id()),
+            (P::default(), start)
+        );
+        let mut batch = CharacterPeerBatch2d::<P>::default();
+        let mut peers = [&mut other, &mut player].map(|controller| CharacterPushPeer2d {
+            controller,
+            locked: false,
+            resistance: 1.,
+        });
+        let hits = batch.resolve(&mut peers).unwrap();
+        assert_eq!((hits.len(), hits[0].a, hits[0].b), (1, 1, 2));
+    }
+    fn spatial<P: WorldPos3>() {
+        let mut world = World3dCore::<P>::new();
+        let query = world.sync_queries().unwrap();
+        let mut commands = CommandBuffer3d::new(0, 0, 1);
+        let mut player = CharacterVirtual3d::new(Default::default(), P::default())
+            .unwrap()
+            .with_peer_id(1);
+        let mut other = player.clone().with_peer_id(2);
+        for shape in [
+            Shape3d::HalfSpace(HalfSpace3d::try_new(Vec3::Y, 0.).unwrap()),
+            Shape3d::Empty(EmptyShape3d::try_new(Vec3::ZERO).unwrap()),
+        ] {
+            let peer = CharacterPeer3d {
+                shape: &shape,
+                ..other.as_peer(2)
+            };
+            assert_eq!(
+                player.update_with(
+                    DT,
+                    Vec3::ZERO,
+                    &query,
+                    &[peer],
+                    &mut DefaultContactListener,
+                    &mut commands
+                ),
+                Err(PhysicsError::InvalidParameter)
+            );
+        }
+        let target = player
+            .register_shape(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap()))
+            .unwrap();
+        let mut snap = CharacterSnapshot3d::<P>::default();
+        let start = player.shape_id();
+        player.capture_snapshot(&mut snap);
+        let input = CharacterMotionInput3d {
+            target_shape: Some(target),
+            root_delta: Transform3 {
+                p: Vec3::ZERO,
+                q: Quat::from_axis_angle(Vec3::Z, 0.2),
+            },
+            ..Default::default()
+        };
+        let result = player
+            .update_with_root_motion(DT, Vec3::ZERO, input, &query, &mut commands)
+            .unwrap();
+        assert!(result.shape_switched);
+        assert_eq!(player.shape_id(), target);
+        assert!(result.residual_delta.q.w > 0.9999);
+        assert!(result.applied_delta.q.dot(input.root_delta.q) > 0.9999);
+        player.restore_snapshot(&snap).unwrap();
+        assert_eq!(
+            (player.position(), player.shape_id()),
+            (P::default(), start)
+        );
+        let mut batch = CharacterPeerBatch3d::<P>::default();
+        let mut peers = [&mut other, &mut player].map(|controller| CharacterPushPeer3d {
+            controller,
+            locked: false,
+            resistance: 1.,
+        });
+        let hits = batch.resolve(&mut peers).unwrap();
+        assert_eq!((hits.len(), hits[0].a, hits[0].b), (1, 1, 2));
+    }
+    planar::<Vec2>();
+    planar::<DVec2>();
+    spatial::<Vec3>();
+    spatial::<DVec3>();
+}
+
+#[test]
+fn parity_generic_facade_all_precisions() {
+    use baryx::{
+        d2::{DebugDrawFlags, World2dCore, WorldPos2},
+        d3::{World3dCore, WorldPos3},
+        delta::*,
+        live_inspector::*,
+        recording::*,
+    };
+    fn planar<P: WorldPos2>() {
+        let mut w = World2dCore::<P>::new();
+        let b = w.create_body(BodyDesc2d::static_at(P::default())).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.).unwrap())),
+        )
+        .unwrap();
+        w.sync_queries().unwrap();
+        let mut enc = DeltaEncoder2dCore::<P>::new();
+        let mut data = Vec::new();
+        enc.sync_baseline(&w);
+        enc.shift_origin(P::default()).unwrap();
+        enc.encode_delta(&w, &mut data).unwrap();
+        let _: DeltaFrame2dF64 = DeltaDecoder2dCore::<P>::new()
+            .apply_delta(&mut w, &data)
+            .unwrap();
+        let recorder = WorldRecorder2dCore::<P>::try_new(DT, "2d").unwrap();
+        let bytes = recorder.to_bytes().unwrap();
+        let replay = WorldReplayer2dCore::<P>::from_bytes(&bytes).unwrap();
+        assert_eq!(replay.label(), "2d");
+        #[cfg(feature = "std")]
+        {
+            let stream = StreamingWorldRecorder2dCore::<_, P>::try_new(
+                Vec::new(),
+                DT,
+                "stream",
+                Default::default(),
+            )
+            .unwrap();
+            let bytes = stream.finish().unwrap();
+            assert_eq!(
+                WorldReplayer2dCore::<P>::from_bytes(&bytes)
+                    .unwrap()
+                    .label(),
+                "stream"
+            );
+        }
+        assert_eq!(capture_step_profile_2d::<P>(&w).body_count, 1);
+        let mut frame = capture_live_frame_2d_relative::<P>(&w, DVec2::ZERO, "2d", DT).unwrap();
+        capture_live_frame_2d_into(
+            &w,
+            DVec2::ZERO,
+            "2d",
+            DT,
+            &mut LiveInspectorScratch2d::default(),
+            &mut frame,
+        )
+        .unwrap();
+        frame
+            .push_debug_draw_2d(&w, DVec2::ZERO, DebugDrawFlags::ALL)
+            .unwrap();
+        assert!(!frame.lines.is_empty());
+        assert_eq!(
+            frame.push_debug_draw_2d(&w, DVec2::new(f64::NAN, 0.), DebugDrawFlags::ALL),
+            Err(PhysicsError::NonFinite)
+        );
+    }
+    fn spatial<P: WorldPos3>() {
+        let mut w = World3dCore::<P>::new();
+        let b = w.create_body(BodyDesc3d::static_at(P::default())).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+        )
+        .unwrap();
+        w.sync_queries().unwrap();
+        let mut enc = DeltaEncoder3dCore::<P>::new();
+        let mut data = Vec::new();
+        enc.sync_baseline(&w);
+        enc.shift_origin(P::default()).unwrap();
+        enc.encode_delta(&w, &mut data).unwrap();
+        let _: DeltaFrame3dF64 = DeltaDecoder3dCore::<P>::new()
+            .apply_delta(&mut w, &data)
+            .unwrap();
+        let recorder = WorldRecorder3dCore::<P>::try_new(DT, "3d").unwrap();
+        let bytes = recorder.to_bytes().unwrap();
+        let replay = WorldReplayer3dCore::<P>::from_bytes(&bytes).unwrap();
+        assert_eq!(replay.label(), "3d");
+        #[cfg(feature = "std")]
+        {
+            let stream = StreamingWorldRecorder3dCore::<_, P>::try_new(
+                Vec::new(),
+                DT,
+                "stream",
+                Default::default(),
+            )
+            .unwrap();
+            let bytes = stream.finish().unwrap();
+            assert_eq!(
+                WorldReplayer3dCore::<P>::from_bytes(&bytes)
+                    .unwrap()
+                    .label(),
+                "stream"
+            );
+        }
+        assert_eq!(capture_step_profile_3d::<P>(&w).body_count, 1);
+        let mut frame = capture_live_frame_3d_relative::<P>(&w, DVec3::ZERO, "3d", DT).unwrap();
+        capture_live_frame_3d_into(
+            &w,
+            DVec3::ZERO,
+            "3d",
+            DT,
+            &mut LiveInspectorScratch3d::default(),
+            &mut frame,
+        )
+        .unwrap();
+        frame
+            .push_debug_draw_3d(&w, DVec3::ZERO, DebugDrawFlags::ALL)
+            .unwrap();
+        assert!(!frame.lines.is_empty());
+        assert_eq!(
+            frame.push_debug_draw_3d(&w, DVec3::new(f64::NAN, 0., 0.), DebugDrawFlags::ALL),
+            Err(PhysicsError::NonFinite)
+        );
+    }
+    planar::<Vec2>();
+    planar::<DVec2>();
+    spatial::<Vec3>();
+    spatial::<DVec3>();
 }

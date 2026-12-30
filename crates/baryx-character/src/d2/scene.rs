@@ -2,13 +2,13 @@ use super::geometry::{
     QueryScratch2d, bottom, conveyor_velocity_2d, horiz_extent_2d, inflate_shape_2d, lift, mid_up,
     shape_center_local_2d, shape_radius_2d,
 };
-use super::precision::Precision;
 use super::{CharacterPeer2d, OneWaySurfaces2d};
 use crate::{
     motion::{self, Hit, Rotation, Scene, SceneVelocity, StepMotion},
     state::*,
 };
 use alloc::vec::Vec;
+use baryx_2d::WorldPos2;
 use baryx_2d::{
     BackFaceMode2d, QueryFilter2d, QueryView2d, ShapeCastOptions2d, ShapeCastStatus2d, World2dCore,
     WorldShapeCastHit2d,
@@ -24,7 +24,7 @@ use baryx_foundation::{
     math::{Rot2, Transform2, Vec2, abs_f32, atan2},
 };
 
-fn peer_sweep_hit<P: Position<Vec2>>(
+fn peer_sweep_hit<P: WorldPos2>(
     h: ShapeCastHit2d,
     shape_pos: P,
     peer: &CharacterPeer2d<'_, P>,
@@ -51,7 +51,7 @@ fn peer_sweep_hit<P: Position<Vec2>>(
     }
 }
 
-pub(super) struct Scene2d<'a, P: Precision> {
+pub(super) struct Scene2d<'a, P: WorldPos2> {
     pub(super) query: &'a QueryView2d<'a, World2dCore<P>>,
     pub(super) shape: &'a Shape2d,
     pub(super) rotation: Rot2,
@@ -74,7 +74,7 @@ pub(super) struct Scene2d<'a, P: Precision> {
     pub(super) radius: f32,
 }
 
-impl<P: Precision> Scene2d<'_, P> {
+impl<P: WorldPos2> Scene2d<'_, P> {
     fn shape_pos(&self, position: P, rotation: Rot2) -> P {
         motion::shape_position(position, rotation, self.shape_offset)
     }
@@ -95,13 +95,11 @@ impl<P: Precision> Scene2d<'_, P> {
                 + shape_center_local_2d(self.shape).length()
                 + shape_radius_2d(self.shape),
         });
-        P::overlap(
-            self.query,
+        self.query.collide_shape(
             &bounds,
-            P::make_pose(position, Rot2::IDENTITY),
+            P::pose_from_parts(position, Rot2::IDENTITY),
             0.,
             self.solid_filter,
-            None,
             &mut self.scratch.hits,
         )?;
         self.scratch.hits.sort_unstable_by_key(|h| h.shape.raw());
@@ -196,13 +194,11 @@ impl<P: Precision> Scene2d<'_, P> {
 
     fn collect_raw(&mut self, position: P, rotation: Rot2, margin: f32) -> Result {
         let shape_pos = self.shape_pos(position, rotation);
-        P::overlap(
-            self.query,
+        self.query.collide_shape(
             self.shape,
-            P::make_pose(shape_pos, rotation),
+            P::pose_from_parts(shape_pos, rotation),
             margin,
             self.solid_filter,
-            None,
             &mut self.scratch.hits,
         )
     }
@@ -291,19 +287,19 @@ impl<P: Precision> Scene2d<'_, P> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct VelView2d<'a, P: Precision> {
+pub(super) struct VelView2d<'a, P: WorldPos2> {
     pub(super) query: &'a QueryView2d<'a, World2dCore<P>>,
     pub(super) peers: &'a [CharacterPeer2d<'a, P>],
 }
 
-impl<P: Precision> VelView2d<'_, P> {
+impl<P: WorldPos2> VelView2d<'_, P> {
     fn dynamic_motion(&self, body: BodyId, dt: f32) -> Option<StepMotion<Vec2, P, Rot2>> {
         let (origin, lin, ang) = self.body_motion_state(body, None)?;
         (ang != 0.).then(|| Scene2d::<P>::step_motion_from_velocities(origin, lin, ang, dt))
     }
 }
 
-impl<P: Precision> SceneVelocity<Vec2, P> for VelView2d<'_, P> {
+impl<P: WorldPos2> SceneVelocity<Vec2, P> for VelView2d<'_, P> {
     type Rotation = Rot2;
     fn kind(&self, body: BodyId) -> Option<BodyType> {
         self.query
@@ -311,8 +307,8 @@ impl<P: Precision> SceneVelocity<Vec2, P> for VelView2d<'_, P> {
             .filter(|_| self.query.is_body_enabled(body) == Some(true))
     }
     fn velocity(&self, body: BodyId, position: P) -> Result<Vec2> {
-        position
-            .velocity(self.query, body)
+        self.query
+            .velocity_at_point(body, position)
             .ok_or(PhysicsError::NonFinite)
     }
     fn step_motion(&self, body: BodyId, dt: f32) -> Result<Option<StepMotion<Vec2, P, Rot2>>> {
@@ -326,7 +322,7 @@ impl<P: Precision> SceneVelocity<Vec2, P> for VelView2d<'_, P> {
             .query
             .body_transform(body)
             .ok_or(PhysicsError::InvalidHandle)?;
-        let end = P::predict(self.query, body, dt)?;
+        let end = self.query.predicted_step_pose(body, dt)?;
         let (p, q) = P::pose_parts(start);
         let (next, rot) = P::pose_parts(end);
         Ok(Some(StepMotion::new(p, next, q, rot)))
@@ -336,7 +332,7 @@ impl<P: Precision> SceneVelocity<Vec2, P> for VelView2d<'_, P> {
         Some(self.peers[index].linear_velocity)
     }
     fn kinematic_velocity(&self, body: BodyId, point: P, dt: f32) -> Result<Vec2> {
-        point.predicted_velocity(self.query, body, dt)
+        self.query.try_predicted_velocity_at_point(body, point, dt)
     }
 
     fn conveyor_velocity(&self, contact: CharacterContact<Vec2, P>) -> Vec2 {
@@ -363,7 +359,7 @@ impl<P: Precision> SceneVelocity<Vec2, P> for VelView2d<'_, P> {
         if self.query.body_type(body) == Some(BodyType::Dynamic) && ang.abs() > 1e-8 {
             // At the body origin v - v_com = omega x (origin - com). The component
             // parallel to omega cancels in both the chord and the point velocity.
-            let dv = p.velocity(self.query, body)? - lin;
+            let dv = self.query.velocity_at_point(body, p)? - lin;
             origin = p.shifted(Vec2::new(-dv.y, dv.x) * (1. / ang));
         }
         Some((origin, lin, ang))
@@ -379,7 +375,10 @@ impl<P: Precision> SceneVelocity<Vec2, P> for VelView2d<'_, P> {
         }
         let estimate = (|| {
             let component = |axis: Vec2, normal: Vec2| -> Option<f32> {
-                let m = |delta| origin.shifted(delta).inverse_mass(self.query, body, normal);
+                let m = |delta| {
+                    self.query
+                        .inverse_mass_at_point(body, origin.shifted(delta), normal)
+                };
                 let plus = m(axis)?;
                 let minus = m(-axis)?;
                 let curvature = plus + minus - 2. * m(Vec2::ZERO)?;
@@ -400,7 +399,7 @@ impl<P: Precision> SceneVelocity<Vec2, P> for VelView2d<'_, P> {
     }
 }
 
-impl<'a, P: Precision> Scene<Vec2, P> for Scene2d<'a, P> {
+impl<'a, P: WorldPos2> Scene<Vec2, P> for Scene2d<'a, P> {
     type Velocity = VelView2d<'a, P>;
     fn vel_view(&self) -> Self::Velocity {
         VelView2d {
@@ -460,13 +459,11 @@ impl<'a, P: Precision> Scene<Vec2, P> for Scene2d<'a, P> {
             ..self.solid_filter
         };
         let shape_pos = self.shape_pos(position, self.rotation);
-        P::overlap(
-            self.query,
+        self.query.collide_shape(
             self.shape,
-            P::make_pose(shape_pos, self.rotation),
+            P::pose_from_parts(shape_pos, self.rotation),
             margin,
             dyn_filter,
-            None,
             &mut self.scratch.hits,
         )?;
         for &hit in &self.scratch.hits {
@@ -486,13 +483,13 @@ impl<'a, P: Precision> Scene<Vec2, P> for Scene2d<'a, P> {
         out: &mut Vec<Hit<Vec2, P>>,
     ) -> Result {
         let shape_pos = self.shape_pos(position, rotation);
-        P::overlap(
-            self.query,
+        self.query.collide_shape_with_collector(
             self.shape,
-            P::make_pose(shape_pos, rotation),
+            P::pose_from_parts(shape_pos, rotation),
             margin,
             self.filter,
-            Some((&mut self.scratch.edges, self.radius)),
+            &mut self.scratch.edges,
+            self.radius,
             &mut self.scratch.hits,
         )?;
         out.clear();
@@ -577,10 +574,9 @@ impl<'a, P: Precision> Scene<Vec2, P> for Scene2d<'a, P> {
         };
         let mut callback_err: Option<PhysicsError> = None;
         let mut best_world_eval: Option<Hit<Vec2, P>> = None;
-        let raw_world = P::cast(
-            self.query,
+        let raw_world = self.query.cast_shape_with_options(
             self.shape,
-            P::make_pose(shape_pos, rotation),
+            P::pose_from_parts(shape_pos, rotation),
             delta,
             self.solid_filter,
             options,
@@ -803,7 +799,7 @@ impl<'a, P: Precision> Scene<Vec2, P> for Scene2d<'a, P> {
     }
 
     fn inverse_mass(&mut self, body: BodyId, point: P, direction: Vec2) -> Option<f32> {
-        point.inverse_mass(self.query, body, direction)
+        self.query.inverse_mass_at_point(body, point, direction)
     }
 
     fn step_motion_from_velocities(
@@ -853,10 +849,9 @@ impl<'a, P: Precision> Scene<Vec2, P> for Scene2d<'a, P> {
             back_face_mode: self.back_face_mode,
             weld_internal_edges: true,
         };
-        let hit = P::cast(
-            self.query,
+        let hit = self.query.cast_shape_with_options(
             &probe,
-            P::make_pose(origin, Rot2::IDENTITY),
+            P::pose_from_parts(origin, Rot2::IDENTITY),
             delta,
             self.solid_filter,
             options,
@@ -881,7 +876,7 @@ impl<'a, P: Precision> Scene<Vec2, P> for Scene2d<'a, P> {
             support,
             displacement,
             self.enhanced_internal_edge_removal,
-            || contact.position.velocity(self.query, contact.body) == Some(Vec2::ZERO),
+            || self.query.velocity_at_point(contact.body, contact.position) == Some(Vec2::ZERO),
             || {
                 self.query.shape(contact.shape).is_some_and(|target| {
                     target.shape.is_surface()

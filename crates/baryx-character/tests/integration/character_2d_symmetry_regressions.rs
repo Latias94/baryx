@@ -503,6 +503,11 @@ fn offset_rotation_hits_only_the_padded_peer_2d() {
             )
             .unwrap();
         assert_eq!(result.applied_rotation.sin < 0.7, padding > 0.);
+        assert_eq!(result.residual_rotation.sin > 0.1, padding > 0.);
+        let total = result.applied_rotation * result.residual_rotation;
+        let requested = Rot2::from_radians(1.2);
+        assert!((total.sin - requested.sin).abs() < 1e-5);
+        assert!((total.cos - requested.cos).abs() < 1e-5);
     }
 }
 
