@@ -290,6 +290,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .len()
             .saturating_mul(4)
             .max(64);
+        let fast_thresh_sq = fast_thresh * fast_thresh;
+        let mut has_fast_slide = false;
         let mut frontier = 0.;
         for _ in 0..max_pops {
             let Some(mut hit) = hits.pop() else {
@@ -314,10 +316,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             // wake targets or apply impulses for a future slide prediction.
             for slide in &self.slides[first_slide..] {
                 let path = self.remaining_motion(slide.body, t);
+                let bullet = self.is_bullet(slide.body);
+                if bullet || path.delta.length_squared() > fast_thresh_sq {
+                    has_fast_slide = true;
+                }
                 let opt = SweepOptions {
                     filter,
                     hooks,
-                    bullet: self.is_bullet(slide.body),
+                    bullet,
                     fast_static: true,
                     angular_travel: 0.,
                 };
@@ -325,7 +331,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             if t < 1.
                 && ((bullets > 0 && self.config.enable_dynamic_ccd)
-                    || !self.slides.is_empty()
+                    || has_fast_slide
                     || self.is_bullet(j))
             {
                 let opt = SweepOptions {

@@ -1,7 +1,7 @@
 //! Support envelopes and penetration limits for constant-twist motion.
 use super::*;
-pub(super) fn penetration_budget(a: &Shape2d, b: &Shape2d, slop: f32) -> f32 {
-    let width = |s: &Shape2d| match s.primitive() {
+pub(super) fn width(s: &Shape2d) -> f32 {
+    match s.primitive() {
         Shape2d::Circle(c) => 2. * c.radius,
         Shape2d::Box(b) => 2. * min_f32(b.half_extents.x, b.half_extents.y),
         Shape2d::Capsule(c) => 2. * c.radius,
@@ -23,7 +23,10 @@ pub(super) fn penetration_budget(a: &Shape2d, b: &Shape2d, slop: f32) -> f32 {
             width + 2. * p.radius
         }
         Shape2d::Scaled(_) => MIN_SHAPE_THICKNESS_2D, // primitive() unwraps baked assets.
-    };
+    }
+}
+
+pub(super) fn penetration_budget(a: &Shape2d, b: &Shape2d, slop: f32) -> f32 {
     min_f32(slop, 0.25 * min_f32(width(a), width(b)))
 }
 

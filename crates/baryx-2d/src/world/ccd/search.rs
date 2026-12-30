@@ -145,21 +145,29 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let frozen = self.swept_pose(target);
             let frozen_bounds = target.shape.compute_aabb(frozen);
             let woken = core::mem::take(&mut recasts.woken);
+            let fast_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
+            let fast_thresh_sq = fast_thresh * fast_thresh;
             let mut recast = |id| {
                 let moving = &self.shapes[id as usize];
                 let i = moving.body_id.index as usize;
+                let is_slide = matches!(self.sweep_segments[i], Segment::Slide(_));
                 if i == index
                     || moving.is_sensor
                     || target.is_sensor
                     || !is_dynamic_state(self.solver_scratch.body_to_encoded[i])
                     || recasts.counts[i] > RECAST_BUDGET
-                    || !(self.is_bullet(i)
-                        || self.is_bullet(index)
-                        || matches!(self.sweep_segments[i], Segment::Slide(_)))
+                    || !(self.is_bullet(i) || self.is_bullet(index) || is_slide)
                 {
                     return;
                 }
                 let path = self.remaining_motion(i, t);
+                if is_slide
+                    && !self.is_bullet(i)
+                    && !self.is_bullet(index)
+                    && path.delta.length_squared() <= fast_thresh_sq
+                {
+                    return;
+                }
                 let sweep = path.fixture(id, self);
                 if !frozen_bounds.intersects(bounds(
                     moving.shape.compute_aabb(sweep.start),
@@ -251,6 +259,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     emit(hit);
                 }
             };
+            let fast_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
+            let slide_dynamic = path.last.is_some()
+                && (opt.bullet || path.delta.length_squared() > fast_thresh * fast_thresh);
             if path.last.is_some() || opt.bullet || opt.fast_static || self.one_way_count != 0 {
                 self.static_bvh.committed().query_aabb_with(
                     swept,
@@ -259,10 +270,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     &mut query,
                 );
             }
-            if (opt.bullet && self.config.enable_dynamic_ccd)
-                || opt.fast_static
-                || path.last.is_some()
-            {
+            if (opt.bullet && self.config.enable_dynamic_ccd) || opt.fast_static || slide_dynamic {
                 self.sleeping_bvh.committed().query_aabb_with(
                     swept,
                     moving.filter,
@@ -278,7 +286,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     query(other);
                 }
             };
-            if path.last.is_some() {
+            if slide_dynamic {
                 // CCD wakes were added to the awake tree after the sweep tree was built.
                 self.awake_bvh.committed().query_aabb_with(
                     swept,
@@ -296,7 +304,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             self.sweep_bvh
                 .query_aabb_with(swept, moving.filter, self.config.simd_mode, free);
-            if path.last.is_some() {
+            if slide_dynamic {
                 for &i in &self.blocked_slots {
                     if i == idx {
                         continue;
@@ -539,12 +547,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.sweep_segments[ti],
         ];
         let slot = self.body_slots.get(ti)?;
+        let fast_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
+        let allow_dynamic = if last.is_none() {
+            self.config.enable_dynamic_ccd && opt.bullet
+        } else {
+            opt.bullet || delta.length_squared() > fast_thresh * fast_thresh
+        };
         if target.is_sensor
             || Some(other) == last
             || target.body_id == moving.body_id
-            || (slot.body_type() == BodyType::Dynamic
-                && last.is_none()
-                && (!self.config.enable_dynamic_ccd || !opt.bullet))
+            || (slot.body_type() == BodyType::Dynamic && !allow_dynamic)
         {
             return None;
         }
@@ -758,6 +770,33 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 angle,
             });
             let budget = penetration_budget(&moving.shape, shape, self.config.linear_slop);
+            // For an already-touching non-bullet body solved by discrete TGS Soft contacts,
+            // only trigger CCD if penetration exceeds the geometric quarter-width tunneling
+            // threshold (not linear_slop compression during resting/rolling wall contacts).
+            let overlap_budget = if hit.status == ShapeCastStatus2d::InitialOverlap
+                && !opt.bullet
+                && last.is_none()
+                && slot.body_type() != BodyType::Dynamic
+            {
+                max_f32(
+                    budget,
+                    0.25 * min_f32(swept::width(&moving.shape), swept::width(shape)),
+                )
+            } else {
+                budget
+            };
+            if overlap_budget > budget
+                && fraction_plus_slop(
+                    &hit,
+                    rel,
+                    (ra, angle),
+                    (support_arm, other_angle),
+                    plane_query,
+                    overlap_budget,
+                ) >= 1.
+            {
+                return None;
+            }
             let allow = fraction_plus_slop(
                 &hit,
                 rel,
