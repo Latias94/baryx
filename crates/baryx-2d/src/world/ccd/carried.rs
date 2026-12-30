@@ -315,6 +315,21 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         };
         let delta = self.bodies[i].linear_locks.mask(delta);
         if delta != Vec2::ZERO {
+            let mut slide_bounds = empty_aabb();
+            let lo_shift = delta.min(Vec2::ZERO);
+            let hi_shift = delta.max(Vec2::ZERO);
+            let mut id = self.bodies[i].first_shape;
+            while let Some(s) = self.shapes.get(id as usize) {
+                if s.alive {
+                    let pose = self.sweep_pose(s, st.delta_rot, st.delta_pos).0;
+                    let a = s.shape.compute_aabb(pose);
+                    slide_bounds = Aabb2::new(
+                        slide_bounds.min.min(a.min + lo_shift),
+                        slide_bounds.max.max(a.max + hi_shift),
+                    );
+                }
+                id = s.next_body_shape;
+            }
             self.sweep_segments[i] = Segment::Slide(self.slides.len());
             self.slides.push(Slide {
                 body: i,
@@ -326,6 +341,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 free,
                 support: impact.surface.index,
                 depth,
+                bounds: slide_bounds,
             });
         }
     }

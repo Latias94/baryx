@@ -25,7 +25,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         };
 
         let start = self.profile.clock.map(|clock| (clock, clock()));
-        self.resolve_sweeps(dt, filter, hooks)?;
+        self.resolve_sweeps(dt, scheduler, filter, hooks)?;
         if let Some((clock, t)) = start {
             self.profile.ccd_nanos = self
                 .profile

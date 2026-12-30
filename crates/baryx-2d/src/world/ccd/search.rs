@@ -126,6 +126,40 @@ fn sensor_fraction(cast: impl Fn(f32, f32) -> Option<ShapeCastHit2d>) -> Option<
     None
 }
 
+// Exact Peano chord-error cull of a moving body's bounding ball against a
+// moving/rotating kinematic `Box2d` in the wall's local frame over `u in [0, 1]`.
+// Guaranteed zero false negatives for arbitrary angle and relative translation.
+#[inline]
+pub(super) fn moving_disjoint_from_kinematic_box(
+    leaf: &KinematicLeaf,
+    half: Vec2,
+    c_m0: Vec2,
+    d_m: Vec2,
+    r_m: f32,
+    extra_pad: f32,
+) -> bool {
+    let c_m1 = c_m0 + d_m;
+    let p0 = leaf.start_pose.q.inv_rotate(c_m0 - leaf.start_pose.p);
+    let p1 = leaf.end_pose.q.inv_rotate(c_m1 - leaf.end_pose.p);
+    let v0 = c_m0 - leaf.body_center;
+    let rel = d_m - leaf.delta;
+    let v1 = v0 + rel;
+    let r_max = max_f32(v0.length(), v1.length());
+    let rel_len = rel.length();
+    let abs_angle = abs_f32(leaf.signed_angle);
+    let sagitta = 0.125 * (abs_angle * abs_angle * r_max + 2.0 * abs_angle * rel_len)
+        + 8.0
+            * f32::EPSILON
+            * (1.0 + r_max + rel_len + leaf.arm_len + c_m0.length() + leaf.start_pose.p.length());
+    let pad = r_m + sagitta + extra_pad;
+    let lo = p0.min(p1) - Vec2::splat(pad);
+    let hi = p0.max(p1) + Vec2::splat(pad);
+    if !lo.is_finite() || !hi.is_finite() {
+        return false;
+    }
+    hi.x < -half.x || lo.x > half.x || hi.y < -half.y || lo.y > half.y
+}
+
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     // Other bullets may now strike a body that stopped short of its
     // predicted path. Recast just the unconsumed interval against its TOI pose.
@@ -135,7 +169,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         t: f32,
         opt: &SweepOptions<'_>,
         hits: &mut BinaryHeap<Impact>,
-        recasts: &mut RecastScratch,
+        recasts: &mut ActiveRecasts,
     ) {
         let body = &self.bodies[index];
         let mut cursor = body.first_shape;
@@ -208,6 +242,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 // A new slide already queried the support's other fixtures.
                 let support = self.shapes[slide.support as usize].body_id;
                 if self.sweep_segments[slide.body] == Segment::Slide(id)
+                    && slide.bounds.intersects(frozen_bounds)
                     && !(slide.start == t && support.index as usize == index)
                 {
                     let mut fixture = self.bodies[slide.body].first_shape;
@@ -243,12 +278,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 continue;
             }
             let sweep = path.fixture(id, self);
-            let swept = bounds(
-                moving.shape.compute_aabb(sweep.start),
-                sweep.pivot.p,
-                path.delta,
-                opt.angular_travel,
-            );
+            let start_aabb = if path.elapsed == 0.0 && path.last.is_none() {
+                moving.aabb
+            } else {
+                moving.shape.compute_aabb(sweep.start)
+            };
+            let swept = bounds(start_aabb, sweep.pivot.p, path.delta, opt.angular_travel);
 
             let mut query = |other| {
                 let candidate = &self.shapes[other as usize];
@@ -262,7 +297,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let fast_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
             let slide_dynamic = path.last.is_some()
                 && (opt.bullet || path.delta.length_squared() > fast_thresh * fast_thresh);
-            if path.last.is_some() || opt.bullet || opt.fast_static || self.one_way_count != 0 {
+            let query_dynamic = (opt.bullet && self.config.enable_dynamic_ccd) || slide_dynamic;
+            if (path.last.is_some() || opt.bullet || opt.fast_static || self.one_way_count != 0)
+                && self.static_bvh.committed().leaf_count() > 0
+            {
                 self.static_bvh.committed().query_aabb_with(
                     swept,
                     moving.filter,
@@ -270,7 +308,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     &mut query,
                 );
             }
-            if (opt.bullet && self.config.enable_dynamic_ccd) || opt.fast_static || slide_dynamic {
+            if query_dynamic && self.sleeping_bvh.committed().leaf_count() > 0 {
                 self.sleeping_bvh.committed().query_aabb_with(
                     swept,
                     moving.filter,
@@ -278,35 +316,80 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     &mut query,
                 );
             }
-            // A slide may leave its original swept bounds, even after parking.
-            // Query free trajectories in the tree and changed ones separately.
-            let mut free = |other: u32| {
-                let i = self.shapes[other as usize].body_id.index as usize;
-                if self.sweep_segments[i] == Segment::Free {
-                    query(other);
+            if !moving.is_sensor && !self.recasts.extra.kinematic_leaves.is_empty() {
+                let r_m = radius(start_aabb, sweep.pivot.p);
+                let mut check_kinematic = |leaf: &KinematicLeaf| {
+                    if !moving.filter.matches(leaf.filter) || !swept.intersects(leaf.swept_aabb) {
+                        return;
+                    }
+                    if path.elapsed == 0.0
+                        && let Some(half) = leaf.box_half_extents
+                        && moving_disjoint_from_kinematic_box(
+                            leaf,
+                            half,
+                            sweep.pivot.p,
+                            path.delta,
+                            r_m,
+                            0.0,
+                        )
+                    {
+                        return;
+                    }
+                    query(leaf.shape_id);
+                };
+                if self.recasts.extra.kinematic_leaves.len() <= KINEMATIC_LINEAR_LIMIT {
+                    for leaf in &self.recasts.extra.kinematic_leaves {
+                        check_kinematic(leaf);
+                    }
+                } else {
+                    self.recasts.extra.kinematic_bvh.query_aabb_with(
+                        swept,
+                        moving.filter,
+                        self.config.simd_mode,
+                        |ki| check_kinematic(&self.recasts.extra.kinematic_leaves[ki as usize]),
+                    );
                 }
-            };
-            if slide_dynamic {
-                // CCD wakes were added to the awake tree after the sweep tree was built.
-                self.awake_bvh.committed().query_aabb_with(
-                    swept,
-                    moving.filter,
-                    self.config.simd_mode,
-                    |other| {
-                        let i = self.shapes[other as usize].body_id.index as usize;
-                        if self.dense[i] == u32::MAX
-                            && is_dynamic_state(self.solver_scratch.body_to_encoded[i])
-                        {
-                            free(other);
-                        }
-                    },
-                );
             }
-            self.sweep_bvh
-                .query_aabb_with(swept, moving.filter, self.config.simd_mode, free);
+            // A slide may leave its original swept bounds, even after parking.
+            // Query free dynamic trajectories in `sweep_bvh` and changed ones separately.
+            if query_dynamic {
+                let mut free = |other: u32| {
+                    let i = self.shapes[other as usize].body_id.index as usize;
+                    if is_dynamic_state(self.solver_scratch.body_to_encoded[i])
+                        && self.sweep_segments[i] == Segment::Free
+                    {
+                        query(other);
+                    }
+                };
+                if slide_dynamic && opt.has_woken {
+                    // CCD wakes were added to the awake tree after the sweep tree was built.
+                    self.awake_bvh.committed().query_aabb_with(
+                        swept,
+                        moving.filter,
+                        self.config.simd_mode,
+                        |other| {
+                            let i = self.shapes[other as usize].body_id.index as usize;
+                            if self.dense[i] == u32::MAX
+                                && is_dynamic_state(self.solver_scratch.body_to_encoded[i])
+                            {
+                                free(other);
+                            }
+                        },
+                    );
+                }
+                self.sweep_bvh
+                    .query_aabb_with(swept, moving.filter, self.config.simd_mode, free);
+            }
             if slide_dynamic {
                 for &i in &self.blocked_slots {
                     if i == idx {
+                        continue;
+                    }
+                    let target_bounds = match self.sweep_segments[i] {
+                        Segment::Slide(id) => self.slides[id].bounds,
+                        _ => self.recasts.extra.blocked_bounds[i],
+                    };
+                    if !swept.intersects(target_bounds) {
                         continue;
                     }
                     let target = self.remaining_motion(i, path.elapsed);
@@ -525,7 +608,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         sweep: FixtureSweep,
         other: u32,
         opt: &SweepOptions<'_>,
-        recasts: Option<&mut RecastScratch>,
+        recasts: Option<&mut ActiveRecasts>,
     ) -> Option<Impact> {
         let FixtureSweep {
             id,
@@ -963,6 +1046,7 @@ fn check_switching_corner(width: f32, min_arm: f32, speed: f32) {
         bullet: true,
         fast_static: false,
         angular_travel: travel,
+        has_woken: false,
     };
     for angle in [-travel, travel] {
         let path = Motion {

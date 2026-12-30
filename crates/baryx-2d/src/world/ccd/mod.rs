@@ -17,22 +17,105 @@ use swept::penetration_budget;
 // One impact may park multiple compound fixtures. Charge each other
 // trajectory once per event, independent of the fixture count.
 const RECAST_BUDGET: u8 = 4;
+pub(super) const CCD_BLOCK: usize = 64;
+pub(super) const KINEMATIC_LINEAR_LIMIT: usize = 16;
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct RecastScratch {
-    counts: Vec<u8>,
-    charged: Vec<bool>,
-    touched: Vec<usize>,
-    woken: Vec<usize>,
-    last_slide: Vec<Option<usize>>,
-    stopped: Vec<usize>,
+#[inline]
+pub(super) fn empty_aabb() -> Aabb2 {
+    Aabb2::new(Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY))
 }
 
-impl RecastScratch {
-    fn finish_event(&mut self) {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct KinematicLeaf {
+    pub shape_id: u32,
+    pub filter: CollisionFilter,
+    pub swept_aabb: Aabb2,
+    pub body_center: Vec2,
+    pub delta: Vec2,
+    pub signed_angle: f32,
+    pub start_pose: Transform2,
+    pub end_pose: Transform2,
+    pub box_half_extents: Option<Vec2>,
+    pub arm_len: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ActiveRecasts {
+    pub counts: Vec<u8>,
+    pub charged: Vec<bool>,
+    pub touched: Vec<usize>,
+    pub woken: Vec<usize>,
+    pub stopped: Vec<usize>,
+}
+
+impl ActiveRecasts {
+    pub(super) fn finish_event(&mut self) {
         for i in self.touched.drain(..) {
             self.charged[i] = false;
         }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct CcdExtraScratch {
+    pub kinematic_leaves: Vec<KinematicLeaf>,
+    pub kinematic_bvh_leaves: Vec<Bvh4Leaf2d>,
+    pub kinematic_bvh: Bvh4Tree2d,
+    pub sweep_chunks: Vec<Vec<Impact>>,
+    pub blocked_bounds: Vec<Aabb2>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct RecastScratch {
+    pub(super) counts: Vec<u8>,
+    charged: Vec<bool>,
+    touched: Vec<usize>,
+    pub(super) woken: Vec<usize>,
+    last_slide: Vec<Option<usize>>,
+    stopped: Vec<usize>,
+    pub(super) extra: Box<CcdExtraScratch>,
+}
+
+fn reserve_vec<T>(v: &mut Vec<T>, count: usize) -> Result<(), PhysicsError> {
+    v.try_reserve(count.saturating_sub(v.len()))
+        .map_err(|_| PhysicsError::CapacityExceeded)
+}
+
+impl RecastScratch {
+    pub(super) fn take_active(&mut self) -> ActiveRecasts {
+        ActiveRecasts {
+            counts: core::mem::take(&mut self.counts),
+            charged: core::mem::take(&mut self.charged),
+            touched: core::mem::take(&mut self.touched),
+            woken: core::mem::take(&mut self.woken),
+            stopped: core::mem::take(&mut self.stopped),
+        }
+    }
+
+    pub(super) fn restore_active(&mut self, active: ActiveRecasts) {
+        self.counts = active.counts;
+        self.charged = active.charged;
+        self.touched = active.touched;
+        self.woken = active.woken;
+        self.stopped = active.stopped;
+    }
+
+    pub(in crate::world) fn try_reserve(
+        &mut self,
+        bodies: usize,
+        shapes: usize,
+    ) -> Result<(), PhysicsError> {
+        reserve_vec(&mut self.counts, bodies)?;
+        reserve_vec(&mut self.charged, bodies)?;
+        reserve_vec(&mut self.touched, bodies)?;
+        reserve_vec(&mut self.woken, bodies)?;
+        reserve_vec(&mut self.last_slide, bodies)?;
+        reserve_vec(&mut self.stopped, bodies)?;
+        reserve_vec(&mut self.extra.kinematic_leaves, shapes)?;
+        reserve_vec(&mut self.extra.kinematic_bvh_leaves, shapes)?;
+        reserve_vec(&mut self.extra.blocked_bounds, bodies)?;
+        reserve_vec(&mut self.extra.sweep_chunks, bodies.div_ceil(CCD_BLOCK))?;
+        Ok(())
     }
 }
 
@@ -56,6 +139,7 @@ pub(super) struct Slide {
     depth: u8,
     prefix: Vec2,
     previous: Segment,
+    bounds: Aabb2,
 }
 impl Slide {
     fn displacement(self, t: f32) -> Vec2 {
@@ -121,6 +205,7 @@ struct SweepOptions<'a> {
     bullet: bool,
     fast_static: bool,
     angular_travel: f32,
+    has_woken: bool,
 }
 #[derive(Clone, Copy)]
 struct Motion {
@@ -267,6 +352,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             Segment::Parked => path.travelled = st.delta_pos,
         }
         path
+    }
+
+    pub(super) fn body_aabb_at_swept_pose(&self, body_idx: usize) -> Aabb2 {
+        let mut out = empty_aabb();
+        let mut id = self.bodies[body_idx].first_shape;
+        while let Some(s) = self.shapes.get(id as usize) {
+            if s.alive {
+                let a = s.shape.compute_aabb(self.swept_pose(s));
+                out = Aabb2::new(out.min.min(a.min), out.max.max(a.max));
+            }
+            id = s.next_body_shape;
+        }
+        out
     }
 
     fn motion(&self, index: usize) -> (BodyState2d, f32) {
