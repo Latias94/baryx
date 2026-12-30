@@ -17,6 +17,12 @@ import Preview from '../../../../components/Preview.astro';
 | `excluded_bodies` | `&[]` | `exclude_bodies` 借用任意长度的切片，切片需在查询期间保持有效 |
 | `body_types` | 7 | 同时包含静态、运动学与动态刚体 |
 
+## 在两个维度处理查询错误
+
+`World2d` 与 `QueryView2d` 的 `cast_ray`、`cast_ray_f64`、`project_point`、`query_aabb` 和 `overlap_point` 都像 3D 一样返回 `Result`。例如 `let hit = w.cast_ray(ray, QueryFilter2d::ALL)?;` 得到 `Option`，未命中时原始结果为 `Ok(None)`。使用输出缓冲区时，先通过 `w.query_aabb(bounds, filter, &mut ids)?;` 或 `w.overlap_point(point, filter, &mut ids)?;` 传播错误，再读取句柄。
+
+`QueryFilter2d::ALL.exclude_bodies(&ids)` 在查询期间借用句柄切片。两个维度共用 `BackFaceMode` 设置背面策略。
+
 ## 前向探测
 
 1. 调用 `sync_queries` 发布待生效的几何修改，并按完整代际句柄排除角色控制器及其挂载道具。

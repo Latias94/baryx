@@ -29,9 +29,9 @@
 
 - **延迟批量 BVH 发布与查询纪元规范（`2d` & `3d`）**：`World2d` 与 `World3d` 均将静/动态 BVH 发布和规范形状排序推迟到 `sync_queries()` 或 `step()` 执行。批量加载场景、地形区块或刚体波次时，应先集中写入再统一调用一次 `world.sync_queries()?`，让静态 BVH 一次性构建最优 SAH 树（流式增量插入静态地形时也会通过几何倍增 SAH 重建自动自愈，同步后的 `diff_world_state_*` 与 `state_digest` 保持稳态零分配）。即便尚未同步，直接调用 `&self` 查询也会通过 pending 回退路径看到最新修改，但先调 `sync_queries()?` 才能跑满 BVH 吞吐。可在多个并行只读系统间自由共享返回的 `QueryView2d<'_, P>` / `QueryView3d<'_, P>`，并在调用任何修改世界的方法前释放。在 3D 中，若 AI 或渲染线程需要在 `step()` 推进物理的**同一时间**并发查询，请在步进前调用 `capture_query_snapshot()` 或稳态零分配的 `capture_query_snapshot_into(&mut snap)` 捕获独立的 `ReadOnlyQuerySnapshot3d<P>`。
 - **统一 RAII 拉取步进与对称求解器缝**：若需将物理计算编排进纤程或任务窃取（work-stealing）调度图而不阻塞线程，2D（`WorldStep2d` / `WorldStep2dF64`）与 3D（`WorldStep3d` / `WorldStep3dF64`）共享完全一致的 RAII 步进契约：`begin_step`、`begin_step_with_hooks`、`begin_step_with_options`、`continue_step`、`continue_step_batched` 与 `finish_step`，提前 `drop` 即逐比特回滚。自定义用户约束（`register_user_constraint` / `user_constraint` / `user_constraint_mut` / `remove_user_constraint` / `user_constraint_count`）与可断裂关节限位（`set_joint_break_limits` / `joint_break_limits`）在 2D/3D 之间命名完全一致；在 3D 自定义约束或扩展中可调用 `world.body_mobility_world(id)` 以 O(1) 获取含轴锁的 `(com, inv_mass_vec3, world_inv_inertia)`。
-- **原子批处理生命周期与隔离事件监控**：批量生成或销毁刚体波次时优先使用 `world.create_bodies_batch(&items)` 与 `world.destroy_bodies_batch(&ids)`，按调用顺序原子发布；每步之后检查 `world.events().quarantined`（`QuarantineEvent`），及时记录或回收出现数值异常的刚体与铰接树，避免异常对象静默停摆。
+- **原子批处理生命周期与持久隔离标记**：批量生成或销毁刚体波次时优先使用 `world.create_bodies_batch(&items)` 与 `world.destroy_bodies_batch(&ids)`，按调用顺序原子发布；每步之后检查 `world.events().quarantined`（`QuarantineEvent`），及时记录或回收出现数值异常的刚体与铰接树，避免异常对象静默停摆。2D 与 3D 都会在回滚快照及 `BARYXWLD` 编解码往返中保留 `QUARANTINED` 标记，直到宿主显式移除或重建该刚体。
 - **稀疏写回、插值与瞬移处理**：遍历 `world.moved_bodies()` 而非世界中的全部刚体——休眠刚体与静态刚体不会产生任何移动记录。将完整的宿主实体句柄存入 `BodyDesc::user_data`，写回前校验实体存活。使用累加器余数 `alpha` 在 `record.prev_pose` 与 `record.pose` 之间平滑插值，遇到 `record.teleported == true` 或刚完成回滚恢复时立即贴合目标位姿，避免拖影。
-- **运动学防挤压投影的权衡开关（`SolverConfig::enable_kinematic_containment`）**：默认开启（`true`），当移动中的运动学边界把多层动态刚体压缩超过 `linear_slop` 时，Baryx 会在 CCD 后执行有界（最多 16 轮）的墙面优先脏边沿 NGS 位置投影（无超限挤压时第 0 轮立即退出、零动态传播）。压碎机、紧凑电梯、高密旋转滚筒等需要严格零逃逸的场景建议保持 `true`；若场景中存在大量移动运动学平台且更看重 Box2D v3 / Box3D / Jolt 风格的纯 TGS Soft + bullet CCD 极限吞吐（通过厚墙、更高 `substeps` 或马达动态体承压），可将其设为 `false` 以跳过后处理位置投影。
+- **运动学边界防挤压（`SolverConfig::enable_kinematic_containment`）** 默认开启（`true`）。移动的运动学边界将动态刚体堆挤压超过 `linear_slop` 时，引擎会在 CCD 后执行有界的 NGS 位置投影，优先处理墙面，再沿受影响的接触传播。没有超限挤压时立即退出。压碎机、狭窄电梯和密集旋转容器需要防止刚体逃逸，建议保留默认值。开放场地有大量移动平台且更看重吞吐量时，可设为 `false`，只运行 TGS Soft 与高速物体 CCD。此时可加厚墙体、提高 `substeps` 或改用马达驱动的动态刚体承压。
 
 ## 大世界、流式地形与相对渲染原点桥接
 
@@ -47,7 +47,12 @@
 - **将 `render_origin` 对齐至 2 的幂**（如 `256.0` 或 `512.0` m），因为 2 的幂在 IEEE-754 浮点数中可精确表示，重定位原点不会引入亚毫米级舍入漂移。
 - **跨边界查询全程保持 `f64`**：调用 `cast_ray_f64` 或 `cast_shape` 前在 `f64` 中加上 `render_origin`；拿到命中结果后先在 `f64` 中从 `hit.point` / `hit.witness_target` 减去 `render_origin`，再收窄到 `f32`。
 - **优先使用内置相对原点读取接口**：调用 `RagdollInstance3d::read_world_poses_relative_to`、`RagdollInstance3d::read_local_bone_poses_relative_to`（以及 `ArticulatedRagdoll3d` 对应接口）与 `world.debug_draw_relative_to(render_origin, flags, &mut sink)`，不要将原始 `DVec3` 直接强转为 `Vec3`。
-- **脏美术网格离线烘焙与带 Halo 流式分块**：外部或美术导出的三角网格先离线经 `baryx_vhacd::sanitize_mesh` 清理，并离线烘焙为 `CookedMeshBlob`（`BARYXMSH` v1）/ `CookedCompoundBlob`（`BARYXVHC` v1），避免在仿真线程执行烘焙。开放世界流式地形应在后台线程预备跨区块边界邻接信息，再原子调用 `apply_prepared_halo_patches` / `commit_static_chunks_with_halos`，消除区块接缝处的幽灵边绊脚。
+- **脏美术网格离线烘焙与带 Halo 流式分块**：外部或美术导出的三角网格先离线经 `baryx_vhacd::sanitize_mesh` 清理，并离线烘焙为 `CookedMeshBlob`（`BARYXMSH` v1）/ `CookedCompoundBlob`（`BARYXVHC` v1），避免在仿真线程执行烘焙。开放世界的静态网格分块应在后台线程预备跨区块边界邻接信息，再原子调用 `apply_prepared_halo_patches` / `commit_static_chunks_with_halos`，消除区块接缝处的幽灵边绊脚。
+- **`VoxelGrid3d` 地形接缝与薄子形状的厚度限制**
+  - 通过 `VoxelGrid3d::try_new_with_boundary_halo`、`World3dCore::modify_voxel_cells_with_halo` 或 `set_voxel_boundary_halo` 传入只读的单格邻域 `VoxelBoundaryHalo3d`。它包含 6 个面的位图，还可带上来自对角相邻区块的 12 条棱带。每个区块都能独立剔除接缝内面，精确计算共面（`-1`）或内凹二面角，无需修改邻块。
+  - 全空气区块（`is_empty()`）和被六面邻域完全封住的地下区块（`!has_exposed_surface()`）都是合法的空表面，满足 `local_aabb() == Aabb3::EMPTY`。BVH、查询和窄相都能以 O(1) 跳过它们。挖掉最后一个实心格、回填或回滚均保留原 `ShapeId`。若 `materials` 缺省或所有材质编号均为零，`BARYXWLD` 会省略逐格 `u16` 材质数组，也不扣除对应的 `Vertices` 预算。一个 `16^3` 区块由约 `8.7 KiB` 缩至约 `550 B`。
+  - `Box3d` 和 `Compound` 子形状须满足 `MIN_SHAPE_THICKNESS_3D = 0.005 m`（5 mm），以保证 8 位 Zero-EPA SAT 的数值稳定性。遇到厚度不足 5 mm 的台阶或薄板，请在宿主侧合并盒体或烘焙成带斜面的凸楔体。
+- **四种世界共用泛型适配层**。`World2dCore<Pos: WorldPos2>`（`World2d` / `World2dF64`）与 `World3dCore<P: WorldPos3>`（`World3d` / `World3dF64`）提供对称的步进、查询、`SyncTransactionScratch`、`DeltaEncoder` / `DeltaDecoder` 和 `WorldRecorder` / `WorldReplayer` 接口。`cast_ray`、`project_point`、`query_aabb` 和 `overlap_point` 均返回 `Result`。宿主或回滚库可用一个泛型 trait 驱动四种世界，复用两种精度的适配代码。
 
 ## 空间查询与碰撞过滤语义
 
@@ -199,16 +204,19 @@ Baryx 内部不保留任何自旋锁或隐蔽扩展镜像（`ADR-0021`）。在�
 
 在场景加载阶段预先分配 `World3dSnapshot` / `World2dSnapshot` 槽位（或 `RollbackRing`）、`RagdollPool3d` 容量、`CharacterVirtual` 状态缓冲区以及 `ShapeCastScratch3d`，从而确保稳态步进、快照捕获、状态恢复与空间查询全程零堆分配。
 
-- **预先保留深度回滚池并对齐各端初始容量**：在场景加载期调用 `world.reserve_rollback_capacity(bodies, shapes, pairs, pages)?` 预先保留热缓冲区、宽相候选对与动态 CoW 目录池，使 16–64+ 帧的深度格斗/RTS 回滚环维持稳态零分配。在联机帧同步/回滚会话中，各端应协商一致的初始预留容量与实体创建顺序，保证第 0 帧起 `DigestMode::ExactInternal` 逐比特一致。
-- **组合宿主摘要并在恢复前全量校验**：通过 `RollbackParticipant` 在同一帧捕获世界快照和各宿主持有控制器状态。做联机失步校验时，将 `world.state_digest(DigestMode::ExactInternal)` 与全部参与者的 `state_digest()` 以及宿主侧实体绑定元数据按固定顺序折叠成复合摘要，避免漏检适配层状态。恢复前先校验所有参与者载荷；绑定世界句柄的参与者（如 `RagdollPool3d::restore_with_world`）须在世界恢复之后再恢复。
-- **及时回收被淘汰的 CoW 快照**：向 `RollbackRing::capture_slot_for_step_with` 与 `truncate_after_with` 传入 `|old| world.recycle_snapshot(old)`，立即归还独占 CoW 页与休眠内存块（sleeping slabs）。
-- **在不抹除热启动的前提下软校正权威纠偏**：通过 `world.reconcile_body_state(id, pose, lin_vel, ang_vel, ReconcilePolicy::default())`（返回 `ReconcileOutcome::SoftReconciled` 或 `Teleported`）应用服务器的小幅状态偏差，并用 `snapshot.body_change_flags(&world, id)`（`BodyChangeFlags`）比对保留检查点的差异。
+- **预先保留深度回滚池并校验导入后的候选对预算**：在场景加载期调用 `world.reserve_rollback_capacity(bodies, shapes, pairs, pages)?` 预先保留热缓冲区、宽相候选对与动态 CoW 目录池，使 16–64+ 帧的深度格斗/RTS 回滚环维持稳态零分配。`BARYXWLD` 检查点仅恢复持久接触。导入后，在下一步之前调用 `world.validate_rollback_capacity(bodies, shapes, pairs, pages)?`，或单独调用 `count_awake_candidate_pairs_up_to(limit)?`，按引擎实际的宽相与 `HalfSpace` 配对规则验证候选对预算。在联机帧同步/回滚会话中，各端应协商一致的初始预留容量与实体创建顺序，保证第 0 帧起 `DigestMode::ExactInternal` 逐比特一致。
+- **组合宿主摘要并在恢复前全量校验**：通过 `RollbackParticipant` 在同一帧捕获世界快照和宿主持有的角色、布娃娃及软体状态。角色内存回滚使用零分配的强类型 `CharacterSnapshot2d` / `CharacterSnapshot3d`（`capture_snapshot` / `restore_snapshot`），网络检查点使用 `encode_binary_state` / `decode_binary_state`。做联机失步校验时，将 `world.state_digest(DigestMode::ExactInternal)` 与全部参与者的 `state_digest()` 以及宿主侧实体绑定元数据按固定顺序折叠成复合摘要，避免漏检适配层状态。恢复前先校验所有参与者载荷；绑定世界句柄的参与者（如 `RagdollPool3d::restore_with_world`）须在世界恢复之后再恢复。
+- **及时回收被淘汰的 CoW 快照并复用事务缓冲区**：向 `RollbackRing::capture_slot_for_step_with` 与 `truncate_after_with` 传入 `|old| world.recycle_snapshot(old)`，立即归还独占 CoW 页与休眠内存块（sleeping slabs）。导入检查点、平移原点或批量销毁等多步原子操作可调用 `world.try_sync_transaction_with_scratch(&mut scratch, ...)`，通过 `SyncTransactionScratch2d` / `SyncTransactionScratch3d` 复用快照，稳态零分配。`TransactionError::Operation(E)` 表示操作失败且已回滚，`TransactionError::RescueFailed { cause, rescue }` 表示恢复也失败，须停止使用已受损的状态。业务错误类型无需满足 `E: From<PhysicsError>`。
+- **保留热启动，按策略拒绝过大的纠偏**。调用 `world.reconcile_body_state_with_sleep(id, pose, lin_vel, ang_vel, policy, auth_sleeping)` 同步权威状态及可选的休眠决定。小幅纠偏可保留接触热启动（`ReconcileOutcome::SoftReconciled`），大幅纠偏默认触发瞬移（`Teleported`）。载具使用 `VehicleController3d::reconcile_state_with_sleep(..., wheel_tolerance)`，通过 `WheelReconcileTolerance` 设置车轮容差。若宿主要在超限时整体回滚重演，设置 `policy.on_exceed_threshold = OverThresholdAction::RejectWithoutMutation`。此时超限返回 `Ok(ReconcileOutcome::ExceededThreshold)`，世界、角色和载具均保持原状，无需预先复刻浮点判断或备份整个世界。用 `snapshot.body_change_flags(&world, id)`（`BodyChangeFlags`）比对保留的检查点。
+- **按需启用六阶段日志定位失步**。正常运行时关闭 `enable_determinism_log`，保留静态场景快速路径。二分定位失步时，用 `world.set_determinism_log_enabled(true)` 开启日志，重放可疑帧后传入 `false` 关闭，切换耗时为 O(1)。2D 与 3D 的 `BARYXWLD` 帧均省略临时的 `DeterminismLog` 条目，并在解码时清空日志。
 - **低带宽 `BARYXDLT` v1 增量同步与安全的 `BARYXWLD` v1 中途加入**：高频状态复制使用 `DeltaEncoder2d`/`3d` 与 `DeltaDecoder2d`/`3d`（`BARYXDLT` v1，休眠场景自动收敛为精确 92 字节帧头）；中途加入全量同步使用 `encode_binary_state` / `decode_binary_state`（`BARYXWLD` v1）。所有不可信解码入口（`decode_binary_state`、`CookedMeshBlob::load_bytes`/`from_bytes`、`CookedCompoundBlob::decode_bytes`/`from_bytes`、`WorldReplayer::from_bytes`）均默认强制安全上限 `BinaryLimits::default()`（`32 MiB`、`65,536` 刚体/关节、`131,072` 形状、`1,048,576` 顶点/三角形、`64` 节区，配合累计 `BinaryBudget` 及 `RecordingLimits::max_command_bytes`），超限即返回 `PhysicsError::BinaryLimitExceeded`；仅对受信任的大型归档使用 `*_with_limits` 或 `*_unchecked`。
 - **回滚后缓存清理与确定性输入**：在 `restore_snapshot` 之后丢弃陈旧的 `moved_bodies()` 增量，重置视觉插值基准（`prev_pose = pose`），绝不复用已废弃推测时间线上的 `BodyId`；玩法输入生成全程使用 `verim::math` 并避免依赖 `HashMap` 遍历顺序。
 
 ```rust
-use baryx::character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
-use baryx::core::{ReconcileOutcome, ReconcilePolicy};
+use baryx::character::{
+    CharacterSettings3d, CharacterSnapshot3d, CharacterVirtual3d, UpdateSettings,
+};
+use baryx::core::{OverThresholdAction, ReconcileOutcome, ReconcilePolicy, TransactionError};
 use baryx::d3::*;
 
 fn main() -> Result<(), PhysicsError> {
@@ -223,21 +231,25 @@ fn main() -> Result<(), PhysicsError> {
         crate_id,
         ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?)),
     )?;
-    // 宿主直接持有 CharacterVirtual3d，并通过 RollbackParticipant 与 World3d 同步快照。
+    world.validate_rollback_capacity(64, 64, 128, 64)?;
+    world.reserve_rollback_capacity(64, 64, 128, 64)?;
+
+    // Host owns CharacterVirtual3d and checkpoints it with typed zero-alloc CharacterSnapshot3d.
     let mut player = CharacterVirtual3d::new(
         CharacterSettings3d::default(),
         Vec3::new(0.0, 1.0, 0.0),
     )?;
     let mut commands = CommandBuffer3d::new(0, 0, 1);
     let mut world_snap = World3dSnapshot::default();
-    let mut player_snap = Vec::new();
+    let mut player_snap = CharacterSnapshot3d::default();
+    let mut tx_scratch = SyncTransactionScratch3d::default();
 
-    // 1. 在同一精确 tick 同时捕获世界与宿主持有控制器的快照。
+    // 1. Capture world and host-owned controller together at the exact same tick.
     let _ = world.sync_queries()?;
     world.capture_snapshot(&mut world_snap);
-    player.capture_state(&mut player_snap);
+    player.capture_snapshot(&mut player_snap);
 
-    // 2. 推进一个标准 tick：查询 -> 释放视图 -> 提交命令 -> 步进。
+    // 2. Advance one canonical tick: query -> drop view -> submit -> step.
     let dt = 1.0 / 60.0;
     let step_once = |world: &mut World3d,
                      player: &mut CharacterVirtual3d,
@@ -258,27 +270,49 @@ fn main() -> Result<(), PhysicsError> {
     let predicted_pos = player.position();
     let predicted_digest = world.state_digest(DigestMode::ExactInternal)?;
 
-    // 3. 验证 BARYXWLD v1 中途加入二进制状态的往返一致性。
+    // 3. Verify BARYXWLD v1 late-join binary state round-trip parity.
     let mut wire = Vec::new();
     world.encode_binary_state(&mut wire)?;
     assert_eq!(&wire[..8], b"BARYXWLD");
 
-    // 4. 对小幅动态刚体偏差执行软校正，同时保留接触热启动。
+    // 4. Soft-reconcile small deltas, or reject oversized deltas with zero mutation.
     let pose = world.body_transform(crate_id).unwrap();
     let (v, w) = world.body_velocity(crate_id).unwrap();
-    let outcome = world.reconcile_body_state(
+    let soft = world.reconcile_body_state_with_sleep(
         crate_id,
         BodyPose3d::new(pose.p + Vec3::new(0.02, 0.0, 0.0), pose.q),
         v,
         w,
         ReconcilePolicy::default(),
+        None,
     )?;
-    assert_eq!(outcome, ReconcileOutcome::SoftReconciled);
+    assert_eq!(soft, ReconcileOutcome::SoftReconciled);
 
-    // 5. 校验并同步回滚世界与宿主持有角色，重新同步查询并重放。
-    player.validate_state(&player_snap)?;
+    let strict = ReconcilePolicy {
+        on_exceed_threshold: OverThresholdAction::RejectWithoutMutation,
+        ..Default::default()
+    };
+    let rejected = world.reconcile_body_state_with_sleep(
+        crate_id,
+        BodyPose3d::new(pose.p + Vec3::new(5.0, 0.0, 0.0), pose.q),
+        v,
+        w,
+        strict,
+        Some(true),
+    )?;
+    assert_eq!(rejected, ReconcileOutcome::ExceededThreshold);
+
+    // 5. Atomic scratch transaction cleanly separates host aborts from rescue failures.
+    let aborted = world.try_sync_transaction_with_scratch(&mut tx_scratch, |w| {
+        w.set_determinism_log_enabled(true);
+        w.step(dt).map_err(|_| "step_failed")?;
+        Err::<(), _>("discard_speculative")
+    });
+    assert_eq!(aborted, Err(TransactionError::Operation("discard_speculative")));
+
+    // 6. Rewind world and typed character snapshot together, re-sync queries, and replay.
     world.restore_snapshot(&world_snap)?;
-    player.restore_state(&player_snap)?;
+    player.restore_snapshot(&player_snap)?;
     let _ = world.sync_queries()?;
     step_once(&mut world, &mut player, &mut commands, 1)?;
 
@@ -291,7 +325,7 @@ fn main() -> Result<(), PhysicsError> {
 ## 诊断、调试绘制、离线录制与实时遥测
 
 - **分色、实体/线框与视锥裁剪调试叠加层**：在 `DebugDrawFlags` 上选择 `DebugColorMode::{MotionType, SleepState, Island, ShapeType}` 与 `DebugShapeMode::{Wireframe, Solid, SolidWithWireframe}`（实现默认空操作的 `DebugDraw2d::triangle` / `DebugDraw3d::triangle` 回调，即可渲染外向逆时针绕序 CCW 着色几何体），并按需启用诊断图层（`center_of_mass`、`velocities`、`joint_limits`、`contact_impulses`、`graph_colors`、`articulations`）。通过 `debug_draw_relative_to_in_bounds(render_origin, Some(visible_aabb), flags, &mut sink)` 传入相对相机原点与可见视锥包围盒（在 `World2dF64`、`World3d` 和 `World3dF64` 上接口对称），在大世界下依然保持清晰且复杂度为 O(visible)；并通过各扩展的零分配 `debug_draw_relative_to` 将玩法控制器与刚体世界同屏绘制。
-- **零分配统计、耗时剖析与原地调参**：读取 `world.stats()`（`WorldStats2d` / `WorldStats3d`）与 `world.step_profile()`（`StepProfile2d` / `StepProfile3d`，可配合 `set_profile_clock`），全程不改动任何仿真比特。`World2d` 与 `World3d` 均支持原地 `set_shape_material(...)`（无接触闪烁地更新摩擦、弹性、阻尼与传送带切向速度）及 `set_joint_collide_connected(joint, enabled)`。注意：零质量的动态刚体（未挂载实体形状，或仅挂载零密度传感器且未调用 `set_body_mass_properties`）不会在重力下产生加速度。
+- **零分配统计、耗时剖析与原地调参**：读取 `world.stats()`（`WorldStats2d` / `WorldStats3d`）与 `world.step_profile()`（`StepProfile2d` / `StepProfile3d`，可配合 `set_profile_clock`），全程不改动任何仿真比特。`World2d` 与 `World3d` 均支持原地 `set_shape_material(shape, friction, restitution, rolling_resistance)`（更新摩擦、恢复系数和滚动阻力，保持接触连续）、`set_shape_tangent_speed(shape, speed)`（更新传送带表面速度）及 `set_joint_collide_connected(joint, enabled)`。注意：零质量的动态刚体（未挂载实体形状，或仅挂载零密度传感器且未调用 `set_body_mass_properties`）不会在重力下产生加速度。
 - **离线 1-ULP 失步定位、`BARYXREC`/`BARYXSTR` 与 `LiveInspectorServer`**：当两个节点在 `DigestMode::ExactInternal` 上出现分歧时，离线调用 `diff_world_state_2d(&a, &b)` / `diff_world_state_2d_f64(&a, &b)` / `diff_world_state_3d(&a, &b)`（或对 `BARYXREC` v1 / 流式 `BARYXSTR` v1 录制归档调用 `diff_recordings_2d`/`3d`），精确定位首个出现差异的刚体、坐标轴、速度、形状、关节、接触点或忽略配对直至 `a_bits` / `b_bits`。实时调试时可挂载非阻塞 `LiveInspectorServer::bind("127.0.0.1:9001")`（`capture_live_frame_3d` + `accept_pending()` + `broadcast_frame(&frame)`，基于双向二进制 `BARYXLI1` v1 协议并在 `LiveInspectorSession` 内置 4 MiB 单帧入站保护上限），在浏览器回放器中实时查看桌面端或服务端物理状态。
 
 ```rust
@@ -305,7 +339,7 @@ use baryx::softbody::{
 };
 
 fn main() -> Result<(), PhysicsError> {
-    // 1. 2D 事务式 RAII 拉取步进（提前 drop 即逐比特回滚）。
+    // 1. 2D transactional RAII pull-stepping (early drop rolls back bit-for-bit).
     let mut w2 = World2d::new();
     let d2_before = w2.state_digest(DigestMode::ExactInternal)?;
     {
@@ -319,7 +353,7 @@ fn main() -> Result<(), PhysicsError> {
         step.finish_step()?;
     }
 
-    // 2. 3D RAII 拉取步进、无锁 Read-During-Step 快照、GroupFilterTable 与深度回滚容量预留。
+    // 2. 3D RAII pull-stepping, Read-During-Step snapshot, GroupFilterTable & rollback reserve.
     let mut w3 = World3d::new();
     w3.reserve_rollback_capacity(64, 64, 128, 128)?;
     let mut groups = GroupFilterTable::try_new(4)?;
@@ -339,14 +373,14 @@ fn main() -> Result<(), PhysicsError> {
             &composed_filter,
             None,
         )?;
-        // 写线程推进 w3 期间，read_snap 仍可完全无锁查询冻结纪元。
+        // `read_snap` stays valid and lock-free while the writer steps `w3`.
         let ray = Ray3d { origin: Vec3::new(0.0, 5.0, 0.0), dir: -Vec3::Y, max_t: 10.0 };
         assert!(read_snap.cast_ray(ray, QueryFilter3d::ALL)?.is_some());
         while step.continue_step()? {}
         step.finish_step()?;
     }
 
-    // 3. BARYXDLT 量化增量同步 + 非阻塞 LiveInspectorServer 实时遥测。
+    // 3. `BARYXDLT` quantized delta sync + non-blocking `LiveInspectorServer` telemetry.
     let mut enc = DeltaEncoder3d::try_new(DeltaQuantConfig::default())?;
     let dec = DeltaDecoder3d::new();
     let mut peer = World3d::new();
@@ -369,7 +403,7 @@ fn main() -> Result<(), PhysicsError> {
     let _ = ws.accept_pending();
     let _ = ws.broadcast_frame(&frame);
 
-    // 4. 次级运动 LocalSpaceConfig3d 与 on_teleport() 瞬移重置。
+    // 4. Secondary motion `LocalSpaceConfig3d` + `on_teleport()` reset.
     let strand = HairStrandDesc3d::new(
         vec![Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 1.3, -0.05), Vec3::new(0.0, 1.1, -0.1)],
         0.015,

@@ -15,7 +15,7 @@ cargo add baryx
 
 ```toml
 [dependencies]
-baryx = "0.6"
+baryx = "0.7"
 ```
 
 ## 选择依赖
@@ -36,14 +36,14 @@ baryx = "0.6"
 
 启用 `f64-world` 可额外获得双精度位置坐标的物理世界。需要与外部类型互转、内存布局互操作或 `#![no_std]` 零分配数学/几何序列化时，可分别启用 `glam`、`bytemuck` 与 `serde`。由于 Cargo 特性会在整个依赖图中统一合并，如意外引入了另一维度，可用 `cargo tree -e features` 排查来源。
 
-运行时将 `SolverConfig::enable_determinism_log` 设为 `true` 即可记录确定性检查点，任何包含物理世界的特性组合均支持此功能。
+两个引擎都提供运行时开关。调用 `world.set_determinism_log_enabled(true)` 跟踪重放帧，之后传入 `false` 关闭日志。`SolverConfig::enable_kinematic_containment` 默认为 `true`，用于防止刚体穿出运动学边界。开放式平台的取舍见[世界与步进](/baryx/zh-cn/simulation/worlds-and-stepping/)。
 
 ## 构建 WebAssembly
 
 1. 若仅需 2D 应用，可将 `[dependencies]` 中的门面依赖替换为如下配置：
 
 ```toml
-baryx = { version = "0.6", default-features = false, features = ["2d"] }
+baryx = { version = "0.7", default-features = false, features = ["2d"] }
 ```
 
 2. 安装目标工具链并检查编译：

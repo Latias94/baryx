@@ -15,12 +15,18 @@ import Preview from '../../../../components/Preview.astro';
 | `substeps` | 4 | 面对刚度要求高的堆叠时可适当增加求解子步数 |
 | `enable_warm_starting` | true | 在相邻物理步间保留冲量热启动缓存 |
 | `enable_sleeping` | true | 让静止物理岛退出活跃求解以节省开销 |
-| `hit_event_speed_threshold` | `1.0` m/s | 触发 `ContactEventKind::Hit` 撞击事件的最小法向接近速度 |
+| `hit_event_speed_threshold` | `0.0` m/s | 触发 `ContactEventKind::Hit` 撞击事件的最小法向接近速度 |
 | `enable_restitution_propagation` | false | 配合 `restitution_iterations` 启用多体弹性波传递（牛顿摆场景） |
-| `enable_dynamic_ccd` | false | 在静态/运动学 CCD 之外开启高速动态刚体间 CCD |
+| `enable_dynamic_ccd` | true | 在静态/运动学 CCD 之外开启高速动态刚体间 CCD |
+| `enable_kinematic_containment` | true | 在 CCD 后对移动边界执行有界位置投影 |
+| `enable_determinism_log` | false | 重放时记录各阶段检查点 |
 | `simd_mode` | `Auto` | 选择当前平台支持的 SIMD 后端 |
 
 `World2d::step` 与 `World3d::step` 均默认在调用线程以内联方式运行；如需多线程确定性步进，请向 `step_with_scheduler` 传入公开的 `TaskScheduler`。调度器负责控制并发执行方式，而 `CommandBuffer2d` / `CommandBuffer3d` 则确保来自游戏逻辑的写入操作保持稳定、确定的顺序。
+
+压碎机、狭窄电梯和旋转滚筒建议保留默认开启的 `SolverConfig::enable_kinematic_containment`。运动学边界将刚体堆挤压超过 `linear_slop` 时，求解器会优先投影墙面接触。开放式平台可设为 `false` 跳过这一步，仅使用 TGS Soft 和高速物体 CCD，关闭前请检查墙厚与子步数。
+
+在重放帧前调用 `world.set_determinism_log_enabled(true)` 记录六个阶段的检查点，之后传入 `false` 即可在 O(1) 时间关闭日志。每步检查 `world.events().quarantined`。2D 和 3D 的 `QUARANTINED` 标记均随快照和二进制往返保留，直到宿主移除或重建刚体。
 
 ## 提交单生产者命令
 

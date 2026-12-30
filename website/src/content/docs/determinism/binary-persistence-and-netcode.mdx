@@ -9,19 +9,28 @@ Pair two-tier CoW [rollback snapshots](/baryx/determinism/rollback-snapshots/) w
 
 Both 2D and 3D worlds (`World2d`, `World2dF64`, `World3d`, `World3dF64`) serialize complete authoritative state—including rigid bodies, shapes, joints, sleeping islands, contact warm-starts, generational ID pools, and world-owned user constraints (such as vehicles via `VehicleCodec3d`)—into a single deterministic `BARYXWLD` v1 frame (host-owned `RollbackParticipant` controllers such as characters, ragdolls, and soft bodies serialize alongside the world under the host's own framing):
 
-- `world.encode_binary_state(&mut bytes)` writes a flat canonical little-endian frame starting with magic `b"BARYXWLD"` (with a flat 70-byte `SolverConfig` and flattened shape/constraint layouts).
-- `world.decode_binary_state(&bytes)` (as well as `CookedMeshBlob::load_bytes`, `CookedCompoundBlob::decode_bytes`, and `WorldReplayer::from_bytes`) enforces safe-default `BinaryLimits::default()` automatically (`32 MiB` total bytes, `65,536` bodies/joints, `131,072` shapes, `1,048,576` vertices/triangles, `64` sections, tracked cumulatively via `BinaryBudget`) and restores the world transactionally; malformed payloads or inputs exceeding limits return `PhysicsError::BinaryLimitExceeded { kind, limit, requested }` and leave the target world untouched. For trusted archives that exceed default caps, call `decode_binary_state_with_limits(&bytes, limits)` or `decode_binary_state_unchecked(&bytes)`.
+- `world.encode_binary_state(&mut bytes)?` writes a canonical little-endian frame starting with `b"BARYXWLD"`. The 71-byte `SolverConfig` includes `enable_kinematic_containment`. The frame still says v1, but the layout changed. Re-encode older checkpoints with the v0.7 writer before loading them in v0.7.
+- Both dimensions persist `QUARANTINED` flags and omit transient `DeterminismLog` entries. Decode clears the log. Call `world.set_determinism_log_enabled(true)` to trace a suspect tick and pass `false` afterward. The switch costs O(1).
+- A compact flag tells the decoder whether `VoxelGrid3d` has nonzero cell materials. Without them, a `16^3` chunk uses about 550 B instead of 8.7 KiB. The omitted `u16` array costs no `Vertices` budget.
+- `world.decode_binary_state(&bytes)` (as well as `CookedMeshBlob::load_bytes`, `CookedCompoundBlob::decode_bytes`, and `WorldReplayer::from_bytes`) enforces safe-default `BinaryLimits::default()` automatically (`32 MiB` total bytes, `65,536` bodies/joints, `131,072` shapes, `1,048,576` vertices/triangles, `64` sections, tracked cumulatively via `BinaryBudget`) and restores the world transactionally; inputs exceeding limits return `PhysicsError::BinaryLimitExceeded { kind, limit, requested }` and leave the target world untouched. For trusted archives that exceed default caps, call `decode_binary_state_with_limits(&bytes, limits)` or `decode_binary_state_unchecked(&bytes)`.
 - Decoding into a fresh peer world yields a 0-bit identical `state_digest(DigestMode::ExactInternal)` and bit-exact subsequent stepping.
+
+## Check the imported world before stepping
+
+A checkpoint restores persistent contacts. The next broadphase may produce more pairs. Call `world.validate_rollback_capacity(bodies, shapes, pairs, pages)?` before resuming, or use `world.count_awake_candidate_pairs_up_to(limit)?` to check only the pair budget. The count follows the engine’s pairing rules, including 3D `HalfSpace`, and returns `PhysicsError::CapacityExceeded` as soon as the limit is exceeded.
+
+For an atomic import and validation, run both inside `world.try_sync_transaction_with_scratch(&mut scratch, ...)`. Reuse `SyncTransactionScratch2d` or `SyncTransactionScratch3d`. `TransactionError::Operation(E)` means the previous world was restored. On `TransactionError::RescueFailed { cause, rescue }`, stop using that world and recover from a known good checkpoint. The host error needs no `From<PhysicsError>` implementation.
 
 ## Non-destructive client reconciliation
 
-When an authoritative server correction arrives for a predicted body, avoid blanket `set_body_transform` teleports that discard contact warm-start impulses and wake sleeping stacks. Use `world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)` instead:
+Use `world.reconcile_body_state_with_sleep(id, pose, lin_vel, ang_vel, policy, auth_sleeping)` to apply pose, velocity and an optional authoritative sleep decision together. Pass `None` when the server sends no sleep decision. For a full rewind on excessive error, set `policy.on_exceed_threshold = OverThresholdAction::RejectWithoutMutation` and handle `Ok(ReconcileOutcome::ExceededThreshold)`.
 
 | `ReconcileOutcome` | Meaning |
 | --- | --- |
 | `Skipped` | Effective state already matched within sleep/velocity tolerances |
 | `SoftReconciled` | Within `position_snap_threshold` and `rotation_snap_threshold`; preserves contact warm-starts and updates broadphase proxies incrementally |
-| `Teleported` | Exceeded thresholds (or `preserve_warm_start: false`); resets stale contacts cleanly |
+| `Teleported` | Default for large corrections, clears stale contacts |
+| `ExceededThreshold` | Rejected without changing predicted state, ready for host rewind |
 
 Compare a retained snapshot against the live world without restoring it via `snapshot.body_change_flags(&world, id)` (`BodyChangeFlags::{POSE, VELOCITY, SLEEP, TOPOLOGY, CREATED, DESTROYED}`).
 
@@ -51,6 +60,7 @@ fn main() -> Result<(), PhysicsError> {
 
     let mut client = World3d::new();
     client.decode_binary_state(&bytes)?;
+    client.validate_rollback_capacity(64, 64, 128, 64)?;
     assert_eq!(
         client.state_digest(DigestMode::ExactInternal)?,
         server.state_digest(DigestMode::ExactInternal)?
@@ -69,12 +79,13 @@ fn main() -> Result<(), PhysicsError> {
     // Small authoritative correction preserves contact warm-starts.
     let pose = client.body_transform(ball).unwrap();
     let (v, w) = client.body_velocity(ball).unwrap();
-    let outcome = client.reconcile_body_state(
+    let outcome = client.reconcile_body_state_with_sleep(
         ball,
         BodyPose3d::new(pose.p + Vec3::new(0.02, 0.0, 0.0), pose.q),
         v,
         w,
         ReconcilePolicy::default(),
+        None,
     )?;
     assert_eq!(outcome, ReconcileOutcome::SoftReconciled);
     Ok(())

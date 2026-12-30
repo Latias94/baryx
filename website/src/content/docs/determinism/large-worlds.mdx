@@ -12,11 +12,21 @@ Keep small motions visible far from zero by choosing a position precision and sc
 
 | World | Position | Local solve | Cost |
 | --- | --- | --- | --- |
-| `World3d` | f32 by default | f32 | Rebase large offsets |
+| `World2d` / `World3d` | f32 by default | f32 | Rebase large offsets |
 | `World3dF64` | f64 with `f64-world` | f32 | Wider authoritative positions |
 | `World2dF64` | Double-position API | f32 local motion | Track the local frame |
 
-Enabling `f64-world` adds types without changing `World3d`. For a floating origin call `world.shift_origin(delta)?` at a shared tick and accumulate the removed offset in the host. Shift cached render positions and navigation targets in the same transaction. Rebasing after rounding cannot recover lost detail.
+Enabling `f64-world` adds types without changing `World2d` / `World3d`. For a floating origin call `world.shift_origin(delta)?` at a shared tick and accumulate the removed offset in the host. Shift cached render positions and navigation targets in the same transaction. Rebasing after rounding cannot recover lost detail.
+
+## One adapter for four worlds
+
+`World2dCore<P: WorldPos2>` and `World3dCore<P: WorldPos3>` expose matching stepping, fallible queries, rollback transactions, delta codecs and recording APIs. `World2d` and `World3d` use `Vec2` and `Vec3`. The `f64-world` aliases `World2dF64` and `World3dF64` use `DVec2` and `DVec3`. Keep the position type generic through the host adapter and narrow only at the render boundary.
+
+With `f64-world`, v0.7 adds these aliases in the corresponding modules.
+
+- `d2` — `ExplosionDamageSample2dF64`, `ExplosionScratch2dF64`
+- `d3` — `WorldStep3dF64`, `WorldStepExecutor3dF64`, `WorldRayHit3dF64`, `ReadOnlyQuerySnapshot3dF64`
+- `ragdoll` + `articulation` — `ArticulatedRagdoll3dF64`
 
 ## Stream a height field
 

@@ -37,8 +37,12 @@ fn main() -> Result<(), PhysicsError> {
         w.step(1. / 60.)?;
     }
     println!("{:?}", w.body_transform(ball));
+    let ray = Ray2d { origin: Vec2::Y * 5.0, dir: -Vec2::Y, max_t: 10.0 };
+    if let Some(hit) = w.cast_ray(ray, QueryFilter2d::ALL)? {
+        println!("t = {}", hit.t);
+    }
     Ok(())
 }
 ```
 
-可以尝试在挂载形状前将弹性恢复系数（restitution）设为 0.7，观察弹跳效果并与[形状默认参数](/baryx/zh-cn/simulation/shapes-and-materials/)对照。
+`?` 会传播查询错误。有效射线未命中时返回 `Ok(None)`。可以尝试在挂载形状前将弹性恢复系数（restitution）设为 0.7，观察弹跳效果并与[形状默认参数](/baryx/zh-cn/simulation/shapes-and-materials/)对照。

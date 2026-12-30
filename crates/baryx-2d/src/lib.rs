@@ -21,6 +21,14 @@
 //!   ([JointSpring2d]), custom constraints ([UserConstraint2d]), transactional `BARYXWLD` binary
 //!   state frames ([BinaryLimits]), and RAII pull-model stepping ([WorldStep2d]).
 //!
+//! ## Rollback across precisions
+//!
+//! `World2dCore<Pos>` backs both [World2d] and the optional `World2dF64`. After importing a
+//! checkpoint, call [World2dCore::validate_rollback_capacity] to check next-step pair budgets.
+//! Use [World2dCore::try_sync_transaction_with_scratch] with [SyncTransactionScratch2d] for
+//! atomic edits. [World2dCore::reconcile_body_state_with_sleep] accepts an optional sleep
+//! decision. Set `OverThresholdAction::RejectWithoutMutation` to defer large corrections to replay.
+//!
 //! ## First steps
 //!
 //! ```rust
@@ -32,7 +40,7 @@
 //! world.step(1.0 / 60.0)?;
 //! let center = world.body_transform(id).unwrap().p;
 //! let ray = Ray2d { origin: center, dir: Vec2::X, max_t: 2.0 };
-//! let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap().unwrap();
+//! let hit = world.cast_ray(ray, QueryFilter2d::ALL)?.unwrap();
 //! assert!(hit.started_inside && hit.t == 0.0);
 //! # Ok(()) }
 //! ```
@@ -58,8 +66,8 @@
 //! # Ok(()) }
 //! ```
 //!
-//! To record checkpoints, set [SolverConfig::enable_determinism_log]
-//! to `true` at runtime. Determinism is always on.
+//! Use `world.set_determinism_log_enabled(true)` during replay to record stage checkpoints.
+//! Pass `false` to disable logging in O(1). Determinism is always on.
 //!
 //! ## Cargo features
 //!

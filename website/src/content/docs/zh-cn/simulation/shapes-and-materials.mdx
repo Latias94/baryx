@@ -32,7 +32,9 @@ import Preview from '../../../../components/Preview.astro';
 | `rolling_resistance` | 0 | 抑制滚动的滚动阻力 |
 | `is_sensor` | false | 开启后作为触发器传感器，不产生接触冲量 |
 
-> **运行时材质修改、组合规则与零质量动态刚体**：`World2d` 与 `World3d` 均支持原地调用 **`set_shape_material`**（不触发虚假 `End`/`Begin` 事件抖动）、逐形状 **`CoefficientCombineRule`**（`Average`、`Min`、`Multiply`、`Max`）以及世界级自定义回调 **`set_friction_combiner`** / **`set_restitution_combiner`**；若动态刚体未挂载实体碰撞体（或仅挂载 `density == 0` 的传感器且未覆写质量属性），则其质量为零，不会在重力下加速。
+两个维度都可调用 `set_shape_material(shape, friction, restitution, rolling_resistance)` 原地修改摩擦、恢复系数与滚动阻力，不会触发虚假的 `End`/`Begin` 事件。传送带速度单独用 `set_shape_tangent_speed(shape, speed)` 设置。可以逐形状指定 `CoefficientCombineRule`（`Average`、`Min`、`Multiply`、`Max`），也可安装 `set_friction_combiner` 和 `set_restitution_combiner` 回调。动态刚体若仅有零密度传感器或没有挂载形状，需显式指定质量才能在重力下加速。
+
+`Box3d` 与 `Compound` 子形状须满足 `MIN_SHAPE_THICKNESS_3D = 0.005 m`（5 mm），以保持 Zero-EPA SAT 接触稳定。请合并更薄的板材或烘焙成带斜面的凸楔体。
 
 ## 组装双部件复合体
 
@@ -60,4 +62,12 @@ fn hull(w: &mut World3d) -> Result<BodyId, PhysicsError> {
 
 ## 地形、体素、局部热更新、有效边与背面策略
 
-对于不规则静态表面请使用 `TriMesh3d`，采样地形网格使用 `HeightField3d`，无限解析地面使用 `HalfSpace3d`，方块状 3D 占据网格则使用 **`VoxelGrid3d`**（内置 6 面内部面剔除、12 边共面缝隙抑制、可选逐体素 `u16` 材质 ID、`4×4×4` 分块 BVH4 加速，以及带符号 `ScaledShape3d` 镜像）。若需在运行时炸出弹坑或挖掘体素而无需重建整块地形，可直接调用 **`world.modify_heightfield_samples`** 或 **`world.modify_voxel_cells`**，仅重算受影响的脏块 BVH、唤醒周边休眠刚体并保持 CoW 回滚逐比特一致。有效边（Active edges）机制可将外露边界和锐利特征棱与内部共面三角形接缝区分开来。在场景查询与角色控制器上，可通过 **`BackFaceMode`** 控制三角形单面或双面碰撞行为（`BackFaceMode::IgnoreBackFaces` 与 `BackFaceMode::CollideWithBackFaces`，2D 对应 `BackFaceMode2d`）。构建网格时请共享顶点索引并保持绕序一致——重复边界与裂缝仍可能钩住高速滑过的胶囊体。在接入[流式大世界地形](/baryx/zh-cn/determinism/large-worlds/)前，建议先用浅角度扫掠测试接缝平顺性。
+对于不规则静态表面请使用 `TriMesh3d`，采样地形网格使用 `HeightField3d`，无限解析地面使用 `HalfSpace3d`，方块状 3D 占据网格则使用 **`VoxelGrid3d`**（内置 6 面内部面剔除、12 边共面缝隙抑制、可选逐体素 `u16` 材质 ID、`4×4×4` 分块 BVH4 加速，以及带符号 `ScaledShape3d` 镜像）。若需在运行时炸出弹坑或挖掘体素而无需重建整块地形，可直接调用 **`world.modify_heightfield_samples`** 或 **`world.modify_voxel_cells`**，仅重算受影响的脏块 BVH、唤醒周边休眠刚体并保持 CoW 回滚逐比特一致。
+
+有效边（Active edges）机制可将外露边界和锐利特征棱与内部共面三角形接缝区分开来。在场景查询与角色控制器上，可通过 **`BackFaceMode`** 控制三角形单面或双面碰撞行为（`BackFaceMode::IgnoreBackFaces` 与 `BackFaceMode::CollideWithBackFaces`，2D 与 3D 共用此枚举）。构建网格时请共享顶点索引并保持绕序一致——重复边界与裂缝仍可能钩住高速滑过的胶囊体。在接入[流式大世界地形](/baryx/zh-cn/determinism/large-worlds/)前，建议先用浅角度扫掠测试接缝平顺性。
+
+## 编辑体素区块边界
+
+传入一格厚的 `VoxelBoundaryHalo3d`，包含 6 个面的位图和可选的 12 条对角邻块棱带。面位图用于剔除内部接缝，棱带用于精确计算焊接所需的二面角，全程无需改动邻块。创建时用 `VoxelGrid3d::try_new_with_boundary_halo`，同时编辑格子与边界时用 `world.modify_voxel_cells_with_halo`，只有邻块变化时用 `world.set_voxel_boundary_halo`。
+
+全空气区块（`is_empty()`）和被六面邻域完全封闭的地下区块（`!has_exposed_surface()`）均合法。后者仍可包含实心格。两者都满足 `local_aabb() == Aabb3::EMPTY`，引擎可以 O(1) 跳过。挖掉最后一个实心格、回填或回滚均保留原 `ShapeId`。

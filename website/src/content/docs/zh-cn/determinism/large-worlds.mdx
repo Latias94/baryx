@@ -12,11 +12,21 @@ import Preview from '../../../../components/Preview.astro';
 
 | 世界类型 | 位置精度 | 局部求解 | 代价与约束 |
 | --- | --- | --- | --- |
-| `World3d` | 默认 `f32` | `f32` | 大跨度场景需定期重设浮原点 |
+| `World2d` / `World3d` | 默认 `f32` | `f32` | 大跨度场景需定期重设浮原点 |
 | `World3dF64` | 启用 `f64-world` 后为 `f64` | `f32` | 权威坐标存储宽度更宽 |
 | `World2dF64` | 双精度位置 API | `f32` 局部运动 | 需维护局部渲染参考系 |
 
-启用 `f64-world` 特性只会增量追加双精度类型，不会改变现有 `World3d` 的签名。若采用浮原点方案，请在所有节点约定的公共步进调用 `world.shift_origin(delta)?`，并在宿主侧累加被扣除的偏移量；同时须在同一事务内平移缓存的渲染位置与导航目标。一旦发生过 `f32` 舍入，事后再做原点重定位无法挽回已经损失的精度细节。
+启用 `f64-world` 特性只会增量追加双精度类型，不会改变现有 `World2d` / `World3d` 的签名。若采用浮原点方案，请在所有节点约定的公共步进调用 `world.shift_origin(delta)?`，并在宿主侧累加被扣除的偏移量；同时须在同一事务内平移缓存的渲染位置与导航目标。一旦发生过 `f32` 舍入，事后再做原点重定位无法挽回已经损失的精度细节。
+
+## 四种世界共用适配层
+
+`World2dCore<P: WorldPos2>` 与 `World3dCore<P: WorldPos3>` 在步进、返回 `Result` 的查询、回滚事务、增量编解码和录制方面提供对称接口。`World2d` 和 `World3d` 分别使用 `Vec2` 和 `Vec3`。启用 `f64-world` 后，`World2dF64` 和 `World3dF64` 分别使用 `DVec2` 和 `DVec3`。宿主适配层可保留泛型位置类型，直到渲染边界再收窄精度。
+
+启用 `f64-world` 后，v0.7 在对应模块中提供以下新别名。
+
+- `d2` — `ExplosionDamageSample2dF64`, `ExplosionScratch2dF64`
+- `d3` — `WorldStep3dF64`, `WorldStepExecutor3dF64`, `WorldRayHit3dF64`, `ReadOnlyQuerySnapshot3dF64`
+- `ragdoll` + `articulation` — `ArticulatedRagdoll3dF64`
 
 ## 流式挂载高度场地形
 

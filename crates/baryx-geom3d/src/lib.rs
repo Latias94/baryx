@@ -19,7 +19,12 @@
 //! - [TaperedCylinder3d], [OffsetCenterOfMassShape3d], and [EmptyShape3d] extend convex
 //!   and mass-property modeling alongside [FluidPlane3d] / [submerged_volume_3d] hydrostatics.
 //! - [HeightField3d::try_modify_samples] and [VoxelGrid3d::try_modify_cells] support local
-//!   in-place terrain edits with localized BVH4 refits.
+//!   in-place terrain edits with localized BVH4 refits. [VoxelBoundaryHalo3d] supplies six
+//!   face bitmaps and optional strips for twelve diagonal edges to weld chunk seams.
+//!   All-air and fully halo-sealed [VoxelGrid3d] chunks are valid and return `Aabb3::EMPTY`
+//!   from `local_aabb()`. A sealed chunk can still contain solid cells.
+//! - Respect `MIN_SHAPE_THICKNESS_3D = 0.005 m` for boxes and compound children. Merge
+//!   thinner plates or use a beveled convex wedge to keep contact generation stable.
 //! - [CookedMeshBlob] checks `BARYXMSH` v1 meshes with BLAKE3 and enforces cumulative
 //!   resource ceilings via [CookedMeshBlob::load_bytes_with_budget].
 //!

@@ -26,7 +26,7 @@
 
 ```toml
 [dependencies]
-baryx-core = "0.6"
+baryx-core = "0.7"
 ```
 
 ```rust

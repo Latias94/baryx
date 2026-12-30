@@ -130,6 +130,12 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
+## 在准备步进之前纠偏
+
+调用 `VehicleController3d::reconcile_state_with_sleep`，以原子方式同步底盘位姿、速度、可选的权威休眠状态和车轮采样。服务端未发送休眠状态时传入 `None`。若底盘跳过纠偏，且所有车轮采样都在 `WheelReconcileTolerance` 容差内，车轮也保持不变。`DEFAULT_SOFT` 允许的误差分别为按周期折算的转角 0.01 rad、角速度 0.05 rad/s、悬挂压缩量 0.002 m。`ZERO` 要求完全匹配。
+
+若由宿主决定整体回滚，设置 `policy.on_exceed_threshold = OverThresholdAction::RejectWithoutMutation`。底盘偏差超过软纠偏阈值时，接口会在创建检查点前返回 `Ok(ReconcileOutcome::ExceededThreshold)`，世界与载具均保持原状。
+
 ## 调校顺序
 
 在提高轮胎抓地力之前，先检查满载状态下的离地间隙。悬架触底会将载荷直接冲击到底盘碰撞体上。若底盘持续振荡，可逐步增大阻尼，随后测试制动叠加转向时的表现——复合滑移可能会耗尽轮胎的摩擦圆预算。场景中存在多辆载具时，请先依次对每辆载具调用 `prepare_step`，再统一推进一次物理世界；单个控制器的便捷方法 `step` 内部已包含推进世界的调用。

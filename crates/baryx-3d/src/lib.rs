@@ -18,6 +18,17 @@
 //! - [World3d] always uses f32. `f64-world` adds `World3dF64` for precise positions.
 //!   `shift_origin` subtracts a displacement in world precision and preserves velocities.
 //!
+//! ## Rollback and streamed terrain
+//!
+//! Call [World3dCore::validate_rollback_capacity] after importing a checkpoint. Reuse
+//! [SyncTransactionScratch3d] with [World3dCore::try_sync_transaction_with_scratch] for atomic
+//! edits. With [OverThresholdAction::RejectWithoutMutation], [World3dCore::reconcile_body_state_with_sleep]
+//! returns [ReconcileOutcome::ExceededThreshold] on large corrections without changing the world.
+//!
+//! Pass `VoxelBoundaryHalo3d` to [World3dCore::modify_voxel_cells_with_halo] when editing cells
+//! or [World3dCore::set_voxel_boundary_halo] when only neighbors change. All-air and fully
+//! sealed chunks have no exposed surface and retain their `ShapeId` across edits and rollback.
+//!
 //! ## Fixed tick
 //!
 //! A fixed tick uses the calling thread unless a scheduler is supplied.
@@ -100,8 +111,8 @@
 //! # Ok(()) }
 //! ```
 //!
-//! To record checkpoints, set [SolverConfig::enable_determinism_log]
-//! to `true` at runtime. Determinism is always on.
+//! Use `world.set_determinism_log_enabled(true)` during replay to record stage checkpoints.
+//! Pass `false` to disable logging in O(1). Determinism is always on.
 //!
 //! ## Cargo features
 //!

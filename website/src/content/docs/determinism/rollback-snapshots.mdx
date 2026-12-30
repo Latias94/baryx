@@ -49,11 +49,18 @@ fn main() -> Result<(), PhysicsError> {
 
 For 2D use the symmetric `World2dSnapshot`, `restore_snapshot`, and `state_digest` APIs. Rewind host-side inputs, `RollbackParticipant` controllers, and event deduplication too. Suppress duplicate presentation effects during resimulation.
 
+## Keep the host and world on the same tick
+
+- Save each virtual character in a reusable `CharacterSnapshot2d` or `CharacterSnapshot3d` using `capture_snapshot`. Restore the world first, then call `restore_snapshot` on the character. Use `encode_binary_state` / `decode_binary_state` for wire checkpoints.
+- After a binary import, call `validate_rollback_capacity` before stepping. Persistent contacts alone can undercount the next broadphase. Use `reserve_rollback_capacity` to allocate the pools.
+- Group dependent edits in `try_sync_transaction_with_scratch`. Reuse `SyncTransactionScratch2d` or `SyncTransactionScratch3d` across ticks. `TransactionError::Operation(E)` means rollback succeeded. On `TransactionError::RescueFailed { cause, rescue }`, stop and rebuild from a trusted checkpoint.
+- To isolate a desync, call `world.set_determinism_log_enabled(true)` before replaying the suspect tick. Pass `false` afterward to restore the normal fast path. Neither dimension stores these log entries in `BARYXWLD`.
+
 ## CoW recycling, deep ring budgets, reconciliation, and binary sync
 
 - **Deep rollback directory budgets**: `reserve_rollback_capacity` scales the CoW directory-root pool dynamically from the requested page capacity (reserving pages via `CowPagePool::try_reserve_pages_only` and directory roots via `try_reserve_directories`), eliminating directory-root exhaustion and fallback heap allocations on deep multi-page GGPO rollback rings.
 - **Recycle evicted snapshots**: pass `|old| world.recycle_snapshot(old)` to `RollbackRing::capture_slot_for_step_with` and `truncate_after_with` so exclusive CoW pages and sleeping slabs return immediately without heap churn.
-- **Soft client reconciliation**: use `world.reconcile_body_state(id, pose, v, w, ReconcilePolicy::default())` and `snapshot.body_change_flags(&world, id)` to apply small authoritative corrections without clearing contact warm-starts.
+- **Client reconciliation**. Use `world.reconcile_body_state_with_sleep(id, pose, v, w, policy, auth_sleeping)` for small corrections that preserve contact warm-starts. Set `policy.on_exceed_threshold = OverThresholdAction::RejectWithoutMutation` to keep the prediction intact when the error exceeds tolerance. Compare checkpoints with `snapshot.body_change_flags(&world, id)`.
 - **Late-join, delta sync & save/load**: serialize complete world and world-owned constraint state with `encode_binary_state` / `decode_binary_state` (`BARYXWLD` v1), checkpoint host-owned `RollbackParticipant` payloads alongside it, stream compact body deltas via `BARYXDLT`, and capture offline/live diagnostics with `BARYXREC`.
 
 Read [Binary persistence & netcode](/baryx/determinism/binary-persistence-and-netcode/) for full details, or try [a live rewind](/baryx/showcase/playground/).

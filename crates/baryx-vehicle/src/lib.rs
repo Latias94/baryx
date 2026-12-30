@@ -17,6 +17,15 @@
 //!   [`VehicleDesc3d::rubble_mass_ratio_threshold`], and articulated trailers via
 //!   [`TrailerHitchDesc3d`] / [`attach_trailer_hitch`].
 //!
+//! ## Authoritative corrections
+//!
+//! Call [VehicleController3d::reconcile_state_with_sleep] before preparing the tick to apply
+//! chassis, optional sleep and wheel corrections together. When the chassis is skipped,
+//! [WheelReconcileTolerance] lets wheel spin, angular velocity and suspension compression
+//! stay within a deadband. With `OverThresholdAction::RejectWithoutMutation`, an oversized
+//! chassis correction returns `ReconcileOutcome::ExceededThreshold` without changing the
+//! world or the vehicle.
+//!
 //! ## Fixed tick
 //!
 //! Vehicles use `+Z` forward, `+Y` up, and `+X` right in chassis-local space. Wheels are

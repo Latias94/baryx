@@ -32,7 +32,9 @@ In 2D, `decompose_polygon_2d` splits concave polygons into convex `ConvexPolygon
 | `rolling_resistance` | 0 | Resists rolling |
 | `is_sensor` | false | Switch to trigger detection |
 
-> **Runtime material edits, combine rules & zero-mass bodies**: Both `World2d` and `World3d` support in-place **`set_shape_material`** without triggering spurious `End`/`Begin` event flicker, per-shape **`CoefficientCombineRule`** (`Average`, `Min`, `Multiply`, `Max`) alongside world-level **`set_friction_combiner`** / **`set_restitution_combiner`** callbacks, and dynamic zero-mass safety (bodies with no solid fixtures or only `density == 0` sensors without an explicit mass override do not accelerate under gravity).
+In either dimension, `set_shape_material(shape, friction, restitution, rolling_resistance)` updates contact coefficients in place without spurious `End`/`Begin` events. Set conveyor speed separately with `set_shape_tangent_speed(shape, speed)`. Choose a per-shape `CoefficientCombineRule` (`Average`, `Min`, `Multiply`, `Max`) or install `set_friction_combiner` and `set_restitution_combiner` callbacks. A dynamic body with only zero-density sensors or no fixtures needs an explicit mass override to accelerate under gravity.
+
+For `Box3d` and `Compound` children, respect `MIN_SHAPE_THICKNESS_3D = 0.005 m` (5 mm) for stable Zero-EPA SAT contacts. Merge thinner plates or bake a beveled convex wedge.
 
 ## Assemble a two-part hull
 
@@ -60,4 +62,12 @@ fn hull(w: &mut World3d) -> Result<BodyId, PhysicsError> {
 
 ## Terrain, voxels, local hot-refit, active edges, and back-face policy
 
-Use static `TriMesh3d` for irregular surfaces, `HeightField3d` for sampled terrain grids, `HalfSpace3d` for infinite analytical ground planes, and **`VoxelGrid3d`** for blocky 3D occupancy grids (with 6-face internal face culling, 12-edge flat-seam suppression, optional per-voxel `u16` material IDs, `4×4×4` block BVH4 acceleration, and signed `ScaledShape3d` reflections). To sculpt craters or excavate voxels without rebuilding an entire terrain chunk, call **`world.modify_heightfield_samples`** or **`world.modify_voxel_cells`**, which refit only the dirty local blocks, wake nearby sleeping bodies, and preserve exact CoW rollback. Active edges distinguish exposed boundaries and sharp features from internal triangle seams. Control one-sided versus two-sided triangle behavior on queries and characters via **`BackFaceMode`** (`BackFaceMode::IgnoreBackFaces` vs `BackFaceMode::CollideWithBackFaces`, with `BackFaceMode2d` in 2D). Share vertex indices and keep winding consistent. Duplicated borders and cracks can still catch a moving capsule. Test seams with shallow sweeps before [streaming terrain](/baryx/determinism/large-worlds/).
+Use static `TriMesh3d` for irregular surfaces, `HeightField3d` for sampled terrain grids, `HalfSpace3d` for infinite analytical ground planes, and **`VoxelGrid3d`** for blocky 3D occupancy grids (with 6-face internal face culling, 12-edge flat-seam suppression, optional per-voxel `u16` material IDs, `4×4×4` block BVH4 acceleration, and signed `ScaledShape3d` reflections). To sculpt craters or excavate voxels without rebuilding an entire terrain chunk, call **`world.modify_heightfield_samples`** or **`world.modify_voxel_cells`**, which refit only the dirty local blocks, wake nearby sleeping bodies, and preserve exact CoW rollback.
+
+Active edges distinguish exposed boundaries and sharp features from internal triangle seams. Control one-sided versus two-sided triangle behavior on queries and characters via **`BackFaceMode`** (`BackFaceMode::IgnoreBackFaces` vs `BackFaceMode::CollideWithBackFaces`, shared by 2D and 3D). Share vertex indices and keep winding consistent. Duplicated borders and cracks can still catch a moving capsule. Test seams with shallow sweeps before [streaming terrain](/baryx/determinism/large-worlds/).
+
+## Edit voxel chunk boundaries
+
+Supply a one-cell `VoxelBoundaryHalo3d` with six face bitmaps and optionally 12 diagonal edge strips. The faces cull internal seams and the strips resolve the dihedral angles for edge welding without modifying neighboring chunks. Use `VoxelGrid3d::try_new_with_boundary_halo` at creation, `world.modify_voxel_cells_with_halo` for a combined edit or `world.set_voxel_boundary_halo` when only a neighbor changes.
+
+An all-air chunk (`is_empty()`) and a buried chunk sealed by all six halo faces (`!has_exposed_surface()`) are both valid. A sealed chunk can still contain solid cells. Both return `local_aabb() == Aabb3::EMPTY` and are skipped in O(1). Mining the final cell, refilling it and rolling back preserve the same `ShapeId`.

@@ -37,8 +37,12 @@ fn main() -> Result<(), PhysicsError> {
         w.step(1. / 60.)?;
     }
     println!("{:?}", w.body_transform(ball));
+    let ray = Ray2d { origin: Vec2::Y * 5.0, dir: -Vec2::Y, max_t: 10.0 };
+    if let Some(hit) = w.cast_ray(ray, QueryFilter2d::ALL)? {
+        println!("t = {}", hit.t);
+    }
     Ok(())
 }
 ```
 
-Try setting restitution to 0.7 before attachment. Compare the bounce with [shape defaults](/baryx/simulation/shapes-and-materials/).
+The `?` propagates query errors. A valid ray that misses returns `Ok(None)`. Try setting restitution to 0.7 before attachment. Compare the bounce with [shape defaults](/baryx/simulation/shapes-and-materials/).

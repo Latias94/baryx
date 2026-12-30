@@ -21,7 +21,7 @@
 
 ```toml
 [dependencies]
-baryx-foundation = "0.6"
+baryx-foundation = "0.7"
 ```
 
 ```rust

@@ -15,12 +15,18 @@ A tick separates ordered game input from published simulation output.
 | `substeps` | 4 | Increase solve work for stiff stacks |
 | `enable_warm_starting` | true | Preserve impulses between ticks |
 | `enable_sleeping` | true | Keep resting islands out of the active solve |
-| `hit_event_speed_threshold` | `1.0` m/s | Minimum normal approach speed emitting `ContactEventKind::Hit` |
+| `hit_event_speed_threshold` | `0.0` m/s | Minimum normal approach speed emitting `ContactEventKind::Hit` |
 | `enable_restitution_propagation` | false | Multi-pass elastic wave propagation (`restitution_iterations`) for Newton's cradles |
-| `enable_dynamic_ccd` | false | Dynamic-vs-dynamic continuous collision detection alongside static/kinematic CCD |
+| `enable_dynamic_ccd` | true | Dynamic-vs-dynamic continuous collision detection alongside static/kinematic CCD |
+| `enable_kinematic_containment` | true | Bounded position projection after CCD for moving walls |
+| `enable_determinism_log` | false | Record stage checkpoints during replay |
 | `simd_mode` | `Auto` | Select a supported backend |
 
 Both `World2d::step` and `World3d::step` run inline on the calling thread; pass a `TaskScheduler` to `step_with_scheduler` for deterministic multi-threaded stepping. A scheduler controls execution, while `CommandBuffer2d` / `CommandBuffer3d` give game writes a stable order.
+
+Leave `SolverConfig::enable_kinematic_containment` enabled for crushers, tight elevators and rotating drums. When moving boundaries compress a pile beyond `linear_slop`, the solver projects wall contacts first. Open platforms can use `false` to skip this pass and rely on TGS Soft and bullet CCD. Review wall thickness and substeps before disabling containment.
+
+Use `world.set_determinism_log_enabled(true)` to capture six stage checkpoints on a replay tick. Pass `false` afterward to disable logging in O(1). Inspect `world.events().quarantined` each tick. In both dimensions the `QUARANTINED` flag survives snapshots and binary round trips until the host removes or recreates the body.
 
 ## Submit one producer
 

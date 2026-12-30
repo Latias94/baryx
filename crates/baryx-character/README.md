@@ -49,9 +49,10 @@ characters, and `f64-world` for double-precision world positions. The crate is
 ## Rollback and allocation
 
 Register the same immutable shape palette and one-way rules on every peer. Each
-controller is an independent `baryx_core::RollbackParticipant`. Capture and restore
-its bytes alongside the world snapshot. The standalone `capture_state` method
-replaces the buffer contents, while the trait method appends to a host stream.
+controller is an independent `baryx_core::RollbackParticipant`. For local rollback, pair
+`CharacterSnapshot2d` or `CharacterSnapshot3d` with the world snapshot and use
+`capture_snapshot` / `restore_snapshot`. For wire checkpoints, use
+`encode_binary_state` / `decode_binary_state`.
 Validate each payload before restoring a batch. Use `state_digest()` to compare
 controller state without allocating a byte buffer. Call `shift_origin` with the
 same coordinate delta when rebasing absolute positions. A change to the 2D hybrid

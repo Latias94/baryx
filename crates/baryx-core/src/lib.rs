@@ -13,6 +13,14 @@
 //! slots before play. Use [rollback::DigestMode::ExactInternal] to compare full replay
 //! state, including contact caches, and [rollback::DigestMode::Semantic] for observable motion.
 //!
+//! ## Reconciliation and transactions
+//!
+//! Set [ReconcilePolicy::on_exceed_threshold] to [OverThresholdAction::RejectWithoutMutation]
+//! when the host needs to rewind on large corrections. [ReconcileOutcome::ExceededThreshold]
+//! leaves the prediction intact. For atomic world edits, [TransactionError::Operation] carries
+//! the host error after a successful rollback. [TransactionError::RescueFailed] carries both
+//! errors and requires the host to stop using the damaged state.
+//!
 //! ## First steps
 //!
 //! ```rust

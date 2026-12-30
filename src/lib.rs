@@ -46,6 +46,24 @@
 //! Keep local coordinates small with `shift_origin` or select `f64-world` for large
 //! absolute positions. Both approaches keep local solver arithmetic in `f32`.
 //!
+//! ## Checkpoints and authoritative corrections
+//!
+//! Use `World2dCore<P>` or `World3dCore<P>` for precision-generic host code. After importing
+//! `BARYXWLD`, call `validate_rollback_capacity` to include next-step candidate pairs.
+//! For atomic edits, `try_sync_transaction_with_scratch` reuses snapshot storage and
+//! returns [core::TransactionError] to distinguish an aborted operation from a failed restore.
+//! Capture `CharacterSnapshot2d` or `CharacterSnapshot3d` alongside the world for local replay.
+//!
+//! Use `reconcile_body_state_with_sleep` for small corrections that retain contact warm-starts.
+//! With [core::OverThresholdAction::RejectWithoutMutation], a large correction returns
+//! [core::ReconcileOutcome::ExceededThreshold] and leaves the host free to rewind.
+//!
+//! ## Streaming voxel terrain
+//!
+//! Supply `VoxelBoundaryHalo3d` to cull shared faces without editing neighboring chunks.
+//! Empty and fully sealed `VoxelGrid3d` chunks keep their shape handles. `BARYXWLD` omits
+//! all-zero cell material arrays, so a material-free `16^3` chunk takes about 550 bytes.
+//!
 //! ## First steps
 //!
 //! ```rust
@@ -135,8 +153,8 @@
 //! # fn main() {}
 //! ```
 //!
-//! To record checkpoints, set [core::solver_sets::SolverConfig::enable_determinism_log]
-//! to `true` at runtime. Determinism is always on.
+//! Use `world.set_determinism_log_enabled(true)` during replay to record stage checkpoints.
+//! Pass `false` to disable logging in O(1). Determinism is always on.
 //!
 //! ## Safety & Unsafe Confinement
 //!
@@ -173,7 +191,7 @@
 //! | `vhacd` | Include deterministic pure-Rust offline convex decomposition (`baryx-vhacd`). |
 //! | `glam` | Provide component conversions at the math boundary. |
 //! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
-//! | `serde` | Enable `no_std` zero-allocation `Serialize`/`Deserialize` on `verim` math types. |
+//! | `serde` | Forward `serde` to `verim` math and enabled geometry crates for `no_std` serialization of supported types. |
 //!
 //! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 

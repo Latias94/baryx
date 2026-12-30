@@ -130,6 +130,12 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
+## Reconcile before preparing a tick
+
+Call `VehicleController3d::reconcile_state_with_sleep` to apply chassis pose, velocities, optional authoritative sleep state and wheel samples atomically. Supply `None` if the server omits sleep. If the chassis correction is skipped, the wheels also stay unchanged when every sample falls within `WheelReconcileTolerance`. `DEFAULT_SOFT` allows 0.01 rad of wrapped spin, 0.05 rad/s of angular velocity and 0.002 m of suspension compression. `ZERO` requires an exact match.
+
+For a host-managed rewind, set `policy.on_exceed_threshold = OverThresholdAction::RejectWithoutMutation`. If the chassis exceeds its soft thresholds, the call returns `Ok(ReconcileOutcome::ExceededThreshold)` before taking a checkpoint and changes neither world nor vehicle.
+
 ## Tune in order
 
 Check loaded clearance before increasing grip. A bottomed suspension transfers load to the hull. Raise damping gradually if the chassis oscillates, then test braking while turning. Combined slip can exhaust the tire budget. For multiple vehicles call `prepare_step` on each and advance the world once. Each controller's convenience `step` already advances the world.

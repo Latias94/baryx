@@ -52,13 +52,14 @@
 
 ## 为什么选择 Baryx？
 
-- **回滚期间全程保持 SIMD 开启。** 在相同的固定输入与配置下，跨 `Scalar4`、`Sse2`、`Avx2`（8 路宽）、`Neon` 与 `Wasm128` 以及 1–16 个工作线程保持逐比特一致仿真——已通过 **3,098** 项工作区测试、**118/118** 项 Miri 零 UB 检查（`verim` + `baryx-core`）、Windows x86-64 AVX2 与 Apple Silicon AArch64 NEON 之间 **26/26** 项逐比特一致的 `parity_v1` BLAKE3 摘要校验、`verim` 三平台实机硬件一致校验（`x86_64`、Apple Silicon `aarch64`、`wasm32-wasip1 +simd128` via `wasmtime`）、53 项真实工作室问题回归测试、**256 KiB** 未优化 Debug 线程栈预算门禁，以及 **18/18** 个 WebAssembly 场景验证。
-- **只为你发布的 crate 付费。** `baryx-2d` 与 `baryx-3d` 按维度严格隔离（`#![no_std]` + `alloc`），13 个工作区库中有 11 个强制启用 `#![forbid(unsafe_code)]`（由 CI 中的 `ci/check_boundaries.py` 强制门禁；库代码中的 `unsafe` 仅严格收口于 `verim` 的 SIMD/`fp_guard` 以及 `baryx-core` 的 `disjoint` 图着色散射写入与常驻线程池，并通过 Miri 零 UB 审计），零内部自旋锁与隐蔽镜像（`ADR-0021`），核心结构全堆化瘦身（`World3d` 仅 920 B、`World3dSnapshot` 仅 56 B），无 C++ 工具链依赖，也无强制 ECS 绑定。
-- **零分配回滚、无锁步进期并发查询、网络纠偏与二进制持久化。** 两级写时复制（CoW）快照（`capture_snapshot`、`restore_snapshot`、`recycle_snapshot`、`RollbackRing` 与通过 `reserve_rollback_capacity` 自动计算的动态 CoW 目录池预算）在三大桌面平台共享未变更页并维持 0 稳态分配；`ReadOnlyQuerySnapshot3d` 支持步进期间完全无锁的并发射线/扫掠查询；宿主持有控制器（`CharacterVirtual`、`RagdollPool3d`、`ArticulatedRagdoll3d`、`SoftBodyController3d`）通过无锁 `RollbackParticipant<P>` 接入回滚；非破坏性 `reconcile_body_state` + `BodyChangeFlags` 在不重置接触热启动的前提下平滑纠偏；`BARYXDLT` 量化帧用于低带宽增量同步；扁平规范二进制 `BARYXWLD` v1 `encode_binary_state` / `decode_binary_state`（默认自动启用安全 `BinaryLimits` 预算；`E10` Full 约 314 MiB/s 编码、约 236 MiB/s 解码）配合 `BARYXREC`/`BARYXSTR` 离线双端 1-ULP 回放与双向二进制 `BARYXLI1` 浏览器实时 WebSocket 调试器闭环解决中途加入与失步排查。
-- **一流的 2D / 3D 几何体、地形与宽 SIMD 求解器。** `baryx-2d` 与 `baryx-3d` 均提供 8 路宽 SIMD 接触与刚体关节求解器、统一 RAII 拉取步进（`WorldStep2d` / `WorldStep3d`，通过 `begin_step`/`continue_step`/`continue_step_batched`/`finish_step` 推进并在提前 `drop` 时自动回滚）、无世界纯几何工具套件（`StaticScene2d`/`3d`、`PolylineBvh2d`、`TriangleBvh3d`、`try_project_point`、`shape_distance`、`split_mesh_by_plane_3d`）、`ContactEventKind::Hit` 速度阈值事件、径向爆炸 `explode`、`CoefficientCombineRule` 与自定义材质组合回调、`enable_restitution_propagation`、`enable_dynamic_ccd`、可断裂关节（`JointBrokenEvent`）、浮力与可变复合体。`baryx-2d` 新增 `Wheel`/`Filter`/`Mover`/`Pogo` 关节、统一 `JointSpring2d`、`UserConstraint2d`、`ChainDesc2d`、`decompose_polygon_2d` 与 `apply_wind`；`baryx-3d` 新增 `PathConstraint3d`、`TaperedCylinder3d`、`OffsetCenterOfMassShape3d`、`EmptyShape3d`、支持局部热更新的 `HeightField3d`/`VoxelGrid3d`、QBVH4 `TriMesh3d`、`HalfSpace3d`、`TaperedCapsule3d`、Featherstone RNEA/IK 铰接树以及支持 `Voxel` + CoACD 级 `MeshCut` 与 `BARYXVHC` 缓存的纯 Rust `baryx-vhacd`。
-- **兼顾开放世界超大坐标与 SIMD 性能。** 既可使用统一的相对 `shift_origin(delta)` 对 `f32` / `f64` 世界执行原点平移，也可启用 `f64-world`（`World2dF64` / `World3dF64`）获得双精度位置、横跨刚体与铰接体的 `f64` 空间查询（`cast_ray_f64_all_targets`）、后台地形/体素区块流式加载以及内置相对原点读回。
-- **玩法扩展、二次元柔体次级运动与成熟引擎可观测性。** 提供可组合的 `baryx-character`（完整接触回调、击退、攀爬边缘探测、姿态切换与游泳）、`baryx-vehicle`（轮式/摩托/履带、Pacejka/自定义轮胎曲线、三阶段钩子、ABS/TCS/ESC、空动、自回正与拖车耦合）、`baryx-ragdoll`（RNEA/IK 铰接、双空间控制、闭环约束、局部布娃娃与断肢分离）与 `baryx-softbody`（局部空间惯性缩放、Cosserat 弹性杆双马尾/头发、`LocalCollider3d` 身体代理、各向异性多层布料、`ClothProxySkinning3d`、`WindZone3d`、`TearMode::VertexSplit`、塑性形变、Neo-Hookean FEM 与 LOD）——并配套 `DebugColorMode`、`DebugShapeMode`、`StepProfile2d`/`StepProfile3d`、`BARYXREC` 1-ULP 诊断与实时 WebSocket 调试器。
-- **独立的确定性数学库（`verim`）。** [verim](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md) 通过 `verim-vX.Y.Z` 独立发版：`#![no_std]`、零堆分配、零强制依赖、MSRV 1.85，支持可选零分配 `serde`、5 后端 `f32`/`f64` SIMD、虚拟 8 通道切片归约与安全域切片映射、领域无关 `_eps` 阈值重载、宽 SIMD 超越函数、4 字节四元数量化、二进 `i64` 大世界晶格量化以及三平台实机硬件一致校验（`0x3c70ddd09aecfda7` / `0xaa2e6373e1605cbe`）。
+- **跨平台逐比特回放。** 固定输入和配置相同时，`Scalar4`、`Sse2`、`Avx2`（8 路）、`Neon` 与 `Wasm128` 在 1–16 个工作线程下产生相同结果。回滚期间可继续使用 SIMD。
+- **一套适配层支持四种世界。** `World2dCore<P>` 与 `World3dCore<P>` 提供对称的步进、查询、录制和回滚接口。默认世界使用 `f32`，`f64-world` 额外提供双精度位置。两个引擎按维度隔离，支持 `no_std` + `alloc`，无需 C++ 工具链或指定 ECS。
+- **按帧回滚世界和角色。** 预留容量后，写时复制快照和强类型 `CharacterSnapshot2d` / `CharacterSnapshot3d` 支持稳态零分配回滚。导入检查点后用 `validate_rollback_capacity` 校验下一步候选对预算。`try_sync_transaction_with_scratch` 复用缓冲区，`TransactionError` 区分操作失败后成功回滚与恢复本身失败。
+- **由宿主决定何时重演。** `reconcile_body_state_with_sleep` 在小幅纠偏时保留接触热启动。设置 `OverThresholdAction::RejectWithoutMutation` 后，超限返回 `ReconcileOutcome::ExceededThreshold`，保留预测状态。用 `BARYXDLT` 传送增量，按需调用 `set_determinism_log_enabled` 定位失步。
+- **流式编辑体素地形。** `VoxelBoundaryHalo3d` 提供邻块占据信息，可剔除内部接缝并焊接棱边。`VoxelGrid3d` 挖空或被六面封闭后仍保留 `ShapeId`。无非零材质的 `16^3` 区块在 `BARYXWLD` 中约占 550 B。
+- **按场景选择运动学边界处理。** 8 路 SIMD 接触与关节求解器支持 RAII 分段步进。`SolverConfig::enable_kinematic_containment` 默认开启，适用于滚筒或压碎机。开放式移动平台可关闭它以跳过 CCD 后的位置投影。
+- **按需组合玩法扩展。** 角色、载具、布娃娃和软体支持固定步进与回滚。`ReadOnlyQuerySnapshot3d` 支持步进期间无锁查询，`BARYXREC` 与浏览器实时调试器可用于排查回放分歧。
+- **独立的确定性数学库。** [verim](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md) 支持 Rust 1.85+ 和 `no_std`，无需分配器或强制依赖，提供 `f32` / `f64` SIMD、四元数量化与可选的 `serde`。
 
 ## 30 秒快速上手
 
@@ -74,7 +75,7 @@ cargo run --locked --example hello_3d
 
 ```toml
 [dependencies]
-baryx = "0.6"
+baryx = "0.7"
 ```
 
 ### 2D · 让一个圆形自由下落一步
@@ -116,34 +117,68 @@ fn main() -> Result<(), PhysicsError> {
 
 ## 基准测试
 
-以下数据来自 [跨引擎基准测试套件](https://github.com/Latias94/baryx/tree/main/bench/compare) 的顺序 Release 实测（`v0.6.0`，Intel Core i7-11700 8C/16T AVX2，Windows 11 x64，Rust 1.100.0，MSVC；Jolt 5.7.0 开启 `CROSS_PLATFORM_DETERMINISTIC=ON`）。全部 7 个引擎列共享同一套 C17 场景生成器、默认求解参数（未做单场景特调）与独立的 `f64` 稳定性判据（oracle）。**数值越低越快**；**`FAIL`** 表示引擎违反了共享的穿透、漂移、关节误差、穿隧或休眠门禁（并非崩溃），不参与优胜统计。
+v0.7 的 `physics-compare --suite core` 在 CPU 空闲时顺序运行，环境为 Intel Core i7-11700（8C/16T，AVX2）、Windows 11 x64、Rust 1.100.0 和 MSVC Release。Jolt 5.7.0 启用 `CROSS_PLATFORM_DETERMINISTIC=ON`。[对比框架](https://github.com/Latias94/baryx/tree/main/bench/compare)使用默认求解器参数、统一的 C17 场景和独立的 `f64` 稳定性验证器。耗时越低越快。`FAIL` 表示未达稳定性门槛，不参与排名。
 
-### 稳定性门禁通过率总览（`physics-compare --suite core`，默认参数）
+### v0.7 稳定性测试结果
 
-| 套件 | 场景行 | Baryx 0.6 | Box3D / Box2D | PhysX 5.1.3 TGS | Rapier 0.36.1 | Jolt 5.7.0 (Det) |
+| 套件 | Baryx 通过数 | 覆盖范围 |
+| --- | ---: | --- |
+| 空间查询 | **7 / 7** | 4 项 3D、3 项 2D，其中 5 项最快 |
+| 3D 仿真 | **20 / 22** | 12 项单线程、10 项八线程 |
+| 2D 仿真 | **8 / 12** | 单线程与八线程 |
+| 仿真合计 | **28 / 34** | Box3D/Box2D、PhysX、Rapier 和 Jolt 通过 6–10 / 34 项 |
+
+Baryx 未通过的六项来自以下三个场景，各涉及单线程与八线程两次运行。
+
+- `3D-Tumbler-2k` 要求 `moving_fraction` 至少为 80%。Baryx 为 68.0%，Jolt 为 69.7%，Box3D 为 69.5%，PhysX 为 71.1%，Rapier 为 68.9%。只有 Baryx 实现零逃逸，峰值穿透为 14.97 mm。
+- `2D-Tumbler-1k` 的运动占比仅为 46.5%，同样未达标，零逃逸，穿透为 5.10 mm。
+- `2D-RainChurn-1k` 因软约束的柔顺性短暂下沉，偏移为 -46.1 / -52.1 mm（1T / 8T），在三帧内恢复，零逃逸。
+
+本次采用默认的 `SolverConfig::enable_kinematic_containment = true`。当运动学边界挤压刚体堆时，引擎在 CCD 后执行有界位置投影。压碎机和滚筒建议保留默认值。开放式移动平台可设为 `false`，跳过投影，仅使用 TGS Soft 和高速物体 CCD 以提高吞吐量。
+
+### 空间查询（1T，ns/次）
+
+| 负载 | Baryx 0.7 | 相对 v1 | PhysX | Rapier | Jolt | Box3D / Box2D |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **3D 仿真**（12×1T + 10×8T） | 22 | **20 / 22（第 1）** | 8 / 22（Box3D 0.2.0） | 8 / 22 | 8 / 22 | 6 / 22 |
-| **2D 仿真**（1T + 8T） | 12 | **10 / 12（第 1）** | 5 / 12（Box2D 3.3.0） | — | 2 / 12 | — |
-| **空间查询**（4×3D + 3×2D） | 7 | **7 / 7** | **7 / 7** | **4 / 4**（3D） | **7 / 7** | **4 / 4**（3D） |
+| `3D-Raycast-50k` | **255.3** | -55.7% | 489.5 | 592.9 | 728.0 | 818.8 |
+| `3D-RayMesh-128k` | 517.8 | -37.6% | **299.9** | 599.9 | 454.3 | 615.2 |
+| `3D-CapsuleSweep-50k` | 800.7 | -40.2% | **717.9** | 1605.3 | 1006.8 | 1026.3 |
+| `3D-BoxOverlap-50k` | **250.7** | -63.3% | 520.0 | 506.7 | 1625.6 | 918.4 |
+| `2D-Raycast-10k` | **201.5** | -22.9% | — | 340.8 | — | 402.0 |
+| `2D-CapsuleSweep-10k` | **305.2** | -60.8% | — | 678.6 | — | 694.3 |
+| `2D-BoxOverlap-10k` | **129.2** | -37.2% | — | 184.4 | — | 473.9 |
 
-`3D-HeavyOnLight-100`、`3D-MixedMesh-2k`、`3D-RainChurn-2k` 与 `3D-Stacks-5k` 在默认配置下仅 Baryx 0.6 全部通过。
+### 精选仿真（每步 p50，ms）
 
-### 精选 `v0.6.0` 物理仿真与空间查询负载（每步 `p50 ms` / 单次查询 `ns`）
+成对数值按 1T / 8T 排列。休眠和 CCD 仅列 1T。破折号表示未列出数据，加粗表示表中通过验证的最快成绩。
 
-| 负载 | 线程数 | Baryx 0.6 | 同机通过引擎对照（同一套 Oracle） |
-| --- | ---: | ---: | --- |
-| `3D-OneIsland-4k`（4k 耦合孤岛） | 1T / 8T | **6.28 / 1.86 ms** | **1T 与 8T 双项第 1**（Box3D 16.45 / 2.75，Rapier3D 16.94 / 2.84；PhysX 与 Jolt FAIL） |
-| `3D-JointGrid-10k`（19.8k 关节） | 1T / 8T | 17.68 / 4.87 ms | Box3D **17.17 / 3.81**；Rapier3D、PhysX 与 Jolt 均 FAIL |
-| `3D-Pyramid-5k`（5k 盒体） | 1T / 8T | 13.18 / 3.63 ms | 快于 Rapier3D（14.64 / 4.33）；PhysX 11.83 / 3.11，Jolt 15.70 / 3.48，Box3D **5.48 / 1.76** |
-| `3D-Sleeping-50k`（50k 休眠刚体） | 1T | 0.319 ms | **比 PhysX（0.508）与 Jolt（0.547）快 1.6–1.7×**；Box3D **0.107**；Rapier3D FAIL |
-| `3D-ManyIslands-4k`（4k 刚体） | 1T / 8T | 6.85 / 1.54 ms | 8T 快于 Rapier3D（1.77）；PhysX 1.46，Box3D 1.08，Jolt **0.89** |
-| `3D-MeshDrop-4k`（32k 三角面网格） | 1T / 8T | 24.79 / 5.06 ms | 0 逃逸（Jolt FAIL）；Rapier3D 8.45 / 2.58，PhysX 4.78 / 1.55，Box3D **2.66 / 0.73** |
-| `3D-CCD-Wall`（10k 子弹） | 1T | 30.99 ms | 接近 PhysX（27.83）；Jolt **7.08**；Rapier3D 与 Box3D 均 FAIL |
-| `2D-JointGrid-10k`（19.8k 关节） | 1T / 8T | **4.75** / 2.88 ms | **1T 比 Box2D（10.80）快 2.27×**；Box2D 8T **1.58**；Rapier2D FAIL |
-| `2D-CCD-Wall`（10k 子弹） | 1T | **26.68 ms** | **比 `v0.5.1` 快 3.0×**，唯一通过的 2D 引擎（Box2D 与 Rapier2D 均 FAIL） |
-| `2D-Sleeping-10k`（10k 休眠刚体） | 1T | 0.131 ms | Box2D **0.050**；Rapier2D FAIL |
-| `3D-CapsuleSweep-50k`（10k 扫掠） | 1T | **526 ns** | **全场第 1**（空载对比 PhysX 794、Jolt 827、Box3D 1,081、Rapier3D 1,563 ns；带载 `552 ns` 对比 PhysX 723 / Rapier 1,614） |
-| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | 391 / 304 ns* | 延迟批量 SAH 建树（`2D-RainChurn-1k` `mut = 79.1 us`；`*` 采自 ~22% 后台 CPU 负载） |
+#### 3D 仿真
+
+| 负载 | Baryx 0.7 | PhysX | Rapier | Jolt | Box3D |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `3D-OneIsland-4k` | **4.49 / 1.50** | FAIL | 19.55 / 4.00 | FAIL | 20.72 / 3.85 |
+| `3D-JointGrid-10k` | **12.22 / 4.25** | FAIL | FAIL | FAIL | 47.55 / 119.81 |
+| `3D-Pyramid-5k` | 13.90 / 4.00 | **10.51** / 3.30 | — / 4.86 | — / 4.07 | 10.59 / **2.65** |
+| `3D-Stacks-5k` | **7.75 / 2.16** | FAIL | FAIL | FAIL | FAIL |
+| `3D-Sleeping-50k` | 0.330 | 0.55 | FAIL | 0.87 | **0.21** |
+| `3D-ManyIslands-4k` | 5.15 / 1.54 | — / 1.36 | — / 1.96 | — / **1.29** | — / 34.91 |
+| `3D-MeshDrop-4k` | 13.81 / 3.07 | 8.32 / 2.50 | 8.17 / 3.04 | FAIL | **3.22 / 0.84** |
+| `3D-MixedMesh-2k` | **27.14 / 7.80** | FAIL | FAIL | FAIL | FAIL |
+| `3D-RainChurn-2k` | **3.27 / 1.32** | FAIL | FAIL | FAIL | 4.69 / 1.50 |
+| `3D-HeavyOnLight-100` | **0.579 / 0.412** | FAIL | FAIL | FAIL | FAIL |
+| `3D-CCD-Wall` | 31.31 | 31.27 | FAIL | **10.71** | 17.48 |
+
+表中采用套件成绩。单独运行时，`3D-MeshDrop-4k` 为 **11.08 / 2.42 ms**（零逃逸，8T 耗时较 v1 下降 80.3%），`3D-MixedMesh-2k` 为 **24.09 / 7.20 ms**（收尾阶段穿透 12.19 mm）。`3D-RainChurn-2k` 的 8T 耗时较 v1 下降 66.6%。在 `3D-Sleeping-50k` 中，Baryx 的速度分别为 PhysX 的 1.67 倍和 Jolt 的 2.64 倍。
+
+#### 2D 仿真
+
+| 负载 | Baryx 0.7 | Rapier | Box2D |
+| --- | ---: | ---: | ---: |
+| `2D-JointGrid-10k` | **3.24 / 1.32** | FAIL | 6.18 / 1.48 |
+| `2D-Pyramid-500` | 0.355 / 0.247 | 0.37 / 0.41 | **0.13 / 0.09** |
+| `2D-Sleeping-10k` | 0.083 | FAIL | **0.04** |
+| `2D-HeavyOnLight-100` | **0.184 / 0.225** | FAIL | FAIL |
+| `2D-CCD-Wall` | 33.14 | FAIL | **6.68** |
 
 ### 全量扩展、持久化与长时压测（`baryx-bench`，**16/16 PASS**）
 
@@ -194,7 +229,7 @@ fn main() -> Result<(), PhysicsError> {
 
 ```toml
 [dependencies]
-baryx = { version = "0.6", default-features = false, features = ["3d"] }
+baryx = { version = "0.7", default-features = false, features = ["3d"] }
 ```
 
 | Feature | 作用 |
@@ -210,7 +245,7 @@ baryx = { version = "0.6", default-features = false, features = ["3d"] }
 | `bytemuck` | 为支持的纯数据类型派生 `Pod` 与 `Zeroable` |
 | `serde` | 为工作区数学与几何 crate 启用 `#![no_std]` 零分配 `Serialize`/`Deserialize` |
 
-在运行时将 `SolverConfig::enable_determinism_log` 设为 `true` 即可记录最近一步的检查点。确定性始终默认开启。
+使用 `world.set_determinism_log_enabled(true)` 记录最近一步的六阶段检查点，传入 `false` 即可在 O(1) 时间关闭日志。仿真始终保持确定性。
 
 面向 WebAssembly 时，编译目标选用 `wasm32-unknown-unknown`，若环境支持 SIMD128 可附加 `-C target-feature=+simd128`（未启用时 `Scalar4` 同样产出逐比特一致的结果）。
 

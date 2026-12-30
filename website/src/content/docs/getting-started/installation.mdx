@@ -15,7 +15,7 @@ Or add the facade crate directly in `Cargo.toml`:
 
 ```toml
 [dependencies]
-baryx = "0.6"
+baryx = "0.7"
 ```
 
 ## Choose your dependencies
@@ -36,14 +36,14 @@ baryx = "0.6"
 
 Enable `f64-world` for additional double-position worlds. Use `glam` for conversions, `bytemuck` for supported layout interop, and `serde` for `#![no_std]` zero-allocation math/geometry serialization. Features unify across your dependency graph. Inspect `cargo tree -e features` if another dimension appears unexpectedly.
 
-Set `SolverConfig::enable_determinism_log` to `true` at runtime to record checkpoints. This works with any feature set that includes a world.
+Both engines expose runtime controls. Call `world.set_determinism_log_enabled(true)` to trace a replay tick and pass `false` afterward. `SolverConfig::enable_kinematic_containment` defaults to `true` for moving walls. See [worlds and stepping](/baryx/simulation/worlds-and-stepping/) for the trade-off on open platforms.
 
 ## Build for WebAssembly
 
 1. For a 2D-only application, replace the facade dependency in `[dependencies]` with this entry.
 
 ```toml
-baryx = { version = "0.6", default-features = false, features = ["2d"] }
+baryx = { version = "0.7", default-features = false, features = ["2d"] }
 ```
 
 2. Install the target and check your application.

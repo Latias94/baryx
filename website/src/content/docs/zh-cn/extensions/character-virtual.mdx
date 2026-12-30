@@ -31,7 +31,7 @@ import Preview from '../../../../components/Preview.astro';
 3. 在查询视图借用结束后提交缓冲的推力写入，推进物理步进并检查最终的中心高度。
 
 ```rust
-use baryx::{character::{CharacterVirtual3d, UpdateSettings}, d3::*};
+use baryx::{character::{CharacterSnapshot3d, CharacterVirtual3d, UpdateSettings}, d3::*};
 
 fn main() -> Result<(), PhysicsError> {
     let mut w = World3d::new();
@@ -43,6 +43,10 @@ fn main() -> Result<(), PhysicsError> {
     }
     let start = Vec3::new(-1., 0.8, 0.);
     let mut actor = CharacterVirtual3d::new(Default::default(), start)?;
+    let mut before = World3dSnapshot::default();
+    let mut player = CharacterSnapshot3d::default();
+    w.capture_snapshot(&mut before);
+    actor.capture_snapshot(&mut player);
     let mut writes = CommandBuffer3d::new(0, 0, 1);
     let dt = 1. / 60.;
     for tick in 0..60 {
@@ -55,6 +59,9 @@ fn main() -> Result<(), PhysicsError> {
         w.step(dt)?;
     }
     assert!(actor.position().y > 0.95);
+    w.restore_snapshot(&before)?;
+    actor.restore_snapshot(&player)?;
+    assert_eq!(actor.position(), start);
     Ok(())
 }
 ```
@@ -156,4 +163,10 @@ fn main() -> Result<(), PhysicsError> {
 
 结合 `ground_state()` 与 `ground_normal()` 排查支撑状态。一次有效的登阶抬升仍需上方净空与可站立的落脚面；盲目增大抬升高度可能导致控制器爬上预期之外的障碍物。遇到“幽灵边（ghost edges）”卡顿问题时，请先核查共享三角形索引以及分块边界处的高度一致性，再考虑增大 `character_padding`。
 
-对于电梯等移动平台，需在发布场景查询前设置运动学目标位姿，并在角色随平台静止时停止相对运动。可在[交互式演练场](/baryx/zh-cn/showcase/playground/)中体验 **3D 角色爬梯** 演示。使用 `capture_state` 捕获宿主侧控制器状态，并与物理世界快照一并恢复。
+对于电梯等移动平台，需在发布场景查询前设置运动学目标位姿，并在角色随平台静止时停止相对运动。可在[交互式演练场](/baryx/zh-cn/showcase/playground/)中体验 **3D 角色爬梯** 演示。
+
+## 回滚与权威纠偏
+
+为回滚环的每个槽位复用一个 `CharacterSnapshot2d` 或 `CharacterSnapshot3d`。像上面的台阶示例一样，在同一帧捕获世界并调用 `actor.capture_snapshot(&mut player)`，恢复时依次恢复世界和角色。强类型快照无需序列化或堆分配。网络检查点使用 `actor.encode_binary_state(&mut bytes)` 和 `actor.decode_binary_state(&bytes)?`，两端的角色设置和形状配置须一致。
+
+若宿主要在偏差过大时统一回滚，调用 `reconcile_state` 或 `reconcile_state_with_rotation` 前设置 `policy.on_exceed_threshold = OverThresholdAction::RejectWithoutMutation`。超限时返回 `Ok(ReconcileOutcome::ExceededThreshold)`，角色预测状态保持不变。

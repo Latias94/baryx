@@ -52,13 +52,14 @@ All recordings are generated directly from Baryx's `DebugDraw` callbacks ([tools
 
 ## Why Baryx?
 
-- **SIMD stays on during rollback.** Bit-identical simulation across `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128`, and across 1–16 worker threads for identical fixed inputs and configuration—verified by **3,098** passing workspace tests, **118/118** Miri-clean checks (`verim` + `baryx-core`), **26/26** bit-identical `parity_v1` BLAKE3 digests across Windows x86-64 AVX2 and Apple Silicon AArch64 NEON, real 3-platform `verim` hardware parity (`x86_64`, Apple Silicon `aarch64`, and `wasm32-wasip1 +simd128` via `wasmtime`), 53 real-world studio regressions, a **256 KiB** unoptimized Debug thread stack-budget gate, and **18/18** WebAssembly scenes.
-- **Pay only for the crates you ship.** `baryx-2d` and `baryx-3d` are dimension-isolated (`#![no_std]` + `alloc`), `#![forbid(unsafe_code)]` covers 11 of the 13 workspace libraries (CI-enforced via `ci/check_boundaries.py`; library `unsafe` is strictly confined to `verim`'s SIMD/`fp_guard` and `baryx-core`'s `disjoint` graph-colored scatter & resident pool, audited under Miri with 0 UB), zero internal spin-locks or hidden mirrors (`ADR-0021`), compact heap-backed inline footprints (`World3d` = 920 B, `World3dSnapshot` = 56 B), and no C++ toolchain or mandatory ECS coupling.
-- **Zero-allocation rollback, lock-free Read-During-Step, netcode reconcile & binary persistence.** Two-tier CoW snapshots (`capture_snapshot`, `restore_snapshot`, `recycle_snapshot`, `RollbackRing`, dynamic CoW directory pool sizing via `reserve_rollback_capacity`) share unchanged pages with 0 steady-state allocations across Windows, Linux, and macOS; `ReadOnlyQuerySnapshot3d` enables lock-free concurrent queries while stepping; host-owned controllers (`CharacterVirtual`, `RagdollPool3d`, `ArticulatedRagdoll3d`, `SoftBodyController3d`) integrate via zero-lock `RollbackParticipant<P>`; non-destructive `reconcile_body_state` + `BodyChangeFlags` preserve contact warm-starts; `BARYXDLT` quantized deltas serve constrained-bandwidth sync; and flat canonical `BARYXWLD` v1 `encode_binary_state` / `decode_binary_state` (enforcing safe-default `BinaryLimits` automatically; ~314 MiB/s encode, ~236 MiB/s decode on `E10` full) plus `BARYXREC`/`BARYXSTR` offline diff replay and two-way binary `BARYXLI1` Live WebSocket Inspector close late-join and 1-ULP desync diagnosis.
-- **First-class 2D & 3D geometry, terrain & wide-SIMD solvers.** Both `baryx-2d` and `baryx-3d` run 8-wide SIMD contact and rigid joint solvers, unified RAII pull-model stepping (`WorldStep2d` / `WorldStep3d` with `begin_step`/`continue_step`/`continue_step_batched`/`finish_step` and automatic drop rollback), world-free pure-geometry suites (`StaticScene2d`/`3d`, `PolylineBvh2d`, `TriangleBvh3d`, `try_project_point`, `shape_distance`, `split_mesh_by_plane_3d`), `ContactEventKind::Hit` speed thresholds, radial `explode`, `CoefficientCombineRule` + custom material combiners, `enable_restitution_propagation`, `enable_dynamic_ccd`, breakable joints (`JointBrokenEvent`), buoyancy, and mutable compounds. `baryx-2d` adds `Wheel`, `Filter`, `Mover`, `Pogo` joints, unified `JointSpring2d`, `UserConstraint2d`, `ChainDesc2d`, `decompose_polygon_2d`, and `apply_wind`; `baryx-3d` adds `PathConstraint3d`, `TaperedCylinder3d`, `OffsetCenterOfMassShape3d`, `EmptyShape3d`, hot-refit `HeightField3d`/`VoxelGrid3d`, QBVH4 `TriMesh3d`, `HalfSpace3d`, `TaperedCapsule3d`, Featherstone RNEA/IK articulations, and `baryx-vhacd` (`Voxel` + CoACD-style `MeshCut` + `BARYXVHC` cache).
-- **Open-world coordinates without sacrificing SIMD.** Rebase `f32` or `f64` worlds with uniform relative `shift_origin(delta)` or enable `f64-world` (`World2dF64` / `World3dF64`) for double-precision positions, `f64` queries across rigid bodies and articulations (`cast_ray_f64_all_targets`), background terrain/voxel chunk streaming, and built-in relative-origin readback.
-- **Gameplay, anime secondary motion & mature-engine observability out of the box.** Composable `baryx-character` (Jolt-parity contact hooks, knockback, ledge probe, stance switching, swimming), `baryx-vehicle` (wheeled/motorcycle/tracked, Pacejka/custom tire callbacks, 3-stage hooks, ABS/TCS/ESC, aero, self-righting, trailers), `baryx-ragdoll` (RNEA/IK articulations, dual-space physics control, closed loops, partial ragdoll & limb detachment), and `baryx-softbody` (local-space reference frames, Cosserat rod twin-tails/hair, `LocalCollider3d` proxies, anisotropic multilayer cloth, `ClothProxySkinning3d`, `WindZone3d`, `TearMode::VertexSplit`, plasticity, Neo-Hookean FEM, and LOD)—paired with `DebugColorMode`, `DebugShapeMode`, `StepProfile2d`/`StepProfile3d`, `BARYXREC` 1-ULP diffing, and the browser Live WebSocket Inspector.
-- **Standalone deterministic math (`verim`).** [verim](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md) ships on an independent release cadence (`verim-vX.Y.Z`) with `#![no_std]`, zero allocator, zero mandatory dependencies, MSRV 1.85, optional zero-alloc `serde`, 5-backend `f32`/`f64` SIMD, virtual 8-lane slice reducers & safe-domain slice maps, domain-agnostic `_eps` overloads, wide-SIMD transcendentals, 4-byte quaternion quantization, dyadic `i64` large-world lattice quantization, and 3-platform verified hardware parity (`0x3c70ddd09aecfda7` / `0xaa2e6373e1605cbe`).
+- **Replay across platforms with SIMD enabled.** Identical fixed inputs and configuration produce bit-identical results across `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon` and `Wasm128` with 1–16 workers.
+- **Use one adapter for four worlds.** `World2dCore<P>` and `World3dCore<P>` share stepping, query, recording and rollback conventions. Default worlds use `f32` and `f64-world` adds double-precision positions. Each engine builds independently with `no_std` + `alloc`, without a C++ toolchain or required ECS.
+- **Rewind worlds and characters together.** Preallocated copy-on-write snapshots and typed `CharacterSnapshot2d` / `CharacterSnapshot3d` support allocation-free steady-state rollback. Check next-step pair budgets with `validate_rollback_capacity` after import. `try_sync_transaction_with_scratch` reuses buffers and `TransactionError` distinguishes a clean rollback from a failed restore.
+- **Choose when to replay.** `reconcile_body_state_with_sleep` preserves contact warm-starts for small corrections. With `OverThresholdAction::RejectWithoutMutation`, large corrections return `ReconcileOutcome::ExceededThreshold` and leave predictions intact. Send compact `BARYXDLT` updates and trace desyncs on demand with `set_determinism_log_enabled`.
+- **Edit streamed voxel terrain.** `VoxelBoundaryHalo3d` provides neighboring occupancy for seam culling and edge welding. Empty or fully sealed `VoxelGrid3d` chunks retain their `ShapeId`. A `16^3` chunk with no nonzero materials takes about 550 B in `BARYXWLD`.
+- **Tune moving boundaries.** Both engines offer 8-wide SIMD contact and joint solvers with RAII pull-stepping. `SolverConfig::enable_kinematic_containment` defaults to true for tumblers and crushers. Open platforms can skip the post-CCD projection for throughput.
+- **Combine gameplay extensions.** Characters, vehicles, ragdolls and soft bodies integrate with fixed ticks and rollback. Query during a step with a lock-free `ReadOnlyQuerySnapshot3d` and inspect divergent runs with `BARYXREC` or the browser Live Inspector.
+- **Use deterministic math independently.** [verim](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md) supports Rust 1.85+ and `no_std` without an allocator or mandatory dependencies. It provides `f32` / `f64` SIMD, quaternion quantization and optional `serde`.
 
 ## 30-second quickstart
 
@@ -74,7 +75,7 @@ To add the facade crate to a project:
 
 ```toml
 [dependencies]
-baryx = "0.6"
+baryx = "0.7"
 ```
 
 ### 2D · Step a falling circle
@@ -116,34 +117,68 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Benchmarks
 
-Sequential Release measurements from the [cross-engine benchmark suite](https://github.com/Latias94/baryx/tree/main/bench/compare) (`v0.6.0`, Intel Core i7-11700 8C/16T AVX2, Windows 11 x64, Rust 1.100.0, MSVC; Jolt 5.7.0 built with `CROSS_PLATFORM_DETERMINISTIC=ON`). All seven engine columns share one C17 fixture generator, default solver settings (no per-scene tuning), and an independent `f64` stability oracle. **Lower is faster**; **`FAIL`** means the engine violated the shared penetration, drift, joint, tunnel, or sleep gate (not a crash) and is excluded from winners.
+The v0.7 `physics-compare --suite core` runs used an idle Intel Core i7-11700 (8C/16T, AVX2), Windows 11 x64, Rust 1.100.0 and MSVC Release. Jolt 5.7.0 used `CROSS_PLATFORM_DETERMINISTIC=ON`. The [comparison harness](https://github.com/Latias94/baryx/tree/main/bench/compare) uses default solver settings, shared C17 fixtures and an independent `f64` stability oracle. Lower times are faster. `FAIL` excludes runs that missed a stability gate.
 
-### Stability-gated pass-rate summary (`physics-compare --suite core`, default settings)
+### Stability results for v0.7
 
-| Suite | Rows | Baryx 0.6 | Box3D / Box2D | PhysX 5.1.3 TGS | Rapier 0.36.1 | Jolt 5.7.0 (Det) |
+| Suite | Baryx PASS | Coverage |
+| --- | ---: | --- |
+| Spatial queries | **7 / 7** | 4 in 3D and 3 in 2D, fastest in 5 of 7 |
+| 3D simulation | **20 / 22** | 12 single-threaded and 10 eight-threaded runs |
+| 2D simulation | **8 / 12** | 1T and 8T |
+| Combined simulation | **28 / 34** | Box3D/Box2D, PhysX, Rapier and Jolt scored 6–10 / 34 |
+
+All six failed Baryx runs come from three scenes at both thread counts.
+
+- `3D-Tumbler-2k` required `moving_fraction` of at least 80%. Baryx reached 68.0%, Jolt 69.7%, Box3D 69.5%, PhysX 71.1% and Rapier 68.9%. Only Baryx recorded zero escapes, with 14.97 mm peak penetration.
+- `2D-Tumbler-1k` also missed the motion gate at 46.5%, with zero escapes and 5.10 mm penetration.
+- `2D-RainChurn-1k` had a transient compliance dip of -46.1 / -52.1 mm (1T / 8T). It recovered within three ticks with zero escapes.
+
+The runs used `SolverConfig::enable_kinematic_containment = true` (default). This adds bounded post-CCD projection when moving walls compress a pile. Keep it for crushers and tumblers. On open platforms, `false` skips that work for higher throughput with TGS Soft and bullet CCD.
+
+### Spatial queries (1T, ns/query)
+
+| Workload | Baryx 0.7 | vs v1 | PhysX | Rapier | Jolt | Box3D / Box2D |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **3D Sim** (12×1T + 10×8T) | 22 | **20 / 22 (1st)** | 8 / 22 (Box3D 0.2.0) | 8 / 22 | 8 / 22 | 6 / 22 |
-| **2D Sim** (1T + 8T) | 12 | **10 / 12 (1st)** | 5 / 12 (Box2D 3.3.0) | — | 2 / 12 | — |
-| **Spatial Queries** (4×3D + 3×2D) | 7 | **7 / 7** | **7 / 7** | **4 / 4** (3D) | **7 / 7** | **4 / 4** (3D) |
+| `3D-Raycast-50k` | **255.3** | -55.7% | 489.5 | 592.9 | 728.0 | 818.8 |
+| `3D-RayMesh-128k` | 517.8 | -37.6% | **299.9** | 599.9 | 454.3 | 615.2 |
+| `3D-CapsuleSweep-50k` | 800.7 | -40.2% | **717.9** | 1605.3 | 1006.8 | 1026.3 |
+| `3D-BoxOverlap-50k` | **250.7** | -63.3% | 520.0 | 506.7 | 1625.6 | 918.4 |
+| `2D-Raycast-10k` | **201.5** | -22.9% | — | 340.8 | — | 402.0 |
+| `2D-CapsuleSweep-10k` | **305.2** | -60.8% | — | 678.6 | — | 694.3 |
+| `2D-BoxOverlap-10k` | **129.2** | -37.2% | — | 184.4 | — | 473.9 |
 
-`3D-HeavyOnLight-100`, `3D-MixedMesh-2k`, `3D-RainChurn-2k`, and `3D-Stacks-5k` pass under default settings only on Baryx 0.6.
+### Selected simulations (p50 ms/step)
 
-### Selected `v0.6.0` simulation & query workloads (`p50 ms` / `ns` per query)
+Pairs show 1T / 8T. Sleeping and CCD rows show 1T only. A dash means no figure is reported. Bold marks the fastest passing times shown.
 
-| Workload | Threads | Baryx 0.6 | Passing field comparison (same machine & oracle) |
-| --- | ---: | ---: | --- |
-| `3D-OneIsland-4k` (4k coupled island) | 1T / 8T | **6.28 / 1.86 ms** | **#1 at both 1T & 8T** (Box3D 16.45 / 2.75, Rapier3D 16.94 / 2.84; PhysX & Jolt FAIL) |
-| `3D-JointGrid-10k` (19.8k joints) | 1T / 8T | 17.68 / 4.87 ms | Box3D **17.17 / 3.81**; Rapier3D, PhysX & Jolt FAIL |
-| `3D-Pyramid-5k` (5k boxes) | 1T / 8T | 13.18 / 3.63 ms | Beats Rapier3D (14.64 / 4.33); PhysX 11.83 / 3.11, Jolt 15.70 / 3.48, Box3D **5.48 / 1.76** |
-| `3D-Sleeping-50k` (50k sleep) | 1T | 0.319 ms | **1.6–1.7× faster than PhysX (0.508) & Jolt (0.547)**; Box3D **0.107**; Rapier3D FAIL |
-| `3D-ManyIslands-4k` (4k bodies) | 1T / 8T | 6.85 / 1.54 ms | 8T beats Rapier3D (1.77); PhysX 1.46, Box3D 1.08, Jolt **0.89** |
-| `3D-MeshDrop-4k` (32k-tri mesh) | 1T / 8T | 24.79 / 5.06 ms | 0 escapes (Jolt FAIL); Rapier3D 8.45 / 2.58, PhysX 4.78 / 1.55, Box3D **2.66 / 0.73** |
-| `3D-CCD-Wall` (10k bullets) | 1T | 30.99 ms | Close to PhysX (27.83); Jolt **7.08**; Rapier3D & Box3D FAIL |
-| `2D-JointGrid-10k` (19.8k joints) | 1T / 8T | **4.75** / 2.88 ms | **1T 2.27× faster than Box2D (10.80)**; Box2D 8T **1.58**; Rapier2D FAIL |
-| `2D-CCD-Wall` (10k bullets) | 1T | **26.68 ms** | **3.0× faster vs `v0.5.1`**, only passing 2D engine (Box2D & Rapier2D FAIL) |
-| `2D-Sleeping-10k` (10k sleep) | 1T | 0.131 ms | Box2D **0.050**; Rapier2D FAIL |
-| `3D-CapsuleSweep-50k` (10k sweeps) | 1T | **526 ns** | **#1 overall** (PhysX 794, Jolt 827, Box3D 1,081, Rapier3D 1,563 ns idle; `552 ns` vs PhysX 723 / Rapier 1,614 under load) |
-| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | 391 / 304 ns* | Deferred SAH batch build (`2D-RainChurn-1k` `mut = 79.1 us`; `*` captured under ~22% background CPU load) |
+#### 3D simulation
+
+| Workload | Baryx 0.7 | PhysX | Rapier | Jolt | Box3D |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `3D-OneIsland-4k` | **4.49 / 1.50** | FAIL | 19.55 / 4.00 | FAIL | 20.72 / 3.85 |
+| `3D-JointGrid-10k` | **12.22 / 4.25** | FAIL | FAIL | FAIL | 47.55 / 119.81 |
+| `3D-Pyramid-5k` | 13.90 / 4.00 | **10.51** / 3.30 | — / 4.86 | — / 4.07 | 10.59 / **2.65** |
+| `3D-Stacks-5k` | **7.75 / 2.16** | FAIL | FAIL | FAIL | FAIL |
+| `3D-Sleeping-50k` | 0.330 | 0.55 | FAIL | 0.87 | **0.21** |
+| `3D-ManyIslands-4k` | 5.15 / 1.54 | — / 1.36 | — / 1.96 | — / **1.29** | — / 34.91 |
+| `3D-MeshDrop-4k` | 13.81 / 3.07 | 8.32 / 2.50 | 8.17 / 3.04 | FAIL | **3.22 / 0.84** |
+| `3D-MixedMesh-2k` | **27.14 / 7.80** | FAIL | FAIL | FAIL | FAIL |
+| `3D-RainChurn-2k` | **3.27 / 1.32** | FAIL | FAIL | FAIL | 4.69 / 1.50 |
+| `3D-HeavyOnLight-100` | **0.579 / 0.412** | FAIL | FAIL | FAIL | FAIL |
+| `3D-CCD-Wall` | 31.31 | 31.27 | FAIL | **10.71** | 17.48 |
+
+The table uses suite timings. Standalone runs measured **11.08 / 2.42 ms** for `3D-MeshDrop-4k` (zero escapes, 8T down 80.3% vs v1) and **24.09 / 7.20 ms** for `3D-MixedMesh-2k` (12.19 mm tail penetration). `3D-RainChurn-2k` took 66.6% less time at 8T than v1. On `3D-Sleeping-50k`, Baryx was 1.67× as fast as PhysX and 2.64× as fast as Jolt.
+
+#### 2D simulation
+
+| Workload | Baryx 0.7 | Rapier | Box2D |
+| --- | ---: | ---: | ---: |
+| `2D-JointGrid-10k` | **3.24 / 1.32** | FAIL | 6.18 / 1.48 |
+| `2D-Pyramid-500` | 0.355 / 0.247 | 0.37 / 0.41 | **0.13 / 0.09** |
+| `2D-Sleeping-10k` | 0.083 | FAIL | **0.04** |
+| `2D-HeavyOnLight-100` | **0.184 / 0.225** | FAIL | FAIL |
+| `2D-CCD-Wall` | 33.14 | FAIL | **6.68** |
 
 ### Full-scale extensions, persistence & soak (`baryx-bench`, **16/16 PASS**)
 
@@ -194,7 +229,7 @@ For a lean 3D-only `no_std` + `alloc` build:
 
 ```toml
 [dependencies]
-baryx = { version = "0.6", default-features = false, features = ["3d"] }
+baryx = { version = "0.7", default-features = false, features = ["3d"] }
 ```
 
 | Feature | Effect |
@@ -210,7 +245,7 @@ baryx = { version = "0.6", default-features = false, features = ["3d"] }
 | `bytemuck` | `Pod` and `Zeroable` derives for supported plain-data types |
 | `serde` | `#![no_std]` zero-allocation `Serialize`/`Deserialize` across workspace math and geometry crates |
 
-Set `SolverConfig::enable_determinism_log` to `true` at runtime to record checkpoints for the latest step. Determinism is always on.
+Call `world.set_determinism_log_enabled(true)` to record six stage checkpoints for the latest step. Pass `false` to turn logging off in O(1). Simulation stays deterministic throughout.
 
 For WebAssembly, compile for `wasm32-unknown-unknown` and pass `-C target-feature=+simd128` when SIMD128 is available (otherwise `Scalar4` produces bit-identical results).
 

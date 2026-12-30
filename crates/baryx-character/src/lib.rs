@@ -19,6 +19,14 @@
 //! independently of the world digest. Use the same fixed step for both so a
 //! moving inner proxy receives its intended kinematic velocity.
 //!
+//! ## Local replay and wire checkpoints
+//!
+//! Use `capture_snapshot` and `restore_snapshot` with a reusable `CharacterSnapshot2d` or
+//! `CharacterSnapshot3d` for allocation-free rollback. Use `encode_binary_state` and
+//! `decode_binary_state` to exchange bytes. With `OverThresholdAction::RejectWithoutMutation`,
+//! `reconcile_state` returns `ReconcileOutcome::ExceededThreshold` on a large correction
+//! and leaves the predicted character unchanged.
+//!
 //! ## First steps
 //!
 //! ```rust

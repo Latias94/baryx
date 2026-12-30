@@ -17,6 +17,12 @@ A ray traces a point, a shape cast sweeps a volume, and an overlap reports occup
 | `excluded_bodies` | `&[]` | Borrow a slice of any length with `exclude_bodies`. The slice must live through the query |
 | `body_types` | 7 | Static, kinematic and dynamic |
 
+## Handle query errors in both dimensions
+
+On `World2d` and `QueryView2d`, use `?` on `cast_ray`, `cast_ray_f64`, `project_point`, `query_aabb` and `overlap_point`, just as in 3D. For example, `let hit = w.cast_ray(ray, QueryFilter2d::ALL)?;` yields an `Option`. A miss is `Ok(None)`. For output buffers, propagate errors with `w.query_aabb(bounds, filter, &mut ids)?;` or `w.overlap_point(point, filter, &mut ids)?;` before reading the IDs.
+
+`QueryFilter2d::ALL.exclude_bodies(&ids)` borrows the ID slice for the query. Both dimensions use `BackFaceMode` for back-face policy.
+
 ## Probe ahead
 
 1. Publish pending edits with `sync_queries`. Exclude the controller and any attached tools by generation.
