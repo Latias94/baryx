@@ -32,6 +32,7 @@ pub struct World2dCoreSnapshot<Pos: WorldPos2 = Vec2> {
     pub(super) shapes: Vec<ShapeRecord2d>,
     pub(super) joints: Arc<Vec<JointRecord2d>>,
     pub(super) active: Vec<usize>,
+    pub(super) pending_sleep: Vec<BodyId>,
     pub(super) unstepped_start_asleep: Vec<u32>,
     pub(super) sleeping_contacts: storage::SharedRows<ContactRecord2d>,
     sleeping_totals: (usize, usize),
@@ -59,8 +60,8 @@ pub(super) struct SyncPublication {
     pub(super) profile: StepProfile2d,
     pub(super) epoch: u64,
     pub(super) kind: QueryEpoch2d,
-    pub(super) friction: Option<Combiner2d>,
-    pub(super) restitution: Option<Combiner2d>,
+    pub(super) friction: Option<MaterialCombiner2d>,
+    pub(super) restitution: Option<MaterialCombiner2d>,
 }
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
@@ -72,7 +73,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if dst.valid {
             return Err(PhysicsError::InvalidParameter);
         }
-        self.capture_snapshot(dst);
+        self.capture_core(dst);
         Ok(())
     }
     /// Release shared roots while retaining storage for subsequent captures.
@@ -80,7 +81,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.recycle_snapshot(dst);
     }
     /// Capture into a reusable slot, replacing any previous contents.
-    pub fn capture_snapshot(&self, dst: &mut World2dCoreSnapshot<Pos>) {
+    pub fn capture_snapshot(&mut self, dst: &mut World2dCoreSnapshot<Pos>) {
+        dst.body_user_data
+            .restore_from_pooled(&self.body_user_data, &mut self.user_pool);
+        dst.body_slots
+            .restore_from_pooled(&self.body_slots, &mut self.slot_pool);
         self.capture_core(dst);
     }
     fn capture_core(&self, dst: &mut World2dCoreSnapshot<Pos>) {
@@ -114,6 +119,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         dst.passages.clone_from(&self.passages);
         dst.latches.clone_from(&self.latches);
         dst.active.clone_from(&self.active);
+        dst.pending_sleep.clone_from(&self.pending_sleep);
         dst.unstepped_start_asleep
             .clone_from(&self.unstepped_start_asleep);
         dst.pending_contact_wake = self.pending_contact_wake;
@@ -157,6 +163,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<T, TransactionError<E>> {
         self.capture_snapshot(&mut scratch.before);
         let owner = self.custom.owner.clone();
+        scratch.candidates.clone_from(&self.candidate_pairs);
         scratch.events.contacts.clone_from(&self.events.contacts);
         scratch.events.sensors.clone_from(&self.events.sensors);
         scratch
@@ -174,8 +181,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         scratch.move_errors.clone_from(&self.move_errors);
         let epoch = self.epoch;
         let epoch_kind = self.epoch_kind;
-        let friction = self.friction_combiner.clone();
-        let restitution = self.restitution_combiner.clone();
+        let friction = self.friction_combiner;
+        let restitution = self.restitution_combiner;
 
         let result = run(self);
         match result {
@@ -190,6 +197,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     self.recycle_snapshot(&mut scratch.before);
                     return Err(TransactionError::RescueFailed { cause, rescue });
                 }
+                self.candidate_pairs.clone_from(&scratch.candidates);
                 self.events.contacts.clone_from(&scratch.events.contacts);
                 self.events.sensors.clone_from(&scratch.events.sensors);
                 self.events
@@ -324,8 +332,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             profile: self.profile.clone(),
             epoch: self.epoch,
             kind: self.epoch_kind,
-            friction: self.friction_combiner.clone(),
-            restitution: self.restitution_combiner.clone(),
+            friction: self.friction_combiner,
+            restitution: self.restitution_combiner,
         }
     }
 
@@ -359,7 +367,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         snapshot: &World2dCoreSnapshot<Pos>,
     ) -> Result<(), PhysicsError> {
         if !snapshot.valid {
-            return Err(PhysicsError::InvalidHandle);
+            return Err(PhysicsError::InvalidParameter);
         }
         self.restore_core(snapshot);
         Ok(())
@@ -433,7 +441,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.config = snapshot.config;
         self.body_slots
             .restore_from_pooled(&snapshot.body_slots, &mut self.slot_pool);
-        self.body_user_data.restore_from(&snapshot.body_user_data);
+        self.body_user_data
+            .restore_from_pooled(&snapshot.body_user_data, &mut self.user_pool);
         snapshot.body_ids.copy_into(&mut self.body_ids);
         snapshot.shape_ids.copy_into(&mut self.shape_ids);
 
@@ -470,6 +479,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.removals.invalidate();
         self.removals.retired = false;
         self.active.clone_from(&snapshot.active);
+        self.pending_sleep.clone_from(&snapshot.pending_sleep);
         self.unstepped_start_asleep
             .clone_from(&snapshot.unstepped_start_asleep);
         self.pending_contact_wake = snapshot.pending_contact_wake;
@@ -522,8 +532,8 @@ impl<Pos: WorldPos2> CoreCheckpoint2d<Pos> {
             p.profile = w.profile.clone();
             p.epoch = w.epoch;
             p.kind = w.epoch_kind;
-            p.friction = w.friction_combiner.clone();
-            p.restitution = w.restitution_combiner.clone();
+            p.friction = w.friction_combiner;
+            p.restitution = w.restitution_combiner;
         } else {
             self.publication = Some(w.sync_publication());
         }
@@ -620,6 +630,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.targets, bodies)?;
         reserve(&mut self.moved_bodies, bodies)?;
         reserve(&mut self.active, bodies)?;
+        reserve(&mut self.pending_sleep, bodies)?;
         reserve(&mut self.unstepped_start_asleep, bodies)?;
         reserve(&mut self.changed_statics, bodies)?;
         reserve(&mut self.sleep_flags, bodies)?;
@@ -631,6 +642,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.final_solid_time, bodies)?;
         self.recasts.try_reserve(bodies, shapes, pairs)?;
         reserve(&mut self.events.quarantined, bodies)?;
+        reserve(&mut self.events.broken_joints, self.joints.len().max(pairs))?;
         reserve(&mut self.solver_scratch.motion_bounds, bodies)?;
         reserve(&mut self.solver_scratch.dynamic_awake_bodies, bodies)?;
         reserve(&mut self.solver_scratch.awake_states, bodies)?;
@@ -666,6 +678,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.events.contacts, pairs)?;
         reserve(&mut self.events.sensors, pairs)?;
         self.pending_lifecycle_events.try_reserve(pairs)?;
+        self.user_pool.try_reserve_pages_only(pages)?;
+        self.user_pool
+            .try_reserve_directories(pages, bodies.div_ceil(512))?;
         self.slot_pool.try_reserve_pages_only(pages)?;
         // Each dirty page may belong to a distinct live branch.
         self.slot_pool
@@ -676,6 +691,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 /// Reusable transaction buffer for zero-allocation [`World2dCore::try_sync_transaction_with_scratch`].
 pub struct SyncTransactionScratch2d<Pos: WorldPos2 = Vec2> {
     before: World2dCoreSnapshot<Pos>,
+    candidates: Vec<(u32, u32)>,
     events: StepEvents,
     moved_bodies: Vec<BodyMoveRecord2d>,
     log: DeterminismLog,
@@ -692,6 +708,7 @@ impl<Pos: WorldPos2> Default for SyncTransactionScratch2d<Pos> {
     fn default() -> Self {
         Self {
             before: World2dCoreSnapshot::default(),
+            candidates: Vec::new(),
             events: StepEvents::default(),
             moved_bodies: Vec::new(),
             log: DeterminismLog::default(),

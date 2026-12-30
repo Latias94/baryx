@@ -31,6 +31,7 @@ impl Default for TrialPublication {
 pub(super) struct StepTrial {
     pub publication: TrialPublication,
     pub active: Vec<usize>,
+    pub pending_sleep: Vec<BodyId>,
     pub unstepped_start_asleep: Vec<u32>,
     pub changed_statics: Vec<usize>,
     pub contacts: Vec<ContactRecord2d>,
@@ -92,6 +93,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         };
 
         t.active.clone_from(&self.active);
+        t.pending_sleep.clone_from(&self.pending_sleep);
         t.unstepped_start_asleep
             .clone_from(&self.unstepped_start_asleep);
         t.changed_statics.clone_from(&self.changed_statics);
@@ -160,6 +162,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.pending_contact_wake = self.undo.pending_contact_wake;
         self.reset_active_indices();
         self.active.clone_from(&t.active);
+        self.pending_sleep.clone_from(&t.pending_sleep);
         self.unstepped_start_asleep
             .clone_from(&t.unstepped_start_asleep);
         self.changed_statics.clone_from(&t.changed_statics);

@@ -73,7 +73,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let _fp_guard = DeterministicFpGuard::enter();
 
         self.compact_contacts();
-        if hooks.is_some() || !self.custom.is_empty() {
+        if hooks.is_some()
+            || self.friction_combiner.is_some()
+            || self.restitution_combiner.is_some()
+            || !self.custom.is_empty()
+        {
             self.step_trial(tick, dt, scheduler, filter, hooks)?;
         } else {
             self.advance(tick, dt, scheduler, filter, hooks, &[])?;

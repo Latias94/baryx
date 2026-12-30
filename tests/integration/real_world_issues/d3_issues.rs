@@ -1964,11 +1964,9 @@ fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_3d() {
         let frictions = [0.25_f32, 0.5, 0.85, 0.4, 0.9, 0.65];
         for tick in 0..60 {
             let mu = frictions[tick % frictions.len()];
+            world.set_shape_material(floor_shape, mu, 0.0, 0.0).unwrap();
             world
-                .set_shape_material(floor_shape, mu, 0.0, 0.0, 0.0)
-                .unwrap();
-            world
-                .set_shape_material(crate_shape, 0.7 + 0.1 * ((tick % 3) as f32), 0.0, 0.0, 0.0)
+                .set_shape_material(crate_shape, 0.7 + 0.1 * ((tick % 3) as f32), 0.0, 0.0)
                 .unwrap();
             world.step(DT).unwrap();
             for e in &world.events().contacts {
@@ -2020,7 +2018,9 @@ fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_3d() {
             friction_bits: AtomicU32::new(0.8_f32.to_bits()),
             speed_bits: AtomicU32::new(3.0_f32.to_bits()),
         };
-        world.step_with_hooks(DT, &hook).unwrap();
+        world
+            .step_with_hooks(DT, &baryx::d3::InlineScheduler, &hook)
+            .unwrap();
         assert_eq!(world.events().contacts.len(), 1);
         assert_eq!(world.events().contacts[0].kind, ContactEventKind::Begin);
 
@@ -2030,7 +2030,9 @@ fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_3d() {
             let mu = if tick % 2 == 0 { 0.8_f32 } else { 0.6_f32 };
             hook.speed_bits.store(speed.to_bits(), Ordering::Relaxed);
             hook.friction_bits.store(mu.to_bits(), Ordering::Relaxed);
-            world.step_with_hooks(DT, &hook).unwrap();
+            world
+                .step_with_hooks(DT, &baryx::d3::InlineScheduler, &hook)
+                .unwrap();
             for e in &world.events().contacts {
                 assert!(
                     !matches!(e.kind, ContactEventKind::Begin | ContactEventKind::End),

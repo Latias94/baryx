@@ -21,10 +21,9 @@ only_2d = [
     "detach_chain",
     "set_chain_all_materials",
     "set_chain_segment_material",
-    # 2D velocity-driven kinematic helper, predicates & distance-bounded point projection
+    # 2D predicates & distance-bounded point projection
     "cast_ray_with_predicate",
     "project_point_within",
-    "set_body_target_transform",
     # 2D spring joint APIs
     "joint_spring",
     "set_joint_spring",
@@ -167,10 +166,8 @@ only_3d = [
     "overlap_point_all_targets",
     "cast_shape_nonlinear_with_scratch",
     "cast_shape_with_scratch",
-    # 3D point-velocity & relative contact iteration
-    "try_free_velocity_at_point",
-    "try_inverse_mass_at_point",
-    "try_velocity_at_point",
+    "set_shape_twist_resistance", # Spin about a contact normal is specific to 3D.
+    # 3D relative contact iteration
     "visit_relative_contacts",
 ]
 

@@ -269,7 +269,7 @@ impl<'a, P: WorldPos3> WorldStep3d<'a, P> {
             return Err(err);
         }
         let session = self.session.as_ref().expect("active step session");
-        match session.poll_batch(max_units) {
+        match session.poll_batch(max_units.max(1)) {
             StepBatchPoll::Work(batch) => {
                 self.exec.execute_batch(batch)?;
                 Ok(true)
@@ -413,6 +413,18 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 self.stage_moves();
                 self.finalize(dt, filter, scheduler, hooks)?;
+                // Dense solver indices are no longer in use. Retire rigid endpoints through
+                // the normal disable path before publishing contacts and query proxies.
+                for i in 0..self.events.quarantined.len() {
+                    let id = self.events.quarantined[i].body_id;
+                    if let Ok(slot) = self.s.slot(id)
+                        && slot.set_index == SET_AWAKE
+                    {
+                        self.migrate(id, slot.body_type(), false)?;
+                        self.slot_mut(id.index)?
+                            .set_flags(slot.flags() | body_flags::QUARANTINED);
+                    }
+                }
                 // CCD can quarantine a link after the solver finished its tick.
                 #[cfg(feature = "articulation")]
                 self.s.custom.sync_live_articulation_supports(&self.s.trees);
@@ -786,4 +798,81 @@ fn terminal_snapshot_tick_rejects_push_and_pull_before_mutation() {
         copy.state_digest(DigestMode::ExactInternal).unwrap(),
         before
     );
+}
+
+#[test]
+fn custom_origin_shift_is_atomic() {
+    #[derive(Clone)]
+    struct Anchor([BodyId; 1], DVec3, bool);
+    impl UserConstraint for Anchor {
+        fn bodies(&self) -> &[BodyId] {
+            &self.0
+        }
+    }
+    impl UserConstraint3d for Anchor {
+        fn shift_origin(&mut self, d: DVec3) -> Res {
+            self.1 -= d;
+            check(!self.2)
+        }
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+            (Vec3::X, Vec3::ZERO)
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Res {
+            h.push_dvec3(self.1)
+        }
+    }
+    let mut w = World3d::new();
+    let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+    let a = w
+        .register_user_constraint(Anchor([id], DVec3::X, false))
+        .unwrap();
+    let b = w
+        .register_user_constraint(Anchor([id], DVec3::Y, true))
+        .unwrap();
+    assert_eq!(w.shift_origin(Vec3::X), Err(PhysicsError::InvalidParameter));
+    assert_eq!(w.body_transform(id).unwrap().p, Vec3::Y);
+    assert_eq!(w.user_constraint::<Anchor>(a).unwrap().1, DVec3::X);
+    assert_eq!(w.user_constraint::<Anchor>(b).unwrap().1, DVec3::Y);
+    w.user_constraint_mut::<Anchor>(b).unwrap().2 = false;
+    w.shift_origin(Vec3::X).unwrap();
+    assert_eq!(w.user_constraint::<Anchor>(a).unwrap().1, DVec3::ZERO);
+}
+
+#[test]
+fn semantic_motion_material_and_disabled_mobility() {
+    let mut w = World3d::new();
+    let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let sid = w
+        .attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+        )
+        .unwrap();
+    w.set_shape_twist_resistance(sid, 0.3).unwrap();
+    w.set_shape_tangent_speed(sid, 1.).unwrap();
+    w.set_shape_material(sid, 0.1, 0.2, 0.4).unwrap();
+    let d = w.shape(sid).unwrap();
+    assert_eq!(
+        (d.twist_resistance, d.rolling_resistance, d.tangent_speed),
+        (0.3, 0.4, 1.)
+    );
+    let hash = |w: &World3d| w.state_digest(DigestMode::Semantic).unwrap();
+    let before = hash(&w);
+    w.set_gravity(Vec3::X).unwrap();
+    assert_ne!(before, hash(&w));
+    w.set_body_enabled(id, false).unwrap();
+    assert_eq!(
+        w.body_mobility_world(id),
+        Some((Vec3::ZERO, Vec3::ZERO, SymMat3::ZERO))
+    );
+    assert_eq!(w.try_inverse_mass_at_point(id, Vec3::X, Vec3::Y), Ok(0.));
+    assert_eq!(w.velocity_at_point(id, Vec3::ZERO), None);
+    w.set_body_enabled(id, true).unwrap();
+    let before = hash(&w);
+    w.set_body_type(id, BodyType::Kinematic).unwrap();
+    assert_ne!(before, hash(&w));
+    w.set_body_target_transform(id, BodyPose3d::new(Vec3::Y, Quat::IDENTITY), 0.5)
+        .unwrap();
+    assert_eq!(w.body_velocity(id).unwrap().0, Vec3::Y * 2.);
+    assert!(w.pending_kinematic_target(id).is_none());
 }

@@ -307,6 +307,9 @@ pub(super) struct Trees<P> {
     late: Vec<(BodyId, BodyState3d, u32)>,
 }
 impl<P: WorldPos3> Trees<P> {
+    pub(super) fn event_pools(&self) -> (&IdPool, &IdPool) {
+        (&self.ids, &self.shape_ids)
+    }
     /// Pre-factors ABA impulse-response caches for all live non-quarantined trees
     /// so read-only query views evaluate directional and spatial responses without
     /// rebuilding per-tree mass factorizations.

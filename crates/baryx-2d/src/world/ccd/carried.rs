@@ -182,6 +182,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 continuous: false,
             };
             let mut out = self.mix_contact_material(sa, sb);
+            out.validate()?;
             self.run_impact_hooks(hooks, pair, &mut out)?;
             self.hook_cache.push((key, out));
             if !out.enabled && self.disabled_pairs.binary_search(&key).is_err() {

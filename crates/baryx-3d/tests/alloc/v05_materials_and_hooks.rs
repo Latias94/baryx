@@ -130,7 +130,8 @@ fn ice_and_rubber_slide_differently_on_one_mesh() {
         assert_eq!(c.friction, i as f32);
         seen.set(seen.get() | (1 << i));
     });
-    w.step_with_hooks(DT, &inspect).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &inspect)
+        .unwrap();
     assert_eq!(seen.get(), 3);
     for _ in 0..32 {
         w.step(DT).unwrap();
@@ -162,7 +163,8 @@ fn conveyor_tracks_both_tangents_and_rejects_normal_motion() {
             let (mut w, a, b, _, _) = platform(dynamic);
             let belt = hook(|c| c.surface_motion.linear = target);
             for _ in 0..26 {
-                w.step_with_hooks(DT, &belt).unwrap();
+                w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &belt)
+                    .unwrap();
             }
             let v = w.body_velocity(b).unwrap().0 - w.body_velocity(a).unwrap().0;
             assert!(
@@ -186,7 +188,8 @@ fn asymmetric_mass_is_local_to_one_pair() {
         c.mass_scale.inv_inertia[0] = 0.;
         c.restitution = 1.;
     });
-    w.step_with_hooks(DT, &freeze).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &freeze)
+        .unwrap();
     assert_eq!(w.body_velocity(a).unwrap(), (Vec3::ZERO, Vec3::ZERO));
     assert!(w.body_velocity(b).unwrap().0.x > 2.8);
     assert!(w.contact_impulse(sa, sb, 0).unwrap().load.is_finite());
@@ -198,6 +201,7 @@ fn asymmetric_mass_is_local_to_one_pair() {
     w.set_body_linear_velocity(other, Vec3::X * 3.).unwrap();
     w.step_with_hooks(
         DT,
+        &baryx_3d::InlineScheduler,
         &hook(|c| {
             if c.shapes == [sa, sb] {
                 c.mass_scale.inv_mass[0] = 0.;
@@ -215,6 +219,7 @@ fn masked_points_keep_original_warm_slots() {
     for mask in [0b0101, 0b1010, 0b0010, 0] {
         w.step_with_hooks(
             DT,
+            &baryx_3d::InlineScheduler,
             &hook(|c| {
                 assert_eq!(c.point_count, 4);
                 c.disabled_points = mask;
@@ -230,8 +235,12 @@ fn masked_points_keep_original_warm_slots() {
         }
         assert!(w.body_velocity(b).unwrap().1.is_finite());
     }
-    w.step_with_hooks(DT, &hook(|c| c.disabled_points = 15))
-        .unwrap();
+    w.step_with_hooks(
+        DT,
+        &baryx_3d::InlineScheduler,
+        &hook(|c| c.disabled_points = 15),
+    )
+    .unwrap();
     assert!(w.contact_impulse(sa, sb, 0).is_none());
 }
 #[test]
@@ -255,7 +264,8 @@ fn sensor_and_ignore_pass_through_in_discrete_and_ccd_steps() {
                 .unwrap();
             let mut transitions = Vec::new();
             for _ in 0..if fast { 1 } else { 40 } {
-                w.step_with_hooks(DT, &hook(|c| c.mode = mode)).unwrap();
+                w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &hook(|c| c.mode = mode))
+                    .unwrap();
                 for e in &w.events().sensors {
                     assert_eq!(
                         (
@@ -332,7 +342,8 @@ fn digest(w: &World3d) -> [u8; 32] {
 fn rollback_and_binary_restore_materials_and_hook_overlaps() {
     crate::measure();
     let mut w = mixed(SimdMode::Scalar4, 12);
-    w.step_with_hooks(DT, &Edit(modify)).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Edit(modify))
+        .unwrap();
     assert!(!w.events().sensors.is_empty());
     let mut snapshot = World3dSnapshot::default();
     w.capture_snapshot(&mut snapshot);
@@ -355,15 +366,18 @@ fn rollback_and_binary_restore_materials_and_hook_overlaps() {
     assert_eq!(w.material(7).unwrap().friction, 0.);
     assert_eq!(digest(&w), before);
     for _ in 0..5 {
-        w.step_with_hooks(DT, &Edit(modify)).unwrap();
-        peer.step_with_hooks(DT, &Edit(modify)).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Edit(modify))
+            .unwrap();
+        peer.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Edit(modify))
+            .unwrap();
         assert_eq!(digest(&w), digest(&peer));
         assert_eq!(w.events().sensors, peer.events().sensors);
     }
     let after = digest(&w);
     w.restore_snapshot(&snapshot).unwrap();
     for _ in 0..5 {
-        w.step_with_hooks(DT, &Edit(modify)).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Edit(modify))
+            .unwrap();
     }
     assert_eq!(after, digest(&w));
 }
@@ -402,7 +416,8 @@ fn warm_hook_step_and_snapshot_replay_allocate_nothing() {
     let mut replay = || {
         w.capture_snapshot(&mut snap);
         for _ in 0..3 {
-            w.step_with_hooks(DT, &Edit(modify)).unwrap();
+            w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Edit(modify))
+                .unwrap();
         }
         w.restore_snapshot(&snap).unwrap();
     };
@@ -425,7 +440,11 @@ fn unit_scales_match_unmodified_contacts_bit_for_bit() {
         for _ in 0..12 {
             normal.step(DT).unwrap();
             hooked
-                .step_with_hooks(DT, &hook(|c| c.mass_scale = ContactMassScale3d::default()))
+                .step_with_hooks(
+                    DT,
+                    &baryx_3d::InlineScheduler,
+                    &hook(|c| c.mass_scale = ContactMassScale3d::default()),
+                )
                 .unwrap();
             assert_eq!(digest(&normal), digest(&hooked));
         }
@@ -470,6 +489,7 @@ fn cell_materials_and_compound_child_coefficients_reach_the_hook() {
         let seen = Cell::new(false);
         w.step_with_hooks(
             DT,
+            &baryx_3d::InlineScheduler,
             &hook(|c| {
                 assert_eq!(c.subshape_materials, [11, 0]);
                 assert_eq!(c.subshapes[..4], [[1, 0]; 4]);
@@ -501,6 +521,7 @@ fn cell_materials_and_compound_child_coefficients_reach_the_hook() {
     let seen = Cell::new(false);
     w.step_with_hooks(
         DT,
+        &baryx_3d::InlineScheduler,
         &hook(|c| {
             assert_eq!(c.subshapes, [[1, 0]; 4]);
             assert_eq!((c.friction, c.restitution), (0.5, 0.5));
@@ -566,14 +587,19 @@ fn invalid_edits_are_atomic_and_zero_response_is_finite() {
     );
     for n in [-1., f32::NAN, f32::INFINITY] {
         assert!(
-            w.step_with_hooks(DT, &hook(|c| c.mass_scale.inv_inertia[1] = n))
-                .is_err()
+            w.step_with_hooks(
+                DT,
+                &baryx_3d::InlineScheduler,
+                &hook(|c| c.mass_scale.inv_inertia[1] = n)
+            )
+            .is_err()
         );
         assert_eq!(digest(&w), before);
     }
     w.step(DT).unwrap();
     w.step_with_hooks(
         DT,
+        &baryx_3d::InlineScheduler,
         &hook(|c| {
             c.mass_scale.inv_mass = [0.; 2];
             c.mass_scale.inv_inertia = [0.; 2];
@@ -589,9 +615,11 @@ fn sensor_toggle_has_one_transition_per_pair() {
     crate::measure();
     let (mut w, _, _, sa, sb) = platform(false);
     let sensor = hook(|c| c.mode = ContactResponseMode::Sensor);
-    w.step_with_hooks(DT, &sensor).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &sensor)
+        .unwrap();
     assert!(w.events().sensors[0].entered);
-    w.step_with_hooks(DT, &sensor).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &sensor)
+        .unwrap();
     assert!(w.events().sensors.is_empty());
     w.step(DT).unwrap();
     assert_eq!(w.events().sensors.len(), 1);
@@ -616,7 +644,8 @@ fn legacy_conveyor_and_surface_field_add_in_generic_prepare() {
             c.restitution = 0.05;
         });
         for _ in 0..22 {
-            w.step_with_hooks(DT, &belt).unwrap();
+            w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &belt)
+                .unwrap();
         }
         w.body_velocity(b).unwrap().0
     };
@@ -638,7 +667,8 @@ fn scaled_off_center_load_controls_spin_and_warm_start() {
             c.mass_scale = ContactMassScale3d::new(1., scale, 1., inertia);
         });
         for _ in 0..3 {
-            w.step_with_hooks(DT, &single).unwrap();
+            w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &single)
+                .unwrap();
         }
         let load = w.contact_impulse(sa, sb, 0).unwrap().load;
         (load, w.body_velocity(b).unwrap().1)
@@ -671,7 +701,8 @@ fn adjacent_materials_keep_independent_patch_edits() {
         }
         seen.set(seen.get() | (1 << index));
     });
-    w.step_with_hooks(DT, &edit).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &edit)
+        .unwrap();
     assert_eq!(seen.get(), 3);
     assert_eq!(w.manifold_count(floor, body), 2);
     let loads = [0, 1].map(|i| w.contact_impulse(floor, body, i).unwrap().load);
@@ -704,17 +735,23 @@ fn link_contact_downgrade_uses_the_same_sensor_table() {
     w.attach_articulation_shape(link, cube(Vec3::splat(0.5)))
         .unwrap();
     let sensor = hook(|c| c.mode = ContactResponseMode::Sensor);
-    w.step_with_hooks(DT, &sensor).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &sensor)
+        .unwrap();
     assert_eq!(w.events().sensors.len(), 1);
     assert!(w.events().sensors[0].entered);
     assert_eq!(
         w.articulation_link_velocity(link).unwrap().linear,
         Vec3::ZERO
     );
-    w.step_with_hooks(DT, &sensor).unwrap();
-    assert!(w.events().sensors.is_empty());
-    w.step_with_hooks(DT, &hook(|c| c.mode = ContactResponseMode::Ignore))
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &sensor)
         .unwrap();
+    assert!(w.events().sensors.is_empty());
+    w.step_with_hooks(
+        DT,
+        &baryx_3d::InlineScheduler,
+        &hook(|c| c.mode = ContactResponseMode::Ignore),
+    )
+    .unwrap();
     assert_eq!(w.events().sensors.len(), 1);
     assert!(!w.events().sensors[0].entered);
 }

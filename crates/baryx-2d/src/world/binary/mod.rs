@@ -387,8 +387,8 @@ fn decode_into<Pos: WorldPos2>(
         }
     }
     finish(&sections)?;
-    world.friction_combiner = receiver.friction_combiner.clone();
-    world.restitution_combiner = receiver.restitution_combiner.clone();
+    world.friction_combiner = receiver.friction_combiner;
+    world.restitution_combiner = receiver.restitution_combiner;
     if frame.required_capabilities != capabilities(&world.custom) {
         return Err(PhysicsError::BinaryCapabilityMissing);
     }
@@ -544,6 +544,7 @@ impl<Pos: WorldPos2> World2dCore<Pos> {
         out: &mut Vec<u8>,
         registry: &CustomConstraintRegistry2d,
     ) -> Result<(), PhysicsError> {
+        let _guard = DeterministicFpGuard::enter();
         Pos::encode_binary(self, out, registry)
     }
     /// Decodes a state frame using default defensive limits.

@@ -118,10 +118,12 @@ fn mass_override_does_not_hide_solid_to_sensor_transition() {
     w.set_body_mass_properties(id, 2., Vec2::ZERO, 1.).unwrap();
     w.set_body_sleeping(id, true).unwrap();
     assert_eq!(w.is_body_awake(id), Some(false));
-    let mut sensor = disk(0.5);
-    sensor.is_sensor = true;
-    w.replace_shape(shape, sensor).unwrap();
+    w.set_shape_sensor(shape, true).unwrap();
     assert_eq!(w.is_body_awake(id), Some(true));
+    // Toggling sensor participation clears manual mass override and leaves a sensor-only body
+    // weightless (matching 3D); re-applying custom mass verifies the floor contact was retired.
+    assert_eq!(w.body_mobility_world(id).unwrap().1, Vec2::ZERO);
+    w.set_body_mass_properties(id, 2., Vec2::ZERO, 1.).unwrap();
     w.step(DT).unwrap();
     assert!(w.body_transform(id).unwrap().p.y < 0.5);
 }

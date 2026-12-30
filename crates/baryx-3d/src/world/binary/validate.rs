@@ -17,7 +17,11 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
         check(
             slot.is_alive() == (generation & 1 == 1)
                 && slot.type_and_flags & 3 != 3
-                && slot.flags() & !(63 | MOUNTED) == 0,
+                && slot.flags() & !(63 | MOUNTED) == 0
+                && (slot.flags() & body_flags::QUARANTINED == 0
+                    || (slot.is_alive()
+                        && slot.set_index == SET_DISABLED
+                        && slot.flags() & MOUNTED == 0)),
         )?;
         if !slot.is_alive() {
             continue;

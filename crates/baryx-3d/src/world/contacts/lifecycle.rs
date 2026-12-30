@@ -259,6 +259,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Restore every member and cached constraint in the sleeping component.
     pub fn wake_body(&mut self, id: BodyId) -> Res {
+        check(self.s.slot(id)?.flags() & body_flags::QUARANTINED == 0)?;
         self.wake_body_inner(id, false, true)?;
         Ok(())
     }

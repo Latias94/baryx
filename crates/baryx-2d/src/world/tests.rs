@@ -573,7 +573,8 @@ fn joint_graph_reuse_tracks_edits_and_restore() {
     w.set_joint_softness(j, 5., 1.).unwrap();
     w.step(1. / 60.).unwrap();
     assert!(!w.solver_scratch.reuse_joint_graph);
-    w.replace_shape(fixture, circle()).unwrap();
+    w.replace_shape(fixture, circle().shape).unwrap();
+    w.set_shape_filter(fixture, CollisionFilter::ALL).unwrap();
     w.step(1. / 60.).unwrap();
     assert_eq!(w.awake_bvh.committed().leaf_count(), 1);
     assert_eq!(w.contacts.len(), 1);
@@ -974,7 +975,7 @@ fn lc_03_sensor_edit_preserves_exact_mass_override_fields() {
     sd.density = 0.0;
     sd.is_sensor = true;
     let sid = w.attach_shape(b, sd.clone()).unwrap();
-    w.replace_shape(sid, sd).unwrap();
+    w.replace_shape(sid, sd.shape).unwrap();
     w.detach_shape(sid).unwrap();
     let bd = &w.bodies[b.index as usize];
     assert_eq!(bd.mass, 10.0);
@@ -1453,7 +1454,7 @@ fn static_overlap_rebinds_edits_reuse_and_restore() {
     check(&w, &[id]);
     let mut snapshot = World2dSnapshot::default();
     w.capture_snapshot(&mut snapshot);
-    w.replace_shape(id, ShapeDesc2d::new(rect(0.25))).unwrap();
+    w.replace_shape(id, rect(0.25)).unwrap();
     check(&w, &[]);
     w.sync_queries().unwrap();
     check(&w, &[]);
@@ -1566,4 +1567,192 @@ fn rotated_offset_capsule_matches_corner_oracle() {
             assert!((f64::from(hit.fraction) - (3. - reach) / 8.).abs() < 1e-7);
         }
     }
+}
+
+#[test]
+fn recycled_roots_transaction_and_aborted_step() {
+    let mut w = World2d::new();
+    let mut snap = World2dSnapshot::default();
+    assert_eq!(
+        w.restore_snapshot(&snap),
+        Err(PhysicsError::InvalidParameter)
+    );
+    let id = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    w.attach_shape(id, circle()).unwrap();
+    let mut joints = Arc::default();
+    w.joints.capture_into(&mut joints);
+    let mut contacts = Arc::default();
+    w.sleeping_contacts.capture_into(&mut contacts);
+    w.capture_snapshot(&mut snap);
+    assert_eq!(Arc::strong_count(&joints), 3);
+    assert_eq!(Arc::strong_count(&contacts), 3);
+    w.recycle_snapshot(&mut snap);
+    assert_eq!(Arc::strong_count(&joints), 2);
+    assert_eq!(Arc::strong_count(&contacts), 2);
+    assert_eq!(Arc::strong_count(&w.compounds), 1);
+    let other = w.create_body(BodyDesc2d::static_at(Vec2::X * 0.9)).unwrap();
+    w.attach_shape(other, circle()).unwrap();
+    w.step(1. / 60.).unwrap();
+    let candidates = w.candidate_pairs.clone();
+    assert!(!candidates.is_empty());
+    assert!(
+        w.try_sync_transaction(|world| {
+            world.candidate_pairs.clear();
+            Err::<(), _>(())
+        })
+        .is_err()
+    );
+    assert_eq!(w.candidate_pairs, candidates);
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    let mut step = w.begin_step(1. / 60.).unwrap();
+    assert!(step.continue_step_batched(0).unwrap());
+    step.abort_step().unwrap();
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+}
+
+#[test]
+fn material_geometry_and_checked_mobility() {
+    let mut w = World2d::new();
+    let id = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    let mut d = circle();
+    d.user_data = u64::MAX;
+    d.local_transform.p = Vec2::X;
+    d.material = 9;
+    let shape = w.attach_shape(id, d).unwrap();
+    assert!(matches!(
+        w.query_view(),
+        Err(PhysicsError::InvalidParameter)
+    ));
+    w.sync_queries().unwrap();
+    w.query_view().unwrap();
+    w.set_shape_tangent_speed(shape, 4.).unwrap();
+    w.set_shape_material(shape, 0.5, 0.2, 0.3).unwrap();
+    w.replace_shape(shape, Shape2d::Circle(Circle2d::try_new(1.).unwrap()))
+        .unwrap();
+    let d = w.shape(shape).unwrap();
+    assert_eq!(
+        (
+            d.friction,
+            d.restitution,
+            d.rolling_resistance,
+            d.tangent_speed
+        ),
+        (0.5, 0.2, 0.3, 4.)
+    );
+    assert_eq!(
+        (d.local_transform.p, d.user_data, d.material),
+        (Vec2::X, u64::MAX, 9)
+    );
+    assert!(w.query_view().is_err());
+    assert_eq!(
+        w.inverse_mass_at_point(id, Vec2::X, Vec2::X * 3.),
+        w.inverse_mass_at_point(id, Vec2::X, Vec2::X)
+    );
+    assert_eq!(
+        w.try_inverse_mass_at_point(id, Vec2::ZERO, Vec2::ZERO),
+        Err(PhysicsError::InvalidParameter)
+    );
+    w.set_body_sleeping(id, true).unwrap();
+    assert_eq!(w.body_sleep_time(id), Some(w.config.sleep_time_threshold));
+    w.step(1. / 60.).unwrap();
+    assert!(
+        w.moved_bodies()
+            .iter()
+            .any(|m| m.body_id == id && m.fell_asleep)
+    );
+    w.set_body_velocity(id, Vec2::ZERO, 0.).unwrap();
+    assert_eq!(w.is_body_awake(id), Some(true));
+    let semantic = |w: &World2d| w.state_digest(DigestMode::Semantic).unwrap();
+    let before = semantic(&w);
+    w.set_gravity(Vec2::X).unwrap();
+    assert_ne!(before, semantic(&w));
+    let before = semantic(&w);
+    w.set_body_type(id, BodyType::Kinematic).unwrap();
+    assert_ne!(before, semantic(&w));
+    for kind in [BodyType::Kinematic, BodyType::Static, BodyType::Dynamic] {
+        w.set_body_type(id, kind).unwrap();
+        if kind == BodyType::Dynamic {
+            w.set_body_enabled(id, false).unwrap();
+        }
+        let err = Err(PhysicsError::InvalidParameter);
+        if kind != BodyType::Kinematic {
+            assert_eq!(w.set_body_velocity(id, Vec2::X, 0.), err);
+        }
+        assert_eq!(w.apply_force(id, Vec2::X), err);
+        assert_eq!(w.apply_impulse(id, Vec2::X), err);
+        assert_eq!(w.apply_force_at_point(id, Vec2::X, Vec2::ZERO), err);
+        assert_eq!(w.apply_impulse_at_point(id, Vec2::X, Vec2::ZERO), err);
+        assert_eq!(w.apply_torque(id, 1.), err);
+        assert_eq!(w.apply_angular_impulse(id, 1.), err);
+        assert_eq!(w.set_body_gravity_scale(id, 1.), err);
+        assert_eq!(w.set_body_damping(id, 0., 0.), err);
+        assert_eq!(w.set_body_bullet(id, true), err);
+        assert_eq!(w.set_body_can_sleep(id, true), err);
+        assert_eq!(w.set_body_mass_properties(id, 1., Vec2::ZERO, 1.), err);
+    }
+}
+
+#[test]
+fn soft_sleep_correction_enters_awake_sensor() {
+    let mut w = World2d::new();
+    let id = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    w.attach_shape(id, circle()).unwrap();
+    let sensor = w
+        .create_body(BodyDesc2d::kinematic_at(Vec2::X * 1.02))
+        .unwrap();
+    let mut d = circle();
+    d.is_sensor = true;
+    w.attach_shape(sensor, d).unwrap();
+    w.set_body_sleeping(id, true).unwrap();
+    w.sync_queries().unwrap();
+    w.reconcile_body_state(
+        id,
+        Transform2 {
+            p: Vec2::X * 0.05,
+            q: Rot2::IDENTITY,
+        },
+        Vec2::ZERO,
+        0.,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(w.is_body_awake(id), Some(true));
+}
+
+#[test]
+fn checked_combiner_and_wide_hook_latch() {
+    struct Hook;
+    impl PhysicsHooks2d for Hook {
+        fn ordered_pre_solve(&self, _: ContactContext2d, _: &mut SolverContact2d, latch: &mut u64) {
+            *latch = u64::MAX;
+        }
+    }
+    let mut w = World2d::new();
+    let a = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    let b = w.create_body(BodyDesc2d::static_at(Vec2::X * 0.9)).unwrap();
+    let mut d = circle();
+    d.user_data = u64::MAX;
+    let x = w.attach_shape(a, d).unwrap();
+    let y = w.attach_shape(b, circle()).unwrap();
+    w.set_friction_combiner(Some(|_, a, _, b| {
+        assert_eq!((a, b), (u64::MAX, 0));
+        f32::NAN
+    }))
+    .unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(w.step(1. / 60.), Err(PhysicsError::NonFinite));
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    w.set_friction_combiner(Some(|_, _, _, _| -1.)).unwrap();
+    assert_eq!(w.step(1. / 60.), Err(PhysicsError::InvalidParameter));
+    w.set_friction_combiner(None).unwrap();
+    w.set_restitution_combiner(Some(|_, _, _, _| 1.1)).unwrap();
+    assert_eq!(w.step(1. / 60.), Err(PhysicsError::InvalidParameter));
+    w.set_restitution_combiner(None).unwrap();
+    w.step_with_hooks(1. / 60., &InlineScheduler, &Hook)
+        .unwrap();
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    let mut dst = World2d::new();
+    dst.decode_binary_state(&bytes).unwrap();
+    assert_eq!(dst.one_way_latch(x, y), u64::MAX);
 }

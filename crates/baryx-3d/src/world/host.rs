@@ -476,7 +476,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             world.refresh_all()?;
             world.publish()?;
-            world.s.custom.shift_cables(d)
+            world.s.custom.shift_origin(d)
         })?;
         for m in &mut self.moves {
             m.prev_pose.p = shift(m.prev_pose.p);

@@ -222,7 +222,7 @@ impl<P: Precision> CharacterVirtual2d<P> {
             );
         }
         if let Some((sid, desc)) = replacement {
-            commands.push(body, BodyWrite2d::SetShape(sid, desc));
+            commands.push(body, BodyWrite2d::SetShape(sid, desc.shape));
         }
         self.state.proxy_shape_dirty = false;
     }

@@ -8,6 +8,9 @@ use baryx_foundation::math::atan2;
 pub(super) struct EmptyRoots<Pos: WorldPos2> {
     bodies: BodyStore<Pos>,
     slots: PagedCowVec<BodySlot, 256>,
+    joints: Arc<Vec<JointRecord2d>>,
+    compounds: Arc<compound::Bindings>,
+    sleeping_contacts: storage::SharedRows<ContactRecord2d>,
     users: PagedCowVec<u64, 512>,
     ignored: baryx_core::IgnoredPairs,
 }
@@ -71,7 +74,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         snap.step_index = 0;
         snap.body_slots
             .restore_from_pooled(&self.empty_roots.slots, &mut self.slot_pool);
-        snap.body_user_data.restore_from(&self.empty_roots.users);
+        snap.body_user_data
+            .restore_from_pooled(&self.empty_roots.users, &mut self.user_pool);
+        snap.joints.clone_from(&self.empty_roots.joints);
+        snap.compounds.clone_from(&self.empty_roots.compounds);
+        snap.sleeping_contacts
+            .clone_from(&self.empty_roots.sleeping_contacts);
         snap.ignored.clone_from(&self.empty_roots.ignored);
         self.empty_roots.bodies.copy_into(&mut snap.bodies);
     }
@@ -284,7 +292,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     return false;
                 }
                 let ob = &self.bodies[oj];
-                if ob.disabled || ob.quarantined || ob.awake {
+                if ob.disabled || ob.quarantined || (ob.awake && !s.is_sensor && !o.is_sensor) {
                     return false;
                 }
                 if body.non_colliding_joint_count > 0
@@ -323,16 +331,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             };
             {
                 let mut hit = false;
-                self.visit_aabb_layers(
-                    contacts::LAYER_STATIC | contacts::LAYER_SLEEPING,
-                    query_aabb,
-                    s.filter,
-                    |other| {
-                        if !hit && test_other(other) {
-                            hit = true;
-                        }
-                    },
-                );
+                self.visit_aabb_layers(contacts::LAYER_ALL, query_aabb, s.filter, |other| {
+                    if !hit && test_other(other) {
+                        hit = true;
+                    }
+                });
                 if hit {
                     return true;
                 }

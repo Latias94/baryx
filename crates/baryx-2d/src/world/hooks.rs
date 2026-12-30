@@ -33,7 +33,7 @@ pub struct SolverContact2d {
     /// Set to false to suppress response.
     pub enabled: bool,
     /// Exclusive per-pair state shared with the ordered callback until separation.
-    pub latch_state: u32,
+    pub latch_state: u64,
 }
 impl SolverContact2d {
     pub(super) fn validate(self) -> Result<(), PhysicsError> {
@@ -62,7 +62,7 @@ pub trait PhysicsHooks2d {
         &self,
         _pair: ContactContext2d,
         _out: &mut SolverContact2d,
-        _latch: &mut u32,
+        _latch: &mut u64,
     ) {
     }
 }
@@ -70,7 +70,7 @@ pub trait PhysicsHooks2d {
 pub(super) struct ContactLatch {
     pub a: ShapeId,
     pub b: ShapeId,
-    pub value: u32,
+    pub value: u64,
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Passage {
@@ -141,12 +141,12 @@ pub(super) fn passing(passages: &[Passage], body: BodyId, surface: ShapeId) -> b
         })
         .is_ok()
 }
-pub(super) fn latch_value(latches: &[ContactLatch], a: ShapeId, b: ShapeId) -> u32 {
+pub(super) fn latch_value(latches: &[ContactLatch], a: ShapeId, b: ShapeId) -> u64 {
     latches
         .binary_search_by_key(&(a.raw(), b.raw()), |l| (l.a.raw(), l.b.raw()))
         .map_or(0, |i| latches[i].value)
 }
-pub(super) fn set_latch(latches: &mut Vec<ContactLatch>, a: ShapeId, b: ShapeId, value: u32) {
+pub(super) fn set_latch(latches: &mut Vec<ContactLatch>, a: ShapeId, b: ShapeId, value: u64) {
     match latches.binary_search_by_key(&(a.raw(), b.raw()), |l| (l.a.raw(), l.b.raw())) {
         Ok(i) if value == 0 => {
             latches.remove(i);
@@ -167,6 +167,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::InvalidHandle);
         }
         let s = &mut self.shapes[id.index as usize];
+        if self.bodies[s.body_id.index as usize].quarantined {
+            return Err(PhysicsError::InvalidParameter);
+        }
         if let Some(p) = &mut surface {
             if !p.normal.is_finite() || !p.tolerance.is_finite() {
                 return Err(PhysicsError::NonFinite);
@@ -206,7 +209,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         {
             return Err(PhysicsError::InvalidHandle);
         }
-        if self.shapes[surface.index as usize].one_way.is_none()
+        if self.bodies[body.index as usize].quarantined
+            || self.shapes[surface.index as usize].one_way.is_none()
             || self
                 .body_slots
                 .get(body.index as usize)

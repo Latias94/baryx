@@ -111,6 +111,27 @@ pub(super) fn decode<P: WorldPos3>(
     limits: BinaryLimits,
 ) -> Res {
     let mut r = BinaryReader::new(bytes);
+    let historical = |pool: &IdPool, index: u32, generation: u32| -> Res {
+        let current = pool.generation_of(index).ok_or(BAD)?;
+        if generation & 1 == 0 || (current != 0 && generation > current) {
+            return Err(BAD);
+        }
+        Ok(())
+    };
+    let body_event = |id: BodyId| {
+        #[cfg(feature = "articulation")]
+        if id.generation & 1 == 0 {
+            return historical(world.s.trees.event_pools().0, id.index, !id.generation);
+        }
+        historical(&world.s.ids.body, id.index, id.generation)
+    };
+    let shape_event = |id: ShapeId| {
+        #[cfg(feature = "articulation")]
+        if id.generation & 1 == 0 {
+            return historical(world.s.trees.event_pools().1, id.index, !id.generation);
+        }
+        historical(&world.s.ids.shape, id.index, id.generation)
+    };
     world.epoch = r.u64()?;
     world.epoch_kind = if flag(&mut r)? {
         QueryEpoch3d::Synced
@@ -133,6 +154,10 @@ pub(super) fn decode<P: WorldPos3>(
                 _ => return Err(PhysicsError::BinaryMalformed),
             },
         };
+        body_event(e.body_a)?;
+        body_event(e.body_b)?;
+        shape_event(e.shape_a)?;
+        shape_event(e.shape_b)?;
         world.events.contacts.push(e);
     }
     for _ in 0..records(&mut r, limits.max_total_bytes / 33, 33)? {
@@ -143,20 +168,29 @@ pub(super) fn decode<P: WorldPos3>(
             visitor_body: body(&mut r)?,
             entered: flag(&mut r)?,
         };
+        body_event(e.sensor_body)?;
+        body_event(e.visitor_body)?;
+        shape_event(e.sensor_shape)?;
+        shape_event(e.visitor_shape)?;
         world.events.sensors.push(e);
     }
     for _ in 0..r.limited_records(BinaryLimitKind::Joints, limits.max_joints, 32)? {
-        world.events.broken_joints.push(JointBrokenEvent {
+        let e = JointBrokenEvent {
             joint_id: joint_id(&mut r)?,
             body_a: body(&mut r)?,
             body_b: body(&mut r)?,
             force: r.finite_f32()?,
             torque: r.finite_f32()?,
-        });
+        };
+        historical(&world.s.ids.joint, e.joint_id.index, e.joint_id.generation)?;
+        body_event(e.body_a)?;
+        body_event(e.body_b)?;
+        world.events.broken_joints.push(e);
     }
     for _ in 0..r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 8)? {
         let body_id = body(&mut r)?;
 
+        body_event(body_id)?;
         world.events.quarantined.push(QuarantineEvent {
             body_id,
             reason: PhysicsError::NonFinite,
@@ -164,5 +198,8 @@ pub(super) fn decode<P: WorldPos3>(
     }
     world.log.clear();
     world.moves = read_moves(&mut r, limits)?;
+    for m in &world.moves {
+        historical(&world.s.ids.body, m.body_id.index, m.body_id.generation)?;
+    }
     check(r.remaining() == 0)
 }

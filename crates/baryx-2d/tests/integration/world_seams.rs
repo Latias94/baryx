@@ -59,9 +59,13 @@ macro_rules! query_suite {
         w.set_body_velocity(k, V::Y, 2.).unwrap();
         let body = w.create_body(BodyDesc2d::dynamic_at(V::X * 6.)).unwrap();
         w.attach_shape(body, ShapeDesc2d::new(ball())).unwrap();
-        assert_eq!(w.query_view().unwrap().shape_owner(trigger), Some(k));
+        assert!(matches!(
+            w.query_view(),
+            Err(PhysicsError::InvalidParameter)
+        ));
         w.sync_queries().unwrap();
         let view = w.query_view().unwrap();
+        assert_eq!(view.shape_owner(trigger), Some(k));
         let epoch = view.epoch;
         let all = QueryFilter2d::ALL;
         let d = -V::Y * 6.;
@@ -223,7 +227,7 @@ fn jump_land_sleep_drop_and_rewind() {
         assert_eq!(hash, exact(&w));
         advance(&mut w, 44);
         assert_eq!(end, exact(&w));
-        w.replace_shape(s, platform()).unwrap();
+        w.replace_shape(s, platform().shape).unwrap();
         assert!(w.request_drop_through(b, s).is_err());
         w.detach_shape(s).unwrap();
         assert!(w.set_one_way_surface(s, policy()).is_err());
@@ -255,7 +259,7 @@ impl PhysicsHooks2d for Belt {
         out.tangent_velocity = 2.;
         out.restitution = 0.;
     }
-    fn ordered_pre_solve(&self, _: ContactContext2d, out: &mut SolverContact2d, latch: &mut u32) {
+    fn ordered_pre_solve(&self, _: ContactContext2d, out: &mut SolverContact2d, latch: &mut u64) {
         assert_eq!(out.friction, 1.);
         *latch += 1;
     }
@@ -297,9 +301,9 @@ impl UserConstraint2d for Module {
     fn jacobian(&self, _: usize, _: BodyId) -> (V, f32) {
         (V::X, 0.)
     }
-    fn shift_origin(&mut self, delta: V) -> Result<(), PhysicsError> {
+    fn shift_origin(&mut self, delta: baryx_2d::DVec2) -> Result<(), PhysicsError> {
         self.state += 1000;
-        if self.fail && delta == V::Y {
+        if self.fail && delta == baryx_2d::DVec2::Y {
             return Err(PhysicsError::NonFinite);
         }
         Ok(())
@@ -454,7 +458,7 @@ fn shared_geometry_revision_survives_replacement_and_slot_reuse() {
     let mut snap = World2dSnapshot::default();
     w.capture_snapshot(&mut snap);
     let first = exact(&w);
-    w.replace_shape(s, ShapeDesc2d::new(ball())).unwrap();
+    w.replace_shape(s, ball()).unwrap();
     let second = exact(&w);
     assert_ne!(first, second);
     let mut newer = World2dSnapshot::default();

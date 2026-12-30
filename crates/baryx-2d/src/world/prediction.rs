@@ -35,6 +35,12 @@ pub(super) fn target_for(targets: &[KinematicTarget], index: usize) -> Option<&K
     targets.get(i)
 }
 impl<Pos: WorldPos2> storage::World2d<Pos> {
+    /// Whether the numerical firewall permanently isolated this live body.
+    pub fn is_body_quarantined(&self, id: BodyId) -> Option<bool> {
+        self.body_ids
+            .is_valid(id.index, id.generation)
+            .then(|| self.bodies[id.index as usize].quarantined)
+    }
     /// Mobility class of a live body.
     pub fn body_type(&self, id: BodyId) -> Option<BodyType> {
         if !self.body_ids.is_valid(id.index, id.generation) {
@@ -189,11 +195,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Damping, applied forces, and constraint impulses are excluded.
     pub fn try_predicted_step_velocity(&self, id: BodyId, dt: f32) -> Res<(Vec2, f32)> {
         let _fp_guard = DeterministicFpGuard::enter();
-        let state = self.predicted_state(id, dt)?.unwrap_or_default();
+        let state = self.predicted_state(id, dt, false)?.unwrap_or_default();
         Ok((state.lin_vel, state.ang_vel))
     }
 
-    fn predicted_state(&self, id: BodyId, dt: f32) -> Res<Option<BodyState2d>> {
+    pub(super) fn predicted_state(
+        &self,
+        id: BodyId,
+        dt: f32,
+        free: bool,
+    ) -> Res<Option<BodyState2d>> {
         let kind = self.body_type(id).ok_or(PhysicsError::InvalidHandle)?;
         if !dt.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -229,7 +240,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let h = dt / steps as f32;
         for _ in 0..steps {
             if kind == BodyType::Dynamic {
-                integrate_velocity_2d(&mut state, &gravity_only, self.gravity, h);
+                integrate_velocity_2d(
+                    &mut state,
+                    if free { b } else { &gravity_only },
+                    self.gravity,
+                    h,
+                );
             }
             if !integrate_position_2d(&mut state, h).is_finite() {
                 return Err(PhysicsError::NonFinite);
@@ -243,7 +259,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     fn predict_transform(&self, id: BodyId, dt: f32) -> Res<Pos::Transform> {
         let _fp_guard = DeterministicFpGuard::enter();
-        let state = self.predicted_state(id, dt)?;
+        let state = self.predicted_state(id, dt, false)?;
         let i = id.index as usize;
         let mut b = self.bodies[i];
         let mut history = self.bodies.pose_history(i).copied();

@@ -736,7 +736,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
     world
         .replace_shape(
             lower_shape,
-            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.1, 0.1)).unwrap())),
+            Shape2d::Box(Box2d::try_new(Vec2::new(0.1, 0.1)).unwrap()),
         )
         .unwrap();
     world.destroy_body(lower_floor).unwrap();

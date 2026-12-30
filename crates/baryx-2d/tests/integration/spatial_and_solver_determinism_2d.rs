@@ -781,7 +781,7 @@ fn m3_p1_9_fixture_edits_wake_locally_without_waking_distant_sleepers() {
     assert_eq!(w.is_body_awake(near_box), Some(false));
     assert_eq!(w.is_body_awake(far_box), Some(false));
 
-    w.replace_shape(s_near, box_desc(2.1, 0.5)).unwrap();
+    w.replace_shape(s_near, box_desc(2.1, 0.5).shape).unwrap();
     assert_eq!(w.is_body_awake(near_box), Some(true));
     assert_eq!(w.is_body_awake(far_box), Some(false));
 
@@ -1131,7 +1131,7 @@ fn m5_p0_7_command_buffer_2d_ordered_and_atomic() {
         b,
         BodyWrite2d::ImpulseAtPoint(Vec2::new(0.0, 2.0), Vec2::new(0.5, 0.0)),
     );
-    c2.push(b, BodyWrite2d::SetShape(s, circle_desc(0.4)));
+    c2.push(b, BodyWrite2d::SetShape(s, circle_desc(0.4).shape));
 
     let mut c1 = CommandBuffer2d::new(1, 0, 1);
     let created = c1.create_body(BodyDesc2d::dynamic_at(Vec2::new(5.0, 0.0)));
@@ -1549,7 +1549,7 @@ fn lc_03_sensor_detach_and_replace_preserve_custom_mass_properties() {
     let mut s2 = box_desc(0.8, 0.8);
     s2.density = 0.0;
     s2.is_sensor = true;
-    w.replace_shape(sid, s2).unwrap();
+    w.replace_shape(sid, s2.shape).unwrap();
     w.detach_shape(sid).unwrap();
 
     // Also preserve custom mass across disable/re-enable same-type migration.

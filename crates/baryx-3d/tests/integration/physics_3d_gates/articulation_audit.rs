@@ -247,14 +247,16 @@ fn link_filter_and_disabled_hook_skip_contact() {
     w.step_with_filter(0.01, &InlineScheduler, &Reject).unwrap();
     assert_eq!(speed(&w, l).y, -2.);
     let (mut w, l) = landing();
-    w.step_with_hooks(0.01, &Edit(false, 0., 0., 0.)).unwrap();
+    w.step_with_hooks(0.01, &baryx_3d::InlineScheduler, &Edit(false, 0., 0., 0.))
+        .unwrap();
     assert_eq!(speed(&w, l).y, -2.);
 }
 #[test]
 fn link_hook_controls_friction_bounce_and_conveyor() {
     let run = |f, r, t| {
         let (mut w, l) = landing();
-        w.step_with_hooks(0.01, &Edit(true, f, r, t)).unwrap();
+        w.step_with_hooks(0.01, &baryx_3d::InlineScheduler, &Edit(true, f, r, t))
+            .unwrap();
         speed(&w, l)
     };
     assert_eq!(run(0., 1., 0.), Vec3::new(1., 2., 0.));
@@ -373,7 +375,11 @@ fn mid_step_failure_rolls_back_earlier_substeps() {
     floating(&mut w, Vec3::Y * 0.55, -Vec3::Y, ball());
     let h = digest(&w);
     assert_eq!(
-        w.step_with_hooks(0.1, &Edit(true, f32::NAN, 0., 0.)),
+        w.step_with_hooks(
+            0.1,
+            &baryx_3d::InlineScheduler,
+            &Edit(true, f32::NAN, 0., 0.)
+        ),
         Err(PhysicsError::NonFinite)
     );
     assert_eq!(digest(&w), h);
@@ -513,12 +519,15 @@ fn disabled_link_patch_preserves_sleep_and_hook_latch() {
     assert_eq!(w.is_body_awake(b), Some(false));
     let (id, _) = floating(&mut w, Vec3::Y * 0.99, Vec3::ZERO, ball());
     let h = Ignore(Default::default());
-    w.step_with_hooks(DT, &h).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+        .unwrap();
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
-    w.step_with_hooks(DT, &h).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+        .unwrap();
     w.restore_snapshot(&snap).unwrap();
-    w.step_with_hooks(DT, &h).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+        .unwrap();
     assert_eq!(*h.0.borrow(), [0, 1, 1]);
     assert_eq!(w.is_body_awake(b), Some(false));
     w.destroy_articulation(id).unwrap();

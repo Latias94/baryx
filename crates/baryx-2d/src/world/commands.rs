@@ -23,7 +23,7 @@ pub enum BodyWrite2d<P = Vec2> {
     /// Apply an angular impulse.
     AngularImpulse(f32),
     /// Replace an existing fixture in place (retaining its handle).
-    SetShape(ShapeId, ShapeDesc2d),
+    SetShape(ShapeId, Shape2d),
     /// Explicitly activate the owning island.
     Wake,
 }
@@ -169,14 +169,14 @@ impl World2d {
                         BodyWrite2d::AngularImpulse(imp) => {
                             self.apply_angular_impulse(id, *imp)?;
                         }
-                        BodyWrite2d::SetShape(sid, desc) => {
+                        BodyWrite2d::SetShape(sid, shape) => {
                             if !self.shape_ids.is_valid(sid.index, sid.generation) {
                                 return Err(PhysicsError::InvalidHandle);
                             }
                             if self.shapes[sid.index as usize].body_id != id {
                                 return Err(PhysicsError::InvalidParameter);
                             }
-                            self.replace_shape(*sid, desc.clone())?;
+                            self.replace_shape(*sid, shape.clone())?;
                         }
                         BodyWrite2d::Wake => {
                             self.wake_body(id)?;
@@ -254,14 +254,14 @@ impl World2dF64 {
                         BodyWrite2d::AngularImpulse(imp) => {
                             self.apply_angular_impulse(id, *imp)?;
                         }
-                        BodyWrite2d::SetShape(sid, desc) => {
+                        BodyWrite2d::SetShape(sid, shape) => {
                             if !self.shape_ids.is_valid(sid.index, sid.generation) {
                                 return Err(PhysicsError::InvalidHandle);
                             }
                             if self.shapes[sid.index as usize].body_id != id {
                                 return Err(PhysicsError::InvalidParameter);
                             }
-                            self.replace_shape(*sid, desc.clone())?;
+                            self.replace_shape(*sid, shape.clone())?;
                         }
                         BodyWrite2d::Wake => {
                             self.wake_body(id)?;

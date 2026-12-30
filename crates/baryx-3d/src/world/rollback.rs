@@ -667,6 +667,30 @@ impl<P: WorldPos3> World3dCore<P> {
         let exact = mode == DigestMode::ExactInternal;
         let mut h = CanonicalHasher::new("baryx.world3d.v1");
         let s = &self.s;
+        if !exact {
+            h.push_u64(tick);
+            h.push_vec3(s.gravity)?;
+            s.ignored.encode_semantic(&mut h);
+            for i in 0..s.ids.body.high_water_mark() {
+                let slot = *s.slots.get(i).ok_or(BAD)?;
+                if !slot.is_alive() || slot.flags() & body_flags::QUARANTINED != 0 {
+                    continue;
+                }
+                let b = s.sim(slot);
+                let v = s.state(slot);
+                h.push_u32(i as u32);
+                h.push_u32(slot.body_type() as u32);
+                h.push_u32(
+                    u32::from(slot.set_index == SET_AWAKE)
+                        | (u32::from(slot.set_index == SET_DISABLED) << 1),
+                );
+                b.position.encode_canonical(&mut h)?;
+                h.push_quat(b.rotation)?;
+                h.push_vec3(v.lin_vel)?;
+                h.push_vec3(v.ang_vel)?;
+            }
+            return Ok(h.finalize());
+        }
         s.ignored.encode_canonical(&mut h);
         if exact && !pending_moves.is_empty() {
             h.push_u64(pending_moves.len() as u64);

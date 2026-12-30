@@ -406,14 +406,18 @@ fn geometry_edits_change_response_and_reject_invalid_inputs_atomically() {
         (Edit(Vec3::splat(f32::NAN), 0.), PhysicsError::NonFinite),
         (Edit(Vec3::Y, f32::NAN), PhysicsError::NonFinite),
     ] {
-        assert_eq!(w.step_with_hooks(DT, &edit), Err(error));
+        assert_eq!(
+            w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &edit),
+            Err(error)
+        );
         assert_eq!(digest(&w), before);
     }
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
     let mut run = |normal, gap| {
         w.restore_snapshot(&snap).unwrap();
-        w.step_with_hooks(DT, &Edit(normal, gap)).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Edit(normal, gap))
+            .unwrap();
         w.body_velocity(id).unwrap().0
     };
     assert!(run(Vec3::Y, 0.).y > -0.2);
@@ -490,7 +494,8 @@ fn swept_impulse_matches_momentum_change() {
     let id = w.create_body(d).unwrap();
     let ball = attach(&mut w, id, sphere(), Vec3::ZERO, 0);
     let log = Report::default();
-    w.step_with_hooks(DT, &log).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &log)
+        .unwrap();
     let entries = log.0.into_inner();
     assert_eq!(entries.len(), 1);
     let (pair, j) = entries[0];
@@ -565,7 +570,8 @@ fn floating_link_reports_support_impulse() {
     w.attach_articulation_shape(link, ShapeDesc3d::new(sphere()))
         .unwrap();
     let report = Report::default();
-    w.step_with_hooks(DT, &report).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &report)
+        .unwrap();
     let entries = report.0.into_inner();
     assert_eq!(entries.len(), 1);
     let (pair, impulse) = entries[0];

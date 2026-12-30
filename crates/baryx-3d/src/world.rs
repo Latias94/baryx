@@ -355,6 +355,7 @@ impl<P: WorldPos3> State<P> {
     }
     fn editable(&self, id: BodyId) -> Res<BodySlot> {
         let s = self.slot(id)?;
+        check(s.flags() & body_flags::QUARANTINED == 0)?;
         if s.flags() & MOUNTED != 0 {
             return Err(BAD);
         }
@@ -674,8 +675,13 @@ impl<P: WorldPos3> World3dCore<P> {
         self.step_with_options(dt, scheduler, filter, None)
     }
     /// Run a tick with ordered per-manifold overrides.
-    pub fn step_with_hooks(&mut self, dt: f32, hooks: &dyn PhysicsHooks3d) -> Res {
-        self.step_with_options(dt, &InlineScheduler, &AllowAllContactFilter, Some(hooks))
+    pub fn step_with_hooks(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        hooks: &dyn PhysicsHooks3d,
+    ) -> Res {
+        self.step_with_options(dt, scheduler, &AllowAllContactFilter, Some(hooks))
     }
     /// Combine a host scheduler, parallel pair filter and optional ordered hooks.
     pub fn step_with_options(

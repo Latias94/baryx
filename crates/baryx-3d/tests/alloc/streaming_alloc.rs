@@ -71,7 +71,8 @@ fn warmed_streamed_queries_and_replay_do_not_allocate() {
     };
     let mut advance = || {
         w.queue_static_chunk_unmount(w.step_index(), 99, 1).unwrap();
-        w.step_with_hooks(1. / 60., &Material).unwrap();
+        w.step_with_hooks(1. / 60., &baryx_3d::InlineScheduler, &Material)
+            .unwrap();
         let tick = w.step_index();
         w.capture_snapshot(slots.capture_slot_for_step(tick));
         w.restore_snapshot(slots.find_step(tick).unwrap()).unwrap();

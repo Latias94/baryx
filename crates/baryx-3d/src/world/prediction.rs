@@ -2,6 +2,10 @@
 use super::*;
 
 impl<P: WorldPos3> World3dCore<P> {
+    /// Whether the numerical firewall permanently isolated this live body.
+    pub fn is_body_quarantined(&self, id: BodyId) -> Option<bool> {
+        Some(self.s.slot(id).ok()?.flags() & body_flags::QUARANTINED != 0)
+    }
     /// Mobility class of a live body, including parked bodies.
     pub fn body_type(&self, id: BodyId) -> Option<BodyType> {
         Some(self.s.slot(id).ok()?.body_type())

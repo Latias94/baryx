@@ -60,6 +60,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
     pub(super) fn hash_queued_edits(&self, h: &mut CanonicalHasher) {
+        if !self.pending_sleep.is_empty() {
+            h.push_u64(u64::MAX - 2);
+            h.push_u64(self.pending_sleep.len() as u64);
+            for id in &self.pending_sleep {
+                h.push_u64(id.raw());
+            }
+        }
         if !self.unstepped_start_asleep.is_empty() {
             h.push_u64(u64::MAX - 1);
             h.push_u64(self.unstepped_start_asleep.len() as u64);
@@ -79,7 +86,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         for l in &self.latches {
             h.push_u64(l.a.raw());
             h.push_u64(l.b.raw());
-            h.push_u32(l.value);
+            h.push_u64(l.value);
         }
         h.push_u64(self.passages.len() as u64);
         for p in &self.passages {
@@ -125,9 +132,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         mode: DigestMode,
     ) -> Result<(), PhysicsError> {
         let exact = mode == DigestMode::ExactInternal;
-        self.ignored.encode_canonical(h);
+        if exact {
+            self.ignored.encode_canonical(h);
+        }
         h.push_u64(self.step_index);
         h.push_vec2(self.gravity)?;
+        if !exact {
+            self.ignored.encode_semantic(h);
+        }
         if exact {
             if self.prev_substep_h > 0.0 {
                 h.push_f32(self.prev_substep_h)?;

@@ -1936,7 +1936,14 @@ mod i4b_closure_tests {
         ));
         replacement.friction_combine_rule = Some(CoefficientCombineRule::Max);
         replacement.restitution_combine_rule = Some(CoefficientCombineRule::Average);
-        world.replace_shape(sid, replacement).unwrap();
+        world.replace_shape(sid, replacement.shape).unwrap();
+        world
+            .set_shape_combine_rules(
+                sid,
+                replacement.friction_combine_rule.unwrap(),
+                replacement.restitution_combine_rule.unwrap(),
+            )
+            .unwrap();
         assert_eq!(
             world.shape_combine_rules(sid),
             Some((CoefficientCombineRule::Max, CoefficientCombineRule::Average))

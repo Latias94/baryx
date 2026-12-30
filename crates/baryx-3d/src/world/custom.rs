@@ -40,6 +40,10 @@ pub use baryx_core::UserConstraintId;
 /// each row, including limits and softness. The world scatters only the impulse delta through
 /// the supplied Jacobians.
 pub trait UserConstraint3d: UserConstraint + Send + Sync {
+    /// Subtract the world origin shift from any absolute anchors.
+    fn shift_origin(&mut self, _delta: DVec3) -> Result<(), PhysicsError> {
+        Ok(())
+    }
     /// Borrow a registered block for a fallible controller update. Pass false only
     /// for bookkeeping that leaves sleeping endpoints, support edges and rows unchanged.
     /// Parameter edits should wake the island as in [World3dCore::user_constraint_mut].
@@ -335,11 +339,9 @@ impl Custom {
         }
     }
 
-    pub(super) fn shift_cables(&mut self, delta: DVec3) -> Res {
+    pub(super) fn shift_origin(&mut self, delta: DVec3) -> Res {
         for block in &mut self.blocks {
-            if let Some(c) = block.object.any().downcast_mut::<cable::CableConstraint>() {
-                c.shift(delta)?;
-            }
+            block.object.shift_origin(delta)?;
         }
         Ok(())
     }

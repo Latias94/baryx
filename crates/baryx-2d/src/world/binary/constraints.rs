@@ -456,7 +456,7 @@ pub(super) fn encode(
     for l in &world.latches {
         w.u64(l.a.raw())?;
         w.u64(l.b.raw())?;
-        w.u32(l.value)?;
+        w.u32(l.value as u32)?;
     }
     write_len(&mut w, world.passages.len())?;
     for p in &world.passages {
@@ -482,6 +482,20 @@ pub(super) fn encode(
         w.u64(e.sensor_body.raw())?;
         w.u64(e.visitor_body.raw())?;
         w.u8(e.entered as u8)?;
+    }
+    // Legacy frames end here. Extend only frames carrying new pending state.
+    let wide = world.latches.iter().any(|l| l.value > u64::from(u32::MAX));
+    if wide || !world.pending_sleep.is_empty() {
+        w.u32(u32::from_le_bytes(*b"EXT2"))?;
+        write_len(&mut w, world.pending_sleep.len())?;
+        for id in &world.pending_sleep {
+            w.u64(id.raw())?;
+        }
+    }
+    if wide {
+        for l in &world.latches {
+            w.u32((l.value >> 32) as u32)?;
+        }
     }
     Ok(())
 }
@@ -531,7 +545,7 @@ pub(super) fn decode(
         world.latches.push(hooks::ContactLatch {
             a: shape_handle(r.u64()?),
             b: shape_handle(r.u64()?),
-            value: r.u32()?,
+            value: u64::from(r.u32()?),
         });
     }
     let passages = count(&mut r, limits.max_total_bytes / 18, 18)?;
@@ -570,6 +584,36 @@ pub(super) fn decode(
             body_handle(r.u64()?),
         );
         if read_bool(&mut r)? {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+    }
+    if r.remaining() != 0 {
+        if r.u32()? != u32::from_le_bytes(*b"EXT2") {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        let n = count(&mut r, world.body_ids.live_count(), 8)?;
+        for _ in 0..n {
+            let id = body_handle(r.u64()?);
+            if !world.body_ids.is_valid(id.index, id.generation)
+                || world.body_type(id) != Some(BodyType::Dynamic)
+                || world.is_body_enabled(id) != Some(true)
+                || world
+                    .pending_sleep
+                    .last()
+                    .is_some_and(|prev| prev.raw() >= id.raw())
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            world.pending_sleep.push(id);
+        }
+        if n > 0 && r.remaining() == 0 {
+            return Ok(());
+        }
+
+        for l in &mut world.latches {
+            l.value |= u64::from(r.u32()?) << 32;
+        }
+        if world.latches.iter().all(|l| l.value <= u64::from(u32::MAX)) {
             return Err(PhysicsError::BinaryMalformed);
         }
     }

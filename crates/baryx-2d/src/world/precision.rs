@@ -795,7 +795,7 @@ impl World2dF64 {
         }
 
         // Publications can outlive a teleport or slot reuse.
-        self.rebase_publications(frame_delta, shift != DVec2::ZERO, |moves, errors, i, m| {
+        self.rebase_publications(frame_delta, shift, |moves, errors, i, m| {
             if let Some(record) = moves.get(i) {
                 let [current, previous] = errors[i];
                 (

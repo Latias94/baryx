@@ -152,8 +152,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub fn detach_shape(&mut self, id: ShapeId) -> Result<(), PhysicsError> {
         self.change_fixture(id, None)
     }
-    /// Replace a fixture in place, retaining the handle and clearing its passage policy.
-    pub fn replace_shape(&mut self, id: ShapeId, desc: ShapeDesc2d) -> Result<(), PhysicsError> {
+    /// Replace geometry, retaining the descriptor and clearing the geometry-specific one-way policy.
+    pub fn replace_shape(&mut self, id: ShapeId, shape: Shape2d) -> Result<(), PhysicsError> {
+        let mut desc = self.shape(id).ok_or(PhysicsError::InvalidHandle)?;
+        desc.shape = shape;
         self.change_fixture(id, Some(desc))
     }
     fn change_fixture(
@@ -167,7 +169,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let i = id.index as usize;
         let owner = self.shapes[i].body_id;
         let mut replacement = if let Some(desc) = desc {
-            self.prepare_shape(owner, desc)?.0
+            let mut next = self.prepare_shape(owner, desc)?.0;
+
+            next.local_transform = self.shapes[i].local_transform;
+            next.aabb = next.shape.compute_aabb(self.fixture_transform(&next));
+            next
         } else {
             ShapeRecord2d {
                 body_id: owner,
@@ -333,7 +339,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         let bi = s.body_id.index as usize;
         if self.bodies[bi].quarantined {
-            return Err(PhysicsError::NonFinite);
+            return Err(PhysicsError::InvalidParameter);
         }
         let desc_pose_unchanged = desc.local_transform == s.local_transform;
         let mut next = self.prepare_shape(s.body_id, desc)?.0;
@@ -377,6 +383,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub fn set_shape_sensor(&mut self, id: ShapeId, sensor: bool) -> Result<(), PhysicsError> {
         if self.shape_ids.is_valid(id.index, id.generation)
             && self.shapes[id.index as usize].is_sensor == sensor
+            && !self.bodies[self.shapes[id.index as usize].body_id.index as usize].quarantined
         {
             return Ok(());
         }
@@ -389,6 +396,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Update conveyor speed without retiring contacts.
     pub fn set_shape_tangent_speed(&mut self, id: ShapeId, speed: f32) -> Result<(), PhysicsError> {
         let s = self.shape(id).ok_or(PhysicsError::InvalidHandle)?;
-        self.set_shape_material(id, s.friction, s.restitution, s.rolling_resistance, speed)
+        self.update_material(id, s.friction, s.restitution, s.rolling_resistance, speed)
     }
 }

@@ -199,7 +199,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<ChainHandle2d, PhysicsError> {
         let body_type = self.body_type(body_id).ok_or(PhysicsError::InvalidHandle)?;
         if self.bodies[body_id.index as usize].quarantined {
-            return Err(PhysicsError::NonFinite);
+            return Err(PhysicsError::InvalidParameter);
         }
         if body_type == BodyType::Dynamic {
             return Err(PhysicsError::DegenerateShape);
@@ -299,7 +299,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::InvalidHandle);
         }
         if self.bodies[body.index as usize].quarantined {
-            return Err(PhysicsError::NonFinite);
+            return Err(PhysicsError::InvalidParameter);
         }
         Ok(())
     }
@@ -323,7 +323,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.shapes[i].friction_combine_rule = material.friction_combine_rule;
         self.shapes[i].restitution_combine_rule = material.restitution_combine_rule;
         Arc::make_mut(&mut self.shape_revision);
-        self.set_shape_material(
+        self.update_material(
             id,
             material.friction,
             material.restitution,

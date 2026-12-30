@@ -42,7 +42,7 @@ pub use baryx_core::UserConstraintId;
 /// `Clone` / `clone_from`, and serializable in `BARYXWLD` frames via [`CustomConstraintRegistry2d`].
 pub trait UserConstraint2d: UserConstraint + Send + Sync {
     /// Rebase world-space data after a translation of the authoritative frame.
-    fn shift_origin(&mut self, _delta: Vec2) -> Result<(), PhysicsError> {
+    fn shift_origin(&mut self, _delta: DVec2) -> Result<(), PhysicsError> {
         Ok(())
     }
     /// Stable execution order within a dynamic or ground pass. Ties break by registration ID.
@@ -628,7 +628,7 @@ impl Custom2d {
         Ok(())
     }
 
-    pub(super) fn shift_origin(&mut self, delta: Vec2) -> Result<(), PhysicsError> {
+    pub(super) fn shift_origin(&mut self, delta: DVec2) -> Result<(), PhysicsError> {
         if self.blocks.is_empty() {
             return Ok(());
         }

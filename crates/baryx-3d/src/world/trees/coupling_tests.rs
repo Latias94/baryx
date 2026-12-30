@@ -596,7 +596,8 @@ fn translating_head_on_impact_uses_instantaneous_link_arm_and_hook_point() {
             sensor,
             point: Default::default(),
         };
-        w.step_with_hooks(1. / 16., &hook).unwrap();
+        w.step_with_hooks(1. / 16., &InlineScheduler, &hook)
+            .unwrap();
         let point = hook.point.get().unwrap();
         assert!(
             point.x.abs() < 1e-4 && (point.y - 0.25).abs() < 1e-4,
@@ -1380,7 +1381,8 @@ fn link_contact_cancels_large_rigid_fixture_translation_before_narrowing() {
         }
     }
     let hook = InitialGap(Default::default());
-    w.step_with_hooks(1. / 60., &hook).unwrap();
+    w.step_with_hooks(1. / 60., &InlineScheduler, &hook)
+        .unwrap();
     assert_eq!(hook.0.get(), Some(-0.25));
     assert!(w.articulation_link_pose(link).unwrap().p.x > 3.75);
 }

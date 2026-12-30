@@ -604,17 +604,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> SolverContact2d {
         use baryx_core::CoefficientCombineRule;
         let friction = if let Some(cb) = &self.friction_combiner {
-            let raw = (cb.0)(
-                a.friction,
-                u32::from(a.material),
-                b.friction,
-                u32::from(b.material),
-            );
-            if raw.is_finite() {
-                flush_subnormal_f32(max_f32(raw, 0.0))
-            } else {
-                0.0
-            }
+            flush_subnormal_f32(cb(a.friction, a.user_data, b.friction, b.user_data))
         } else if a.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
             && b.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
         {
@@ -641,17 +631,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         };
         let restitution = if let Some(cb) = &self.restitution_combiner {
-            let raw = (cb.0)(
-                a.restitution,
-                u32::from(a.material),
-                b.restitution,
-                u32::from(b.material),
-            );
-            if raw.is_finite() {
-                flush_subnormal_f32(baryx_foundation::math::clamp_f32(raw, 0.0, 1.0))
-            } else {
-                0.0
-            }
+            flush_subnormal_f32(cb(a.restitution, a.user_data, b.restitution, b.user_data))
         } else if a.restitution_combine_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
             && b.restitution_combine_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
         {
@@ -1047,6 +1027,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
 
         self.islands.boxes = boxes;
+        if self.friction_combiner.is_some() || self.restitution_combiner.is_some() {
+            for c in &self.next_contacts {
+                if !c.friction.is_finite() || !c.restitution.is_finite() {
+                    return Err(PhysicsError::NonFinite);
+                }
+                if c.friction < 0. || !(0.0..=1.).contains(&c.restitution) {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+            }
+        }
         // A later fixture in the same compound can establish a passage. Apply
         // that decision to earlier pairs as well, independent of shape order.
         if !self.passages.is_empty() {

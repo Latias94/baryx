@@ -278,7 +278,8 @@ fn tier_two_controls_discrete_and_bullet_hits() {
         b.is_bullet = true;
         b.linear_velocity = -Vec3::Y * speed;
         let (id, _) = add(&mut w, b, ball());
-        w.step_with_hooks(DT, &Disable).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Disable)
+            .unwrap();
         assert!((pos(&w, id).y - height + speed * DT).abs() < 1e-5);
     }
 }
@@ -598,11 +599,12 @@ fn enabled_hook_overrides_bounce_and_rejects_nan() {
     let (id, _) = add(&mut w, d, ball());
     let before = digest(&w);
     assert_eq!(
-        w.step_with_hooks(DT, &Bounce(f32::NAN)),
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Bounce(f32::NAN)),
         Err(PhysicsError::NonFinite)
     );
     assert_eq!(digest(&w), before);
-    w.step_with_hooks(DT, &Bounce(1.)).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Bounce(1.))
+        .unwrap();
     assert!(w.body_velocity(id).unwrap().0.y > 4.9);
 }
 
@@ -770,7 +772,8 @@ fn flat_grid_outer_edge_uses_lateral_sat() {
         unit(),
     );
     let h = Check(false.into());
-    w.step_with_hooks(DT, &h).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+        .unwrap();
     assert!(h.0.get());
 }
 #[test]

@@ -144,18 +144,7 @@ use crate::contact::{ContactKey2d, ContactRecord2d};
 use crate::joint::{JointDesc2d, JointKind2d, JointRecord2d};
 use crate::solver::ScratchSolver2d;
 
-/// Deterministic world-level callback combining two shapes' surface coefficients:
-/// `(value_a, material_a, value_b, material_b) -> combined_value`.
-pub type MaterialCombinerFn = Arc<dyn Fn(f32, u32, f32, u32) -> f32 + Send + Sync>;
-
-#[derive(Clone)]
-struct Combiner2d(MaterialCombinerFn);
-
-impl core::fmt::Debug for Combiner2d {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("MaterialCombinerFn(..)")
-    }
-}
+pub use baryx_core::MaterialCombiner as MaterialCombiner2d;
 
 /// Owns the bodies, shapes and contacts of a simulation in position precision P.
 ///
@@ -187,14 +176,15 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     move_errors: Vec<[DVec2; 2]>,
     empty_roots: Box<reconcile::EmptyRoots<Pos>>,
     custom: custom::Custom2d,
-    friction_combiner: Option<Combiner2d>,
-    restitution_combiner: Option<Combiner2d>,
+    friction_combiner: Option<MaterialCombiner2d>,
+    restitution_combiner: Option<MaterialCombiner2d>,
     step_session: baryx_core::scheduler::StepSession,
     step_index: u64,
     prev_substep_h: f32,
     gravity: Vec2,
     config: SolverConfig,
     /// Tier-0 CoW structural directory (mutated only on create/destroy/attach/detach).
+    user_pool: baryx_foundation::cow::CowPagePool<u64, 512>,
     slot_pool: baryx_foundation::cow::CowPagePool<BodySlot, 256>,
     body_slots: PagedCowVec<BodySlot, 256>,
     body_user_data: PagedCowVec<u64, 512>,
@@ -213,6 +203,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     shapes: Vec<ShapeRecord2d>,
     joints: storage::SharedRows<JointRecord2d>,
     active: Vec<usize>,
+    pending_sleep: Vec<BodyId>,
     unstepped_start_asleep: Vec<u32>,
     sleeping_contacts: storage::SharedRows<ContactRecord2d>,
     sleeping_totals: (usize, usize),
@@ -232,7 +223,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     sleep_flags: Vec<SleepFlags>,
     sweep_hits: Vec<ccd::Impact>,
     sweep_bvh: Box<Bvh4Tree2d>,
-    recasts: ccd::RecastScratch,
+    recasts: Box<ccd::RecastScratch>,
     ccd_contacts: Vec<(usize, ContactRecord2d)>,
     wind_shapes: Vec<ShapeId>,
     slides: Vec<ccd::Slide>,
@@ -412,14 +403,15 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
                 copy.adopt_handles();
                 copy
             },
-            friction_combiner: self.friction_combiner.clone(),
-            restitution_combiner: self.restitution_combiner.clone(),
+            friction_combiner: self.friction_combiner,
+            restitution_combiner: self.restitution_combiner,
             step_session: baryx_core::scheduler::StepSession::default(),
             step_index: self.step_index,
             prev_substep_h: self.prev_substep_h,
             gravity: self.gravity,
             config: self.config,
             slot_pool: Default::default(),
+            user_pool: Default::default(),
             body_slots: self.body_slots.clone(),
             body_user_data: self.body_user_data.clone(),
             ignored: self.ignored.clone(),
@@ -434,6 +426,7 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
             shapes: self.shapes.clone(),
             joints: self.joints.clone(),
             active: self.active.clone(),
+            pending_sleep: self.pending_sleep.clone(),
             unstepped_start_asleep: self.unstepped_start_asleep.clone(),
             sleeping_contacts: self.sleeping_contacts.clone(),
             sleeping_totals: self.sleeping_totals,
@@ -523,6 +516,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             config,
             empty_roots: Box::default(),
             slot_pool: Default::default(),
+            user_pool: Default::default(),
             body_slots: PagedCowVec::new(),
             body_user_data: PagedCowVec::new(),
             ignored: Default::default(),
@@ -537,6 +531,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             shapes: Vec::new(),
             joints: Default::default(),
             active: Vec::new(),
+            pending_sleep: Vec::new(),
             unstepped_start_asleep: Vec::new(),
             sleeping_contacts: Default::default(),
             sleeping_totals: (0, 0),

@@ -266,7 +266,9 @@ fn streaming_contact_and_motion_layers_are_opt_in() {
             vec![leaf],
         ))
         .unwrap();
-    world.step_with_hooks(DT, &Belt).unwrap();
+    world
+        .step_with_hooks(DT, &baryx_3d::InlineScheduler, &Belt)
+        .unwrap();
     let before = world.state_digest(DigestMode::ExactInternal).unwrap();
     let render = |flags| {
         let mut lines = Lines::default();

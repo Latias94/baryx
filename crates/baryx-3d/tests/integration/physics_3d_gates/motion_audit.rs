@@ -45,17 +45,19 @@ fn invalid_ccd_hook_rolls_back_then_retries() {
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
     assert_eq!(
-        w.step_with_hooks(DT, &Hook(true)),
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Hook(true)),
         Err(PhysicsError::NonFinite)
     );
     assert_eq!(digest(&w), before);
     assert_eq!(epoch, w.query_view().unwrap().epoch);
     assert_eq!(log, w.last_determinism_log().entries());
-    w.step_with_hooks(DT, &Hook(false)).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Hook(false))
+        .unwrap();
     let h = digest(&w);
     assert!(pos(&w, id).y >= 0.4999);
     w.restore_snapshot(&snap).unwrap();
-    w.step_with_hooks(DT, &Hook(false)).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Hook(false))
+        .unwrap();
     assert_eq!(digest(&w), h);
 }
 #[test]
@@ -245,7 +247,8 @@ fn disabled_contacts_do_not_wake_sleepers_or_repeat_hooks() {
             add(&mut w, d, unit());
         }
         let h = Ignore(Cell::new(0));
-        w.step_with_hooks(DT, &h).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+            .unwrap();
         assert_eq!(h.0.get(), usize::from(!one_way));
         assert_eq!(w.is_body_awake(id), Some(false));
     }
@@ -272,22 +275,26 @@ fn contact_latch_replays_and_resets_on_separation() {
         ball(),
     );
     let h = Hook::default();
-    w.step_with_hooks(DT, &h).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+        .unwrap();
     let first = h.0.take();
     assert_eq!(first.len(), 2);
     assert!(first[0].0 < first[1].0);
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
-    w.step_with_hooks(DT, &h).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+        .unwrap();
     let expected = digest(&w);
     assert_eq!(h.0.take()[0].1, 2);
     w.restore_snapshot(&snap).unwrap();
-    w.step_with_hooks(DT, &h).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+        .unwrap();
     assert_eq!(expected, digest(&w));
     assert_eq!(h.0.take()[0].1, 2);
     w.set_body_transform(id, Vec3::Y * 0.51, Quat::IDENTITY)
         .unwrap();
-    w.step_with_hooks(DT, &h).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+        .unwrap();
     let reset = h.0.take();
     assert_eq!(reset[0].1, 1);
 }
@@ -334,7 +341,8 @@ fn rejected_mesh_primitive_does_not_mask_second_wall() {
     let d = Vec3::X + Vec3::Z;
     let (id, _) = add(&mut w, shot(-d * 2., d * 240.), ball());
     let hook = RejectFirst(Cell::new(false));
-    w.step_with_hooks(DT, &hook).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &hook)
+        .unwrap();
     assert!(hook.0.get());
     assert!((pos(&w, id).z - 0.5).abs() < 0.001);
 }
@@ -367,7 +375,8 @@ fn spinning_kinematic_sweep_wakes_sleeper_once() {
     )
     .unwrap();
     let hook = Count(Cell::new(0));
-    w.step_with_hooks(DT, &hook).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &hook)
+        .unwrap();
     assert_eq!(hook.0.get(), 1);
     assert_eq!(w.is_body_awake(ball), Some(true));
     assert!(w.body_velocity(ball).unwrap().0.y > 1.);

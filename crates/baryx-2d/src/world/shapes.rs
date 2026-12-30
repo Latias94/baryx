@@ -18,6 +18,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .map(|s| s.body_type())
             .unwrap_or(BodyType::Static);
         let body = &self.bodies[b_idx];
+        if body.quarantined {
+            return Err(PhysicsError::InvalidParameter);
+        }
         let shape = Self::fixture_record(
             body_id,
             desc,

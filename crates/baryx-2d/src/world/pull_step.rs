@@ -483,6 +483,11 @@ impl<'a, Pos: WorldPos2> WorldStep2d<'a, Pos> {
         Ok(outcome)
     }
 
+    /// Discard this tick and report any checkpoint restoration error.
+    pub fn abort_step(mut self) -> Result<(), PhysicsError> {
+        self.exec.core.rollback_if_needed(self.exec.world)
+    }
+
     /// Drains any remaining stages (including any trial quarantine retry), verifies every
     /// physical stage actually executed through the bound executor, commits step outputs, and
     /// returns the reusable [`StepSession`] to the world.

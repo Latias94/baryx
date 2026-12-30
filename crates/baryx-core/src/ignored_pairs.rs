@@ -108,6 +108,15 @@ impl IgnoredPairs {
         }
         Ok((b, a, mask))
     }
+    /// Hash logical exclusions by slot, independently of allocation generations.
+    pub fn encode_semantic(&self, h: &mut baryx_foundation::hash::CanonicalHasher) {
+        h.push_u64(self.entries().len() as u64);
+        for (&(a, b), &mask) in self.entries().iter().zip(self.masks()) {
+            h.push_u32(a.index.min(b.index));
+            h.push_u32(a.index.max(b.index));
+            h.push_u64(mask);
+        }
+    }
     /// Include ownership while preserving legacy host-only hashes.
     pub fn encode_canonical(&self, h: &mut baryx_foundation::hash::CanonicalHasher) {
         if !self.entries().is_empty() {

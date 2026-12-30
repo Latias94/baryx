@@ -108,7 +108,8 @@ fn ownership_mass_layers_and_sleep_round_trip() {
     w.set_body_mass_properties(a, 7., Vec2::ZERO, 2.).unwrap();
     w.set_shape_filter(shape, CollisionFilter::new(1, 3))
         .unwrap();
-    w.replace_shape(shape, solid(Vec2::splat(0.5))).unwrap();
+    w.replace_shape(shape, solid(Vec2::splat(0.5)).shape)
+        .unwrap();
     let q = w.sync_queries().unwrap();
     assert_eq!(q.shape_owner(shape), Some(a));
     assert_eq!(

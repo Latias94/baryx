@@ -2,7 +2,6 @@
 //! confirmed P0, P1, and P2 finding (Findings 1–7 and 9; Finding 8 is covered in
 //! `baryx-geom2d::decomp::tests`).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use baryx_2d::{
@@ -779,25 +778,26 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
     let mut src_bytes = Vec::new();
     src.encode_binary_state(&mut src_bytes).unwrap();
 
-    let calls_f = Arc::new(AtomicUsize::new(0));
-    let calls_r = Arc::new(AtomicUsize::new(0));
-    let cf = calls_f.clone();
-    let cr = calls_r.clone();
+    static CALLS_F: AtomicUsize = AtomicUsize::new(0);
+    static CALLS_R: AtomicUsize = AtomicUsize::new(0);
+
     let mut dst = World2d::new();
-    dst.set_friction_combiner(Some(Arc::new(move |_, _, _, _| {
-        cf.fetch_add(1, Ordering::Relaxed);
+    dst.set_friction_combiner(Some(|_, _, _, _| {
+        CALLS_F.fetch_add(1, Ordering::Relaxed);
         0.9
-    })));
-    dst.set_restitution_combiner(Some(Arc::new(move |_, _, _, _| {
-        cr.fetch_add(1, Ordering::Relaxed);
+    }))
+    .unwrap();
+    dst.set_restitution_combiner(Some(|_, _, _, _| {
+        CALLS_R.fetch_add(1, Ordering::Relaxed);
         0.8
-    })));
+    }))
+    .unwrap();
     dst.decode_binary_state(&src_bytes).unwrap();
     for _ in 0..8 {
         dst.step(DT).unwrap();
     }
     assert!(
-        calls_f.load(Ordering::Relaxed) > 0 && calls_r.load(Ordering::Relaxed) > 0,
+        CALLS_F.load(Ordering::Relaxed) > 0 && CALLS_R.load(Ordering::Relaxed) > 0,
         "World2d::decode_binary_state wiped receiver combiners"
     );
 
@@ -821,25 +821,28 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         let mut b64 = Vec::new();
         src64.encode_binary_state(&mut b64).unwrap();
 
-        let calls_f64 = Arc::new(AtomicUsize::new(0));
-        let calls_r64 = Arc::new(AtomicUsize::new(0));
-        let cf64 = calls_f64.clone();
-        let cr64 = calls_r64.clone();
+        static CALLS_F64: AtomicUsize = AtomicUsize::new(0);
+        static CALLS_R64: AtomicUsize = AtomicUsize::new(0);
+
         let mut dst64 = World2dF64::new();
-        dst64.set_friction_combiner(Some(Arc::new(move |_, _, _, _| {
-            cf64.fetch_add(1, Ordering::Relaxed);
-            0.8
-        })));
-        dst64.set_restitution_combiner(Some(Arc::new(move |_, _, _, _| {
-            cr64.fetch_add(1, Ordering::Relaxed);
-            0.7
-        })));
+        dst64
+            .set_friction_combiner(Some(|_, _, _, _| {
+                CALLS_F64.fetch_add(1, Ordering::Relaxed);
+                0.8
+            }))
+            .unwrap();
+        dst64
+            .set_restitution_combiner(Some(|_, _, _, _| {
+                CALLS_R64.fetch_add(1, Ordering::Relaxed);
+                0.7
+            }))
+            .unwrap();
         dst64.decode_binary_state(&b64).unwrap();
         for _ in 0..8 {
             dst64.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         assert!(
-            calls_f64.load(Ordering::Relaxed) > 0 && calls_r64.load(Ordering::Relaxed) > 0,
+            CALLS_F64.load(Ordering::Relaxed) > 0 && CALLS_R64.load(Ordering::Relaxed) > 0,
             "World2dF64::decode_binary_state wiped receiver combiners"
         );
     }
@@ -1836,7 +1839,7 @@ fn w2_09_chain_prevalidation_atomic_and_multiply_friction_finite() {
         assert_eq!(shapes.len(), 3);
 
         // Replace the LAST segment handle with a Circle shape (not a ChainSegment).
-        w.replace_shape(shapes[2], circle_desc(0.25)).unwrap();
+        w.replace_shape(shapes[2], circle_desc(0.25).shape).unwrap();
 
         // `set_chain_all_materials` and `detach_chain` MUST reject atomically without touching shapes[0..2].
         let orig_f0 = w.shape(shapes[0]).unwrap().friction;
@@ -1891,9 +1894,9 @@ fn w2_09_chain_prevalidation_atomic_and_multiply_friction_finite() {
                     ..Default::default()
                 },
             ),
-            Err(PhysicsError::NonFinite)
+            Err(PhysicsError::InvalidParameter)
         );
-        assert_eq!(w.detach_chain(&chain), Err(PhysicsError::NonFinite));
+        assert_eq!(w.detach_chain(&chain), Err(PhysicsError::InvalidParameter));
         assert!(w.shape(chain.shapes()[0]).is_some());
     }
 
@@ -1975,7 +1978,10 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
         fn jacobian(&self, _: usize, _: BodyId) -> (Vec2, f32) {
             (Vec2::X, 0.)
         }
-        fn shift_origin(&mut self, _: Vec2) -> Result<(), PhysicsError> {
+        fn shift_origin(
+            &mut self,
+            _: baryx_2d::foundation::math::DVec2,
+        ) -> Result<(), PhysicsError> {
             self.1 += 1;
             Ok(())
         }

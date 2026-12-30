@@ -809,6 +809,9 @@ impl CableConstraint {
     }
 }
 impl UserConstraint3d for CableConstraint {
+    fn shift_origin(&mut self, delta: DVec3) -> Res {
+        self.shift(delta)
+    }
     fn quarantine_on_solver_error(&self) -> bool {
         true
     }

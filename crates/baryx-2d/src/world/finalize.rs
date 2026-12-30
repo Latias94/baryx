@@ -446,6 +446,35 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             self.publish_edits();
         }
+        // Manual sleep edits are published once, even if the island woke again this tick.
+        let sorted = self.moved_bodies.len();
+        for id in self.pending_sleep.drain(..) {
+            let i = id.index as usize;
+            let b = &self.bodies[i];
+            if b.quarantined || b.disabled {
+                continue;
+            }
+            if let Ok(k) =
+                self.moved_bodies[..sorted].binary_search_by_key(&id.raw(), |m| m.body_id.raw())
+            {
+                self.moved_bodies[k].fell_asleep = true;
+            } else {
+                self.moved_bodies.push(BodyMoveRecord2d {
+                    body_id: id,
+                    user_data: self.body_user_data.get(i).copied().unwrap_or_default(),
+                    prev_transform: b.transform,
+                    transform: b.transform,
+                    linear_velocity: b.lin_vel,
+                    angular_velocity: b.ang_vel,
+                    fell_asleep: true,
+                    teleported: false,
+                    woke_up: b.awake,
+                });
+            }
+        }
+        if sorted != self.moved_bodies.len() {
+            self.moved_bodies.sort_unstable_by_key(|m| m.body_id.raw());
+        }
         self.publish_quarantined();
         if self.sleeping_bvh_dirty || self.sleeping_bvh.committed().leaf_count() != 0 {
             self.park_contacts();

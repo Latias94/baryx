@@ -75,11 +75,8 @@ fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
         };
         assert_eq!(bits(&w), bits(&mixed));
     }
-    w.replace_shape(
-        shape,
-        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
-    )
-    .unwrap();
+    w.replace_shape(shape, Shape2d::Circle(Circle2d::try_new(0.5).unwrap()))
+        .unwrap();
     let mut fresh = w.clone();
     fresh.solver_scratch = ScratchSolver2d::new_boxed();
     for world in [&mut w, &mut fresh] {

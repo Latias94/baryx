@@ -385,7 +385,7 @@ fn disabled_support_wakes_sleeping_box() {
 }
 #[test]
 fn disabled_pair_latch_survives_until_separation() {
-    struct Latch(u32);
+    struct Latch(u64);
     impl PhysicsHooks2d for Latch {
         fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
             assert_eq!(out.latch_state, self.0);
@@ -429,7 +429,7 @@ fn replacing_moving_fixture_clears_drop() {
     w.set_one_way_surface(floor, policy()).unwrap();
     let (b, s) = add(&mut w, BodyDesc2d::dynamic_at(V::Y * 0.75), disk(0.5));
     w.request_drop_through(b, floor).unwrap();
-    w.replace_shape(s, disk(0.5)).unwrap();
+    w.replace_shape(s, disk(0.5).shape).unwrap();
     advance(&mut w, 40);
     assert!(w.body_transform(b).unwrap().p.y > 0.74);
 }
@@ -631,7 +631,7 @@ fn dynamic_last_mass_change_is_atomic() {
     let hash = exact(&w);
     assert_eq!(w.detach_shape(solid), Err(PhysicsError::InvalidParameter));
     assert_eq!(
-        w.replace_shape(solid, zero),
+        w.set_shape_density(solid, zero.density),
         Err(PhysicsError::InvalidParameter)
     );
     assert_eq!(exact(&w), hash);
@@ -731,7 +731,11 @@ fn dirty_queries_ignore_reused_leaves() {
     let fresh = w.attach_shape(a, shape).unwrap();
     assert_eq!(s.index, fresh.index);
     assert_ne!(s, fresh);
-    assert_eq!(w.query_view().unwrap().shape_owner(fresh), Some(a));
+    assert!(matches!(
+        w.query_view(),
+        Err(PhysicsError::InvalidParameter)
+    ));
+    assert_eq!(w.shape_owner(fresh), Some(a));
     let f = QueryFilter2d::ALL;
     let mut ids = vec![];
     for x in [0., 8.] {

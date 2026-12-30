@@ -1362,7 +1362,8 @@ fn shared_fixture_translation_preserves_box_penetration_in_either_order() {
             }
         }
         let gaps = Gaps(Default::default());
-        w.step_with_hooks(DT, &gaps).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &gaps)
+            .unwrap();
         assert_eq!(gaps.0.get(), [-0.0625; 4]);
         let result = bodies.map(|id| (w.body_transform(id).unwrap(), w.body_velocity(id).unwrap()));
         assert!(

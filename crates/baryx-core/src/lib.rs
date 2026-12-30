@@ -90,6 +90,9 @@ pub use ignored_pairs::IgnoredPairs;
 pub mod island;
 pub mod material;
 pub use material::CoefficientCombineRule;
+
+/// Pure surface coefficient callback in canonical shape order, with each shape's user data.
+pub type MaterialCombiner = fn(f32, u64, f32, u64) -> f32;
 pub mod pair_table;
 pub mod reconcile;
 pub use reconcile::{

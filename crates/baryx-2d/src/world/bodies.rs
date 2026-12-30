@@ -176,7 +176,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             slot.set_locked_axes(baryx_core::solver_sets::LockedAxes3d(body.linear_locks.0));
             slot.set_alive(true);
         }
-        if let Some(data) = self.body_user_data.get_mut(idx) {
+        if let Some(data) = self.body_user_data.get_mut_pooled(idx, &mut self.user_pool) {
             *data = desc.user_data;
         }
 
@@ -208,6 +208,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::InvalidHandle);
         }
         let b_idx = body_id.index as usize;
+        self.pending_sleep.retain(|&key| key != body_id);
         self.wake_body_footprint_sleepers(b_idx);
         self.unstepped_start_asleep
             .retain(|&idx| idx != body_id.index);
@@ -307,6 +308,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
+        if self.bodies[body_id.index as usize].quarantined {
+            return Err(PhysicsError::InvalidParameter);
+        }
         if !transform.p.is_finite() || !transform.q.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -375,35 +379,26 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         let idx = body_id.index as usize;
         let slot = self.body_slots.get(idx).copied().unwrap_or_default();
-        if slot.body_type() == BodyType::Static {
-            return Ok(());
+        if slot.body_type() == BodyType::Static
+            || self.bodies[idx].disabled
+            || self.bodies[idx].quarantined
+        {
+            return Err(PhysicsError::InvalidParameter);
         }
         let b = &mut self.bodies[idx];
         (b.lin_vel, b.ang_vel) =
             b.constrained_velocity(slot.body_type(), slot.flags(), linear, angular);
-        if b.lin_vel != Vec2::ZERO || b.ang_vel != 0.0 {
-            self.wake_body_internal(idx);
-        }
+        self.wake_body_internal(idx);
         Ok(())
     }
 
     /// Applies a continuous force (Newtons) to `body_id`'s center of mass for the next step.
     pub fn apply_force(&mut self, body_id: BodyId, force: Vec2) -> Result<(), PhysicsError> {
-        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
-            return Err(PhysicsError::InvalidHandle);
-        }
+        let idx = self.dynamic_index(body_id)?;
         if !force.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        let idx = body_id.index as usize;
-        if self
-            .body_slots
-            .get(idx)
-            .is_some_and(|s| s.body_type() == BodyType::Dynamic)
         {
-            if self.bodies[idx].quarantined {
-                return Err(PhysicsError::NonFinite);
-            }
             if self.bodies[idx].inv_mass == 0.0 {
                 return Ok(());
             }
@@ -419,21 +414,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     /// Applies an instantaneous linear impulse (N*s) at `body_id`'s center of mass.
     pub fn apply_impulse(&mut self, body_id: BodyId, impulse: Vec2) -> Result<(), PhysicsError> {
-        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
-            return Err(PhysicsError::InvalidHandle);
-        }
+        let idx = self.dynamic_index(body_id)?;
         if !impulse.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        let idx = body_id.index as usize;
-        if self
-            .body_slots
-            .get(idx)
-            .is_some_and(|s| s.body_type() == BodyType::Dynamic)
         {
-            if self.bodies[idx].quarantined {
-                return Err(PhysicsError::NonFinite);
-            }
             let inv_m = self.bodies[idx].inv_mass;
             if inv_m == 0.0 {
                 return Ok(());
@@ -453,7 +438,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn rebase_publications(
         &mut self,
         frame_delta: precision::WidePosition2d,
-        translate_world: bool,
+        world_delta: DVec2,
         moved: impl Fn(
             &[BodyMoveRecord2d<Pos::Transform>],
             &[[DVec2; 2]],
@@ -493,8 +478,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         {
             return Err(PhysicsError::NonFinite);
         }
-        if translate_world {
-            self.custom.shift_origin(delta)?;
+        if world_delta != DVec2::ZERO {
+            self.custom.shift_origin(world_delta)?;
         }
         for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
             for i in 0..c.manifold.points().len() {
@@ -544,9 +529,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             }
         }
-        self.rebase_publications(DVec2::from(delta).into(), true, |_, _, _, m| {
-            (m.prev_transform.p - delta, m.transform.p - delta)
-        })?;
+        self.rebase_publications(
+            DVec2::from(delta).into(),
+            DVec2::from(delta),
+            |_, _, _, m| (m.prev_transform.p - delta, m.transform.p - delta),
+        )?;
         for idx in 0..self.bodies.len() {
             if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.bodies[idx].quarantined

@@ -498,7 +498,7 @@ fn material_edit_retains_touching_identity() {
     );
     let (_, s) = add(&mut w, BodyDesc3d::default(), ShapeDesc3d::new(cube()));
     w.step(DT).unwrap();
-    w.set_shape_material(s, 0.2, 0., 0., 0.).unwrap();
+    w.set_shape_material(s, 0.2, 0., 0.).unwrap();
     w.step(DT).unwrap();
     assert!(w.events().contacts.is_empty());
 }
@@ -657,7 +657,7 @@ fn host_checks_staged_owners_before_publication() {
     assert_eq!(encode(&dest), bytes);
 }
 #[test]
-fn outputs_preserve_contacts_moves_and_log() {
+fn outputs_preserve_contacts_and_moves_but_exclude_diagnostics() {
     #[cfg(feature = "std")]
     crate::measure();
     let mut w = World3d::try_with_config(
@@ -678,10 +678,8 @@ fn outputs_preserve_contacts_moves_and_log() {
     assert!(!w.last_determinism_log().entries().is_empty());
     let dst = roundtrip(&w);
     assert_eq!(w.events().contacts, dst.events().contacts);
-    assert_eq!(
-        w.last_determinism_log().entries(),
-        dst.last_determinism_log().entries()
-    );
+    assert_eq!(w.moved_bodies(), dst.moved_bodies());
+    assert!(dst.last_determinism_log().entries().is_empty());
 }
 #[test]
 fn collector_visits_far_mounted_mesh_after_near_rigid_acceptance() {
@@ -1000,7 +998,8 @@ fn endpoint_projection_respects_hook_separation_and_normal() {
         }
         w.set_kinematic_target(wall, Vec3::new(-0.41, 0.01, 0.), Quat::IDENTITY)
             .unwrap();
-        w.step_with_hooks(DT, &Edit(separated)).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Edit(separated))
+            .unwrap();
         let p = w.body_transform(body).unwrap().p;
         assert!(p.x.abs() < 1e-5, "{p:?}");
         if separated {

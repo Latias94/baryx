@@ -4,7 +4,7 @@ use super::*;
 ///
 /// Receives `(coeff_a, user_data_a, coeff_b, user_data_b)` in canonical shape order.
 /// Must be pure, deterministic, and return finite nonnegative values (`0.0..=1.0` for restitution).
-pub type MaterialCombiner3d = fn(f32, u64, f32, u64) -> f32;
+pub use baryx_core::MaterialCombiner as MaterialCombiner3d;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct MaterialCombiners {
@@ -1392,7 +1392,8 @@ fn ignored_face_cannot_weld_away_solid_neighbor() {
     }
     let (mut w, left, right, _, ball) = seam_scene();
     let hook = Ignore(left, Default::default());
-    w.step_with_hooks(1. / 64., &hook).unwrap();
+    w.step_with_hooks(1. / 64., &InlineScheduler, &hook)
+        .unwrap();
     assert_eq!(w.manifold_count(left, ball), 0);
     assert_eq!(w.manifold_count(right, ball), 1);
     assert_eq!(*hook.1.borrow(), [[left, ball], [right, ball]]);

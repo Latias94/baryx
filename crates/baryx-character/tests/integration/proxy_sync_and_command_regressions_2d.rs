@@ -135,10 +135,7 @@ fn character_2d_command_buffer_apply_is_atomic_on_bad_impulse_or_pose() {
     let before = world.state_digest(DigestMode::ExactInternal).unwrap();
     for case in 0..6 {
         commands.clear(0);
-        commands.push(
-            proxy,
-            BodyWrite2d::SetShape(sid, ShapeDesc2d::new(circle(0.5))),
-        );
+        commands.push(proxy, BodyWrite2d::SetShape(sid, circle(0.5)));
         commands.push(proxy, BodyWrite2d::Pose(Vec2::X, Rot2::IDENTITY));
         commands.push(
             target,
@@ -160,8 +157,10 @@ fn character_2d_command_buffer_apply_is_atomic_on_bad_impulse_or_pose() {
                 BodyWrite2d::ImpulseAtPoint(Vec2::X * (f32::MAX * 0.75), Vec2::ZERO),
             ),
             _ => {
-                let mut bad = ShapeDesc2d::new(circle(0.3));
-                bad.density = -1.;
+                let bad = Shape2d::Circle(Circle2d {
+                    center: Vec2::ZERO,
+                    radius: -1.,
+                });
                 commands.push(proxy, BodyWrite2d::SetShape(sid, bad));
             }
         }
@@ -318,7 +317,7 @@ fn ordered_poses_use_the_staged_fixture_and_local_coordinates() {
             let b = w.create_body(BodyDesc2d::kinematic_at(Vec2::ZERO)).unwrap();
             let id = w.attach_shape(b, ShapeDesc2d::new(circle(4.))).unwrap();
             let mut commands = CommandBuffer2d::default();
-            commands.push(b, BodyWrite2d::SetShape(id, ShapeDesc2d::new(circle(0.25))));
+            commands.push(b, BodyWrite2d::SetShape(id, circle(0.25)));
             commands.push(a, BodyWrite2d::Pose(point(1.), Rot2::IDENTITY));
             // This finite position collapses the staged circle but not the live one.
             commands.push(b, BodyWrite2d::Pose(point(1e16), Rot2::IDENTITY));
@@ -326,7 +325,7 @@ fn ordered_poses_use_the_staged_fixture_and_local_coordinates() {
             assert_eq!(w.body_transform(a).unwrap().p, point(0.));
             assert!(matches!(w.shape(id).unwrap().shape, Shape2d::Circle(c) if c.radius == 4.));
             commands.clear(1);
-            commands.push(b, BodyWrite2d::SetShape(id, ShapeDesc2d::new(circle(8.))));
+            commands.push(b, BodyWrite2d::SetShape(id, circle(8.)));
             commands.push(a, BodyWrite2d::Pose(point(1.), Rot2::IDENTITY));
             w.apply_batch_ordered(std::slice::from_mut(&mut commands)).unwrap();
             assert_eq!(w.body_transform(a).unwrap().p, point(1.));

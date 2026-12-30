@@ -53,6 +53,7 @@ fn scaled_patch_cannot_disable_the_following_material() {
     let calls = Cell::new(0);
     w.step_with_hooks(
         DT,
+        &baryx_3d::InlineScheduler,
         &Hook(|c| {
             if calls.replace(calls.get() + 1) == 0 {
                 c.mass_scale = ContactMassScale3d::new(1., 0., 1., 0.);
@@ -227,7 +228,7 @@ fn starting_sleepers_wake_on_either_static_footprint_and_receding_lift() {
             1 => w.set_body_type(a, BodyType::Dynamic),
             2 => w.set_body_type(a, BodyType::Kinematic),
             3 => w.set_body_transform(a, X * 10., Quat::IDENTITY),
-            4 => w.set_shape_material(shape, 0.3, 0., 0., 0.),
+            4 => w.set_shape_material(shape, 0.3, 0., 0.),
             5 => w.set_shape_tangent_speed(shape, 3.),
             6 => w.set_shape_combine_rules(
                 shape,
@@ -318,6 +319,7 @@ fn surface_pivot_preserves_fractional_world_offset() {
         w.attach_shape(b, cube()).unwrap();
         w.step_with_hooks(
             DT,
+            &baryx_3d::InlineScheduler,
             &Hook(|c| {
                 c.surface_motion.angular = Y;
                 c.reference_offset_f64 = Some(pivot + DVec3::new(0.25, 0., 0.));
@@ -543,6 +545,7 @@ mod trees {
         for _ in 0..8 {
             w.step_with_hooks(
                 DT,
+                &baryx_3d::InlineScheduler,
                 &Hook(|c| {
                     c.twist_resistance = 1.;
                     c.surface_motion.angular = if c.bodies[0] == floor { Y } else { -Y };
@@ -573,6 +576,7 @@ mod trees {
             w.attach_shape(b, ball(0.1)).unwrap();
             w.step_with_hooks(
                 DT,
+                &baryx_3d::InlineScheduler,
                 &Hook(|c| {
                     c.friction = 1.;
                     c.surface_motion.linear = if c.bodies[0] == b {
@@ -599,7 +603,8 @@ mod trees {
         let (tree, _) = floating(&mut w, Y * 0.99, 0.5);
         let hook = Hook(|c| c.mode = ContactResponseMode::Sensor);
         for i in 0..100 {
-            w.step_with_hooks(DT, &hook).unwrap();
+            w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &hook)
+                .unwrap();
             if i == 0 {
                 assert!(w.events().sensors[0].entered);
             } else {
@@ -610,7 +615,8 @@ mod trees {
         w.sync_body_transform(floor, -Y, Quat::IDENTITY, false)
             .unwrap();
         assert_eq!(w.is_articulation_sleeping(tree), Some(false));
-        w.step_with_hooks(DT, &hook).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &hook)
+            .unwrap();
         assert_eq!(w.events().sensors.len(), 1);
         assert!(!w.events().sensors[0].entered);
     }
@@ -644,7 +650,8 @@ mod trees {
         assert_eq!(w.is_articulation_sleeping(tree), Some(false));
         w.restore_snapshot(&snap).unwrap();
         let hook = Ignore::default();
-        w.step_with_hooks(DT, &hook).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &hook)
+            .unwrap();
         assert_eq!((hook.0.get(), hook.1.get()), (1, 1));
         assert_eq!(w.is_articulation_sleeping(tree), Some(false));
     }
@@ -757,6 +764,7 @@ fn overflow_in_a_surface_field_rejects_the_whole_step() {
     let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     let result = w.step_with_hooks(
         DT,
+        &baryx_3d::InlineScheduler,
         &Hook(|c| {
             c.surface_motion.angular = Y * f32::MAX;
             c.surface_motion.reference_offset = X * 10.;
@@ -990,7 +998,8 @@ fn hook_sensor_uses_edited_gap() {
         c.mode = ContactResponseMode::Sensor;
         c.separation = 0.1;
     });
-    w.step_with_hooks(DT, &hook).unwrap();
+    w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &hook)
+        .unwrap();
     assert!(w.events().sensors.is_empty());
 }
 
@@ -1062,8 +1071,12 @@ fn edited_plane_far_origin() {
         )
         .unwrap();
         w.set_body_linear_velocity(b, -Y).unwrap();
-        w.step_with_hooks(DT, &Hook(|c| c.separation = 0.01))
-            .unwrap();
+        w.step_with_hooks(
+            DT,
+            &baryx_3d::InlineScheduler,
+            &Hook(|c| c.separation = 0.01),
+        )
+        .unwrap();
         w.body_velocity(b).unwrap().0
     }
     assert_eq!(solve(0.), solve(1_048_576.));

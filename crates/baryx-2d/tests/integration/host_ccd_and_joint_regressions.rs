@@ -90,7 +90,7 @@ impl PhysicsHooks2d for ImpactHooks {
         &self,
         pair: ContactContext2d,
         out: &mut SolverContact2d,
-        latch: &mut u32,
+        latch: &mut u64,
     ) {
         assert!(pair.continuous);
         assert_eq!(*latch, 7);
@@ -131,7 +131,7 @@ fn carried_pairs_use_swept_poses_and_reuse_the_discrete_result() {
             &self,
             _: ContactContext2d,
             out: &mut SolverContact2d,
-            latch: &mut u32,
+            latch: &mut u64,
         ) {
             self.1.set(self.1.get() + 1);
             assert_eq!(*latch, 1);
@@ -203,7 +203,7 @@ fn editing_a_support_wakes_unstepped_sleepers_only_near_its_footprint() {
                         BodyType::Static
                     },
                 ),
-                4 => w.set_shape_material(s, 0.1, 0.8, 0., 0.),
+                4 => w.set_shape_material(s, 0.1, 0.8, 0.),
                 5 => w.set_shape_combine_rules(
                     s,
                     CoefficientCombineRule::Max,
@@ -305,16 +305,19 @@ fn enormous_inertia_skips_revolute_weld_and_wheel_angular_rows() {
     }
 }
 #[test]
-fn detached_dynamic_rejects_motion_and_ignores_loads_without_waking() {
+fn detached_dynamic_wakes_on_velocity_but_ignores_loads() {
     let mut w = world();
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
     let shape = w.attach_shape(b, circle(0.5)).unwrap();
     w.detach_shape(shape).unwrap();
     w.set_body_sleeping(b, true).unwrap();
-    let before = w.clone();
+
     w.set_body_velocity(b, Vec2::Y, 1.).unwrap();
     w.reconcile_body_state(b, at(Vec2::ZERO), Vec2::X, 2., ReconcilePolicy::default())
         .unwrap();
+    assert_eq!(w.is_body_awake(b), Some(true));
+    w.set_body_sleeping(b, true).unwrap();
+    let before = w.clone();
     w.apply_force(b, Vec2::X).unwrap();
     w.apply_torque(b, 3.).unwrap();
     w.apply_impulse(b, Vec2::Y).unwrap();
@@ -384,7 +387,7 @@ fn signed_zero_is_canonical_for_origin_and_authoritative_positions() {
 fn kinematic_sweep_and_carry_share_a_single_hook_decision() {
     struct Count(Cell<u32>);
     impl PhysicsHooks2d for Count {
-        fn ordered_pre_solve(&self, _: ContactContext2d, _: &mut SolverContact2d, latch: &mut u32) {
+        fn ordered_pre_solve(&self, _: ContactContext2d, _: &mut SolverContact2d, latch: &mut u64) {
             self.0.set(self.0.get() + 1);
             *latch += 1;
         }

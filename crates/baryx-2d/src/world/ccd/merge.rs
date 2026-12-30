@@ -54,6 +54,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         mut impact: Impact,
         hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<Option<Impact>, PhysicsError> {
+        impact.material.validate()?;
         let s = impact.surface;
         let owner = self.shapes[impact.trigger.index as usize].body_id;
         if hooks::passing(&self.passages, owner, s) {
@@ -287,11 +288,14 @@ fn repeated_toi_finds_cached_decisions_across_sorted_runs() {
             restitution: 0.,
             tangent_velocity: 0.,
             enabled: i % 2 == 0,
-            latch_state: i,
+            latch_state: i.into(),
         };
         world.stage_material(key(i), material);
         for j in i..=35 {
-            assert_eq!(world.cached_material(key(j)).unwrap().latch_state, j);
+            assert_eq!(
+                world.cached_material(key(j)).unwrap().latch_state,
+                u64::from(j)
+            );
         }
         assert!(world.cached_material(key(36)).is_none());
     }

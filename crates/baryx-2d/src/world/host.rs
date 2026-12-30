@@ -37,7 +37,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
     /// Stored contact hook latch, or zero if unset.
     pub fn one_way_latch(&self, a: ShapeId, b: ShapeId) -> u64 {
-        u64::from(hooks::latch_value(&self.latches, a.min(b), a.max(b)))
+        hooks::latch_value(&self.latches, a.min(b), a.max(b))
     }
 
     /// Suppress contacts and sweeps for two distinct bodies until removal or destruction.
@@ -155,7 +155,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let i = id.index as usize;
         let b = &self.bodies[i];
         if b.quarantined {
-            return Err(PhysicsError::NonFinite);
+            return Err(PhysicsError::InvalidParameter);
         }
         if locks == old {
             return Ok(());
@@ -216,7 +216,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
     pub(super) fn dynamic_index(&self, id: BodyId) -> Res<usize> {
         let i = self.body_index(id)?;
-        if self.bodies[i].quarantined
+        if self.bodies[i].disabled
+            || self.bodies[i].quarantined
             || self
                 .body_slots
                 .get(i)
@@ -300,6 +301,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Wake a live body (and its sleeping island, if any).
     pub fn wake_body(&mut self, id: BodyId) -> Res {
         let i = self.body_index(id)?;
+        if self.bodies[i].quarantined {
+            return Err(PhysicsError::InvalidParameter);
+        }
         self.wake_body_internal(i);
         Ok(())
     }
@@ -307,6 +311,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// (for example, after dynamically changing a filter or hook predicate).
     pub fn wake_touching(&mut self, id: BodyId) -> Res {
         let i = self.body_index(id)?;
+        if self.bodies[i].quarantined {
+            return Err(PhysicsError::InvalidParameter);
+        }
         self.wake_body_footprint_sleepers(i);
         self.wake_contact_neighbors(id);
         self.wake_joint_neighbors(id);
@@ -442,7 +449,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .body_type();
         let mut b = self.bodies[i];
         if b.quarantined {
-            return Err(PhysicsError::NonFinite);
+            return Err(PhysicsError::InvalidParameter);
         }
         if ty == old && enabled != b.disabled {
             return Ok(());
@@ -494,6 +501,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.wake_body_internal(i);
         self.wake_contact_neighbors(id);
         self.wake_joint_neighbors(id);
+        self.pending_sleep.retain(|&key| key != id);
         self.unstepped_start_asleep.retain(|&idx| idx != id.index);
         self.resume_contacts();
         for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
@@ -715,12 +723,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             b.force = Vec2::ZERO;
             b.torque = 0.;
             b.reset_sleep();
+            b.sleep_time = self.config.sleep_time_threshold;
+            if let Some(generation) = self.body_ids.generation_of(k as u32) {
+                self.pending_sleep
+                    .push(BodyId::from_raw(k as u32, generation));
+            }
             if k as u32 != root {
                 b.sleep_next = next;
                 next = k as u32;
             }
             self.unstepped_start_asleep.retain(|&idx| idx != k as u32);
         }
+        self.pending_sleep.sort_unstable_by_key(|id| id.raw());
+        self.pending_sleep.dedup();
         self.bodies[root as usize].sleep_next = next;
         self.bodies.park(root as usize);
         self.active.retain(|&k| self.bodies[k].awake);
@@ -822,9 +837,22 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.joints_dirty = true;
         Ok(())
     }
-    /// Update friction, restitution, rolling resistance, and conveyor tangent speed in place
+    /// Update friction, restitution, and rolling resistance in place
     /// without retiring existing contacts or resetting warm-start impulses.
     pub fn set_shape_material(
+        &mut self,
+        id: ShapeId,
+        friction: f32,
+        restitution: f32,
+        rolling_resistance: f32,
+    ) -> Res {
+        let speed = self
+            .shape(id)
+            .ok_or(PhysicsError::InvalidHandle)?
+            .tangent_speed;
+        self.update_material(id, friction, restitution, rolling_resistance, speed)
+    }
+    pub(super) fn update_material(
         &mut self,
         id: ShapeId,
         friction: f32,
@@ -852,7 +880,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let owner = self.shapes[i].body_id;
         let bi = owner.index as usize;
         if self.bodies[bi].quarantined {
-            return Err(PhysicsError::NonFinite);
+            return Err(PhysicsError::InvalidParameter);
         }
         let body_type = self
             .body_slots
@@ -887,6 +915,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let sa = &self.shapes[c.shape_a.index as usize];
                 let sb = &self.shapes[c.shape_b.index as usize];
                 let mixed = self.mix_contact_material(sa, sb);
+                if mixed.validate().is_err() {
+                    continue;
+                }
                 let roll =
                     ContactRecord2d::mix_rolling(sa.rolling_resistance, sb.rolling_resistance);
                 let dst = &mut self.contacts[i];
@@ -902,39 +933,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let sa = &self.shapes[c.shape_a.index as usize];
                 let sb = &self.shapes[c.shape_b.index as usize];
                 let mixed = self.mix_contact_material(sa, sb);
+                if mixed.validate().is_err() {
+                    continue;
+                }
                 let roll =
                     ContactRecord2d::mix_rolling(sa.rolling_resistance, sb.rolling_resistance);
                 let dst = &mut self.sleeping_contacts[i];
                 dst.friction = mixed.friction;
                 dst.restitution = mixed.restitution;
                 dst.rolling_resistance = roll;
-                dst.tangent_speed = mixed.tangent_velocity;
-            }
-        }
-    }
-
-    fn refresh_all_contacts_material(&mut self) {
-        for i in 0..self.contacts.len() {
-            let c = self.contacts[i];
-            if !c.retired {
-                let sa = &self.shapes[c.shape_a.index as usize];
-                let sb = &self.shapes[c.shape_b.index as usize];
-                let mixed = self.mix_contact_material(sa, sb);
-                let dst = &mut self.contacts[i];
-                dst.friction = mixed.friction;
-                dst.restitution = mixed.restitution;
-                dst.tangent_speed = mixed.tangent_velocity;
-            }
-        }
-        for i in 0..self.sleeping_contacts.len() {
-            let c = self.sleeping_contacts[i];
-            if !c.retired {
-                let sa = &self.shapes[c.shape_a.index as usize];
-                let sb = &self.shapes[c.shape_b.index as usize];
-                let mixed = self.mix_contact_material(sa, sb);
-                let dst = &mut self.sleeping_contacts[i];
-                dst.friction = mixed.friction;
-                dst.restitution = mixed.restitution;
                 dst.tangent_speed = mixed.tangent_velocity;
             }
         }
@@ -958,7 +965,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let owner = self.shapes[i].body_id;
         let bi = owner.index as usize;
         if self.bodies[bi].quarantined {
-            return Err(PhysicsError::NonFinite);
+            return Err(PhysicsError::InvalidParameter);
         }
         let body_type = self
             .body_slots
@@ -999,28 +1006,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Some((s.friction_combine_rule, s.restitution_combine_rule))
     }
 
-    /// Installs or clears a deterministic world-level custom friction combiner callback
-    /// `(friction_a, material_a, friction_b, material_b) -> combined_friction`.
-    ///
-    /// When installed, it overrides per-shape friction combine rules; outputs are sanitized to
-    /// finite non-negative values.
-    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombinerFn>) {
-        self.friction_combiner = combiner.map(Combiner2d);
-        self.refresh_all_contacts_material();
+    /// Override friction mixing using both shapes' user data. Outputs are validated at step time.
+    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombiner2d>) -> Res {
+        self.friction_combiner = combiner;
         self.wake_sleepers(false);
         self.resume_contacts();
+        Ok(())
     }
-
-    /// Installs or clears a deterministic world-level custom restitution combiner callback
-    /// `(restitution_a, material_a, restitution_b, material_b) -> combined_restitution`.
-    ///
-    /// When installed, it overrides per-shape restitution combine rules; outputs are clamped to
-    /// `[0.0, 1.0]`.
-    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombinerFn>) {
-        self.restitution_combiner = combiner.map(Combiner2d);
-        self.refresh_all_contacts_material();
+    /// Override restitution mixing using both shapes' user data. Outputs are validated at step time.
+    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner2d>) -> Res {
+        self.restitution_combiner = combiner;
         self.wake_sleepers(false);
         self.resume_contacts();
+        Ok(())
     }
     /// Toggle endpoint collision suppression on a live joint without destroying or recreating it.
     pub fn set_joint_collide_connected(&mut self, id: JointId, collide_connected: bool) -> Res {
@@ -1240,6 +1238,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Clear pending force and torque without changing velocities.
     pub fn clear_body_forces(&mut self, id: BodyId) -> Res {
         let i = self.body_index(id)?;
+        if self.bodies[i].quarantined {
+            return Err(PhysicsError::InvalidParameter);
+        }
         self.bodies[i].force = Vec2::ZERO;
         self.bodies[i].torque = 0.;
         Ok(())
@@ -1321,12 +1322,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(())
     }
     /// Clone the installed friction callback handle.
-    pub fn friction_combiner(&self) -> Option<MaterialCombinerFn> {
-        self.friction_combiner.as_ref().map(|c| c.0.clone())
+    pub fn friction_combiner(&self) -> Option<MaterialCombiner2d> {
+        self.friction_combiner
     }
     /// Clone the installed restitution callback handle.
-    pub fn restitution_combiner(&self) -> Option<MaterialCombinerFn> {
-        self.restitution_combiner.as_ref().map(|c| c.0.clone())
+    pub fn restitution_combiner(&self) -> Option<MaterialCombiner2d> {
+        self.restitution_combiner
     }
     /// Accumulate a force and its moment about the center of mass atomically.
     pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: Pos) -> Res {

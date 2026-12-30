@@ -9,8 +9,6 @@
 //! 3. Far-Origin `World2dF64` (`(50_000.0, -50_000.0)` parity & `shift_origin`).
 //! 4. Rollback snapshot & `BARYXWLD` binary codec roundtrip (with `CustomConstraintRegistry2d`).
 
-use std::sync::Arc;
-
 #[cfg(feature = "f64-world")]
 use baryx_2d::foundation::math::{DVec2, WorldTransform2F64};
 use baryx_2d::{
@@ -972,7 +970,7 @@ fn oracle_combine_rules_custom_combiners_and_dynamic_ccd() {
     // 1. Per-shape CoefficientCombineRule & world-level custom combiners.
     let test_bounce = |rule_a: CoefficientCombineRule,
                        rule_b: CoefficientCombineRule,
-                       custom_rest: Option<MaterialCombinerFn>|
+                       custom_rest: Option<MaterialCombiner2d>|
      -> f32 {
         let cfg = SolverConfig {
             enable_sleeping: false,
@@ -983,7 +981,7 @@ fn oracle_combine_rules_custom_combiners_and_dynamic_ccd() {
         let wall = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
         let mut ws = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(5.0, 0.5)).unwrap()));
         ws.restitution = 0.2;
-        ws.material = 10;
+        ws.user_data = 10;
         let sw = w.attach_shape(wall, ws).unwrap();
         w.set_shape_combine_rules(sw, CoefficientCombineRule::DEFAULT_FRICTION, rule_a)
             .unwrap();
@@ -993,11 +991,11 @@ fn oracle_combine_rules_custom_combiners_and_dynamic_ccd() {
         let ball = w.create_body(bd).unwrap();
         let mut bs = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
         bs.restitution = 0.8;
-        bs.material = 20;
+        bs.user_data = 20;
         let sb = w.attach_shape(ball, bs).unwrap();
         w.set_shape_combine_rules(sb, CoefficientCombineRule::DEFAULT_FRICTION, rule_b)
             .unwrap();
-        w.set_restitution_combiner(custom_rest);
+        w.set_restitution_combiner(custom_rest).unwrap();
 
         for _ in 0..5 {
             w.step(DT).unwrap();
@@ -1030,14 +1028,14 @@ fn oracle_combine_rules_custom_combiners_and_dynamic_ccd() {
     assert!(abs_f32(e_avg - 0.5) < 0.05, "Average e = {e_avg}");
     assert!(abs_f32(e_mul - 0.16) < 0.05, "Multiply e = {e_mul}");
 
-    // World-level custom combiner inspects material IDs (10, 20) and returns 0.9.
-    let custom_cb: MaterialCombinerFn = Arc::new(|_ra, ma, _rb, mb| {
+    // World-level custom combiner inspects user data (10, 20) and returns 0.9.
+    let custom_cb: MaterialCombiner2d = |_ra, ma, _rb, mb| {
         if (ma == 10 && mb == 20) || (ma == 20 && mb == 10) {
             0.9
         } else {
             0.0
         }
-    });
+    };
     let e_custom = test_bounce(
         CoefficientCombineRule::Min,
         CoefficientCombineRule::Min,

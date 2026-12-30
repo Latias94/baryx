@@ -395,16 +395,25 @@ impl<P: WorldPos3> World3dCore<P> {
         id: ShapeId,
         friction: f32,
         restitution: f32,
-        twist: f32,
-        rolling: f32,
+
+        rolling_resistance: f32,
     ) -> Res {
         let shape = self.s.shape(id)?;
         let owner = shape.owner;
         let mut d = shape.data().clone();
         d.friction = friction;
         d.restitution = restitution;
-        d.twist_resistance = twist;
-        d.rolling_resistance = rolling;
+        d.rolling_resistance = rolling_resistance;
+        self.update_material(id, owner, d)
+    }
+    /// Set resistance to spin around a contact normal.
+    pub fn set_shape_twist_resistance(&mut self, id: ShapeId, twist_resistance: f32) -> Res {
+        let shape = self.s.shape(id)?;
+        let mut d = shape.data().clone();
+        d.twist_resistance = twist_resistance;
+        self.update_material(id, shape.owner, d)
+    }
+    fn update_material(&mut self, id: ShapeId, owner: BodyId, mut d: ShapeDesc3d) -> Res {
         validate_shape(&mut d, self.s.editable(owner)?.body_type())?;
         self.wake_shape_response(owner, &d)?;
         let sh = self.shape_mut(id)?;

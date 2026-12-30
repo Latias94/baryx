@@ -34,7 +34,10 @@ fn extreme_hook_edits_are_atomic_on_locked_axes() {
     ] {
         let (mut w, id) = edited_pair();
         let before = digest(&w);
-        assert!(w.step_with_hooks(DT, &edit).is_err());
+        assert!(
+            w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &edit)
+                .is_err()
+        );
         assert_eq!(digest(&w), before);
         assert!(pos(&w, id).is_finite());
     }
@@ -43,7 +46,8 @@ fn extreme_hook_edits_are_atomic_on_locked_axes() {
 fn edited_normal_has_canonical_warm_bytes() {
     let run = |edit| {
         let (mut w, _) = edited_pair();
-        w.step_with_hooks(DT, &Edit(edit)).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &Edit(edit))
+            .unwrap();
         let mut bytes = Vec::new();
         w.encode_binary_state(&mut bytes).unwrap();
         let mut r = World3d::new();
@@ -241,7 +245,8 @@ fn substep_hit_and_solved_load_balance_momentum() {
         shape.enable_hit_events = true;
         let (id, s) = add(&mut w, d, shape);
         let h = Loads::default();
-        w.step_with_hooks(DT, &h).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+            .unwrap();
         let expected = w.body_velocity(id).unwrap().0.y + 5. - g * DT;
         let load = w.contact_impulse(floor, s, 0).unwrap().load;
         assert!(expected > 4.);
@@ -282,7 +287,8 @@ fn elastic_link_preserves_first_substep_and_patch_sum() {
         w.apply_articulation_link_impulse(l, p, -Vec3::Y * 12., Vec3::ZERO)
             .unwrap();
         let h = Loads::default();
-        w.step_with_hooks(DT, &h).unwrap();
+        w.step_with_hooks(DT, &baryx_3d::InlineScheduler, &h)
+            .unwrap();
         let expected = w.articulation_link_velocity(l).unwrap().linear.y + 12.;
         assert!(expected > 12.);
         assert!(

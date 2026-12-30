@@ -239,7 +239,7 @@ fn rapier_813_sensor_detach_and_replace_preserves_custom_mass_2d() {
     let mut sensor_sd2 = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.5).unwrap()));
     sensor_sd2.is_sensor = true;
     sensor_sd2.density = 0.0;
-    world.replace_shape(sid, sensor_sd2).unwrap();
+    world.replace_shape(sid, sensor_sd2.shape).unwrap();
     world.step(DT).unwrap();
 
     world.detach_shape(sid).unwrap();
@@ -923,7 +923,7 @@ fn box2d_828_sensor_begin_end_lifecycle_teardown_2d() {
             _ => {
                 let mut none_sd = ShapeDesc2d::new(rect(0.5, 0.5));
                 none_sd.filter = CollisionFilter::new(0, 0);
-                world.replace_shape(vshape, none_sd).unwrap();
+                world.set_shape_filter(vshape, none_sd.filter).unwrap();
             }
         }
 
@@ -1228,14 +1228,13 @@ fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_2d() {
 
     // Turning on conveyor speed and friction in place wakes the sleeping crate and accelerates it
     // without ever emitting a spurious End/Begin contact flicker.
+    world.set_shape_tangent_speed(floor_shape, 4.0).unwrap();
     let frictions = [0.4_f32, 0.65, 0.85, 0.55, 0.9, 0.7];
     for tick in 0..60 {
         let mu = frictions[tick % frictions.len()];
+        world.set_shape_material(floor_shape, mu, 0.0, 0.0).unwrap();
         world
-            .set_shape_material(floor_shape, mu, 0.0, 0.0, 4.0)
-            .unwrap();
-        world
-            .set_shape_material(crate_shape, 0.7 + 0.05 * ((tick % 3) as f32), 0.0, 0.0, 0.0)
+            .set_shape_material(crate_shape, 0.7 + 0.05 * ((tick % 3) as f32), 0.0, 0.0)
             .unwrap();
         world.step(DT).unwrap();
         for e in &world.events().contacts {
@@ -1254,11 +1253,11 @@ fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_2d() {
     );
     // Reject invalid material inputs atomically.
     assert_eq!(
-        world.set_shape_material(floor_shape, -0.1, 0.0, 0.0, 0.0),
+        world.set_shape_material(floor_shape, -0.1, 0.0, 0.0),
         Err(PhysicsError::InvalidParameter)
     );
     assert_eq!(
-        world.set_shape_material(floor_shape, 0.5, f32::NAN, 0.0, 0.0),
+        world.set_shape_material(floor_shape, 0.5, f32::NAN, 0.0),
         Err(PhysicsError::NonFinite)
     );
 }

@@ -464,13 +464,16 @@ fn fixture_edits() {
     world.request_drop_through(body, surface).unwrap();
     assert!(world.set_shape_density(solid, -1.).is_err());
     assert_eq!(world.body_gravity_scale(body), Some(1.));
-    let callback: MaterialCombinerFn = Arc::new(|first, _, second, _| first + second);
-    world.set_friction_combiner(Some(callback.clone()));
-    world.set_restitution_combiner(Some(callback.clone()));
-    assert!(Arc::ptr_eq(&world.friction_combiner().unwrap(), &callback));
-    assert!(Arc::ptr_eq(
-        &world.restitution_combiner().unwrap(),
-        &callback
+    let callback: MaterialCombiner2d = |first, _, second, _| first + second;
+    world.set_friction_combiner(Some(callback)).unwrap();
+    world.set_restitution_combiner(Some(callback)).unwrap();
+    assert!(std::ptr::fn_addr_eq(
+        world.friction_combiner().unwrap(),
+        callback
+    ));
+    assert!(std::ptr::fn_addr_eq(
+        world.restitution_combiner().unwrap(),
+        callback
     ));
 }
 struct Hooks;

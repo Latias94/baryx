@@ -20,7 +20,7 @@ fn digest(w: &World2d) -> [u8; 32] {
 }
 fn forks(w: &World2d) -> [World2d; 2] {
     let mut snap = World2dSnapshot::default();
-    w.capture_snapshot(&mut snap);
+    w.capture_snapshot_read_only(&mut snap).unwrap();
     let mut a = World2d::new();
     a.restore_snapshot(&snap).unwrap();
     let mut bytes = Vec::new();

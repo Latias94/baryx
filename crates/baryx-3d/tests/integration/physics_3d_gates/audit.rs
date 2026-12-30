@@ -881,12 +881,54 @@ fn ccd_overflow_is_quarantined_with_or_without_tracing() {
         let mut sh = ball();
         sh.density = 1e20;
         sh.enable_hit_events = true;
-        let (id, _) = add(&mut w, bullet(-Vec3::X * 2., Vec3::X * 1e19), sh);
+        let (id, sid) = add(&mut w, bullet(-Vec3::X * 2., Vec3::X * 1e19), sh);
         w.step(DT).unwrap();
         assert!(w.events().contacts.is_empty());
         assert_eq!(w.events().quarantined.len(), 1);
         assert_eq!(w.events().quarantined[0].body_id, id);
-        digest(&w)
+        let result = digest(&w);
+        let pose = w.body_transform(id).unwrap();
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut restored = World3d::new();
+        restored.restore_snapshot(&snap).unwrap();
+        let mut decoded = World3d::new();
+        decoded.decode_binary_state(&bytes).unwrap();
+        let mut again = Vec::new();
+        decoded.encode_binary_state(&mut again).unwrap();
+        assert_eq!(again, bytes);
+        for world in [&mut w, &mut restored, &mut decoded] {
+            assert_eq!(world.is_body_quarantined(id), Some(true));
+            assert_eq!(world.is_body_enabled(id), Some(false));
+            assert_eq!(world.is_body_awake(id), Some(false));
+            let err = Err(PhysicsError::InvalidParameter);
+            assert_eq!(world.set_body_enabled(id, true), err);
+            assert_eq!(world.set_body_sleeping(id, true), err);
+            assert_eq!(world.wake_body(id), err);
+            assert_eq!(world.apply_force(id, Vec3::X), err);
+            assert_eq!(world.set_body_velocity(id, Vec3::X, Vec3::ZERO), err);
+            assert_eq!(world.set_body_transform(id, Vec3::Y, Quat::IDENTITY), err);
+            assert_eq!(world.set_shape_material(sid, 0.5, 0., 0.), err);
+            assert_eq!(
+                world.reconcile_body_state(id, pose, Vec3::ZERO, Vec3::ZERO, Default::default()),
+                Err(PhysicsError::InvalidParameter)
+            );
+            world.step(DT).unwrap();
+            assert_eq!(world.body_transform(id), Some(pose));
+            assert!(world.events().quarantined.is_empty());
+            let mut hits = Vec::new();
+            world
+                .sync_queries()
+                .unwrap()
+                .overlap_point(pose.p, CollisionFilter::ALL, &mut hits)
+                .unwrap();
+            assert!(hits.is_empty());
+            world.destroy_body(id).unwrap();
+            assert_eq!(world.is_body_quarantined(id), None);
+        }
+        result
     };
     assert_eq!(run(false), run(true));
 }

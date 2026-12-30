@@ -427,7 +427,11 @@ impl<P: WorldPos3> World3dCore<P> {
 
     /// Retire a body, its joints, and every attached instance.
     pub fn destroy_body(&mut self, id: BodyId) -> Res {
-        self.teardown_with_slot(id, self.s.editable(id)?)
+        let slot = self.s.slot(id)?;
+        if slot.flags() & MOUNTED != 0 {
+            return Err(BAD);
+        }
+        self.teardown_with_slot(id, slot)
     }
     // Also used by chunk unmount. Gather the complete write set before
     // changing ownership, waking supports or retiring a single handle.
@@ -623,7 +627,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Change mobility, preserving the enabled flag.
     pub fn set_body_type(&mut self, id: BodyId, ty: BodyType) -> Res {
-        let s = self.s.slot(id)?;
+        let s = self.s.editable(id)?;
         if s.body_type() == ty {
             return Ok(());
         }
@@ -632,7 +636,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Park or reactivate a body.
     pub fn set_body_enabled(&mut self, id: BodyId, v: bool) -> Res {
-        let s = self.s.slot(id)?;
+        let s = self.s.editable(id)?;
         if v == (s.set_index != SET_DISABLED) {
             return Ok(());
         }
@@ -746,6 +750,19 @@ impl<P: WorldPos3> World3dCore<P> {
             mask(v, s.locked_axes().0 >> 3);
         Ok(())
     }
+    /// Drive a kinematic body toward a pose using persistent velocity over dt seconds.
+    pub fn set_body_target_transform(&mut self, id: BodyId, target: BodyPose3d<P>, dt: f32) -> Res {
+        finite(dt.is_finite())?;
+        check(dt > 0. && (1. / dt).is_finite())?;
+        let s = self.s.editable(id)?;
+        check(s.body_type() == BodyType::Kinematic && s.set_index == SET_AWAKE)?;
+        let b = self.s.sim(s);
+        let (p, q) = self.locked_target(b, s.locked_axes().0, target.p, target.q)?;
+        let (v, w) = solver::target_velocity(b, p, q, dt);
+        self.set_body_velocity(id, v, w)?;
+        self.sim_mut(s).target = None;
+        Ok(())
+    }
     /// Set the end pose of the next kinematic step.
     pub fn set_kinematic_target(&mut self, id: BodyId, p: P, q: Quat) -> Res {
         let s = self.s.slot(id)?;
@@ -852,6 +869,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn try_velocity_at_point(&self, id: BodyId, p: P) -> Res<Vec3> {
         finite(valid_pos(p))?;
         let s = self.s.slot(id)?;
+        check(s.set_index != SET_DISABLED && s.flags() & body_flags::QUARANTINED == 0)?;
         let st = self.s.state(s);
         let v = st.lin_vel + st.ang_vel.cross(p.sub_to_f32(self.s.sim(s).com()));
         finite(v.is_finite())?;
@@ -874,6 +892,9 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn body_mobility_world(&self, id: BodyId) -> Option<(P, Vec3, SymMat3)> {
         let s = self.s.slot(id).ok()?;
         let b = self.s.sim(s);
+        if s.set_index == SET_DISABLED || s.flags() & body_flags::QUARANTINED != 0 {
+            return Some((b.com(), Vec3::ZERO, SymMat3::ZERO));
+        }
         let r = b.rigid(s.locked_axes().0);
         Some((b.com(), r.inv_mass, r.inv_i))
     }
@@ -894,6 +915,9 @@ impl<P: WorldPos3> World3dCore<P> {
         check(n != Vec3::ZERO)?;
         let s = self.s.slot(id)?;
         let b = self.s.sim(s);
+        if s.set_index == SET_DISABLED || s.flags() & body_flags::QUARANTINED != 0 {
+            return Ok(0.);
+        }
         let r = b.rigid(s.locked_axes().0);
         let t = p.sub_to_f32(b.com()).cross(n);
         let x = n.dot(product(n, r.inv_mass)) + t.dot(r.inv_i.mul_vec3(t));

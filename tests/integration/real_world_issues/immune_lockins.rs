@@ -64,9 +64,7 @@ fn box2d_1005_zero_length_capsule_and_replace_shape_2d() {
     assert!(abs_f32(mp_cap.mass - mp_cir.mass) < 1e-5);
     assert!(abs_f32(mp_cap.inertia - mp_cir.inertia) < 1e-5);
 
-    world
-        .replace_shape(sid, ShapeDesc2d::new(zero_cap))
-        .unwrap();
+    world.replace_shape(sid, zero_cap).unwrap();
     for _ in 0..60 {
         world.step(DT).unwrap();
     }
@@ -272,10 +270,12 @@ fn box3d_175_pre_solve_reject_then_accept_contact_recycle_2d_3d() {
         .unwrap();
 
         let hook = ToggleHook3d(AtomicBool::new(true));
-        w.step_with_hooks(DT, &hook).unwrap();
+        w.step_with_hooks(DT, &baryx::d3::InlineScheduler, &hook)
+            .unwrap();
         hook.0.store(false, Ordering::Relaxed);
         for _ in 0..30 {
-            w.step_with_hooks(DT, &hook).unwrap();
+            w.step_with_hooks(DT, &baryx::d3::InlineScheduler, &hook)
+                .unwrap();
         }
         let y = w.body_transform(ball).unwrap().p.y;
         assert!(

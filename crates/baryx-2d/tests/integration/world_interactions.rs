@@ -16,7 +16,7 @@ fn round_trip(w: &World2d) -> World2d {
     assert_eq!(encoded, bytes);
     assert_eq!(diff_world_state_2d(w, &copy), None);
     let mut snapshot = World2dSnapshot::default();
-    w.capture_snapshot(&mut snapshot);
+    w.capture_snapshot_read_only(&mut snapshot).unwrap();
     copy.restore_snapshot(&snapshot).unwrap();
     assert_eq!(diff_world_state_2d(w, &copy), None);
     copy

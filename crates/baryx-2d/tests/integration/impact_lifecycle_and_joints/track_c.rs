@@ -43,7 +43,7 @@ fn sleeping_spawn_enters_once_and_sensor_edits_do_not_wake() {
     assert_eq!(w.is_body_awake(b), Some(false));
     w.step(DT).unwrap();
     assert!(w.events().sensors.is_empty());
-    w.replace_shape(id, sensor.clone()).unwrap();
+    w.replace_shape(id, sensor.clone().shape).unwrap();
     w.step(DT).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
     w.detach_shape(id).unwrap();
@@ -56,7 +56,7 @@ fn sleeping_spawn_enters_once_and_sensor_edits_do_not_wake() {
     w.destroy_body(a).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
     let own = w.attach_shape(b, sensor).unwrap();
-    w.set_shape_material(own, 0.3, 0., 0., 0.).unwrap();
+    w.set_shape_material(own, 0.3, 0., 0.).unwrap();
     w.detach_shape(own).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
 }
