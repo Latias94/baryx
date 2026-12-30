@@ -975,3 +975,89 @@ fn mesh_drop_steady_contacts_use_independent_static_batches() {
         }
     }
 }
+
+#[test]
+fn independent_static_fuses_multi_manifold_ridge_contacts_with_bit_exact_parity() {
+    // Steep V-valley mesh whose two flanks sit in distinct normal clusters
+    // (dot < 0.996), guaranteeing `extra_len > 0` for a straddling box.
+    let mesh = Arc::new(
+        TriMesh3d::try_new(
+            alloc::vec![
+                Vec3::new(-2., 0.5, -2.),
+                Vec3::new(-2., 0.5, 2.),
+                Vec3::new(0., 0., -2.),
+                Vec3::new(0., 0., 2.),
+                Vec3::new(2., 0.5, -2.),
+                Vec3::new(2., 0.5, 2.),
+            ],
+            alloc::vec![[0, 1, 2], [2, 1, 3], [2, 3, 4], [4, 3, 5]],
+        )
+        .unwrap(),
+    );
+    let run = |mode: SimdMode, workers: usize, det_log: bool| {
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                enable_sleeping: false,
+                enable_determinism_log: det_log,
+                simd_mode: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(floor, ShapeDesc3d::new(Shape3d::TriMesh(mesh.clone())))
+            .unwrap();
+        let box_shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.4, 0.2, 0.3)).unwrap());
+        let id = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0., 0.22, 0.)))
+            .unwrap();
+        let mut desc = ShapeDesc3d::new(box_shape);
+        desc.friction = 0.6;
+        w.attach_shape(id, desc).unwrap();
+        w.set_body_velocity(id, Vec3::ZERO, Vec3::new(0.2, 0.3, -0.15))
+            .unwrap();
+        let pool = ResidentThreadPool::new(workers);
+        let mut saw_multi_fused = false;
+        for _ in 0..30 {
+            w.step_with_scheduler(1. / 60., &pool).unwrap();
+            if !det_log {
+                let is_multi_fused = if mode == SimdMode::Avx2 {
+                    let plan = &w.solver.w8.islands;
+                    plan.count > 0
+                        && plan.groups[0].fused
+                        && plan.groups[0].contacts.items[..plan.groups[0].contacts.len]
+                            .iter()
+                            .any(|b| b.data.extra_len > 0)
+                } else {
+                    let plan = &w.solver.w4.islands;
+                    plan.count > 0
+                        && plan.groups[0].fused
+                        && plan.groups[0].contacts.items[..plan.groups[0].contacts.len]
+                            .iter()
+                            .any(|b| b.data.extra_len > 0)
+                };
+                if is_multi_fused {
+                    saw_multi_fused = true;
+                }
+            }
+        }
+        if !det_log {
+            assert!(
+                saw_multi_fused,
+                "expected fused IndependentStaticBatch with extra_len > 0 (mode={mode:?})"
+            );
+        }
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let oracle_unfused = run(SimdMode::Scalar4, 1, true);
+    for mode in [
+        SimdMode::Scalar4,
+        SimdMode::Wide4,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        assert_eq!(run(mode, 1, false), oracle_unfused, "mode={mode:?} w=1");
+        assert_eq!(run(mode, 4, false), oracle_unfused, "mode={mode:?} w=4");
+    }
+}

@@ -131,7 +131,6 @@ pub(super) fn lever_arms(
     ra: Vec3,
     rb: Vec3,
     count: usize,
-    mode: SimdMode,
     point: impl Fn(usize) -> (Vec3, Vec3),
 ) -> [f32; 4] {
     if count <= 1 {
@@ -140,24 +139,14 @@ pub(super) fn lever_arms(
     // Measure in-plane lever arm from the contact centroid using the
     // smaller-magnitude endpoint so distant static COMs avoid cancellation.
     let use_a = ra.length_squared() <= rb.length_squared();
-    let mut sq = [0.0f32; 4];
-    for (k, value) in sq.iter_mut().enumerate().take(count) {
+    let mut out = [0.0f32; 4];
+    for (k, value) in out.iter_mut().enumerate().take(count) {
         let (x, y) = point(k);
         let d = if use_a { x - ra } else { y - rb };
         let planar = d - n * n.dot(d);
-        *value = planar.length_squared();
+        *value = sqrt_f32(planar.length_squared());
     }
-    struct Sqrt4([f32; 4]);
-    impl Simd4Dispatch for Sqrt4 {
-        type Output = [f32; 4];
-        #[inline(always)]
-        fn call<S: Simd4>(self, s: S) -> [f32; 4] {
-            let mut out = [0.0f32; 4];
-            s.store_f32s(s.sqrt(s.load_f32s(&self.0)), &mut out);
-            out
-        }
-    }
-    dispatch_simd4(mode, Sqrt4(sq))
+    out
 }
 #[inline]
 pub(super) fn project_range(p: Vec3, m: SymMat2, n: Vec3, u: Vec3, v: Vec3) -> Vec3 {
@@ -190,7 +179,7 @@ impl Contact {
         static_a: bool,
         iso_a: f32,
         iso_b: f32,
-        mode: SimdMode,
+        _mode: SimdMode,
     ) {
         let n = self.normal;
         self.soft = soft;
@@ -267,7 +256,7 @@ impl Contact {
         let (ra, rb) = centroid(n, ra, rb, sum, self.count);
         self.center.ra = ra;
         self.center.rb = rb;
-        let arms = lever_arms(n, ra, rb, self.count, mode, |i| {
+        let arms = lever_arms(n, ra, rb, self.count, |i| {
             (self.points[i].ra, self.points[i].rb)
         });
         for (p, arm) in self.points[..self.count].iter_mut().zip(arms) {

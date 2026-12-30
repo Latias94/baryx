@@ -59,6 +59,25 @@ pub(super) struct CcdScratch {
     before_projection: Vec<Vec3>,
     carried_moved: Vec<bool>,
     carried_next: Vec<bool>,
+    carried_gathered: Vec<bool>,
+    carried_gather_pos: Vec<Vec3>,
+    carried_dyn_pairs: Vec<(ShapeId, ShapeId)>,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedShape {
+    id: ShapeId,
+    filter: CollisionFilter,
+    bounds: Aabb3,
+    local_bounds: Aabb3,
+    travel: f32,
+    kinematic: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PreparedBody {
+    entry: Option<PreparedShape>,
+    multi: bool,
 }
 
 #[derive(Default)]
@@ -67,7 +86,9 @@ struct MovingShapes {
     moving_kinematic_bodies: Vec<(Aabb3, CollisionFilter)>,
     kinematic_leaves: Vec<Bvh4Leaf3d>,
     leaves: Vec<Bvh4Leaf3d>,
+    local_bounds: Vec<Aabb3>,
     targets: Vec<(u32, f32)>,
+    prepared: Vec<PreparedBody>,
     tree: Bvh4Tree3d,
     build: Bvh4BuildScratch3d,
     by_shape: Vec<usize>,
@@ -256,10 +277,14 @@ impl CcdScratch {
         reserve(&mut self.before_projection, bodies)?;
         reserve(&mut self.carried_moved, bodies)?;
         reserve(&mut self.carried_next, bodies)?;
+        reserve(&mut self.carried_gathered, bodies)?;
+        reserve(&mut self.carried_gather_pos, bodies)?;
         reserve(&mut self.moving_sensors, shapes)?;
         reserve(&mut self.sensor_candidates, shapes)?;
         reserve(&mut self.moving.leaves, shapes)?;
+        reserve(&mut self.moving.local_bounds, shapes)?;
         reserve(&mut self.moving.targets, shapes)?;
+        reserve(&mut self.moving.prepared, bodies)?;
         reserve(&mut self.moving.by_shape, shapes)?;
         self.order
             .try_reserve(
@@ -270,12 +295,14 @@ impl CcdScratch {
             .map_err(|_| PhysicsError::CapacityExceeded)?;
         reserve(&mut self.passed, shapes)?;
         reserve(&mut self.carried, shapes)?;
+        reserve(&mut self.carried_dyn_pairs, shapes)?;
         Ok(())
     }
 }
 impl MovingShapes {
     fn clear(&mut self) {
         self.leaves.clear();
+        self.local_bounds.clear();
         self.moving_kinematic_bodies.clear();
         self.kinematic_leaves.clear();
         self.targets.clear();
@@ -288,73 +315,162 @@ impl MovingShapes {
         &mut self,
         s: &State<P>,
         solver: &Scratch,
-
         committed: Option<&Bvh4Tree3d>,
+        scheduler: &dyn TaskScheduler,
     ) -> Res {
         let awake = &s.sets.awake_set;
         let committed = committed.filter(|tree| tree.leaf_count() > LINEAR_TARGETS);
         let mut inflation = SweepInflation::default();
-        if committed.is_some() {
-            self.by_shape.clear();
-            self.by_shape.resize(s.shapes.len(), usize::MAX);
-        }
-        for (i, b) in awake.sims.iter().enumerate() {
-            let kinematic = s.slot(b.id)?.body_type() == BodyType::Kinematic;
-            if awake.states[i].flags != 0 {
-                continue;
+        self.by_shape.clear();
+        self.by_shape.resize(s.shapes.len(), usize::MAX);
+
+        let mut push_shape = |p: PreparedShape,
+                              kin_body: &mut Option<(Aabb3, CollisionFilter)>,
+                              inflation: &mut SweepInflation| {
+            if p.kinematic && p.travel > 0. {
+                self.moving_kinematic_bounds = Some(
+                    self.moving_kinematic_bounds
+                        .map_or(p.bounds, |a| a.union(p.bounds)),
+                );
+                *kin_body = Some(match *kin_body {
+                    None => (p.bounds, p.filter),
+                    Some((a, f)) => (
+                        a.union(p.bounds),
+                        CollisionFilter {
+                            memberships: f.memberships | p.filter.memberships,
+                            filters: f.filters | p.filter.filters,
+                        },
+                    ),
+                });
             }
-            let path = solver.path(i);
-            let mut kin_body: Option<(Aabb3, CollisionFilter)> = None;
-            let mut cursor = b.head;
-            while let Some(id) = cursor {
-                let sh = s.shape(id)?;
-                cursor = sh.next;
-                let d = sh.data();
-                if d.is_sensor || d.shape.is_empty() {
+            if !p.kinematic {
+                // Prescribed motion always has its own swept leaves; keep kinematic
+                // entries at usize::MAX so committed-tree reuse never double-visits them.
+                self.by_shape[p.id.index as usize] = self.targets.len();
+                if committed.is_some() {
+                    inflation.include(s.bounds(s.by_index(p.id.index)), p.bounds);
+                }
+            }
+            let leaf = Bvh4Leaf3d {
+                bounds: p.bounds,
+                leaf_id: self.targets.len() as u32,
+                tie_key: p.id.raw(),
+                filter: p.filter,
+            };
+            if p.kinematic {
+                self.kinematic_leaves.push(leaf);
+            }
+            self.leaves.push(leaf);
+            self.local_bounds.push(p.local_bounds);
+            self.targets.push((p.id.index, p.travel));
+        };
+
+        let compute_shape = |b: &BodySim3d<P>,
+                             v: BodyState3d,
+                             path: &[Pose],
+                             kinematic: bool,
+                             sh: &ShapeSlot3d|
+         -> Option<PreparedShape> {
+            let d = sh.data();
+            if d.is_sensor || d.shape.is_empty() {
+                return None;
+            }
+            let (origin, start) = sweep_frame(b, d);
+            let arm = b.rotation.rotate(d.local_transform.p - b.center);
+            let single = [(v.delta_pos, v.delta_rot)];
+            let points = if path.is_empty() { &single[..] } else { path };
+            let swept = swept_shape(&d.shape, start, arm, points);
+            let bounds = Aabb3::from_f64_offset(swept.bounds, origin);
+            if !bounds.min.is_finite() || !bounds.max.is_finite() {
+                return None;
+            }
+            Some(PreparedShape {
+                id: sh.id,
+                filter: d.filter,
+                bounds,
+                local_bounds: swept.bounds,
+                travel: swept.travel,
+                kinematic,
+            })
+        };
+
+        if awake.sims.len() >= 256 && scheduler.worker_count() > 1 {
+            self.prepared
+                .resize(awake.sims.len(), PreparedBody::default());
+            for_each_dense_chunk(
+                &mut self.prepared,
+                CCD_BLOCK,
+                TaskKind::ContinuousCcd,
+                scheduler,
+                |base, chunk| {
+                    for (k, out) in chunk.iter_mut().enumerate() {
+                        let i = base + k;
+                        *out = PreparedBody::default();
+                        let v = awake.states[i];
+                        if v.flags != 0 {
+                            continue;
+                        }
+                        let b = &awake.sims[i];
+                        let Some(head) = b.head else {
+                            continue;
+                        };
+                        let sh = s.by_index(head.index);
+                        if sh.next.is_some() {
+                            out.multi = true;
+                            continue;
+                        }
+                        let Ok(slot) = s.slot(b.id) else {
+                            continue;
+                        };
+                        let kinematic = slot.body_type() == BodyType::Kinematic;
+                        out.entry = compute_shape(b, v, solver.path(i), kinematic, sh);
+                    }
+                },
+            )?;
+            // Deterministic reduction in awake body order (100% worker-count invariant).
+            for i in 0..awake.sims.len() {
+                let item = self.prepared[i];
+                let mut kin_body = None;
+                if item.multi {
+                    let b = &awake.sims[i];
+                    let kinematic = s.slot(b.id)?.body_type() == BodyType::Kinematic;
+                    let v = awake.states[i];
+                    let path = solver.path(i);
+                    let mut cursor = b.head;
+                    while let Some(id) = cursor {
+                        let sh = s.shape(id)?;
+                        cursor = sh.next;
+                        if let Some(p) = compute_shape(b, v, path, kinematic, sh) {
+                            push_shape(p, &mut kin_body, &mut inflation);
+                        }
+                    }
+                } else if let Some(p) = item.entry {
+                    push_shape(p, &mut kin_body, &mut inflation);
+                }
+                if let Some(entry) = kin_body {
+                    self.moving_kinematic_bodies.push(entry);
+                }
+            }
+        } else {
+            for (i, b) in awake.sims.iter().enumerate() {
+                let kinematic = s.slot(b.id)?.body_type() == BodyType::Kinematic;
+                let v = awake.states[i];
+                if v.flags != 0 {
                     continue;
                 }
-                let (origin, start) = sweep_frame(b, d);
-                let arm = b.rotation.rotate(d.local_transform.p - b.center);
-                let swept = swept_shape(&d.shape, start, arm, path);
-                let bounds = Aabb3::from_f64_offset(swept.bounds, origin);
-                if !bounds.min.is_finite() || !bounds.max.is_finite() {
-                    continue;
+                let path = solver.path(i);
+                let mut kin_body = None;
+                let mut cursor = b.head;
+                while let Some(id) = cursor {
+                    let sh = s.shape(id)?;
+                    cursor = sh.next;
+                    if let Some(p) = compute_shape(b, v, path, kinematic, sh) {
+                        push_shape(p, &mut kin_body, &mut inflation);
+                    }
                 }
-                if kinematic && swept.travel > 0. {
-                    self.moving_kinematic_bounds = Some(
-                        self.moving_kinematic_bounds
-                            .map_or(bounds, |a| a.union(bounds)),
-                    );
-                    kin_body = Some(match kin_body {
-                        None => (bounds, d.filter),
-                        Some((a, f)) => (
-                            a.union(bounds),
-                            CollisionFilter {
-                                memberships: f.memberships | d.filter.memberships,
-                                filters: f.filters | d.filter.filters,
-                            },
-                        ),
-                    });
+                if let Some(entry) = kin_body {
+                    self.moving_kinematic_bodies.push(entry);
                 }
-                if committed.is_some() && !kinematic {
-                    // Prescribed motion always has its own swept leaves.
-                    self.by_shape[id.index as usize] = self.targets.len();
-                    inflation.include(s.bounds(sh), bounds);
-                }
-                let leaf = Bvh4Leaf3d {
-                    bounds,
-                    leaf_id: self.targets.len() as u32,
-                    tie_key: id.raw(),
-                    filter: d.filter,
-                };
-                if kinematic {
-                    self.kinematic_leaves.push(leaf);
-                }
-                self.leaves.push(leaf);
-                self.targets.push((id.index, swept.travel));
-            }
-            if let Some(entry) = kin_body {
-                self.moving_kinematic_bodies.push(entry);
             }
         }
         if self.leaves.len() > LINEAR_TARGETS {

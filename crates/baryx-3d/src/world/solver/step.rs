@@ -354,42 +354,45 @@ impl<P: WorldPos3> World3dCore<P> {
                 } else {
                     0.
                 };
-                budget_out.sample = angle >= ::core::f32::consts::FRAC_PI_2
-                    || b.head.is_some_and(|id| {
-                        let sh = shapes.get(id.index as usize).expect("live proxy");
-                        let threshold = ccd::sweep_threshold(&sh.data().shape, cfg);
-                        if bits & 56 != 56 && sample_rotation(sh, b.center, angle, threshold) {
-                            return true;
-                        }
-                        if kinematic {
-                            return false;
-                        }
-                        // Under semi-implicit Euler with any damping >= 0, free linear
-                        // chord sagitta / reversal overshoot is <= (1/8) * |a| * dt^2 and
-                        // round-trip excess travel is <= (1/4) * |a| * dt^2, independent
-                        // of initial linear velocity.
-                        let arc = budget_out.linear * (0.25 * dt * dt);
-                        let arc_sq = arc.length_squared();
-                        if arc_sq == 0. {
-                            return false;
-                        }
-                        let mut min_threshold = if sh.data().shape.is_empty() {
-                            f32::INFINITY
-                        } else {
-                            threshold
-                        };
-                        let mut next = sh.next;
-                        while let Some(nid) = next {
-                            let nsh = shapes.get(nid.index as usize).expect("live proxy");
-                            let d = nsh.data();
-                            if !d.shape.is_empty() {
-                                min_threshold =
-                                    min_f32(min_threshold, ccd::sweep_threshold(&d.shape, cfg));
+                budget_out.sample = if kinematic {
+                    // Constant-velocity/target kinematics with dtheta < pi/2 are
+                    // already exact constant-twist arcs with an empty path.
+                    angle >= ::core::f32::consts::FRAC_PI_2
+                } else {
+                    angle >= ::core::f32::consts::FRAC_PI_2
+                        || b.head.is_some_and(|id| {
+                            let sh = shapes.get(id.index as usize).expect("live proxy");
+                            let threshold = ccd::sweep_threshold(&sh.data().shape, cfg);
+                            if bits & 56 != 56 && sample_rotation(sh, b.center, angle, threshold) {
+                                return true;
                             }
-                            next = nsh.next;
-                        }
-                        arc_sq >= min_threshold * min_threshold
-                    });
+                            // Under semi-implicit Euler with any damping >= 0, free linear
+                            // chord sagitta / reversal overshoot is <= (1/8) * |a| * dt^2 and
+                            // round-trip excess travel is <= (1/4) * |a| * dt^2, independent
+                            // of initial linear velocity.
+                            let arc = budget_out.linear * (0.25 * dt * dt);
+                            let arc_sq = arc.length_squared();
+                            if arc_sq == 0. {
+                                return false;
+                            }
+                            let mut min_threshold = if sh.data().shape.is_empty() {
+                                f32::INFINITY
+                            } else {
+                                threshold
+                            };
+                            let mut next = sh.next;
+                            while let Some(nid) = next {
+                                let nsh = shapes.get(nid.index as usize).expect("live proxy");
+                                let d = nsh.data();
+                                if !d.shape.is_empty() {
+                                    min_threshold =
+                                        min_f32(min_threshold, ccd::sweep_threshold(&d.shape, cfg));
+                                }
+                                next = nsh.next;
+                            }
+                            arc_sq >= min_threshold * min_threshold
+                        })
+                };
                 *sample |= budget_out.sample;
             }
         };
@@ -462,23 +465,36 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         // Retain bounded arcs for ordinary fast rotors too.
+        let mut any_kin_sample = false;
         for &id in &s.continuous {
             let slot = s.slot(id)?;
             let v = s.state(slot);
             if slot.body_type() == BodyType::Kinematic {
                 tracks.kinematic |= v.lin_vel != Vec3::ZERO || v.ang_vel != Vec3::ZERO;
+                if v.ang_vel.length() * dt >= ::core::f32::consts::FRAC_PI_2 {
+                    any_kin_sample = true;
+                }
             } else {
                 tracks.bullets = true;
             }
         }
-        // Every possible moving target needs the relative sweep's time grid.
-        let relative = tracks.kinematic || tracks.bullets;
-        if relative || any_sample.load(::core::sync::atomic::Ordering::Relaxed) {
+        // Bullets need the full awake substep grid. Smooth constant-twist
+        // kinematics (< pi/2 per tick) are already exact with an empty path,
+        // and non-bullet dynamics stay driven by their own arc predicate.
+        let need_tracks = tracks.bullets
+            || any_kin_sample
+            || any_sample.load(::core::sync::atomic::Ordering::Relaxed);
+        if need_tracks {
             reserve(&mut tracks.parts, self.solver.budget.len())?;
             reserve(&mut tracks.offsets, self.solver.budget.len())?;
             let mut total_samples = 0usize;
             for (i, budget) in self.solver.budget.iter_mut().enumerate() {
-                budget.sample |= relative;
+                if tracks.bullets {
+                    budget.sample = true;
+                } else if budget.kinematic {
+                    budget.sample = s.sets.awake_set.states[i].ang_vel.length() * dt
+                        >= ::core::f32::consts::FRAC_PI_2;
+                }
                 let parts = if !budget.sample {
                     0
                 } else if budget.kinematic {

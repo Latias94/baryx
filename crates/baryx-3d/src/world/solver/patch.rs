@@ -563,7 +563,7 @@ impl<const W: usize> Patch<W> {
         scale: f32,
         slide: Vec3,
         spin: f32,
-        mode: SimdMode,
+        _mode: SimdMode,
     ) {
         let n = m.normal;
         let count = m.point_count as usize;
@@ -646,7 +646,7 @@ impl<const W: usize> Patch<W> {
             dst.lambda.0[i] = 0.;
         }
         let (ra, rb) = centroid(n, ra, rb, sum, count);
-        let lengths = lever_arms(n, ra, rb, count, mode, |k| arms[k]);
+        let lengths = lever_arms(n, ra, rb, count, |k| arms[k]);
         for (dst, arm) in self.points.iter_mut().zip(lengths) {
             dst.arm.0[i] = arm;
         }

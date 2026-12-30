@@ -101,10 +101,27 @@ impl Motion<'_> {
 #[derive(Default)]
 pub(super) struct BoxArcPlanes {
     end_pose: Option<(Quat, Vec3)>,
+    start_axes: Option<[DVec3; 3]>,
+    end_axes: Option<[DVec3; 3]>,
     spans: [Option<(Vec3, DVec3, f64, f64)>; 3],
     next: usize,
 }
 impl BoxArcPlanes {
+    #[inline]
+    fn ensure_endpoints(&mut self, motion: &Motion<'_>) -> ([DVec3; 3], (Quat, Vec3), [DVec3; 3]) {
+        let start_axes = *self.start_axes.get_or_insert_with(|| {
+            [DVec3::X, DVec3::Y, DVec3::Z].map(|v| rotate(motion.start.q, v))
+        });
+        let end_pose = *self.end_pose.get_or_insert_with(|| {
+            let angle = motion.angular.length();
+            motion.rotation_at(angle, f64::from(motion.end))
+        });
+        let end_axes = *self
+            .end_axes
+            .get_or_insert_with(|| [DVec3::X, DVec3::Y, DVec3::Z].map(|v| rotate(end_pose.0, v)));
+        (start_axes, end_pose, end_axes)
+    }
+
     fn separated(
         &mut self,
         motion: &Motion<'_>,
@@ -116,15 +133,13 @@ impl BoxArcPlanes {
             if let Some(&span) = self.spans.iter().flatten().find(|s| s.0 == normal) {
                 span
             } else {
+                let (start_axes, end_pose, end_axes) = self.ensure_endpoints(motion);
                 let angle = motion.angular.length();
                 let end = f64::from(motion.end);
                 let phi = f64::from(angle) * end;
                 let axis = rotate(motion.target.q, wide(normal));
-                let first = motion.box_span(half, axis, 0., (motion.start.q, motion.arm));
-                let pose = *self
-                    .end_pose
-                    .get_or_insert_with(|| motion.rotation_at(angle, end));
-                let last = motion.box_span(half, axis, end, pose);
+                let first = motion.box_span_with_axes(half, axis, 0., motion.arm, &start_axes);
+                let last = motion.box_span_with_axes(half, axis, end, end_pose.1, &end_axes);
                 let radius = f64::from(motion.radius);
                 let pad = (phi * phi * 0.125 * radius
                     + motion.initial_rotation_defect()
@@ -455,65 +470,24 @@ impl<'a> Motion<'a> {
         }
         last
     }
-    // Intersect the time slabs of all 13 Minkowski face normals. The padded
-    // interval is only for rejection near a grazing tie, never for an early TOI.
     fn linear_box_time(&self, half: Vec3, tri: [DVec3; 3]) -> Option<f64> {
-        let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|v| rotate(self.start.q, wide(v)));
-        let edges = [tri[1] - tri[0], tri[2] - tri[1], tri[0] - tri[2]];
-        let end = f64::from(self.end);
-        let (mut enter, mut exit) = (0., end);
-        let (mut padded_enter, mut padded_exit) = (0., end);
-        let velocity = wide(self.d);
-        let mut clip = |n: DVec3| {
-            let [x, y, z] = tri.map(|v| v.dot(n));
-            let r = axes[0].dot(n).abs() * f64::from(half.x)
-                + axes[1].dot(n).abs() * f64::from(half.y)
-                + axes[2].dot(n).abs() * f64::from(half.z);
-            let lo = min_f64(x, min_f64(y, z)) - r;
-            let hi = max_f64(x, max_f64(y, z)) + r;
-            let speed = velocity.dot(n);
-            let pad = f64::from(EPS) * (n.x.abs() + n.y.abs() + n.z.abs());
-            if speed == 0. {
-                return lo <= pad && hi >= -pad;
-            }
-            let (a, b) = if speed > 0. { (lo, hi) } else { (-hi, -lo) };
-            let s = speed.abs();
-            enter = max_f64(enter, a / s);
-            exit = min_f64(exit, b / s);
-            padded_enter = max_f64(padded_enter, (a - pad) / s);
-            padded_exit = min_f64(padded_exit, (b + pad) / s);
-            padded_enter <= padded_exit
-        };
-        if !clip(edges[0].cross(edges[1])) {
-            return None;
-        }
-        for axis in axes {
-            if !clip(axis) {
-                return None;
-            }
-        }
-        for edge in edges {
-            for axis in axes {
-                if !clip(axis.cross(edge)) {
-                    return None;
-                }
-            }
-        }
-        Some(if enter <= exit {
-            enter
-        } else {
-            min_f64(enter, padded_exit)
-        })
+        super::linear_box_triangle_time(self.start.q, self.d, self.end, EPS, half, tri)
     }
 
-    // Project the entire box on a fixed world axis, including pivot motion.
-    // Keep the origin in f64, as in the support-plane advancement below.
-    fn box_span(&self, half: Vec3, n: DVec3, t: f64, pose: (Quat, Vec3)) -> (f64, f64) {
-        let (q, arm) = pose;
-        let a = rotate(q.conjugate(), n);
-        let mut r = a.x.abs() * f64::from(half.x)
-            + a.y.abs() * f64::from(half.y)
-            + a.z.abs() * f64::from(half.z);
+    // Project the entire box on a fixed world axis using precomputed box axes,
+    // avoiding repeated quaternion rotations per triangle/axis.
+    #[inline]
+    fn box_span_with_axes(
+        &self,
+        half: Vec3,
+        n: DVec3,
+        t: f64,
+        arm: Vec3,
+        axes: &[DVec3; 3],
+    ) -> (f64, f64) {
+        let mut r = axes[0].dot(n).abs() * f64::from(half.x)
+            + axes[1].dot(n).abs() * f64::from(half.y)
+            + axes[2].dot(n).abs() * f64::from(half.z);
         if self.options.extra_convex_radius > 0. {
             r += f64::from(self.options.extra_convex_radius) * n.length();
         }
@@ -554,12 +528,24 @@ impl<'a> Motion<'a> {
     // Walk the dyadic intervals from left to right without recursion or a pose
     // stack. None means every interval had a separating plane. Otherwise the
     // returned time is a safe lower bound, never an assumed contact.
+    #[cfg(test)]
     fn box_arc_prefix(&self, half: Vec3, tri: &[DVec3; 3], normal: Vec3) -> Option<(f64, bool)> {
+        self.box_arc_prefix_cached(half, tri, normal, &mut BoxArcPlanes::default())
+    }
+
+    fn box_arc_prefix_cached(
+        &self,
+        half: Vec3,
+        tri: &[DVec3; 3],
+        normal: Vec3,
+        planes: &mut BoxArcPlanes,
+    ) -> Option<(f64, bool)> {
         let angle = self.angular.length();
         let end = f64::from(self.end);
         if angle == 0. || end == 0. {
             return Some((0., false));
         }
+        let (start_axes, full_end_pose, full_end_axes) = planes.ensure_endpoints(self);
         let omega = wide(self.angular);
         let spin_axis = omega * (1. / omega.length());
         let radius = f64::from(self.radius);
@@ -572,9 +558,16 @@ impl<'a> Motion<'a> {
         let mut width = STEPS;
         let mut left = 0.;
         let mut first = (self.start.q, self.arm);
+        let mut first_axes = start_axes;
         loop {
             let right = end * (f64::from(index + width) / f64::from(STEPS));
-            let last = self.rotation_at(angle, right);
+            let (last, last_axes) = if index == 0 && width == STEPS {
+                (full_end_pose, full_end_axes)
+            } else {
+                let pose = self.rotation_at(angle, right);
+                let axes = [DVec3::X, DVec3::Y, DVec3::Z].map(|v| rotate(pose.0, v));
+                (pose, axes)
+            };
             let phi = f64::from(angle) * (right - left);
             let curvature = phi * phi * 0.125 * radius;
             let mut prefix = left;
@@ -588,7 +581,7 @@ impl<'a> Motion<'a> {
                 let [x, y, z] = tri.map(|v| v.dot(n));
                 let lo = min_f64(x, min_f64(y, z));
                 let hi = max_f64(x, max_f64(y, z));
-                let (a, b) = self.box_span(half, n, left, first);
+                let (a, b) = self.box_span_with_axes(half, n, left, first.1, &first_axes);
                 let gap = max_f64(a - hi, lo - b);
                 if interior && n != DVec3::ZERO && gap >= -error * n.length() {
                     interior = false;
@@ -602,7 +595,7 @@ impl<'a> Motion<'a> {
                 if start <= 0. {
                     return false;
                 }
-                let (c, d) = self.box_span(half, n, right, last);
+                let (c, d) = self.box_span_with_axes(half, n, right, last.1, &last_axes);
                 let finish = (if a > hi { c - hi } else { lo - d }) - pad;
                 // Every material point lies within 4*sag*s*(1-s) of its
                 // chord. This remains valid when the support corner changes.
@@ -622,19 +615,18 @@ impl<'a> Motion<'a> {
             };
             // Try face normals before the nine edge pairs. Hold each axis
             // fixed for both endpoints, then recompute after a certified arc.
-            let separated = clear(plane) || {
-                let axes = [DVec3::X, DVec3::Y, DVec3::Z].map(|v| rotate(first.0, v));
-                axes.into_iter().any(&mut clear)
-                    || edges
-                        .iter()
-                        .any(|&edge| axes.into_iter().any(|axis| clear(axis.cross(edge))))
-            };
+            let separated = clear(plane)
+                || first_axes.into_iter().any(&mut clear)
+                || edges
+                    .iter()
+                    .any(|&edge| first_axes.into_iter().any(|axis| clear(axis.cross(edge))));
             if separated {
                 index += width;
                 if index == STEPS {
                     return None;
                 }
                 first = last;
+                first_axes = last_axes;
                 left = right;
                 width = 1 << index.trailing_zeros();
             } else if width > 1 && prefix > left && curvature > f64::from(EPS) {
@@ -644,7 +636,7 @@ impl<'a> Motion<'a> {
                 // plane as well before eliding the distance query.
                 if interior {
                     let n = edges[0].cross(edges[1]);
-                    let (lo, hi) = self.box_span(half, n, 0., first);
+                    let (lo, hi) = self.box_span_with_axes(half, n, 0., first.1, &first_axes);
                     let d = tri[0].dot(n);
                     let pad = error * n.length();
                     interior = lo + pad < d && d < hi - pad;
@@ -679,30 +671,49 @@ impl<'a> Motion<'a> {
             return None;
         }
         let mut initial_time = None;
-        if let Shape3d::Box(cube) = self.shape
-            && self.target_angular == Vec3::ZERO
-        {
-            let offset = self.target_position - wide(self.start.p);
-            let tri = f.vertices.map(|v| offset + rotate(self.target.q, wide(v)));
-            if self.angular == Vec3::ZERO && self.options.extra_convex_radius == 0. {
-                initial_time = Some((self.linear_box_time(cube.half_extents, tri)?, true));
-            } else if self.angular != Vec3::ZERO {
-                if planes.separated(self, cube.half_extents, f.normal, tri) {
-                    return None;
+        if self.target_angular == Vec3::ZERO {
+            if let Shape3d::Box(cube) = self.shape {
+                let offset = self.target_position - wide(self.start.p);
+                let tri = f.vertices.map(|v| offset + rotate(self.target.q, wide(v)));
+                if self.angular == Vec3::ZERO && self.options.extra_convex_radius == 0. {
+                    initial_time = Some((self.linear_box_time(cube.half_extents, tri)?, true));
+                } else if self.angular != Vec3::ZERO {
+                    if planes.separated(self, cube.half_extents, f.normal, tri) {
+                        return None;
+                    }
+                    let (t, interior) =
+                        self.box_arc_prefix_cached(cube.half_extents, &tri, f.normal, planes)?;
+                    // Strict overlap on every SAT axis (including the true face
+                    // plane) is required. A back entry can re-arm later in the arc.
+                    if interior
+                        && ignore_initial_penetration
+                        && back_face_mode != BackFaceMode::IgnoreBackFaces
+                    {
+                        return None;
+                    }
+                    initial_time = Some((
+                        t,
+                        interior && back_face_mode != BackFaceMode::IgnoreBackFaces,
+                    ));
                 }
-                let (t, interior) = self.box_arc_prefix(cube.half_extents, &tri, f.normal)?;
-                // Strict overlap on every SAT axis (including the true face
-                // plane) is required. A back entry can re-arm later in the arc.
-                if interior
-                    && ignore_initial_penetration
-                    && back_face_mode != BackFaceMode::IgnoreBackFaces
-                {
-                    return None;
-                }
-                initial_time = Some((
-                    t,
-                    interior && back_face_mode != BackFaceMode::IgnoreBackFaces,
-                ));
+            } else if let Shape3d::Sphere(sphere) = self.shape
+                && self.angular == Vec3::ZERO
+            {
+                let offset = self.target_position - wide(self.start.p);
+                let tri = f.vertices.map(|v| offset + rotate(self.target.q, wide(v)));
+                let t = super::linear_sphere_triangle_time(
+                    self.start.q,
+                    self.d,
+                    self.end,
+                    self.options.extra_convex_radius,
+                    EPS,
+                    self.target.q,
+                    *sphere,
+                    tri,
+                    f.normal,
+                    back_face_mode,
+                )?;
+                initial_time = Some((t, true));
             }
         }
         self.advance(
@@ -728,19 +739,20 @@ impl<'a> Motion<'a> {
         };
         let angle = self.angular.length();
         let target_angle = self.target_angular.length();
-        let spin = angular_speed(self.shape, self.start, self.angular, self.arm, self.radius)
-            + solid.map_or(
-                f64::from(target_angle) * f64::from(self.target_radius),
-                |shape| {
-                    angular_speed(
-                        shape,
-                        self.target,
-                        self.target_angular,
-                        self.target_arm,
-                        self.target_radius,
-                    )
-                },
-            );
+        let spin_a = angular_speed(self.shape, self.start, self.angular, self.arm, self.radius);
+        let spin_b = solid.map_or(
+            f64::from(target_angle) * f64::from(self.target_radius),
+            |shape| {
+                angular_speed(
+                    shape,
+                    self.target,
+                    self.target_angular,
+                    self.target_arm,
+                    self.target_radius,
+                )
+            },
+        );
+        let spin = spin_a + spin_b;
         let motion = wide(self.d);
         let start = wide(self.start.p);
         let offset = self.target_position - start;
@@ -765,7 +777,8 @@ impl<'a> Motion<'a> {
         let axial_boxes = matches!(self.shape, Shape3d::Box(_))
             && matches!(solid, Some(Shape3d::Box(_)))
             && self.d != Vec3::ZERO
-            && wide(self.angular).cross(motion) == DVec3::ZERO;
+            && wide(self.angular).cross(motion) == DVec3::ZERO
+            && wide(self.target_angular).cross(motion) == DVec3::ZERO;
         let mut endpoint = None;
         let mut passing_back = false;
         let mut cache = CastCache::default();
@@ -789,7 +802,7 @@ impl<'a> Motion<'a> {
                 q: target_q,
             };
             // Keep the moving origins separate from the rotated support points.
-            let support_plane = |n: Vec3, q: Quat, relative: DVec3| {
+            let support_plane = |n: Vec3, q: Quat, tq: Quat, relative: DVec3| {
                 if let Some((cube, tri, _)) = box_face {
                     // Keep cancellation out of the advancement bound, even
                     // when the triangle is far from the mesh origin.
@@ -809,13 +822,13 @@ impl<'a> Motion<'a> {
                 }
                 let axis = wide(n);
                 let near = wide(q.rotate(a.support(q.inv_rotate(-n))));
-                let far = wide(tb.q.rotate(b.support(tb.q.inv_rotate(n))));
+                let far = wide(tq.rotate(b.support(tq.inv_rotate(n))));
                 let len = (1. + axis.length_squared()) * 0.5;
                 let lower = ((near - far) - relative).dot(axis)
                     - (a.radius() as f64 + b.radius() as f64) * len;
                 (lower, narrow(near), narrow(far + relative))
             };
-            let plane = |n| support_plane(n, qa.q, relative);
+            let plane = |n| support_plane(n, qa.q, tb.q, relative);
             // SAT already found the first common instant. Go straight to the
             // shared contact patch for feature IDs, seam filtering and witnesses.
             let (delta, core_a, core_b) = if linear_toi
@@ -1099,9 +1112,21 @@ impl<'a> Motion<'a> {
             // Both the speed bound and the chord assume continuous rotation.
             // Lower the initial support before either separation proof. If the
             // jump consumes the gap, sample the normalized right limit first.
-            let lower = if time == 0. && angle > 0. {
-                let safe =
-                    lower - self.initial_rotation_defect() * (1. + axis.length_squared()) * 0.5;
+            let lower = if time == 0. && (angle > 0. || target_angle > 0.) {
+                let target_defect = if target_angle > 0. {
+                    let tq = self.target.q;
+                    let [x, y, z, w] = [tq.x, tq.y, tq.z, tq.w].map(f64::from);
+                    let norm_sq = (x * x + y * y) + (z * z + w * w);
+                    2. * (1. - norm_sq).abs() * f64::from(self.target_radius)
+                } else {
+                    0.
+                };
+                let defect = (if angle > 0. {
+                    self.initial_rotation_defect()
+                } else {
+                    0.
+                }) + target_defect;
+                let safe = lower - defect * (1. + axis.length_squared()) * 0.5;
                 if safe <= 0. && end > 0. {
                     time = f64::MIN_POSITIVE;
                     continue;
@@ -1111,21 +1136,57 @@ impl<'a> Motion<'a> {
                 lower
             };
             let mut chord_step = 0.;
-            let projected = if target_angle == 0. && angle > 0. {
-                let omega = wide(self.angular);
-                let transverse = omega.cross(axis).length() / omega.length();
+            let projected = if angle > 0. || target_angle > 0. {
+                let transverse_a = if angle > 0. {
+                    let omega = wide(self.angular);
+                    omega.cross(axis).length() / omega.length()
+                } else {
+                    0.
+                };
+                let transverse_b = if target_angle > 0. {
+                    let omega = wide(self.target_angular);
+                    omega.cross(axis).length() / omega.length()
+                } else {
+                    0.
+                };
                 // Fix n for the whole interval. Both endpoint support minima
                 // bound every point, even if the minimizing support switches.
-                let (q_end, relative_end) = *endpoint.get_or_insert_with(|| {
+                let (q_end, target_q_end, relative_end) = *endpoint.get_or_insert_with(|| {
                     let (q, arm) = self.rotation_at(angle, end);
                     let shift = motion * end + (wide(arm) - wide(self.arm));
-                    (q, offset - shift)
+                    let mut rel = offset - shift;
+                    let mut tq = self.target.q;
+                    if target_angle > 0. && end > 0. {
+                        let dq = Quat::from_axis_angle(
+                            self.target_angular.normalize_or_zero(),
+                            (target_angle as f64 * end) as f32,
+                        );
+                        rel += wide(dq.rotate(self.target_arm)) - wide(self.target_arm);
+                        tq = (dq * tq).normalize();
+                    }
+                    (q, tq, rel)
                 });
-                let lower_end = support_plane(n, q_end, relative_end).0;
-                let phi = f64::from(angle) * (end - time);
-                let radius = f64::from(self.radius) + f64::from(self.arm.length());
-                let sagitta = phi * phi * 0.125 * radius * min_f64(transverse, 1.)
-                    + 16. * f64::from(f32::EPSILON) * (radius + 1.);
+                let lower_end = support_plane(n, q_end, target_q_end, relative_end).0;
+                let rem = end - time;
+                let radius_a = f64::from(self.radius) + f64::from(self.arm.length());
+                let sag_a = if angle > 0. {
+                    let phi_a = f64::from(angle) * rem;
+                    phi_a * phi_a * 0.125 * radius_a * min_f64(transverse_a, 1.)
+                        + 16. * f64::from(f32::EPSILON) * (radius_a + 1.)
+                } else {
+                    0.
+                };
+                let sag_b = if target_angle > 0. {
+                    let phi_b = f64::from(target_angle) * rem;
+                    let radius_b = f64::from(self.target_radius);
+                    phi_b * phi_b * 0.125 * radius_b * min_f64(transverse_b, 1.)
+                        + 16.
+                            * f64::from(f32::EPSILON)
+                            * (radius_b + f64::from(self.target_arm.length()) + 1.)
+                } else {
+                    0.
+                };
+                let sagitta = sag_a + sag_b;
                 if min_f64(lower, lower_end) - sagitta > f64::from(EPS) {
                     return None;
                 }
@@ -1134,16 +1195,16 @@ impl<'a> Motion<'a> {
                     // (1-u)*lower + u*lower_end - 4*sag*u*(1-u).
                     // Use the lower tangent of this parabola, with both
                     // endpoint roundoff allowances subtracted first.
-                    let error = 32. * f64::from(f32::EPSILON) * (1. + radius);
+                    let error = 32. * f64::from(f32::EPSILON) * (1. + radius_a);
                     let drop = lower - lower_end + 4. * sagitta;
                     if lower > error && drop > 0. {
-                        chord_step = ((end - time) * ((lower - error) / drop)).next_down();
+                        chord_step = (rem * ((lower - error) / drop)).next_down();
                     }
                 }
                 if axial_boxes {
                     spin * (1. + axis.length_squared()) * 0.5
                 } else {
-                    spin * transverse
+                    spin_a * transverse_a + spin_b * transverse_b
                 }
             } else {
                 spin * (1. + axis.length_squared()) * 0.5

@@ -16,15 +16,10 @@ pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) ->
     }
     let mut seen = 0u128;
     for b in &g.contacts.items[..g.contacts.len] {
-        if b.static_a == b.static_b
-            || !b.uniform
-            || b.has_invalid
-            || b.bounce
-            || b.data.extra_len != 0
-            || b.data.first.scaled
-            || b.data.first.has_paired
-            || b.data.first.has_rolling
-        {
+        let patches_ok = ::core::iter::once(&b.data.first)
+            .chain(&b.data.extra[..b.data.extra_len])
+            .all(|p| !p.scaled && !p.has_paired && !p.has_rolling);
+        if b.static_a == b.static_b || !b.uniform || b.has_invalid || b.bounce || !patches_ok {
             return false;
         }
         let ids = if b.static_a { &b.states.1 } else { &b.states.0 };
@@ -133,12 +128,11 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
     let h = batch.h.read(s);
     let one = X::splat(s, 1.);
     let mass = if batch.static_a { &batch.b } else { &batch.a };
-    let c = &mut batch.data.first;
     let mut state = IndependentStaticState {
         body: ContactBody::<S, C>::gather(s, mass, lanes, true),
         dv: V::load::<W>(s, |i| budgets[indices[i]].linear) * h,
         damping: one / (one + h * X::load::<W>(s, |i| budgets[indices[i]].linear_damping)),
-        basis: c.static_basis(s, batch.static_a),
+        basis: batch.data.first.static_basis(s, batch.static_a),
     };
     let z = X::splat(s, 0.);
     let zero = V(z, z, z);
@@ -169,14 +163,31 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
         // endpoint has zero inverse mass and an identity rotation throughout.
         macro_rules! pass {
             ($kernel:ident, $($arg:expr),*) => {{
-                if batch.static_a {
-                    $kernel(s,c,&mut StaticSideA,&mut state.body,$($arg),*);
+                if batch.data.extra_len == 0 {
+                    let c = &mut batch.data.first;
+                    if batch.static_a {
+                        $kernel(s, c, &mut StaticSideA, &mut state.body, $($arg),*);
+                    } else {
+                        fixed.v = zero;
+                        fixed.w = zero;
+                        let mut a = DynSideA(state.body);
+                        $kernel(s, c, &mut a, &mut fixed, $($arg),*);
+                        state.body = a.0;
+                    }
                 } else {
-                    fixed.v = zero;
-                    fixed.w = zero;
-                    let mut a = DynSideA(state.body);
-                    $kernel(s,c,&mut a,&mut fixed,$($arg),*);
-                    state.body = a.0;
+                    for c in ::core::iter::once(&mut batch.data.first)
+                        .chain(&mut batch.data.extra[..batch.data.extra_len])
+                    {
+                        if batch.static_a {
+                            $kernel(s, c, &mut StaticSideA, &mut state.body, $($arg),*);
+                        } else {
+                            fixed.v = zero;
+                            fixed.w = zero;
+                            let mut a = DynSideA(state.body);
+                            $kernel(s, c, &mut a, &mut fixed, $($arg),*);
+                            state.body = a.0;
+                        }
+                    }
                 }
             }};
         }
@@ -256,7 +267,14 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
                 inertia,
             };
             let mask = X::load::<W>(s, |i| u8::from(changed[i]) as f32).gt(z);
-            c.refresh_static(s, response, mask, &changed, &state.basis);
+            batch
+                .data
+                .first
+                .refresh_static(s, response, mask, &changed, &state.basis);
+            for extra in &mut batch.data.extra[..batch.data.extra_len] {
+                let extra_basis = extra.static_basis(s, batch.static_a);
+                extra.refresh_static(s, response, mask, &changed, &extra_basis);
+            }
         }
         for _ in 0..iters {
             pass!(patch_relax, h, cfg, &active, all, true);

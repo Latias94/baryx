@@ -353,3 +353,32 @@ fn convex_hull_width_uses_inscribed_radius_plus_margin() {
         width(&shape)
     );
 }
+
+#[test]
+fn smooth_kinematic_rotation_collapses_track_while_large_turn_samples() {
+    let build = |ang_speed: f32| {
+        let mut w = World3d::new();
+        let drum = w.create_body(BodyDesc3d::kinematic_at(Vec3::ZERO)).unwrap();
+        for sign in [-1., 1.] {
+            let mut wall = ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(4., 0.2, 4.)).unwrap(),
+            ));
+            wall.local_transform.p = Vec3::Y * (sign * 4.2);
+            w.attach_shape(drum, wall).unwrap();
+        }
+        let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(
+            body,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap())),
+        )
+        .unwrap();
+        w.set_body_velocity(drum, Vec3::ZERO, Vec3::Z * ang_speed)
+            .unwrap();
+        w.step(1. / 60.).unwrap();
+        (w.solver.path(0).len(), w.solver.path(1).len())
+    };
+    // Slow tumbler rotation (0.5 rad/s -> 0.0083 rad/tick << pi/2) uses one constant-twist arc.
+    assert_eq!(build(0.5), (0, 0));
+    // Large turn (>= pi/2 per tick) retains multi-substep sampling for the kinematic drum.
+    assert!(build(::core::f32::consts::PI * 60.).0 > 0);
+}

@@ -10,24 +10,52 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
-        self.seed_carried_bodies();
-        let Some(region) = self.broad.ccd.moving.moving_kinematic_bounds else {
+        if self.broad.ccd.moving.moving_kinematic_bounds.is_none() {
             return Ok(());
-        };
+        }
+        self.seed_fast_carried_contacts();
         self.begin_carried_projection()?;
+        let tol = max_f32(1e-4, self.s.config.linear_slop * 0.25);
+        let mut any_projected = false;
         for iter in 0..16 {
             let mut worst = 0.;
             self.broad.ccd.carried_next.fill(false);
-            // The wall pass uses the current endpoints, including bodies first
-            // reached in this iteration. Probe all walls once for deep starts.
-            for walls in [false, true] {
-                self.gather_carried_pairs(region, iter == 0, walls, filter)?;
-                for k in 0..self.broad.ccd.carried.len() {
-                    let pair = self.broad.ccd.carried[k];
-                    worst = max_f32(worst, self.project_carried_pair(pair, hooks)?);
+            // Iter 0: run wall pass FIRST from individual kinematic walls outward
+            // (with local OBB culling for Box3d walls) plus any CCD-carried bodies.
+            // Subsequent iterations only test bodies shifted in the dirty frontier.
+            self.gather_carried_walls(iter == 0, filter)?;
+            for k in 0..self.broad.ccd.carried.len() {
+                let pair = self.broad.ccd.carried[k];
+                let ex = self.project_carried_pair(pair, hooks)?;
+                if ex > 0. {
+                    any_projected = true;
+                    worst = max_f32(worst, ex);
                 }
             }
-            if worst <= 1e-4 {
+            if iter == 0 && !any_projected && !self.broad.ccd.carried_moved.iter().any(|&m| m) {
+                return Ok(());
+            }
+            // Dynamic propagation: ONLY bodies in `carried_moved` (shifted by excess > 0
+            // or CCD-carried) query dynamic neighbors, caching active-frontier pairs until
+            // a body's cumulative shift since last gather exceeds speculative_distance * 0.5.
+            self.gather_carried_dynamics(filter)?;
+            for k in 0..self.broad.ccd.carried_dyn_pairs.len() {
+                let pair = self.broad.ccd.carried_dyn_pairs[k];
+                let (sa, sb) = (
+                    self.s.slot(self.s.by_index(pair.0.index).owner)?,
+                    self.s.slot(self.s.by_index(pair.1.index).owner)?,
+                );
+                let (ia, ib) = (sa.local_index as usize, sb.local_index as usize);
+                if !self.broad.ccd.carried_moved[ia] && !self.broad.ccd.carried_moved[ib] {
+                    continue;
+                }
+                let ex = self.project_carried_pair(pair, hooks)?;
+                if ex > 0. {
+                    any_projected = true;
+                    worst = max_f32(worst, ex);
+                }
+            }
+            if worst <= tol {
                 break;
             }
             ::core::mem::swap(
@@ -35,13 +63,23 @@ impl<P: WorldPos3> World3dCore<P> {
                 &mut self.broad.ccd.carried_next,
             );
         }
+        if !any_projected {
+            return Ok(());
+        }
         self.clamp_carried_motion(filter, hooks)
     }
 
-    fn seed_carried_bodies(&mut self) {
+    // Seed awake dynamic bodies already in discrete contact with a moving kinematic
+    // ONLY when the dynamic body's displacement exceeded speculative_distance (so
+    // fast discrete-contact pistons propagate into neighbors without pulling resting
+    // tumbler shells into the dynamic frontier unless the wall pass actually shifts them).
+    fn seed_fast_carried_contacts(&mut self) {
         let scratch = &mut self.broad.ccd;
-        // Also seed awake dynamic bodies that are already in discrete contact
-        // with a moving kinematic body (e.g. a rotating tumbler wall).
+        let spec = max_f32(
+            self.s.config.speculative_distance,
+            self.s.config.linear_slop,
+        );
+        let spec_sq = spec * spec;
         for pair in self.s.contacts.live_pairs() {
             if pair.sensor.is_some() {
                 continue;
@@ -60,18 +98,20 @@ impl<P: WorldPos3> World3dCore<P> {
                             st.delta_pos != Vec3::ZERO || st.delta_rot != Quat::IDENTITY
                         })
             };
-            if is_moving_kin(sa)
-                && sb.body_type() == BodyType::Dynamic
-                && sb.set_index == SET_AWAKE
-                && (sb.local_index as usize) < scratch.carried_bodies.len()
-            {
-                scratch.carried_bodies[sb.local_index as usize] = true;
-            } else if is_moving_kin(sb)
-                && sa.body_type() == BodyType::Dynamic
-                && sa.set_index == SET_AWAKE
-                && (sa.local_index as usize) < scratch.carried_bodies.len()
-            {
-                scratch.carried_bodies[sa.local_index as usize] = true;
+            let seed_dyn = |slot: BodySlot, scratch: &mut CcdScratch| {
+                let idx = slot.local_index as usize;
+                if slot.body_type() == BodyType::Dynamic
+                    && slot.set_index == SET_AWAKE
+                    && idx < scratch.carried_bodies.len()
+                    && scratch.states[idx].delta_pos.length_squared() > spec_sq
+                {
+                    scratch.carried_bodies[idx] = true;
+                }
+            };
+            if is_moving_kin(sa) {
+                seed_dyn(sb, scratch);
+            } else if is_moving_kin(sb) {
+                seed_dyn(sa, scratch);
             }
         }
     }
@@ -84,135 +124,353 @@ impl<P: WorldPos3> World3dCore<P> {
             .before_projection
             .extend(scratch.states.iter().map(|v| v.delta_pos));
         scratch.carried_moved.clone_from(&scratch.carried_bodies);
-        // A discrete contact may transmit a wall impulse before the solver's
-        // endpoint is projected. Seed the immediate support neighbours too.
-        for pair in self.s.contacts.live_pairs() {
-            if pair.sensor.is_some() {
-                continue;
+        // Seed fast free-falling / high-relative-speed non-bullet dynamics inside
+        // a matching-filter moving kinematic region whose displacement relative
+        // to that moving kinematic frame exceeds 1.5x speculative_distance (so
+        // bodies co-moving smoothly with a rotating tumbler stay excluded,
+        // filtered-out kinematics never disturb unrelated bodies, and fast
+        // interior impacts that jump past speculative range are projected cleanly).
+        if let Some(region) = scratch.moving.moving_kinematic_bounds {
+            let awake = &self.s.sets.awake_set;
+            let mut single_kin = None;
+            let mut kin_count = 0usize;
+            for (i, b) in awake.sims.iter().enumerate() {
+                if self.s.slot(b.id)?.body_type() == BodyType::Kinematic {
+                    let st = scratch.states[i];
+                    if st.delta_pos != Vec3::ZERO || st.delta_rot != Quat::IDENTITY {
+                        single_kin = Some((b.position, st.delta_pos, st.delta_rot));
+                        kin_count += 1;
+                    }
+                }
             }
-            let [a, b] = pair.bodies;
-            let (sa, sb) = (self.s.slot(a)?, self.s.slot(b)?);
-            if sa.set_index == SET_AWAKE
-                && sb.set_index == SET_AWAKE
-                && sa.body_type() == BodyType::Dynamic
-                && sb.body_type() == BodyType::Dynamic
-            {
-                let (i, j) = (sa.local_index as usize, sb.local_index as usize);
-                scratch.carried_moved[i] |= scratch.carried_bodies[j];
-                scratch.carried_moved[j] |= scratch.carried_bodies[i];
+            let fast_rel = max_f32(
+                self.s.config.speculative_distance * 1.5,
+                self.s.config.linear_slop * 2.0,
+            );
+            let fast_rel_sq = fast_rel * fast_rel;
+            let kin_frame = if kin_count == 1 { single_kin } else { None };
+            let kin_bodies = &scratch.moving.moving_kinematic_bodies;
+            for (i, b) in awake.sims.iter().enumerate() {
+                if scratch.carried_moved[i] {
+                    continue;
+                }
+                let slot = self.s.slot(b.id)?;
+                if slot.body_type() != BodyType::Dynamic
+                    || slot.flags() & body_flags::IS_BULLET != 0
+                {
+                    continue;
+                }
+                let dp = scratch.states[i].delta_pos;
+                let rel = if let Some((kp, kdp, kdq)) = kin_frame {
+                    let r = b.position.sub_to_f32(kp);
+                    let kin_step = kdp + (kdq.rotate(r) - r);
+                    dp - kin_step
+                } else {
+                    dp
+                };
+                if rel.length_squared() <= fast_rel_sq {
+                    continue;
+                }
+                let mut cursor = b.head;
+                while let Some(id) = cursor {
+                    let sh = self.s.by_index(id.index);
+                    cursor = sh.next;
+                    let d = sh.data();
+                    if d.is_sensor || d.shape.is_empty() {
+                        continue;
+                    }
+                    let sb = self.s.bounds(sh);
+                    if region.intersects(sb)
+                        && kin_bodies.iter().any(|(bounds, filter)| {
+                            filter.matches(d.filter) && bounds.intersects(sb)
+                        })
+                    {
+                        scratch.carried_moved[i] = true;
+                        break;
+                    }
+                }
             }
         }
+        scratch.carried_next.clear();
         scratch.carried_next.resize(state_len, false);
+        scratch.carried_gathered.clear();
+        scratch.carried_gathered.resize(state_len, false);
+        scratch.carried_gather_pos.clear();
+        scratch.carried_gather_pos.resize(state_len, Vec3::ZERO);
+        scratch.carried_dyn_pairs.clear();
         Ok(())
     }
 
-    fn gather_carried_pairs(
-        &mut self,
-        region: Aabb3,
-        first: bool,
-        walls: bool,
-        filter: &dyn PureParallelContactFilter,
-    ) -> Res {
+    fn gather_carried_walls(&mut self, first: bool, filter: &dyn PureParallelContactFilter) -> Res {
         let mode = self.s.config.simd_mode;
+        let slop = self.s.config.linear_slop;
         let scratch = &mut self.broad.ccd;
         let moving = &scratch.moving;
         let pairs = &mut scratch.carried;
         pairs.clear();
-        for (leaf, &(index, _)) in moving.leaves.iter().zip(&moving.targets) {
-            let sh = self.s.by_index(index);
-            let slot = self.s.slot(sh.owner)?;
-            let i = slot.local_index as usize;
-            if slot.body_type() != BodyType::Dynamic
-                || slot.flags() & body_flags::IS_BULLET != 0
-                || (!(first
-                    && (walls
-                        || region.intersects(leaf.bounds)
-                            && moving
-                                .moving_kinematic_bodies
-                                .iter()
-                                .any(|(bounds, filter)| {
-                                    filter.matches(leaf.filter) && bounds.intersects(leaf.bounds)
-                                })))
-                    && !scratch.carried_moved[i])
-            {
-                continue;
-            }
-            let mut body = *self.s.sim(slot);
-            (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
-            let area = proxy_bounds(&body, sh.data(), self.s.config.linear_slop);
-            moving.visit(
-                self.layers.awake.committed(),
-                area,
-                leaf.filter,
-                mode,
-                !walls,
-                |j, _| {
-                    let other = self.s.by_index(j);
-                    let Ok(target) = self.s.slot(other.owner) else {
-                        return;
-                    };
-                    if sh.owner == other.owner
-                        || target.flags() & body_flags::IS_BULLET != 0
-                        || (target.body_type() == BodyType::Kinematic) != walls
-                    {
-                        return;
+        let awake_sims = &self.s.sets.awake_set.sims;
+        if first {
+            // Query from individual kinematic walls outward (with exact Box3d local OBB cull
+            // precomputed once per wall) instead of using the hollow union AABB of all walls.
+            for kleaf in &moving.kinematic_leaves {
+                let kidx = moving.targets[kleaf.leaf_id as usize].0;
+                let wall_sh = self.s.by_index(kidx);
+                let wall_slot = self.s.slot(wall_sh.owner)?;
+                let wall_sim = self.s.sim(wall_slot);
+                let mut wall_end = *wall_sim;
+                (wall_end.position, wall_end.rotation) = wall_sim.target.unwrap_or_else(|| {
+                    wall_sim.integrated_pose(scratch.states[wall_slot.local_index as usize])
+                });
+                let wall_area = proxy_bounds(&wall_end, wall_sh.data(), slop);
+                let wall_box = match wall_sh.data().shape.baked() {
+                    Shape3d::Box(cube) => {
+                        let t = wall_sh.data().local_transform;
+                        let h = cube.half_extents + Vec3::splat(slop);
+                        Some((
+                            wall_end.position,
+                            wall_end.rotation,
+                            t,
+                            (wall_end.rotation * t.q).conjugate(),
+                            Aabb3::new(-h, h),
+                        ))
                     }
-                    // A diagonal wall covers much of the scene in world space.
-                    // Cull in the wall frame before sorting or invoking hooks.
-                    if walls && let Shape3d::Box(cube) = other.data().shape.baked() {
-                        let wall = self.s.sim(target);
-                        let (p, q) = wall.target.unwrap_or_else(|| {
-                            wall.integrated_pose(scratch.states[target.local_index as usize])
-                        });
-                        let t = other.data().local_transform;
-                        let center = q.inv_rotate(body.position.sub_to_f32(p)) - t.p;
-                        let local = Transform3 {
-                            p: t.q.inv_rotate(
-                                center
-                                    + q.inv_rotate(
-                                        body.rotation.rotate(sh.data().local_transform.p),
-                                    ),
-                            ),
-                            q: (q * t.q).conjugate()
-                                * (body.rotation * sh.data().local_transform.q),
+                    _ => None,
+                };
+                moving.visit(
+                    self.layers.awake.committed(),
+                    wall_area,
+                    kleaf.filter,
+                    mode,
+                    true,
+                    |j, _| {
+                        let sh = self.s.by_index(j);
+                        let Ok(slot) = self.s.slot(sh.owner) else {
+                            return;
                         };
-                        let h = cube.half_extents + Vec3::splat(self.s.config.linear_slop);
-                        if !sh
-                            .data()
-                            .shape
-                            .compute_aabb(local)
-                            .intersects(Aabb3::new(-h, h))
+                        if sh.owner == wall_sh.owner
+                            || slot.body_type() != BodyType::Dynamic
+                            || slot.flags() & body_flags::IS_BULLET != 0
                         {
                             return;
                         }
-                    }
-                    let (a, b) = if sh.id < other.id {
-                        (sh, other)
-                    } else {
-                        (other, sh)
-                    };
-                    if !self.s.ignored.contains(a.owner, b.owner)
-                        && self
-                            .broad
-                            .suppressed
-                            .binary_search(&sorted(a.owner, b.owner))
-                            .is_err()
-                        && filter.should_collide(
-                            a.id,
-                            a.owner,
-                            a.data().user_data,
-                            b.id,
-                            b.owner,
-                            b.data().user_data,
-                        )
-                    {
-                        pairs.push((a.id, b.id));
-                    }
-                },
-            );
+                        let i = slot.local_index as usize;
+                        let mut body = *self.s.sim(slot);
+                        (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
+                        if let Some((wp, wq, wt, inv_wq, local_box)) = wall_box {
+                            let center = wq.inv_rotate(body.position.sub_to_f32(wp)) - wt.p;
+                            let local = Transform3 {
+                                p: wt.q.inv_rotate(
+                                    center
+                                        + wq.inv_rotate(
+                                            body.rotation.rotate(sh.data().local_transform.p),
+                                        ),
+                                ),
+                                q: inv_wq * (body.rotation * sh.data().local_transform.q),
+                            };
+                            if !sh.data().shape.compute_aabb(local).intersects(local_box) {
+                                return;
+                            }
+                        }
+                        let (a, b) = if sh.id < wall_sh.id {
+                            (sh, wall_sh)
+                        } else {
+                            (wall_sh, sh)
+                        };
+                        if !self.s.ignored.contains(a.owner, b.owner)
+                            && self
+                                .broad
+                                .suppressed
+                                .binary_search(&sorted(a.owner, b.owner))
+                                .is_err()
+                            && filter.should_collide(
+                                a.id,
+                                a.owner,
+                                a.data().user_data,
+                                b.id,
+                                b.owner,
+                                b.data().user_data,
+                            )
+                        {
+                            pairs.push((a.id, b.id));
+                        }
+                    },
+                );
+            }
+        }
+        // Also check bodies in the dirty frontier (`carried_moved`) against kinematic walls
+        // at their current endpoints (covers CCD-carried bodies whose endpoints moved outside
+        // their original swept AABBs on iter 0, and shifted bodies on iter > 0).
+        for (i, b) in awake_sims.iter().enumerate() {
+            if !scratch.carried_moved[i] {
+                continue;
+            }
+            let slot = self.s.slot(b.id)?;
+            if slot.body_type() != BodyType::Dynamic || slot.flags() & body_flags::IS_BULLET != 0 {
+                continue;
+            }
+            let mut body = *b;
+            (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
+            let mut cursor = b.head;
+            while let Some(id) = cursor {
+                let sh = self.s.shape(id)?;
+                cursor = sh.next;
+                let d = sh.data();
+                if d.is_sensor || d.shape.is_empty() {
+                    continue;
+                }
+                let area = proxy_bounds(&body, d, slop);
+                moving.visit(
+                    self.layers.awake.committed(),
+                    area,
+                    d.filter,
+                    mode,
+                    false,
+                    |j, _| {
+                        let other = self.s.by_index(j);
+                        let Ok(target) = self.s.slot(other.owner) else {
+                            return;
+                        };
+                        if sh.owner == other.owner || target.body_type() != BodyType::Kinematic {
+                            return;
+                        }
+                        if let Shape3d::Box(cube) = other.data().shape.baked() {
+                            let wall = self.s.sim(target);
+                            let (p, q) = wall.target.unwrap_or_else(|| {
+                                wall.integrated_pose(scratch.states[target.local_index as usize])
+                            });
+                            let t = other.data().local_transform;
+                            let center = q.inv_rotate(body.position.sub_to_f32(p)) - t.p;
+                            let local = Transform3 {
+                                p: t.q.inv_rotate(
+                                    center
+                                        + q.inv_rotate(body.rotation.rotate(d.local_transform.p)),
+                                ),
+                                q: (q * t.q).conjugate() * (body.rotation * d.local_transform.q),
+                            };
+                            let h = cube.half_extents + Vec3::splat(slop);
+                            if !d.shape.compute_aabb(local).intersects(Aabb3::new(-h, h)) {
+                                return;
+                            }
+                        }
+                        let (a, b) = if sh.id < other.id {
+                            (sh, other)
+                        } else {
+                            (other, sh)
+                        };
+                        if !self.s.ignored.contains(a.owner, b.owner)
+                            && self
+                                .broad
+                                .suppressed
+                                .binary_search(&sorted(a.owner, b.owner))
+                                .is_err()
+                            && filter.should_collide(
+                                a.id,
+                                a.owner,
+                                a.data().user_data,
+                                b.id,
+                                b.owner,
+                                b.data().user_data,
+                            )
+                        {
+                            pairs.push((a.id, b.id));
+                        }
+                    },
+                );
+            }
         }
         pairs.sort_unstable();
         pairs.dedup();
+        Ok(())
+    }
+
+    fn gather_carried_dynamics(&mut self, filter: &dyn PureParallelContactFilter) -> Res {
+        let mode = self.s.config.simd_mode;
+        let half_spec = self.s.config.speculative_distance * 0.5;
+        let half_spec_sq = half_spec * half_spec;
+        let gather_pad = max_f32(
+            self.s.config.linear_slop,
+            self.s.config.speculative_distance,
+        );
+        let scratch = &mut self.broad.ccd;
+        let moving = &scratch.moving;
+        let pairs = &mut scratch.carried_dyn_pairs;
+        let awake_sims = &self.s.sets.awake_set.sims;
+        let mut added = false;
+        for (i, b) in awake_sims.iter().enumerate() {
+            if !scratch.carried_moved[i] {
+                continue;
+            }
+            let cur_pos = scratch.states[i].delta_pos;
+            if scratch.carried_gathered[i]
+                && (cur_pos - scratch.carried_gather_pos[i]).length_squared() <= half_spec_sq
+            {
+                continue;
+            }
+            let slot = self.s.slot(b.id)?;
+            if slot.body_type() != BodyType::Dynamic || slot.flags() & body_flags::IS_BULLET != 0 {
+                continue;
+            }
+            scratch.carried_gathered[i] = true;
+            scratch.carried_gather_pos[i] = cur_pos;
+            let mut body = *b;
+            (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
+            let mut cursor = b.head;
+            while let Some(id) = cursor {
+                let sh = self.s.shape(id)?;
+                cursor = sh.next;
+                let d = sh.data();
+                if d.is_sensor || d.shape.is_empty() {
+                    continue;
+                }
+                let area = proxy_bounds(&body, d, gather_pad);
+                moving.visit(
+                    self.layers.awake.committed(),
+                    area,
+                    d.filter,
+                    mode,
+                    true,
+                    |j, _| {
+                        let other = self.s.by_index(j);
+                        let Ok(target) = self.s.slot(other.owner) else {
+                            return;
+                        };
+                        if sh.owner == other.owner
+                            || target.body_type() != BodyType::Dynamic
+                            || target.flags() & body_flags::IS_BULLET != 0
+                        {
+                            return;
+                        }
+                        let (a, b) = if sh.id < other.id {
+                            (sh, other)
+                        } else {
+                            (other, sh)
+                        };
+                        if !self.s.ignored.contains(a.owner, b.owner)
+                            && self
+                                .broad
+                                .suppressed
+                                .binary_search(&sorted(a.owner, b.owner))
+                                .is_err()
+                            && filter.should_collide(
+                                a.id,
+                                a.owner,
+                                a.data().user_data,
+                                b.id,
+                                b.owner,
+                                b.data().user_data,
+                            )
+                        {
+                            pairs.push((a.id, b.id));
+                            added = true;
+                        }
+                    },
+                );
+            }
+        }
+        if added {
+            pairs.sort_unstable();
+            pairs.dedup();
+        }
         Ok(())
     }
 

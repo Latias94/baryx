@@ -242,28 +242,62 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             let (origin, ta) = sweep_frame(b, da);
             let thresh = sweep_threshold(&da.shape, self.s.config);
             let arm = b.rotation.rotate(da.local_transform.p - b.center);
-            let end = [
-                push.map_or((d, v.delta_rot), |h| h.motion),
-                (d, push.map_or(v.delta_rot, |h| h.motion.1)),
-            ];
-            let swept = swept_shape(
-                &da.shape,
-                ta,
-                arm,
-                if push.is_some() {
-                    &end
-                } else if path.is_empty() {
-                    &end[1..]
-                } else {
-                    path
-                },
-            );
+            let cached = if push.is_none()
+                && slot.set_index == SET_AWAKE
+                && self
+                    .s
+                    .sets
+                    .awake_set
+                    .states
+                    .get(slot.local_index as usize)
+                    .is_some_and(|st| st.delta_pos == v.delta_pos && st.delta_rot == v.delta_rot)
+            {
+                let idx = self
+                    .moving
+                    .by_shape
+                    .get(id.index as usize)
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                (idx < self.moving.local_bounds.len() && self.moving.targets[idx].0 == id.index)
+                    .then(|| {
+                        (
+                            SweptShape {
+                                bounds: self.moving.local_bounds[idx],
+                                travel: self.moving.targets[idx].1,
+                            },
+                            self.moving.leaves[idx].bounds,
+                        )
+                    })
+            } else {
+                None
+            };
+            let (swept, area) = if let Some(pair) = cached {
+                pair
+            } else {
+                let end = [
+                    push.map_or((d, v.delta_rot), |h| h.motion),
+                    (d, push.map_or(v.delta_rot, |h| h.motion.1)),
+                ];
+                let swept = swept_shape(
+                    &da.shape,
+                    ta,
+                    arm,
+                    if push.is_some() {
+                        &end
+                    } else if path.is_empty() {
+                        &end[1..]
+                    } else {
+                        path
+                    },
+                );
+                let area = Aabb3::from_f64_offset(swept.bounds, origin);
+                (swept, area)
+            };
             let sweep_static =
                 bullet || d.length_squared() >= thresh * thresh || swept.travel >= thresh;
             if !sweep_static && self.moving.moving_kinematic_bounds.is_none() {
                 continue;
             }
-            let area = Aabb3::from_f64_offset(swept.bounds, origin);
             let mode = self.s.config.simd_mode;
             let mut test = |i, travel: Option<f32>| {
                 let sh = self.s.by_index(i);
@@ -302,20 +336,30 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 }
                 let frame = LocalFrameCollider3d::new(self.s.sim(s), dc, origin);
                 let tb = frame.pose;
-                if let Some(travel) = travel {
-                    // A diagonal wall has a wide world AABB. Reject shapes
-                    // outside its start frame even after expanding by its travel.
-                    if let Shape3d::Box(cube) = dc.shape.baked() {
-                        let delta = swept.bounds.center() - tb.p;
-                        let e = (swept.bounds.max - swept.bounds.min).length() * 0.5;
-                        let pad =
-                            e + travel + 8. * f32::EPSILON * (delta.abs().dot(Vec3::splat(1.)) + e);
-                        let p = tb.q.inv_rotate(delta).abs();
-                        let limit = cube.half_extents + Vec3::splat(pad);
-                        if p.x > limit.x || p.y > limit.y || p.z > limit.z {
-                            return;
-                        }
-                    }
+                let target_path = if s.set_index == SET_AWAKE {
+                    self.solver.path(s.local_index as usize)
+                } else {
+                    &[]
+                };
+                let target_arm = self
+                    .s
+                    .sim(s)
+                    .rotation
+                    .rotate(dc.local_transform.p - self.s.sim(s).center);
+                if let Some(travel) = travel
+                    && let Shape3d::Box(cube) = dc.shape.baked()
+                    && box_wall_disjoint(
+                        *cube,
+                        tb,
+                        swept.bounds,
+                        travel,
+                        target.delta_pos,
+                        target.delta_rot,
+                        target_arm,
+                        target_path.is_empty() && stopped.is_none(),
+                    )
+                {
+                    return;
                 }
                 let (a, c) = if a.id < sh.id { (a, sh) } else { (sh, a) };
                 if !self.filter.should_collide(
@@ -350,16 +394,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 if target.flags != 0 {
                     return;
                 }
-                let target_path = if s.set_index == SET_AWAKE {
-                    self.solver.path(s.local_index as usize)
-                } else {
-                    &[]
-                };
-                let target_arm = self
-                    .s
-                    .sim(s)
-                    .rotation
-                    .rotate(dc.local_transform.p - self.s.sim(s).center);
                 let budget =
                     penetration_budget(&da.shape, frame.shape(dc), self.s.config.linear_slop);
                 // Merge both substep grids without folding full-turn rotations.

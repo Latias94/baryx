@@ -581,6 +581,7 @@ impl<P: WorldPos3> World3dCore<P> {
             &self.s,
             &self.solver,
             (!self.dirty && !ordered).then(|| self.layers.awake.committed()),
+            scheduler,
         )?;
         let len = self.s.sets.awake_set.sims.len();
         self.broad.ccd.states.resize(len, BodyState3d::default());
@@ -1148,6 +1149,9 @@ pub(super) fn sample_path(
     rot: Quat,
 ) -> (Vec3, Quat) {
     if path.is_empty() {
+        if t == 1. {
+            return (d, rot);
+        }
         return (
             d * t,
             rotate_by(Quat::IDENTITY, turn(Quat::IDENTITY, rot), t),

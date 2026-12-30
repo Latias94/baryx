@@ -437,9 +437,56 @@ pub fn visit_pivot_hits_3d(
             }
             return;
         }
-        let bounds = b.compute_aabb(Transform3::default());
-        motion.target_radius =
-            bounds.min.abs().max(bounds.max.abs()).length() + target_arm.length();
+        if b.is_concave() {
+            let bounds = b.compute_aabb(Transform3::default());
+            motion.target_radius =
+                bounds.min.abs().max(bounds.max.abs()).length() + target_arm.length();
+        } else {
+            // Exact maximum perpendicular lever radius around `target_angular`
+            // (eliminates triangle-inequality inflation on offset rotating walls).
+            let u = target_angular.normalize_or_zero();
+            let perp_sq = |c: Vec3| (c - u * c.dot(u)).length_squared();
+            let r_sq = match b {
+                Shape3d::Box(cube) => {
+                    let h = cube.half_extents;
+                    let ax = tb.q.rotate(Vec3::X) * h.x;
+                    let ay = tb.q.rotate(Vec3::Y) * h.y;
+                    let az = tb.q.rotate(Vec3::Z) * h.z;
+                    let mut best = 0.0f32;
+                    for sx in [-1.0, 1.0] {
+                        for sy in [-1.0, 1.0] {
+                            for sz in [-1.0, 1.0] {
+                                best = baryx_foundation::math::max_f32(
+                                    best,
+                                    perp_sq(target_arm + ax * sx + ay * sy + az * sz),
+                                );
+                            }
+                        }
+                    }
+                    best
+                }
+                _ => {
+                    let bounds = b.compute_aabb(Transform3 {
+                        p: target_arm,
+                        q: tb.q,
+                    });
+                    let mut best = 0.0f32;
+                    for x in [bounds.min.x, bounds.max.x] {
+                        for y in [bounds.min.y, bounds.max.y] {
+                            for z in [bounds.min.z, bounds.max.z] {
+                                best = baryx_foundation::math::max_f32(
+                                    best,
+                                    perp_sq(Vec3::new(x, y, z)),
+                                );
+                            }
+                        }
+                    }
+                    best
+                }
+            };
+            let r = baryx_foundation::math::sqrt_f32(r_sq);
+            motion.target_radius = r + 8.0 * f32::EPSILON * (r + 1.0);
+        }
         if !(target_angular.length() * motion.target_radius).is_finite() {
             return;
         }
@@ -535,4 +582,192 @@ pub(crate) fn cast_index(
         },
     );
     best
+}
+
+// Intersect the time slabs of all 13 Minkowski face normals. The padded
+// interval is only for rejection near a grazing tie, never for an early TOI.
+pub(super) fn linear_box_triangle_time(
+    start_q: Quat,
+    d: Vec3,
+    end: f32,
+    eps: f32,
+    half: Vec3,
+    tri: [DVec3; 3],
+) -> Option<f64> {
+    use crate::precision::{rotate, wide};
+    use baryx_foundation::math::{max_f64, min_f64};
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|v| rotate(start_q, wide(v)));
+    let edges = [tri[1] - tri[0], tri[2] - tri[1], tri[0] - tri[2]];
+    let end = f64::from(end);
+    let (mut enter, mut exit) = (0., end);
+    let (mut padded_enter, mut padded_exit) = (0., end);
+    let velocity = wide(d);
+    let mut clip = |n: DVec3| {
+        let [x, y, z] = tri.map(|v| v.dot(n));
+        let r = axes[0].dot(n).abs() * f64::from(half.x)
+            + axes[1].dot(n).abs() * f64::from(half.y)
+            + axes[2].dot(n).abs() * f64::from(half.z);
+        let lo = min_f64(x, min_f64(y, z)) - r;
+        let hi = max_f64(x, max_f64(y, z)) + r;
+        let speed = velocity.dot(n);
+        let pad = f64::from(eps) * (n.x.abs() + n.y.abs() + n.z.abs());
+        if speed == 0. {
+            return lo <= pad && hi >= -pad;
+        }
+        let (a, b) = if speed > 0. { (lo, hi) } else { (-hi, -lo) };
+        let s = speed.abs();
+        enter = max_f64(enter, a / s);
+        exit = min_f64(exit, b / s);
+        padded_enter = max_f64(padded_enter, (a - pad) / s);
+        padded_exit = min_f64(padded_exit, (b + pad) / s);
+        padded_enter <= padded_exit
+    };
+    if !clip(edges[0].cross(edges[1])) {
+        return None;
+    }
+    for axis in axes {
+        if !clip(axis) {
+            return None;
+        }
+    }
+    for edge in edges {
+        for axis in axes {
+            if !clip(axis.cross(edge)) {
+                return None;
+            }
+        }
+    }
+    Some(if enter <= exit {
+        enter
+    } else {
+        min_f64(enter, padded_exit)
+    })
+}
+
+// Analytic linear sphere-vs-triangle TOI in double precision: plane slab
+// early-out, face-plane intersection, then exact edge/vertex quadratics.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn linear_sphere_triangle_time(
+    start_q: Quat,
+    d: Vec3,
+    end: f32,
+    extra: f32,
+    eps: f32,
+    target_q: Quat,
+    sphere: crate::Sphere3d,
+    tri_world: [DVec3; 3],
+    normal: Vec3,
+    back_face_mode: BackFaceMode,
+) -> Option<f64> {
+    use crate::precision::{rotate, wide};
+    use baryx_foundation::math::{max_f64, min_f64};
+    let c0 = rotate(start_q, wide(sphere.center));
+    let tri = tri_world.map(|v| v - c0);
+    let r = f64::from(sphere.radius) + f64::from(extra);
+    let vel = wide(d);
+    let end = f64::from(end);
+    let e0 = tri[1] - tri[0];
+    let e1 = tri[2] - tri[0];
+    let n_raw = e0.cross(e1);
+    let n_len = crate::precision::sqrt(n_raw.length_squared());
+    if !n_len.is_finite() || n_len == 0.0 {
+        return None;
+    }
+    let mut n = n_raw * (1.0 / n_len);
+    let fn_w = rotate(target_q, wide(normal));
+    if n.dot(fn_w) < 0.0 {
+        n = -n;
+    }
+    let dist0 = -tri[0].dot(n);
+    let vn = vel.dot(n);
+    let pad = f64::from(4. * eps);
+    let slab = r + pad;
+    if back_face_mode == BackFaceMode::IgnoreBackFaces && max_f64(dist0, dist0 + vn * end) <= -slab
+    {
+        return None;
+    }
+    let t_enter = if vn == 0.0 {
+        if dist0.abs() > slab {
+            return None;
+        }
+        0.0
+    } else {
+        let a = (-slab - dist0) / vn;
+        let b = (slab - dist0) / vn;
+        let lo = max_f64(0.0, min_f64(a, b));
+        let hi = min_f64(end, max_f64(a, b));
+        if lo > hi {
+            return None;
+        }
+        lo
+    };
+    let r2 = r * r;
+    let tol_r2 = (r + 1.0e-12 * (1.0 + r)) * (r + 1.0e-12 * (1.0 + r));
+    if t_enter == 0.0 {
+        let (q, _) =
+            crate::precision::closest_point_on_triangle_f64(DVec3::ZERO, tri[0], tri[1], tri[2]);
+        if q.length_squared() <= tol_r2 {
+            return Some(0.0);
+        }
+    }
+    if vn != 0.0 && dist0.abs() > r {
+        let target_d = if dist0 > 0.0 { r } else { -r };
+        let t_face = (target_d - dist0) / vn;
+        if t_face >= 0.0 && t_face <= end {
+            let p_face = vel * t_face - n * target_d;
+            let tri_n = e0.cross(e1);
+            let inside = (tri[1] - tri[0]).cross(p_face - tri[0]).dot(tri_n) >= 0.0
+                && (tri[2] - tri[1]).cross(p_face - tri[1]).dot(tri_n) >= 0.0
+                && (tri[0] - tri[2]).cross(p_face - tri[2]).dot(tri_n) >= 0.0;
+            if inside {
+                return Some(max_f64(0.0, t_face.next_down()));
+            }
+        }
+    }
+    let v2 = vel.length_squared();
+    if v2 == 0.0 {
+        return None;
+    }
+    let mut best = f64::INFINITY;
+    for &vk in &tri {
+        let b = -vel.dot(vk);
+        let c = vk.length_squared() - r2;
+        let disc = b * b - v2 * c;
+        if disc >= -1.0e-12 * v2 * (1.0 + r2) {
+            let t = (-b - crate::precision::sqrt(max_f64(0.0, disc))) / v2;
+            if t >= 0.0 && t <= end && t < best {
+                best = t;
+            }
+        }
+    }
+    let edges = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
+    for (u, w) in edges {
+        let e = w - u;
+        let e2 = e.length_squared();
+        if e2 == 0.0 {
+            continue;
+        }
+        let inv_e2 = 1.0 / e2;
+        let v_dot_e = vel.dot(e);
+        let u_dot_e = (-u).dot(e);
+        let vp = vel - e * (v_dot_e * inv_e2);
+        let up = -u - e * (u_dot_e * inv_e2);
+        let a = vp.length_squared();
+        if a <= 1.0e-24 * v2 {
+            continue;
+        }
+        let b = up.dot(vp);
+        let c = up.length_squared() - r2;
+        let disc = b * b - a * c;
+        if disc >= -1.0e-12 * a * (1.0 + r2) {
+            let t = (-b - crate::precision::sqrt(max_f64(0.0, disc))) / a;
+            if t >= 0.0 && t <= end && t < best {
+                let s = (u_dot_e + v_dot_e * t) * inv_e2;
+                if (0.0..=1.0).contains(&s) {
+                    best = t;
+                }
+            }
+        }
+    }
+    (best <= end).then(|| max_f64(0.0, best.next_down()))
 }

@@ -58,6 +58,69 @@ pub(super) fn min_component(v: Vec3) -> f32 {
     min_f32(v.x, min_f32(v.y, v.z))
 }
 
+// A diagonal wall has a wide world AABB. For a smooth single constant-twist
+// arc (< pi/2), enclose swept_bounds in the wall's start & end local frames
+// plus exact local chord sagitta; otherwise fall back to start-frame travel pad.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn box_wall_disjoint(
+    cube: Box3d,
+    tb: Transform3,
+    swept_bounds: Aabb3,
+    travel: f32,
+    target_pos: Vec3,
+    target_rot: Quat,
+    target_arm: Vec3,
+    single_arc: bool,
+) -> bool {
+    let c = swept_bounds.center();
+    let he = (swept_bounds.max - swept_bounds.min) * 0.5;
+    let target_spin = turn(Quat::IDENTITY, target_rot);
+    let dtheta = target_spin.length();
+    if single_arc && dtheta < ::core::f32::consts::FRAC_PI_2 {
+        let tb_end_p = tb.p + target_pos + (target_rot.rotate(target_arm) - target_arm);
+        let tb_end_q = target_rot * tb.q;
+        let local_box = |p: Vec3, q: Quat| {
+            let iq = q.conjugate();
+            let lc = iq.rotate(c - p);
+            let m = Mat3::from_quat(iq);
+            let ext = m.x_axis.abs() * he.x + m.y_axis.abs() * he.y + m.z_axis.abs() * he.z;
+            (lc - ext, lc + ext)
+        };
+        let (lo0, hi0) = local_box(tb.p, tb.q);
+        let (lo1, hi1) = local_box(tb_end_p, tb_end_q);
+        let sag = if dtheta > 0. {
+            let axis = target_spin * (1. / dtheta);
+            let rel0 = c - (tb.p - target_arm);
+            let perp0 = (rel0 - axis * rel0.dot(axis)).length();
+            let dv_perp = (target_pos - axis * target_pos.dot(axis)).length();
+            let r_perp = perp0 + dv_perp + he.length();
+            0.125 * dtheta * dtheta * r_perp + 0.25 * dtheta * target_pos.length()
+        } else {
+            0.
+        };
+        let scale = lo0
+            .abs()
+            .max(hi0.abs())
+            .max(lo1.abs())
+            .max(hi1.abs())
+            .dot(Vec3::splat(1.))
+            + target_pos.length()
+            + 1.;
+        let pad = Vec3::splat(sag + 16. * f32::EPSILON * scale);
+        let lo = lo0.min(lo1) - pad;
+        let hi = hi0.max(hi1) + pad;
+        let h = cube.half_extents;
+        lo.x > h.x || hi.x < -h.x || lo.y > h.y || hi.y < -h.y || lo.z > h.z || hi.z < -h.z
+    } else {
+        let delta = c - tb.p;
+        let e = he.length();
+        let pad = e + travel + 8. * f32::EPSILON * (delta.abs().dot(Vec3::splat(1.)) + e);
+        let p = tb.q.inv_rotate(delta).abs();
+        let limit = cube.half_extents + Vec3::splat(pad);
+        p.x > limit.x || p.y > limit.y || p.z > limit.z
+    }
+}
+
 pub(in crate::world) fn sweep_threshold(shape: &Shape3d, c: SolverConfig) -> f32 {
     min_f32(
         width(shape) * 0.25,
@@ -339,6 +402,14 @@ pub(super) fn smooth_support_within_budget(
     if (start.q.dot(start.q) - 1.).abs() > 4. * f32::EPSILON {
         return false;
     }
+    // When strictly penetrating at t = 0 (guaranteed InitialOverlap in the
+    // non-bullet static sweep), allow the same quarter-width overlap_budget
+    // that search.rs applies instead of re-casting smooth landing compression.
+    let allow = if prev < -pad {
+        max_f32(budget, 0.5 * min_component(half))
+    } else {
+        budget
+    };
     let mut last = Quat::IDENTITY;
     for &(p, q) in path {
         let angle = turn(last, q).length();
@@ -349,8 +420,8 @@ pub(super) fn smooth_support_within_budget(
             angle * angle * radius * 0.125 + pad + 64. * f32::EPSILON * (1. + radius + p.length());
         if !(angle < 0.25
             && (q.dot(q) - 1.).abs() <= 4. * f32::EPSILON
-            && prev > error - budget
-            && next > error - budget)
+            && prev > error - allow
+            && next > error - allow)
         {
             return false;
         }
