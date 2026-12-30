@@ -41,7 +41,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 h.previous = h.current;
             }
         }
-        if self.config.enable_sleeping {
+        // A wake after the input scan may have introduced a sleep-enabled body.
+        self.islands.ownership_changed |= self.sleeping_bvh_dirty || self.pending_contact_wake;
+        let check_sleep = self.config.enable_sleeping
+            && (self.islands.sleep_candidates || self.islands.ownership_changed);
+        if check_sleep {
             self.classify_sleep();
         }
         // Write movement output beside the dense rows. Only exceptional
@@ -85,6 +89,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
                 let encoded = self.solver_scratch.body_to_encoded[idx];
                 if !is_dynamic_state(encoded) {
+                    movement.body_id = BodyId::from_raw(0, 0);
                     continue;
                 }
                 let mut st = self.solver_scratch.awake_states[decode_state_index(encoded)];
@@ -107,6 +112,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     b.awake = false;
                     b.quarantined = true;
                     b.reset_sleep();
+                    movement.body_id = BodyId::from_raw(0, 0);
                     failed.store(true, Ordering::Relaxed);
                     continue;
                 }
@@ -117,7 +123,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 b.torque = 0.0;
 
                 // CCD can wake a body after the discrete islands were built.
-                let allow_sleep = self.config.enable_sleeping
+                let allow_sleep = check_sleep
                     && self.dense[idx] != u32::MAX
                     && self
                         .body_slots
@@ -156,6 +162,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         teleported: b.teleported,
                         woke_up: b.woke_up,
                     };
+                } else {
+                    movement.body_id = BodyId::from_raw(0, 0);
                 }
                 if let Some(dst) = update {
                     *dst = contacts::classify_motion(b, &self.shapes, &self.shape_proxies);
@@ -476,7 +484,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.moved_bodies.sort_unstable_by_key(|m| m.body_id.raw());
         }
         self.publish_quarantined();
-        if self.sleeping_bvh_dirty || self.sleeping_bvh.committed().leaf_count() != 0 {
+        self.islands.ownership_changed |= self.sleeping_bvh_dirty;
+        if self.islands.ownership_changed {
             self.park_contacts();
         }
         Ok(())
@@ -497,7 +506,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn emit_step_events(&mut self) {
         // The scratch table holds the previous sorted frame after the narrowphase swap.
         // Walk both tables once, after promotion and quarantine are final.
-        let mut previous = self.next_contacts.iter().peekable();
+        // CCD only adds keys. Once every previous key survived the narrowphase,
+        // only output quarantine can still withdraw a support in this stage.
+        let previous = if self.islands.all_matched && self.events.quarantined.is_empty() {
+            &[][..]
+        } else {
+            &self.next_contacts[..]
+        };
+        let mut previous = previous.iter().peekable();
         for c in &self.contacts {
             while let Some(dropped) = previous.next_if(|old| old.key < c.key) {
                 if dropped.touching {
@@ -690,4 +706,34 @@ fn emit_transition(events: &mut StepEvents, c: &ContactRecord2d, entered: bool) 
             },
         });
     }
+}
+
+#[test]
+fn reused_motion_output_drops_kinematic_holes_and_skips_sleep_classification() {
+    let mut w = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            enable_sleeping: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut desc = BodyDesc2d::dynamic_at(Vec2::ZERO);
+    desc.enable_sleep = false;
+    let a = w.create_body(desc).unwrap();
+    let b = w.create_body(desc).unwrap();
+    let dt = 1. / 60.;
+    w.step(dt).unwrap();
+    assert_eq!(w.moved_bodies().len(), 2);
+    w.destroy_body(b).unwrap();
+    w.create_body(BodyDesc2d::kinematic_at(Vec2::Y)).unwrap();
+    w.step(dt).unwrap();
+    w.sleep_flags.clear();
+    w.step(dt).unwrap();
+    assert!(w.sleep_flags.is_empty());
+    assert_eq!(w.moved_bodies().len(), 1);
+    assert_eq!(w.moved_bodies()[0].body_id, a);
+    w.set_body_can_sleep(a, true).unwrap();
+    w.step(dt).unwrap();
+    assert!(!w.sleep_flags.is_empty());
 }

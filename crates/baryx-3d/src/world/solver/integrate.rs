@@ -99,7 +99,7 @@ impl Budget {
         }
     }
     #[inline]
-    fn bounded_linear(&self, velocity: Vec3) -> Vec3 {
+    pub(super) fn bounded_linear(&self, velocity: Vec3) -> Vec3 {
         let cap = if self.motion.linear != f32::MAX {
             self.motion.linear
         } else if self.bullet {

@@ -143,12 +143,12 @@ pub(super) fn prepare_impact_wave(
             }
         }
     };
-    for batch in &scratch.batches {
-        let p = &batch.points[0];
+    for (batch, impact) in scratch.batches.iter().zip(&scratch.impacts) {
+        let p = &impact.points[0];
         for i in 0..batch.lane_count as usize {
             arm(
-                batch.contact_indices[i],
-                batch.restitution[i],
+                scratch.cold[batch.index].indices[i],
+                impact.restitution[i],
                 p.rel_vel[i],
                 p.compression[i],
             );
@@ -182,11 +182,11 @@ pub(super) fn prepare_impact_wave(
     }
     let replay =
         |index| pair(index).is_some_and(|ids| ids.iter().all(|&i| roots.get(i) == Some(&true)));
-    for batch in &mut scratch.batches {
+    for (batch, impact) in scratch.batches.iter().zip(&mut scratch.impacts) {
         for i in 0..batch.lane_count as usize {
             let pt = &batch.points[0];
-            batch.replay[i] = if replay(batch.contact_indices[i])
-                && (pt.compression[i] > 0. || pt.separation[i] <= CONTACT_EPS)
+            impact.replay[i] = if replay(scratch.cold[batch.index].indices[i])
+                && (impact.points[0].compression[i] > 0. || pt.separation[i] <= CONTACT_EPS)
             {
                 1.
             } else {
@@ -198,7 +198,8 @@ pub(super) fn prepare_impact_wave(
 }
 
 pub(super) struct Restitution2dKernel<'a> {
-    pub(super) slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
+    pub(super) slice: DisjointColorSlice<'a, BodyState2d, ImpactBatch, WIDE>,
+    pub(super) batches: &'a [SimdContactBatch2d],
     pub(super) pass: RestitutionPass,
 }
 
@@ -211,8 +212,9 @@ impl SimdDispatch for Restitution2dKernel<'_> {
 
         self.slice.for_each_batch(
             #[inline(always)]
-            |batch, sa, sb| {
-                let mut single = batch.restitution;
+            |impact, sa, sb| {
+                let batch = &self.batches[impact.index];
+                let mut single = impact.restitution;
                 for (i, e) in single
                     .iter_mut()
                     .enumerate()
@@ -221,7 +223,7 @@ impl SimdDispatch for Restitution2dKernel<'_> {
                     if self.pass.propagate
                         || *e <= 0.
                         || batch.inv_det[i] == 0.
-                        || !batch.points.iter().all(|p| {
+                        || !impact.points.iter().all(|p| {
                             p.rel_vel[i] < -self.pass.threshold && p.total_normal_impulse[i] > 0.
                         })
                     {
@@ -248,12 +250,12 @@ impl SimdDispatch for Restitution2dKernel<'_> {
                     };
                     let [x, y] = block.bounce(
                         vn,
-                        batch.points.each_ref().map(|p| p.rel_vel[i]),
-                        batch.points.each_ref().map(|p| p.total_normal_impulse[i]),
+                        impact.points.each_ref().map(|p| p.rel_vel[i]),
+                        impact.points.each_ref().map(|p| p.total_normal_impulse[i]),
                         *e,
                     );
-                    batch.points[0].total_normal_impulse[i] += x;
-                    batch.points[1].total_normal_impulse[i] += y;
+                    impact.points[0].total_normal_impulse[i] += x;
+                    impact.points[1].total_normal_impulse[i] += y;
                     let p = n * (x + y);
                     a.lin_vel -= Vec2::new(p.x * batch.inv_mass_ax[i], p.y * batch.inv_mass_ay[i]);
                     b.lin_vel += Vec2::new(p.x * batch.inv_mass_bx[i], p.y * batch.inv_mass_by[i]);
@@ -295,9 +297,9 @@ impl SimdDispatch for Restitution2dKernel<'_> {
                         let m_by = s.load_f32s(&batch.inv_mass_by[off..]);
                         let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
-                        for pt in &mut batch.points {
-                            let rel_v = s.load_f32s(&pt.rel_vel[off..]);
-                            let tot_n = s.load_f32s(&pt.total_normal_impulse[off..]);
+                        for (pt, hit) in batch.points.iter().zip(&mut impact.points) {
+                            let rel_v = s.load_f32s(&hit.rel_vel[off..]);
+                            let tot_n = s.load_f32s(&hit.total_normal_impulse[off..]);
                             let rax = s.load_f32s(&pt.r_ax[off..]);
                             let ray = s.load_f32s(&pt.r_ay[off..]);
                             let rbx = s.load_f32s(&pt.r_bx[off..]);
@@ -311,10 +313,10 @@ impl SimdDispatch for Restitution2dKernel<'_> {
                             let vn = s.sub(s.add(vnc, s.mul(w_b, rn_b)), s.mul(w_a, rn_a));
 
                             let n_mass = s.load_f32s(&pt.normal_mass[off..]);
-                            let spent = s.load_f32s(&pt.restitution_impulse[off..]);
+                            let spent = s.load_f32s(&hit.restitution_impulse[off..]);
                             let sep = s.load_f32s(&pt.separation[off..]);
-                            let compression = s.load_f32s(&pt.compression[off..]);
-                            let replay = s.cmp_gt(s.load_f32s(&batch.replay[off..]), zero);
+                            let compression = s.load_f32s(&hit.compression[off..]);
+                            let replay = s.cmp_gt(s.load_f32s(&impact.replay[off..]), zero);
                             let (imp, next, compressed) = self.pass.impulse(
                                 s,
                                 vn,
@@ -331,9 +333,9 @@ impl SimdDispatch for Restitution2dKernel<'_> {
                             if !s.any_true(active) {
                                 continue;
                             }
-                            s.store_f32s(compressed, &mut pt.compression[off..]);
-                            s.store_f32s(next, &mut pt.restitution_impulse[off..]);
-                            s.store_f32s(s.add(tot_n, imp), &mut pt.total_normal_impulse[off..]);
+                            s.store_f32s(compressed, &mut hit.compression[off..]);
+                            s.store_f32s(next, &mut hit.restitution_impulse[off..]);
+                            s.store_f32s(s.add(tot_n, imp), &mut hit.total_normal_impulse[off..]);
 
                             let px = s.mul(imp, nx);
                             let py = s.mul(imp, ny);

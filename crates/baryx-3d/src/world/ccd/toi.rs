@@ -247,6 +247,17 @@ pub(super) fn fraction_plus_slop(
             continue;
         }
         let linear = normal.dot(ep - p - (etp - tp));
+        // No rotation on either side means zero curvature, constant levers
+        // and an affine change in depth, including across a target stop.
+        if q == Quat::IDENTITY && eq == q && tq == Quat::IDENTITY && etq == tq {
+            let last = depth - linear;
+            if last > budget && last > depth {
+                return t + (next - t) * ((budget - depth) / (last - depth));
+            }
+            depth = last;
+            start = end;
+            continue;
+        }
         let a = turn(q, eq);
         let b = turn(tq, etq);
         // Against an infinite HalfSpace every corner sees the plane, so track

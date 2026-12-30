@@ -16,79 +16,110 @@ struct ContactStages<'a> {
     pairs: &'a ColorPairs,
 }
 impl ContactStages<'_> {
-    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         gang: &mut SolverGang<'_>,
         prep: &PreparedStep2d,
         scratch: &mut ScratchSolver2d,
-        index: usize,
-        stage: ColorStage,
-        count: usize,
+        stage: ActiveStage,
         pass: ContactPass,
     ) -> Result<(), PhysicsError> {
-        if count == 0 {
+        let ActiveStage {
+            start,
+            end,
+            static_a,
+            static_b,
+            contacts,
+            ..
+        } = stage;
+        if contacts == 0 {
             return Ok(());
         }
-        let batches = &mut scratch.batches[scratch.plan.spans[index].clone()];
-        let static_a = scratch.plan.static_a[index];
-        let static_b = scratch.plan.static_b[index];
         let serial = matches!(
-            stage,
+            stage.color,
             ColorStage::DynamicOverflow | ColorStage::StaticOverflow
         );
-        if batches.is_empty() {
+        if end <= start {
             return Err(PhysicsError::InvalidHandle);
         }
-        let chunk = if serial { 1 } else { batches.len() };
-        let total = if serial { 1 } else { count };
-        for (offset, rows) in batches.chunks_mut(chunk).enumerate() {
+        let chunk = if serial { 1 } else { end - start };
+        let total = if serial { 1 } else { contacts };
+        let cutoff = self.config.min_parallel_color_constraints.max(COLOR_INLINE);
+        // The block solves carry more arithmetic than a warm start. Express
+        // both grains in logical rows, independent of pool width and ISA.
+        let grain = match pass {
+            ContactPass::Solve(Pass::Warm) => CONTACT_GRAIN,
+            _ => 24,
+        };
+        for (offset, first) in (start..end).step_by(chunk).enumerate() {
+            let span = first..first + chunk;
             let proof = self
                 .pairs
                 .contacts
-                .stage_proof(scratch.plan.proof_start[index] + offset)
+                .stage_proof(stage.proof_start + offset)
                 .ok_or(PhysicsError::InvalidHandle)?;
-            gang.for_each_color(
-                &mut scratch.awake_states,
-                &scratch.readonly_states,
-                &proof,
-                rows,
-                total,
-                self.config.min_parallel_color_constraints.max(COLOR_INLINE),
-                CONTACT_GRAIN,
-                |slice| match pass {
-                    ContactPass::Solve(Pass::Warm) => dispatch_simd(
-                        prep.simd_level,
-                        WarmStart2dKernel {
-                            slice,
-                            static_a,
-                            static_b,
+            match pass {
+                ContactPass::Restitution(pass) => {
+                    gang.for_each_color(
+                        &mut scratch.awake_states,
+                        &scratch.readonly_states,
+                        &proof,
+                        &mut scratch.impacts[span],
+                        total,
+                        cutoff,
+                        grain,
+                        |slice| {
+                            dispatch_simd(
+                                prep.simd_level,
+                                Restitution2dKernel {
+                                    slice,
+                                    pass,
+                                    batches: &scratch.batches,
+                                },
+                            )
                         },
-                    ),
-                    ContactPass::Solve(Pass::Push) => dispatch_simd(
-                        prep.simd_level,
-                        PushContacts2dKernel {
-                            slice,
-                            static_a,
-                            static_b,
-                            inv_h: prep.inv_h,
-                            max_push_speed: self.config.max_contact_push_speed,
-                        },
-                    ),
-                    ContactPass::Solve(Pass::Relax) => dispatch_simd(
-                        prep.simd_level,
-                        SolveContacts2dKernel {
-                            slice,
-                            static_a,
-                            static_b,
-                            inv_h: prep.inv_h,
-                        },
-                    ),
-                    ContactPass::Restitution(pass) => {
-                        dispatch_simd(prep.simd_level, Restitution2dKernel { slice, pass })
-                    }
-                },
-            )?;
+                    )?;
+                }
+                ContactPass::Solve(pass) => gang.for_each_color(
+                    &mut scratch.awake_states,
+                    &scratch.readonly_states,
+                    &proof,
+                    &mut scratch.batches[span],
+                    total,
+                    cutoff,
+                    grain,
+                    |slice| match pass {
+                        Pass::Warm => dispatch_simd(
+                            prep.simd_level,
+                            WarmStart2dKernel {
+                                slice,
+                                static_a,
+                                static_b,
+                            },
+                        ),
+                        Pass::Push => dispatch_simd(
+                            prep.simd_level,
+                            PushContacts2dKernel {
+                                slice,
+                                static_a,
+                                static_b,
+                                inv_h: prep.inv_h,
+                                max_push_speed: self.config.max_contact_push_speed,
+                            },
+                        ),
+                        Pass::Relax => dispatch_simd(
+                            prep.simd_level,
+                            SolveContacts2dKernel {
+                                cold: &scratch.cold,
+                                slice,
+                                static_a,
+                                static_b,
+                                inv_h: prep.inv_h,
+                            },
+                        ),
+                    },
+                )?,
+            }
         }
         Ok(())
     }
@@ -101,8 +132,8 @@ pub(crate) fn solve_2d_substep_range(
     prep: &mut PreparedStep2d,
     range: core::ops::Range<u32>,
     config: &SolverConfig,
-    bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
-    graph: &ConstraintGraph,
+    _bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
+    _graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
     pairs_by_color: &ColorPairs,
     custom: &mut crate::world::custom::Custom2d,
@@ -112,8 +143,6 @@ pub(crate) fn solve_2d_substep_range(
         prep,
         range,
         config,
-        bodies,
-        graph,
         scratch,
         pairs_by_color,
         custom,
@@ -126,8 +155,6 @@ pub(crate) fn solve_2d_substep_range_in(
     prep: &mut PreparedStep2d,
     range: core::ops::Range<u32>,
     config: &SolverConfig,
-    bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
-    graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
     pairs_by_color: &ColorPairs,
     custom: &mut crate::world::custom::Custom2d,
@@ -149,7 +176,7 @@ pub(crate) fn solve_2d_substep_range_in(
         pairs: pairs_by_color,
     };
     let h = prep.h;
-    let gravity = prep.gravity;
+    let contacts_only = !scratch.plan.has_joints && custom.is_empty();
     let step_index = prep.step_index;
     let substeps = prep.substeps;
 
@@ -175,12 +202,14 @@ pub(crate) fn solve_2d_substep_range_in(
                         pt.tangent_impulse = [0.0; WIDE];
                     }
                 }
-                scratch.pins.clear_impulses();
-                for color in &mut scratch.joint_colors {
-                    color.clear_impulses();
-                }
-                for pj in &mut scratch.overflow_joints {
-                    pj.clear_substep_impulses();
+                if scratch.plan.has_joints {
+                    scratch.pins.clear_impulses();
+                    for color in &mut scratch.joint_colors {
+                        color.clear_impulses();
+                    }
+                    for pj in &mut scratch.overflow_joints {
+                        pj.clear_substep_impulses();
+                    }
                 }
             }
 
@@ -193,9 +222,11 @@ pub(crate) fn solve_2d_substep_range_in(
             } else {
                 64
             };
-            gang.for_each_dense(&mut scratch.awake_states, grain, |base, states| {
-                for (st, &id) in states.iter_mut().zip(&scratch.dynamic_awake_bodies[base..]) {
-                    integrate_velocity_2d(st, &bodies[id as usize], gravity, h);
+            // Velocity updates are cheaper than normalization and angular travel.
+            let velocity_grain = if count < 768 { count.max(1) } else { grain };
+            gang.for_each_dense(&mut scratch.awake_states, velocity_grain, |base, states| {
+                for (st, step) in states.iter_mut().zip(&scratch.velocity[base..]) {
+                    step.apply(st);
                 }
             })?;
 
@@ -205,27 +236,36 @@ pub(crate) fn solve_2d_substep_range_in(
                                 prep: &PreparedStep2d,
                                 pass: Pass|
              -> Result<(), PhysicsError> {
-                for (i, (color, bucket)) in graph.ordered_color_stages().enumerate() {
+                let solve = config.enable_warm_starting || !matches!(pass, Pass::Warm);
+                if contacts_only {
+                    if solve {
+                        for index in 0..scratch.plan.stages.len() {
+                            contacts.run(
+                                gang,
+                                prep,
+                                scratch,
+                                scratch.plan.stages[index],
+                                ContactPass::Solve(pass),
+                            )?;
+                        }
+                    }
+                    return Ok(());
+                }
+                for index in 0..scratch.plan.stages.len() {
+                    let bucket = scratch.plan.stages[index];
+                    let color = bucket.color;
                     let ground = color == ColorStage::StaticOverflow;
                     let spill = ground || color == ColorStage::DynamicOverflow;
-                    if config.enable_warm_starting || !matches!(pass, Pass::Warm) {
-                        if !bucket.joints.is_empty() {
+                    if solve {
+                        if bucket.joints != 0 {
                             match color {
                                 ColorStage::Dynamic(c) | ColorStage::Static(c) => {
                                     stage.run(gang, scratch, c, &pairs_by_color.joints, pass)?
                                 }
-                                _ => stage.overflow(scratch, pass, ground, bucket.joints.len()),
+                                _ => stage.overflow(scratch, pass, ground, bucket.joints),
                             }
                         }
-                        contacts.run(
-                            gang,
-                            prep,
-                            scratch,
-                            i,
-                            color,
-                            bucket.contacts.len(),
-                            ContactPass::Solve(pass),
-                        )?;
+                        contacts.run(gang, prep, scratch, bucket, ContactPass::Solve(pass))?;
                     }
                     if spill && !custom.is_empty() {
                         let phase = match pass {
@@ -271,16 +311,8 @@ pub(crate) fn solve_2d_substep_range_in(
                 &mut scratch.awake_allow_fast_rot,
                 grain,
                 |base, states, travel, fast_rot| {
-                    if scratch.invariants.is_empty() {
-                        for (st, &id) in
-                            states.iter_mut().zip(&scratch.dynamic_awake_bodies[base..])
-                        {
-                            apply_limits(st, &bodies[id as usize]);
-                        }
-                    } else {
-                        for (st, info) in states.iter_mut().zip(&scratch.invariants[base..]) {
-                            integrate::limit_velocity(st, info.limits);
-                        }
+                    for (st, step) in states.iter_mut().zip(&scratch.velocity[base..]) {
+                        integrate::limit_velocity(st, step.limits);
                     }
                     dispatch_simd(
                         prep.simd_level,
@@ -322,14 +354,14 @@ pub(crate) fn solve_2d_substep_range_in(
             for _ in 0..=config.extra_solver_iterations {
                 run_pass(gang, scratch, prep, Pass::Relax)?;
             }
-            if config.enable_restitution_propagation {
+            if prep.bounce && config.enable_restitution_propagation {
                 // Sample the converged impulse once per substep. Warm starts and
                 // intermediate iterations must not count as separate compressions.
-                for batch in &mut scratch.batches {
-                    for p in &mut batch.points {
+                for (batch, impact) in scratch.batches.iter().zip(&mut scratch.impacts) {
+                    for (p, hit) in batch.points.iter().zip(&mut impact.points) {
                         for i in 0..batch.lane_count as usize {
                             if p.separation[i] <= CONTACT_EPS {
-                                p.compression[i] += p.normal_impulse[i];
+                                hit.compression[i] += p.normal_impulse[i];
                             }
                         }
                     }
@@ -353,7 +385,7 @@ pub(crate) fn finish_2d_step(
     bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
     contacts: &mut [ContactRecord2d],
     joints: &mut [JointRecord2d],
-    graph: &ConstraintGraph,
+    _graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
     pairs_by_color: &ColorPairs,
     custom: &mut crate::world::custom::Custom2d,
@@ -365,7 +397,6 @@ pub(crate) fn finish_2d_step(
         bodies,
         contacts,
         joints,
-        graph,
         scratch,
         pairs_by_color,
         custom,
@@ -380,7 +411,6 @@ pub(crate) fn finish_2d_step_in(
     bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
     contacts: &mut [ContactRecord2d],
     joints: &mut [JointRecord2d],
-    graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
     pairs_by_color: &ColorPairs,
     custom: &mut crate::world::custom::Custom2d,
@@ -413,6 +443,11 @@ pub(crate) fn finish_2d_step_in(
     // 2f. Revisit inelastic neighbors as well as the original impacts.
     let propagate = config.enable_restitution_propagation;
     if prep.bounce {
+        for (impact, batch) in scratch.impacts.iter_mut().zip(&scratch.batches) {
+            for (hit, point) in impact.points.iter_mut().zip(&batch.points) {
+                hit.total_normal_impulse = point.total_normal_impulse;
+            }
+        }
         let wave = propagate
             && prepare_impact_wave(
                 scratch,
@@ -444,14 +479,12 @@ pub(crate) fn finish_2d_step_in(
                     unwind: wave && pass == 0,
                     inv_h: prep.inv_h,
                 };
-                for (i, (color, bucket)) in graph.ordered_color_stages().enumerate() {
+                for index in 0..scratch.plan.stages.len() {
                     stages.run(
                         gang,
                         prep,
                         scratch,
-                        i,
-                        color,
-                        bucket.contacts.len(),
+                        scratch.plan.stages[index],
                         ContactPass::Restitution(pass),
                     )?;
                 }
@@ -476,6 +509,7 @@ pub(crate) fn finish_2d_step_in(
                 continue;
             }
             let batch = &scratch.batches[address / WIDE];
+            let impact = &scratch.impacts[address / WIDE];
             let lane = address % WIDE;
             contact.last_h = prep.h;
             contact.manifold.rolling_impulse = flush_subnormal_f32(batch.rolling_impulse[lane]);
@@ -486,8 +520,13 @@ pub(crate) fn finish_2d_step_in(
                 let mp = &mut contact.manifold.points[p_idx];
                 mp.normal_impulse = flush_subnormal_f32(pt.normal_impulse[lane]);
                 mp.tangent_impulse = flush_subnormal_f32(pt.tangent_impulse[lane]);
-                total_n += pt.total_normal_impulse[lane];
-                max_app = max_f32(max_app, -pt.rel_vel[lane]);
+                let hit = &impact.points[p_idx];
+                total_n += if prep.bounce {
+                    hit.total_normal_impulse[lane]
+                } else {
+                    pt.total_normal_impulse[lane]
+                };
+                max_app = max_f32(max_app, -hit.rel_vel[lane]);
             }
             contact.total_normal_impulse = flush_subnormal_f32(total_n);
             contact.max_approach_speed = flush_subnormal_f32(max_app);
@@ -504,18 +543,20 @@ pub(crate) fn finish_2d_step_in(
             store,
         )?;
     }
-    scratch.pins.store(
-        joints,
-        scheduler,
-        config.min_parallel_color_constraints,
-        prep.h,
-    )?;
-    for color in &scratch.joint_colors {
-        color.store(joints, prep.h);
-    }
-    for pj in &scratch.overflow_joints {
-        joints[pj.joint_index as usize].last_h = prep.h;
-        pj.store_into(&mut joints[pj.joint_index as usize]);
+    if scratch.plan.has_joints {
+        scratch.pins.store(
+            joints,
+            scheduler,
+            config.min_parallel_color_constraints,
+            prep.h,
+        )?;
+        for color in &scratch.joint_colors {
+            color.store(joints, prep.h);
+        }
+        for pj in &scratch.overflow_joints {
+            joints[pj.joint_index as usize].last_h = prep.h;
+            pj.store_into(&mut joints[pj.joint_index as usize]);
+        }
     }
     Ok(prep.post_warm_digest)
 }

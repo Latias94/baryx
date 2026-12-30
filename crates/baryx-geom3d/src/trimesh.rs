@@ -1033,6 +1033,7 @@ impl SurfaceTriangle {
         let slop = f64::from(crate::MIN_SHAPE_THICKNESS_3D) * 0.02;
         min_f64(slop * slop, 1e-4 * shortest_sq)
     }
+    #[cfg(test)]
     pub(crate) fn vertex_corner(&self, p: Vec3) -> Option<usize> {
         self.corner_within(p, self.feature_band_sq())
     }
@@ -1046,15 +1047,29 @@ impl SurfaceTriangle {
     }
     /// Classifies an outward contact normal (triangle-to-body, in triangle local space) against
     /// this triangle's baked edge dihedrals and vertex Voronoi cones.
+    #[cfg(test)]
     pub(crate) fn classify_contact_normal(
         &self,
         p: Vec3,
         outward_normal: Vec3,
         backside: bool,
     ) -> EdgeFilterResult {
+        self.classify_contact_normal_with_corner(p, outward_normal, backside)
+            .0
+    }
+    /// Classifies an outward contact normal (triangle-to-body, in triangle local space) against
+    /// this triangle's baked edge dihedrals and vertex Voronoi cones, also returning the matched
+    /// corner index when `p` lies within the vertex feature band.
+    pub(crate) fn classify_contact_normal_with_corner(
+        &self,
+        p: Vec3,
+        outward_normal: Vec3,
+        backside: bool,
+    ) -> (EdgeFilterResult, Option<usize>) {
         const NEIGHBOR_TOL: f32 = 0.0175;
         let band_sq = self.feature_band_sq();
-        let (edges, edge_count) = if let Some(i) = self.corner_within(p, band_sq) {
+        let corner = self.corner_within(p, band_sq);
+        let (edges, edge_count) = if let Some(i) = corner {
             ([i, (i + 2) % 3], 2)
         } else {
             let Some(i) = (0..3).find(|&i| {
@@ -1065,7 +1080,7 @@ impl SurfaceTriangle {
                 (0. ..=edge.length_squared()).contains(&along)
                     && side * side <= band_sq * edge.length_squared()
             }) else {
-                return EdgeFilterResult::Keep;
+                return (EdgeFilterResult::Keep, None);
             };
             ([i, 0], 1)
         };
@@ -1110,13 +1125,14 @@ impl SurfaceTriangle {
             }
         }
 
-        if !any_active || violated_inactive {
+        let res = if !any_active || violated_inactive {
             EdgeFilterResult::SnapToFace
         } else if violated_convex {
             EdgeFilterResult::Skip
         } else {
             EdgeFilterResult::Keep
-        }
+        };
+        (res, corner)
     }
 }
 #[cfg(test)]

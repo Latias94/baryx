@@ -540,28 +540,10 @@ impl<P: WorldPos3> Context<'_, P> {
                 }
                 if has_tracks {
                     gang.serial(|| {
-                        for (i, &offset) in tracks.offsets.iter().enumerate() {
-                            if budgets[i].sample && step < budgets[i].steps && !local(i) {
+                        for (i, budget) in budgets.iter().enumerate() {
+                            if budget.sample && step < budget.steps && !local(i) {
                                 let v = states[i];
-                                let parts = tracks.parts[i];
-                                let end = offset + (step as usize + 1) * parts;
-                                if parts > 1 {
-                                    let (p, q) = if step == 0 {
-                                        (Vec3::ZERO, Quat::IDENTITY)
-                                    } else {
-                                        tracks.samples[end - parts - 1]
-                                    };
-                                    let angle = v.ang_vel.length() * budgets[i].h;
-                                    let axis = v.ang_vel.normalize_or_zero();
-                                    for j in 1..parts {
-                                        let u = j as f32 / parts as f32;
-                                        let rot = (Quat::from_axis_angle(axis, angle * u) * q)
-                                            .normalize();
-                                        tracks.samples[end - parts + j - 1] =
-                                            (p + (v.delta_pos - p) * u, rot);
-                                    }
-                                }
-                                tracks.samples[end - 1] = (v.delta_pos, v.delta_rot);
+                                tracks.record(i, step, &v, budget.h);
                             }
                         }
                         Ok(())

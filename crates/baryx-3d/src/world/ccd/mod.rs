@@ -75,6 +75,7 @@ struct PreparedBody {
 
 #[derive(Default)]
 struct MovingShapes {
+    bullet_filter: CollisionFilter,
     moving_kinematic_bounds: Option<Aabb3>,
     moving_kinematic_bodies: Vec<(Aabb3, CollisionFilter, usize)>,
     kinematic_leaves: Vec<Bvh4Leaf3d>,
@@ -287,6 +288,8 @@ impl CcdScratch {
 }
 impl MovingShapes {
     fn clear(&mut self) {
+        self.bullet_filter = CollisionFilter::NONE;
+        self.by_shape.clear();
         self.leaves.clear();
         self.local_bounds.clear();
         self.moving_kinematic_bodies.clear();
@@ -295,6 +298,47 @@ impl MovingShapes {
         self.moving_kinematic_bounds = None;
         self.reuse = None;
         self.tree_ready = false;
+    }
+
+    // Every matching fixture pair also matches the OR of the two sets.
+    // Keep the complete index for prescribed motion (including a stationary
+    // support that may initiate a carry), wakes and mutable tree targets.
+    fn needs_index<P: WorldPos3>(&mut self, s: &State<P>, sleeping: &Bvh4Tree3d) -> Res<bool> {
+        let mut dynamics = CollisionFilter::NONE;
+        let mut prescribed = CollisionFilter::NONE;
+        for b in &s.sets.awake_set.sims {
+            let slot = s.slot(b.id)?;
+            let kinematic = slot.body_type() == BodyType::Kinematic;
+            let bullet = slot.flags() & body_flags::IS_BULLET != 0;
+            let mut next = b.head;
+            while let Some(id) = next {
+                let shape = s.shape(id)?;
+                next = shape.next;
+                let d = shape.data();
+                if d.is_sensor || d.shape.is_empty() {
+                    continue;
+                }
+                let aggregate = if kinematic {
+                    &mut prescribed
+                } else {
+                    &mut dynamics
+                };
+                aggregate.memberships |= d.filter.memberships;
+                aggregate.filters |= d.filter.filters;
+                if bullet && !kinematic {
+                    self.bullet_filter.memberships |= d.filter.memberships;
+                    self.bullet_filter.filters |= d.filter.filters;
+                }
+            }
+        }
+        #[cfg(feature = "articulation")]
+        if !s.trees.is_empty() {
+            return Ok(true);
+        }
+        Ok(prescribed.matches(dynamics)
+            || (s.config.enable_dynamic_ccd
+                && (self.bullet_filter.matches(dynamics)
+                    || self.bullet_filter.matches(sleeping.root_filter()))))
     }
 
     fn prepare<P: WorldPos3>(
@@ -307,7 +351,6 @@ impl MovingShapes {
         let awake = &s.sets.awake_set;
         let committed = committed.filter(|tree| tree.leaf_count() > LINEAR_TARGETS);
         let mut inflation = SweepInflation::default();
-        self.by_shape.clear();
         self.by_shape.resize(s.shapes.len(), usize::MAX);
 
         let mut push_shape = |p: PreparedShape,

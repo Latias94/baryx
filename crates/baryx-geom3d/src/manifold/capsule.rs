@@ -19,8 +19,8 @@ pub(super) fn closest_segments(a: [Vec3; 2], b: [Vec3; 2]) -> (Vec3, Vec3) {
 }
 #[derive(Clone, Copy)]
 pub(super) struct Sweep {
-    line: [Vec3; 2],
-    r: f32,
+    pub(super) line: [Vec3; 2],
+    pub(super) r: f32,
     tf: Transform3,
 }
 impl Sweep {
@@ -191,23 +191,47 @@ fn box_sphere(a: Poly<'_>, h: Vec3, b: Sweep, limit: f32) -> Manifold3d {
     );
     m
 }
+#[derive(Clone, Copy)]
+pub(super) struct LocalSweep {
+    pub(super) sweep: Sweep,
+    pub(super) line: [Vec3; 2],
+    axis: Vec3,
+    pub(super) rot_err: f32,
+}
+impl Sweep {
+    pub(super) fn in_frame(self, tf: Transform3, margin: f32) -> LocalSweep {
+        let [pw, qw] = self.line;
+        let p = local(tf, pw);
+        let q = if pw == qw { p } else { local(tf, qw) };
+        let rel_scale = (pw - tf.p).abs().max((qw - tf.p).abs()).length();
+        let rot_err = 32.0 * f32::EPSILON * (1.0 + rel_scale + max_f32(margin, self.r));
+        LocalSweep {
+            sweep: self,
+            line: [p, q],
+            axis: q - p,
+            rot_err,
+        }
+    }
+}
 pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
-    let [pw, qw] = b.line;
-    let is_sphere = pw == qw;
     if let Core::Box(bx) = a.core
-        && is_sphere
+        && b.line[0] == b.line[1]
     {
         return box_sphere(a, bx.half_extents, b, limit);
     }
-    // Transform the sphere center (1 vec) or capsule endpoints (2 vecs) into A's
-    // local frame once so face, edge, and clipping loops perform zero rotations.
-    // Re-evaluate in f64 if a face gap lands inside the f32 inverse-rotation error band
-    // (e.g. grazing capsules near long rotated boxes).
-    let mut p = local(a.tf, pw);
-    let mut q = if is_sphere { p } else { local(a.tf, qw) };
+    local_poly_sweep(a, b.in_frame(a.tf, a.margin()), limit)
+}
+pub(super) fn local_poly_sweep(a: Poly<'_>, prepared: LocalSweep, limit: f32) -> Manifold3d {
+    let LocalSweep {
+        sweep: b,
+        line: [mut p, mut q],
+        axis,
+        rot_err,
+    } = prepared;
+    let [pw, qw] = b.line;
+    let is_sphere = pw == qw;
     let max_gap = limit + a.margin() + b.r;
-    let rel_scale = (pw - a.tf.p).abs().max((qw - a.tf.p).abs()).length();
-    let rot_err = 32.0 * f32::EPSILON * (1.0 + rel_scale + max_f32(a.margin(), b.r));
+    // Retry in f64 only inside the inverse-rotation error band.
     let mut refined_f64 = false;
     let mut face = FaceAxis {
         gap: f32::NEG_INFINITY,
@@ -251,7 +275,7 @@ pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
         i += 1;
     }
     let local_line = [p, q];
-    let u = q - p;
+    let u = if refined_f64 { q - p } else { axis };
     let mut best_gap = face.gap;
     let mut edge_axis = None;
     if !is_sphere {

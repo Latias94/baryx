@@ -391,8 +391,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 for (block_idx, block) in b.blocks[..old_blocks].iter_mut().enumerate() {
                     let base = block_idx * BLOCK;
                     for (slot, entry) in block.triangle_cache.iter_mut().enumerate() {
+                        let i = base + slot;
+                        // A changed suffix need not move unchanged mesh pairs.
+                        if b.mesh_cache_keys.get(i) == b.candidates.get(i) {
+                            continue;
+                        }
                         if let Some((ids, cache)) = entry.take()
-                            && let Some(&key) = b.mesh_cache_keys.get(base + slot)
+                            && let Some(&key) = b.mesh_cache_keys.get(i)
                         {
                             b.mesh_cache_scratch.push((key, ids, cache));
                         }

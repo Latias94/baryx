@@ -86,27 +86,54 @@ fn clamp_angular_speed_2d(w: f32, max_ang_speed: f32) -> f32 {
 
 #[inline(always)]
 pub(crate) fn integrate_velocity_2d(st: &mut BodyState2d, b: &BodyData2d, gravity: Vec2, h: f32) {
-    let lin_damp = if b.linear_damping > 0.0 {
-        1.0 / (1.0 + (h * b.linear_damping))
-    } else {
-        1.0
-    };
-    let ang_damp = if b.angular_damping > 0.0 {
-        1.0 / (1.0 + (h * b.angular_damping))
-    } else {
-        1.0
-    };
-    let dv = if b.inv_mass > 0.0 {
-        (b.force * (h * b.inv_mass)) + (gravity * (h * b.gravity_scale))
-    } else {
-        Vec2::ZERO
-    };
-    let dw = (h * b.inv_inertia) * b.torque;
-    st.lin_vel = b
-        .linear_locks
-        .mask(((st.lin_vel * lin_damp) + dv).flush_subnormal());
-    st.ang_vel = flush_subnormal_f32((st.ang_vel * ang_damp) + dw);
-    apply_limits(st, b);
+    VelocityStep::new(b, gravity, h).apply(st);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct VelocityStep {
+    lin_damp: f32,
+    ang_damp: f32,
+    dv: Vec2,
+    dw: f32,
+    locks: crate::body::LockedAxes2d,
+    pub limits: (f32, f32),
+}
+impl VelocityStep {
+    #[inline]
+    pub(super) fn new(b: &BodyData2d, gravity: Vec2, h: f32) -> Self {
+        let lin_damp = if b.linear_damping > 0.0 {
+            1.0 / (1.0 + (h * b.linear_damping))
+        } else {
+            1.0
+        };
+        let ang_damp = if b.angular_damping > 0.0 {
+            1.0 / (1.0 + (h * b.angular_damping))
+        } else {
+            1.0
+        };
+        let dv = if b.inv_mass > 0.0 {
+            (b.force * (h * b.inv_mass)) + (gravity * (h * b.gravity_scale))
+        } else {
+            Vec2::ZERO
+        };
+        let dw = (h * b.inv_inertia) * b.torque;
+        Self {
+            lin_damp,
+            ang_damp,
+            dv,
+            dw,
+            locks: b.linear_locks,
+            limits: b.velocity_limits,
+        }
+    }
+    #[inline(always)]
+    pub(super) fn apply(self, st: &mut BodyState2d) {
+        st.lin_vel = self
+            .locks
+            .mask(((st.lin_vel * self.lin_damp) + self.dv).flush_subnormal());
+        st.ang_vel = flush_subnormal_f32((st.ang_vel * self.ang_damp) + self.dw);
+        limit_velocity(st, self.limits);
+    }
 }
 
 #[inline]
@@ -193,6 +220,7 @@ impl SimdDispatch for PositionKernel<'_> {
                     s.load_f32s(&a)
                 }} }
                 let dw = s.mul(h, gather!(ang_vel));
+                let idle = s.cmp_eq(dw, s.splat_f32(0.));
                 let c = gather!(delta_rot.cos);
                 let sn = gather!(delta_rot.sin);
                 let x = s.sub(c, s.mul(dw, sn));
@@ -204,16 +232,17 @@ impl SimdDispatch for PositionKernel<'_> {
                 );
                 if !s.any_true(s.mask_not(regular)) {
                     let inv = s.div(one, len);
-                    let arc = baryx_foundation::math::atan2_simd(s, dw, one);
-                    let idle = s.cmp_eq(dw, s.splat_f32(0.));
-                    let angle = gather!(signed_angle);
-                    let path = s.load_f32s(travel);
-                    s.store_f32s(s.select(idle, path, s.add(path, s.abs(arc))), travel);
                     macro_rules! scatter { ($v:expr,$($field:ident).+) => {{
                         let mut a = [0.; WIDE]; s.store_f32s($v,&mut a);
                         for i in 0..S::LANES { states[i].$($field).+ = a[i]; }
                     }} }
-                    scatter!(s.select(idle, angle, s.add(angle, arc)), signed_angle);
+                    if s.any_true(s.mask_not(idle)) {
+                        let arc = baryx_foundation::math::atan2_simd(s, dw, one);
+                        let angle = gather!(signed_angle);
+                        let path = s.load_f32s(travel);
+                        s.store_f32s(s.select(idle, path, s.add(path, s.abs(arc))), travel);
+                        scatter!(s.select(idle, angle, s.add(angle, arc)), signed_angle);
+                    }
                     scatter!(s.mul(x, inv), delta_rot.cos);
                     scatter!(s.mul(y, inv), delta_rot.sin);
                     scatter!(

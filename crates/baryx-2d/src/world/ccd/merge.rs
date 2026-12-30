@@ -106,33 +106,30 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     .binary_search_by_key(&key, |c| c.key)
                     .ok()
                     .is_some_and(|prev| self.next_contacts[prev].touching);
-                self.ccd_contacts.push((
-                    self.ccd_contacts.len(),
-                    ContactRecord2d {
-                        last_h: 0.0,
-                        retired: false,
-                        key,
-                        shape_a: impact.a,
-                        shape_b: impact.b,
-                        body_a: sa.body_id,
-                        body_b: sb.body_id,
-                        manifold: impact.manifold(),
-                        #[cfg(feature = "f64-world")]
-                        point_error: Default::default(),
-                        friction: impact.material.friction,
-                        restitution: impact.material.restitution,
-                        rolling_resistance: max_f32(sa.rolling_resistance, sb.rolling_resistance),
-                        tangent_speed: impact.material.tangent_velocity,
-                        has_manifold: true,
-                        touching: true,
-                        was_touching,
-                        is_sensor: false,
-                        sensor_is_b: false,
-                        enable_hit_events: sa.enable_hit_events || sb.enable_hit_events,
-                        max_approach_speed: approach,
-                        total_normal_impulse: impulse,
-                    },
-                ));
+                self.ccd_contacts.push(ContactRecord2d {
+                    last_h: 0.0,
+                    retired: false,
+                    key,
+                    shape_a: impact.a,
+                    shape_b: impact.b,
+                    body_a: sa.body_id,
+                    body_b: sb.body_id,
+                    manifold: impact.manifold(),
+                    #[cfg(feature = "f64-world")]
+                    point_error: Default::default(),
+                    friction: impact.material.friction,
+                    restitution: impact.material.restitution,
+                    rolling_resistance: max_f32(sa.rolling_resistance, sb.rolling_resistance),
+                    tangent_speed: impact.material.tangent_velocity,
+                    has_manifold: true,
+                    touching: true,
+                    was_touching,
+                    is_sensor: false,
+                    sensor_is_b: false,
+                    enable_hit_events: sa.enable_hit_events || sb.enable_hit_events,
+                    max_approach_speed: approach,
+                    total_normal_impulse: impulse,
+                });
             }
         }
     }
@@ -143,26 +140,33 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return;
         }
         // Keep the earliest manifold and sum impulses in TOI order, even for repeat hits.
-        pending.sort_unstable_by_key(|(order, c)| (c.key, *order));
-        pending.dedup_by(|(_, next), (_, first)| {
-            if first.key != next.key {
+        let order = &mut self.recasts.extra.contact_order;
+        order.clear();
+        order.extend(pending.iter().enumerate().map(|(i, c)| (c.key, i)));
+        order.sort_unstable();
+        order.dedup_by(|next, first| {
+            if first.0 != next.0 {
                 return false;
             }
-            first.total_normal_impulse += next.total_normal_impulse;
-            first.max_approach_speed = max_f32(first.max_approach_speed, next.max_approach_speed);
+            let impulse = pending[next.1].total_normal_impulse;
+            let speed = pending[next.1].max_approach_speed;
+            let first = &mut pending[first.1];
+            first.total_normal_impulse += impulse;
+            first.max_approach_speed = max_f32(first.max_approach_speed, speed);
             true
         });
         // New keys are absent from the original sorted stream. Merge from the back.
         let mut old = self.contacts.len();
         self.contacts
-            .resize(old + pending.len(), ContactRecord2d::default());
-        while let Some((_, next)) = pending.pop() {
-            while old > 0 && self.contacts[old - 1].key > next.key {
-                self.contacts[old + pending.len()] = self.contacts[old - 1];
+            .resize(old + order.len(), ContactRecord2d::default());
+        while let Some((key, index)) = order.pop() {
+            while old > 0 && self.contacts[old - 1].key > key {
+                self.contacts[old + order.len()] = self.contacts[old - 1];
                 old -= 1;
             }
-            self.contacts[old + pending.len()] = next;
+            self.contacts[old + order.len()] = pending[index];
         }
+        pending.clear();
     }
 }
 
@@ -261,9 +265,7 @@ fn staged_impacts_preserve_first_manifold_and_accumulation_order() {
     };
     world.contacts.extend([contact(2, 3.), contact(4, 1.)]);
     for (i, impulse) in [(5, 2.), (3, 1.), (1, 7.), (3, 4.), (3, 2.)] {
-        world
-            .ccd_contacts
-            .push((world.ccd_contacts.len(), contact(i, impulse)));
+        world.ccd_contacts.push(contact(i, impulse));
     }
     world.merge_ccd_contacts();
     assert!(world.ccd_contacts.is_empty());

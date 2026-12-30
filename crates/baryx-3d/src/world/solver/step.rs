@@ -129,6 +129,11 @@ impl<P: WorldPos3> World3dCore<P> {
         let relinked = self.refresh_islands()?;
         let s = &mut self.s;
         let cfg = s.config;
+        let free = s.contacts.pairs.is_empty() && s.links.is_empty() && s.custom.is_empty();
+        #[cfg(feature = "articulation")]
+        let free = free && s.trees.is_empty();
+        // Logging observes the intermediate warm state and canonical colors.
+        let direct = free && !cfg.enable_determinism_log;
         let g = &mut self.islands;
         let graph = &mut self.solver.graph;
         let topology = &mut self.solver.prepared.topology;
@@ -140,9 +145,11 @@ impl<P: WorldPos3> World3dCore<P> {
         let cacheable = cacheable && !s.trees.any_awake();
         let reuse = topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !relinked;
         if !reuse {
-            topology
-                .components
-                .build(s, &topology.contacts, &topology.joints)?;
+            if !direct {
+                topology
+                    .components
+                    .build(s, &topology.contacts, &topology.joints)?;
+            }
             self.solver.w4.islands.built = false;
             self.solver.w8.islands.built = false;
             self.solver.w4.planned = false;
@@ -150,18 +157,23 @@ impl<P: WorldPos3> World3dCore<P> {
             self.solver.w4.verified.invalidate();
             self.solver.w8.verified.invalidate();
         }
-        self.profile.reused_color_rows = if reuse {
+        self.profile.reused_color_rows = if direct {
+            self.solver.colors.invalidate();
+            0
+        } else if reuse {
             self.solver.colors.len()
         } else {
             self.solver.colors.update(graph, topology, cacheable)?
         };
-        topology.components.reset_requests(cfg);
+        if !direct {
+            topology.components.reset_requests(cfg);
+        }
         let budgets = &mut topology.components.budgets;
         for (i, b) in s.sets.awake_set.sims.iter().enumerate() {
             if let Some(root) = g.island_of(b.id.index) {
                 g.set_state(root, true, f32::MAX, 0, 0);
             }
-            if b.steps != 0 || b.iters != 0 {
+            if !direct && (b.steps != 0 || b.iters != 0) {
                 budgets.raise(i, b.steps, b.iters);
             }
         }
@@ -205,10 +217,10 @@ impl<P: WorldPos3> World3dCore<P> {
             result?;
         }
 
-        if !reuse {
+        if !reuse && !direct {
             graph.sort_mesh_contacts();
         }
-        topology.valid = cacheable;
+        topology.valid = cacheable && !direct;
         if cfg.enable_determinism_log {
             let mut h = CanonicalHasher::new("colors");
             // Canonicalize allocation-local island IDs by their lowest live body.
@@ -288,7 +300,14 @@ impl<P: WorldPos3> World3dCore<P> {
             let slot = awake_slots[i].1;
             let bits = slot.locked_axes().0;
             let kinematic = slot.body_type() == BodyType::Kinematic;
-            let (x, y) = requests.get(i);
+            let (x, y) = if direct {
+                (
+                    cfg.extra_substeps.max(b.steps),
+                    cfg.extra_solver_iterations.max(b.iters),
+                )
+            } else {
+                requests.get(i)
+            };
             let steps = x + cfg.substeps;
             let encoded = if kinematic {
                 slot.local_index + 1
@@ -478,9 +497,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 tracks.bullets = true;
             }
         }
-        // Bullets need the full awake substep grid. Smooth constant-twist
-        // kinematics (< pi/2 per tick) are already exact with an empty path,
-        // and non-bullet dynamics stay driven by their own arc predicate.
+        // In a free solve no row can change velocity between increments. Only
+        // collapse translation with no acceleration, damping, spin or torque.
+        // Keep all other bullet targets on their original solver grid.
         let need_tracks = tracks.bullets
             || any_kin_sample
             || any_sample.load(::core::sync::atomic::Ordering::Relaxed);
@@ -490,7 +509,14 @@ impl<P: WorldPos3> World3dCore<P> {
             let mut total_samples = 0usize;
             for (i, budget) in self.solver.budget.iter_mut().enumerate() {
                 if tracks.bullets {
-                    budget.sample = true;
+                    let v = &s.sets.awake_set.states[i];
+                    budget.sample = !(free
+                        && !budget.kinematic
+                        && budget.linear == Vec3::ZERO
+                        && budget.linear_damping == 0.
+                        && v.ang_vel == Vec3::ZERO
+                        && budget.torque == Vec3::ZERO
+                        && budget.bounded_linear(v.lin_vel) == v.lin_vel);
                 } else if budget.kinematic {
                     budget.sample = s.sets.awake_set.states[i].ang_vel.length() * dt
                         >= ::core::f32::consts::FRAC_PI_2;
@@ -513,10 +539,59 @@ impl<P: WorldPos3> World3dCore<P> {
                     .checked_add(count)
                     .ok_or(PhysicsError::CapacityExceeded)?;
             }
+            if total_samples == 0 {
+                tracks.parts.clear();
+                tracks.offsets.clear();
+            }
             reserve(&mut tracks.samples, total_samples)?;
             tracks
                 .samples
                 .resize(total_samples, (Vec3::ZERO, Quat::IDENTITY));
+        }
+        if direct {
+            self.profile.overflow = 0;
+            self.profile.island_groups = self
+                .solver
+                .budget
+                .iter()
+                .filter(|b| !b.kinematic)
+                .count()
+                .div_ceil(MAX_ISLAND_GROUP_BODIES);
+            self.profile.mark(3);
+            let awake = &mut s.sets.awake_set;
+            let read = &mut self.solver.read;
+            read.clear();
+            read.resize(awake_len + 1, Default::default());
+            self.profile.mark(4);
+            // Fuse the empty graph's substeps per body. Sampled paths own
+            // variable-length slices, so keep their publication in dense order.
+            if tracks.samples.is_empty() {
+                for_each_dense_indexed(
+                    &mut awake.states,
+                    &mut self.solver.budget,
+                    &mut read[1..],
+                    TaskKind::SolverGang,
+                    scheduler,
+                    |_, states, budgets, mirror| {
+                        for ((v, r), out) in states.iter_mut().zip(budgets).zip(mirror) {
+                            r.integrate_free(v, out, |_, _| {});
+                        }
+                    },
+                )?;
+            } else {
+                for (i, (v, r)) in awake
+                    .states
+                    .iter_mut()
+                    .zip(&mut self.solver.budget)
+                    .enumerate()
+                {
+                    let h = r.h;
+                    r.integrate_free(v, &mut read[i + 1], |step, v| tracks.record(i, step, v, h));
+                }
+            }
+            self.profile.mark(5);
+            self.profile.mark(6);
+            return Ok(());
         }
         let overflow = graph.dynamic_overflow();
         self.profile.overflow = overflow.contacts.len() + overflow.mesh_contacts.len();
@@ -569,5 +644,57 @@ impl<P: WorldPos3> World3dCore<P> {
         #[cfg(feature = "articulation")]
         self.commit_tree_wakes()?;
         Ok(())
+    }
+}
+
+impl Budget {
+    fn integrate_free(
+        &mut self,
+        v: &mut BodyState3d,
+        mirror: &mut BodyState3d,
+        mut record: impl FnMut(u32, &BodyState3d),
+    ) {
+        for step in 0..self.steps {
+            if !self.kinematic {
+                self.integrate_velocity(v);
+                if step + 1 == self.steps {
+                    mirror.lin_vel = v.lin_vel;
+                    mirror.ang_vel = v.ang_vel;
+                }
+            }
+            if step == 0 && invalid_state(v) {
+                quarantine(v);
+            }
+            if self.integrate_position(v) && self.rotating && !self.kinematic {
+                self.refresh_inertia(v, step + 1);
+            }
+            if self.sample {
+                record(step, v);
+            }
+        }
+        self.finish_motion(v);
+    }
+}
+
+impl Tracks {
+    pub(super) fn record(&mut self, i: usize, step: u32, v: &BodyState3d, h: f32) {
+        let offset = self.offsets[i];
+        let parts = self.parts[i];
+        let end = offset + (step as usize + 1) * parts;
+        if parts > 1 {
+            let (p, q) = if step == 0 {
+                (Vec3::ZERO, Quat::IDENTITY)
+            } else {
+                self.samples[end - parts - 1]
+            };
+            let angle = v.ang_vel.length() * h;
+            let axis = v.ang_vel.normalize_or_zero();
+            for j in 1..parts {
+                let u = j as f32 / parts as f32;
+                let rot = (Quat::from_axis_angle(axis, angle * u) * q).normalize();
+                self.samples[end - parts + j - 1] = (p + (v.delta_pos - p) * u, rot);
+            }
+        }
+        self.samples[end - 1] = (v.delta_pos, v.delta_rot);
     }
 }

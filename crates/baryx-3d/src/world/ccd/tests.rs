@@ -851,3 +851,219 @@ fn zero_page_quarantine_failure_preserves_pending_end_for_retry() {
     );
     assert!(w.events().quarantined.iter().any(|q| q.body_id == runaway));
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn filtered_static_impacts_preserve_threshold_and_worker_replay() {
+    use baryx_core::scheduler::ScopedThreadScheduler;
+    let mut expected = None;
+    for workers in 1..=16 {
+        let modes = [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ];
+        let mut world = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                simd_mode: modes[(workers - 1) % modes.len()],
+                restitution_threshold: 120.,
+                enable_dynamic_ccd: true,
+                min_parallel_color_constraints: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wall = world
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        let mut slab = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.01, 160., 1.)).unwrap(),
+        ));
+        slab.restitution = 1.;
+        slab.filter = CollisionFilter::new(1, 2);
+        world.attach_shape(wall, slab).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..256 {
+            let id = world
+                .create_body(BodyDesc3d {
+                    is_bullet: true,
+                    linear_velocity: Vec3::X * if i % 2 == 0 { 120. } else { 240. },
+                    ..BodyDesc3d::dynamic_at(-Vec3::X + Vec3::Y * (i as f32 - 128.))
+                })
+                .unwrap();
+            let mut shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap()));
+            shape.restitution = 1.;
+            shape.filter = CollisionFilter::new(2, 1);
+            world.attach_shape(id, shape).unwrap();
+            ids.push(id);
+        }
+        let mut snapshot = World3dSnapshot::default();
+        world.capture_snapshot(&mut snapshot);
+        for replay in 0..2 {
+            if replay == 1 {
+                world.restore_snapshot(&snapshot).unwrap();
+            }
+            world
+                .step_with_scheduler(1. / 60., &ScopedThreadScheduler::new(workers))
+                .unwrap();
+            assert!(world.broad.ccd.moving.leaves.is_empty());
+            assert!(world.solver.path(0).is_empty());
+            for (i, &id) in ids.iter().enumerate() {
+                let x = world.body_transform(id).unwrap().p.x;
+                assert!((-0.07..-0.05).contains(&x), "{i} {x}");
+                let vx = world.body_velocity(id).unwrap().0.x;
+                let wanted = if i % 2 == 0 { 0. } else { -240. };
+                assert!((vx - wanted).abs() < 0.001, "{i} {vx}");
+            }
+            let digest = world.state_digest(DigestMode::ExactInternal).unwrap();
+            assert_eq!(*expected.get_or_insert(digest), digest);
+        }
+    }
+}
+
+#[test]
+fn compound_filter_keeps_the_only_matching_dynamic_target() {
+    let mut world = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            enable_dynamic_ccd: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap()));
+    shape.filter = CollisionFilter::new(2, 1);
+    let mut first = None;
+    for i in 0..10_000 {
+        let id = world
+            .create_body(BodyDesc3d {
+                is_bullet: true,
+                linear_velocity: Vec3::X * 240.,
+                ..BodyDesc3d::dynamic_at(Vec3::Y * i as f32 - Vec3::X * 2.)
+            })
+            .unwrap();
+        world.attach_shape(id, shape.clone()).unwrap();
+        first.get_or_insert(id);
+    }
+    let target = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+        .unwrap();
+    let mut allowed = shape.clone();
+    allowed.filter = CollisionFilter::new(1, 2);
+    world.attach_shape(target, allowed).unwrap();
+    // A disjoint head fixture cannot hide the allowed sibling.
+    shape.local_transform.p = -Vec3::Y;
+    world.attach_shape(target, shape).unwrap();
+    world.step(1. / 60.).unwrap();
+    assert!(world.body_transform(first.unwrap()).unwrap().p.x < -0.19);
+    assert!(world.body_velocity(target).unwrap().0.x > 0.);
+}
+
+#[test]
+fn cascade_of_parked_bullets_blocks_each_follower() {
+    let mut world = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            enable_dynamic_ccd: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wall = world
+        .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+        .unwrap();
+    world
+        .attach_shape(
+            wall,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.02)).unwrap())),
+        )
+        .unwrap();
+    let mut ids = Vec::new();
+    for offset in [1., 2., 3.] {
+        let id = world
+            .create_body(BodyDesc3d {
+                is_bullet: true,
+                linear_velocity: Vec3::X * 240.,
+                ..BodyDesc3d::dynamic_at(-Vec3::X * offset)
+            })
+            .unwrap();
+        world
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap())),
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    world.step(1. / 60.).unwrap();
+    for (i, id) in ids.into_iter().enumerate() {
+        let x = world.body_transform(id).unwrap().p.x;
+        assert!((x + 0.12 + i as f32 * 0.2).abs() < 0.01, "{i} {x}");
+    }
+}
+
+#[test]
+fn isolated_bullet_does_not_disable_kinematic_containment_projection() {
+    let run = |with_isolated_bullet: bool| {
+        let mut world = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_dynamic_ccd: true,
+                enable_kinematic_containment: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = world
+            .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        let mut floor_shape = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(20.0, 0.5, 20.0)).unwrap(),
+        ));
+        floor_shape.filter = CollisionFilter::new(1, 1);
+        world.attach_shape(floor, floor_shape).unwrap();
+
+        let mut ball_a_desc = BodyDesc3d::dynamic_at(Vec3::new(-1.0, 1.0, 0.0));
+        ball_a_desc.linear_velocity = Vec3::new(60.0, -120.0, 0.0);
+        let ball_a = world.create_body(ball_a_desc).unwrap();
+        let mut sphere_desc = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap()));
+        sphere_desc.filter = CollisionFilter::new(1, 1);
+        world.attach_shape(ball_a, sphere_desc.clone()).unwrap();
+
+        let ball_b = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.15, 0.13, 0.0)))
+            .unwrap();
+        world.attach_shape(ball_b, sphere_desc).unwrap();
+
+        let mut kin_desc = BodyDesc3d::kinematic_at(Vec3::new(10.0, 10.0, 0.0));
+        kin_desc.linear_velocity = Vec3::new(1.0, 0.0, 0.0);
+        let kin = world.create_body(kin_desc).unwrap();
+        let mut kin_shape =
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+        kin_shape.filter = CollisionFilter::new(2, 2);
+        world.attach_shape(kin, kin_shape).unwrap();
+
+        if with_isolated_bullet {
+            let mut b_desc = BodyDesc3d::dynamic_at(Vec3::new(-10.0, 10.0, 0.0));
+            b_desc.is_bullet = true;
+            b_desc.linear_velocity = Vec3::new(0.0, 10.0, 0.0);
+            let bullet = world.create_body(b_desc).unwrap();
+            let mut b_shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap()));
+            b_shape.filter = CollisionFilter::new(4, 8);
+            world.attach_shape(bullet, b_shape).unwrap();
+        }
+        world.step(1.0 / 60.0).unwrap();
+        (
+            world.body_transform(ball_a).unwrap(),
+            world.body_transform(ball_b).unwrap(),
+        )
+    };
+    let without = run(false);
+    let with = run(true);
+    assert_eq!(
+        with, without,
+        "isolated bullet must not alter carried containment projection of unrelated dynamics"
+    );
+}

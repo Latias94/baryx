@@ -386,6 +386,11 @@ impl ScratchSolver2d {
         }
     }
     pub(crate) fn visit_reactions(&self, mut f: impl FnMut(u32, ReactionPeak)) {
+        // Contact-only groups retain the preceding group's joint allocation.
+        // Its reaction peaks belong exclusively to that earlier solve.
+        if !self.plan.has_joints {
+            return;
+        }
         for pin in &self.pins.batches {
             if pin.track {
                 for i in 0..pin.len {

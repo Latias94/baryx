@@ -99,12 +99,17 @@ impl Packet {
         keep
     }
 }
+mod axial;
+
 #[derive(Debug)]
 pub(crate) struct Accel {
     pub nodes: Vec<Node>,
     pub packets: Vec<Packet>,
     base: [f32; 3],
     step: [f64; 3],
+    pub(super) inverse: [f32; 3],
+    axial: Option<axial::Table>,
+    restored_edges: usize,
     pub(crate) bounds: Aabb3,
     pub(crate) fans: VertexFans,
 }
@@ -272,9 +277,11 @@ pub(super) struct Threshold {
     pub(super) first_ge: u16,
 }
 
+// The reciprocal only seeds a guess. Validate it against both decoded
+// neighbors, falling back to exact monotone search even for plateaus.
 impl Threshold {
     #[inline]
-    pub(super) fn new(base: f32, step: f32, x: f32) -> Option<Self> {
+    pub(super) fn new(base: f32, step: f32, inverse: f32, x: f32) -> Option<Self> {
         let decode = |q: u16| base + step * f32::from(q);
         if !(x >= base && x <= decode(u16::MAX)) {
             return None;
@@ -285,7 +292,7 @@ impl Threshold {
                 first_ge: 0,
             });
         }
-        let q = ((x - base) / step) as u16;
+        let q = ((x - base) * inverse) as u16;
         if q < u16::MAX && decode(q) < x && x < decode(q + 1) {
             return Some(Self {
                 last_le: q,
@@ -310,10 +317,10 @@ impl Threshold {
     }
 
     #[inline]
-    pub(super) fn first_ge(base: f32, step: f32, x: f32) -> u16 {
+    pub(super) fn first_ge(base: f32, step: f32, inverse: f32, x: f32) -> u16 {
         debug_assert!(step > 0.0);
         let decode = |q: u16| base + step * f32::from(q);
-        let q = ((x - base) / step) as u16;
+        let q = ((x - base) * inverse) as u16;
         if q < u16::MAX && decode(q) < x && x <= decode(q + 1) {
             return q + 1;
         }
@@ -331,10 +338,10 @@ impl Threshold {
     }
 
     #[inline]
-    pub(super) fn last_le(base: f32, step: f32, x: f32) -> u16 {
+    pub(super) fn last_le(base: f32, step: f32, inverse: f32, x: f32) -> u16 {
         debug_assert!(step > 0.0);
         let decode = |q: u16| base + step * f32::from(q);
-        let q = ((x - base) / step) as u16;
+        let q = ((x - base) * inverse) as u16;
         if q < u16::MAX && decode(q) <= x && x < decode(q + 1) {
             return q;
         }
@@ -356,7 +363,13 @@ impl Threshold {
 /// box `[lo, hi]` overlaps `[x_lo, x_hi]` iff `lo <= max_q && hi >= min_q`.
 /// Returns `None` iff `[x_lo, x_hi]` is empty, non-finite/NaN, or outside `[base, decode(u16::MAX)]`.
 #[inline]
-pub(super) fn quantize_interval(base: f32, step: f32, x_lo: f32, x_hi: f32) -> Option<(u16, u16)> {
+pub(super) fn quantize_interval(
+    base: f32,
+    step: f32,
+    inverse: f32,
+    x_lo: f32,
+    x_hi: f32,
+) -> Option<(u16, u16)> {
     let top = base + step * f32::from(u16::MAX);
     if !(x_lo <= x_hi && x_hi >= base && x_lo <= top) {
         return None;
@@ -365,29 +378,34 @@ pub(super) fn quantize_interval(base: f32, step: f32, x_lo: f32, x_hi: f32) -> O
         return Some((0, u16::MAX));
     }
     if x_lo == x_hi {
-        let t = Threshold::new(base, step, x_lo)?;
+        let t = Threshold::new(base, step, inverse, x_lo)?;
         return Some((t.first_ge, t.last_le));
     }
     let min_q = if x_lo <= base {
         0
     } else {
-        Threshold::first_ge(base, step, x_lo)
+        Threshold::first_ge(base, step, inverse, x_lo)
     };
     let max_q = if x_hi >= top {
         u16::MAX
     } else {
-        Threshold::last_le(base, step, x_hi)
+        Threshold::last_le(base, step, inverse, x_hi)
     };
     Some((min_q, max_q))
 }
 
 #[inline]
-fn quantize_aabb(base: [f32; 3], step: [f32; 3], b: Aabb3) -> Option<([u16; 3], [u16; 3])> {
+fn quantize_aabb(
+    base: [f32; 3],
+    step: [f32; 3],
+    inverse: [f32; 3],
+    b: Aabb3,
+) -> Option<([u16; 3], [u16; 3])> {
     let lo = xyz(b.min);
     let hi = xyz(b.max);
-    let (min0, max0) = quantize_interval(base[0], step[0], lo[0], hi[0])?;
-    let (min1, max1) = quantize_interval(base[1], step[1], lo[1], hi[1])?;
-    let (min2, max2) = quantize_interval(base[2], step[2], lo[2], hi[2])?;
+    let (min0, max0) = quantize_interval(base[0], step[0], inverse[0], lo[0], hi[0])?;
+    let (min1, max1) = quantize_interval(base[1], step[1], inverse[1], lo[1], hi[1])?;
+    let (min2, max2) = quantize_interval(base[2], step[2], inverse[2], lo[2], hi[2])?;
     Some(([min0, min1, min2], [max0, max1, max2]))
 }
 
@@ -412,6 +430,9 @@ impl Accel {
             },
         );
         tree.pack_top_levels();
+        if let Some(root) = tree.nodes.last() {
+            tree.axial = axial::Table::build(&tree, root);
+        }
         tree
     }
     /// Packs the top 5 levels (`0..=4`, up to 341 nodes = ~21.8 KB) contiguously at the tail
@@ -491,6 +512,9 @@ impl Accel {
         });
         Self {
             bounds: root,
+            inverse: step.map(|x| if x == 0. { 0. } else { 1. / x as f32 }),
+            axial: None,
+            restored_edges: 0,
             base,
             step,
             nodes: Vec::new(),
@@ -531,7 +555,7 @@ impl Accel {
             } else {
                 self.build_node(group, depth + 1, g)
             };
-            self.set_lane(&mut node, lane, child, union(group));
+            self.encode_lane(&mut node, lane, child, union(group));
             start = end;
             lane += 1;
         }
@@ -539,7 +563,18 @@ impl Accel {
         self.nodes.push(node);
         id
     }
-    pub(crate) fn set_lane(&self, node: &mut Node, l: usize, id: u32, b: Aabb3) {
+    // Cooked validation reconstructs each lane in postorder, with all packets
+    // already present. Every child is consumed exactly once, so the last
+    // lane of the root consumes the last outstanding subtree. Build from the
+    // reconstructed root before the decoder appends it to the node array.
+    pub(crate) fn set_lane(&mut self, node: &mut Node, l: usize, id: u32, b: Aabb3) {
+        self.encode_lane(node, l, id, b);
+        self.restored_edges += 1;
+        if self.restored_edges == self.packets.len() + self.nodes.len() {
+            self.axial = axial::Table::build(self, node);
+        }
+    }
+    fn encode_lane(&self, node: &mut Node, l: usize, id: u32, b: Aabb3) {
         node.child[l] = id;
         for k in 0..3 {
             node.lo[k][l] = self.encode(k, xyz(b.min)[k], false);
@@ -687,7 +722,7 @@ impl Accel {
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn visit_while<S: Simd4>(&self, s: S, b: Aabb3, visit: impl FnMut(u32) -> bool) -> bool {
         if let Some((base, step)) = self.fast_quant_params() {
-            let Some((min_q, max_q)) = quantize_aabb(base, step, b) else {
+            let Some((min_q, max_q)) = quantize_aabb(base, step, self.inverse, b) else {
                 return true;
             };
             return self.visit_while_u16(s, min_q, max_q, visit);
@@ -788,7 +823,8 @@ impl Accel {
 #[derive(Default)]
 pub struct MeshCandidateCache3d {
     asset: Weak<Accel>,
-    pub(crate) contact: Option<crate::manifold::BoxMeshContact>,
+    pub(crate) patch_slot: Option<u8>,
+    pub(crate) standalone_patch: Option<alloc::boxed::Box<crate::manifold::BoxMeshContact>>,
     pub(crate) plane: crate::manifold::WeldPlane,
     bounds: Aabb3,
     packets: [u32; 16],
@@ -800,8 +836,117 @@ pub struct MeshCandidateCache3d {
     active: u16,
     len: usize,
 }
+impl MeshCandidateCache3d {
+    /// Binds this candidate cache to a caller-managed block slot (`0..32`) so
+    /// migrating pairs across narrowphase blocks never collide in shared scratch.
+    #[doc(hidden)]
+    #[inline]
+    pub fn bind_patch_slot(&mut self, slot: u8) {
+        self.patch_slot = Some(slot);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_bound_to(&self, mesh: &TriMesh3d) -> bool {
+        self.asset.as_ptr() == Arc::as_ptr(&mesh.accel) && self.len > 0
+    }
+}
+// Shape-specific plane tests are applied after replaying cached masks. A
+// matching AABB does not imply matching orientation, radius or sidedness.
+#[derive(Clone, Copy)]
+pub(crate) enum PacketFilter<'a> {
+    Sphere {
+        center: Vec3,
+        radius: f32,
+        limit: f32,
+        one_sided: bool,
+    },
+    Capsule {
+        line: [Vec3; 2],
+        threshold: f32,
+    },
+    Hull {
+        vertices: &'a [Vec3],
+        translation: Vec3,
+        threshold: f32,
+    },
+}
+impl PacketFilter<'_> {
+    #[inline]
+    fn survivors<S: Simd4>(self, s: S, p: &Packet) -> u32 {
+        let n = p.normal.each_ref().map(|v| s.load_f32s(v));
+        let a = p.v[0].each_ref().map(|v| s.load_f32s(v));
+        let dot = |x: [S::F32s; 3], y: [S::F32s; 3]| {
+            s.add(
+                s.add(s.mul(x[0], y[0]), s.mul(x[1], y[1])),
+                s.mul(x[2], y[2]),
+            )
+        };
+        let gap = |v: Vec3| {
+            dot(
+                core::array::from_fn(|k| s.sub(s.splat_f32(xyz(v)[k]), a[k])),
+                n,
+            )
+        };
+        // Same left-associated dot products and rejection bounds as the first
+        // face tests in sphere_triangle_patch, local_poly_sweep and face_axis.
+        let reject = match self {
+            Self::Sphere {
+                center,
+                radius,
+                limit,
+                one_sided,
+            } => {
+                let distance = gap(center);
+                let max = s.splat_f32(radius + limit);
+                let abs_n = n.map(|x| s.abs(x));
+                let scale = s.add(
+                    s.add(max, dot(xyz(center.abs()).map(|x| s.splat_f32(x)), abs_n)),
+                    dot(a.map(|x| s.abs(x)), abs_n),
+                );
+                let bound = s.add(max, s.mul(s.splat_f32(4. * f32::EPSILON), scale));
+                if one_sided {
+                    s.bitmask(s.mask_or(
+                        s.cmp_gt(distance, bound),
+                        s.cmp_le(s.add(distance, s.splat_f32(radius)), s.splat_f32(0.)),
+                    ))
+                } else {
+                    s.bitmask(s.cmp_gt(s.abs(distance), bound))
+                }
+            }
+            Self::Capsule { line, threshold } => {
+                let bound = s.splat_f32(threshold);
+                s.bitmask(s.mask_and(s.cmp_gt(gap(line[0]), bound), s.cmp_gt(gap(line[1]), bound)))
+            }
+            Self::Hull {
+                vertices,
+                translation,
+                threshold,
+            } => {
+                // In the rebased mesh frame the triangle has identity rotation.
+                // Reject only if *every* possible support vertex separates.
+                let plane = core::array::from_fn::<_, 3, _>(|k| {
+                    s.add(s.splat_f32(xyz(translation)[k]), a[k])
+                });
+                let mut separated = p.valid;
+                for &v in vertices {
+                    let d = dot(
+                        core::array::from_fn(|k| s.sub(s.splat_f32(xyz(v)[k]), plane[k])),
+                        n,
+                    );
+                    separated &= s.bitmask(s.cmp_gt(d, s.splat_f32(threshold)));
+                    if separated == 0 {
+                        break;
+                    }
+                }
+                separated
+            }
+        };
+        !reject
+    }
+}
 struct Query<'a, F> {
     mesh: &'a TriMesh3d,
+    filter: Option<PacketFilter<'a>>,
     b: Aabb3,
     plane: bool,
     cache: Option<&'a mut MeshCandidateCache3d>,
@@ -813,6 +958,7 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
     fn call<S: Simd4>(self, s: S) {
         let Self {
             mesh,
+            filter,
             b,
             plane,
             cache,
@@ -820,7 +966,13 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
         } = self;
         let tree = &mesh.accel;
         let mut packet = |id: u32, mut mask: u32| {
+            if mask == 0 {
+                return;
+            }
             let p = &tree.packets[id as usize];
+            if let Some(filter) = filter {
+                mask &= filter.survivors(s, p);
+            }
             while mask != 0 {
                 let l = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -982,10 +1134,22 @@ impl TriMesh3d {
         cache: Option<&mut MeshCandidateCache3d>,
         emit: impl FnMut(SurfaceTriangle),
     ) {
+        self.visit_filtered_packets(b, mode, plane, cache, None, emit)
+    }
+    pub(crate) fn visit_filtered_packets(
+        &self,
+        b: Aabb3,
+        mode: SimdMode,
+        plane: bool,
+        cache: Option<&mut MeshCandidateCache3d>,
+        filter: Option<PacketFilter<'_>>,
+        emit: impl FnMut(SurfaceTriangle),
+    ) {
         dispatch_simd4(
             mode,
             Query {
                 mesh: self,
+                filter,
                 b,
                 plane,
                 cache,

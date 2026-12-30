@@ -313,7 +313,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.broad.sleep.clear();
         let awake_before_sweeps = awake.sims.len();
-        let mut staged = self.time_ccd(|world| world.stage_sweeps(filter, scheduler, hooks))?;
+        let mut staged = self.time_ccd(|world| world.stage_sweeps(filter, scheduler, hooks, dt))?;
         // A force or constraint may accelerate a bullet after the initial wake sweep.
         // Rebuild from pending moves only if CCD actually migrated an island.
         if self.s.sets.awake_set.sims.len() != awake_before_sweeps {

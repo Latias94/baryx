@@ -29,16 +29,17 @@ fn restitution_preserves_negative_zero_in_inactive_half_batch() {
                 inv_i_b: [1.; WIDE],
                 ..Default::default()
             };
-            batch.restitution[0] = 0.75;
-            batch.points[0].rel_vel[0] = -2.;
-            batch.points[0].total_normal_impulse[0] = 2.;
-            batch.points[0].compression[0] = 2.;
+            let mut impact = ImpactBatch::default();
+            impact.restitution[0] = 0.75;
+            impact.points[0].rel_vel[0] = -2.;
+            impact.points[0].total_normal_impulse[0] = 2.;
+            impact.points[0].compression[0] = 2.;
             batch.points[0].normal_mass = [1.; WIDE];
             run_verified_color_stage(
                 &mut states,
                 &[BodyState2d::default()],
                 &proof,
-                &mut [batch],
+                &mut [impact],
                 WIDE,
                 &crate::InlineScheduler,
                 32,
@@ -46,6 +47,7 @@ fn restitution_preserves_negative_zero_in_inactive_half_batch() {
                     dispatch_simd(
                         SimdLevel::resolve(mode),
                         Restitution2dKernel {
+                            batches: &[batch],
                             slice,
                             pass: RestitutionPass {
                                 threshold: 0.5,
@@ -265,4 +267,10 @@ fn mass_kernel_matches_normal_block_prepare_bit_for_bit() {
             );
         }
     }
+}
+
+#[test]
+fn contact_sweeps_keep_impact_and_rolling_storage_out_of_hot_rows() {
+    assert!(core::mem::size_of::<SimdContactBatch2d>() <= 21 * 64);
+    assert_eq!(core::mem::align_of::<SimdContactBatch2d>(), 32);
 }

@@ -5,9 +5,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use baryx_core::disjoint::{
-    BatchStates, DisjointColorSlice, DisjointVerifier, GRAPH_COLOR_COUNT, OVERFLOW_COLOR_INDEX,
-    STATIC_DUMMY_ENCODED, SolverGang, VerifiedColorTable, decode_state_index, is_dynamic_state,
-    run_solver_gang,
+    BatchStates, DisjointColorSlice, DisjointVerifier, OVERFLOW_COLOR_INDEX, STATIC_DUMMY_ENCODED,
+    SolverGang, VerifiedColorTable, decode_state_index, is_dynamic_state, run_solver_gang,
 };
 use baryx_core::graph::{ColorStage, ConstraintGraph};
 use baryx_core::scheduler::TaskScheduler;
@@ -54,72 +53,66 @@ pub(crate) use step::{
 
 use joints::{JointColor, JointPairs, JointStage, Pass};
 const WIDE: usize = 8;
-// Each serial spill occupies a separate physical stage.
-const STAGES: usize = GRAPH_COLOR_COUNT + 1;
-
 // Counts are logical constraints, independent of ISA and pool width.
 const COLOR_INLINE: usize = 32;
 const CONTACT_GRAIN: usize = 32;
 
 /// 8-wide SoA contact point arrays inside [`SimdContactBatch2d`].
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct SimdContactPoint2d {
     pub r_ax: [f32; WIDE],
     pub r_ay: [f32; WIDE],
     pub r_bx: [f32; WIDE],
     pub r_by: [f32; WIDE],
-    // Minkowski-core separation lever arms (`r_a - rad_a * n`, `r_b + rad_b * n`):
-    // rounded skins roll without lifting the body-fixed chord by `+R(1 - cos theta)` (`SL-01`).
-    pub sep_r_ax: [f32; WIDE],
-    pub sep_r_ay: [f32; WIDE],
-    pub sep_r_bx: [f32; WIDE],
-    pub sep_r_by: [f32; WIDE],
     pub base_sep: [f32; WIDE],
     pub normal_mass: [f32; WIDE],
     pub tangent_mass: [f32; WIDE],
     pub normal_impulse: [f32; WIDE],
     pub tangent_impulse: [f32; WIDE],
     pub total_normal_impulse: [f32; WIDE],
-    // Rebound already spent in the post-step passes, excluded from the warm cache.
-    pub restitution_impulse: [f32; WIDE],
     // Relax and the next push see identical poses, including kinematic targets.
     separation: [f32; WIDE],
-    compression: [f32; WIDE],
-    pub rel_vel: [f32; WIDE],
 }
 
-impl Default for SimdContactPoint2d {
-    fn default() -> Self {
-        Self {
-            r_ax: [0.0; WIDE],
-            r_ay: [0.0; WIDE],
-            r_bx: [0.0; WIDE],
-            r_by: [0.0; WIDE],
-            sep_r_ax: [0.0; WIDE],
-            sep_r_ay: [0.0; WIDE],
-            sep_r_bx: [0.0; WIDE],
-            sep_r_by: [0.0; WIDE],
-            base_sep: [0.0; WIDE],
-            normal_mass: [0.0; WIDE],
-            tangent_mass: [0.0; WIDE],
-            normal_impulse: [0.0; WIDE],
-            tangent_impulse: [0.0; WIDE],
-            total_normal_impulse: [0.0; WIDE],
-            restitution_impulse: [0.0; WIDE],
-            separation: [0.0; WIDE],
-            compression: [0.0; WIDE],
-            rel_vel: [0.0; WIDE],
-        }
-    }
+// Separation uses the Minkowski core for rounded skins. The common sharp
+// case aliases the frozen solver arms when the zero signs agree.
+#[derive(Clone, Copy, Debug, Default)]
+struct SeparationArms {
+    r_ax: [f32; WIDE],
+    r_ay: [f32; WIDE],
+    r_bx: [f32; WIDE],
+    r_by: [f32; WIDE],
+}
+#[derive(Clone, Copy, Debug, Default)]
+struct ColdContactBatch2d {
+    indices: [u32; WIDE],
+    rolling_resistance: [f32; WIDE],
+    rolling_mass: [f32; WIDE],
+    arms: [SeparationArms; 2],
+}
+
+// The restitution pass owns its mutable rows and reads frozen hot batches.
+// The accumulated impulse is handed off only when restitution actually runs.
+#[derive(Clone, Copy, Debug, Default)]
+struct ImpactPoint {
+    rel_vel: [f32; WIDE],
+    compression: [f32; WIDE],
+    restitution_impulse: [f32; WIDE],
+    total_normal_impulse: [f32; WIDE],
+}
+#[derive(Clone, Copy, Debug, Default)]
+struct ImpactBatch {
+    index: usize,
+    restitution: [f32; WIDE],
+    replay: [f32; WIDE],
+    points: [ImpactPoint; 2],
 }
 
 /// 8-wide SoA contact constraint batch processed lane-by-lane identically across `W8` and `W4`.
 #[derive(Copy, Clone, Debug)]
+// Place metadata last so every vector begins on a full 32-byte boundary.
+#[repr(C, align(32))]
 pub(crate) struct SimdContactBatch2d {
-    pub contact_indices: [u32; WIDE],
-    pub lane_count: u8,
-    needs_rolling: bool,
-    simple_block: bool,
     pub normal_x: [f32; WIDE],
     pub normal_y: [f32; WIDE],
     pub inv_mass_ax: [f32; WIDE],
@@ -129,10 +122,6 @@ pub(crate) struct SimdContactBatch2d {
     pub inv_mass_by: [f32; WIDE],
     pub inv_i_b: [f32; WIDE],
     pub friction: [f32; WIDE],
-    pub restitution: [f32; WIDE],
-    replay: [f32; WIDE],
-    pub rolling_resistance: [f32; WIDE],
-    pub rolling_mass: [f32; WIDE],
     pub rolling_impulse: [f32; WIDE],
     pub tangent_speed: [f32; WIDE],
     pub bias_rate: [f32; WIDE],
@@ -143,12 +132,22 @@ pub(crate) struct SimdContactBatch2d {
     k11: [f32; WIDE],
     inv_det: [f32; WIDE],
     pub points: [SimdContactPoint2d; 2],
+    index: usize,
+    shared_arms: bool,
+    isotropic: bool,
+    dynamic: bool,
+    pub lane_count: u8,
+    needs_rolling: bool,
+    simple_block: bool,
 }
 
 impl Default for SimdContactBatch2d {
     fn default() -> Self {
         Self {
-            contact_indices: [u32::MAX; WIDE],
+            index: 0,
+            shared_arms: false,
+            isotropic: false,
+            dynamic: false,
             lane_count: 0,
             needs_rolling: false,
             simple_block: false,
@@ -161,10 +160,6 @@ impl Default for SimdContactBatch2d {
             inv_mass_by: [0.0; WIDE],
             inv_i_b: [0.0; WIDE],
             friction: [0.0; WIDE],
-            restitution: [0.0; WIDE],
-            replay: [0.; WIDE],
-            rolling_resistance: [0.0; WIDE],
-            rolling_mass: [0.0; WIDE],
             rolling_impulse: [0.0; WIDE],
             tangent_speed: [0.0; WIDE],
             bias_rate: [0.0; WIDE],
@@ -247,25 +242,23 @@ pub(crate) const MAX_ANGULAR_ROTATION_PER_STEP_2D: f32 = core::f32::consts::FRAC
 /// Maximum per-step angular rotation for fast-rotating bullet 2D bodies (`IS_BULLET`).
 pub(crate) const MAX_BULLET_ROTATION_PER_STEP_2D: f32 = core::f32::consts::TAU;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
+struct ActiveStage {
+    color: ColorStage,
+    contacts: usize,
+    joints: usize,
+    start: usize,
+    end: usize,
+    proof_start: usize,
+    static_a: bool,
+    static_b: bool,
+}
+#[derive(Clone, Debug, Default)]
 struct ContactPlan {
-    spans: [core::ops::Range<usize>; STAGES],
-    proof_start: [usize; STAGES],
-    static_a: [bool; STAGES],
-    static_b: [bool; STAGES],
+    stages: Vec<ActiveStage>,
+    has_joints: bool,
     // Contact ordinal to packed lane, with holes for sensors and inert pairs.
     reverse: Vec<usize>,
-}
-impl Default for ContactPlan {
-    fn default() -> Self {
-        Self {
-            spans: core::array::from_fn(|_| 0..0),
-            proof_start: [0; STAGES],
-            static_a: [false; STAGES],
-            static_b: [false; STAGES],
-            reverse: Vec::new(),
-        }
-    }
 }
 
 /// Single-fixture output of dense motion integration. Compound fixtures and
@@ -300,6 +293,9 @@ pub(crate) struct ScratchSolver2d {
     pub reuse_joint_graph: bool,
     pub batches: Vec<SimdContactBatch2d>,
     plan: ContactPlan,
+    cold: Vec<ColdContactBatch2d>,
+    impacts: Vec<ImpactBatch>,
+    velocity: Vec<integrate::VelocityStep>,
     pins: joints::PinStorage,
     joint_colors: Box<[JointColor]>,
     overflow_joints: Vec<PreparedJoint2d>,
@@ -335,6 +331,9 @@ impl Default for ScratchSolver2d {
             reuse_joint_graph: false,
             batches: Vec::new(),
             plan: ContactPlan::default(),
+            cold: Vec::new(),
+            impacts: Vec::new(),
+            velocity: Vec::new(),
             pins: Default::default(),
             joint_colors: joint_colors.into_boxed_slice(),
             overflow_joints: Vec::new(),

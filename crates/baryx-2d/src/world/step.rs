@@ -106,13 +106,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         self.events.clear_preserving_capacity();
 
-        self.moved_bodies.clear();
         self.last_log.clear();
 
         // Only parked dynamics can join later. Commit exceptional rows in slot order.
         use core::sync::atomic::{AtomicBool, Ordering};
         let invalid = AtomicBool::new(false);
         let kinematics = AtomicBool::new(false);
+        let sleep_candidates = AtomicBool::new(false);
         let bad = |idx: usize, b: &BodyData2d| {
             isolated.iter().any(|id| id.index as usize == idx)
                 || !b.transform.p.is_finite()
@@ -131,14 +131,19 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             scheduler,
             |base, rows| {
                 let mut kin = false;
+                let mut sleep = false;
                 let mut failed = false;
                 for (&id, (b, _)) in ids[base..].iter().zip(rows) {
                     let i = id as usize;
                     failed |= !b.quarantined && bad(i, b);
-                    kin |= self
-                        .body_slots
-                        .get(i)
-                        .is_some_and(|s| s.body_type() == BodyType::Kinematic);
+                    if let Some(slot) = self.body_slots.get(i) {
+                        kin |= slot.body_type() == BodyType::Kinematic;
+                        sleep |= slot.body_type() == BodyType::Dynamic
+                            && slot.flags() & body_flags::ENABLE_SLEEP != 0;
+                    }
+                }
+                if sleep {
+                    sleep_candidates.store(true, Ordering::Relaxed);
                 }
                 if failed {
                     invalid.store(true, Ordering::Relaxed);
@@ -148,6 +153,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             },
         )?;
+        self.islands.sleep_candidates = sleep_candidates.into_inner();
         if invalid.into_inner() {
             self.active.sort_unstable();
             for &idx in &self.active {
@@ -226,21 +232,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         loop {
             if let Some(hooks) = hooks {
                 self.modify_contacts(hooks)?;
+                self.islands.all_matched = false;
             }
-            let mut current = 0;
-            for i in 0..self.next_contacts.len() {
-                let old = &self.next_contacts[i];
-                if old.is_sensor || !old.touching {
-                    continue;
-                }
-                while current < self.contacts.len() && self.contacts[current].key < old.key {
-                    current += 1
-                }
-                if self.contacts.get(current).is_none_or(|c| c.key != old.key) {
-                    let (a, b) = (old.body_a, old.body_b);
-                    self.wake_body_internal(a.index as usize);
-                    self.wake_body_internal(b.index as usize);
-                }
+            // A one-to-one merge already proves no support vanished before hooks.
+            if !self.islands.all_matched {
+                self.wake_dropped_supports();
             }
             self.wake_from_contacts();
             if !self.custom.is_empty() {
@@ -388,6 +384,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             &self.contacts,
             &self.joints,
             &self.graph,
+            !self.custom.is_empty(),
             &mut self.solver_scratch,
             &mut self.pairs_by_color,
             scheduler,
@@ -502,8 +499,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             &mut prep,
             0..substeps,
             config,
-            &mut self.bodies,
-            &self.graph,
             &mut self.solver_scratch,
             &self.pairs_by_color,
             &mut self.custom,
@@ -520,7 +515,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             } else {
                 &mut self.joints
             },
-            &self.graph,
             &mut self.solver_scratch,
             &self.pairs_by_color,
             &mut self.custom,

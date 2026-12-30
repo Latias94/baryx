@@ -15,6 +15,62 @@ pub(super) struct Fixture {
     pub dynamic: bool,
     pub fixed: bool,
     pub teleported: bool,
+    pub repeated: bool,
+}
+
+impl Fixture {
+    // These are all the geometric inputs to the unrounded box kernel. In
+    // particular, floating-point equality would conflate the two zero signs.
+    pub(super) fn bits(&self) -> [u32; 6] {
+        [
+            self.tf.p.x.to_bits(),
+            self.tf.p.y.to_bits(),
+            self.tf.q.cos.to_bits(),
+            self.tf.q.sin.to_bits(),
+            self.half.x.to_bits(),
+            self.half.y.to_bits(),
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Cache {
+    stamps: Vec<u32>,
+    generation: u32,
+    pub patches: Vec<CachedPatch>,
+}
+impl Cache {
+    pub fn reset(&mut self) {
+        self.stamps.clear();
+        self.patches.clear();
+    }
+    pub fn begin(&mut self, len: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamps.fill(0);
+            self.generation = 1;
+        }
+        self.stamps.resize(len, 0);
+    }
+    pub fn first_visit(&mut self, i: usize) -> bool {
+        core::mem::replace(&mut self.stamps[i], self.generation) != self.generation
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct CachedPatch {
+    inputs: [[u32; 6]; 2],
+    margin: u32,
+    wide: bool,
+    patch: Option<Manifold2d>,
+}
+impl CachedPatch {
+    fn matches(&self, a: &Fixture, b: &Fixture, margin: f32, wide: bool) -> bool {
+        self.patch.is_some()
+            && self.wide == wide
+            && self.margin == margin.to_bits()
+            && self.inputs == [a.bits(), b.bits()]
+    }
 }
 
 struct Rect {
@@ -208,14 +264,17 @@ pub(super) fn collide(
 pub(super) fn batch(
     fixtures: &[Option<Fixture>],
     pairs: &[(u32, u32)],
+    cache: &mut [CachedPatch],
     margin: f32,
     level: SimdLevel,
     out: &mut [Option<Manifold2d>; 8],
 ) {
     out.fill(None);
-    let Some(pairs) = pairs.first_chunk::<8>() else {
-        return;
-    };
+    let pairs = &pairs[..pairs.len().min(8)];
+    let wide = pairs.len() == 8;
+    // Keep the cold algorithm on a miss, even in mixed batches. No cached
+    // lane can switch a neighbor from the wide kernel to the scalar oracle.
+    let mut stationary = !cache.is_empty();
     let mut a = [Input::default(); 8];
     let mut b = a;
     for (i, &(left, right)) in pairs.iter().enumerate() {
@@ -223,6 +282,7 @@ pub(super) fn batch(
         else {
             return;
         };
+        stationary &= left.repeated && right.repeated;
         a[i] = Input {
             tf: left.tf,
             half: left.half,
@@ -232,15 +292,52 @@ pub(super) fn batch(
             half: right.half,
         };
     }
-    dispatch_simd(
-        level,
-        BoxKernel {
-            a: &a,
-            b: &b,
-            margin,
-            out,
-        },
-    );
+    let matches = |(&(l, r), entry): (&(u32, u32), &CachedPatch)| match (
+        &fixtures[l as usize],
+        &fixtures[r as usize],
+    ) {
+        (Some(a), Some(b)) => entry.matches(a, b, margin, wide),
+        _ => false,
+    };
+    if stationary && pairs.iter().zip(cache.iter()).all(matches) {
+        for (dst, entry) in out.iter_mut().zip(cache.iter()).take(pairs.len()) {
+            *dst = entry.patch;
+        }
+        return;
+    }
+    if wide {
+        dispatch_simd(
+            level,
+            BoxKernel {
+                a: &a,
+                b: &b,
+                margin,
+                out,
+            },
+        );
+    }
+    if stationary {
+        let shape = |half_extents| Shape2d::Box(baryx_geom2d::Box2d { half_extents });
+        for (i, (&(l, r), entry)) in pairs.iter().zip(cache).enumerate() {
+            if let (Some(left), Some(right)) = (&fixtures[l as usize], &fixtures[r as usize]) {
+                let patch = *out[i].get_or_insert_with(|| {
+                    collide(
+                        &shape(left.half),
+                        left.tf,
+                        &shape(right.half),
+                        right.tf,
+                        margin,
+                    )
+                });
+                *entry = CachedPatch {
+                    inputs: [left.bits(), right.bits()],
+                    margin: margin.to_bits(),
+                    wide,
+                    patch: Some(patch),
+                };
+            }
+        }
+    }
 }
 #[derive(Clone, Copy, Default)]
 struct Input {
@@ -601,4 +698,100 @@ fn wide_sat_clip_matches_scalar_bits() {
         }
         assert!(fast > 500);
     }
+}
+
+#[test]
+fn cached_box_geometry_checks_every_input_and_zero_sign() {
+    let mut a = Fixture {
+        tf: Transform2::default(),
+        half: Vec2::splat(0.5),
+        id: ShapeId::from_raw(0, 1),
+        owner: BodyId::from_raw(0, 1),
+        filter: CollisionFilter::ALL,
+        dynamic: true,
+        fixed: false,
+        teleported: false,
+        repeated: true,
+    };
+    let mut b = a;
+    b.tf.p = Vec2::Y;
+    let mut patches = [None; 8];
+    let mut cache = [CachedPatch::default()];
+    let run = |a, b, out: &mut [Option<Manifold2d>; 8], cache: &mut [CachedPatch]| {
+        batch(
+            &[Some(a), Some(b)],
+            &[(0, 1)],
+            cache,
+            0.02,
+            SimdLevel::Scalar4,
+            out,
+        );
+    };
+    run(a, b, &mut patches, &mut cache);
+    let expected = patches[0].unwrap();
+    assert_eq!(expected.point_count, 2);
+    assert!(cache[0].matches(&a, &b, 0.02, false));
+    assert!(!cache[0].matches(&a, &b, 0.01, false));
+    assert!(!cache[0].matches(&b, &a, 0.02, false));
+    run(a, b, &mut patches, &mut cache);
+    assert_eq!(patches[0], Some(expected));
+    a.tf.p.x = -0.;
+    assert!(!cache[0].matches(&a, &b, 0.02, false));
+    a.tf.p.x = 0.;
+    b.tf.q.sin = f32::from_bits(1);
+    assert!(!cache[0].matches(&a, &b, 0.02, false));
+    b.tf.q = Rot2::IDENTITY;
+    a.half.y = f32::from_bits(a.half.y.to_bits() + 1);
+    assert!(!cache[0].matches(&a, &b, 0.02, false));
+    b.tf.p.y = 1.1;
+    run(a, b, &mut patches, &mut cache);
+    assert_eq!(patches[0].unwrap().point_count, 0);
+}
+
+#[test]
+fn stationary_manifolds_refresh_material_and_replay_from_cold_storage() {
+    let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let floor = w
+        .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+        .unwrap();
+    let rect = |x| {
+        ShapeDesc2d::new(Shape2d::Box(
+            baryx_geom2d::Box2d::try_new(Vec2::new(x, 0.5)).unwrap(),
+        ))
+    };
+    w.attach_shape(floor, rect(20.)).unwrap();
+    let mut shapes = Vec::new();
+    for i in 0..9 {
+        let mut desc = BodyDesc2d::dynamic_at(Vec2::new(2. * i as f32, 0.5));
+        desc.enable_sleep = false;
+        let id = w.create_body(desc).unwrap();
+        shapes.push(w.attach_shape(id, rect(0.5)).unwrap());
+    }
+    let dt = 1. / 60.;
+    for _ in 0..3 {
+        w.step(dt).unwrap();
+    }
+    assert_eq!(w.contacts.len(), 9);
+    assert_eq!(w.islands.box_cache.patches.len(), 9);
+    assert!(
+        w.islands
+            .box_cache
+            .patches
+            .iter()
+            .all(|c| c.patch.is_some())
+    );
+    let mut snapshot = World2dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    assert!(snapshot.islands.box_cache.patches.is_empty());
+    let advance = |w: &mut World2d| {
+        w.set_shape_material(shapes[0], 0., 0.25, 0.).unwrap();
+        w.step(dt).unwrap();
+        assert_eq!(w.contacts[0].friction, 0.);
+        assert_eq!(w.contacts[0].restitution, 0.25);
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let hot = advance(&mut w);
+    w.restore_snapshot(&snapshot).unwrap();
+    assert!(w.islands.box_cache.patches.is_empty());
+    assert_eq!(hot, advance(&mut w));
 }

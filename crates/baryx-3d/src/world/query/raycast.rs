@@ -6,6 +6,19 @@ pub(super) fn end(o: DVec3, d: Vec3, t: f64) -> DVec3 {
         o.z + d.z as f64 * t,
     )
 }
+#[inline]
+fn validate_ray<P: WorldPos3>(
+    o: DVec3,
+    dir: Vec3,
+    max_t: f64,
+    f: QueryFilter3d<'_>,
+) -> Res<QueryFilter3d<'_>> {
+    finite(o.is_finite() && dir.is_finite() && max_t.is_finite())?;
+    check(dir != Vec3::ZERO && max_t >= 0.0 && max_t <= f32::MAX as f64)?;
+    let end_p = end(o, dir, max_t);
+    finite(end_p.is_finite() && valid_pos(P::from_dvec3(o)) && valid_pos(P::from_dvec3(end_p)))?;
+    f.validated()
+}
 #[derive(Clone, Copy)]
 struct RaySample {
     t: f64,
@@ -143,6 +156,42 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldRayHit3d<P>>> {
         let f = f.into();
+        if let Some(id) = self.single_mesh
+            && self.static_only_tree().is_some()
+            && self.s.ids.planes.is_empty()
+            && self.s.chunks.entries.is_empty()
+        {
+            let f = validate_ray::<P>(o, dir, max_t, f)?;
+            let sh = self.s.by_index(id.index);
+            let slot = self.s.slot(sh.owner)?;
+            if !f.accepts(sh, slot) {
+                return Ok(None);
+            }
+            let d = sh.data();
+            if let Shape3d::TriMesh(mesh) = d.shape.baked() {
+                let (local, tf) = ray_frame(self.s.sim(slot), d, o);
+                return Ok(mesh
+                    .closest_ray_f64_with_mode(
+                        tf,
+                        local,
+                        dir,
+                        max_t,
+                        f.back_face_mode,
+                        self.s.config.simd_mode,
+                    )
+                    .map(|(t, normal, subshape_id, back_face)| {
+                        RaySample {
+                            t,
+                            normal,
+                            subshape_id,
+                            back_face,
+                            started_inside: false,
+                            shape_id: id,
+                        }
+                        .finish(sh, o, dir)
+                    }));
+            }
+        }
         if !self.static_leaves.is_empty()
             && !self.dirty
             && f.exclude_body.is_none()
@@ -175,13 +224,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         max_t: f64,
         f: QueryFilter3d<'_>,
     ) -> Res<Option<WorldRayHit3d<P>>> {
-        finite(o.is_finite() && dir.is_finite() && max_t.is_finite())?;
-        check(dir != Vec3::ZERO && max_t >= 0.0 && max_t <= f32::MAX as f64)?;
-        let end_p = end(o, dir, max_t);
-        finite(
-            end_p.is_finite() && valid_pos(P::from_dvec3(o)) && valid_pos(P::from_dvec3(end_p)),
-        )?;
-        let f = f.validated()?;
+        let f = validate_ray::<P>(o, dir, max_t, f)?;
         let mode = self.s.config.simd_mode;
         let axial = match (dir.x != 0., dir.y != 0., dir.z != 0.) {
             (true, false, false) => Some((0, f64::from(dir.x))),
@@ -527,15 +570,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         if !proxy && sh.proxy_owner == ProxyOwner::Disabled && !d.shape.is_concave() {
             return;
         }
-        let local = -instance_offset(b, d, o);
-        let tf = Transform3 {
-            p: Vec3::ZERO,
-            q: if d.local_transform.q == Quat::IDENTITY {
-                b.rotation
-            } else {
-                b.rotation * d.local_transform.q
-            },
-        };
+        let (local, tf) = ray_frame(b, d, o);
         if d.shape.is_concave() {
             if CLOSEST && let Shape3d::TriMesh(mesh) = shape {
                 if let Some((t, n, i, back)) =
@@ -647,13 +682,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
     where
         F: FnMut(RaySample, &ShapeSlot3d) -> CastControl3d,
     {
-        finite(o.is_finite() && dir.is_finite() && max_t.is_finite())?;
-        check(dir != Vec3::ZERO && max_t >= 0.0 && max_t <= f32::MAX as f64)?;
-        let end_p = end(o, dir, max_t);
-        finite(
-            end_p.is_finite() && valid_pos(P::from_dvec3(o)) && valid_pos(P::from_dvec3(end_p)),
-        )?;
-        let f = f.validated()?;
+        let f = validate_ray::<P>(o, dir, max_t, f)?;
         let mode = self.s.config.simd_mode;
         let ray_opts = RayCastOptions3d {
             back_face_mode: f.back_face_mode,
@@ -1036,6 +1065,19 @@ fn visit_prepared_ray(
     }
 }
 
+#[inline]
+fn ray_frame<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d, o: DVec3) -> (DVec3, Transform3) {
+    let local = -instance_offset(b, d, o);
+    let tf = Transform3 {
+        p: Vec3::ZERO,
+        q: if d.local_transform.q == Quat::IDENTITY {
+            b.rotation
+        } else {
+            b.rotation * d.local_transform.q
+        },
+    };
+    (local, tf)
+}
 pub(in crate::world) fn instance<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> DVec3 {
     b.position
         .to_dvec3()

@@ -702,6 +702,19 @@ pub fn cast_relative_2d(
     }
     a.validate().ok()?;
     b.validate().ok()?;
+    if iterations >= 2
+        && angle == 0.
+        && target_angle == 0.
+        && arm == Vec2::ZERO
+        && target_arm == Vec2::ZERO
+        && target_q == Rot2::IDENTITY
+        && let (Shape2d::Circle(circle), Shape2d::Box(rect)) = (a, b)
+        && circle.center == Vec2::ZERO
+        && let Some(hit) =
+            circle_box_face(start.p, d, offset, circle.radius, rect.half_extents, end)
+    {
+        return Some(hit);
+    }
     // The round skin is rotation invariant. Only the core contributes angular speed.
     let spin_bound = |shape, arm: Vec2, angle: f32| {
         Core::new(shape, Transform2::default())
@@ -944,6 +957,83 @@ pub fn cast_relative_2d(
     }
     last.or(separating)
 }
+// With both transverse endpoints strictly inside the open face, convexity
+// keeps the entire translation in that span. The supporting plane is then
+// the exact first feature. Leave tolerance-band and grazing cases to SAT.
+fn circle_box_face(
+    origin: Vec2,
+    d: Vec2,
+    offset: DVec2,
+    radius: f32,
+    half: Vec2,
+    end: f32,
+) -> Option<ShapeCastHit2d> {
+    const EPS: f64 = 4.0e-6;
+    let scale = offset.x.abs()
+        + offset.y.abs()
+        + f64::from(d.x.abs())
+        + f64::from(d.y.abs())
+        + f64::from(radius)
+        + f64::from(half.x)
+        + f64::from(half.y);
+    let tol = max_f64(EPS, 64.0 * f64::EPSILON * scale);
+    // Fall back to general advancement whenever huge coordinates or displacements
+    // risk f64 cancellation around the supporting face.
+    if !tol.is_finite() || tol >= 1.0e-3 {
+        return None;
+    }
+    let inside = |p: f64, delta: f32, extent: f32| {
+        let limit = f64::from(extent) - tol;
+        limit > 0.0 && p.abs() < limit && (p - f64::from(delta) * f64::from(end)).abs() < limit
+    };
+    let (axis, distance, speed, extent, face) = if d.x != 0. && inside(offset.y, d.y, half.y) {
+        (Vec2::X, offset.x, d.x, half.x, if d.x > 0. { 3 } else { 1 })
+    } else if d.y != 0. && inside(offset.x, d.x, half.x) {
+        (Vec2::Y, offset.y, d.y, half.y, if d.y > 0. { 0 } else { 2 })
+    } else {
+        return None;
+    };
+    let sign = if speed > 0. { 1. } else { -1. };
+    let sum = f64::from(extent) + f64::from(radius);
+    let dist_s = distance * sign;
+    let travel = f64::from(speed.abs()) * f64::from(end);
+    let gap = dist_s - sum;
+    if !gap.is_finite() || gap <= tol || gap + tol > travel {
+        return None;
+    }
+    let time = gap / f64::from(speed.abs());
+    if !time.is_finite() || time < 0.0 || time > f64::from(end) {
+        return None;
+    }
+    let normal = axis * -(sign as f32);
+    let witness_query = narrow(wide(origin) + wide(d) * time - wide(normal) * f64::from(radius));
+    let target_center = wide(origin) + offset;
+    let witness_target = if axis == Vec2::X {
+        narrow(DVec2::new(
+            target_center.x - sign * f64::from(extent),
+            f64::from(origin.y) + f64::from(d.y) * time,
+        ))
+    } else {
+        narrow(DVec2::new(
+            f64::from(origin.x) + f64::from(d.x) * time,
+            target_center.y - sign * f64::from(extent),
+        ))
+    };
+    (witness_query.is_finite() && witness_target.is_finite()).then_some(ShapeCastHit2d {
+        fraction: flush_subnormal_f32(narrow_down_f32(time.next_down())),
+        witness_query,
+        witness_target,
+        contact_normal: normal.flush_subnormal(),
+        surface_normal: normal.flush_subnormal(),
+        translation: Some(d),
+        separation: 0.,
+        target_id: 0,
+        subshape: 0,
+        feature: FeatureId::new(face, 0, true),
+        status: ShapeCastStatus2d::Hit,
+        back_face: false,
+    })
+}
 pub use crate::distance::project_point_2d;
 
 #[cfg(test)]
@@ -1106,5 +1196,57 @@ mod tests {
             out.y >= 1e-20,
             "expected non-flushed positive y, got {out:?}"
         );
+    }
+
+    #[test]
+    fn analytical_circle_box_face_rejects_large_offset_cancellation_false_positive() {
+        let huge = (1u64 << 53) as f64;
+        let query = Shape2d::Circle(Circle2d::try_new(0.5).unwrap());
+        let target = Shape2d::Box(crate::Box2d::try_new(Vec2::splat(0.5)).unwrap());
+        // Exact gap at t=1 is (huge + 2.0) - huge - (0.5 + 0.5) = 1.0 m, yet naive f64
+        // `(huge + 2.0) - 1.0` rounds to even `huge == travel` and falsely reports a hit.
+        assert!(
+            circle_box_face(
+                Vec2::ZERO,
+                Vec2::new(huge as f32, 0.),
+                DVec2::new(huge + 2.0, 0.0),
+                0.5,
+                Vec2::splat(0.5),
+                1.0,
+            )
+            .is_none(),
+            "analytical fast path must fall back when scale risks f64 cancellation"
+        );
+        let hit = cast_relative_2d(
+            &query,
+            Transform2::IDENTITY,
+            Vec2::ZERO,
+            Vec2::new(huge as f32, 0.),
+            0.,
+            &target,
+            DVec2::new(huge + 2.0, 0.0),
+            Rot2::IDENTITY,
+            Vec2::ZERO,
+            0.,
+            1.0,
+            128,
+        );
+        assert!(
+            hit.is_none(),
+            "circle ending 1.0 m short of box face must not report a hit: {hit:?}"
+        );
+        // Normal-scale head-on impact still hits with target witness strictly on the box face.
+        let hit = circle_box_face(
+            Vec2::new(-5.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            DVec2::new(5.0, 0.0),
+            0.5,
+            Vec2::new(1.0, 1.0),
+            1.0,
+        )
+        .expect("normal-scale analytical hit");
+        assert!((hit.fraction - 0.35).abs() < 1e-5);
+        assert!((hit.witness_target.x - (-1.0)).abs() < 1e-5);
+        assert_eq!(hit.contact_normal, -Vec2::X);
     }
 }

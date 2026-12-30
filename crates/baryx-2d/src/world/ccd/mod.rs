@@ -4,15 +4,15 @@ use super::*;
 use alloc::collections::BinaryHeap;
 
 use baryx_foundation::math::clamp_f32;
-use baryx_geom2d::{
-    MIN_SHAPE_THICKNESS_2D, ShapeCastHit2d, ShapeCastStatus2d, cast_relative_2d, cmp_cast_hit_2d,
-};
+use baryx_geom2d::{MIN_SHAPE_THICKNESS_2D, ShapeCastHit2d, ShapeCastStatus2d, cast_relative_2d};
 
 mod carried;
 mod merge;
 mod pipeline;
 mod search;
 mod swept;
+#[cfg(test)]
+mod tests;
 use swept::penetration_budget;
 // One impact may park multiple compound fixtures. Charge each other
 // trajectory once per event, independent of the fixture count.
@@ -66,6 +66,8 @@ pub(super) struct CcdExtraScratch {
     pub kinematic_bvh_leaves: Vec<Bvh4Leaf2d>,
     pub kinematic_bvh: Bvh4Tree2d,
     pub sweep_chunks: Vec<Vec<Impact>>,
+    impacts: Vec<Impact>,
+    contact_order: Vec<(ContactKey2d, usize)>,
     pub blocked_bounds: Vec<Aabb2>,
     carried: carried::CarriedFrontier,
 }
@@ -119,6 +121,8 @@ impl RecastScratch {
         reserve_vec(&mut self.stopped, bodies)?;
         reserve_vec(&mut self.extra.kinematic_leaves, shapes)?;
         reserve_vec(&mut self.extra.kinematic_bvh_leaves, shapes)?;
+        reserve_vec(&mut self.extra.impacts, pairs)?;
+        reserve_vec(&mut self.extra.contact_order, pairs)?;
         reserve_vec(&mut self.extra.blocked_bounds, bodies)?;
         reserve_vec(&mut self.extra.sweep_chunks, bodies.div_ceil(CCD_BLOCK))?;
         self.extra.carried.try_reserve(bodies, pairs)?;
@@ -182,30 +186,78 @@ pub(super) struct Impact {
     support_arm: Vec2,
     arm: Vec2,
 }
-// BinaryHeap pops the earliest impact, using the same total order as follow-ups.
-impl Ord for Impact {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        other
-            .hit
-            .fraction
-            .total_cmp(&self.hit.fraction)
-            .then(self.rear.cmp(&other.rear))
-            .then_with(|| cmp_cast_hit_2d(&other.hit, &self.hit))
-            .then_with(|| other.trigger.raw().cmp(&self.trigger.raw()))
-            .then(self.segments.cmp(&other.segments))
+// Mirror cmp_cast_hit_2d, including signed-zero normalization after the
+// primary time comparison. The arena index never participates in a tie.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ImpactOrder {
+    time: f32,
+    rear: bool,
+    depth: f32,
+    target: u64,
+    alignment: f32,
+    subshape: u32,
+    feature: u16,
+    trigger: u64,
+    segments: [usize; 2],
+    index: usize,
+}
+impl ImpactOrder {
+    fn new(index: usize, impact: &Impact) -> Self {
+        let hit = &impact.hit;
+        Self {
+            time: hit.fraction,
+            rear: impact.rear,
+            depth: hit.separation + 0.,
+            target: hit.target_id,
+            alignment: hit.surface_normal.dot(hit.contact_normal) + 0.,
+            subshape: hit.subshape,
+            feature: hit.feature.0,
+            trigger: impact.trigger.raw(),
+            segments: impact.segments.map(|segment| match segment {
+                Segment::Free => 0,
+                Segment::Slide(id) => id + 1,
+                Segment::Parked => usize::MAX,
+            }),
+            index,
+        }
     }
 }
-impl PartialOrd for Impact {
+impl Ord for ImpactOrder {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        other
+            .time
+            .total_cmp(&self.time)
+            .then(self.rear.cmp(&other.rear))
+            .then_with(|| other.depth.total_cmp(&self.depth))
+            .then_with(|| other.target.cmp(&self.target))
+            .then_with(|| self.alignment.total_cmp(&other.alignment))
+            .then_with(|| other.subshape.cmp(&self.subshape))
+            .then_with(|| other.feature.cmp(&self.feature))
+            .then_with(|| other.trigger.cmp(&self.trigger))
+            .then_with(|| self.segments.cmp(&other.segments))
+    }
+}
+impl PartialOrd for ImpactOrder {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
-impl PartialEq for Impact {
+impl PartialEq for ImpactOrder {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
-impl Eq for Impact {}
+impl Eq for ImpactOrder {}
+struct ImpactQueue {
+    order: BinaryHeap<ImpactOrder>,
+    arena: Vec<Impact>,
+}
+impl ImpactQueue {
+    fn push(&mut self, hit: Impact) {
+        self.order.push(ImpactOrder::new(self.arena.len(), &hit));
+        self.arena.push(hit);
+    }
+}
 struct SweepOptions<'a> {
     filter: &'a dyn PureParallelContactFilter,
     hooks: Option<&'a dyn PhysicsHooks2d>,
@@ -213,6 +265,7 @@ struct SweepOptions<'a> {
     fast_static: bool,
     angular_travel: f32,
     has_woken: bool,
+    query_awake: bool,
 }
 #[derive(Clone, Copy)]
 struct Motion {

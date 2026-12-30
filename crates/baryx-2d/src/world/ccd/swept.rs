@@ -145,6 +145,16 @@ pub(super) fn fraction_plus_slop(
 ) -> f32 {
     let rest = 1. - hit.fraction;
     let n = hit.contact_normal;
+    // Fixed orientations make both support heights and both levers constant.
+    // Preserve the endpoint evaluation and interpolation order of first_crossing.
+    if angle == 0. && target_angle == 0. {
+        let closing = -n.dot(relative * rest);
+        return if closing > budget {
+            hit.fraction + rest * (budget / closing)
+        } else {
+            1.
+        };
+    }
     if let Some(a) = plane_query {
         let ha = a.height(-n, hit.fraction);
         let intrusion = |u: f32| {

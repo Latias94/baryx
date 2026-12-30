@@ -157,6 +157,8 @@ impl SolveComponents {
     }
 }
 
+pub(super) const MAX_ISLAND_GROUP_BODIES: usize = 128;
+
 const GLOBAL: usize = usize::MAX;
 const UNASSIGNED: usize = GLOBAL - 1;
 
@@ -289,7 +291,9 @@ impl<const W: usize> PartitionedIslandPlan<W> {
                 }
                 continue;
             }
-            if self.count == 0 || self.groups[self.count - 1].global.len() + n > 128 {
+            if self.count == 0
+                || self.groups[self.count - 1].global.len() + n > MAX_ISLAND_GROUP_BODIES
+            {
                 if self.groups.len() == self.count {
                     self.groups.push(Default::default());
                 }

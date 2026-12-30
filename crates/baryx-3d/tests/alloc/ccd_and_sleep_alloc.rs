@@ -423,3 +423,53 @@ fn unresolved_rotating_cast_wakes_the_sleeping_target() {
     w.step(DT).unwrap();
     assert_eq!(w.is_body_awake(id), Some(true));
 }
+
+#[test]
+fn warmed_bullet_queues_and_replay_do_not_allocate() {
+    crate::measure();
+    for dynamic in [false, true] {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_dynamic_ccd: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        for lane in 0..64 {
+            let p = Vec3::Y * lane as f32;
+            for sign in [-1., 1.] {
+                let mut desc = BodyDesc3d::dynamic_at(p + Vec3::X * sign);
+                desc.linear_velocity = -Vec3::X * (sign * 180.);
+                desc.is_bullet = true;
+                if !dynamic && sign > 0. {
+                    desc = BodyDesc3d::static_at(p);
+                }
+                let id = w.create_body(desc).unwrap();
+                let mut shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap()));
+                if !dynamic && sign < 0. {
+                    shape.filter = CollisionFilter::new(2, 1);
+                }
+                w.attach_shape(id, shape).unwrap();
+                ids.push(id);
+            }
+        }
+        w.reserve_rollback_capacity(128, 128, 512, 16).unwrap();
+        let mut anchor = World3dSnapshot::default();
+        w.capture_snapshot(&mut anchor);
+        for iteration in 0..8 {
+            w.restore_snapshot(&anchor).unwrap();
+            let before = crate::ALLOC.counts();
+            w.step(1. / 60.).unwrap();
+            if iteration >= 4 {
+                assert_eq!(before, crate::ALLOC.counts(), "dynamic={dynamic}");
+            }
+            for pair in ids.as_chunks::<2>().0 {
+                let a = w.body_transform(pair[0]).unwrap().p.x;
+                let b = w.body_transform(pair[1]).unwrap().p.x;
+                assert!((0.19..0.21).contains(&(b - a)), "{a} {b}");
+            }
+        }
+    }
+}

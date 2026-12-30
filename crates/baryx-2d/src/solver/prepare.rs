@@ -18,7 +18,6 @@ pub(crate) struct PreparedStep2d {
     pub step_index: u64,
     pub h: f32,
     pub inv_h: f32,
-    pub gravity: Vec2,
     pub max_ang_speed_normal: f32,
     pub max_ang_speed_bullet: f32,
     pub simd_level: SimdLevel,
@@ -34,7 +33,6 @@ impl Default for PreparedStep2d {
             step_index: 0,
             h: 0.0,
             inv_h: 0.0,
-            gravity: Vec2::ZERO,
             max_ang_speed_normal: 0.0,
             max_ang_speed_bullet: 0.0,
             simd_level: SimdLevel::Scalar4,
@@ -60,6 +58,7 @@ pub(crate) fn prepare_2d_step(
     contacts: &[ContactRecord2d],
     joints: &[JointRecord2d],
     graph: &ConstraintGraph,
+    has_custom: bool,
     scratch: &mut ScratchSolver2d,
     pairs_by_color: &mut ColorPairs,
     scheduler: &dyn TaskScheduler,
@@ -101,6 +100,8 @@ pub(crate) fn prepare_2d_step(
             .contacts
             .is_valid_for(scratch.awake_states.len(), scratch.readonly_states.len())
     {
+        plan.stages.clear();
+        plan.has_joints = false;
         plan.reverse.clear();
         plan.reverse.resize(contacts.len(), usize::MAX);
         let ranges = &mut pairs_by_color.ranges;
@@ -108,34 +109,48 @@ pub(crate) fn prepare_2d_step(
         let batches = &mut scratch.batches;
         pairs_by_color.contacts.rebuild(|pairs| {
             pairs.clear();
-            for (c, (stage, bucket)) in graph.ordered_color_stages().enumerate() {
+            for (stage, bucket) in graph.ordered_color_stages() {
                 let spill = matches!(
                     stage,
                     ColorStage::DynamicOverflow | ColorStage::StaticOverflow
                 );
+                if bucket.contacts.is_empty() && bucket.joints.is_empty() && !(spill && has_custom)
+                {
+                    continue;
+                }
+                plan.has_joints |= !bucket.joints.is_empty();
                 let width = if spill { 1 } else { WIDE };
                 let first = pairs.len();
-                plan.proof_start[c] = ranges.len();
-                plan.static_a[c] = true;
-                plan.static_b[c] = true;
+                let proof_start = ranges.len();
+                let mut static_a = true;
+                let mut static_b = true;
                 for group in bucket.contacts.chunks(width) {
                     let index = pairs.len();
                     if index == batches.len() {
                         batches.push(SimdContactBatch2d::default());
+                        scratch.cold.push(ColdContactBatch2d::default());
+                        scratch.impacts.push(ImpactBatch::default());
                     }
                     let batch = &mut batches[index];
                     if group.len() < batch.lane_count as usize {
                         *batch = SimdContactBatch2d::default();
+                        scratch.cold[index] = ColdContactBatch2d::default();
+                        scratch.impacts[index] = ImpactBatch::default();
                     }
+                    batch.index = index;
+                    scratch.impacts[index].index = index;
                     batch.lane_count = group.len() as u8;
+                    batch.dynamic = group.len() == WIDE;
                     let mut pair = ([STATIC_DUMMY_ENCODED; WIDE], [STATIC_DUMMY_ENCODED; WIDE]);
                     for (lane, &ci) in group.iter().enumerate() {
                         let contact = &contacts[ci as usize];
                         pair.0[lane] = scratch.body_to_encoded[contact.body_a.index as usize];
                         pair.1[lane] = scratch.body_to_encoded[contact.body_b.index as usize];
-                        plan.static_a[c] &= pair.0[lane] == STATIC_DUMMY_ENCODED;
-                        plan.static_b[c] &= pair.1[lane] == STATIC_DUMMY_ENCODED;
-                        batch.contact_indices[lane] = ci;
+                        static_a &= pair.0[lane] == STATIC_DUMMY_ENCODED;
+                        static_b &= pair.1[lane] == STATIC_DUMMY_ENCODED;
+                        batch.dynamic &=
+                            is_dynamic_state(pair.0[lane]) && is_dynamic_state(pair.1[lane]);
+                        scratch.cold[index].indices[lane] = ci;
                         plan.reverse[ci as usize] = index * WIDE + lane;
                     }
                     pairs.push(pair);
@@ -143,12 +158,23 @@ pub(crate) fn prepare_2d_step(
                         ranges.push((index, index + 1, true));
                     }
                 }
-                plan.spans[c] = first..pairs.len();
+                plan.stages.push(ActiveStage {
+                    color: stage,
+                    contacts: bucket.contacts.len(),
+                    joints: bucket.joints.len(),
+                    start: first,
+                    end: pairs.len(),
+                    proof_start,
+                    static_a,
+                    static_b,
+                });
                 if !spill && first < pairs.len() {
                     ranges.push((first, pairs.len(), true));
                 }
             }
             batches.truncate(pairs.len());
+            scratch.cold.truncate(pairs.len());
+            scratch.impacts.truncate(pairs.len());
             Ok(())
         })?;
         pairs_by_color.contacts.verify_stages(
@@ -167,13 +193,21 @@ pub(crate) fn prepare_2d_step(
         8
     };
     scratch.invariants.clear();
+    scratch.velocity.clear();
+    scratch.velocity.reserve(scratch.dynamic_awake_bodies.len());
     if !scratch.batches.is_empty() {
-        scratch.invariants.extend(
-            scratch
-                .dynamic_awake_bodies
-                .iter()
-                .map(|&i| BodyInfo::new(&bodies[i as usize])),
-        );
+        scratch
+            .invariants
+            .reserve(scratch.dynamic_awake_bodies.len());
+    }
+    for &id in &scratch.dynamic_awake_bodies {
+        let b = &bodies[id as usize];
+        scratch
+            .velocity
+            .push(integrate::VelocityStep::new(b, gravity, h));
+        if !scratch.batches.is_empty() {
+            scratch.invariants.push(BodyInfo::new(b));
+        }
     }
     let info = |enc, index: usize| {
         if is_dynamic_state(enc) {
@@ -182,34 +216,42 @@ pub(crate) fn prepare_2d_step(
             BodyInfo::new(&bodies[index])
         }
     };
-    let stage_contacts = |base: usize, batches: &mut [SimdContactBatch2d]| {
+    let stage_contacts = |base: usize,
+                          batches: &mut [SimdContactBatch2d],
+                          cold: &mut [ColdContactBatch2d],
+                          impacts: &mut [ImpactBatch]| {
         let mut local_bounce = false;
-        for (batch, pair) in batches.iter_mut().zip(&indices[base..]) {
+        for (((batch, pair), cold), impact) in batches
+            .iter_mut()
+            .zip(&indices[base..])
+            .zip(cold)
+            .zip(impacts)
+        {
+            batch.shared_arms = false;
+            batch.isotropic = true;
             batch.needs_rolling = false;
             let wide = batch.lane_count as usize == WIDE
-                && batch
-                    .contact_indices
+                && cold
+                    .indices
                     .iter()
                     .all(|&i| contacts[i as usize].manifold.point_count == 2);
-            for lane in 0..batch.lane_count as usize {
-                let contact = &contacts[batch.contact_indices[lane] as usize];
+            // Full dynamic batches have no dummy or read-only gathers. Keep
+            // their fixed-trip loop separate from scalar point and spill work.
+            let mut inputs = [AnchorInputs::default(); 2];
+            let mut stage_lane = |lane: usize,
+                                  ba: BodyInfo,
+                                  bb: BodyInfo,
+                                  sa: BodyState2d,
+                                  sb: BodyState2d,
+                                  mut soft: Softness,
+                                  two_points: bool| {
+                let contact = &contacts[cold.indices[lane] as usize];
                 let warm_scale = impulse_scale(h, contact.last_h, warm_scale);
-                let ba_idx = contact.body_a.index as usize;
-                let bb_idx = contact.body_b.index as usize;
-                let enc_a = pair.0[lane];
-                let enc_b = pair.1[lane];
-                let ba = info(enc_a, ba_idx);
-                let bb = info(enc_b, bb_idx);
-                let mut soft = if !is_dynamic_state(enc_a) || !is_dynamic_state(enc_b) {
-                    static_softness
-                } else {
-                    dyn_softness
-                };
-
                 let n = contact.manifold.normal;
-                let t = Vec2::new(n.y, -n.x);
                 batch.normal_x[lane] = n.x;
                 batch.normal_y[lane] = n.y;
+                batch.isotropic &= ba.mobility.x.to_bits() == ba.mobility.y.to_bits()
+                    && bb.mobility.x.to_bits() == bb.mobility.y.to_bits();
                 batch.inv_mass_ax[lane] = ba.mobility.x;
                 batch.inv_mass_ay[lane] = ba.mobility.y;
                 batch.inv_i_a[lane] = ba.inv_inertia;
@@ -217,31 +259,40 @@ pub(crate) fn prepare_2d_step(
                 batch.inv_mass_by[lane] = bb.mobility.y;
                 batch.inv_i_b[lane] = bb.inv_inertia;
                 batch.friction[lane] = contact.friction;
-                batch.restitution[lane] = contact.restitution;
+                impact.restitution[lane] = contact.restitution;
                 local_bounce |= contact.restitution > 0.;
-                batch.rolling_resistance[lane] = contact.rolling_resistance;
                 let old_roll = warm_scale * contact.manifold.rolling_impulse;
                 batch.rolling_impulse[lane] = old_roll;
-                let rolling = contact.rolling_resistance != 0.0 || old_roll != 0.0;
-                batch.needs_rolling |= rolling;
-                let k_roll = ba.inv_inertia + bb.inv_inertia;
-                batch.rolling_mass[lane] = if rolling && k_roll > 0.0 {
-                    1.0 / k_roll
-                } else {
-                    0.0
-                };
+                batch.needs_rolling |= contact.rolling_resistance != 0.0 || old_roll != 0.0;
                 batch.tangent_speed[lane] = contact.tangent_speed;
                 batch.bias_rate[lane] = soft.bias_rate;
-                let mut an = [0.; 2];
-                let mut bn = [0.; 2];
 
-                let sa = read_scalar_state(enc_a, &scratch.awake_states, &scratch.readonly_states);
-                let sb = read_scalar_state(enc_b, &scratch.awake_states, &scratch.readonly_states);
-
-                let mass_sum = ba.inverse_mass_along(n) + bb.inverse_mass_along(n);
-                let tangent_sum = ba.inverse_mass_along(t) + bb.inverse_mass_along(t);
                 let rad_a = shape_skin_radius(&shapes[contact.shape_a.index as usize].shape);
                 let rad_b = shape_skin_radius(&shapes[contact.shape_b.index as usize].shape);
+                if two_points {
+                    inputs[0].set(lane, ba, sa, rad_a);
+                    inputs[1].set(lane, bb, sb, rad_b);
+                    for (pt, mp) in batch.points.iter_mut().zip(&contact.manifold.points) {
+                        // Stage center-relative arms in place for the wide rotation.
+                        let a = mp.local_anchor_a - ba.local_center;
+                        let b = mp.local_anchor_b - bb.local_center;
+                        pt.r_ax[lane] = a.x;
+                        pt.r_ay[lane] = a.y;
+                        pt.r_bx[lane] = b.x;
+                        pt.r_by[lane] = b.y;
+                        pt.base_sep[lane] = mp.separation;
+                        pt.normal_impulse[lane] = warm_scale * mp.normal_impulse;
+                        pt.tangent_impulse[lane] = warm_scale * mp.tangent_impulse;
+                    }
+                    batch.mass_scale[lane] = soft.mass_scale;
+                    batch.impulse_scale[lane] = soft.impulse_scale;
+                    return;
+                }
+                let t = Vec2::new(n.y, -n.x);
+                let mut an = [0.; 2];
+                let mut bn = [0.; 2];
+                let mass_sum = ba.inverse_mass_along(n) + bb.inverse_mass_along(n);
+                let tangent_sum = ba.inverse_mass_along(t) + bb.inverse_mass_along(t);
                 for p_idx in 0..(contact.manifold.point_count as usize).min(2) {
                     let mp = &contact.manifold.points[p_idx];
                     let r_a = ba.q.rotate(mp.local_anchor_a - ba.local_center);
@@ -249,19 +300,20 @@ pub(crate) fn prepare_2d_step(
                     let sep_r_a = r_a - n * rad_a;
                     let sep_r_b = r_b + n * rad_b;
                     let pt = &mut batch.points[p_idx];
+                    let arms = &mut cold.arms[p_idx];
+                    let hit = &mut impact.points[p_idx];
                     pt.r_ax[lane] = r_a.x;
                     pt.r_ay[lane] = r_a.y;
                     pt.r_bx[lane] = r_b.x;
                     pt.r_by[lane] = r_b.y;
-                    pt.sep_r_ax[lane] = sep_r_a.x;
-                    pt.sep_r_ay[lane] = sep_r_a.y;
-                    pt.sep_r_bx[lane] = sep_r_b.x;
-                    pt.sep_r_by[lane] = sep_r_b.y;
+                    arms.r_ax[lane] = sep_r_a.x;
+                    arms.r_ay[lane] = sep_r_a.y;
+                    arms.r_bx[lane] = sep_r_b.x;
+                    arms.r_by[lane] = sep_r_b.y;
                     // Keep the measured gap independent of the magnitude of either arm.
                     pt.base_sep[lane] = mp.separation;
-                    pt.compression[lane] = 0.;
                     pt.separation[lane] = mp.separation;
-                    if !wide {
+                    {
                         let rn_a = r_a.perp_dot(n);
                         let rn_b = r_b.perp_dot(n);
                         an[p_idx] = rn_a;
@@ -281,16 +333,10 @@ pub(crate) fn prepare_2d_step(
                     pt.normal_impulse[lane] = warm_scale * mp.normal_impulse;
                     pt.tangent_impulse[lane] = warm_scale * mp.tangent_impulse;
                     pt.total_normal_impulse[lane] = 0.0;
-                    pt.restitution_impulse[lane] = 0.0;
 
                     let vra = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
                     let vrb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
-                    pt.rel_vel[lane] = n.dot(vrb - vra);
-                }
-                if wide {
-                    batch.mass_scale[lane] = soft.mass_scale;
-                    batch.impulse_scale[lane] = soft.impulse_scale;
-                    continue;
+                    hit.rel_vel[lane] = n.dot(vrb - vra);
                 }
                 if contact.manifold.point_count == 2 {
                     let block = NormalBlock::prepare(
@@ -312,54 +358,122 @@ pub(crate) fn prepare_2d_step(
                     batch.k11[lane] = 0.;
                     batch.inv_det[lane] = 0.;
                     let pt = &mut batch.points[1];
+                    let arms = &mut cold.arms[1];
+                    let hit = &mut impact.points[1];
                     pt.r_ax[lane] = 0.;
                     pt.r_ay[lane] = 0.;
                     pt.r_bx[lane] = 0.;
                     pt.r_by[lane] = 0.;
-                    pt.sep_r_ax[lane] = 0.;
-                    pt.sep_r_ay[lane] = 0.;
-                    pt.sep_r_bx[lane] = 0.;
-                    pt.sep_r_by[lane] = 0.;
+                    arms.r_ax[lane] = 0.;
+                    arms.r_ay[lane] = 0.;
+                    arms.r_bx[lane] = 0.;
+                    arms.r_by[lane] = 0.;
                     pt.base_sep[lane] = 0.;
                     pt.normal_mass[lane] = 0.;
                     pt.tangent_mass[lane] = 0.;
                     pt.normal_impulse[lane] = 0.;
                     pt.tangent_impulse[lane] = 0.;
                     pt.total_normal_impulse[lane] = 0.;
-                    pt.restitution_impulse[lane] = 0.;
                     pt.separation[lane] = 0.;
-                    pt.compression[lane] = 0.;
-                    pt.rel_vel[lane] = 0.;
+                    hit.rel_vel[lane] = 0.;
                 }
                 batch.mass_scale[lane] = soft.mass_scale;
                 batch.impulse_scale[lane] = soft.impulse_scale;
+            };
+            if wide && batch.dynamic {
+                for lane in 0..WIDE {
+                    let a = decode_state_index(pair.0[lane]);
+                    let b = decode_state_index(pair.1[lane]);
+                    stage_lane(
+                        lane,
+                        scratch.invariants[a],
+                        scratch.invariants[b],
+                        scratch.awake_states[a],
+                        scratch.awake_states[b],
+                        dyn_softness,
+                        true,
+                    );
+                }
+            } else {
+                for lane in 0..batch.lane_count as usize {
+                    let contact = &contacts[cold.indices[lane] as usize];
+                    let a = pair.0[lane];
+                    let b = pair.1[lane];
+                    let soft = if is_dynamic_state(a) && is_dynamic_state(b) {
+                        dyn_softness
+                    } else {
+                        static_softness
+                    };
+                    stage_lane(
+                        lane,
+                        info(a, contact.body_a.index as usize),
+                        info(b, contact.body_b.index as usize),
+                        read_scalar_state(a, &scratch.awake_states, &scratch.readonly_states),
+                        read_scalar_state(b, &scratch.awake_states, &scratch.readonly_states),
+                        soft,
+                        wide,
+                    );
+                }
+            }
+            if batch.needs_rolling {
+                for lane in 0..batch.lane_count as usize {
+                    let resistance = contacts[cold.indices[lane] as usize].rolling_resistance;
+                    let rolling = resistance != 0.0 || batch.rolling_impulse[lane] != 0.0;
+                    let k = batch.inv_i_a[lane] + batch.inv_i_b[lane];
+                    cold.rolling_resistance[lane] = resistance;
+                    cold.rolling_mass[lane] = if rolling && k > 0. { 1. / k } else { 0. };
+                }
             }
             if wide {
-                dispatch_simd(simd_level, MassKernel(batch, h));
+                dispatch_simd(
+                    simd_level,
+                    AnchorKernel {
+                        batch,
+                        cold,
+                        impact,
+                        inputs: &inputs,
+                        h,
+                    },
+                );
             }
             // Prove the common path once for all passes. The determinant
             // guard remains mandatory even on a full two-point manifold.
-            batch.simple_block = wide
-                && !batch.needs_rolling
-                && batch.restitution.iter().all(|&r| r == 0.)
-                && batch.inv_det.iter().all(|&d| d > 0.);
+            batch.simple_block = wide && batch.inv_det.iter().all(|&d| d > 0.);
         }
         if local_bounce {
             bounce.store(true, Ordering::Relaxed);
         }
     };
-    if let Some(gang) = session {
-        gang.for_each_dense(&mut scratch.batches, grain, stage_contacts)?;
-    } else {
-        baryx_core::disjoint::for_each_dense_chunk(
+    let mut prepare = |gang: &mut SolverGang<'_>| {
+        gang.for_each_dense_triple(
             &mut scratch.batches,
+            &mut scratch.cold,
+            &mut scratch.impacts,
             grain,
-            baryx_core::scheduler::TaskKind::SolverGang,
-            scheduler,
             stage_contacts,
+        )
+    };
+    if let Some(gang) = session {
+        prepare(gang)?;
+    } else if !indices.is_empty() {
+        run_solver_gang(
+            if grain >= indices.len() {
+                &crate::InlineScheduler
+            } else {
+                scheduler
+            },
+            prepare,
         )?;
     }
     let bounce = bounce.into_inner();
+    if bounce {
+        for impact in &mut scratch.impacts {
+            for hit in &mut impact.points {
+                hit.compression = [0.; WIDE];
+                hit.restitution_impulse = [0.; WIDE];
+            }
+        }
+    }
     let stage = JointStage {
         scheduler,
         cutoff: config.min_parallel_color_constraints,
@@ -367,7 +481,9 @@ pub(crate) fn prepare_2d_step(
         h,
         warm_scale,
     };
-    stage.prepare_data(graph, &mut pairs_by_color.joints, scratch, bodies, joints)?;
+    if scratch.plan.has_joints {
+        stage.prepare_data(graph, &mut pairs_by_color.joints, scratch, bodies, joints)?;
+    }
 
     scratch.awake_travel.clear();
     scratch.awake_travel.resize(scratch.awake_states.len(), 0.);
@@ -381,7 +497,6 @@ pub(crate) fn prepare_2d_step(
         step_index,
         h,
         inv_h,
-        gravity,
         max_ang_speed_normal,
         max_ang_speed_bullet,
         simd_level,
@@ -398,7 +513,6 @@ pub(super) struct BodyInfo {
     local_center: Vec2,
     mobility: Vec2,
     inv_inertia: f32,
-    pub(super) limits: (f32, f32),
 }
 impl BodyInfo {
     fn new(b: &BodyData2d) -> Self {
@@ -407,13 +521,97 @@ impl BodyInfo {
             local_center: b.local_center,
             mobility: b.mobility(),
             inv_inertia: b.inv_inertia,
-            limits: b.velocity_limits,
         }
     }
     fn inverse_mass_along(self, n: Vec2) -> f32 {
         crate::body::projected_mass(self.mobility, n)
     }
 }
+#[derive(Default, Clone, Copy)]
+struct AnchorInputs {
+    cos: [f32; WIDE],
+    sin: [f32; WIDE],
+    vx: [f32; WIDE],
+    vy: [f32; WIDE],
+    w: [f32; WIDE],
+    radius: [f32; WIDE],
+}
+impl AnchorInputs {
+    #[inline(always)]
+    fn set(&mut self, i: usize, body: BodyInfo, state: BodyState2d, radius: f32) {
+        self.cos[i] = body.q.cos;
+        self.sin[i] = body.q.sin;
+        self.vx[i] = state.lin_vel.x;
+        self.vy[i] = state.lin_vel.y;
+        self.w[i] = state.ang_vel;
+        self.radius[i] = radius;
+    }
+}
+struct AnchorKernel<'a> {
+    batch: &'a mut SimdContactBatch2d,
+    cold: &'a mut ColdContactBatch2d,
+    impact: &'a mut ImpactBatch,
+    inputs: &'a [AnchorInputs; 2],
+    h: f32,
+}
+impl SimdDispatch for AnchorKernel<'_> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        let batch = self.batch;
+        let [a, b] = self.inputs;
+        let zero = s.splat_f32(0.);
+        let mut separate = false;
+        for (pt, hit) in batch.points.iter_mut().zip(&mut self.impact.points) {
+            pt.total_normal_impulse = [0.; WIDE];
+            pt.separation = pt.base_sep;
+
+            for off in (0..WIDE).step_by(S::LANES) {
+                let load = |v: &[f32; WIDE]| s.load_f32s(&v[off..]);
+                let endpoint = |body: &AnchorInputs, x: &mut [f32; WIDE], y: &mut [f32; WIDE]| {
+                    let (c, sn) = (load(&body.cos), load(&body.sin));
+                    let (u, v) = (load(x), load(y));
+                    let rx = s.sub(s.mul(c, u), s.mul(sn, v));
+                    let ry = s.add(s.mul(sn, u), s.mul(c, v));
+                    s.store_f32s(rx, &mut x[off..]);
+                    s.store_f32s(ry, &mut y[off..]);
+                    // Keep the negation before multiplication and the two point
+                    // velocities before subtraction, as in the scalar hit metric.
+                    let w = load(&body.w);
+                    let vx = s.add(load(&body.vx), s.mul(s.neg(w), ry));
+                    let vy = s.add(load(&body.vy), s.mul(w, rx));
+                    // Adding a signed zero can change the sign of a zero arm.
+                    let needs_core = s.mask_or(
+                        s.mask_not(s.cmp_eq(load(&body.radius), zero)),
+                        s.mask_or(s.cmp_eq(rx, zero), s.cmp_eq(ry, zero)),
+                    );
+                    (vx, vy, needs_core)
+                };
+                let (ax, ay, ma) = endpoint(a, &mut pt.r_ax, &mut pt.r_ay);
+                let (bx, by, mb) = endpoint(b, &mut pt.r_bx, &mut pt.r_by);
+                separate |= s.any_true(s.mask_or(ma, mb));
+                let v = s.add(
+                    s.mul(load(&batch.normal_x), s.sub(bx, ax)),
+                    s.mul(load(&batch.normal_y), s.sub(by, ay)),
+                );
+                s.store_f32s(v, &mut hit.rel_vel[off..]);
+            }
+        }
+        batch.shared_arms = !separate;
+        if separate {
+            for (pt, arms) in batch.points.iter().zip(&mut self.cold.arms) {
+                for i in 0..WIDE {
+                    arms.r_ax[i] = pt.r_ax[i] - batch.normal_x[i] * a.radius[i];
+                    arms.r_ay[i] = pt.r_ay[i] - batch.normal_y[i] * a.radius[i];
+                    arms.r_bx[i] = pt.r_bx[i] + batch.normal_x[i] * b.radius[i];
+                    arms.r_by[i] = pt.r_by[i] + batch.normal_y[i] * b.radius[i];
+                }
+            }
+        }
+        MassKernel(batch, self.h).call(s);
+    }
+}
+
 pub(super) struct MassKernel<'a>(pub(super) &'a mut SimdContactBatch2d, pub(super) f32);
 impl SimdDispatch for MassKernel<'_> {
     type Output = ();
@@ -441,10 +639,16 @@ impl SimdDispatch for MassKernel<'_> {
             let ay = load(&batch.inv_mass_ay);
             let bx = load(&batch.inv_mass_bx);
             let by = load(&batch.inv_mass_by);
-            let ma = projected(ax, ay, nx, ny);
-            let mb = projected(bx, by, nx, ny);
+            let (ma, mb, mt) = if batch.isotropic {
+                (ax, bx, s.add(ax, bx))
+            } else {
+                (
+                    projected(ax, ay, nx, ny),
+                    projected(bx, by, nx, ny),
+                    s.add(projected(ax, ay, tx, ty), projected(bx, by, tx, ty)),
+                )
+            };
             let mn = s.add(ma, mb);
-            let mt = s.add(projected(ax, ay, tx, ty), projected(bx, by, tx, ty));
             let ia = load(&batch.inv_i_a);
             let ib = load(&batch.inv_i_b);
             let mut an = [zero; 2];
@@ -525,6 +729,153 @@ impl SimdDispatch for MassKernel<'_> {
                 s.select(valid, s.div(one, det), zero),
                 &mut batch.inv_det[off..],
             );
+        }
+    }
+}
+
+#[test]
+fn wide_arms_and_approach_speed_preserve_scalar_evaluation_order() {
+    use baryx_foundation::simd::SimdMode;
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        for rounded in [false, true] {
+            let mut batch = SimdContactBatch2d::default();
+            let mut cold = ColdContactBatch2d::default();
+            let mut impact = ImpactBatch::default();
+            let mut inputs = [AnchorInputs::default(); 2];
+            let mut expected = [[0.; WIDE]; 2];
+            for i in 0..WIDE {
+                let n = Rot2::from_radians(i as f32 * 0.21).rotate(Vec2::Y);
+                batch.normal_x[i] = n.x;
+                batch.normal_y[i] = n.y;
+                let q = Rot2::from_radians(i as f32 * -0.19);
+                let v = Vec2::new(0.31 * i as f32, -0.4);
+                let w = 0.123 * i as f32;
+                for (j, body) in inputs.iter_mut().enumerate() {
+                    body.cos[i] = q.cos;
+                    body.sin[i] = q.sin;
+                    body.vx[i] = v.x;
+                    body.vy[i] = v.y;
+                    body.w[i] = if j == 0 { w } else { -w };
+                    body.radius[i] = if rounded && i == 2 { 0.125 } else { 0. };
+                }
+                for (j, pt) in batch.points.iter_mut().enumerate() {
+                    let x = if rounded && i == 0 { -0. } else { 0.48 };
+                    let y = if j == 0 { 0.29 } else { -0.6 };
+                    pt.r_ax[i] = x;
+                    pt.r_ay[i] = y;
+                    pt.r_bx[i] = -x;
+                    pt.r_by[i] = y;
+                    let a = q.rotate(Vec2::new(x, y));
+                    let b = q.rotate(Vec2::new(-x, y));
+                    let va = v + Vec2::new(-w * a.y, w * a.x);
+                    let vb = v + Vec2::new(w * b.y, -w * b.x);
+                    expected[j][i] = n.dot(vb - va);
+                }
+            }
+            dispatch_simd(
+                SimdLevel::resolve(mode),
+                AnchorKernel {
+                    batch: &mut batch,
+                    cold: &mut cold,
+                    impact: &mut impact,
+                    inputs: &inputs,
+                    h: 1. / 240.,
+                },
+            );
+            assert_eq!(batch.shared_arms, !rounded);
+            for (point, expected) in impact.points.iter().zip(expected) {
+                assert_eq!(point.rel_vel.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+            if rounded {
+                for (pt, arms) in batch.points.iter().zip(&cold.arms) {
+                    for i in 0..WIDE {
+                        assert_eq!(
+                            arms.r_ax[i].to_bits(),
+                            (pt.r_ax[i] - batch.normal_x[i] * inputs[0].radius[i]).to_bits()
+                        );
+                        assert_eq!(
+                            arms.r_by[i].to_bits(),
+                            (pt.r_by[i] + batch.normal_y[i] * inputs[1].radius[i]).to_bits()
+                        );
+                    }
+                }
+            }
+        }
+
+        // Zero-radius signed-zero arm guard: even with all radii == 0, a single lane
+        // having a rotated arm equal to -0.0 must disable `shared_arms` so separate
+        // subtraction matches scalar bits identically across all SIMD backends.
+        let mut batch = SimdContactBatch2d::default();
+        let mut cold = ColdContactBatch2d::default();
+        let mut impact = ImpactBatch::default();
+        let mut inputs = [AnchorInputs::default(); 2];
+        let mut expected = [[0.0_f32; WIDE]; 2];
+        for i in 0..WIDE {
+            let n = Vec2::new(1.0, 0.0);
+            batch.normal_x[i] = n.x;
+            batch.normal_y[i] = n.y;
+            for (j, body) in inputs.iter_mut().enumerate() {
+                body.cos[i] = 1.0;
+                body.sin[i] = 0.0;
+                body.vx[i] = 0.25 * (i as f32);
+                body.vy[i] = -0.5;
+                body.w[i] = if j == 0 { 0.1 } else { -0.1 };
+                body.radius[i] = 0.0;
+            }
+            for (j, pt) in batch.points.iter_mut().enumerate() {
+                let x = if i == 3 && j == 0 { -0.0 } else { 0.4 };
+                let y = if j == 0 { 0.3 } else { -0.3 };
+                pt.r_ax[i] = x;
+                pt.r_ay[i] = y;
+                pt.r_bx[i] = -x;
+                pt.r_by[i] = y;
+                let va = Vec2::new(
+                    inputs[0].vx[i] - inputs[0].w[i] * y,
+                    inputs[0].vy[i] + inputs[0].w[i] * x,
+                );
+                let vb = Vec2::new(
+                    inputs[1].vx[i] - inputs[1].w[i] * y,
+                    inputs[1].vy[i] + inputs[1].w[i] * (-x),
+                );
+                expected[j][i] = n.dot(vb - va);
+            }
+        }
+        dispatch_simd(
+            SimdLevel::resolve(mode),
+            AnchorKernel {
+                batch: &mut batch,
+                cold: &mut cold,
+                impact: &mut impact,
+                inputs: &inputs,
+                h: 1.0 / 240.0,
+            },
+        );
+        assert!(
+            !batch.shared_arms,
+            "zero-radius batch with -0.0 rotated arm must disable shared_arms"
+        );
+        for (point, expected) in impact.points.iter().zip(expected) {
+            assert_eq!(point.rel_vel.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+        for (pt, arms) in batch.points.iter().zip(&cold.arms) {
+            for i in 0..WIDE {
+                assert_eq!(
+                    arms.r_ax[i].to_bits(),
+                    (pt.r_ax[i] - batch.normal_x[i] * 0.0).to_bits()
+                );
+                assert_eq!(
+                    arms.r_ay[i].to_bits(),
+                    (pt.r_ay[i] - batch.normal_y[i] * 0.0).to_bits()
+                );
+                assert_eq!(
+                    arms.r_bx[i].to_bits(),
+                    (pt.r_bx[i] + batch.normal_x[i] * 0.0).to_bits()
+                );
+                assert_eq!(
+                    arms.r_by[i].to_bits(),
+                    (pt.r_by[i] + batch.normal_y[i] * 0.0).to_bits()
+                );
+            }
         }
     }
 }

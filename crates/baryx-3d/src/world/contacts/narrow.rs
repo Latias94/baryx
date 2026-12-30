@@ -306,6 +306,7 @@ impl NarrowBlock {
                             *saved = ids;
                             *cache = Default::default();
                         }
+                        cache.bind_patch_slot(slot as u8);
                         geom::manifold::visit_cached_trimesh_3d_with_scratch(
                             other,
                             query,

@@ -394,12 +394,14 @@ impl Cast<'_> {
         let (min_a1, max_a1) = quantize_interval(
             base[A1],
             step[A1],
+            self.mesh.accel.inverse[A1],
             narrow_down_f32(o[A1]),
             narrow_up_f32(o[A1]),
         )?;
         let (min_a2, max_a2) = quantize_interval(
             base[A2],
             step[A2],
+            self.mesh.accel.inverse[A2],
             narrow_down_f32(o[A2]),
             narrow_up_f32(o[A2]),
         )?;
@@ -440,7 +442,13 @@ impl Cast<'_> {
                 narrow_up_f32(end),
             )
         };
-        let (min_k, max_k) = quantize_interval(axis_base, axis_step, seg_lo, seg_hi)?;
+        let (min_k, max_k) = quantize_interval(
+            axis_base,
+            axis_step,
+            self.mesh.accel.inverse[AXIS],
+            seg_lo,
+            seg_hi,
+        )?;
 
         let mut min_q = [0u16; 3];
         let mut max_q = [0u16; 3];
@@ -464,7 +472,7 @@ impl Cast<'_> {
         let tree = &self.mesh.accel;
         let mut stack = [(0u16, 0u32); STACK];
         let mut len = 0usize;
-        let mut id = (tree.nodes.len() - 1) as u32;
+        let mut id = tree.axial_entry(AXIS, (min_a1, max_a1), (min_a2, max_a2));
         let mut best: Option<(f64, u32, Vec3)> = None;
 
         loop {
@@ -481,6 +489,9 @@ impl Cast<'_> {
                     eo_j_v,
                     &mut best,
                 );
+                if len == 0 {
+                    return best;
+                }
                 if self.limit < old_limit && axis_step != 0.0 {
                     let slack = axial_end_slack(self.limit);
                     if NEGATIVE {
@@ -497,7 +508,7 @@ impl Cast<'_> {
                         min_q[AXIS] = if lo <= axis_base {
                             0
                         } else {
-                            Threshold::first_ge(axis_base, axis_step, lo)
+                            Threshold::first_ge(axis_base, axis_step, tree.inverse[AXIS], lo)
                         };
                     } else {
                         let end = if self.limit == 0.0 {
@@ -512,7 +523,7 @@ impl Cast<'_> {
                         max_q[AXIS] = if hi >= axis_top {
                             u16::MAX
                         } else {
-                            Threshold::last_le(axis_base, axis_step, hi)
+                            Threshold::last_le(axis_base, axis_step, tree.inverse[AXIS], hi)
                         };
                     }
                 }
@@ -751,6 +762,7 @@ impl Simd4Dispatch for Cast<'_> {
                     let (lo_q, hi_q) = quantize_interval(
                         base[k],
                         step[k],
+                        self.mesh.accel.inverse[k],
                         narrow_down_f32(o[k]),
                         narrow_up_f32(o[k]),
                     )?;

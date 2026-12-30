@@ -46,10 +46,18 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
                     let ny = s.load_f32s(&batch.normal_y[off..]);
 
                     let m_a = s.load_f32s(&batch.inv_mass_ax[off..]);
-                    let m_ay = s.load_f32s(&batch.inv_mass_ay[off..]);
+                    let m_ay = if batch.isotropic {
+                        m_a
+                    } else {
+                        s.load_f32s(&batch.inv_mass_ay[off..])
+                    };
                     let i_a = s.load_f32s(&batch.inv_i_a[off..]);
                     let m_b = s.load_f32s(&batch.inv_mass_bx[off..]);
-                    let m_by = s.load_f32s(&batch.inv_mass_by[off..]);
+                    let m_by = if batch.isotropic {
+                        m_b
+                    } else {
+                        s.load_f32s(&batch.inv_mass_by[off..])
+                    };
                     let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
                     for pt in &mut batch.points {
@@ -243,10 +251,18 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     let nx = s.load_f32s(&batch.normal_x[off..]);
                     let ny = s.load_f32s(&batch.normal_y[off..]);
                     let m_a = s.load_f32s(&batch.inv_mass_ax[off..]);
-                    let m_ay = s.load_f32s(&batch.inv_mass_ay[off..]);
+                    let m_ay = if batch.isotropic {
+                        m_a
+                    } else {
+                        s.load_f32s(&batch.inv_mass_ay[off..])
+                    };
                     let i_a = s.load_f32s(&batch.inv_i_a[off..]);
                     let m_b = s.load_f32s(&batch.inv_mass_bx[off..]);
-                    let m_by = s.load_f32s(&batch.inv_mass_by[off..]);
+                    let m_by = if batch.isotropic {
+                        m_b
+                    } else {
+                        s.load_f32s(&batch.inv_mass_by[off..])
+                    };
                     let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
                     let bias_rate = s.load_f32s(&batch.bias_rate[off..]);
@@ -396,6 +412,7 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
 }
 
 pub(super) struct SolveContacts2dKernel<'a> {
+    pub(super) cold: &'a [ColdContactBatch2d],
     pub(super) static_a: bool,
     pub(super) static_b: bool,
     pub(super) slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
@@ -460,10 +477,18 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     let ty = s.neg(nx);
 
                     let m_a = s.load_f32s(&batch.inv_mass_ax[off..]);
-                    let m_ay = s.load_f32s(&batch.inv_mass_ay[off..]);
+                    let m_ay = if batch.isotropic {
+                        m_a
+                    } else {
+                        s.load_f32s(&batch.inv_mass_ay[off..])
+                    };
                     let i_a = s.load_f32s(&batch.inv_i_a[off..]);
                     let m_b = s.load_f32s(&batch.inv_mass_bx[off..]);
-                    let m_by = s.load_f32s(&batch.inv_mass_by[off..]);
+                    let m_by = if batch.isotropic {
+                        m_b
+                    } else {
+                        s.load_f32s(&batch.inv_mass_by[off..])
+                    };
                     let i_b = s.load_f32s(&batch.inv_i_b[off..]);
                     let friction = s.load_f32s(&batch.friction[off..]);
                     let tangent_speed = s.load_f32s(&batch.tangent_speed[off..]);
@@ -483,10 +508,17 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
                     let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
 
-                    let srax0 = s.load_f32s(&batch.points[0].sep_r_ax[off..]);
-                    let sray0 = s.load_f32s(&batch.points[0].sep_r_ay[off..]);
-                    let srbx0 = s.load_f32s(&batch.points[0].sep_r_bx[off..]);
-                    let srby0 = s.load_f32s(&batch.points[0].sep_r_by[off..]);
+                    let (srax0, sray0, srbx0, srby0) = if batch.shared_arms {
+                        (rax0, ray0, rbx0, rby0)
+                    } else {
+                        let arms = &self.cold[batch.index].arms[0];
+                        (
+                            s.load_f32s(&arms.r_ax[off..]),
+                            s.load_f32s(&arms.r_ay[off..]),
+                            s.load_f32s(&arms.r_bx[off..]),
+                            s.load_f32s(&arms.r_by[off..]),
+                        )
+                    };
                     let rot_ax0 = s.sub(s.mul(qac, srax0), s.mul(qas, sray0));
                     let rot_ay0 = s.add(s.mul(qas, srax0), s.mul(qac, sray0));
                     let rot_bx0 = s.sub(s.mul(qbc, srbx0), s.mul(qbs, srby0));
@@ -500,10 +532,17 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     s.store_f32s(sep0, &mut batch.points[0].separation[off..]);
                     let sb0 = s.select(s.cmp_gt(sep0, zero), s.mul(sep0, inv_h_v), zero);
 
-                    let srax1 = s.load_f32s(&batch.points[1].sep_r_ax[off..]);
-                    let sray1 = s.load_f32s(&batch.points[1].sep_r_ay[off..]);
-                    let srbx1 = s.load_f32s(&batch.points[1].sep_r_bx[off..]);
-                    let srby1 = s.load_f32s(&batch.points[1].sep_r_by[off..]);
+                    let (srax1, sray1, srbx1, srby1) = if batch.shared_arms {
+                        (rax1, ray1, rbx1, rby1)
+                    } else {
+                        let arms = &self.cold[batch.index].arms[1];
+                        (
+                            s.load_f32s(&arms.r_ax[off..]),
+                            s.load_f32s(&arms.r_ay[off..]),
+                            s.load_f32s(&arms.r_bx[off..]),
+                            s.load_f32s(&arms.r_by[off..]),
+                        )
+                    };
                     let rot_ax1 = s.sub(s.mul(qac, srax1), s.mul(qas, sray1));
                     let rot_ay1 = s.add(s.mul(qas, srax1), s.mul(qac, sray1));
                     let rot_bx1 = s.sub(s.mul(qbc, srbx1), s.mul(qbs, srby1));
@@ -590,8 +629,9 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
 
                     if batch.needs_rolling {
                         let total_n_imp = s.add(next0, next1);
-                        let roll_res = s.load_f32s(&batch.rolling_resistance[off..]);
-                        let roll_mass = s.load_f32s(&batch.rolling_mass[off..]);
+                        let roll_res =
+                            s.load_f32s(&self.cold[batch.index].rolling_resistance[off..]);
+                        let roll_mass = s.load_f32s(&self.cold[batch.index].rolling_mass[off..]);
                         let old_roll = s.load_f32s(&batch.rolling_impulse[off..]);
                         let max_roll = s.mul(roll_res, total_n_imp);
                         let cand_roll = s.sub(old_roll, s.mul(roll_mass, s.sub(w_b, w_a)));

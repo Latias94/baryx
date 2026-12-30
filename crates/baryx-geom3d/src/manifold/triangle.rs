@@ -1,10 +1,10 @@
 use super::{
-    capsule::{Sweep, closest_segments, poly_sweep},
+    capsule::{LocalSweep, Sweep, closest_segments, local_poly_sweep},
     clip::{
         SupportingFace, clip_supporting_faces, supporting_face_along, supporting_face_triangle,
     },
     cylinder::enrich_poly_cylinder_face,
-    poly::{AXES, Core, Poly},
+    poly::{AXES, Core, HullGeometry, Poly},
     sat::{FaceAxis, box_witness, clip_faces, clip_prepared, coords, polys},
     types::{FeatureId3d, Manifold3d, edge_axis_bias},
 };
@@ -52,6 +52,13 @@ pub(super) struct MeshBox {
     extent: Vec3,
     corners: [Vec3; 8],
 }
+pub(super) struct WeldFootprint {
+    n: Vec3,
+    incident: usize,
+    verts: [Vec3; 4],
+    alignment: f32,
+    width2: f32,
+}
 impl MeshBox {
     pub(super) fn new(b: Box3d, t: Transform3) -> Self {
         let axes = AXES.map(|axis| t.q.rotate(axis));
@@ -65,28 +72,16 @@ impl MeshBox {
             corners: core::array::from_fn(|i| t.q.rotate(box_vertex(b.half_extents, i))),
         }
     }
-    // A shared plane can support the entire incident quad. Use its four
-    // corners only when every projected witness has a real owning triangle.
-    // Folds, exposed edges, partial coverage and deep contacts stay on SAT.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn welded_face(
+    // Both welds need a nearly aligned quad narrower than half of every
+    // triangle edge. Test the first face before material scans or certificates.
+    pub(super) fn footprint(
         &self,
-        faces: &[SurfaceTriangle],
-        bounds: Aabb3,
-        ta: Transform3,
+        first: &SurfaceTriangle,
         tb: Transform3,
-        limit: f32,
         one_sided: bool,
-        certificate: Option<&mut WeldPlane>,
-    ) -> Option<Manifold3d> {
-        let first = faces.first()?;
-        let origin = first.vertices[0];
+    ) -> Option<WeldFootprint> {
         let normal = first.normal;
-        let plane = origin + tb.p;
-        let offset = plane.dot(normal);
-        if one_sided && offset > coords(self.half).iter().copied().fold(0.0, max_f32) {
-            return None;
-        }
+        let offset = (first.vertices[0] + tb.p).dot(normal);
         let n = if !one_sided && offset > 0. {
             normal
         } else {
@@ -101,7 +96,7 @@ impl MeshBox {
                 incident = 2 * i + usize::from(d > 0.);
             }
         }
-        if alignment < 0.9999 {
+        if alignment <= 0.996 {
             return None;
         }
         let verts = BOX_FACES[incident].map(|i| self.corners[i]);
@@ -111,6 +106,52 @@ impl MeshBox {
             (verts[0] - verts[1]).length_squared(),
             (verts[0] - verts[3]).length_squared(),
         );
+        for i in 0..3 {
+            if (first.vertices[(i + 1) % 3] - first.vertices[i]).length_squared() <= 4. * width2 {
+                return None;
+            }
+        }
+        Some(WeldFootprint {
+            n,
+            incident,
+            verts,
+            alignment,
+            width2,
+        })
+    }
+    // A shared plane can support the entire incident quad. Use its four
+    // corners only when every projected witness has a real owning triangle.
+    // Folds, exposed edges, partial coverage and deep contacts stay on SAT.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn welded_face(
+        &self,
+        faces: &[SurfaceTriangle],
+        footprint: &WeldFootprint,
+        bounds: Aabb3,
+        ta: Transform3,
+        tb: Transform3,
+        limit: f32,
+        one_sided: bool,
+        certificate: Option<&mut WeldPlane>,
+    ) -> Option<Manifold3d> {
+        let WeldFootprint {
+            n,
+            incident,
+            verts,
+            alignment,
+            width2,
+        } = *footprint;
+        if alignment < 0.9999 {
+            return None;
+        }
+        let first = faces.first()?;
+        let origin = first.vertices[0];
+        let normal = first.normal;
+        let plane = origin + tb.p;
+        let offset = plane.dot(normal);
+        if one_sided && offset > coords(self.half).iter().copied().fold(0.0, max_f32) {
+            return None;
+        }
         let gaps = verts.map(|p| (plane - p).dot(n));
         let depth = min_f32(limit, min_f32(0.01, coords(self.half)[incident / 2] * 0.05));
         if gaps.iter().any(|&g| g > limit || g < -depth) {
@@ -187,6 +228,7 @@ impl MeshBox {
     pub(super) fn crease_face(
         &self,
         faces: &[SurfaceTriangle],
+        footprint: &WeldFootprint,
         ta: Transform3,
         tb: Transform3,
         limit: f32,
@@ -197,26 +239,23 @@ impl MeshBox {
         }
         let first = &faces[0];
         let n = first.normal;
-        let (axis, dot) = self
-            .axes
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (i, a.dot(-n)))
-            .max_by(|a, b| abs_f32(a.1).total_cmp(&abs_f32(b.1)))?;
-        if abs_f32(dot) <= 0.996 {
+        // A crease requires the front of the first face. A two-sided
+        // footprint selected on the reverse side cannot support it.
+        if (first.vertices[0] + tb.p).dot(n) >= 0. {
             return None;
         }
-        let incident = 2 * axis + usize::from(dot > 0.);
-        let dir = if dot > 0. {
+        let WeldFootprint {
+            incident,
+            verts,
+            width2,
+            ..
+        } = *footprint;
+        let axis = incident / 2;
+        let dir = if incident % 2 == 1 {
             self.axes[axis]
         } else {
             -self.axes[axis]
         };
-        let verts = BOX_FACES[incident].map(|i| self.corners[i]);
-        let width2 = min_f32(
-            (verts[0] - verts[1]).length_squared(),
-            (verts[0] - verts[3]).length_squared(),
-        );
         // Only immutable mesh data can be reused. Recheck the current pose,
         // speculative limit, material and owner for every new query.
         let (second, shortest) = if let Some(c) = certificate.as_deref()
@@ -290,7 +329,7 @@ impl MeshBox {
         let m = other.normal;
         let p = first.vertices[0] + tb.p;
         let q = other.vertices[0] + tb.p;
-        if dir.dot(m) >= -0.996 || p.dot(n) >= 0. || q.dot(m) >= 0. {
+        if dir.dot(m) >= -0.996 || q.dot(m) >= 0. {
             return None;
         }
         // Keep the reaction inside the cone generated by the two support
@@ -617,6 +656,7 @@ pub(crate) fn triangle_patch_with_options(
     extra: f32,
     mesh: Option<&TriMesh3d>,
 ) -> Manifold3d {
+    let pair = PreparedMeshShape::new(a, ta, tb, mode, extra, None);
     // CCD already rebases on A. With an unrotated target, all box axes
     // and triangle vertices are in the same frame used by the mesh SAT.
     if let Shape3d::Box(cube) = a
@@ -626,15 +666,11 @@ pub(crate) fn triangle_patch_with_options(
     {
         let prepared = MeshBox::new(*cube, ta);
         let patch = prepared_triangle_patch(
-            a,
-            ta,
+            &pair,
             face,
-            tb,
             limit,
-            mode,
             back_face_mode,
             movement_dir,
-            extra,
             Some(&prepared),
             mesh,
             false,
@@ -645,15 +681,11 @@ pub(crate) fn triangle_patch_with_options(
         }
     }
     prepared_triangle_patch(
-        a,
-        ta,
+        &pair,
         face,
-        tb,
         limit,
-        mode,
         back_face_mode,
         movement_dir,
-        extra,
         None,
         mesh,
         false,
@@ -664,18 +696,17 @@ pub(crate) fn triangle_patch_with_options(
 /// with plane-distance and squared-distance early-outs (zero `clip_segment`, zero `segment_distance_3d`).
 #[allow(clippy::too_many_arguments)]
 fn sphere_triangle_patch(
-    sphere: crate::Sphere3d,
+    sphere: LocalSweep,
     ta: Transform3,
     v: [Vec3; 3],
     normal: Vec3,
     tb: Transform3,
     limit: f32,
-    extra: f32,
     one_sided: bool,
 ) -> Manifold3d {
-    let r = sphere.radius + extra;
-    let center_world = world(ta, sphere.center);
-    let p = local(tb, center_world);
+    let r = sphere.sweep.r;
+    let center_world = sphere.sweep.line[0];
+    let p = sphere.line[0];
     let [a0, b0, c0] = v;
     let max_dist = r + limit;
     let signed_dist = (p - a0).dot(normal);
@@ -766,22 +797,100 @@ fn clip_triangle_to_box_f64(tri: [DVec3; 3], half: f64) -> ([Vec3; 10], usize) {
     (out, count)
 }
 
+pub(super) struct PreparedMeshShape<'a> {
+    shape: &'a Shape3d,
+    ta: Transform3,
+    tb: Transform3,
+    mode: SimdMode,
+    extra: f32,
+    interior: Vec3,
+    support: Option<crate::gjk::ShapeSupport<'a>>,
+    poly: Option<Poly<'a>>,
+    pub(super) sweep: Option<LocalSweep>,
+}
+impl<'a> PreparedMeshShape<'a> {
+    pub(super) fn packet_filter(
+        &self,
+        limit: f32,
+        one_sided: bool,
+    ) -> Option<crate::trimesh::qbvh::PacketFilter<'_>> {
+        use crate::trimesh::qbvh::PacketFilter;
+        if let Some(s) = self.sweep {
+            return Some(if matches!(self.shape, Shape3d::Sphere(_)) {
+                PacketFilter::Sphere {
+                    center: s.line[0],
+                    radius: s.sweep.r,
+                    limit,
+                    one_sided,
+                }
+            } else {
+                PacketFilter::Capsule {
+                    line: s.line,
+                    threshold: limit + s.sweep.r + s.rot_err,
+                }
+            });
+        }
+        let poly = self.poly?;
+        if let Core::Hull(h, Some(g)) = poly.core
+            && self.tb.q == Transform3::IDENTITY.q
+        {
+            Some(PacketFilter::Hull {
+                vertices: &g.vertices[..h.vertices().len()],
+                translation: self.tb.p,
+                threshold: limit + poly.margin(),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn new(
+        shape: &'a Shape3d,
+        ta: Transform3,
+        tb: Transform3,
+        mode: SimdMode,
+        extra: f32,
+        hull: Option<&'a mut HullGeometry>,
+    ) -> Self {
+        let mut poly = Poly::new_with_extra(shape, ta, mode, extra);
+        if let (Some(hull), Some(p)) = (hull, &mut poly) {
+            hull.prepare(p);
+        }
+        let sweep = Sweep::new_with_extra(shape, ta, extra).map(|s| s.in_frame(tb, 0.));
+        Self {
+            shape,
+            ta,
+            tb,
+            mode,
+            extra,
+            interior: convex_interior_point(shape, ta),
+            support: convex(shape, mode),
+            poly,
+            sweep,
+        }
+    }
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepared_triangle_patch(
-    a: &Shape3d,
-    ta: Transform3,
+    pair: &PreparedMeshShape<'_>,
     face: crate::trimesh::SurfaceTriangle,
-    tb: Transform3,
     limit: f32,
-    mode: SimdMode,
     back_face_mode: BackFaceMode,
     movement_dir: Option<Vec3>,
-    extra: f32,
     prepared: Option<&MeshBox>,
     mesh: Option<&TriMesh3d>,
     defer_reduce: bool,
 ) -> Manifold3d {
-    let Some(raw_support) = convex(a, mode) else {
+    let PreparedMeshShape {
+        shape: a,
+        ta,
+        tb,
+        mode,
+        extra,
+        poly,
+        ..
+    } = *pair;
+    let Some(raw_support) = pair.support else {
         return Manifold3d::default();
     };
     let support = InflatedSupport {
@@ -795,11 +904,10 @@ pub(super) fn prepared_triangle_patch(
     let one_sided = back_face_mode == BackFaceMode::IgnoreBackFaces;
 
     // Fast analytic Sphere-vs-Triangle path (handles plane early-out + one-sided check directly).
-    let (poly, mut clipped_tri, mut m);
-    if let Shape3d::Sphere(sphere) = a {
-        poly = None;
+    let (mut clipped_tri, mut m);
+    if let (Shape3d::Sphere(_), Some(sphere)) = (a, pair.sweep) {
         clipped_tri = None;
-        m = sphere_triangle_patch(*sphere, ta, v, normal, tb, limit, extra, one_sided);
+        m = sphere_triangle_patch(sphere, ta, v, normal, tb, limit, one_sided);
     } else {
         // For one-sided surfaces (IgnoreBackFaces), cull bodies completely behind the triangle plane
         // while keeping straddling bodies (e.g. a thin box sunk past its center) recovering upward.
@@ -817,12 +925,11 @@ pub(super) fn prepared_triangle_patch(
             mode,
             extra_margin: 0.0,
         };
-        poly = Poly::new_with_extra(a, ta, mode, extra);
         clipped_tri = None;
         m = if let (Some(b), Some(poly)) = (prepared, poly) {
             b.collide(poly, tri, v, normal, limit, one_sided, defer_reduce)
-        } else if let Some(s) = Sweep::new_with_extra(a, ta, extra) {
-            poly_sweep(tri, s, limit).flip()
+        } else if let Some(s) = pair.sweep {
+            local_poly_sweep(tri, s, limit).flip()
         } else if let Some(poly) = poly {
             polys(poly, tri, limit)
         } else {
@@ -893,7 +1000,7 @@ pub(super) fn prepared_triangle_patch(
     let side = if one_sided {
         1.0
     } else {
-        let interior = convex_interior_point(a, ta);
+        let interior = pair.interior;
         let d = (interior - plane_point).dot(n);
         if d != 0.0 { d } else { n.dot(-m.normal) }
     };
@@ -949,7 +1056,8 @@ pub(super) fn prepared_triangle_patch(
         let local_outward = tb.q.inv_rotate(-m.normal);
         let mut action = EdgeFilterResult::Keep;
         for p in m.points() {
-            let res = face.classify_contact_normal(p.local_anchor_b, local_outward, backside);
+            let (res, corner) =
+                face.classify_contact_normal_with_corner(p.local_anchor_b, local_outward, backside);
             match res {
                 EdgeFilterResult::SnapToFace => {
                     action = EdgeFilterResult::SnapToFace;
@@ -961,7 +1069,7 @@ pub(super) fn prepared_triangle_patch(
                 EdgeFilterResult::Keep => {
                     // Check full multi-triangle vertex fan Voronoi cone on TriMesh3d.
                     if let Some(tm) = mesh
-                        && let Some(corner) = face.vertex_corner(p.local_anchor_b)
+                        && let Some(corner) = corner
                         && !tm.is_in_vertex_cone(face.tri_idx, corner, local_outward, backside)
                     {
                         action = EdgeFilterResult::SnapToFace;

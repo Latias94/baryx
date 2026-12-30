@@ -174,7 +174,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         index: usize,
         t: f32,
         opt: &SweepOptions<'_>,
-        hits: &mut BinaryHeap<Impact>,
+        hits: &mut ImpactQueue,
         recasts: &mut ActiveRecasts,
     ) {
         let body = &self.bodies[index];
@@ -343,7 +343,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             // A slide may leave its original swept bounds, even after parking.
             // Query free dynamic trajectories in `sweep_bvh` and changed ones separately.
-            if query_dynamic {
+            if query_dynamic && opt.query_awake {
                 let mut free = |other: u32| {
                     let i = self.shapes[other as usize].body_id.index as usize;
                     if is_dynamic_state(self.solver_scratch.body_to_encoded[i])
@@ -1035,6 +1035,7 @@ fn check_switching_corner(width: f32, min_arm: f32, speed: f32) {
         fast_static: false,
         angular_travel: travel,
         has_woken: false,
+        query_awake: true,
     };
     for angle in [-travel, travel] {
         let path = Motion {

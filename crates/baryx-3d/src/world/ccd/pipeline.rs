@@ -422,7 +422,8 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         let c = &mut self.broad.ccd;
         let mut target = self.s.sets.awake_set.sims[index];
-        (target.position, target.rotation) = target.integrated_pose(c.states[index]);
+        let mut integrated = false;
+        let bullets = c.moving.bullet_filter;
         c.recasts.clear();
         let mut collect = |bounds, shape_filter| {
             c.moving.visit(
@@ -446,7 +447,11 @@ impl<P: WorldPos3> World3dCore<P> {
             let shape = self.s.shape(id)?;
             cursor = shape.next;
             let d = shape.data();
-            if !d.is_sensor && !d.shape.is_empty() {
+            if !d.is_sensor && !d.shape.is_empty() && bullets.matches(d.filter) {
+                if !integrated {
+                    (target.position, target.rotation) = target.integrated_pose(c.states[index]);
+                    integrated = true;
+                }
                 collect(
                     proxy_bounds(&target, d, self.s.config.speculative_distance),
                     d.filter,
@@ -493,7 +498,7 @@ impl<P: WorldPos3> World3dCore<P> {
         scheduler: &dyn TaskScheduler,
         dt: f32,
     ) -> Res {
-        debug_assert!(self.s.continuous.is_empty());
+        debug_assert!(self.broad.ccd.moving.leaves.is_empty());
         debug_assert!(self.s.passage.surfaces.is_empty());
         let scratch = &mut self.broad.ccd;
         let scene = SweepScene {
@@ -554,6 +559,7 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         scheduler: &dyn TaskScheduler,
         hooks: Option<&dyn PhysicsHooks3d>,
+        dt: f32,
     ) -> Res<bool> {
         self.broad.ccd.moving.clear();
         let n = self.s.sets.awake_set.sims.len();
@@ -573,16 +579,33 @@ impl<P: WorldPos3> World3dCore<P> {
         if !self.solver.tracks.kinematic && !self.solver.tracks.bullets {
             return Ok(false);
         }
+        let ordered = hooks.is_some() || !self.s.passage.surfaces.is_empty();
+        // Kinematic containment tracks carried dynamics against awake neighbors,
+        // so it needs the moving index whenever moving kinematics are present.
+        let containment =
+            self.s.config.enable_kinematic_containment && self.solver.tracks.kinematic;
+        // Without bullets, only the prescribed-motion pipeline reaches here.
+        let indexed = !self.solver.tracks.bullets
+            || containment
+            || scratch
+                .moving
+                .needs_index(&self.s, self.layers.sleeping.committed())?;
+        if !indexed && !ordered && self.s.sensors.ids.is_empty() {
+            // Each source owns its response and at most one tangent blocker.
+            // Neither can invalidate another source or exhaust the pop budget.
+            self.stage_static_sweeps(filter, scheduler, dt)?;
+            return Ok(true);
+        }
         scratch.pushes.clear();
         scratch.pushes.resize(n, None);
-        // Host edits and passage latches are observed in their original order.
-        let ordered = hooks.is_some() || !self.s.passage.surfaces.is_empty();
-        self.broad.ccd.moving.prepare(
-            &self.s,
-            &self.solver,
-            (!self.dirty && !ordered).then(|| self.layers.awake.committed()),
-            scheduler,
-        )?;
+        if indexed {
+            self.broad.ccd.moving.prepare(
+                &self.s,
+                &self.solver,
+                (!self.dirty && !ordered).then(|| self.layers.awake.committed()),
+                scheduler,
+            )?;
+        }
         let len = self.s.sets.awake_set.sims.len();
         self.broad.ccd.states.resize(len, BodyState3d::default());
         self.broad.ccd.hits.resize(len, Ok(None));
@@ -642,18 +665,23 @@ impl<P: WorldPos3> World3dCore<P> {
         // Search the same immutable trajectories on every worker. Publish in TOI
         // order so a second bullet cannot move an already stopped target forward.
         let scratch = &mut self.broad.ccd;
-        scratch.order.clear();
+        for result in &scratch.hits {
+            (*result)?;
+        }
+        let mut order = ::core::mem::take(&mut scratch.order).into_vec();
+        order.clear();
         scratch.recast_count.clear();
         scratch.recast_count.resize(len, 0);
         scratch.carried.reset_ccd_marks(len);
         scratch.clamped.clear();
         scratch.clamped.resize(len, false);
         for (i, result) in scratch.hits.iter().enumerate() {
-            if let Some(hit) = (*result)? {
-                scratch.order.push(hit.order(i, false, 0));
+            if let Ok(Some(hit)) = *result {
+                order.push(hit.order(i, false, 0));
             }
         }
         let prev_contacts = self.s.contacts.pairs.len();
+        scratch.order = BinaryHeap::from(order);
         let mut frontier = 0.0;
         let max_pops = len.saturating_mul(4).max(64);
         for _ in 0..max_pops {
@@ -694,7 +722,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     self.broad
                         .ccd
                         .stop_recasts(i, frontier, self.solver.path(i));
-                    if self.s.config.enable_dynamic_ccd && self.solver.tracks.bullets {
+                    if indexed && self.s.config.enable_dynamic_ccd && self.solver.tracks.bullets {
                         self.reschedule_bullets(
                             i,
                             #[cfg(feature = "articulation")]
@@ -790,7 +818,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                 }
             }
-            if self.s.config.enable_dynamic_ccd && self.solver.tracks.bullets {
+            if indexed && self.s.config.enable_dynamic_ccd && self.solver.tracks.bullets {
                 // Only the first committed impulse truncates a tree's trajectory.
                 #[cfg(feature = "articulation")]
                 let stopped_tree = tree.filter(|&j| {

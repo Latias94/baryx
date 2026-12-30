@@ -34,8 +34,13 @@ pub(super) struct ActiveIslands {
     // Transient pair and contact ordinals, deliberately excluded by copy_into.
     pub(super) raw_pairs: Vec<(u32, u32)>,
     pub(super) boxes: Vec<Option<boxes::Fixture>>,
+    pub(super) box_cache: alloc::boxed::Box<boxes::Cache>,
     pub(super) contact_edges: Vec<ContactEdge>,
     pub(super) same_edges: bool,
+    pub(super) all_matched: bool,
+    pub(super) complete_pairs: bool,
+    pub(super) ownership_changed: bool,
+    pub(super) sleep_candidates: bool,
     pub(super) active_slots: Vec<usize>,
     graph: PersistentIslandGraph,
     edges: Vec<(u32, u32)>,
@@ -196,10 +201,13 @@ impl ActiveIslands {
     // and edge cache together. The next solve reconciles them with its own input.
     pub(super) fn copy_into(&self, dst: &mut Self) {
         dst.raw_pairs.clear();
+        dst.complete_pairs = false;
         dst.boxes.clear();
+        dst.box_cache.reset();
         dst.contact_edges.clear();
         dst.active_slots.clear();
         dst.same_edges = false;
+        dst.ownership_changed = true;
         dst.record_by_member.clone_from(&self.record_by_member);
         dst.records.clone_from(&self.records);
         dst.rebuilding = false;

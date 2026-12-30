@@ -967,3 +967,196 @@ fn rotated_regular_even_polygons_reduce_to_balanced_rectangles() {
         }
     }
 }
+
+#[test]
+fn prepared_mesh_survivors_match_unfiltered_triangle_contacts() {
+    use super::{
+        poly::HullGeometry,
+        triangle::{PreparedMeshShape, prepared_triangle_patch},
+    };
+    use crate::trimesh::MeshCandidateCache3d;
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    for i in 0..9 {
+        for j in 0..9 {
+            let y = if i < 4 { 0. } else { 0.08 * (i - 4) as f32 };
+            verts.push(Vec3::new(i as f32 * 0.25 - 1., y, j as f32 * 0.25 - 1.));
+            if i < 8 && j < 8 {
+                let a = i * 9 + j;
+                indices.extend([[a, a + 1, a + 9], [a + 9, a + 1, a + 10]]);
+            }
+        }
+    }
+    let mesh = TriMesh3d::try_new(verts, indices).unwrap();
+    let mut cache = MeshCandidateCache3d::default();
+    let area = baryx_foundation::math::Aabb3::new(Vec3::splat(-2.), Vec3::splat(2.));
+    let mut hits = 0;
+    for shape in [
+        Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap()),
+        Shape3d::Capsule(Capsule3d::try_vertical(0.23, 0.12).unwrap()),
+        hull(Vec3::new(0.22, 0.18, 0.25)),
+    ] {
+        for i in 0..14 {
+            let ta = Transform3 {
+                q: Quat::from_axis_angle(Vec3::Z, 0.12 * i as f32),
+                ..I
+            };
+            let tb = at(Vec3::new(
+                0.33 - i as f32 * 0.05,
+                0.18 - i as f32 * 0.06,
+                0.02,
+            ));
+            let extra = if i % 2 == 0 { 0. } else { 0.04 };
+            let limit = 0.02;
+            let reference = PreparedMeshShape::new(&shape, ta, tb, SimdMode::Scalar4, extra, None);
+            let mut geometry = HullGeometry::default();
+            let pair = PreparedMeshShape::new(&shape, ta, tb, AUTO, extra, Some(&mut geometry));
+            for bf in [
+                BackFaceMode::IgnoreBackFaces,
+                BackFaceMode::CollideWithBackFaces,
+            ] {
+                let patch = |p: &PreparedMeshShape<'_>, face| {
+                    prepared_triangle_patch(p, face, limit, bf, None, None, Some(&mesh), false)
+                };
+                let mut expected = Vec::new();
+                mesh.visit_packets(area, SimdMode::Scalar4, true, None, |face| {
+                    let m = patch(&reference, face);
+                    if m.point_count > 0 {
+                        expected.push((face.id, m));
+                    }
+                });
+                hits += expected.len();
+                for mode in [SimdMode::Scalar4, AUTO] {
+                    let mut actual = Vec::new();
+                    mesh.visit_filtered_packets(
+                        area,
+                        mode,
+                        true,
+                        Some(&mut cache),
+                        pair.packet_filter(limit, bf == BackFaceMode::IgnoreBackFaces),
+                        |face| {
+                            let m = patch(&pair, face);
+                            if m.point_count > 0 {
+                                actual.push((face.id, m));
+                            }
+                        },
+                    );
+                    assert_eq!(actual, expected);
+                    for ((_, a), (_, b)) in actual.iter().zip(&expected) {
+                        super::mesh::tests::assert_patch_bits(a, b);
+                    }
+                }
+            }
+        }
+    }
+    assert!(hits > 0);
+
+    // Also verify warm <=16-packet cache replay when switching shapes/rotations/back-face modes
+    // on an identical padded query AABB, plus standalone `visit_cached_trimesh_3d` Box reuse.
+    let small_area = baryx_foundation::math::Aabb3::new(
+        Vec3::new(-0.35, -0.35, -0.35),
+        Vec3::new(0.35, 0.35, 0.35),
+    );
+    let mut warm_cache = MeshCandidateCache3d::default();
+    let mut warm_hits = 0usize;
+    for (idx, shape) in [
+        Shape3d::Sphere(Sphere3d::try_new(0.22).unwrap()),
+        Shape3d::Capsule(Capsule3d::try_vertical(0.18, 0.10).unwrap()),
+        hull(Vec3::new(0.20, 0.16, 0.20)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ta = Transform3 {
+            p: Vec3::new(0.0, 0.15, 0.0),
+            q: Quat::from_axis_angle(Vec3::Y, 0.35 * idx as f32),
+        };
+        let mut geometry = HullGeometry::default();
+        let reference = PreparedMeshShape::new(&shape, ta, I, SimdMode::Scalar4, 0.0, None);
+        let pair = PreparedMeshShape::new(&shape, ta, I, AUTO, 0.0, Some(&mut geometry));
+        for bf in [
+            BackFaceMode::IgnoreBackFaces,
+            BackFaceMode::CollideWithBackFaces,
+        ] {
+            let patch = |p: &PreparedMeshShape<'_>, face| {
+                prepared_triangle_patch(p, face, 0.02, bf, None, None, Some(&mesh), false)
+            };
+            let mut expected = Vec::new();
+            mesh.visit_packets(small_area, SimdMode::Scalar4, true, None, |face| {
+                let m = patch(&reference, face);
+                if m.point_count > 0 {
+                    expected.push((face.id, m));
+                }
+            });
+            warm_hits += expected.len();
+            let mut actual = Vec::new();
+            mesh.visit_filtered_packets(
+                small_area,
+                AUTO,
+                true,
+                Some(&mut warm_cache),
+                pair.packet_filter(0.02, bf == BackFaceMode::IgnoreBackFaces),
+                |face| {
+                    let m = patch(&pair, face);
+                    if m.point_count > 0 {
+                        actual.push((face.id, m));
+                    }
+                },
+            );
+            assert!(
+                warm_cache.is_bound_to(&mesh),
+                "query must fit <=16 packet cache"
+            );
+            assert_eq!(actual, expected);
+            for ((_, a), (_, b)) in actual.iter().zip(&expected) {
+                super::mesh::tests::assert_patch_bits(a, b);
+            }
+        }
+    }
+    assert!(warm_hits > 0);
+
+    // Public `visit_cached_trimesh_3d` must populate and hit `standalone_patch` on repeat calls
+    // for single-cluster contact (flat half x in [-0.75, -0.25]), without mis-hitting when moved
+    // onto the x=0 crease (two normal clusters).
+    let box_shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap());
+    let flat_tf = at(Vec3::new(-0.5, 0.24, 0.0));
+    let mut standalone_cache = MeshCandidateCache3d::default();
+    let mut first_out = Vec::new();
+    visit_cached_trimesh_3d(
+        &box_shape,
+        flat_tf,
+        &mesh,
+        I,
+        0.02,
+        AUTO,
+        &mut standalone_cache,
+        |m| first_out.push(m),
+    );
+    assert_eq!(first_out.len(), 1);
+    assert!(standalone_cache.standalone_patch.is_some());
+    let mut second_out = Vec::new();
+    visit_cached_trimesh_3d(
+        &box_shape,
+        flat_tf,
+        &mesh,
+        I,
+        0.02,
+        AUTO,
+        &mut standalone_cache,
+        |m| second_out.push(m),
+    );
+    assert_eq!(second_out.len(), 1);
+    super::mesh::tests::assert_patch_bits(&first_out[0], &second_out[0]);
+    let mut crease_out = Vec::new();
+    visit_cached_trimesh_3d(
+        &box_shape,
+        at(Vec3::new(0.0, 0.24, 0.0)),
+        &mesh,
+        I,
+        0.02,
+        AUTO,
+        &mut standalone_cache,
+        |m| crease_out.push(m),
+    );
+    assert_eq!(crease_out.len(), 2);
+}

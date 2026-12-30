@@ -19,12 +19,15 @@ impl<P: WorldPos3> SweepScene<'_, P> {
     ) -> Res<[Option<CcdImpact>; 2]> {
         let mut impacts = [None; 2];
         let slot = self.s.slot(b.id)?;
-        debug_assert_eq!(slot.flags() & body_flags::IS_BULLET, 0);
+        if v.flags != 0 || slot.body_type() != BodyType::Dynamic {
+            return Ok(impacts);
+        }
         let Some(head) = b.head else {
             return Ok(impacts);
         };
         let sh = self.s.shape(head)?;
-        if sh.next.is_none()
+        if !self.solver.tracks.bullets
+            && sh.next.is_none()
             && !World3dCore::needs_sweep(b, v, slot, sh.data(), self.solver, self.s.config, dt)
         {
             return Ok(impacts);

@@ -16,6 +16,7 @@ pub struct ReadOnlyQuerySnapshot3d<P: WorldPos3 = Vec3> {
     awake: Arc<Bvh4Tree3d>,
     sleeping: Arc<Bvh4Tree3d>,
     static_tree: Arc<Bvh4Tree3d>,
+    single_mesh: Option<ShapeId>,
     chunks: Arc<Chunks>,
     slots: PagedCowVec<BodySlot, 256>,
     shapes: PagedCowVec<ShapeSlot3d, 256>,
@@ -64,12 +65,14 @@ impl<P: WorldPos3> StaticQueryLeaf3d<P> {
 
 pub(in crate::world) struct StaticQueryCache3d<P = Vec3> {
     epoch: Option<u64>,
+    single_mesh: Option<ShapeId>,
     leaves: Vec<StaticQueryLeaf3d<P>>,
 }
 impl<P> Default for StaticQueryCache3d<P> {
     fn default() -> Self {
         Self {
             epoch: None,
+            single_mesh: None,
             leaves: Vec::new(),
         }
     }
@@ -94,6 +97,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return;
         }
         let tree = self.layers.static_tree.committed();
+        self.static_query.single_mesh = None;
         let leaves = &mut self.static_query.leaves;
         leaves.clear();
         let count = tree.leaf_count();
@@ -108,7 +112,14 @@ impl<P: WorldPos3> World3dCore<P> {
                     continue;
                 };
                 let d = sh.data();
-                if slot.set_index != SET_STATIC || d.local_transform != Transform3::IDENTITY {
+                if slot.set_index != SET_STATIC {
+                    continue;
+                }
+                if count == 1 && matches!(d.shape.baked(), Shape3d::TriMesh(_)) {
+                    self.static_query.single_mesh = Some(sh.id);
+                    break;
+                }
+                if d.local_transform != Transform3::IDENTITY {
                     continue;
                 }
                 let b = s.sim(slot);
@@ -141,6 +152,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 }
 pub(in crate::world) struct QueryContext3d<'a, P> {
+    pub(super) single_mesh: Option<ShapeId>,
     pub(super) static_leaves: &'a [StaticQueryLeaf3d<P>],
     pub(in crate::world) s: BodyStorageView<'a, P>,
     pub(super) dirty: bool,
@@ -226,11 +238,17 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
+    fn published_mesh(&self) -> Option<ShapeId> {
+        self.static_query
+            .single_mesh
+            .filter(|_| !self.dirty && self.static_query.epoch == Some(self.epoch))
+    }
     pub(in crate::world) fn query_context(&self) -> QueryContext3d<'_, P> {
         let s = &self.s;
         let static_tree = self.layers.static_tree.committed();
         QueryContext3d {
             dirty: self.dirty,
+            single_mesh: self.published_mesh(),
             static_leaves: if !self.dirty
                 && self.static_query.epoch == Some(self.epoch)
                 && self.static_query.leaves.len() == static_tree.leaf_count()
@@ -281,6 +299,7 @@ impl<P: WorldPos3> World3dCore<P> {
             config: s.config,
             awake: self.layers.awake.snapshot(),
             sleeping: self.layers.sleeping.snapshot(),
+            single_mesh: self.published_mesh(),
             static_tree: self.layers.static_tree.snapshot(),
             chunks: s.chunks.clone(),
             slots: s.slots.clone(),
@@ -307,6 +326,7 @@ impl<P: WorldPos3> World3dCore<P> {
         out.config = s.config;
         out.awake = self.layers.awake.snapshot();
         out.sleeping = self.layers.sleeping.snapshot();
+        out.single_mesh = self.published_mesh();
         out.static_tree = self.layers.static_tree.snapshot();
         out.chunks = s.chunks.clone();
         out.slots = s.slots.clone();
@@ -325,6 +345,7 @@ impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
     pub(super) fn query_context(&self) -> QueryContext3d<'_, P> {
         QueryContext3d {
             dirty: self.dirty,
+            single_mesh: self.single_mesh,
             static_leaves: &[],
             pending: &self.pending,
             live: None,
@@ -822,6 +843,73 @@ mod static_fast_raycast_tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn single_mesh_matches_collector_with_offsets_filters_and_frozen_publications() {
+        let mut w = World3dF64::new();
+        let base = DVec3::new(100000.000123, 2., -200000.000456);
+        let body = w.create_body(BodyDesc3d::static_at(base)).unwrap();
+        let mesh = geom::TriMesh3d::try_new(
+            alloc::vec![Vec3::ZERO, Vec3::Z, Vec3::X],
+            alloc::vec![[0, 1, 2]],
+        )
+        .unwrap()
+        .with_triangle_materials(alloc::vec![37])
+        .unwrap();
+        let mut d = ShapeDesc3d::new(Shape3d::TriMesh(Arc::new(mesh)));
+        d.local_transform.p = Vec3::new(1., 0.001, -1.);
+        d.user_data = 912;
+        let id = w.attach_shape(body, d).unwrap();
+        w.sync_queries().unwrap();
+        let frozen = w.capture_query_snapshot();
+        assert_eq!(frozen.query_context().single_mesh, Some(id));
+        let o = base + DVec3::new(1.25, 2., -0.75);
+        let all = QueryFilter3d::ALL;
+        for f in [
+            all,
+            QueryFilter3d {
+                exclude_shape: Some(id),
+                ..all
+            },
+            QueryFilter3d {
+                exclude_body: Some(body),
+                ..all
+            },
+            QueryFilter3d {
+                body_types: 6,
+                ..all
+            },
+            QueryFilter3d {
+                back_face_mode: geom::BackFaceMode::IgnoreBackFaces,
+                ..all
+            },
+        ] {
+            for (origin, dir) in [(o, -Vec3::Y), (o - DVec3::new(0., 4., 0.), Vec3::Y)] {
+                let expected = w
+                    .cast_ray_f64_with_collector(origin, dir, 5., f, |_| true)
+                    .unwrap()
+                    .map(hit_bits);
+                assert_eq!(
+                    w.cast_ray_f64(origin, dir, 5., f).unwrap().map(hit_bits),
+                    expected
+                );
+                assert_eq!(
+                    frozen
+                        .cast_ray_f64(origin, dir, 5., f)
+                        .unwrap()
+                        .map(hit_bits),
+                    expected
+                );
+            }
+        }
+        assert!(w.cast_ray_f64(o, Vec3::ZERO, 1., all).is_err());
+        w.destroy_body(body).unwrap();
+        w.sync_queries().unwrap();
+        assert!(w.cast_ray_f64(o, -Vec3::Y, 5., all).unwrap().is_none());
+        let hit = frozen.cast_ray_f64(o, -Vec3::Y, 5., all).unwrap().unwrap();
+        assert_eq!((hit.material, hit.user_data), (37, 912));
     }
 
     #[cfg(feature = "f64-world")]

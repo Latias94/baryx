@@ -110,6 +110,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.compact_contacts();
         // Only a wake can make a parked contact live. Unrelated joint edits
         // and rollback cache invalidation must not walk the cold stream.
+        self.islands.ownership_changed |= self.pending_contact_wake;
         if !core::mem::take(&mut self.pending_contact_wake)
             || self.sleeping_contacts.is_empty()
             || !self
@@ -135,6 +136,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
     pub(super) fn park_contacts(&mut self) {
+        self.islands.ownership_changed = false;
         self.compact_contacts();
         let len = self.sleeping_contacts.len();
         self.contacts.retain(|c| {
@@ -286,84 +288,97 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let a = self.shapes[i as usize].aabb;
             Aabb2::new(a.min - pad, a.max + pad)
         };
-        // Reuse sorted order only after exact comparison of the entire
-        // freshly filtered stream. No historical fat bounds decide membership.
+        // Cache the ordered fat stream, never acceptance. Proxy changes
+        // invalidate it before refresh_pairs edits the table. In a bounded
+        // world excess fat overlaps must not consume tight-pair capacity.
         let pair_limit = self.limits.map_or(usize::MAX, |l| l.2);
+        let cacheable = self.pair_table.len() <= pair_limit;
         let raw = &mut self.islands.raw_pairs;
-        let mut count = 0;
-        let mut same = true;
-        let mut overflow = false;
-        let push_pair = |raw: &mut alloc::vec::Vec<(u32, u32)>,
-                         count: &mut usize,
-                         same: &mut bool,
-                         pair: (u32, u32)|
-         -> bool {
-            if *count == pair_limit {
-                return false;
-            }
-            if let Some(old) = raw.get_mut(*count) {
-                if *old != pair {
-                    *same = false;
-                    *old = pair;
+        if !self.islands.complete_pairs || !cacheable {
+            self.islands.complete_pairs = false;
+            raw.clear();
+            let mut overflow = false;
+            let mut push = |a, b| {
+                if cacheable || padded(a).intersects(padded(b)) {
+                    if raw.len() == pair_limit {
+                        return false;
+                    }
+                    raw.push((a, b));
                 }
-            } else {
-                *same = false;
-                raw.push(pair);
-            }
-            *count += 1;
-            true
-        };
-        for &i in &self.active {
-            if overflow {
-                break;
-            }
-            self.pair_table.visit_body_pairs(i as u32, |key| {
+                true
+            };
+            for &i in &self.active {
                 if overflow {
-                    return;
+                    break;
                 }
-                let (a, b) = key.shapes();
-                let first = self.shapes[a as usize].body_id.index as usize;
-                if (first == i || !self.bodies[first].awake)
-                    && padded(a).intersects(padded(b))
-                    && !push_pair(raw, &mut count, &mut same, (a, b))
-                {
-                    overflow = true;
-                }
-            });
-        }
-        for &sensor in &self.inactive_sensors {
-            if overflow {
-                break;
+                self.pair_table.visit_body_pairs(i as u32, |key| {
+                    if overflow {
+                        return;
+                    }
+                    let (a, b) = key.shapes();
+                    let first = self.shapes[a as usize].body_id.index as usize;
+                    if (first == i || !self.bodies[first].awake) && !push(a, b) {
+                        overflow = true;
+                    }
+                });
             }
-            let owner = self.shapes[sensor as usize].body_id.index;
-            self.pair_table.visit_body_pairs(owner, |key| {
+            for &sensor in &self.inactive_sensors {
                 if overflow {
-                    return;
+                    break;
                 }
-                let (a, b) = key.shapes();
-                let sa = &self.shapes[a as usize];
-                let sb = &self.shapes[b as usize];
-                if sensor == if sa.is_sensor { a } else { b }
-                    && !self.bodies[sa.body_id.index as usize].awake
-                    && !self.bodies[sb.body_id.index as usize].awake
-                    && padded(a).intersects(padded(b))
-                    && !push_pair(raw, &mut count, &mut same, (a, b))
-                {
-                    overflow = true;
+                let owner = self.shapes[sensor as usize].body_id.index;
+                self.pair_table.visit_body_pairs(owner, |key| {
+                    if overflow {
+                        return;
+                    }
+                    let (a, b) = key.shapes();
+                    let sa = &self.shapes[a as usize];
+                    let sb = &self.shapes[b as usize];
+                    if sensor == if sa.is_sensor { a } else { b }
+                        && !self.bodies[sa.body_id.index as usize].awake
+                        && !self.bodies[sb.body_id.index as usize].awake
+                        && !push(a, b)
+                    {
+                        overflow = true;
+                    }
+                });
+            }
+            if overflow {
+                return Err(PhysicsError::CapacityExceeded);
+            }
+            raw.sort_unstable();
+            self.islands.complete_pairs = cacheable;
+        }
+        self.candidate_pairs.clear();
+        if cacheable {
+            for &(a, b) in raw.iter() {
+                if padded(a).intersects(padded(b)) {
+                    self.candidate_pairs.push((a, b));
                 }
-            });
-        }
-        if overflow {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        if !same || count != raw.len() || count != self.candidate_pairs.len() {
-            raw.truncate(count);
-            self.candidate_pairs.clone_from(raw);
-            self.candidate_pairs.sort_unstable();
+            }
+        } else {
+            self.candidate_pairs.extend_from_slice(raw);
         }
         Ok(())
     }
 
+    pub(super) fn wake_dropped_supports(&mut self) {
+        let mut current = 0;
+        for i in 0..self.next_contacts.len() {
+            let old = &self.next_contacts[i];
+            if old.is_sensor || !old.touching {
+                continue;
+            }
+            while current < self.contacts.len() && self.contacts[current].key < old.key {
+                current += 1
+            }
+            if self.contacts.get(current).is_none_or(|c| c.key != old.key) {
+                let (a, b) = (old.body_a, old.body_b);
+                self.wake_body_internal(a.index as usize);
+                self.wake_body_internal(b.index as usize);
+            }
+        }
+    }
     pub(super) fn wake_from_contacts(&mut self) {
         let edges = &mut self.islands.contact_edges;
         let mut same = edges.len() == self.contacts.len();
