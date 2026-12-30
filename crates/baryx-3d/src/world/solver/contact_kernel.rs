@@ -130,7 +130,7 @@ impl<S: Simd> Sweep<S> {
         m: X<S>,
         inv_mass: X<S>,
         old: X<S>,
-        inv_mult: X<S>,
+        count_scale: X<S>,
     ) -> X<S> {
         let Self {
             h,
@@ -146,11 +146,12 @@ impl<S: Simd> Sweep<S> {
         let spec = d.gt(z);
         let bias = (d / h).when(spec, (d * rate).max(limit));
         let mass = one.when(spec, sm);
-        // Preserve exact linear-mode compliance when linear inv_mass > 0 (matching
-        // wide/flat shapes & heavy-on-light stacks), and fall back to full angular
-        // effective mass (m * inv_m == 1) when translation along the normal is locked.
-        let k_scale = (m * inv_mass).when(inv_mass.gt(z), one);
-        let decay = z.when(spec, si * k_scale * inv_mult);
+        // Bound both the N-point common linear/hinge mode (`m * center_k * count_scale`,
+        // continuous across `inv_mass -> 0+`) and the pure-tilt / single-point modes
+        // (`max(1, count_scale / 2)`) so every active mode respects the prepared `Softness`.
+        let min_scale = (count_scale * X::splat(s, 0.5)).max(one);
+        let k_scale = (m * inv_mass * count_scale).max(min_scale);
+        let decay = z.when(spec, si * k_scale);
         let denom = mass + decay;
         let safe_denom = denom.when(denom.gt(z), one);
         // Factor the compliance term before rounding the new accumulated load.
@@ -218,9 +219,10 @@ impl<S: Simd> Sweep<S> {
         let diag_eff = if relax {
             diag
         } else {
-            // Use linear inv_mass when free along n (exact vertical-mode frequency
-            // for wide/flat patches), falling back to 0.25 * diag when translation is locked.
-            let k_scale = inv_mass.when(inv_mass.gt(z), diag * X::splat(s, 0.25));
+            // Bound both the 4-point common linear/hinge mode (`4 * center_k`, continuous across
+            // `inv_mass -> 0+`) and the 2-corner tilt / wide-slab modes (`2 * diag`) so both
+            // sequential 2x2 blocks stay strictly passive across all aspect ratios and axis locks.
+            let k_scale = (inv_mass * X::splat(s, 4.0)).max(diag * X::splat(s, 2.0));
             (diag + z.when(spec, k_scale * ratio)).when(active_row, z)
         };
         SweepRow {
@@ -966,7 +968,7 @@ fn solve_normal_sweep<
         if RELAX {
             sweep.update_relax(speed, d, m_bal, old)
         } else {
-            sweep.update_push(speed, d, m_bal, inv_mass, old, X::splat(s, 0.25))
+            sweep.update_push(speed, d, m_bal, inv_mass, old, one)
         }
     } else {
         z
@@ -979,6 +981,14 @@ fn solve_normal_sweep<
     if all_uniform {
         lambda.fill(share);
     } else {
+        // Include centroid angular response (`center_k = inv_mass + (r_c x n)^T I^-1 (r_c x n)`)
+        // so locked-translation hinges stay continuous across `inv_mass -> 0+` and match `inv_mass`
+        // on centered patches.
+        let center_k = if !RELAX {
+            a.point_normal_inv_mass(b, n, ra, rb)
+        } else {
+            inv_mass
+        };
         let paired = if c.has_paired {
             c.paired.read(s).gt(z)
         } else {
@@ -1004,7 +1014,7 @@ fn solve_normal_sweep<
                         a,
                         b,
                         n,
-                        inv_mass,
+                        center_k,
                         ratio,
                         zero_stiff,
                         cross,
@@ -1018,7 +1028,7 @@ fn solve_normal_sweep<
                         a,
                         b,
                         n,
-                        inv_mass,
+                        center_k,
                         ratio,
                         zero_stiff,
                         cross,
@@ -1061,6 +1071,7 @@ fn solve_normal_sweep<
             c.count.read(s).gt(z)
         };
         if !c.has_paired || s.any_true(point) {
+            let point_count = c.count.read(s);
             for (k, l) in lambda.iter_mut().enumerate().take(count) {
                 let (x, y) = c.points[k].arms(s);
                 let mass = c.points[k].mass.read(s);
@@ -1069,7 +1080,7 @@ fn solve_normal_sweep<
                 let new = if RELAX {
                     sweep.update_relax(v_rel, g, mass, *l)
                 } else {
-                    sweep.update_push(v_rel, g, mass, inv_mass, *l, one)
+                    sweep.update_push(v_rel, g, mass, center_k, *l, point_count)
                 };
                 a.impulse_pair(b, x, y, n * (new - *l).when(point, z));
                 *l = new.when(point, *l);

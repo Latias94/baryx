@@ -1,4 +1,18 @@
 use super::*;
+
+#[test]
+fn paired_rows_accept_both_corner_domains_in_order() {
+    for from_a in [false, true] {
+        let mut m = Manifold3d::default();
+        for (i, p) in m.points.iter_mut().enumerate() {
+            p.feature_id = FeatureId3d::box_corner(26, from_a, i as u8);
+        }
+        assert!(batch::paired_corners(&m));
+        m.points.swap(1, 2);
+        assert!(!batch::paired_corners(&m));
+    }
+}
+
 #[test]
 fn local_islands_match_global_stages_after_plan_reuse() {
     let mut world = World3d::try_with_config(
@@ -606,10 +620,12 @@ fn direct_columns_match_general_prepare_bit_for_bit() {
             };
             let base = vector();
             let normal = m.normal;
-            let soft = contact_softness(SolverConfig::default(), 1. / (60. + i as f32))
-                [usize::from(static_a)];
+            let h_lane = 1. / (60. + i as f32);
+            let base_soft =
+                contact_softness(SolverConfig::default(), h_lane)[usize::from(static_a)];
             let scale = if round % 3 == 0 { 0.6 } else { 1. };
             let paired = count == 4 && round % 3 != 1;
+            let soft = policy::patch_softness(base_soft, paired, h_lane);
             let lambda = [0.1, 0.2, 0.03, 0.5];
             let mut c = Contact {
                 count,
@@ -1125,4 +1141,216 @@ fn independent_static_fuses_multi_manifold_ridge_contacts_with_bit_exact_parity(
             assert_eq!(run(mode, &pool, false), oracle_unfused, "mode={mode:?} w=4");
         }
     }
+}
+
+#[test]
+fn mixed_patch_softness_locked_hinges_and_parallel_clusters_match_across_simd_and_workers() {
+    // 48 independent clusters exceeding `min_parallel_color_constraints = 32` mixing:
+    // 1-pt spheres, 2-pt capsules, 4-pt paired boxes (balanced + offset + high mass ratio),
+    // 4-pt unpaired ConvexHulls (including LOCK_ROT), and LOCK_LIN_Y hinges.
+    let cube_pts = [
+        Vec3::new(-0.5, -0.5, -0.5),
+        Vec3::new(0.5, -0.5, -0.5),
+        Vec3::new(0.5, 0.5, -0.5),
+        Vec3::new(-0.5, 0.5, -0.5),
+        Vec3::new(-0.5, -0.5, 0.5),
+        Vec3::new(0.5, -0.5, 0.5),
+        Vec3::new(0.5, 0.5, 0.5),
+        Vec3::new(-0.5, 0.5, 0.5),
+    ];
+    let hull = Arc::new(ConvexHull3d::try_from_points(&cube_pts, 0.0).unwrap());
+    let run = |mode: SimdMode, sched: &dyn TaskScheduler| {
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                simd_mode: mode,
+                enable_sleeping: false,
+                min_parallel_color_constraints: 16,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = w
+            .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        w.attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(400.0, 0.5, 400.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+        for cluster in 0..48usize {
+            let x = (cluster as f32) * 5.0;
+            match cluster % 4 {
+                0 => {
+                    // Paired 4-pt high-mass-ratio box stack (balanced + offset).
+                    let lo = w
+                        .create_body(BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, 0.0)))
+                        .unwrap();
+                    w.attach_shape(
+                        lo,
+                        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+                    )
+                    .unwrap();
+                    let offset = if cluster % 8 == 0 { 0.0 } else { 0.04 };
+                    let hi = w
+                        .create_body(BodyDesc3d::dynamic_at(Vec3::new(x + offset, 1.5, 0.0)))
+                        .unwrap();
+                    let mut sd =
+                        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+                    sd.density = if cluster % 8 == 0 { 200.0 } else { 50.0 };
+                    w.attach_shape(hi, sd).unwrap();
+                }
+                1 => {
+                    // Unpaired 4-pt ConvexHull stack with LOCK_ROT.
+                    for (y, density) in [(0.5, 1.0), (1.5, 100.0)] {
+                        let mut d = BodyDesc3d::dynamic_at(Vec3::new(x, y, 0.0));
+                        d.locked_axes = LockedAxes3d::ROTATION_LOCKED;
+                        let id = w.create_body(d).unwrap();
+                        let mut sd = ShapeDesc3d::new(Shape3d::ConvexHull(hull.clone()));
+                        sd.density = density;
+                        w.attach_shape(id, sd).unwrap();
+                    }
+                }
+                2 => {
+                    // LOCK_LIN_Y cantilever hinge touching a raised static block.
+                    let sup = w
+                        .create_body(BodyDesc3d::static_at(Vec3::new(x + 1.0, 0.25, 0.0)))
+                        .unwrap();
+                    w.attach_shape(
+                        sup,
+                        ShapeDesc3d::new(Shape3d::Box(
+                            Box3d::try_new(Vec3::new(0.25, 0.25, 0.8)).unwrap(),
+                        )),
+                    )
+                    .unwrap();
+                    let mut d = BodyDesc3d::dynamic_at(Vec3::new(x, 0.75, 0.0));
+                    d.locked_axes = LockedAxes3d::TRANSLATION_LOCKED
+                        | LockedAxes3d::LOCK_ANG_X
+                        | LockedAxes3d::LOCK_ANG_Y;
+                    d.angular_velocity = Vec3::new(0.0, 0.0, -1.5);
+                    let id = w.create_body(d).unwrap();
+                    w.attach_shape(
+                        id,
+                        ShapeDesc3d::new(Shape3d::Box(
+                            Box3d::try_new(Vec3::new(1.25, 0.25, 0.6)).unwrap(),
+                        )),
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    // 1-pt sphere + 2-pt capsule mix.
+                    let b1 = w
+                        .create_body(BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, 0.0)))
+                        .unwrap();
+                    w.attach_shape(
+                        b1,
+                        ShapeDesc3d::new(Shape3d::Capsule(
+                            Capsule3d::try_vertical(0.2, 0.3).unwrap(),
+                        )),
+                    )
+                    .unwrap();
+                    let b2 = w
+                        .create_body(BodyDesc3d::dynamic_at(Vec3::new(x, 1.4, 0.0)))
+                        .unwrap();
+                    let mut sd = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4).unwrap()));
+                    sd.density = 120.0;
+                    w.attach_shape(b2, sd).unwrap();
+                }
+            }
+        }
+        let mut digests = Vec::with_capacity(8);
+        for _ in 0..8 {
+            w.step_with_scheduler(1. / 60., sched).unwrap();
+            assert!(w.events().quarantined.is_empty());
+            digests.push(w.state_digest(DigestMode::ExactInternal).unwrap());
+        }
+        digests
+    };
+    let inline = baryx_core::scheduler::InlineScheduler;
+    let reference = run(SimdMode::Scalar4, &inline);
+    for mode in [
+        SimdMode::Scalar4,
+        SimdMode::Wide4,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        assert_eq!(run(mode, &inline), reference, "mode={mode:?} inline");
+        #[cfg(feature = "std")]
+        for workers in [1usize, 2, 4, 8, 16] {
+            let pool = ResidentThreadPool::new(workers);
+            assert_eq!(
+                run(mode, &pool),
+                reference,
+                "mode={mode:?} workers={workers}"
+            );
+        }
+    }
+}
+
+#[test]
+fn locked_normal_hinge_push_is_continuous_as_inv_mass_approaches_zero() {
+    let h = 1.0_f32 / 240.0;
+    let run = |inv_mass_y: f32| {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sup = w
+            .create_body(BodyDesc3d::static_at(Vec3::new(1.0, -0.25, 0.0)))
+            .unwrap();
+        let mut s = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.25, 0.25, 0.8)).unwrap(),
+        ));
+        s.friction = 0.0;
+        s.restitution = 0.0;
+        w.attach_shape(sup, s).unwrap();
+        let mut d = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.25, 0.0));
+        d.locked_axes = if inv_mass_y == 0.0 {
+            LockedAxes3d::TRANSLATION_LOCKED | LockedAxes3d::LOCK_ANG_X | LockedAxes3d::LOCK_ANG_Y
+        } else {
+            LockedAxes3d::LOCK_LIN_X
+                | LockedAxes3d::LOCK_LIN_Z
+                | LockedAxes3d::LOCK_ANG_X
+                | LockedAxes3d::LOCK_ANG_Y
+        };
+        d.angular_velocity = Vec3::new(0.0, 0.0, -2.0);
+        let id = w.create_body(d).unwrap();
+        let mut arm = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(1.25, 0.25, 0.6)).unwrap(),
+        ));
+        arm.friction = 0.0;
+        arm.restitution = 0.0;
+        w.attach_shape(id, arm).unwrap();
+        if inv_mass_y > 0.0 {
+            w.set_body_mass_properties(
+                id,
+                1.0 / inv_mass_y,
+                Vec3::ZERO,
+                SymMat3::from_diagonal(Vec3::splat(1.0)),
+            )
+            .unwrap();
+        } else {
+            w.set_body_mass_properties(
+                id,
+                1.0,
+                Vec3::ZERO,
+                SymMat3::from_diagonal(Vec3::splat(1.0)),
+            )
+            .unwrap();
+        }
+        w.step(h * 4.0).unwrap();
+        w.body_velocity(id).unwrap().1.z
+    };
+    let locked = run(0.0);
+    let near_zero = run(1.0e-6);
+    assert!(
+        (locked - near_zero).abs() < 1.0e-3,
+        "discontinuity as inv_mass -> 0+: locked={locked} near_zero={near_zero}"
+    );
 }

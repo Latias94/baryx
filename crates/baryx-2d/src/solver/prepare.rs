@@ -299,6 +299,7 @@ pub(crate) fn prepare_2d_step(
                         bb.inv_inertia,
                         an,
                         bn,
+                        h,
                         &mut soft,
                     );
                     batch.k00[lane] = block.k00;
@@ -334,7 +335,7 @@ pub(crate) fn prepare_2d_step(
                 batch.impulse_scale[lane] = soft.impulse_scale;
             }
             if wide {
-                dispatch_simd(simd_level, MassKernel(batch));
+                dispatch_simd(simd_level, MassKernel(batch, h));
             }
             // Prove the common path once for all passes. The determinant
             // guard remains mandatory even on a full two-point manifold.
@@ -413,14 +414,16 @@ impl BodyInfo {
         crate::body::projected_mass(self.mobility, n)
     }
 }
-struct MassKernel<'a>(&'a mut SimdContactBatch2d);
+pub(super) struct MassKernel<'a>(pub(super) &'a mut SimdContactBatch2d, pub(super) f32);
 impl SimdDispatch for MassKernel<'_> {
     type Output = ();
     #[inline(always)]
     fn call<S: Simd>(self, s: S) {
         let batch = self.0;
+        let c_h = s.splat_f32(Softness::PASSIVE_MIN_INV_HW2 * self.1);
         let zero = s.splat_f32(0.);
         let one = s.splat_f32(1.);
+        let eps = s.splat_f32(1.0e-20);
         for off in (0..WIDE).step_by(S::LANES) {
             let load = |a: &[f32; WIDE]| s.load_f32s(&a[off..]);
             let nx = load(&batch.normal_x);
@@ -480,23 +483,41 @@ impl SimdDispatch for MassKernel<'_> {
                 s.mask_and(s.cmp_gt(k00, zero), s.cmp_gt(k11, zero)),
             );
             let half = s.splat_f32(0.5);
+            let eighth = s.splat_f32(0.125);
             let unequal = s.mask_and(
                 s.mask_not(s.cmp_eq(ma, mb)),
                 s.mask_and(s.cmp_gt(ma, zero), s.cmp_gt(mb, zero)),
             );
             let ratio = s.mul(s.mul(s.splat_f32(2.), s.div(ma, mn)), s.div(mb, mn));
-            let compliance = s.select(unequal, s.min(half, s.max(s.splat_f32(0.125), ratio)), half);
+            let target = s.select(unequal, s.min(half, s.max(eighth, ratio)), half);
+            let br = load(&batch.bias_rate);
             let ms = load(&batch.mass_scale);
             let is = load(&batch.impulse_scale);
-            let scale = s.div(one, s.add(ms, s.mul(compliance, is)));
-            s.store_f32s(
-                s.select(valid, s.mul(ms, scale), ms),
-                &mut batch.mass_scale[off..],
+            let has_soft = s.mask_and(
+                s.cmp_gt(ms, zero),
+                s.mask_and(s.cmp_gt(is, zero), s.cmp_gt(br, zero)),
             );
-            s.store_f32s(
-                s.select(valid, s.mul(is, s.mul(compliance, scale)), is),
-                &mut batch.impulse_scale[off..],
+            let safe_is = s.select(has_soft, is, one);
+            let floor = s.div(s.mul(c_h, s.mul(br, ms)), safe_is);
+            let compliance = s.max(target, floor);
+            let denom = s.add(ms, s.mul(compliance, is));
+            let cand_apply = s.mask_and(
+                valid,
+                s.mask_and(
+                    has_soft,
+                    s.mask_and(
+                        s.cmp_lt(floor, one),
+                        s.mask_and(s.cmp_lt(compliance, one), s.cmp_gt(denom, eps)),
+                    ),
+                ),
             );
+            let safe_denom = s.select(cand_apply, denom, one);
+            let scale = s.div(one, safe_denom);
+            let new_ms = s.flush_subnormal(s.mul(ms, scale));
+            let new_is = s.flush_subnormal(s.mul(is, s.mul(compliance, scale)));
+            let apply = s.mask_and(cand_apply, s.cmp_gt(new_is, zero));
+            s.store_f32s(s.select(apply, new_ms, ms), &mut batch.mass_scale[off..]);
+            s.store_f32s(s.select(apply, new_is, is), &mut batch.impulse_scale[off..]);
             s.store_f32s(k00, &mut batch.k00[off..]);
             s.store_f32s(k01, &mut batch.k01[off..]);
             s.store_f32s(k11, &mut batch.k11[off..]);

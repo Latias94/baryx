@@ -41,11 +41,19 @@ use baryx::foundation::simd::SimdMode;
 use crate::DT;
 
 const GOLDEN_2D: &[u8] = include_bytes!("../fixtures/baryxwld_v1/2d.baryxwld");
+const LEGACY_V07_2D: &[u8] = include_bytes!("../fixtures/baryxwld_v1/legacy_v07_2d.baryxwld");
 #[cfg(feature = "f64-world")]
 const GOLDEN_2D_F64: &[u8] = include_bytes!("../fixtures/baryxwld_v1/2d_f64.baryxwld");
+#[cfg(feature = "f64-world")]
+const LEGACY_V07_2D_F64: &[u8] =
+    include_bytes!("../fixtures/baryxwld_v1/legacy_v07_2d_f64.baryxwld");
 const GOLDEN_3D: &[u8] = include_bytes!("../fixtures/baryxwld_v1/3d.baryxwld");
+const LEGACY_V07_3D: &[u8] = include_bytes!("../fixtures/baryxwld_v1/legacy_v07_3d.baryxwld");
 #[cfg(feature = "f64-world")]
 const GOLDEN_3D_F64: &[u8] = include_bytes!("../fixtures/baryxwld_v1/3d_f64.baryxwld");
+#[cfg(feature = "f64-world")]
+const LEGACY_V07_3D_F64: &[u8] =
+    include_bytes!("../fixtures/baryxwld_v1/legacy_v07_3d_f64.baryxwld");
 #[cfg(all(
     feature = "character",
     feature = "vehicle",
@@ -1217,6 +1225,110 @@ fn regenerate_golden_baryxwld_v1_fixtures() {
 // ============================================================================
 // 3. Frozen Golden Decode, Canonical Re-Encode & Cross-SIMD Parity Tests
 // ============================================================================
+
+#[test]
+fn legacy_v07_baryxwld_v1_fixtures_decode_reencode_validate_and_replay() {
+    // Frozen v0.7.0 wire frames must continue to decode cleanly, re-encode byte-for-byte,
+    // satisfy live invariants, and replay bit-identically across all SIMD modes.
+    let mut worlds2: Vec<(SimdMode, World2d)> = simd_modes()
+        .iter()
+        .map(|&mode| {
+            let mut w = World2d::try_with_config(
+                GRAVITY_2D,
+                SolverConfig {
+                    simd_mode: mode,
+                    ..SolverConfig::default()
+                },
+            )
+            .unwrap();
+            w.decode_binary_state(LEGACY_V07_2D).unwrap();
+            w.validate_invariants().unwrap();
+            assert_eq!(encode_2d(&w), LEGACY_V07_2D, "legacy v0.7 2D {mode:?}");
+            (mode, w)
+        })
+        .collect();
+    let mut worlds3: Vec<(SimdMode, World3d)> = simd_modes()
+        .iter()
+        .map(|&mode| {
+            let mut w = World3d::try_with_config(
+                GRAVITY_3D,
+                SolverConfig {
+                    simd_mode: mode,
+                    ..SolverConfig::default()
+                },
+            )
+            .unwrap();
+            w.decode_binary_state(LEGACY_V07_3D).unwrap();
+            w.validate_invariants().unwrap();
+            assert_eq!(encode_3d(&w), LEGACY_V07_3D, "legacy v0.7 3D {mode:?}");
+            (mode, w)
+        })
+        .collect();
+    for tick in 1..=10 {
+        for (_, w) in &mut worlds2 {
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
+            w.validate_invariants().unwrap();
+        }
+        let ref2 = worlds2[0]
+            .1
+            .state_digest(DigestMode::ExactInternal)
+            .unwrap();
+        for (mode, w) in &worlds2[1..] {
+            assert_eq!(
+                w.state_digest(DigestMode::ExactInternal).unwrap(),
+                ref2,
+                "legacy v0.7 2D replay {mode:?} tick {tick}"
+            );
+        }
+        for (_, w) in &mut worlds3 {
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
+            w.validate_invariants().unwrap();
+        }
+        let ref3 = worlds3[0]
+            .1
+            .state_digest(DigestMode::ExactInternal)
+            .unwrap();
+        for (mode, w) in &worlds3[1..] {
+            assert_eq!(
+                w.state_digest(DigestMode::ExactInternal).unwrap(),
+                ref3,
+                "legacy v0.7 3D replay {mode:?} tick {tick}"
+            );
+        }
+    }
+    #[cfg(feature = "f64-world")]
+    {
+        for &mode in simd_modes() {
+            let mut w2 = World2dF64::try_with_config(
+                GRAVITY_2D,
+                SolverConfig {
+                    simd_mode: mode,
+                    ..SolverConfig::default()
+                },
+            )
+            .unwrap();
+            w2.decode_binary_state(LEGACY_V07_2D_F64).unwrap();
+            w2.validate_invariants().unwrap();
+            let mut out2 = Vec::new();
+            w2.encode_binary_state(&mut out2).unwrap();
+            assert_eq!(out2, LEGACY_V07_2D_F64, "legacy v0.7 2D f64 {mode:?}");
+
+            let mut w3 = World3dF64::try_with_config(
+                GRAVITY_3D,
+                SolverConfig {
+                    simd_mode: mode,
+                    ..SolverConfig::default()
+                },
+            )
+            .unwrap();
+            w3.decode_binary_state(LEGACY_V07_3D_F64).unwrap();
+            w3.validate_invariants().unwrap();
+            let mut out3 = Vec::new();
+            w3.encode_binary_state(&mut out3).unwrap();
+            assert_eq!(out3, LEGACY_V07_3D_F64, "legacy v0.7 3D f64 {mode:?}");
+        }
+    }
+}
 
 #[test]
 fn golden_2d_v1_decode_reencode_and_simd_parity() {

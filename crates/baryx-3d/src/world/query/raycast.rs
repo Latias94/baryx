@@ -545,13 +545,14 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 }
                 return;
             }
-            geom::visit_surface_ray_3d_with_mode(
+            geom::visit_surface_ray_3d_with_simd_mode(
                 &d.shape,
                 tf,
                 local,
                 dir,
                 *limit,
                 f.back_face_mode,
+                mode,
                 |t, n, i, back| {
                     emit(on_hit, sh, t, n, i, back, false, limit, stop);
                 },

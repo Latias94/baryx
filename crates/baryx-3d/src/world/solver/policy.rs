@@ -91,6 +91,18 @@ pub(in crate::world) fn pair_softness(
     }
 }
 
+/// Scales paired 4-point patch compliance (`0.25`) while enforcing the quarter-Nyquist
+/// passivity cap (`f_eff <= 0.25 / h`). Sequential unpaired patches retain base `pair_softness`
+/// so finite-iteration Gauss-Seidel passes stay passive across locked-rotation and slender bodies.
+#[inline]
+pub(in crate::world) fn patch_softness(soft: Softness, paired: bool, h: f32) -> Softness {
+    if !paired {
+        soft
+    } else {
+        soft.scale_compliance_capped(0.25, h, Softness::PASSIVE_MAX_HERTZ_RATIO)
+    }
+}
+
 /// The same unilateral TGS sweep handles speculative gaps and penetration in
 /// both solvers. ABA supplies the full directional inverse mass, including stops.
 #[cfg(feature = "articulation")]

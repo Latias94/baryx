@@ -16,6 +16,7 @@
 //! - `physics_invariants` covers per-tick progress, penetration, rolling, settling and seeded CCD scenarios.
 //! - `physics_laws`: analytical kinematics, restitution energy bounds, momentum, friction, and
 //!   optional `f64-world` large-coordinate precision parity.
+//! - `passivity_and_dos`: mechanical energy bounds, worst-case workloads, and archive limits.
 //! - `binary_compat_fuzz`: frozen `BARYXWLD` v1 golden compatibility corpus, header/section
 //!   framing matrix, `BARYXMSH` hostile mesh corpus, OOM-bomb bounds, real-extension atomicity,
 //!   and deterministic BLAKE3-reframed hostile mutation fuzzing.
@@ -32,6 +33,7 @@ mod debug_stack_budget;
 mod hostile_input;
 mod joint_stability;
 mod lifecycle_matrix;
+mod passivity_and_dos;
 mod physics_invariants;
 mod physics_laws;
 mod reelback_integration;

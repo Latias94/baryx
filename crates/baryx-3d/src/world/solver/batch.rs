@@ -1012,7 +1012,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         &b,
                         pa.is_static,
                         pb.iso_inv_i < 0.,
-                        soft,
+                        policy::patch_softness(soft, paired, rate.h),
                         friction,
                         paired,
                         &w.lambda,
@@ -1083,7 +1083,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         point.local[side] = Vec3::ZERO;
                     }
                 }
-                c.prepare(&a, &b, soft, pa.is_static, iso_a, iso_b, s.config.simd_mode);
+                let ps = policy::patch_softness(soft, c.paired, rate.h);
+                c.prepare(&a, &b, ps, pa.is_static, iso_a, iso_b, s.config.simd_mode);
                 if c.measure || c.restitution > 0.0 {
                     // Capture tick-start per-point approach speed BEFORE integrate_velocity
                     // and Warm so resting contacts have incoming == 0 and graph color order
@@ -1887,7 +1888,7 @@ impl LaneDispatch<8> for Width<8> {
     }
 }
 
-fn paired_corners(m: &Manifold3d) -> bool {
+pub(super) fn paired_corners(m: &Manifold3d) -> bool {
     let first = m.points[0].feature_id;
     let faces = (first.0 >> 8) as u8;
     let from_a = first == FeatureId3d::box_corner(faces, true, 0);
@@ -1895,17 +1896,4 @@ fn paired_corners(m: &Manifold3d) -> bool {
         .iter()
         .enumerate()
         .all(|(i, p)| p.feature_id == FeatureId3d::box_corner(faces, from_a, i as u8))
-}
-
-#[test]
-fn paired_rows_accept_both_corner_domains_in_order() {
-    for from_a in [false, true] {
-        let mut m = Manifold3d::default();
-        for (i, p) in m.points.iter_mut().enumerate() {
-            p.feature_id = FeatureId3d::box_corner(26, from_a, i as u8);
-        }
-        assert!(paired_corners(&m));
-        m.points.swap(1, 2);
-        assert!(!paired_corners(&m));
-    }
 }

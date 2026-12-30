@@ -78,12 +78,13 @@ pub(crate) fn raycast_grid_3d(
     let limit = max_t as f64 + (max_t as f64 - max_t.next_down() as f64) * 0.5;
     let mut best: Option<(f64, u32, Vec3, bool)> = None;
     visit_ray(
-        RaySurface::Grid(grid, mode),
+        RaySurface::Grid(grid),
         tf,
         wide(ray.origin),
         ray.dir,
         limit,
         back_face_mode,
+        mode,
         |t, n, id, back| {
             if best.is_none_or(|(old, i, _, _)| (t, id) < (old, i)) {
                 best = Some((t, id, n, back));
@@ -134,6 +135,29 @@ pub fn visit_surface_ray_3d_with_mode(
     back_face_mode: BackFaceMode,
     emit: impl FnMut(f64, Vec3, u32, bool),
 ) {
+    visit_surface_ray_3d_with_simd_mode(
+        shape,
+        tf,
+        origin,
+        dir,
+        limit,
+        back_face_mode,
+        SimdMode::Auto,
+        emit,
+    );
+}
+/// Visit each intersected mesh or grid primitive honoring `back_face_mode` and explicit `simd_mode`.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_surface_ray_3d_with_simd_mode(
+    shape: &Shape3d,
+    tf: Transform3,
+    origin: DVec3,
+    dir: Vec3,
+    limit: f64,
+    back_face_mode: BackFaceMode,
+    simd_mode: SimdMode,
+    emit: impl FnMut(f64, Vec3, u32, bool),
+) {
     let mut emit = emit;
     let emit = |t, n, id, b| {
         emit(t, n, id, b);
@@ -147,24 +171,27 @@ pub fn visit_surface_ray_3d_with_mode(
             dir,
             limit,
             back_face_mode,
+            simd_mode,
             emit,
         ),
         Shape3d::HeightField(h) => visit_ray(
-            RaySurface::Grid(Grid::Heights(h), SimdMode::Auto),
+            RaySurface::Grid(Grid::Heights(h)),
             tf,
             origin,
             dir,
             limit,
             back_face_mode,
+            simd_mode,
             emit,
         ),
         Shape3d::Voxels(v) => visit_ray(
-            RaySurface::Grid(Grid::Voxels(v), SimdMode::Auto),
+            RaySurface::Grid(Grid::Voxels(v)),
             tf,
             origin,
             dir,
             limit,
             back_face_mode,
+            simd_mode,
             emit,
         ),
         _ => {}
@@ -172,8 +199,9 @@ pub fn visit_surface_ray_3d_with_mode(
 }
 enum RaySurface<'a> {
     Mesh(&'a crate::TriMesh3d),
-    Grid(Grid<'a>, SimdMode),
+    Grid(Grid<'a>),
 }
+#[allow(clippy::too_many_arguments)]
 fn visit_ray(
     surface: RaySurface<'_>,
     tf: Transform3,
@@ -181,6 +209,7 @@ fn visit_ray(
     d: Vec3,
     limit: f64,
     back_face_mode: BackFaceMode,
+    mode: SimdMode,
     mut emit: impl FnMut(f64, Vec3, u32, bool) -> bool,
 ) {
     if !valid_tf(tf) || !o.is_finite() || !d.is_finite() || !limit.is_finite() || limit < 0. {
@@ -194,17 +223,14 @@ fn visit_ray(
     }
     let local = crate::precision::TriangleRay::new(origin, dir, limit);
     use crate::picking::{RayTree, walk_ray};
-    let (tree, mode) = match surface {
-        RaySurface::Mesh(m) => (RayTree::Mesh(m), SimdMode::Auto),
-        RaySurface::Grid(ref grid, mode) => {
+    let tree = match surface {
+        RaySurface::Mesh(m) => RayTree::Mesh(m),
+        RaySurface::Grid(ref grid) => {
             let b = match grid {
                 Grid::Heights(h) => &h.blocks,
                 Grid::Voxels(v) => v.blocks(),
             };
-            (
-                RayTree::Full(b.nodes(), b.leaves(), CollisionFilter::ALL),
-                mode,
-            )
+            RayTree::Full(b.nodes(), b.leaves(), CollisionFilter::ALL)
         }
     };
     walk_ray(tree, origin, dir, limit, mode, |id, bound| {
@@ -226,8 +252,8 @@ fn visit_ray(
         };
         match surface {
             RaySurface::Mesh(m) => test(m.surface_face(id)),
-            RaySurface::Grid(Grid::Heights(h), _) => h.visit_block(id, test),
-            RaySurface::Grid(Grid::Voxels(v), _) => v.visit_block(id, None, test),
+            RaySurface::Grid(Grid::Heights(h)) => h.visit_block(id, test),
+            RaySurface::Grid(Grid::Voxels(v)) => v.visit_block(id, None, test),
         }
         true
     });

@@ -467,6 +467,78 @@ impl Softness {
             impulse_scale: flush_subnormal_f32(a3),
         }
     }
+
+    /// Maximum effective contact frequency fraction (`f_eff * h <= 0.25`) that preserves
+    /// unconditional discrete TGS Soft passivity across arbitrary mass ratios and series stacks.
+    pub const PASSIVE_MAX_HERTZ_RATIO: f32 = 0.25;
+
+    /// Dimensionless compliance-to-bias floor `1 / (2 * pi * 0.25)^2 = 4 / pi^2` corresponding
+    /// to [`Self::PASSIVE_MAX_HERTZ_RATIO`].
+    pub const PASSIVE_MIN_INV_HW2: f32 = 1.0
+        / ((core::f32::consts::TAU * Self::PASSIVE_MAX_HERTZ_RATIO)
+            * (core::f32::consts::TAU * Self::PASSIVE_MAX_HERTZ_RATIO));
+
+    /// Scales compliance (`impulse_scale / mass_scale`) toward `target_compliance` while
+    /// enforcing the discrete TGS Soft passivity floor `f_eff <= max_hertz_ratio / h`.
+    ///
+    /// Only restricts further stiffening (`target_compliance < 1.0`); an input whose effective
+    /// frequency already exceeds `max_hertz_ratio / h` is returned unchanged. Preserves
+    /// `bias_rate`, keeps `mass_scale + impulse_scale ≈ 1` (within f32 rounding), and never
+    /// flushes a positive `impulse_scale` down to `0.0`.
+    #[inline]
+    pub fn scale_compliance_capped(
+        self,
+        target_compliance: f32,
+        h: f32,
+        max_hertz_ratio: f32,
+    ) -> Self {
+        if !target_compliance.is_finite()
+            || !h.is_finite()
+            || !max_hertz_ratio.is_finite()
+            || target_compliance <= 0.0
+            || target_compliance >= 1.0
+            || h <= 0.0
+            || max_hertz_ratio <= 0.0
+            || self.mass_scale <= 0.0
+            || self.impulse_scale <= 0.0
+            || self.bias_rate <= 0.0
+        {
+            return self;
+        }
+        let c_h = if max_hertz_ratio == Self::PASSIVE_MAX_HERTZ_RATIO {
+            Self::PASSIVE_MIN_INV_HW2 * h
+        } else {
+            let max_hw = core::f32::consts::TAU * max_hertz_ratio;
+            (1.0 / (max_hw * max_hw)) * h
+        };
+        let floor = (c_h * (self.bias_rate * self.mass_scale)) / self.impulse_scale;
+        if !floor.is_finite() {
+            return self;
+        }
+        let eff = if target_compliance > floor {
+            target_compliance
+        } else {
+            floor
+        };
+        if eff >= 1.0 {
+            return self;
+        }
+        let denom = self.mass_scale + eff * self.impulse_scale;
+        if denom <= 1.0e-20 || !denom.is_finite() {
+            return self;
+        }
+        let scale = 1.0 / denom;
+        let mass_scale = flush_subnormal_f32(self.mass_scale * scale);
+        let impulse_scale = flush_subnormal_f32(self.impulse_scale * (eff * scale));
+        if impulse_scale <= 0.0 {
+            return self;
+        }
+        Self {
+            bias_rate: self.bias_rate,
+            mass_scale,
+            impulse_scale,
+        }
+    }
 }
 
 /// Unified TGS Soft solver & sleeping tuning parameters shared across 2D and 3D worlds.
@@ -731,6 +803,60 @@ mod tests {
         // Excessive frequency is capped at `1 / (8 * h)` (`30 Hz` when `h = 1/240`).
         let capped = Softness::from_hertz_zeta(10_000.0, 10.0, 1.0 / 240.0);
         assert_eq!(s, capped);
+    }
+
+    #[test]
+    fn softness_scale_compliance_capped_enforces_quarter_nyquist_passivity_floor() {
+        let h = 1.0_f32 / 240.0;
+        let dyn_soft = Softness::from_hertz_zeta(30.0, 10.0, h);
+        let stat_soft = Softness::from_hertz_zeta_with_cap(60.0, 10.0, h, 0.25);
+
+        // Dynamic 30 Hz at h=1/240 can tighten to 0.25 compliance (60 Hz = 0.25/h)
+        // but never further (e.g. 0.125 must clamp to the 0.25 floor).
+        let dyn_q = dyn_soft.scale_compliance_capped(0.25, h, Softness::PASSIVE_MAX_HERTZ_RATIO);
+        let dyn_e = dyn_soft.scale_compliance_capped(0.125, h, Softness::PASSIVE_MAX_HERTZ_RATIO);
+        assert_eq!(dyn_q.bias_rate, dyn_soft.bias_rate);
+        assert!(((dyn_q.mass_scale + dyn_q.impulse_scale) - 1.0).abs() < 1.0e-6);
+        assert!((dyn_q.impulse_scale - dyn_e.impulse_scale).abs() < 1.0e-6);
+        let eff_inv_hw2 = (dyn_e.impulse_scale / dyn_e.mass_scale) / (h * dyn_e.bias_rate);
+        assert!(eff_inv_hw2 >= Softness::PASSIVE_MIN_INV_HW2 - 1.0e-5);
+
+        // Static 60 Hz is already at 0.25/h, so 0.5 / 0.25 compliance targets stay at 1.0x.
+        let stat_half =
+            stat_soft.scale_compliance_capped(0.5, h, Softness::PASSIVE_MAX_HERTZ_RATIO);
+        let stat_q = stat_soft.scale_compliance_capped(0.25, h, Softness::PASSIVE_MAX_HERTZ_RATIO);
+        assert!((stat_half.impulse_scale - stat_soft.impulse_scale).abs() < 1.0e-6);
+        assert!((stat_q.impulse_scale - stat_soft.impulse_scale).abs() < 1.0e-6);
+
+        // Soft user tuning (5 Hz) still honors 0.25 compliance (10 Hz <= 60 Hz).
+        let low = Softness::from_hertz_zeta(5.0, 1.0, h);
+        let low_q = low.scale_compliance_capped(0.25, h, Softness::PASSIVE_MAX_HERTZ_RATIO);
+        let ratio_before = low.impulse_scale / low.mass_scale;
+        let ratio_after = low_q.impulse_scale / low_q.mass_scale;
+        assert!((ratio_after / ratio_before - 0.25).abs() < 1.0e-5);
+
+        // Already-over-cap input is returned unchanged (never loosens caller softness).
+        assert_eq!(stat_soft.scale_compliance_capped(0.5, h, 0.125), stat_soft);
+
+        // Scaling must never flush a tiny positive `impulse_scale` down to 0.0.
+        let near_flush = Softness::from_hertz_zeta(24.0, 4.0e19, h);
+        assert!(near_flush.impulse_scale > 0.0);
+        let kept = near_flush.scale_compliance_capped(0.25, h, Softness::PASSIVE_MAX_HERTZ_RATIO);
+        assert_eq!(kept, near_flush);
+
+        // Rigid and degenerate inputs stay finite and untouched.
+        assert_eq!(
+            Softness::RIGID.scale_compliance_capped(0.25, h, Softness::PASSIVE_MAX_HERTZ_RATIO),
+            Softness::RIGID
+        );
+        assert_eq!(
+            dyn_soft.scale_compliance_capped(f32::NAN, h, Softness::PASSIVE_MAX_HERTZ_RATIO),
+            dyn_soft
+        );
+        assert_eq!(
+            dyn_soft.scale_compliance_capped(1.0, h, Softness::PASSIVE_MAX_HERTZ_RATIO),
+            dyn_soft
+        );
     }
 
     #[test]

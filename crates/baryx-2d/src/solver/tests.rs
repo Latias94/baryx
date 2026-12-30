@@ -194,3 +194,75 @@ fn position_and_sweep_match_scalar_bits() {
         }
     }
 }
+
+#[test]
+fn mass_kernel_matches_normal_block_prepare_bit_for_bit() {
+    let h = 1.0_f32 / 240.0;
+    let dyn_soft = Softness::from_hertz_zeta(30.0, 10.0, h);
+    let stat_soft = Softness::from_hertz_zeta_with_cap(60.0, 10.0, h, 0.25);
+    let low_soft = Softness::from_hertz_zeta(5.0, 1.0, h);
+    let near_flush_soft = Softness::from_hertz_zeta(24.0, 4.0e19, h);
+    assert!(near_flush_soft.impulse_scale > 0.0);
+    let cases = [
+        (0.0_f32, 1.0_f32, stat_soft, 0.5_f32),
+        (1.0, 1.0, dyn_soft, 0.5),
+        (1.0, 0.001, dyn_soft, 0.5),
+        (0.1, 1.0, dyn_soft, 0.5),
+        (1.0, 0.001, low_soft, 0.5),
+        (1.0, 1.0, Softness::RIGID, 0.5),
+        (1.0, 0.001, near_flush_soft, 0.5),
+        (1.0, 1.0, dyn_soft, 0.0),
+    ];
+    let mut base = SimdContactBatch2d {
+        lane_count: WIDE as u8,
+        ..Default::default()
+    };
+    let mut expected_ms = [0.0_f32; WIDE];
+    let mut expected_is = [0.0_f32; WIDE];
+    let mut expected_inv_det = [0.0_f32; WIDE];
+    for (lane, &(ma, mb, mut soft, arm)) in cases.iter().enumerate() {
+        let n = Vec2::Y;
+        base.normal_x[lane] = n.x;
+        base.normal_y[lane] = n.y;
+        base.inv_mass_ax[lane] = ma;
+        base.inv_mass_ay[lane] = ma;
+        base.inv_mass_bx[lane] = mb;
+        base.inv_mass_by[lane] = mb;
+        base.inv_i_a[lane] = ma * 6.0;
+        base.inv_i_b[lane] = mb * 6.0;
+        base.bias_rate[lane] = soft.bias_rate;
+        base.mass_scale[lane] = soft.mass_scale;
+        base.impulse_scale[lane] = soft.impulse_scale;
+        base.points[0].r_ax[lane] = -arm;
+        base.points[0].r_bx[lane] = -arm;
+        base.points[1].r_ax[lane] = arm;
+        base.points[1].r_bx[lane] = arm;
+        let an = [(-arm) * n.y, arm * n.y];
+        let bn = [(-arm) * n.y, arm * n.y];
+        let blk = NormalBlock::prepare([ma, mb], ma * 6.0, mb * 6.0, an, bn, h, &mut soft);
+        expected_ms[lane] = soft.mass_scale;
+        expected_is[lane] = soft.impulse_scale;
+        expected_inv_det[lane] = blk.inv_det;
+    }
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        let mut batch = base;
+        dispatch_simd(SimdLevel::resolve(mode), prepare::MassKernel(&mut batch, h));
+        for lane in 0..WIDE {
+            assert_eq!(
+                batch.mass_scale[lane].to_bits(),
+                expected_ms[lane].to_bits(),
+                "mode {mode:?} lane {lane} mass_scale mismatch"
+            );
+            assert_eq!(
+                batch.impulse_scale[lane].to_bits(),
+                expected_is[lane].to_bits(),
+                "mode {mode:?} lane {lane} impulse_scale mismatch"
+            );
+            assert_eq!(
+                batch.inv_det[lane].to_bits(),
+                expected_inv_det[lane].to_bits(),
+                "mode {mode:?} lane {lane} inv_det mismatch"
+            );
+        }
+    }
+}

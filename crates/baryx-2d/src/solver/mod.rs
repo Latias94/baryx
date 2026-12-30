@@ -195,6 +195,7 @@ impl NormalBlock {
         ib: f32,
         a: [f32; 2],
         b: [f32; 2],
+        h: f32,
         soft: &mut Softness,
     ) -> Self {
         let m = masses[0] + masses[1];
@@ -202,22 +203,16 @@ impl NormalBlock {
         let (k00, k01, k11) = (k(0, 0), k(0, 1), k(1, 1));
         let det = k00 * k11 - k01 * k01;
         let inv_det = if det > 1.0e-3 * (k00 * k11) && k00 > 0. && k11 > 0. {
-            // Parallel support points share the normal load. Each contributes
-            // its own spring, halving compliance in the common translation mode.
-            // A light support otherwise sets the spring stiffness even under
-            // a heavy load. For two moving bodies scale compliance by the
-            // harmonic/arithmetic mean mass ratio. Bound the gain to 4x
-            // (doubling frequency and damping together preserves bias rate).
-            // Ground already has its own spring.
+            // Parallel support points share the normal load. Scale compliance for unequal
+            // dynamic masses without ever exceeding the quarter-Nyquist passivity cap
+            // (`f_eff <= 0.25 / h`, shared with `MassKernel` and 3D `patch_softness`).
             let [a, b] = masses;
             let compliance = if a != b && a > 0. && b > 0. {
                 clamp_f32((2. * (a / m)) * (b / m), 0.125, 0.5)
             } else {
                 0.5
             };
-            let scale = 1. / (soft.mass_scale + compliance * soft.impulse_scale);
-            soft.mass_scale *= scale;
-            soft.impulse_scale *= compliance * scale;
+            *soft = soft.scale_compliance_capped(compliance, h, Softness::PASSIVE_MAX_HERTZ_RATIO);
             1. / det
         } else {
             0.

@@ -1,10 +1,12 @@
-//! Orthogonal physics verification suite (single linked binary, 4 verification layers):
+//! Orthogonal physics verification suite (single linked binary, 5 verification layers):
 //! - `metamorphic`: SO(3) global rotation invariance, Galilean velocity boost invariance,
 //!   monotone `dt`-refinement convergence, and zero-external-work thermodynamic passivity.
 //! - `analytical_oracles`: textbook analytical mechanics golden oracles (critical friction angle
 //!   `atan(mu)`, Dzhanibekov intermediate-axis flip + `|L|` & `T` conservation, Hooke spring
 //!   natural frequency `sqrt(k/m)`, 1000:1 elastic momentum transfer, Archimedes metacentric
 //!   restoring torque).
+//! - `dirty_mesh_corpus`: pathological structures and optional OBJ/STL fixtures through cooking,
+//!   bounded VHACD, cross-SIMD simulation, and independent triangle queries.
 //! - `dirty_mesh_oracle`: procedural ugly CAD/game mesh torture (1000:1 needles, T-junctions,
 //!   slivers, UV duplicates, non-manifold cross walls, 2 cm thin double walls, mixed winding)
 //!   with 120 convex bodies + SoftBody + CharacterVirtual + cross-SIMD bit-exactness, plus
@@ -14,6 +16,7 @@
 //!   mid-match `BARYXWLD` late-join, tight `reserve_rollback_capacity`, and zero steady-state allocs.
 
 mod analytical_oracles;
+mod dirty_mesh_corpus;
 mod dirty_mesh_oracle;
 mod metamorphic;
 mod netcode_chaos;
@@ -44,6 +47,6 @@ impl SplitMix64 {
     }
 
     pub fn range(&mut self, upper: usize) -> usize {
-        (self.next_u64() as usize) % upper
+        (self.next_u64() % (upper as u64)) as usize
     }
 }
