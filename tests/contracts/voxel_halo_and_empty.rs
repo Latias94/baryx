@@ -100,7 +100,7 @@ fn voxel_boundary_halo_eliminates_cross_chunk_seam_snags() {
     for _ in 0..45 {
         world.step(DT).unwrap();
         let (v, _) = world.body_velocity(slider).unwrap();
-        max_vy = max_vy.max(v.y.abs());
+        max_vy = baryx::math::max_f32(max_vy, v.y.abs());
     }
     let end = world.body_transform(slider).unwrap().p;
     assert!(
