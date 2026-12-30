@@ -408,7 +408,10 @@ impl Cast<'_> {
         let axis_step = step[AXIS];
         let axis_top = axis_base + axis_step * f32::from(u16::MAX);
         let axis_span = f64::from(axis_top - axis_base).abs()
-            + f64::from(axis_base).abs().max(f64::from(axis_top).abs());
+            + baryx_foundation::math::max_f64(
+                f64::from(axis_base).abs(),
+                f64::from(axis_top).abs(),
+            );
         // Single conservative axial endpoint bound covering both `o + dk * t`
         // and barycentric `t` rounding error for initial quantization and post-hit tightening.
         let axial_end_slack = |limit: f64| -> f64 {

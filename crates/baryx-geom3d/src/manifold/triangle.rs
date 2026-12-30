@@ -1267,7 +1267,7 @@ mod audit_c_geom_tests {
         let hit_x = 262_144.0f64 - 524_288.0f64 * f64::from(hit.fraction);
         // `ShapeCastHit3d::fraction` is `f32` (half-ULP at 0.5 times 524_288 is 0.015625 m).
         assert!(
-            hit_x >= 0.0 && hit_x <= 0.02,
+            (0.0..=0.02).contains(&hit_x),
             "unexpected edge hit_x={hit_x} (fraction={})",
             hit.fraction
         );

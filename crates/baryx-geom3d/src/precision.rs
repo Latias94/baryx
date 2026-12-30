@@ -92,16 +92,7 @@ impl TriangleRay {
         }
     }
     #[inline(always)]
-    fn resolve_t(
-        u: f64,
-        v: f64,
-        w: f64,
-        az: f64,
-        bz: f64,
-        cz: f64,
-        dk: f64,
-        limit: f64,
-    ) -> Option<f64> {
+    fn resolve_t([u, v, w]: [f64; 3], [az, bz, cz]: [f64; 3], dk: f64, limit: f64) -> Option<f64> {
         if (u < 0. || v < 0. || w < 0.) && (u > 0. || v > 0. || w > 0.) {
             return None;
         }
@@ -136,7 +127,7 @@ impl TriangleRay {
         });
         let edge = |a: [f64; 3], b: [f64; 3]| a[0] * b[1] - a[1] * b[0];
         let (u, v, w) = (edge(b, c), edge(c, a), edge(a, b));
-        Self::resolve_t(u, v, w, a[2], b[2], c[2], dk, self.limit)
+        Self::resolve_t([u, v, w], [a[2], b[2], c[2]], dk, self.limit)
     }
 
     #[inline(always)]
@@ -161,7 +152,7 @@ impl TriangleRay {
         let u = bx * cy - by * cx;
         let v_ = cx * ay - cy * ax;
         let w = ax * by - ay * bx;
-        Self::resolve_t(u, v_, w, az, bz, cz, dk, limit)
+        Self::resolve_t([u, v_, w], [az, bz, cz], dk, limit)
     }
 }
 
