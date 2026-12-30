@@ -544,7 +544,7 @@ pub struct World3dCore<P: WorldPos3> {
     journal: Option<Box<CoreCheckpoint3d<P>>>,
     proxies_by_shape: Vec<Option<DynamicProxyId>>,
     layers: Box<SpatialLayers3d>,
-    static_query: query::StaticQueryCache3d,
+    static_query: query::StaticQueryCache3d<P>,
     broad: Box<Broad>,
     // Derived from awake slots. A decoded world starts with an unbuilt count.
     awake_sleep_eligible_count: Option<usize>,

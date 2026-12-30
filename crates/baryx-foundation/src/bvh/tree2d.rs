@@ -136,6 +136,10 @@ impl Tree {
     pub(super) fn reserve_nodes(&mut self, n: usize) -> Result<(), PhysicsError> {
         reserve(&mut self.nodes, n)
     }
+    fn reserve_scratch_extra(_scratch: &mut Scratch) -> Result<(), PhysicsError> {
+        Ok(())
+    }
+    fn pack_top_levels(&mut self, _scratch: &mut Scratch) {}
     fn clear_nodes(&mut self) {
         self.nodes.clear();
     }
@@ -208,7 +212,7 @@ impl Tree {
             {
                 dispatch_simd4(
                     mode,
-                    Axial {
+                    Axial::<false, _> {
                         tree: self,
                         bounds,
                         dir,
@@ -223,6 +227,56 @@ impl Tree {
         self.cast_aabb_sweep(bounds, dir, max_t, filter, mode, |leaf, _, _| {
             refine(leaf.leaf_id)
         });
+    }
+
+    /// Visit sweep candidates by BVH leaf slot (`0..self.leaf_count()`) and prune using the
+    /// closest distance returned by the visitor, skipping leaf-array reads when filters are open.
+    pub fn visit_aabb_sweep_closest_slots(
+        &self,
+        bounds: Aabb2,
+        dir: Vec2,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        refine: impl FnMut(u32) -> Option<f32>,
+    ) {
+        if self.nodes.is_empty()
+            || !self.root_filter.matches(filter)
+            || !bounds.min.is_finite()
+            || !bounds.max.is_finite()
+            || bounds.min.x > bounds.max.x
+            || bounds.min.y > bounds.max.y
+            || !dir.is_finite()
+            || !max_t.is_finite()
+            || max_t < 0.
+        {
+            return;
+        }
+        if (dir.x == 0.) != (dir.y == 0.) {
+            dispatch_simd4(
+                mode,
+                Axial::<true, _> {
+                    tree: self,
+                    bounds,
+                    dir,
+                    max_t,
+                    filter,
+                    refine,
+                },
+            );
+            return;
+        }
+        dispatch_simd4(
+            mode,
+            ClosestAabbSweep2d {
+                tree: self,
+                bounds,
+                dir,
+                max_t,
+                filter,
+                refine,
+            },
+        );
     }
 
     #[inline(always)]
@@ -251,7 +305,7 @@ impl StaticChunkBvh4_2d {
     }
 }
 
-impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery<'_, F> {
+impl<const PASS_SLOT: bool, F: FnMut(u32)> Simd4Dispatch for AabbQuery<'_, PASS_SLOT, F> {
     type Output = ();
 
     #[inline(always)]
@@ -264,7 +318,7 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery<'_, F> {
         let q_memberships = s.splat_u32(self.filter.memberships);
         let zero_u = s.splat_u32(0);
 
-        self.tree.visit_aabb(
+        self.tree.visit_aabb::<PASS_SLOT>(
             self.filter,
             |node| {
                 let ox = s.mask_and(
@@ -291,6 +345,90 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery<'_, F> {
             },
             self.visit,
         );
+    }
+}
+
+struct ClosestAabbSweep2d<'a, F> {
+    tree: &'a Tree,
+    bounds: Aabb2,
+    dir: Vec2,
+    max_t: f32,
+    filter: CollisionFilter,
+    refine: F,
+}
+
+impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep2d<'_, F> {
+    type Output = ();
+
+    #[inline(always)]
+    fn call<S: Simd4>(mut self, s: S) {
+        let all = self.filter == CollisionFilter::ALL;
+        let proven = all && self.tree.nodes.all_leaves_accept_all_filters;
+        let ray = Ray2d {
+            origin: self.bounds.min,
+            dir: self.dir,
+            max_t: self.max_t,
+        };
+        let intersect = self.tree.ray_kernel(s, ray, self.bounds.max, self.filter);
+        let mut limit = padded_limit(self.max_t);
+        let mut stack = TraversalStack::<(u32, f32)>::new();
+        let mut cur_id = 0u32;
+        loop {
+            let i = (cur_id & CHILD_INDEX_MASK) as usize;
+            if cur_id & IS_LEAF_BIT != 0 {
+                if (proven || !all || self.tree.leaves[i].filter.matches(self.filter))
+                    && let Some(t) = (self.refine)(i as u32)
+                    && t >= 0.0
+                    && t < limit
+                {
+                    let next = padded_limit(t);
+                    if next < limit {
+                        limit = next;
+                    }
+                }
+            } else {
+                let node = &self.tree.nodes[i];
+                let (mut mask, entry) = intersect(i, limit);
+                if mask != 0 {
+                    let rem = mask & (mask - 1);
+                    if rem == 0 {
+                        let k = mask.trailing_zeros() as usize;
+                        let child = node.child_id[k];
+                        if child != EMPTY_SLOT {
+                            cur_id = child;
+                            continue;
+                        }
+                    } else {
+                        let mut entries = [0.0; 4];
+                        s.store_f32s(entry, &mut entries);
+                        let start = stack.len;
+                        while mask != 0 {
+                            let k = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let child = node.child_id[k];
+                            if child != EMPTY_SLOT && entries[k] <= limit {
+                                stack.insert(start, (child, entries[k]), |a, b| a.1 > b.1);
+                            }
+                        }
+                        if stack.len > start
+                            && let Some(next) = stack.pop()
+                        {
+                            cur_id = next.0;
+                            continue;
+                        }
+                    }
+                }
+            }
+            loop {
+                let Some((id, entry)) = stack.pop() else {
+                    return;
+                };
+                if entry <= limit {
+                    cur_id = id;
+                    break;
+                }
+            }
+        }
     }
 }
 

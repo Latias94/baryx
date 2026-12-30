@@ -76,6 +76,8 @@ pub struct Bvh4BuildScratch3d {
     indices: Vec<u32>,
     left_buf: Vec<u32>,
     right_buf: Vec<u32>,
+    bfs_nodes: Vec<Bvh4Node3d>,
+    bfs_filters: Vec<[u32; 4]>,
 }
 
 /// Shared static and dynamic 3D 4-wide `Bvh4` tree.
@@ -150,6 +152,86 @@ impl Tree {
         reserve(&mut self.nodes, n)?;
         reserve(&mut self.node_filters, n)
     }
+    fn reserve_scratch_extra(scratch: &mut Scratch) -> Result<(), PhysicsError> {
+        const MAX_TOP_NODES: usize = 85;
+        reserve(&mut scratch.bfs_nodes, MAX_TOP_NODES)?;
+        reserve(&mut scratch.bfs_filters, MAX_TOP_NODES)
+    }
+    /// Packs the top 4 levels (`0..=3`, up to 85 nodes = 10.9 KB) in BFS order at `nodes[0..85]`
+    /// while preserving `parent_idx < child_idx` for every internal edge (required by `dynamic.rs`).
+    fn pack_top_levels(&mut self, scratch: &mut Scratch) {
+        const TOP_MAX_DEPTH: usize = 3;
+        const MAX_TOP_NODES: usize = 85;
+        let n = self.nodes.len();
+        if n <= 2 {
+            return;
+        }
+        let mut top_bfs = [0u32; MAX_TOP_NODES];
+        top_bfs[0] = 0;
+        let mut top_len = 1usize;
+        let mut level_start = 0usize;
+        for _ in 0..TOP_MAX_DEPTH {
+            let level_end = top_len;
+            if level_start == level_end {
+                break;
+            }
+            for cursor in level_start..level_end {
+                let node = &self.nodes[top_bfs[cursor] as usize];
+                for cid in node.child_id {
+                    if cid != EMPTY_SLOT && (cid & IS_LEAF_BIT) == 0 {
+                        debug_assert!(top_len < MAX_TOP_NODES);
+                        top_bfs[top_len] = cid & CHILD_INDEX_MASK;
+                        top_len += 1;
+                    }
+                }
+            }
+            level_start = level_end;
+        }
+        let remap = &mut scratch.left_buf;
+        remap.clear();
+        remap.resize(n, u32::MAX);
+        for (new_i, &old_id) in top_bfs[..top_len].iter().enumerate() {
+            remap[old_id as usize] = new_i as u32;
+        }
+        let mut dst = top_len;
+        for entry in remap.iter_mut() {
+            if *entry == u32::MAX {
+                *entry = dst as u32;
+                dst += 1;
+            }
+        }
+        debug_assert_eq!(dst, n);
+
+        scratch.bfs_nodes.clear();
+        scratch.bfs_filters.clear();
+        for &old_id in &top_bfs[..top_len] {
+            let idx = old_id as usize;
+            scratch.bfs_nodes.push(self.nodes[idx]);
+            scratch.bfs_filters.push(self.node_filters[idx]);
+        }
+        for old_idx in (0..n).rev() {
+            let new_idx = remap[old_idx] as usize;
+            if new_idx >= top_len {
+                debug_assert!(new_idx >= old_idx);
+                if new_idx != old_idx {
+                    self.nodes[new_idx] = self.nodes[old_idx];
+                    self.node_filters[new_idx] = self.node_filters[old_idx];
+                }
+            }
+        }
+        self.nodes[..top_len].copy_from_slice(&scratch.bfs_nodes);
+        self.node_filters[..top_len].copy_from_slice(&scratch.bfs_filters);
+        for (parent_idx, node) in self.nodes.iter_mut().enumerate() {
+            for cid in &mut node.child_id {
+                if *cid != EMPTY_SLOT && (*cid & IS_LEAF_BIT) == 0 {
+                    let flags = *cid & !CHILD_INDEX_MASK;
+                    let mapped = remap[(*cid & CHILD_INDEX_MASK) as usize];
+                    debug_assert!((mapped as usize) > parent_idx);
+                    *cid = mapped | flags;
+                }
+            }
+        }
+    }
     fn clear_nodes(&mut self) {
         self.dynamic = false;
         self.nodes.clear();
@@ -209,7 +291,47 @@ impl Tree {
         }
         dispatch_simd4(
             mode,
-            ClosestAabbSweep3d {
+            ClosestAabbSweep3d::<false, _> {
+                tree: self,
+                bounds,
+                dir,
+                max_t,
+                filter,
+                refine,
+            },
+        );
+    }
+
+    /// 4-wide SIMD Minkowski-inflated AABB sweep traversal visiting candidate BVH leaf slots
+    /// (`0..self.leaf_count()`) nearest-first within each node, skipping leaf-array reads
+    /// when filters are open.
+    pub fn visit_aabb_sweep_closest_slots<F>(
+        &self,
+        bounds: Aabb3,
+        dir: Vec3,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        refine: F,
+    ) where
+        F: FnMut(u32) -> Option<f32>,
+    {
+        if self.nodes.is_empty()
+            || !bounds.min.is_finite()
+            || !bounds.max.is_finite()
+            || bounds.min.x > bounds.max.x
+            || bounds.min.y > bounds.max.y
+            || bounds.min.z > bounds.max.z
+            || !dir.is_finite()
+            || !max_t.is_finite()
+            || max_t < 0.0
+            || !self.root_filter.matches(filter)
+        {
+            return;
+        }
+        dispatch_simd4(
+            mode,
+            ClosestAabbSweep3d::<true, _> {
                 tree: self,
                 bounds,
                 dir,
@@ -297,7 +419,7 @@ impl StaticChunkBvh4_3d {
     }
 }
 
-impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery<'_, F> {
+impl<const PASS_SLOT: bool, F: FnMut(u32)> Simd4Dispatch for AabbQuery<'_, PASS_SLOT, F> {
     type Output = ();
 
     #[inline(always)]
@@ -311,7 +433,7 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery<'_, F> {
         let q_filters = s.splat_u32(self.filter.filters);
         let zero_u = s.splat_u32(0);
 
-        self.tree.visit_aabb(
+        self.tree.visit_aabb::<PASS_SLOT>(
             self.filter,
             |node| {
                 let n_min_x = s.load_f32s(&node.min_x);
@@ -341,7 +463,7 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery<'_, F> {
     }
 }
 #[inline(always)]
-fn sweep_node_prepared<S: Simd4>(
+fn sweep_node_prepared<S: Simd4, const SKIP_MEMBERSHIPS: bool>(
     s: S,
     node: &Bvh4Node3d,
     ray: PreparedSweep3d<S>,
@@ -367,17 +489,22 @@ fn sweep_node_prepared<S: Simd4>(
         (t_enter, t_exit),
     );
 
-    let mem = s.load_u32s(&node.memberships);
-    let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, q_filters), ray.zero_u));
-    let hit = s.mask_and(
+    let geom = s.mask_and(
         s.mask_and(s.mask_and(vx, vy), vz),
-        s.mask_and(s.cmp_le(t_enter, t_exit), mem_ok),
+        s.cmp_le(t_enter, t_exit),
     );
+    let hit = if SKIP_MEMBERSHIPS {
+        geom
+    } else {
+        let mem = s.load_u32s(&node.memberships);
+        let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, q_filters), ray.zero_u));
+        s.mask_and(geom, mem_ok)
+    };
 
     (s.bitmask(hit), t_enter)
 }
 
-struct ClosestAabbSweep3d<'a, F> {
+struct ClosestAabbSweep3d<'a, const PASS_SLOT: bool, F> {
     tree: &'a Tree,
     bounds: Aabb3,
     dir: Vec3,
@@ -386,11 +513,15 @@ struct ClosestAabbSweep3d<'a, F> {
     refine: F,
 }
 
-impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
+impl<const PASS_SLOT: bool, F: FnMut(u32) -> Option<f32>> Simd4Dispatch
+    for ClosestAabbSweep3d<'_, PASS_SLOT, F>
+{
     type Output = ();
 
     #[inline(always)]
     fn call<S: Simd4>(mut self, s: S) {
+        let all = self.filter == CollisionFilter::ALL;
+        let proven = all && self.tree.nodes.all_leaves_accept_all_filters;
         let filters = s.splat_u32(self.filter.filters);
         let zero_u = s.splat_u32(0);
         let check_node_filters = self.filter.memberships != u32::MAX;
@@ -405,6 +536,31 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
             if !self.tree.root_bounds.intersects(self.bounds) {
                 return;
             }
+            let root = &self.tree.nodes[0];
+            if root.child_id[0] != EMPTY_SLOT
+                && root.child_id[0] & IS_LEAF_BIT != 0
+                && root.child_id[1] == EMPTY_SLOT
+                && root.child_id[2] == EMPTY_SLOT
+                && root.child_id[3] == EMPTY_SLOT
+            {
+                let slot = (root.child_id[0] & CHILD_INDEX_MASK) as usize;
+                if self.tree.slot_aabb(0, 0).intersects(self.bounds)
+                    && (proven
+                        || if all {
+                            self.tree.leaves[slot].filter.matches(self.filter)
+                        } else {
+                            self.tree.slot_filter(0, 0).matches(self.filter)
+                        })
+                {
+                    let arg = if PASS_SLOT {
+                        slot as u32
+                    } else {
+                        self.tree.leaves[slot].leaf_id
+                    };
+                    let _ = (self.refine)(arg);
+                }
+                return;
+            }
             let q_min_x = s.splat_f32(self.bounds.min.x);
             let q_min_y = s.splat_f32(self.bounds.min.y);
             let q_min_z = s.splat_f32(self.bounds.min.z);
@@ -416,9 +572,13 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
             loop {
                 let i = (cur_id & CHILD_INDEX_MASK) as usize;
                 if cur_id & IS_LEAF_BIT != 0 {
-                    let leaf = &self.tree.leaves[i];
-                    if check_node_filters || leaf.filter.filters != 0 {
-                        let _ = (self.refine)(leaf.leaf_id);
+                    if proven || !all || self.tree.leaves[i].filter.matches(self.filter) {
+                        let arg = if PASS_SLOT {
+                            i as u32
+                        } else {
+                            self.tree.leaves[i].leaf_id
+                        };
+                        let _ = (self.refine)(arg);
                     }
                 } else {
                     let node = &self.tree.nodes[i];
@@ -434,10 +594,13 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                         s.cmp_le(s.load_f32s(&node.min_z), q_max_z),
                         s.cmp_ge(s.load_f32s(&node.max_z), q_min_z),
                     );
-                    let mem = s.load_u32s(&node.memberships);
-                    let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, filters), zero_u));
-                    let mut mask =
-                        s.bitmask(s.mask_and(s.mask_and(hit_x, hit_y), s.mask_and(hit_z, mem_ok)));
+                    let mut hit = s.mask_and(s.mask_and(hit_x, hit_y), hit_z);
+                    if !all {
+                        let mem = s.load_u32s(&node.memberships);
+                        let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, filters), zero_u));
+                        hit = s.mask_and(hit, mem_ok);
+                    }
+                    let mut mask = s.bitmask(hit);
                     if mask != 0 {
                         if mask & (mask - 1) == 0 {
                             let k = mask.trailing_zeros() as usize;
@@ -483,7 +646,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
         }
 
         if parallel_axes == 2 {
-            return Axial {
+            return Axial::<PASS_SLOT, _> {
                 tree: self.tree,
                 bounds: self.bounds,
                 dir,
@@ -498,14 +661,51 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
         let prepared = PreparedSweep3d::new(s, self.bounds, dir, self.tree.root_bounds, self.max_t);
         let mut limit = padded_limit(self.max_t);
         let mut limit_v = s.splat_f32(limit);
-        let mut stack = TraversalStack::new();
+
+        // 1-leaf fast-out before zero-initializing `TraversalStack`.
+        let root = &self.tree.nodes[0];
+        if root.child_id[0] != EMPTY_SLOT
+            && root.child_id[0] & IS_LEAF_BIT != 0
+            && root.child_id[1] == EMPTY_SLOT
+            && root.child_id[2] == EMPTY_SLOT
+            && root.child_id[3] == EMPTY_SLOT
+        {
+            let (mask, _) = if all {
+                sweep_node_prepared::<S, true>(s, root, prepared, filters, limit_v)
+            } else {
+                sweep_node_prepared::<S, false>(s, root, prepared, filters, limit_v)
+            };
+            if mask & 1 != 0 {
+                let slot = (root.child_id[0] & CHILD_INDEX_MASK) as usize;
+                let accepted = proven
+                    || if all {
+                        self.tree.leaves[slot].filter.matches(self.filter)
+                    } else {
+                        self.tree.accepts_lane(0, 0, self.filter)
+                    };
+                if accepted {
+                    let arg = if PASS_SLOT {
+                        slot as u32
+                    } else {
+                        self.tree.leaves[slot].leaf_id
+                    };
+                    let _ = (self.refine)(arg);
+                }
+            }
+            return;
+        }
+
+        let mut stack = TraversalStack::<(u32, f32)>::new();
         let mut cur_id = 0u32;
         loop {
             let i = (cur_id & CHILD_INDEX_MASK) as usize;
             if cur_id & IS_LEAF_BIT != 0 {
-                let leaf = &self.tree.leaves[i];
-                if (check_node_filters || leaf.filter.filters != 0)
-                    && let Some(t) = (self.refine)(leaf.leaf_id)
+                if (proven || !all || self.tree.leaves[i].filter.matches(self.filter))
+                    && let Some(t) = (self.refine)(if PASS_SLOT {
+                        i as u32
+                    } else {
+                        self.tree.leaves[i].leaf_id
+                    })
                     && t >= 0.0
                     && t < limit
                 {
@@ -517,7 +717,11 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                 }
             } else {
                 let node = &self.tree.nodes[i];
-                let (mut mask, t) = sweep_node_prepared(s, node, prepared, filters, limit_v);
+                let (mut mask, t) = if all {
+                    sweep_node_prepared::<S, true>(s, node, prepared, filters, limit_v)
+                } else {
+                    sweep_node_prepared::<S, false>(s, node, prepared, filters, limit_v)
+                };
                 if mask != 0 {
                     let rem = mask & (mask - 1);
                     if rem == 0 {
@@ -534,25 +738,58 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
                     } else {
                         let mut entries = [0.0; 4];
                         s.store_f32s(t, &mut entries);
-                        let start = stack.len;
-                        while mask != 0 {
+                        if rem & (rem - 1) == 0 {
                             let k = mask.trailing_zeros() as usize;
-                            mask &= mask - 1;
-                            let child = node.child_id[k];
-                            if child == EMPTY_SLOT
-                                || (check_node_filters
-                                    && child & ALL_FILTERS_OPEN_BIT == 0
-                                    && self.tree.node_filters[i][k] & self.filter.memberships == 0)
-                            {
+                            let l = rem.trailing_zeros() as usize;
+                            let (near, far) = if entries[k] <= entries[l] {
+                                (k, l)
+                            } else {
+                                (l, k)
+                            };
+                            let c_near = node.child_id[near];
+                            let c_far = node.child_id[far];
+                            let near_ok = c_near != EMPTY_SLOT
+                                && (!check_node_filters
+                                    || c_near & ALL_FILTERS_OPEN_BIT != 0
+                                    || self.tree.node_filters[i][near] & self.filter.memberships
+                                        != 0);
+                            let far_ok = c_far != EMPTY_SLOT
+                                && (!check_node_filters
+                                    || c_far & ALL_FILTERS_OPEN_BIT != 0
+                                    || self.tree.node_filters[i][far] & self.filter.memberships
+                                        != 0);
+                            if near_ok {
+                                if far_ok {
+                                    stack.push((c_far, entries[far]));
+                                }
+                                cur_id = c_near;
+                                continue;
+                            } else if far_ok {
+                                cur_id = c_far;
                                 continue;
                             }
-                            stack.insert(start, (child, entries[k]), |a, b| a.1 > b.1);
-                        }
-                        if stack.len > start
-                            && let Some(next) = stack.pop()
-                        {
-                            cur_id = next.0;
-                            continue;
+                        } else {
+                            let start = stack.len;
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let child = node.child_id[k];
+                                if child == EMPTY_SLOT
+                                    || (check_node_filters
+                                        && child & ALL_FILTERS_OPEN_BIT == 0
+                                        && self.tree.node_filters[i][k] & self.filter.memberships
+                                            == 0)
+                                {
+                                    continue;
+                                }
+                                stack.insert(start, (child, entries[k]), |a, b| a.1 > b.1);
+                            }
+                            if stack.len > start
+                                && let Some(next) = stack.pop()
+                            {
+                                cur_id = next.0;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -580,6 +817,8 @@ impl Tree {
         filter: CollisionFilter,
     ) -> impl Fn(usize, f32) -> (u32, S::F32s) {
         let q_filters = s.splat_u32(filter.filters);
+        let skip_filters =
+            filter == CollisionFilter::ALL && self.nodes.all_leaves_accept_all_filters;
         let prepared = PreparedSweep3d::new(
             s,
             Aabb3::new(ray.origin, upper),
@@ -589,9 +828,22 @@ impl Tree {
         );
         move |node_idx, best_t_pad| {
             let node = &self.nodes[node_idx];
-            let (mask, t_enter) =
-                sweep_node_prepared(s, node, prepared, q_filters, s.splat_f32(best_t_pad));
-            let mut mask = mask;
+            if skip_filters {
+                return sweep_node_prepared::<S, true>(
+                    s,
+                    node,
+                    prepared,
+                    q_filters,
+                    s.splat_f32(best_t_pad),
+                );
+            }
+            let (mut mask, t_enter) = sweep_node_prepared::<S, false>(
+                s,
+                node,
+                prepared,
+                q_filters,
+                s.splat_f32(best_t_pad),
+            );
             let mut lanes = mask;
             while lanes != 0 {
                 let slot = lanes.trailing_zeros() as usize;

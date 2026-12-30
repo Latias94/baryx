@@ -28,20 +28,53 @@ pub struct ReadOnlyQuerySnapshot3d<P: WorldPos3 = Vec3> {
     #[cfg(feature = "articulation")]
     links: Arc<trees::LinkSnapshot<P>>,
 }
+pub(super) const LEAF_NONE: u8 = 0;
+pub(super) const LEAF_BOX: u8 = 1;
+pub(super) const LEAF_SPHERE: u8 = 2;
+
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
-pub(in crate::world) struct StaticQueryLeaf3d {
-    pub(super) position: DVec3,
-    pub(super) body: BodyId,
-    pub(super) id: ShapeId,
+pub(in crate::world) struct StaticQueryLeaf3d<P = Vec3> {
+    pub(super) position: P,
     pub(super) half: Vec3,
     pub(super) radius: f32,
+    pub(super) material: u16,
+    pub(super) kind: u8,
+    pub(super) body: BodyId,
+    pub(super) id: ShapeId,
+    pub(super) user_data: u64,
 }
-#[derive(Default)]
-pub(in crate::world) struct StaticQueryCache3d {
+const _: () = assert!(size_of::<StaticQueryLeaf3d<Vec3>>() == 64);
+
+impl<P: WorldPos3> StaticQueryLeaf3d<P> {
+    #[inline(always)]
+    fn none() -> Self {
+        Self {
+            position: P::from_dvec3(DVec3::ZERO),
+            half: Vec3::ZERO,
+            radius: 0.0,
+            material: 0,
+            kind: LEAF_NONE,
+            body: BodyId::NULL,
+            id: ShapeId::NULL,
+            user_data: 0,
+        }
+    }
+}
+
+pub(in crate::world) struct StaticQueryCache3d<P = Vec3> {
     epoch: Option<u64>,
-    leaves: Vec<Option<StaticQueryLeaf3d>>,
+    leaves: Vec<StaticQueryLeaf3d<P>>,
 }
-impl StaticQueryCache3d {
+impl<P> Default for StaticQueryCache3d<P> {
+    fn default() -> Self {
+        Self {
+            epoch: None,
+            leaves: Vec::new(),
+        }
+    }
+}
+impl<P> StaticQueryCache3d<P> {
     pub(in crate::world) fn invalidate(&mut self) {
         self.epoch = None;
     }
@@ -63,40 +96,52 @@ impl<P: WorldPos3> World3dCore<P> {
         let tree = self.layers.static_tree.committed();
         let leaves = &mut self.static_query.leaves;
         leaves.clear();
-        let s = self.s.body_storage();
-        for leaf in tree.leaves() {
-            let i = leaf.leaf_id as usize;
-            let Some(sh) = s.shapes.get(i) else {
-                continue;
-            };
-            let Ok(slot) = s.slot(sh.owner) else {
-                continue;
-            };
-            if slot.set_index != SET_STATIC || sh.data().local_transform != Transform3::IDENTITY {
-                continue;
+        let count = tree.leaf_count();
+        if count > 0 {
+            let s = self.s.body_storage();
+            let mut any_primitive = false;
+            for (slot_idx, leaf) in tree.leaves().iter().enumerate() {
+                let Some(sh) = s.shapes.get(leaf.leaf_id as usize) else {
+                    continue;
+                };
+                let Ok(slot) = s.slot(sh.owner) else {
+                    continue;
+                };
+                let d = sh.data();
+                if slot.set_index != SET_STATIC || d.local_transform != Transform3::IDENTITY {
+                    continue;
+                }
+                let b = s.sim(slot);
+                let (kind, half, radius) = match d.shape.baked() {
+                    Shape3d::Box(bx) if b.rotation == Quat::IDENTITY => {
+                        (LEAF_BOX, bx.half_extents, 0.0)
+                    }
+                    Shape3d::Sphere(ball) if ball.center == Vec3::ZERO => {
+                        (LEAF_SPHERE, Vec3::ZERO, ball.radius)
+                    }
+                    _ => continue,
+                };
+                if !any_primitive {
+                    leaves.resize(count, StaticQueryLeaf3d::none());
+                    any_primitive = true;
+                }
+                leaves[slot_idx] = StaticQueryLeaf3d {
+                    position: b.position,
+                    half,
+                    radius,
+                    material: d.material_id,
+                    kind,
+                    body: sh.owner,
+                    id: sh.id,
+                    user_data: d.user_data,
+                };
             }
-            let b = s.sim(slot);
-            let (half, radius) = match sh.data().shape.baked() {
-                Shape3d::Box(bx) if b.rotation == Quat::IDENTITY => (bx.half_extents, 0.),
-                Shape3d::Sphere(ball) if ball.center == Vec3::ZERO => (Vec3::ZERO, ball.radius),
-                _ => continue,
-            };
-            if leaves.len() <= i {
-                leaves.resize(i + 1, None);
-            }
-            leaves[i] = Some(StaticQueryLeaf3d {
-                position: b.position.to_dvec3(),
-                body: sh.owner,
-                id: sh.id,
-                half,
-                radius,
-            });
         }
         self.static_query.epoch = Some(next);
     }
 }
 pub(in crate::world) struct QueryContext3d<'a, P> {
-    pub(super) static_leaves: &'a [Option<StaticQueryLeaf3d>],
+    pub(super) static_leaves: &'a [StaticQueryLeaf3d<P>],
     pub(in crate::world) s: BodyStorageView<'a, P>,
     pub(super) dirty: bool,
     layers: [&'a Bvh4Tree3d; 3],
@@ -183,9 +228,13 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
 impl<P: WorldPos3> World3dCore<P> {
     pub(in crate::world) fn query_context(&self) -> QueryContext3d<'_, P> {
         let s = &self.s;
+        let static_tree = self.layers.static_tree.committed();
         QueryContext3d {
             dirty: self.dirty,
-            static_leaves: if !self.dirty && self.static_query.epoch == Some(self.epoch) {
+            static_leaves: if !self.dirty
+                && self.static_query.epoch == Some(self.epoch)
+                && self.static_query.leaves.len() == static_tree.leaf_count()
+            {
                 &self.static_query.leaves
             } else {
                 &[]
@@ -195,7 +244,7 @@ impl<P: WorldPos3> World3dCore<P> {
             layers: [
                 self.layers.awake.committed(),
                 self.layers.sleeping.committed(),
-                self.layers.static_tree.committed(),
+                static_tree,
             ],
             s: s.body_storage(),
             #[cfg(feature = "articulation")]
@@ -497,4 +546,317 @@ fn aborted_static_publication_cannot_alias_the_next_edit() {
     }
     w.begin_step(1. / 60.).unwrap().abort_step().unwrap();
     assert_eq!(w.static_query.epoch, None);
+}
+
+#[test]
+fn pure_trimesh_world_leaves_static_query_cache_empty() {
+    let mut w = World3d::new();
+    let mesh = Shape3d::TriMesh(Arc::new(
+        geom::TriMesh3d::try_new(
+            alloc::vec![Vec3::ZERO, Vec3::Z, Vec3::X],
+            alloc::vec![[0, 1, 2]],
+        )
+        .unwrap(),
+    ));
+    let b = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    w.attach_shape(b, ShapeDesc3d::new(mesh)).unwrap();
+    w.sync_queries().unwrap();
+    assert!(w.static_query.leaves.is_empty());
+    assert!(w.query_context().static_leaves.is_empty());
+}
+
+#[test]
+fn static_raycast_fast_cache_tracks_edits_reuse_and_rollback() {
+    let mut w = World3d::new();
+    let rect = |r| Shape3d::Box(Box3d::try_new(Vec3::splat(r)).unwrap());
+    let b = w.create_body(BodyDesc3d::static_at(Vec3::X * 3.0)).unwrap();
+    let mut desc = ShapeDesc3d::new(rect(1.0));
+    desc.material_id = 7;
+    desc.user_data = 0xDEAD_BEEF;
+    let id = w.attach_shape(b, desc).unwrap();
+    w.sync_queries().unwrap();
+    let ray = Ray3d {
+        origin: Vec3::ZERO,
+        dir: Vec3::X,
+        max_t: 10.0,
+    };
+    let hit = w.cast_ray(ray, QueryFilter3d::ALL).unwrap().unwrap();
+    assert_eq!(
+        (hit.shape_id, hit.body_id, hit.material, hit.user_data),
+        (id, b, 7, 0xDEAD_BEEF)
+    );
+    assert_eq!(hit.t, 2.0);
+    let mut snapshot = World3dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+
+    w.replace_shape(id, rect(0.5)).unwrap();
+    w.sync_queries().unwrap();
+    assert_eq!(w.cast_ray(ray, QueryFilter3d::ALL).unwrap().unwrap().t, 2.5);
+
+    w.destroy_body(b).unwrap();
+    w.sync_queries().unwrap();
+    assert!(w.cast_ray(ray, QueryFilter3d::ALL).unwrap().is_none());
+
+    let b2 = w.create_body(BodyDesc3d::static_at(Vec3::X * 3.0)).unwrap();
+    let mut desc2 = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.0).unwrap()));
+    desc2.material_id = 9;
+    desc2.user_data = 42;
+    let id2 = w.attach_shape(b2, desc2).unwrap();
+    assert_eq!(id.index, id2.index);
+    assert_ne!(id, id2);
+    w.sync_queries().unwrap();
+    let hit2 = w.cast_ray(ray, QueryFilter3d::ALL).unwrap().unwrap();
+    assert_eq!(
+        (hit2.shape_id, hit2.body_id, hit2.material, hit2.user_data),
+        (id2, b2, 9, 42)
+    );
+
+    w.restore_snapshot(&snapshot).unwrap();
+    w.sync_queries().unwrap();
+    let restored = w.cast_ray(ray, QueryFilter3d::ALL).unwrap().unwrap();
+    assert_eq!(
+        (
+            restored.shape_id,
+            restored.body_id,
+            restored.material,
+            restored.user_data,
+            restored.t
+        ),
+        (id, b, 7, 0xDEAD_BEEF, 2.0)
+    );
+}
+
+#[cfg(test)]
+mod static_fast_raycast_tests {
+    use super::*;
+
+    fn hit_bits<P: WorldPos3>(
+        h: WorldRayHit3d<P>,
+    ) -> (u64, [u32; 3], bool, bool, BodyId, ShapeId, u32, u16, u64) {
+        (
+            h.t.to_bits(),
+            [
+                h.normal.x.to_bits(),
+                h.normal.y.to_bits(),
+                h.normal.z.to_bits(),
+            ],
+            h.started_inside,
+            h.back_face,
+            h.body_id,
+            h.shape_id,
+            h.subshape_id,
+            h.material,
+            h.user_data,
+        )
+    }
+
+    #[test]
+    fn static_fast_raycast_matches_collector_on_mixed_world_and_simd_modes() {
+        let build_world = |mode: SimdMode| {
+            let mut w = World3d::try_with_config(
+                Vec3::ZERO,
+                SolverConfig {
+                    simd_mode: mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let bx = Shape3d::Box(Box3d::try_new(Vec3::new(0.6, 0.5, 0.7)).unwrap());
+            let sp = Shape3d::Sphere(Sphere3d::try_new(0.55).unwrap());
+            let cap = Shape3d::Capsule(Capsule3d::try_vertical(0.4, 0.3).unwrap());
+            // Compacted TriMesh with a degenerate triangle at index 0.
+            let mesh = Shape3d::TriMesh(Arc::new(
+                geom::TriMesh3d::try_new(
+                    alloc::vec![
+                        Vec3::new(-1.0, 0.0, -1.0),
+                        Vec3::new(-1.0, 0.0, 1.0),
+                        Vec3::new(1.0, 0.0, -1.0),
+                        Vec3::new(1.0, 0.0, 1.0),
+                    ],
+                    alloc::vec![[0, 0, 1], [0, 1, 2], [2, 1, 3]],
+                )
+                .unwrap()
+                .with_triangle_materials(alloc::vec![0, 5, 6])
+                .unwrap(),
+            ));
+            for idx in 0..48u32 {
+                let x = (idx % 6) as f32 * 2.2 - 5.5;
+                let y = ((idx / 6) % 2) as f32 * 2.5;
+                let z = (idx / 12) as f32 * 2.2 - 3.3;
+                let mut bd = BodyDesc3d::static_at(Vec3::new(x, y, z));
+                let shape = match idx % 5 {
+                    0 | 1 => bx.clone(),
+                    2 => sp.clone(),
+                    3 => {
+                        bd.rotation = Quat::from_axis_angle(Vec3::Y, 0.5);
+                        bx.clone()
+                    }
+                    _ => cap.clone(),
+                };
+                let b = w.create_body(bd).unwrap();
+                let mut sd = ShapeDesc3d::new(shape);
+                sd.material_id = (idx % 4) as u16;
+                sd.user_data = u64::from(idx) * 17;
+                sd.filter = CollisionFilter::new(1 << (idx % 3), 0b111);
+                w.attach_shape(b, sd).unwrap();
+            }
+            let floor = w
+                .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -2.0, 0.0)))
+                .unwrap();
+            let mut mdesc = ShapeDesc3d::new(mesh);
+            mdesc.material_id = 3;
+            mdesc.user_data = 9999;
+            w.attach_shape(floor, mdesc).unwrap();
+            for k in 0..2u64 {
+                let tb = w
+                    .create_body(BodyDesc3d::static_at(Vec3::new(0.0, 5.0, 0.0)))
+                    .unwrap();
+                let mut td = ShapeDesc3d::new(bx.clone());
+                td.user_data = 500 + k;
+                w.attach_shape(tb, td).unwrap();
+            }
+            w.sync_queries().unwrap();
+            w
+        };
+
+        let ws = build_world(SimdMode::Scalar4);
+        let ww = build_world(SimdMode::Wide4);
+        let wa = build_world(SimdMode::Auto);
+        #[cfg(target_arch = "x86_64")]
+        let wavx = build_world(SimdMode::Avx2);
+        assert!(!ws.query_context().static_leaves.is_empty());
+
+        let rays = [
+            Ray3d {
+                origin: Vec3::new(0.0, 10.0, 0.0),
+                dir: -Vec3::Y,
+                max_t: 20.0,
+            },
+            Ray3d {
+                origin: Vec3::new(0.0, 5.0, 0.0),
+                dir: -Vec3::Y,
+                max_t: 20.0,
+            },
+            Ray3d {
+                origin: Vec3::new(0.0, 5.5, 0.0),
+                dir: -Vec3::Y,
+                max_t: 20.0,
+            },
+            Ray3d {
+                origin: Vec3::new(-10.0, 0.0, -3.3),
+                dir: Vec3::X,
+                max_t: 25.0,
+            },
+            Ray3d {
+                origin: Vec3::new(10.0, 2.5, 1.1),
+                dir: -Vec3::X,
+                max_t: 25.0,
+            },
+            Ray3d {
+                origin: Vec3::new(-1.1, 0.0, -10.0),
+                dir: Vec3::Z,
+                max_t: 25.0,
+            },
+            Ray3d {
+                origin: Vec3::new(0.2, -5.0, 0.2),
+                dir: Vec3::Y,
+                max_t: 20.0,
+            },
+            Ray3d {
+                origin: Vec3::new(-8.0, 6.0, -6.0),
+                dir: Vec3::new(0.6, -0.5, 0.5),
+                max_t: 30.0,
+            },
+            Ray3d {
+                origin: Vec3::new(7.5, 4.0, 5.0),
+                dir: Vec3::new(-0.5, -0.6, -0.4),
+                max_t: 30.0,
+            },
+            Ray3d {
+                origin: Vec3::new(-3.3, 0.0, -3.3),
+                dir: Vec3::new(0.4, 0.2, 0.3),
+                max_t: 20.0,
+            },
+            Ray3d {
+                origin: Vec3::new(50.0, 50.0, 50.0),
+                dir: Vec3::X,
+                max_t: 10.0,
+            },
+        ];
+
+        for &ray in &rays {
+            for solid in [true, false] {
+                for back in [
+                    BackFaceMode::CollideWithBackFaces,
+                    BackFaceMode::IgnoreBackFaces,
+                ] {
+                    for col in [CollisionFilter::ALL, CollisionFilter::new(0b111, 0b010)] {
+                        let f = QueryFilter3d {
+                            collision: col,
+                            treat_convex_as_solid: solid,
+                            back_face_mode: back,
+                            ..QueryFilter3d::ALL
+                        };
+                        let fast = ws.cast_ray(ray, f).unwrap();
+                        let oracle = ws.cast_ray_with_collector(ray, f, |_| true).unwrap();
+                        assert_eq!(
+                            fast.map(hit_bits),
+                            oracle.map(hit_bits),
+                            "fast vs oracle mismatch ray={ray:?} solid={solid} back={back:?} col={col:?}"
+                        );
+                        assert_eq!(
+                            fast.map(hit_bits),
+                            ww.cast_ray(ray, f).unwrap().map(hit_bits)
+                        );
+                        assert_eq!(
+                            fast.map(hit_bits),
+                            wa.cast_ray(ray, f).unwrap().map(hit_bits)
+                        );
+                        #[cfg(target_arch = "x86_64")]
+                        assert_eq!(
+                            fast.map(hit_bits),
+                            wavx.cast_ray(ray, f).unwrap().map(hit_bits)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn static_fast_raycast_f64_world_100km_preserves_submillimeter_order() {
+        let base = 100_000.123_456_7_f64;
+        let mut w = World3dF64::new();
+        let bx = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+        let sp = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+        let mut ids = Vec::new();
+        for (i, (dx, shape)) in [(0.002_f64, bx.clone()), (0.0_f64, bx), (3.0_f64, sp)]
+            .into_iter()
+            .enumerate()
+        {
+            let b = w
+                .create_body(BodyDesc3d::static_at(DVec3::new(base + dx, 0.0, 0.0)))
+                .unwrap();
+            let mut sd = ShapeDesc3d::new(shape);
+            sd.material_id = (i + 1) as u16;
+            sd.user_data = 100 + i as u64;
+            ids.push(w.attach_shape(b, sd).unwrap());
+        }
+        w.sync_queries().unwrap();
+        assert!(!w.query_context().static_leaves.is_empty());
+
+        let o = DVec3::new(base - 4.0, 0.0, 0.0);
+        for dir in [Vec3::X, Vec3::new(1.0, 0.001, -0.001)] {
+            let fast = w.cast_ray_f64(o, dir, 20.0, QueryFilter3d::ALL).unwrap();
+            let oracle = w
+                .cast_ray_f64_with_collector(o, dir, 20.0, QueryFilter3d::ALL, |_| true)
+                .unwrap();
+            assert_eq!(fast.map(hit_bits), oracle.map(hit_bits));
+            let hit = fast.unwrap();
+            assert_eq!(hit.shape_id, ids[1]);
+            assert_eq!(hit.material, 2);
+            assert_eq!(hit.user_data, 101);
+        }
+    }
 }

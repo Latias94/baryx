@@ -77,7 +77,7 @@ impl Tree {
     }
 
     #[inline(always)]
-    fn visit_aabb(
+    fn visit_aabb<const PASS_SLOT: bool>(
         &self,
         filter: CollisionFilter,
         mask_for: impl Fn(&Node) -> u32,
@@ -88,9 +88,15 @@ impl Tree {
         let all = filter == CollisionFilter::ALL;
         let proven = all && self.nodes.all_leaves_accept_all_filters;
         let mut emit = |child: usize| {
-            let leaf = &self.leaves[child];
-            if proven || !all || leaf.filter.matches(filter) {
-                visit(leaf.leaf_id);
+            if PASS_SLOT {
+                if proven || !all || self.leaves[child].filter.matches(filter) {
+                    visit(child as u32);
+                }
+            } else {
+                let leaf = &self.leaves[child];
+                if proven || !all || leaf.filter.matches(filter) {
+                    visit(leaf.leaf_id);
+                }
             }
         };
         let mut stack = TraversalStack::<u32>::new();
@@ -165,7 +171,8 @@ impl Tree {
         reserve(&mut self.leaves, count)?;
         reserve(&mut scratch.indices, count)?;
         reserve(&mut scratch.left_buf, count)?;
-        reserve(&mut scratch.right_buf, count)
+        reserve(&mut scratch.right_buf, count)?;
+        Self::reserve_scratch_extra(scratch)
     }
 
     /// Builds a DFS-ordered `Bvh4` tree using an 8-bin SAH splitter.
@@ -206,6 +213,7 @@ impl Tree {
             &mut scratch.left_buf,
             &mut scratch.right_buf,
         );
+        self.pack_top_levels(scratch);
         self.leaves.reserve(input_leaves.len());
         let mut all = true;
         for &idx in &scratch.indices {
@@ -274,7 +282,37 @@ impl Tree {
         }
         dispatch_simd4(
             mode,
-            AabbQuery {
+            AabbQuery::<false, _> {
+                tree: self,
+                aabb,
+                filter,
+                visit: &mut visit,
+            },
+        );
+    }
+
+    /// 4-wide SIMD AABB overlap query invoking `visit` with each matching BVH leaf slot index
+    /// (`0..self.leaf_count()`), skipping leaf-array reads when filters are open.
+    pub fn visit_aabb_slots_with<F>(
+        &self,
+        aabb: Area,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut visit: F,
+    ) where
+        F: FnMut(u32),
+    {
+        if self.nodes.is_empty()
+            || !aabb.min.is_finite()
+            || !aabb.max.is_finite()
+            || !self.root_filter.matches(filter)
+            || !self.root_bounds.intersects(aabb)
+        {
+            return;
+        }
+        dispatch_simd4(
+            mode,
+            AabbQuery::<true, _> {
                 tree: self,
                 aabb,
                 filter,
@@ -946,7 +984,7 @@ impl Chunk {
     }
 }
 
-struct AabbQuery<'a, F> {
+struct AabbQuery<'a, const PASS_SLOT: bool, F> {
     tree: &'a Tree,
     aabb: Area,
     filter: CollisionFilter,

@@ -976,13 +976,14 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             && let Some(tree) = self.static_only_tree()
         {
             let mut fallback = false;
-            tree.query_aabb_with(area, f.collision, self.s.config.simd_mode, |i| {
-                let Some(Some(leaf)) = self.static_leaves.get(i as usize) else {
+            tree.visit_aabb_slots_with(area, f.collision, self.s.config.simd_mode, |slot| {
+                let leaf = &self.static_leaves[slot as usize];
+                if leaf.kind == LEAF_NONE {
                     fallback = true;
                     return;
-                };
-                let p = leaf.position.sub_to_f32(origin).abs();
-                let hit = if leaf.radius == 0. {
+                }
+                let p = leaf.position.to_dvec3().sub_to_f32(origin).abs();
+                let hit = if leaf.kind == LEAF_BOX {
                     box_box_gap(p, bx.half_extents, leaf.half)
                 } else {
                     box_ball_gap(p, bx.half_extents, leaf.radius)

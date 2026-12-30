@@ -673,3 +673,125 @@ fn all_query_rejects_either_zero_mask_after_slot_refit() {
         assert_eq!(hits, 3);
     }
 }
+
+#[test]
+fn bfs_top_levels_preserve_parent_before_child_and_slot_queries_match_leaf_ids() {
+    let mut leaves = Vec::new();
+    for z in 0..8 {
+        for y in 0..4 {
+            for x in 0..8 {
+                let p = Vec3::new(x as f32 * 2.0, y as f32 * 2.0, z as f32 * 2.0);
+                let id = ((z * 4 + y) * 8 + x) as u32;
+                let filter = if id == 33 {
+                    CollisionFilter::NONE
+                } else {
+                    CollisionFilter::new(1 << (id % 3), 0b111)
+                };
+                leaves.push(Leaf {
+                    bounds: Aabb3::new(p - Vec3::splat(0.4), p + Vec3::splat(0.4)),
+                    leaf_id: id + 1000,
+                    tie_key: u64::from(id),
+                    filter,
+                });
+            }
+        }
+    }
+    let tree_mixed = Tree::build_sah(leaves.clone());
+    assert!(!tree_mixed.nodes.all_leaves_accept_all_filters);
+    // Verify parent_idx < child_idx for every internal edge (required by DynamicBvh4::rebuild)
+    // and that levels 0..=3 occupy a contiguous prefix at nodes[0..85].
+    assert!(tree_mixed.nodes().len() > 20);
+    for (p_idx, node) in tree_mixed.nodes().iter().enumerate() {
+        for cid in node.child_id {
+            if cid != EMPTY_SLOT && cid & IS_LEAF_BIT == 0 {
+                let c_idx = (cid & CHILD_INDEX_MASK) as usize;
+                assert!(
+                    c_idx > p_idx,
+                    "parent {p_idx} must precede child {c_idx} for reverse-order refit"
+                );
+            }
+        }
+    }
+    let mut bfs_check = alloc::vec![(0usize, 0usize)];
+    let mut head = 0;
+    let mut max_top_idx = 0usize;
+    let mut top_count = 0usize;
+    while head < bfs_check.len() {
+        let (idx, depth) = bfs_check[head];
+        head += 1;
+        if depth <= 3 {
+            top_count += 1;
+            max_top_idx = max_top_idx.max(idx);
+            if depth < 3 {
+                for cid in tree_mixed.nodes()[idx].child_id {
+                    if cid != EMPTY_SLOT && cid & IS_LEAF_BIT == 0 {
+                        bfs_check.push(((cid & CHILD_INDEX_MASK) as usize, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(max_top_idx + 1, top_count);
+    assert!(top_count <= 85);
+
+    for l in &mut leaves {
+        l.filter = CollisionFilter::ALL;
+    }
+    let tree_open = Tree::build_sah(leaves);
+    assert!(tree_open.nodes.all_leaves_accept_all_filters);
+    let tree_one = Tree::build_sah(alloc::vec![Leaf {
+        bounds: Aabb3::new(Vec3::ZERO, Vec3::ONE),
+        leaf_id: 99,
+        tie_key: 1,
+        filter: CollisionFilter::ALL,
+    }]);
+
+    let query_box = Aabb3::new(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(5.0, 5.0, 5.0));
+    for tree in [&tree_mixed, &tree_open, &tree_one] {
+        for filter in [CollisionFilter::ALL, CollisionFilter::new(0b111, 0b010)] {
+            for mode in [
+                SimdMode::Scalar4,
+                SimdMode::Wide4,
+                SimdMode::Auto,
+                #[cfg(target_arch = "x86_64")]
+                SimdMode::Avx2,
+            ] {
+                let mut by_id = Vec::new();
+                tree.query_aabb_with(query_box, filter, mode, |id| by_id.push(id));
+                let mut by_slot = Vec::new();
+                tree.visit_aabb_slots_with(query_box, filter, mode, |slot| {
+                    by_slot.push(tree.leaves()[slot as usize].leaf_id);
+                });
+                by_id.sort_unstable();
+                by_slot.sort_unstable();
+                assert_eq!(by_id, by_slot);
+
+                for dir in [
+                    Vec3::X,
+                    -Vec3::X,
+                    Vec3::Y,
+                    -Vec3::Y,
+                    Vec3::Z,
+                    -Vec3::Z,
+                    Vec3::new(1.0, -0.5, 0.75),
+                    Vec3::ZERO,
+                ] {
+                    let start = Aabb3::new(Vec3::new(-0.2, 6.0, 0.1), Vec3::new(0.2, 6.2, 0.5));
+                    let mut ids = Vec::new();
+                    tree.visit_aabb_sweep_closest(start, dir, 25.0, filter, mode, |id| {
+                        ids.push(id);
+                        None
+                    });
+                    let mut slot_ids = Vec::new();
+                    tree.visit_aabb_sweep_closest_slots(start, dir, 25.0, filter, mode, |slot| {
+                        slot_ids.push(tree.leaves()[slot as usize].leaf_id);
+                        None
+                    });
+                    ids.sort_unstable();
+                    slot_ids.sort_unstable();
+                    assert_eq!(ids, slot_ids, "dir={dir:?} filter={filter:?} mode={mode:?}");
+                }
+            }
+        }
+    }
+}

@@ -31,6 +31,100 @@ impl RaySample {
         }
     }
 }
+#[inline(always)]
+fn box_ray_hit(
+    local: DVec3,
+    half: Vec3,
+    dir: Vec3,
+    axial: Option<(usize, f64)>,
+    limit: f64,
+    treat_convex_as_solid: bool,
+) -> Option<(f64, Vec3, bool, bool)> {
+    if let Some((axis, speed)) = axial {
+        let (x, extent, direction) = match axis {
+            0 if local.y.abs() <= f64::from(half.y) && local.z.abs() <= f64::from(half.z) => {
+                (local.x, half.x, Vec3::X)
+            }
+            1 if local.x.abs() <= f64::from(half.x) && local.z.abs() <= f64::from(half.z) => {
+                (local.y, half.y, Vec3::Y)
+            }
+            2 if local.x.abs() <= f64::from(half.x) && local.y.abs() <= f64::from(half.y) => {
+                (local.z, half.z, Vec3::Z)
+            }
+            _ => return None,
+        };
+        let extent = f64::from(extent);
+        let inside = x.abs() <= extent;
+        let exit = inside && !treat_convex_as_solid;
+        let positive = (speed > 0.) == exit;
+        let face = if positive { extent } else { -extent };
+        let n = if inside && !exit && x != face {
+            -dir_unit(dir)
+        } else if positive {
+            direction
+        } else {
+            -direction
+        };
+        let t = if inside && !exit {
+            0.
+        } else {
+            (face - x) / speed
+        };
+        return (t >= 0.).then_some((t, n, exit, inside && !exit));
+    }
+    let (enter, enter_n, exit, exit_n, inside) =
+        slab_interval(local, dir, limit, DVec3::ZERO, Aabb3::new(-half, half))?;
+    if inside {
+        if treat_convex_as_solid {
+            let n = if enter_n == Vec3::ZERO {
+                -dir_unit(dir)
+            } else {
+                enter_n
+            };
+            Some((0.0, n, false, true))
+        } else if exit <= limit {
+            Some((exit, exit_n, true, false))
+        } else {
+            None
+        }
+    } else {
+        let n = if enter_n == Vec3::ZERO {
+            -dir_unit(dir)
+        } else {
+            enter_n
+        };
+        Some((enter, n, false, false))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StaticBest {
+    t: f64,
+    shape_id: ShapeId,
+    subshape_id: u32,
+    normal: Vec3,
+    back_face: bool,
+    started_inside: bool,
+    body_id: BodyId,
+    material: u16,
+    user_data: u64,
+}
+impl StaticBest {
+    #[inline(always)]
+    fn record(best: &mut Option<Self>, limit: &mut f64, candidate: Self) {
+        if candidate.t <= *limit
+            && best.is_none_or(|b| {
+                (candidate.t, candidate.shape_id, candidate.subshape_id)
+                    < (b.t, b.shape_id, b.subshape_id)
+            })
+        {
+            *best = Some(candidate);
+            if candidate.t < *limit {
+                *limit = max_f64(0.0, candidate.t);
+            }
+        }
+    }
+}
 impl<P: WorldPos3> QueryContext3d<'_, P> {
     /// Cast a single-precision world ray.
     pub fn cast_ray<'a>(
@@ -48,8 +142,22 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         max_t: f64,
         f: impl Into<QueryFilter3d<'a>>,
     ) -> Res<Option<WorldRayHit3d<P>>> {
+        let f = f.into();
+        if !self.static_leaves.is_empty()
+            && !self.dirty
+            && f.exclude_body.is_none()
+            && f.excluded_bodies.is_empty()
+            && f.exclude_shape.is_none()
+            && f.sensor_mode == SensorMode::Include
+            && (f.body_types & 1) != 0
+            && self.planes(f).is_empty()
+            && self.s.chunks.entries.is_empty()
+            && let Some(tree) = self.static_only_tree()
+        {
+            return self.cast_ray_static_fast(tree, o, dir, max_t, f);
+        }
         let mut best: Option<RaySample> = None;
-        self.cast_ray_impl::<true, _>(o, dir, max_t, f.into(), |hit, _| {
+        self.cast_ray_impl::<true, _>(o, dir, max_t, f, |hit, _| {
             if best.as_ref().is_none_or(|b| {
                 (hit.t, hit.shape_id, hit.subshape_id) < (b.t, b.shape_id, b.subshape_id)
             }) {
@@ -58,6 +166,214 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             CastControl3d::Clip(hit.t)
         })?;
         Ok(best.map(|h| h.finish(self.s.by_index(h.shape_id.index), o, dir)))
+    }
+    fn cast_ray_static_fast(
+        &self,
+        tree: &Bvh4Tree3d,
+        o: DVec3,
+        dir: Vec3,
+        max_t: f64,
+        f: QueryFilter3d<'_>,
+    ) -> Res<Option<WorldRayHit3d<P>>> {
+        finite(o.is_finite() && dir.is_finite() && max_t.is_finite())?;
+        check(dir != Vec3::ZERO && max_t >= 0.0 && max_t <= f32::MAX as f64)?;
+        let end_p = end(o, dir, max_t);
+        finite(
+            end_p.is_finite() && valid_pos(P::from_dvec3(o)) && valid_pos(P::from_dvec3(end_p)),
+        )?;
+        let f = f.validated()?;
+        let mode = self.s.config.simd_mode;
+        let axial = match (dir.x != 0., dir.y != 0., dir.z != 0.) {
+            (true, false, false) => Some((0, f64::from(dir.x))),
+            (false, true, false) => Some((1, f64::from(dir.y))),
+            (false, false, true) => Some((2, f64::from(dir.z))),
+            _ => None,
+        };
+        let d_f64 = dir.to_dvec3();
+        let dd = d_f64.dot(d_f64);
+        let fallback_normal = || -dir_unit(dir);
+        let origin = ray_bounds(o);
+        let mut limit_f64 = max_t;
+        let mut best: Option<StaticBest> = None;
+
+        tree.visit_aabb_sweep_closest_slots(
+            origin,
+            dir,
+            narrow_up_f32(limit_f64),
+            f.collision,
+            mode,
+            |slot| {
+                let old = limit_f64;
+                let leaf = &self.static_leaves[slot as usize];
+                match leaf.kind {
+                    LEAF_BOX => {
+                        let local = -(leaf.position.to_dvec3() - o);
+                        if let Some((t, n, back_face, started_inside)) = box_ray_hit(
+                            local,
+                            leaf.half,
+                            dir,
+                            axial,
+                            limit_f64,
+                            f.treat_convex_as_solid,
+                        ) {
+                            StaticBest::record(
+                                &mut best,
+                                &mut limit_f64,
+                                StaticBest {
+                                    t,
+                                    shape_id: leaf.id,
+                                    subshape_id: 0,
+                                    normal: n,
+                                    back_face,
+                                    started_inside,
+                                    body_id: leaf.body,
+                                    material: leaf.material,
+                                    user_data: leaf.user_data,
+                                },
+                            );
+                        }
+                    }
+                    LEAF_SPHERE => {
+                        let local = -(leaf.position.to_dvec3() - o);
+                        let radius = f64::from(leaf.radius);
+                        let inside = local.length_squared() <= radius * radius;
+                        if inside && f.treat_convex_as_solid {
+                            StaticBest::record(
+                                &mut best,
+                                &mut limit_f64,
+                                StaticBest {
+                                    t: 0.0,
+                                    shape_id: leaf.id,
+                                    subshape_id: 0,
+                                    normal: fallback_normal(),
+                                    back_face: false,
+                                    started_inside: true,
+                                    body_id: leaf.body,
+                                    material: leaf.material,
+                                    user_data: leaf.user_data,
+                                },
+                            );
+                        } else {
+                            let mid = -local.dot(d_f64) / dd;
+                            let rem = radius * radius - (local + d_f64 * mid).length_squared();
+                            if rem >= 0.0 {
+                                let half = sqrt_f64(rem / dd);
+                                let t = if inside { mid + half } else { mid - half };
+                                if t >= 0.0 && t <= limit_f64 {
+                                    let normal = (local + d_f64 * t)
+                                        .sub_to_f32(DVec3::ZERO)
+                                        .normalize_or_zero();
+                                    StaticBest::record(
+                                        &mut best,
+                                        &mut limit_f64,
+                                        StaticBest {
+                                            t,
+                                            shape_id: leaf.id,
+                                            subshape_id: 0,
+                                            normal,
+                                            back_face: inside && !f.treat_convex_as_solid,
+                                            started_inside: false,
+                                            body_id: leaf.body,
+                                            material: leaf.material,
+                                            user_data: leaf.user_data,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        self.refine_static_fallback(
+                            tree,
+                            slot,
+                            o,
+                            dir,
+                            f,
+                            axial,
+                            mode,
+                            &mut limit_f64,
+                            &mut best,
+                        );
+                    }
+                }
+                (limit_f64 < old).then(|| narrow_up_f32(limit_f64))
+            },
+        );
+        Ok(best.map(|h| WorldRayHit3d {
+            t: h.t,
+            point: P::from_dvec3(end(o, dir, h.t)),
+            started_inside: h.started_inside,
+            back_face: h.back_face,
+            normal: h.normal,
+            shape_id: h.shape_id,
+            body_id: h.body_id,
+            subshape_id: h.subshape_id,
+            material: h.material,
+            user_data: h.user_data,
+        }))
+    }
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn refine_static_fallback(
+        &self,
+        tree: &Bvh4Tree3d,
+        slot: u32,
+        o: DVec3,
+        dir: Vec3,
+        f: QueryFilter3d<'_>,
+        axial: Option<(usize, f64)>,
+        mode: SimdMode,
+        limit_f64: &mut f64,
+        best: &mut Option<StaticBest>,
+    ) {
+        let leaf_id = tree.leaves()[slot as usize].leaf_id;
+        let Some(sh) = self.s.shapes.get(leaf_id as usize) else {
+            return;
+        };
+        let Some(&body_slot) = self.s.slots.get(sh.owner.index as usize) else {
+            return;
+        };
+        if !f.accepts(sh, body_slot) {
+            return;
+        }
+        let ray_opts = RayCastOptions3d {
+            back_face_mode: f.back_face_mode,
+            treat_convex_as_solid: f.treat_convex_as_solid,
+        };
+        let mut stopped = false;
+        let mut on_hit = |sample: RaySample, slot_sh: &ShapeSlot3d| {
+            if best.is_none_or(|b| {
+                (sample.t, sample.shape_id, sample.subshape_id) < (b.t, b.shape_id, b.subshape_id)
+            }) {
+                let d = slot_sh.data();
+                *best = Some(StaticBest {
+                    t: sample.t,
+                    shape_id: sample.shape_id,
+                    subshape_id: sample.subshape_id,
+                    normal: sample.normal,
+                    back_face: sample.back_face,
+                    started_inside: sample.started_inside,
+                    body_id: slot_sh.owner,
+                    material: subshape_material(d, sample.subshape_id),
+                    user_data: d.user_data,
+                });
+            }
+            CastControl3d::Clip(sample.t)
+        };
+        self.refine_shape::<true, _>(
+            sh,
+            self.s.sim(body_slot),
+            true,
+            o,
+            dir,
+            f,
+            ray_opts,
+            axial,
+            mode,
+            limit_f64,
+            &mut stopped,
+            &mut on_hit,
+        );
     }
     /// Reject individual ray hits, including primitives of the same instance.
     pub fn cast_ray_with_collector<'a>(
@@ -118,6 +434,206 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         self.cast_ray_impl::<false, _>(o, dir, max_t, f.into(), |h, sh| {
             on_hit(&h.finish(sh, o, dir))
         })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn refine_shape<const CLOSEST: bool, F>(
+        &self,
+        sh: &ShapeSlot3d,
+        b: &BodySim3d<P>,
+        proxy: bool,
+        o: DVec3,
+        dir: Vec3,
+        f: QueryFilter3d<'_>,
+        ray_opts: RayCastOptions3d,
+        axial: Option<(usize, f64)>,
+        mode: SimdMode,
+        limit: &mut f64,
+        stop: &mut bool,
+        on_hit: &mut F,
+    ) where
+        F: FnMut(RaySample, &ShapeSlot3d) -> CastControl3d,
+    {
+        if *stop {
+            return;
+        }
+        let fallback_normal = || -dir_unit(dir);
+        let emit = |on_hit: &mut F,
+                    sh: &ShapeSlot3d,
+                    t: f64,
+                    normal: Vec3,
+                    subshape_id: u32,
+                    back_face: bool,
+                    started_inside: bool,
+                    limit: &mut f64,
+                    stop: &mut bool| {
+            if *stop || t > *limit {
+                return;
+            }
+            let hit = RaySample {
+                t,
+                started_inside,
+                back_face,
+                normal,
+                shape_id: sh.id,
+                subshape_id,
+            };
+            match on_hit(hit, sh) {
+                CastControl3d::Continue => {}
+                CastControl3d::Clip(next) => {
+                    if next.is_finite() && next < *limit {
+                        *limit = max_f64(0.0, next);
+                    }
+                }
+                CastControl3d::Stop => {
+                    *stop = true;
+                }
+            }
+        };
+        let d = sh.data();
+        let shape = d.shape.baked();
+        if let Shape3d::HalfSpace(h) = *shape {
+            let n = (b.rotation * d.local_transform.q)
+                .rotate(h.normal)
+                .normalize_or_zero();
+            let gap = (-instance_offset(b, d, o)).dot(n.to_dvec3()) - h.offset as f64;
+            let speed = dir.to_dvec3().dot(n.to_dvec3());
+            if gap <= 0.0 {
+                if f.treat_convex_as_solid {
+                    emit(
+                        on_hit,
+                        sh,
+                        0.0,
+                        fallback_normal(),
+                        0,
+                        false,
+                        true,
+                        limit,
+                        stop,
+                    );
+                } else if speed > 0.0 {
+                    let t = -gap / speed;
+                    if t <= *limit {
+                        emit(on_hit, sh, t, n, 0, true, false, limit, stop);
+                    }
+                }
+            } else if speed < 0.0 {
+                let t = -gap / speed;
+                if t <= *limit {
+                    emit(on_hit, sh, t, n, 0, false, false, limit, stop);
+                }
+            }
+            return;
+        }
+        if !proxy && sh.proxy_owner == ProxyOwner::Disabled && !d.shape.is_concave() {
+            return;
+        }
+        let local = -instance_offset(b, d, o);
+        let tf = Transform3 {
+            p: Vec3::ZERO,
+            q: if d.local_transform.q == Quat::IDENTITY {
+                b.rotation
+            } else {
+                b.rotation * d.local_transform.q
+            },
+        };
+        if d.shape.is_concave() {
+            if CLOSEST && let Shape3d::TriMesh(mesh) = shape {
+                if let Some((t, n, i, back)) =
+                    mesh.closest_ray_f64_with_mode(tf, local, dir, *limit, f.back_face_mode, mode)
+                {
+                    emit(on_hit, sh, t, n, i, back, false, limit, stop);
+                }
+                return;
+            }
+            geom::visit_surface_ray_3d_with_mode(
+                &d.shape,
+                tf,
+                local,
+                dir,
+                *limit,
+                f.back_face_mode,
+                |t, n, i, back| {
+                    emit(on_hit, sh, t, n, i, back, false, limit, stop);
+                },
+            );
+            return;
+        }
+        if matches!(shape, Shape3d::Sphere(_) | Shape3d::Capsule(_)) {
+            if let Some((t, n, inside)) =
+                round_ray(shape, tf.q, local, dir, f.treat_convex_as_solid)
+            {
+                emit(
+                    on_hit,
+                    sh,
+                    t,
+                    n,
+                    0,
+                    inside && !f.treat_convex_as_solid,
+                    inside && f.treat_convex_as_solid,
+                    limit,
+                    stop,
+                );
+            }
+            return;
+        }
+        if let Shape3d::Box(cube) = shape
+            && tf.q == Quat::IDENTITY
+        {
+            if let Some((t, n, back_face, started_inside)) = box_ray_hit(
+                local,
+                cube.half_extents,
+                dir,
+                axial,
+                *limit,
+                f.treat_convex_as_solid,
+            ) {
+                emit(on_hit, sh, t, n, 0, back_face, started_inside, limit, stop);
+            }
+            return;
+        }
+        let bounds = d.shape.compute_aabb(tf);
+        let Some((entry, _, _, _, inside)) = slab_interval(local, dir, *limit, DVec3::ZERO, bounds)
+        else {
+            return;
+        };
+        // Back off by a few local ulps to keep the ray outside convex solids.
+        let span = (bounds.max - bounds.min).abs();
+        let radius = max_f32(span.x, max_f32(span.y, span.z));
+        let speed = max_f32(abs_f32(dir.x), max_f32(abs_f32(dir.y), abs_f32(dir.z)));
+        let offset = if inside {
+            0.0
+        } else {
+            max_f64(
+                0.0,
+                entry - f64::from(radius * (16.0 * f32::EPSILON)) / f64::from(speed),
+            )
+        };
+        let cur_limit = *limit;
+        let ray = Ray3d {
+            origin: end(local, dir, offset).sub_to_f32(DVec3::ZERO),
+            dir,
+            max_t: min_f32(((cur_limit - offset) as f32).next_up(), f32::MAX),
+        };
+        if let Some(hit) = geom::raycast_shape_3d_with_options(&d.shape, tf, ray, ray_opts, mode) {
+            let t = offset + f64::from(hit.t);
+            if t <= *limit {
+                let started_inside = inside
+                    && f.treat_convex_as_solid
+                    && t == 0.0
+                    && geom::point_in_shape_3d(&d.shape, tf, ray.origin);
+                emit(
+                    on_hit,
+                    sh,
+                    t,
+                    hit.normal,
+                    hit.subshape_id,
+                    hit.back_face,
+                    started_inside,
+                    limit,
+                    stop,
+                );
+            }
+        }
     }
     fn cast_ray_impl<const CLOSEST: bool, F>(
         &self,
@@ -191,215 +707,9 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                       proxy: bool,
                       limit: &mut f64,
                       stop: &mut bool| {
-            if *stop {
-                return;
-            }
-            let d = sh.data();
-            let shape = d.shape.baked();
-            if let Shape3d::HalfSpace(h) = *shape {
-                let n = (b.rotation * d.local_transform.q)
-                    .rotate(h.normal)
-                    .normalize_or_zero();
-                let gap = (-instance_offset(b, d, o)).dot(n.to_dvec3()) - h.offset as f64;
-                let speed = dir.to_dvec3().dot(n.to_dvec3());
-                if gap <= 0.0 {
-                    if f.treat_convex_as_solid {
-                        emit(
-                            on_hit,
-                            sh,
-                            0.0,
-                            fallback_normal(),
-                            0,
-                            false,
-                            true,
-                            limit,
-                            stop,
-                        );
-                    } else if speed > 0.0 {
-                        let t = -gap / speed;
-                        if t <= *limit {
-                            emit(on_hit, sh, t, n, 0, true, false, limit, stop);
-                        }
-                    }
-                } else if speed < 0.0 {
-                    let t = -gap / speed;
-                    if t <= *limit {
-                        emit(on_hit, sh, t, n, 0, false, false, limit, stop);
-                    }
-                }
-                return;
-            }
-            if !proxy && sh.proxy_owner == ProxyOwner::Disabled && !d.shape.is_concave() {
-                return;
-            }
-            let local = -instance_offset(b, d, o);
-            let tf = Transform3 {
-                p: Vec3::ZERO,
-                q: if d.local_transform.q == Quat::IDENTITY {
-                    b.rotation
-                } else {
-                    b.rotation * d.local_transform.q
-                },
-            };
-            if d.shape.is_concave() {
-                if CLOSEST && let Shape3d::TriMesh(mesh) = shape {
-                    if let Some((t, n, i, back)) = mesh.closest_ray_f64_with_mode(
-                        tf,
-                        local,
-                        dir,
-                        *limit,
-                        f.back_face_mode,
-                        mode,
-                    ) {
-                        emit(on_hit, sh, t, n, i, back, false, limit, stop);
-                    }
-                    return;
-                }
-                geom::visit_surface_ray_3d_with_mode(
-                    &d.shape,
-                    tf,
-                    local,
-                    dir,
-                    *limit,
-                    f.back_face_mode,
-                    |t, n, i, back| {
-                        emit(on_hit, sh, t, n, i, back, false, limit, stop);
-                    },
-                );
-                return;
-            }
-            if matches!(shape, Shape3d::Sphere(_) | Shape3d::Capsule(_)) {
-                if let Some((t, n, inside)) =
-                    round_ray(shape, tf.q, local, dir, f.treat_convex_as_solid)
-                {
-                    emit(
-                        on_hit,
-                        sh,
-                        t,
-                        n,
-                        0,
-                        inside && !f.treat_convex_as_solid,
-                        inside && f.treat_convex_as_solid,
-                        limit,
-                        stop,
-                    );
-                }
-                return;
-            }
-            if let Shape3d::Box(cube) = shape
-                && tf.q == Quat::IDENTITY
-            {
-                if let Some((axis, speed)) = axial {
-                    let h = cube.half_extents;
-                    let (x, extent, direction) = match axis {
-                        0 if local.y.abs() <= f64::from(h.y) && local.z.abs() <= f64::from(h.z) => {
-                            (local.x, h.x, Vec3::X)
-                        }
-                        1 if local.x.abs() <= f64::from(h.x) && local.z.abs() <= f64::from(h.z) => {
-                            (local.y, h.y, Vec3::Y)
-                        }
-                        2 if local.x.abs() <= f64::from(h.x) && local.y.abs() <= f64::from(h.y) => {
-                            (local.z, h.z, Vec3::Z)
-                        }
-                        _ => return,
-                    };
-                    let extent = f64::from(extent);
-                    let inside = x.abs() <= extent;
-                    let exit = inside && !f.treat_convex_as_solid;
-                    let positive = (speed > 0.) == exit;
-                    let face = if positive { extent } else { -extent };
-                    let n = if inside && !exit && x != face {
-                        fallback_normal()
-                    } else if positive {
-                        direction
-                    } else {
-                        -direction
-                    };
-                    let t = if inside && !exit {
-                        0.
-                    } else {
-                        (face - x) / speed
-                    };
-                    if t >= 0. {
-                        emit(on_hit, sh, t, n, 0, exit, inside && !exit, limit, stop);
-                    }
-                    return;
-                }
-                if let Some((enter, enter_n, exit, exit_n, inside)) = slab_interval(
-                    local,
-                    dir,
-                    *limit,
-                    DVec3::ZERO,
-                    Aabb3::new(-cube.half_extents, cube.half_extents),
-                ) {
-                    if inside {
-                        if f.treat_convex_as_solid {
-                            let n = if enter_n == Vec3::ZERO {
-                                fallback_normal()
-                            } else {
-                                enter_n
-                            };
-                            emit(on_hit, sh, 0.0, n, 0, false, true, limit, stop);
-                        } else if exit <= *limit {
-                            emit(on_hit, sh, exit, exit_n, 0, true, false, limit, stop);
-                        }
-                    } else {
-                        let n = if enter_n == Vec3::ZERO {
-                            fallback_normal()
-                        } else {
-                            enter_n
-                        };
-                        emit(on_hit, sh, enter, n, 0, false, false, limit, stop);
-                    }
-                }
-                return;
-            }
-            let bounds = d.shape.compute_aabb(tf);
-            let Some((entry, _, _, _, inside)) =
-                slab_interval(local, dir, *limit, DVec3::ZERO, bounds)
-            else {
-                return;
-            };
-            // Back off by a few local ulps to keep the ray outside convex solids.
-            let span = (bounds.max - bounds.min).abs();
-            let radius = max_f32(span.x, max_f32(span.y, span.z));
-            let speed = max_f32(abs_f32(dir.x), max_f32(abs_f32(dir.y), abs_f32(dir.z)));
-            let offset = if inside {
-                0.0
-            } else {
-                max_f64(
-                    0.0,
-                    entry - f64::from(radius * (16.0 * f32::EPSILON)) / f64::from(speed),
-                )
-            };
-            let cur_limit = *limit;
-            let ray = Ray3d {
-                origin: end(local, dir, offset).sub_to_f32(DVec3::ZERO),
-                dir,
-                max_t: min_f32(((cur_limit - offset) as f32).next_up(), f32::MAX),
-            };
-            if let Some(hit) =
-                geom::raycast_shape_3d_with_options(&d.shape, tf, ray, ray_opts, mode)
-            {
-                let t = offset + f64::from(hit.t);
-                if t <= *limit {
-                    let started_inside = inside
-                        && f.treat_convex_as_solid
-                        && t == 0.0
-                        && geom::point_in_shape_3d(&d.shape, tf, ray.origin);
-                    emit(
-                        on_hit,
-                        sh,
-                        t,
-                        hit.normal,
-                        hit.subshape_id,
-                        hit.back_face,
-                        started_inside,
-                        limit,
-                        stop,
-                    );
-                }
-            }
+            self.refine_shape::<CLOSEST, _>(
+                sh, b, proxy, o, dir, f, ray_opts, axial, mode, limit, stop, on_hit,
+            );
         };
 
         for &id in self.planes(f) {
