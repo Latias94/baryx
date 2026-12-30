@@ -204,8 +204,15 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 .and_then(|p| self.s.slot(p.owner))
                 .is_ok_and(|ps| ps.body_type() == BodyType::Kinematic)
         });
+        let fast_thresh = max_f32(
+            self.s.config.speculative_distance,
+            self.s.config.linear_slop,
+        );
+        let fast_kinematic_push = kinematic_push
+            && push.is_some_and(|h| h.carry.length_squared() > fast_thresh * fast_thresh);
         let sweep_dynamics = self.s.config.enable_dynamic_ccd
-            && (kinematic_push || (is_bullet && self.solver.tracks.bullets));
+            && (fast_kinematic_push
+                || (is_bullet && (kinematic_push || self.solver.tracks.bullets)));
         let bullet = push.is_some() || is_bullet;
         let path = if push.is_some() {
             &[][..]
@@ -521,12 +528,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     });
                                 let overlap_budget = if hit.initial_overlap
                                     && !bullet
-                                    && s.body_type() == BodyType::Static
+                                    && s.body_type() != BodyType::Dynamic
                                 {
                                     // For an already-touching non-bullet body solved by discrete
-                                    // TGS Soft contacts, only trigger CCD if penetration exceeds
-                                    // the geometric quarter-width tunneling threshold (not 5 mm
-                                    // linear_slop compression during a heavy landing).
+                                    // TGS Soft contacts against static or kinematic supports, only
+                                    // trigger CCD if penetration exceeds the geometric quarter-width
+                                    // tunneling threshold (not 5 mm linear_slop compression during
+                                    // a heavy landing or rotating-wall slide).
                                     max_f32(
                                         budget,
                                         0.25 * min_f32(width(&da.shape), width(frame.shape(dc))),

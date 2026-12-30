@@ -79,13 +79,14 @@ pub(super) fn width(shape: &Shape3d) -> f32 {
         Shape3d::TaperedCylinder(c) => {
             2. * min_f32(max_f32(c.top_radius, c.bottom_radius), c.half_height)
         }
+        Shape3d::ConvexHull(h) => 2. * (h.inscribed_radius() + h.radius()),
         _ => geom::MIN_SHAPE_THICKNESS_3D,
     }
 }
 
 pub(super) fn penetration_budget(a: &Shape3d, b: &Shape3d, slop: f32) -> f32 {
-    // For triangle surfaces and hulls without an analytic width use the
-    // minimum validated solid thickness, even when the host raises slop.
+    // For shapes without an analytic width use the minimum validated solid
+    // thickness, even when the host raises slop.
     min_f32(slop, 0.25 * min_f32(width(a), width(b)))
 }
 

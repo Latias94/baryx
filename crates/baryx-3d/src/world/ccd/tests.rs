@@ -332,3 +332,24 @@ fn linear_track_sampling_skips_smooth_cruising_and_honors_smallest_compound_shap
         );
     }
 }
+
+#[test]
+fn convex_hull_width_uses_inscribed_radius_plus_margin() {
+    let verts = [
+        Vec3::X * 0.5,
+        -Vec3::X * 0.5,
+        Vec3::Y * 0.5,
+        -Vec3::Y * 0.5,
+        Vec3::Z * 0.5,
+        -Vec3::Z * 0.5,
+    ];
+    let hull = geom::ConvexHull3d::try_from_points(&verts, 0.02).unwrap();
+    let expected = 2. * (hull.inscribed_radius() + hull.radius());
+    let shape = Shape3d::ConvexHull(hull.into());
+    assert_eq!(width(&shape), expected);
+    assert!(
+        width(&shape) > 0.5,
+        "expected real hull thickness, got {}",
+        width(&shape)
+    );
+}
