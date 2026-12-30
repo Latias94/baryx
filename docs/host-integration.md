@@ -29,7 +29,7 @@ Keep all physics mutations inside one deterministic fixed-timestep phase (`dt = 
 
 - **Deferred batch BVH publication & query epoch discipline (`2d` & `3d`)**: Both `World2d` and `World3d` defer static/dynamic BVH publication and canonical shape-order refresh until `sync_queries()` or `step()`. Batch scene loads, terrain chunks, or body waves before calling `world.sync_queries()?` once so the static BVH builds a single optimal SAH tree (streamed incremental static inserts automatically self-heal via geometric-doubling SAH rebuilds, and synced `diff_world_state_*` / `state_digest` calls stay zero-allocation). Uncommitted `&self` queries still observe pending edits via a fallback scan, but calling `sync_queries()?` first guarantees full BVH throughput. Share the returned `QueryView2d<'_, P>` / `QueryView3d<'_, P>` across parallel read-only systems, then drop it before any mutating call. In 3D, if AI or rendering threads query *while* `step()` executes, capture a detached `ReadOnlyQuerySnapshot3d<P>` via `capture_query_snapshot()` or zero-alloc `capture_query_snapshot_into(&mut snap)` before stepping.
 - **Unified RAII pull-model stepping & symmetric solver seams**: To schedule physics inside fiber or work-stealing job graphs without blocking a thread on `step()`, both 2D (`WorldStep2d` / `WorldStep2dF64`) and 3D (`WorldStep3d` / `WorldStep3dF64`) expose `begin_step`, `begin_step_with_hooks`, `begin_step_with_options`, `continue_step`, `continue_step_batched`, and `finish_step`. Dropping the step guard early rolls back world state bit-for-bit. Custom user constraints (`register_user_constraint` / `user_constraint` / `user_constraint_mut` / `remove_user_constraint` / `user_constraint_count`) and breakable joint limits (`set_joint_break_limits` / `joint_break_limits`) share identical names across 2D and 3D; in 3D custom constraints or extensions, call `world.body_mobility_world(id)` for O(1) axis-locked `(com, inv_mass_vec3, world_inv_inertia)`.
-- **Atomic batch lifecycle & quarantine telemetry**: Prefer `world.create_bodies_batch(&items)` and `world.destroy_bodies_batch(&ids)` for spawning or clearing waves atomically in caller order. Inspect `world.events().quarantined` (`QuarantineEvent`) after each step so numerically invalid bodies or articulation trees are logged or despawned cleanly instead of silently parking.
+- **Atomic batch lifecycle & persistent quarantine telemetry**: Prefer `world.create_bodies_batch(&items)` and `world.destroy_bodies_batch(&ids)` for spawning or clearing waves atomically in caller order. Inspect `world.events().quarantined` (`QuarantineEvent`) after each step so numerically invalid bodies or articulation trees are logged or despawned cleanly instead of silently parking; in both 2D and 3D, `QUARANTINED` flags persist across rollback snapshots and `BARYXWLD` round-trips until the host explicitly removes or recreates the body.
 - **Sparse writeback, interpolation & teleports**: Iterate `world.moved_bodies()` rather than scanning every body—sleeping and static bodies emit zero move records. Store host entity handles in `BodyDesc::user_data` and validate liveness before writing back. Interpolate visually between `record.prev_pose` and `record.pose` using the accumulator remainder `alpha`, and snap immediately when `record.teleported` is true or right after a rollback restore.
 - **Kinematic containment trade-off (`SolverConfig::enable_kinematic_containment`)**: Enabled (`true`) by default, Baryx runs a bounded wall-first dirty-frontier NGS position projection after CCD whenever moving kinematic boundaries compress dynamic piles past `linear_slop` (exiting immediately with zero dynamic propagation when idle). Keep `true` for moving crushers, tight elevators, or dense rotating containers where zero-escape hard containment is required; set `false` if your world has many moving kinematic platforms and you prefer Box2D v3 / Box3D / Jolt-style pure TGS Soft + bullet CCD throughput (relying on thick walls, higher `substeps`, or motorized dynamic bodies instead of post-CCD position projection).
 
@@ -47,7 +47,12 @@ When bridging `World3dF64` into an `f32` renderer or streaming open-world geomet
 - **Snap `render_origin` to a power of two** (such as `256.0` or `512.0` m) so IEEE-754 rebasing introduces zero sub-millimeter rounding drift.
 - **Keep query math in `f64` across the boundary**: add `render_origin` in `f64` before calling `cast_ray_f64` or `cast_shape`, and subtract `render_origin` from `hit.point` / `hit.witness_target` in `f64` before narrowing to `f32`.
 - **Use built-in relative-origin readers**: call `RagdollInstance3d::read_world_poses_relative_to`, `RagdollInstance3d::read_local_bone_poses_relative_to` (and `ArticulatedRagdoll3d` equivalents), and `world.debug_draw_relative_to(render_origin, flags, &mut sink)` instead of casting raw `DVec3` values directly to `Vec3`.
-- **Cook dirty art meshes offline & stream terrain with halos**: Run untrusted or authoring meshes through `baryx_vhacd::sanitize_mesh` and cook `CookedMeshBlob` (`BARYXMSH` v1) / `CookedCompoundBlob` (`BARYXVHC` v1) offline rather than on the simulation thread. For open-world static chunk streaming, prepare border adjacency off-thread and commit atomically via `apply_prepared_halo_patches` / `commit_static_chunks_with_halos` to eliminate ghost-edge catches across chunk seams.
+- **Cook dirty art meshes offline & stream terrain with halos**: Run untrusted or authoring meshes through `baryx_vhacd::sanitize_mesh` and cook `CookedMeshBlob` (`BARYXMSH` v1) / `CookedCompoundBlob` (`BARYXVHC` v1) offline rather than on the simulation thread. For open-world static mesh chunk streaming, prepare border adjacency off-thread and commit atomically via `apply_prepared_halo_patches` / `commit_static_chunks_with_halos` to eliminate ghost-edge catches across chunk seams.
+- **Seamless chunked `VoxelGrid3d` terrain & thin sub-shape contract**:
+  - Pass a read-only 1-cell `VoxelBoundaryHalo3d` (6 face bitmaps + optional 12 diagonal chunk-edge strips) via `VoxelGrid3d::try_new_with_boundary_halo`, `World3dCore::modify_voxel_cells_with_halo`, or `set_voxel_boundary_halo` so adjacent voxel chunks cull interior seam faces and compute exact flat (`-1`) or concave dihedral angles purely functionally with zero cross-chunk mutation.
+  - All-air chunks (`is_empty()`) and 6-face halo-sealed buried chunks (`!has_exposed_surface()`) are valid empty surfaces (`local_aabb() == Aabb3::EMPTY`, O(1) BVH/query/narrowphase skip). Mining the final solid cell and refilling or rolling back keeps the same `ShapeId` live with zero handle churn, and omitting per-cell `materials` skips the `u16` material array and `Vertices` budget charge in `BARYXWLD` (`~550 B` per `16^3` chunk instead of `~8.7 KiB`).
+  - `Box3d` and `Compound` sub-shapes enforce `MIN_SHAPE_THICKNESS_3D = 0.005 m` (`5 mm`) to keep 8-bit Zero-EPA SAT numerically airtight; merge ultra-thin steps/plates or bake beveled convex wedges on the host side rather than submitting `< 5 mm` boxes.
+- **Single generic host adapter across all 4 worlds**: Both `World2dCore<Pos: WorldPos2>` (`World2d` / `World2dF64`) and `World3dCore<P: WorldPos3>` (`World3d` / `World3dF64`) expose symmetric generic stepping, queries (`Result`-returning `cast_ray` / `project_point` / `query_aabb` / `overlap_point`), `SyncTransactionScratch`, `DeltaEncoder`/`DeltaDecoder`, and `WorldRecorder`/`WorldReplayer` surfaces, so a host engine or rollback crate can drive all four worlds through one generic trait without duplicating `f32`/`f64` glue.
 
 ## Spatial Query & Filtering Semantics
 
@@ -199,16 +204,19 @@ Keep gameplay physics and visual animation responsibilities cleanly separated:
 
 Preallocate `World3dSnapshot` / `World2dSnapshot` slots (or `RollbackRing`), `RagdollPool3d` capacity, `CharacterVirtual` state buffers, and `ShapeCastScratch3d` during scene load so steady-state ticks, captures, restores, and queries remain allocation-free.
 
-- **Pre-reserve deep rollback pools with matching peer capacities**: Call `world.reserve_rollback_capacity(bodies, shapes, pairs, pages)?` up front so deep fighting-game or RTS rollback rings (`16..=64+` frames) capture and restore with zero steady-state heap allocations. In networked lockstep/rollback sessions, negotiate identical initial reservation capacities and creation order across peers so `DigestMode::ExactInternal` stays bit-identical from tick 0.
-- **Fold composite host digests & validate before restoring**: Capture host-owned characters, ragdolls, and soft bodies alongside each world snapshot via `RollbackParticipant`. Fold `world.state_digest(DigestMode::ExactInternal)` together with every participant's `state_digest()` and your host entity-binding metadata in a fixed canonical order so desync checks never miss adapter state. Validate all participant payloads before mutating the world on restore, and restore world state first when participants bind world handles (`RagdollPool3d::restore_with_world`).
-- **Recycle evicted CoW snapshots**: Pass `|old| world.recycle_snapshot(old)` to `RollbackRing::capture_slot_for_step_with` and `truncate_after_with` to return exclusive CoW pages and sleeping slabs immediately.
-- **Soft-reconcile without wiping warm-starts**: Apply small authoritative deltas through `world.reconcile_body_state(id, pose, lin_vel, ang_vel, ReconcilePolicy::default())` (`ReconcileOutcome::SoftReconciled` vs `Teleported`) and diff retained checkpoints with `snapshot.body_change_flags(&world, id)` (`BodyChangeFlags`).
+- **Pre-reserve deep rollback pools & validate imported candidate-pair budgets**: Call `world.reserve_rollback_capacity(bodies, shapes, pairs, pages)?` up front so deep fighting-game or RTS rollback rings (`16..=64+` frames) capture and restore with zero steady-state heap allocations. After importing a `BARYXWLD` checkpoint (which restores persistent contacts only), call `world.validate_rollback_capacity(bodies, shapes, pairs, pages)?` (or `count_awake_candidate_pairs_up_to(limit)?`) so broadphase and `HalfSpace` candidate pairs are verified with the engine's exact pairing rules before the next step. In networked lockstep/rollback sessions, negotiate identical initial reservation capacities and creation order across peers so `DigestMode::ExactInternal` stays bit-identical from tick 0.
+- **Fold composite host digests & use typed zero-allocation character snapshots**: Capture host-owned characters (`CharacterSnapshot2d` / `CharacterSnapshot3d` via `capture_snapshot` / `restore_snapshot` for in-memory rollback; `encode_binary_state` / `decode_binary_state` for wire checkpoints), ragdolls, and soft bodies alongside each world snapshot via `RollbackParticipant`. Fold `world.state_digest(DigestMode::ExactInternal)` together with every participant's `state_digest()` and your host entity-binding metadata in a fixed canonical order so desync checks never miss adapter state. Validate all participant payloads before mutating the world on restore, and restore world state first when participants bind world handles (`RagdollPool3d::restore_with_world`).
+- **Recycle evicted CoW snapshots & reuse transaction scratch**: Pass `|old| world.recycle_snapshot(old)` to `RollbackRing::capture_slot_for_step_with` and `truncate_after_with` to return exclusive CoW pages and sleeping slabs immediately. For multi-step atomic mutations (checkpoint imports, origin shifts, bulk despawns), prefer `world.try_sync_transaction_with_scratch(&mut scratch, ...)` (`SyncTransactionScratch2d` / `SyncTransactionScratch3d`): it reuses snapshot buffers with zero steady-state allocations and returns `TransactionError::Operation(E)` (clean rollback) vs `TransactionError::RescueFailed { cause, rescue }` (fail-closed poison) without forcing `E: From<PhysicsError>`.
+- **Soft-reconcile or reject cleanly without wiping warm-starts**: Apply small authoritative deltas through `world.reconcile_body_state_with_sleep(id, pose, lin_vel, ang_vel, policy, auth_sleeping)` (and `VehicleController3d::reconcile_state_with_sleep(..., wheel_tolerance)` with `WheelReconcileTolerance` deadbands) to preserve contact warm-starts (`ReconcileOutcome::SoftReconciled` vs `Teleported`). When an outer rollback host upgrades large deltas to a full hard rewind instead of teleporting in place, set `policy.on_exceed_threshold = OverThresholdAction::RejectWithoutMutation` so oversized deltas return `Ok(ReconcileOutcome::ExceededThreshold)` with zero world, character, or vehicle mutation—eliminating preflight float mirrors and full-world backup snapshots. Diff retained checkpoints with `snapshot.body_change_flags(&world, id)` (`BodyChangeFlags`).
+- **On-demand 6-stage desync bisection**: Keep `enable_determinism_log` off during normal play so static fast paths stay active, and flip it in O(1) via `world.set_determinism_log_enabled(true)` / `(false)` only when replaying a single suspect frame during binary-search desync isolation (both 2D and 3D omit transient `DeterminismLog` entries from `BARYXWLD` wire frames and clear them on decode).
 - **Low-bandwidth `BARYXDLT` v1 deltas & safe `BARYXWLD` v1 late-join sync**: Use `DeltaEncoder2d`/`3d` and `DeltaDecoder2d`/`3d` (`BARYXDLT` v1, collapsing idle sleeping scenes to exact 92-byte headers) for high-frequency replication, and `encode_binary_state` / `decode_binary_state` (`BARYXWLD` v1) for 0-bit identical late-join sync. All untrusted decode entry points (`decode_binary_state`, `CookedMeshBlob::load_bytes`/`from_bytes`, `CookedCompoundBlob::decode_bytes`/`from_bytes`, `WorldReplayer::from_bytes`) enforce safe-default `BinaryLimits::default()` (`32 MiB`, `65,536` bodies/joints, `131,072` shapes, `1,048,576` vertices/triangles, `64` sections; cumulative `BinaryBudget` plus `RecordingLimits::max_command_bytes`) automatically and return `PhysicsError::BinaryLimitExceeded` on overruns; use `*_with_limits` or `*_unchecked` only for trusted large archives.
 - **Post-restore hygiene & deterministic inputs**: After `restore_snapshot`, discard stale `moved_bodies()` deltas, reset visual interpolation (`prev_pose = pose`), never reuse `BodyId`s from a discarded speculative timeline, and keep gameplay input generation free of platform `libm` and `HashMap` iteration order (use `verim::math`).
 
 ```rust
-use baryx::character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
-use baryx::core::{ReconcileOutcome, ReconcilePolicy};
+use baryx::character::{
+    CharacterSettings3d, CharacterSnapshot3d, CharacterVirtual3d, UpdateSettings,
+};
+use baryx::core::{OverThresholdAction, ReconcileOutcome, ReconcilePolicy, TransactionError};
 use baryx::d3::*;
 
 fn main() -> Result<(), PhysicsError> {
@@ -223,19 +231,23 @@ fn main() -> Result<(), PhysicsError> {
         crate_id,
         ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?)),
     )?;
-    // Host owns CharacterVirtual3d and checkpoints it alongside World3d via RollbackParticipant.
+    world.validate_rollback_capacity(64, 64, 128, 64)?;
+    world.reserve_rollback_capacity(64, 64, 128, 64)?;
+
+    // Host owns CharacterVirtual3d and checkpoints it with typed zero-alloc CharacterSnapshot3d.
     let mut player = CharacterVirtual3d::new(
         CharacterSettings3d::default(),
         Vec3::new(0.0, 1.0, 0.0),
     )?;
     let mut commands = CommandBuffer3d::new(0, 0, 1);
     let mut world_snap = World3dSnapshot::default();
-    let mut player_snap = Vec::new();
+    let mut player_snap = CharacterSnapshot3d::default();
+    let mut tx_scratch = SyncTransactionScratch3d::default();
 
     // 1. Capture world and host-owned controller together at the exact same tick.
     let _ = world.sync_queries()?;
     world.capture_snapshot(&mut world_snap);
-    player.capture_state(&mut player_snap);
+    player.capture_snapshot(&mut player_snap);
 
     // 2. Advance one canonical tick: query -> drop view -> submit -> step.
     let dt = 1.0 / 60.0;
@@ -263,22 +275,44 @@ fn main() -> Result<(), PhysicsError> {
     world.encode_binary_state(&mut wire)?;
     assert_eq!(&wire[..8], b"BARYXWLD");
 
-    // 4. Soft-reconcile a small dynamic body delta without wiping contact warm-starts.
+    // 4. Soft-reconcile small deltas, or reject oversized deltas with zero mutation.
     let pose = world.body_transform(crate_id).unwrap();
     let (v, w) = world.body_velocity(crate_id).unwrap();
-    let outcome = world.reconcile_body_state(
+    let soft = world.reconcile_body_state_with_sleep(
         crate_id,
         BodyPose3d::new(pose.p + Vec3::new(0.02, 0.0, 0.0), pose.q),
         v,
         w,
         ReconcilePolicy::default(),
+        None,
     )?;
-    assert_eq!(outcome, ReconcileOutcome::SoftReconciled);
+    assert_eq!(soft, ReconcileOutcome::SoftReconciled);
 
-    // 5. Validate and rewind host-owned character alongside the world, re-sync queries, and replay.
-    player.validate_state(&player_snap)?;
+    let strict = ReconcilePolicy {
+        on_exceed_threshold: OverThresholdAction::RejectWithoutMutation,
+        ..Default::default()
+    };
+    let rejected = world.reconcile_body_state_with_sleep(
+        crate_id,
+        BodyPose3d::new(pose.p + Vec3::new(5.0, 0.0, 0.0), pose.q),
+        v,
+        w,
+        strict,
+        Some(true),
+    )?;
+    assert_eq!(rejected, ReconcileOutcome::ExceededThreshold);
+
+    // 5. Atomic scratch transaction cleanly separates host aborts from rescue failures.
+    let aborted = world.try_sync_transaction_with_scratch(&mut tx_scratch, |w| {
+        w.set_determinism_log_enabled(true);
+        w.step(dt).map_err(|_| "step_failed")?;
+        Err::<(), _>("discard_speculative")
+    });
+    assert_eq!(aborted, Err(TransactionError::Operation("discard_speculative")));
+
+    // 6. Rewind world and typed character snapshot together, re-sync queries, and replay.
     world.restore_snapshot(&world_snap)?;
-    player.restore_state(&player_snap)?;
+    player.restore_snapshot(&player_snap)?;
     let _ = world.sync_queries()?;
     step_once(&mut world, &mut player, &mut commands, 1)?;
 
@@ -291,7 +325,7 @@ fn main() -> Result<(), PhysicsError> {
 ## Diagnostics, Debug Draw, Recording & Live Telemetry
 
 - **Color-coded, solid/wireframe & frustum-culled debug overlays**: Select `DebugColorMode::{MotionType, SleepState, Island, ShapeType}` and `DebugShapeMode::{Wireframe, Solid, SolidWithWireframe}` on `DebugDrawFlags` (implementing the optional default-no-op `DebugDraw2d::triangle` / `DebugDraw3d::triangle` callbacks for outward-wound CCW shaded geometry), and enable targeted diagnostic layers (`center_of_mass`, `velocities`, `joint_limits`, `contact_impulses`, `graph_colors`, `articulations`). Pass camera-relative origin and frustum bounds via `debug_draw_relative_to_in_bounds(render_origin, Some(visible_aabb), flags, &mut sink)` (symmetric across `World2dF64`, `World3d`, and `World3dF64`) so large worlds stay crisp and O(visible). Draw gameplay controllers alongside the rigid world via each extension's zero-allocation `debug_draw_relative_to` method.
-- **Zero-allocation counters, step profiles & live material tuning**: Read `world.stats()` (`WorldStats2d` / `WorldStats3d`) and `world.step_profile()` (`StepProfile2d` / `StepProfile3d` with optional `set_profile_clock`) without perturbing simulation bits. Both `World2d` and `World3d` support in-place `set_shape_material(...)` (updating friction, restitution, rolling resistance, and conveyor tangent speed without contact flicker) and `set_joint_collide_connected(joint, enabled)`. Remember that dynamic bodies with zero mass (no solid fixtures or only zero-density sensors without `set_body_mass_properties`) do not accelerate under gravity.
+- **Zero-allocation counters, step profiles & live material tuning**: Read `world.stats()` (`WorldStats2d` / `WorldStats3d`) and `world.step_profile()` (`StepProfile2d` / `StepProfile3d` with optional `set_profile_clock`) without perturbing simulation bits. Both `World2d` and `World3d` support in-place `set_shape_material(shape, friction, restitution, rolling_resistance)` (updating contact friction, restitution, and rolling resistance without contact flicker), `set_shape_tangent_speed(shape, speed)` (updating conveyor surface speed in place), and `set_joint_collide_connected(joint, enabled)`. Remember that dynamic bodies with zero mass (no solid fixtures or only zero-density sensors without `set_body_mass_properties`) do not accelerate under gravity.
 - **Offline 1-ULP desync isolation, `BARYXREC`/`BARYXSTR` & `LiveInspectorServer`**: When two peers diverge on `DigestMode::ExactInternal`, call `diff_world_state_2d(&a, &b)` / `diff_world_state_2d_f64(&a, &b)` / `diff_world_state_3d(&a, &b)` (or `diff_recordings_2d`/`3d` on `BARYXREC` v1 / streaming `BARYXSTR` v1 archives) to pinpoint the exact first differing body, axis, velocity, shape, joint, contact, or ignored pair down to `a_bits` / `b_bits`. For real-time desktop/server debugging in the browser Replayer, attach non-blocking `LiveInspectorServer::bind("127.0.0.1:9001")` (`capture_live_frame_3d` + `accept_pending()` + `broadcast_frame(&frame)` over two-way binary `BARYXLI1` v1 with a built-in 4 MiB incoming frame ceiling on `LiveInspectorSession`).
 
 ```rust

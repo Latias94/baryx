@@ -239,6 +239,18 @@ pub use baryx_2d::geom as geom2d;
 pub use baryx_3d::geom as geom3d;
 pub use baryx_foundation::math;
 
+#[cfg(all(
+    doctest,
+    feature = "std",
+    feature = "2d",
+    feature = "3d",
+    feature = "f64-world",
+    feature = "character",
+    feature = "softbody"
+))]
+#[doc = include_str!("../docs/host-integration.md")]
+mod host_integration_guide_doctests {}
+
 #[cfg(test)]
 mod public_reexport_tests {
     #[test]
