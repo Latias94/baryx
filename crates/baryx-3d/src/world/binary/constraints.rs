@@ -550,7 +550,7 @@ pub(super) fn decode_pending(
     )?;
     Ok(PendingEvents::from_binary(c, s))
 }
-pub(super) fn encode_links(w: &mut BinaryWriter<'_>, a: &[Link]) -> Result<(), PhysicsError> {
+pub(super) fn encode_links(w: &mut BinaryWriter<'_>, a: LinkIter<'_>) -> Res {
     w.u64(a.len() as u64)?;
     for x in a {
         encode_link(w, x)?;

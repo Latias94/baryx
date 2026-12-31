@@ -11,7 +11,7 @@ pub(super) fn encode<P: WorldPos3>(s: &State<P>, payload: &mut Vec<u8>) -> Res {
         .sims
         .iter()
         .chain(&s.cold.disabled_set.sims)
-        .chain(&s.sets.awake_set.sims)
+        .chain(s.awake_rows().map(|i| &s.sets.awake_set.sims[i]))
         .chain(sleeping.clone().flat_map(|slab| &slab.bodies));
     let joints = s
         .links

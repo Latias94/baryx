@@ -1,6 +1,9 @@
 use super::ccd::{CcdScratch, ImpactSeed};
 use super::*;
 
+mod delta;
+mod supports;
+use supports::SupportIndex;
 mod detect;
 mod lifecycle;
 mod narrow;
@@ -230,6 +233,7 @@ impl PendingEvents {
 #[derive(Clone, Default)]
 pub(super) struct Contacts {
     pub pairs: Vec<Pair>,
+    delta: delta::Delta,
     retired: usize,
     pub mutated: bool,
     two: Vec<[Warm; 2]>,
@@ -267,24 +271,29 @@ impl Contacts {
         self.pairs.len() - self.retired
     }
     pub(super) fn live_pairs(&self) -> impl Iterator<Item = &Pair> + Clone {
-        self.pairs.iter().filter(|p| p.is_live())
+        self.delta.ordered(&self.pairs).filter(|p| p.is_live())
     }
-    pub(super) fn sort_by_key(&mut self) -> bool {
-        if self.pairs.is_sorted_by_key(|p| p.key) {
-            return false;
-        }
-        self.pairs.sort_unstable_by_key(|p| p.key);
-        true
+    fn append_wake(&mut self, p: Pair, w: &[Warm]) {
+        self.add(p, w);
+        self.delta.append(&self.pairs);
+    }
+    fn materialize(&mut self) -> bool {
+        self.delta.materialize(&mut self.pairs)
     }
     fn compact(&mut self) -> bool {
         if self.retired == 0 {
             return false;
         }
+        self.materialize();
         self.pairs.retain(Pair::is_live);
         self.retired = 0;
         true
     }
     pub(super) fn reserve(&mut self, pairs: usize) -> Res {
+        self.delta.reserve(pairs)?;
+        self.reserve_rows(pairs)
+    }
+    pub(super) fn reserve_rows(&mut self, pairs: usize) -> Res {
         reserve(&mut self.pairs, pairs)?;
         reserve(&mut self.two, pairs)?;
         reserve(&mut self.four, pairs)?;
@@ -339,6 +348,7 @@ impl Contacts {
             };
             p.event(events, ContactEventKind::Begin);
             self.pairs.push(p);
+            self.delta.append(&self.pairs);
             self.mutated = true;
             p
         };
@@ -361,7 +371,8 @@ impl Contacts {
     }
 
     pub fn copy_into(&self, d: &mut Self) {
-        if self.retired == 0 {
+        d.delta.clear();
+        if self.retired == 0 && self.delta.is_empty() {
             d.pairs.clone_from(&self.pairs);
         } else {
             d.pairs.clear();
@@ -378,6 +389,7 @@ impl Contacts {
             + (2 * self.two.len() + 4 * self.four.len() + 8 * self.eight.len()) * size_of::<Warm>()
     }
     pub(super) fn clear(&mut self) {
+        self.delta.clear();
         self.pairs.clear();
         self.retired = 0;
         self.two.clear();
@@ -545,6 +557,9 @@ struct FinalizeChild {
 
 pub(super) struct LinkOrder {
     pub suppressed_dirty: bool,
+    // Diagnostic observed by the solver order regression only. ActiveLinks
+    // exclusively owns the production ordering state.
+    #[cfg(test)]
     pub links_order_dirty: bool,
     pub len: usize,
 }
@@ -552,6 +567,7 @@ impl Default for LinkOrder {
     fn default() -> Self {
         Self {
             suppressed_dirty: true,
+            #[cfg(test)]
             links_order_dirty: true,
             len: 0,
         }
@@ -595,7 +611,7 @@ pub(super) struct Broad {
     transitions: Vec<bool>,
     pub wakes: WakeQueue,
     preview: NarrowBlock,
-    pub supports: Vec<Vec<BodyId>>,
+    pub supports: SupportIndex,
     pub members: Vec<u32>,
     pub sleep: Vec<u32>,
     pub suppressed: Vec<(BodyId, BodyId)>,
@@ -651,7 +667,7 @@ impl Default for Broad {
             transitions: Vec::new(),
             wakes: Default::default(),
             preview: Default::default(),
-            supports: Vec::new(),
+            supports: SupportIndex::default(),
             members: Vec::new(),
             sleep: Vec::new(),
             suppressed: Vec::new(),

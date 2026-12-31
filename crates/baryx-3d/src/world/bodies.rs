@@ -397,22 +397,20 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(supports) = self.broad.supports.get(id.index as usize) {
             self.broad.wakes.bodies.extend_from_slice(supports);
         }
-        let neighbors = ::core::iter::once((&self.s.contacts, &self.s.links)).chain(
+        let neighbors = ::core::iter::once((&self.s.contacts, self.s.links.iter())).chain(
             self.s
                 .sets
                 .sleeping_directory()
                 .iter()
                 .flatten()
-                .map(|slab| (&slab.contacts, &slab.joints)),
+                .map(|slab| (&slab.contacts, LinkIter::sorted(&slab.joints))),
         );
         for (contacts, joints) in neighbors {
             let pairs = contacts
                 .live_pairs()
                 .filter(|pair| pair.touching)
                 .map(|pair| pair.bodies);
-            let links = joints
-                .iter()
-                .map(|joint| [joint.desc.body_a, joint.desc.body_b]);
+            let links = joints.map(|joint| [joint.desc.body_a, joint.desc.body_b]);
             for [first, second] in pairs.chain(links) {
                 if first == id {
                     self.broad.wakes.bodies.push(second);
@@ -519,34 +517,23 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.passage.detach(sh, id);
             self.retire_shape_slot(sh)?;
         }
-        let mut write = 0;
-        let orig_links = self.s.links.len();
-        for read in 0..orig_links {
-            let j = self.s.links[read];
+        let mut i = 0;
+        while i < self.s.links.len() {
+            let j = self.s.links[i];
             if j.desc.body_a == id || j.desc.body_b == id {
                 self.unlink(j.desc.body_a, j.desc.body_b);
                 Arc::get_mut(&mut self.s.ids)
                     .ok_or(BAD)?
                     .joint
                     .free(j.id.index, j.id.generation);
+                self.s.links.remove(i);
+                self.broad.link_order = Default::default();
             } else {
-                if write != read {
-                    self.s.links[write] = j;
-                }
-                write += 1;
+                i += 1;
             }
         }
-        if write != orig_links {
-            self.s.links.truncate(write);
-            self.broad.link_order = Default::default();
-        }
-        if let Ok(i) = self
-            .s
-            .pending_moves
-            .binary_search_by_key(&id, |m| m.body_id)
-        {
-            self.s.pending_moves.remove(i);
-        }
+        self.s.links.materialize();
+        self.s.remove_move(id);
         self.s.ignored.retire(id);
         let ids = Arc::get_mut(&mut self.s.ids).ok_or(BAD)?;
         ids.overrides.retain(|x| x.0 != id);

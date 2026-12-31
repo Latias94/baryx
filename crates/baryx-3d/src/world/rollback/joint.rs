@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
+pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: LinkIter<'_>) -> Res {
     h.push_u64(links.len() as u64);
     for j in links {
         let d = j.desc;

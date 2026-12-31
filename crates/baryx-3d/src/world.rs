@@ -56,6 +56,10 @@ mod materials;
 pub use materials::*;
 mod inspect;
 pub use inspect::*;
+mod order;
+#[cfg(all(test, feature = "std"))]
+mod wakestorm;
+use order::{ActiveLinks, LinkIter, PendingMoveIndex};
 mod host;
 pub use host::*;
 mod prediction;
@@ -270,6 +274,7 @@ struct State<P> {
     config: SolverConfig,
     ignored: baryx_core::IgnoredPairs,
     pending_moves: Vec<BodyMoveRecord3d<P>>,
+    move_index: PendingMoveIndex,
     ids: Arc<Ids>,
     slots: PagedCowVec<BodySlot, 256>,
     shapes: PagedCowVec<ShapeSlot3d, 256>,
@@ -288,7 +293,7 @@ struct State<P> {
     paths: Arc<crate::path::PathRegistry>,
     queue: Vec<query::streaming::Operation>,
     watermark: Option<(u64, u64, u64)>,
-    links: Vec<Link>,
+    links: ActiveLinks,
     contacts: Contacts,
     pending: PendingEvents,
     sensors: sensors::SensorTable,

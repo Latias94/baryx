@@ -123,7 +123,8 @@ impl<P: WorldPos3> State<P> {
             .disabled_publisher
             .clone_from(&self.cold.disabled_publisher);
         d.cold.disabled_set.clone_from(&self.cold.disabled_set);
-        d.pending_moves.clone_from(&self.pending_moves);
+        d.pending_moves.clear();
+        d.pending_moves.extend(self.ordered_moves().copied());
         d.sensors.rank_cache.epoch = None;
         d.sensors.decoded_output_tick = self.sensors.decoded_output_tick;
         d.sensors.prev.clone_from(&self.sensors.prev);
@@ -140,7 +141,7 @@ impl<P: WorldPos3> State<P> {
         b.body_indices.clone_from(&a.body_indices);
         b.states.clone_from(&a.states);
         self.contacts.copy_into(&mut d.contacts);
-        d.links.clone_from(&self.links);
+        self.links.copy_into(&mut d.links);
         d.pending.copy_from(&self.pending);
     }
 }
@@ -225,6 +226,11 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut self.staging, bodies)?;
         reserve(&mut self.finalized, bodies)?;
         reserve(&mut self.s.pending_moves, bodies)?;
+        self.s.move_index.reserve(bodies.max(self.s.slots.len()))?;
+        self.s.links.reserve(
+            self.s.ids.joint.live_count(),
+            self.s.ids.joint.high_water_mark(),
+        )?;
         let a = &mut self.s.sets.awake_set;
         reserve(&mut a.sims, bodies)?;
         reserve(&mut a.states, bodies)?;
@@ -239,6 +245,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // A self-query can visit each pair from both endpoints.
         reserve(&mut b.found, pairs.saturating_mul(2))?;
         if shapes >= 128 {
+            reserve(&mut b.query_chunks[0], pairs.div_ceil(2))?;
             for chunk in &mut b.query_chunks {
                 reserve(chunk, pairs.div_ceil(16))?;
             }
@@ -559,17 +566,21 @@ impl<P: WorldPos3> World3dCore<P> {
             .disabled
             .retain(|b| !Arc::ptr_eq(b, &snap_s.cold.disabled_set));
         snap_s.copy_to(&mut self.s, &mut self.pools);
+        self.s.rebuild_moves();
+        self.s.links.rebuild(reindex);
         self.s.custom.adopt_handles();
         self.resolve_custom_supports();
         self.awake_sleep_eligible_count = None;
         self.broad.contact_index.reset();
         if reindex {
             self.cold_scans += 1;
-            for list in &mut self.broad.supports {
-                list.clear();
-            }
-            for slab in snap_s.sets.sleeping_directory().iter().flatten() {
-                self.index_slab(slab, true);
+            self.broad.supports.clear();
+            for (i, slab) in snap_s.sets.sleeping_directory().iter().enumerate() {
+                let Some(slab) = slab else { continue };
+                self.s
+                    .links
+                    .park(FIRST_SLEEPING_SET + i as u32, &slab.joints);
+                self.index_slab(slab);
             }
         }
         self.broad.relink = true;
@@ -726,7 +737,7 @@ impl<P: WorldPos3> World3dCore<P> {
         s.ignored.encode_canonical(&mut h);
         if exact && !pending_moves.is_empty() {
             h.push_u64(pending_moves.len() as u64);
-            for m in pending_moves {
+            for m in s.ordered_moves() {
                 h.push_u64(m.body_id.raw());
                 m.prev_pose.p.encode_canonical(&mut h)?;
                 h.push_quat(m.prev_pose.q)?;
@@ -818,6 +829,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 h.push_u32(0);
             }
         }
+        let mut local = s.local_indices();
         for i in 0..s.ids.body.high_water_mark() {
             let slot = *s.slots.get(i).ok_or(BAD)?;
             if !slot.is_alive() {
@@ -834,7 +846,11 @@ impl<P: WorldPos3> World3dCore<P> {
             if exact {
                 h.push_u32(slot.type_and_flags);
                 h.push_u32(slot.set_index);
-                h.push_u32(slot.local_index);
+                h.push_u32(if pending_moves.is_empty() {
+                    slot.local_index
+                } else {
+                    local(slot)
+                });
                 h.push_u32(slot.shape_count);
                 h.push_u64(b.head.unwrap_or_default().raw());
                 h.push_u64(*s.users.get(i).ok_or(BAD)?);
@@ -918,12 +934,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 h.push_u64(id.raw());
             }
         }
-        constraints(&mut h, &s.contacts, &s.links)?;
+        constraints(&mut h, &s.contacts, s.links.iter())?;
         h.push_u64(s.sets.sleeping_directory().len() as u64);
         for slab in s.sets.sleeping_directory().iter() {
             h.push_u32(slab.is_some() as u32);
             if let Some(b) = slab {
-                constraints(&mut h, &b.contacts, &b.joints)?;
+                constraints(&mut h, &b.contacts, LinkIter::sorted(&b.joints))?;
             }
         }
         h.push_u64(s.pending.contacts().len() as u64);
@@ -978,7 +994,7 @@ mod shape;
 
 pub(super) use shape::{hash_descriptor, hash_shape};
 
-fn constraints(h: &mut CanonicalHasher, contacts: &Contacts, links: &[Link]) -> Res {
+fn constraints(h: &mut CanonicalHasher, contacts: &Contacts, links: LinkIter<'_>) -> Res {
     h.push_u64(contacts.len() as u64);
     for p in contacts.live_pairs() {
         h.push_u64(p.shapes[0].raw());
@@ -1092,8 +1108,8 @@ impl<P: WorldPos3> CoreCheckpoint3d<P> {
         reserve(&mut a.states, bodies)?;
         reserve(&mut a.body_indices, bodies)?;
         reserve(&mut s.pending_moves, bodies)?;
-        reserve(&mut s.links, pairs)?;
-        s.contacts.reserve(pairs)?;
+        s.links.reserve_rows(pairs)?;
+        s.contacts.reserve_rows(pairs)?;
         s.pending.try_reserve(pairs)?;
         reserve(&mut s.sensors.ids, shapes)?;
         reserve(&mut s.sensors.prev, pairs)?;

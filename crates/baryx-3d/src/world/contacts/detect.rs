@@ -219,6 +219,7 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
+        self.materialize_wakes()?;
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
             if self.articulation_loop_count() != 0 {
@@ -236,12 +237,17 @@ impl<P: WorldPos3> World3dCore<P> {
             || ::core::mem::take(&mut self.s.contacts.mutated);
         self.broad.persistent_contacts = false;
         self.wake_swept(dt, filter, hooks)?;
+        self.s.materialize_moves();
         self.wake_custom_supports()?;
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
             self.publish_with(scheduler)?;
+            // Articulation support probes and row generation both binary-search
+            // the start poses. Each preceding wake batch may have appended rows.
+            self.s.materialize_moves();
             self.wake_tree_swept(dt, filter, hooks)?;
             if self.s.trees.any_awake() {
+                self.s.materialize_moves();
                 let pair_limit = self.limits.map_or(usize::MAX, |v| v.2);
                 self.s.tree_rows_with_bvh(
                     &self.layers,
@@ -266,6 +272,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut parallel_begin_ready;
         let mut has_begin;
         loop {
+            self.s.materialize_moves();
             self.publish_with(scheduler)?;
             unchanged = true;
             parallel_begin_ready = false;
@@ -427,8 +434,10 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let keys = &b.candidates;
             let suppressed = &b.suppressed;
-            let reuse =
-                !mutated && s.config.enable_warm_starting && keys.len() == s.contacts.pairs.len();
+            let reuse = !mutated
+                && s.contacts.delta.is_empty()
+                && s.config.enable_warm_starting
+                && keys.len() == s.contacts.pairs.len();
             let clock = self.profile.clock;
             let block_chunk = if keys.len() < s.config.min_parallel_color_constraints {
                 n.max(1)
@@ -608,12 +617,13 @@ impl<P: WorldPos3> World3dCore<P> {
             if let Some(h) = hooks {
                 b.hook_cache.notify(h);
             }
-            if !persistent && !s.contacts.pairs.is_sorted_by_key(|p| p.key) {
-                s.contacts.pairs.sort_unstable_by_key(|p| p.key);
+            if s.contacts.materialize() {
+                b.contact_index.reset();
             }
-            if b.link_order.links_order_dirty {
-                s.links.sort_unstable_by_key(|j| j.id);
-                b.link_order.links_order_dirty = false;
+            s.links.materialize();
+            #[cfg(test)]
+            {
+                b.link_order.links_order_dirty = !s.links.is_sorted_by_key(|j| j.id);
             }
             s.sensors.passes.clear();
             if persistent {

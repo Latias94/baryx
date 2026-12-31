@@ -142,14 +142,13 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
     check(sensors.next().is_none())?;
     check(
         s.continuous.windows(2).all(|x| x[0] < x[1])
-            && s.pending_moves
-                .windows(2)
-                .all(|x| x[0].body_id < x[1].body_id),
+            && s.ordered_moves().map(|m| m.body_id).is_sorted(),
     )?;
     for &id in &s.continuous {
         check(s.slot(id)?.set_index == SET_AWAKE)?;
     }
-    for m in &s.pending_moves {
+    for (i, m) in s.pending_moves.iter().enumerate() {
+        check(s.pending_row(m.body_id) == Some(i))?;
         s.slot(m.body_id)?;
         rotation(m.prev_pose.q)?;
         rotation(m.pose.q)?;
@@ -159,14 +158,20 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
 fn constraints<P: WorldPos3>(s: &State<P>) -> Res {
     let mut ids = BTreeSet::new();
     let mut pairs = BTreeSet::new();
-    let stream_iter = ::core::iter::once((None::<u32>, &s.links, &s.contacts)).chain(
+    check(s.links.valid())?;
+    let stream_iter = ::core::iter::once((None::<u32>, s.links.iter(), &s.contacts)).chain(
         s.sets
             .sleeping_directory()
             .iter()
             .enumerate()
             .filter_map(|(d, opt)| {
-                opt.as_ref()
-                    .map(|x| (Some(FIRST_SLEEPING_SET + d as u32), &x.joints, &x.contacts))
+                opt.as_ref().map(|x| {
+                    (
+                        Some(FIRST_SLEEPING_SET + d as u32),
+                        LinkIter::sorted(&x.joints),
+                        &x.contacts,
+                    )
+                })
             }),
     );
     for (slab_set, links, contacts) in stream_iter {
@@ -186,7 +191,13 @@ fn constraints<P: WorldPos3>(s: &State<P>) -> Res {
                 check(sa.set_index < FIRST_SLEEPING_SET && sb.set_index < FIRST_SLEEPING_SET)
             }
         };
-        for j in links {
+        let mut previous = None;
+        for (row, j) in links.enumerate() {
+            check(previous.is_none_or(|id| id < j.id))?;
+            previous = Some(j.id);
+            if let Some(set) = slab_set {
+                check(s.links.sleeping(j.id) == Some(((set - FIRST_SLEEPING_SET) as usize, row)))?;
+            }
             check(ids.insert(j.id) && s.ids.joint.is_valid(j.id.index, j.id.generation))?;
             let mut d = j.desc;
             d.validate()?;
@@ -340,6 +351,20 @@ pub(super) fn restore<P: WorldPos3>(
     budget: Option<Budget>,
     limits: BinaryLimits,
 ) -> Res {
+    for m in &w.s.pending_moves {
+        w.s.slot(m.body_id)?;
+    }
+    w.s.rebuild_moves();
+    for (i, slab) in w.s.sets.sleeping_directory().iter().enumerate() {
+        if let Some(slab) = slab {
+            check(
+                slab.joints
+                    .iter()
+                    .all(|j| w.s.ids.joint.is_valid(j.id.index, j.id.generation)),
+            )?;
+            w.s.links.park(FIRST_SLEEPING_SET + i as u32, &slab.joints);
+        }
+    }
     bodies(w)?;
     constraints(&w.s)?;
     chunks(&w.s)?;
@@ -353,7 +378,7 @@ pub(super) fn restore<P: WorldPos3>(
     w.resolve_custom_supports();
     let sleeping = w.s.sets.sleeping_directory().clone();
     for slab in sleeping.iter().flatten() {
-        w.index_slab(slab, true);
+        w.index_slab(slab);
     }
     w.broad.relink = true;
     w.refresh_islands()?;
