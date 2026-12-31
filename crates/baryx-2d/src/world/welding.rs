@@ -38,6 +38,49 @@ fn spans(shape: &Shape2d, tf: Transform2, mut visit: impl FnMut(Vec2, Vec2, Vec2
 }
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
+    // Keep the sorted post-hook table intact until every seam has been tested.
+    pub(super) fn weld_contacts(&mut self) {
+        if self.static_bvh.committed().leaf_count() < 2 {
+            return;
+        }
+        self.welded_indices.clear();
+        for (index, c) in self.contacts.iter().enumerate() {
+            if c.is_sensor || !c.has_manifold {
+                continue;
+            }
+            let (moving, tile, patch) = if self.body_type(c.body_a) == Some(BodyType::Static) {
+                (c.key.shape_b, c.key.shape_a, c.manifold.flip())
+            } else if self.body_type(c.body_b) == Some(BodyType::Static) {
+                (c.key.shape_a, c.key.shape_b, c.manifold)
+            } else {
+                continue;
+            };
+            // Narrowphase already lifted the witnesses into body coordinates.
+            let query = &self.shapes[moving as usize];
+            let tm = self.bodies[query.body_id.index as usize].transform;
+            let ts = self.bodies[self.shapes[tile as usize].body_id.index as usize].transform;
+            let support = |key| {
+                self.contacts
+                    .binary_search_by_key(&key, |other| other.key)
+                    .is_ok_and(|i| self.contacts[i].has_manifold && !self.contacts[i].is_sensor)
+            };
+            if (0..patch.points().len()).all(|k| {
+                ShapeCastHit2d::from_manifold(&patch, k, tm, ts, 0).is_some_and(|edge| {
+                    self.hidden_edge(moving, self.fixture_transform(query), tile, edge, support)
+                })
+            }) {
+                self.welded_indices.push(index);
+            }
+        }
+        if !self.welded_indices.is_empty() {
+            self.islands.all_matched = false;
+            for &index in &self.welded_indices {
+                self.contacts[index].has_manifold = false;
+            }
+            self.contacts.retain(|c| c.is_sensor || c.has_manifold);
+        }
+    }
+
     // Query only the seam endpoint. A flush neighbor must supply a real
     // support at the moving pose, even for a late hit many tiles into a cast.
     pub(super) fn hidden_edge(
@@ -46,7 +89,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         pose: Transform2,
         target: u32,
         mut edge: ShapeCastHit2d,
-        filter: &dyn PureParallelContactFilter,
+        solves: impl Fn(ContactKey2d) -> bool,
     ) -> bool {
         let tile = &self.shapes[target as usize];
         if tile.one_way.is_some()
@@ -98,9 +141,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     };
                     if !spans(&support.shape, ts, |p, q, normal| {
                         tile_normal.dot(normal) > 1. - EPS && (extends(p, q) || extends(q, p))
-                    }) || self
-                        .allowed_pair(ContactKey2d::new(moving, other), filter)
-                        .is_none()
+                    }) || !solves(ContactKey2d::new(moving, other))
                     {
                         return;
                     }

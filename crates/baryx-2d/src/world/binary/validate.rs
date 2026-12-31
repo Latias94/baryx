@@ -192,7 +192,12 @@ fn fixtures<Pos: WorldPos2>(w: &World2dCore<Pos>, mode: Mode<'_>) -> Result<(), 
             {
                 return Err(InvalidHandle);
             }
-            if s.density < 0.
+            if !s.density.is_finite()
+                || !s.friction.is_finite()
+                || !s.restitution.is_finite()
+                || !s.rolling_resistance.is_finite()
+                || !s.tangent_speed.is_finite()
+                || s.density < 0.
                 || s.friction < 0.
                 || s.rolling_resistance < 0.
                 || !(0.0..=1.).contains(&s.restitution)
@@ -539,6 +544,35 @@ impl<Pos: WorldPos2> World2dCore<Pos> {
 mod invariant_tests {
     use super::*;
     use baryx_geom2d::{Box2d, Circle2d};
+
+    #[test]
+    fn nonfinite_fixture_materials_are_invalid() {
+        let mut w = World2d::new();
+        let body = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let shape = w
+            .attach_shape(
+                body,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        w.validate_invariants().unwrap();
+        let i = shape.index as usize;
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for field in 0..5 {
+                let s = &mut w.shapes[i];
+                let old = s.clone();
+                match field {
+                    0 => s.density = value,
+                    1 => s.friction = value,
+                    2 => s.restitution = value,
+                    3 => s.rolling_resistance = value,
+                    _ => s.tangent_speed = value,
+                }
+                assert_eq!(w.validate_invariants(), Err(InvalidParameter));
+                w.shapes[i] = old;
+            }
+        }
+    }
 
     #[test]
     fn live_validate_invariants_accepts_healthy_and_rejects_corrupted_state() {

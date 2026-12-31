@@ -1231,3 +1231,33 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
 }
 
 mod constraints_and_motion;
+
+#[test]
+fn manual_sleep_checks_live_supports_before_first_step() {
+    let mut w = World2d::new();
+    let a = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
+    let id = w
+        .register_user_constraint(SimplePushCustom {
+            bodies: [a],
+            support: Some(b),
+            force_y: 1.,
+        })
+        .unwrap();
+    assert_eq!(
+        w.set_body_sleeping(b, true),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(w.is_body_awake(b), Some(true));
+
+    w.step(DT).unwrap();
+    let c = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+    w.user_constraint_mut::<SimplePushCustom>(id)
+        .unwrap()
+        .support = Some(c);
+    assert_eq!(
+        w.set_body_sleeping(c, true),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(w.is_body_awake(c), Some(true));
+}

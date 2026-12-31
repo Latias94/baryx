@@ -793,7 +793,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let sb = &self.shapes[key.shape_b as usize];
         let ba_idx = sa.body_id.index as usize;
         let bb_idx = sb.body_id.index as usize;
-        let (sid_a, sid_b, tf_a, tf_b, static_a, static_b, teleported) = if let (Some(a), Some(b)) = (
+        let (sid_a, sid_b, tf_a, tf_b, teleported) = if let (Some(a), Some(b)) = (
             &fixtures[key.shape_a as usize],
             &fixtures[key.shape_b as usize],
         ) {
@@ -805,15 +805,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             {
                 return None;
             }
-            (
-                a.id,
-                b.id,
-                a.tf,
-                b.tf,
-                a.fixed,
-                b.fixed,
-                a.teleported || b.teleported,
-            )
+            (a.id, b.id, a.tf, b.tf, a.teleported || b.teleported)
         } else {
             let (a, b) = self.allowed_pair(key, filter)?;
             (
@@ -821,8 +813,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 b,
                 self.fixture_transform(sa),
                 self.fixture_transform(sb),
-                self.body_slots.get(ba_idx)?.body_type() == BodyType::Static,
-                self.body_slots.get(bb_idx)?.body_type() == BodyType::Static,
                 self.bodies[ba_idx].teleported || self.bodies[bb_idx].teleported,
             )
         };
@@ -874,19 +864,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         };
         if manifold.point_count == 0 {
             return None;
-        }
-        if !is_sensor && (static_a ^ static_b) && self.static_bvh.committed().leaf_count() > 1 {
-            let (moving, tm, tile, ts, m) = if static_a {
-                (key.shape_b, tf_b, key.shape_a, tf_a, manifold.flip())
-            } else {
-                (key.shape_a, tf_a, key.shape_b, tf_b, manifold)
-            };
-            if (0..m.points().len()).all(|k| {
-                baryx_geom2d::ShapeCastHit2d::from_manifold(&m, k, tm, ts, 0)
-                    .is_some_and(|edge| self.hidden_edge(moving, tm, tile, edge, filter))
-            }) {
-                return None;
-            }
         }
         // Lift contact anchors from shape-local into body-local coordinates so 1:N compound
         // and offset shapes compute exact solver lever arms (`r = q * (anchor_body - local_center)`).
@@ -1009,7 +986,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             owner,
                             filter: shape.filter,
                             dynamic: slot.body_type() == BodyType::Dynamic,
-                            fixed: slot.body_type() == BodyType::Static,
                             teleported: body.teleported,
                             repeated: false,
                         };
@@ -1242,6 +1218,27 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 }
 
 impl<Pos: WorldPos2> BodyStore<Pos> {
+    pub(super) fn relative_fixture_pair(
+        &self,
+        sa: &ShapeRecord2d,
+        sb: &ShapeRecord2d,
+        origin: DVec2,
+    ) -> (precision::WidePosition2d, Transform2, Transform2) {
+        let a = self.fixture_frame(sa.body_id.index as usize, origin, false);
+        let b = self.fixture_frame(sb.body_id.index as usize, origin, false);
+        let anchor = a.wide_position(sa.local_transform.p);
+        let delta = b.wide_position(sb.local_transform.p).relative(anchor);
+        let ta = Transform2 {
+            p: Vec2::ZERO,
+            q: a.body.q * sa.local_transform.q,
+        };
+        let tb = Transform2 {
+            p: delta.sub_to_f32(DVec2::ZERO),
+            q: b.body.q * sb.local_transform.q,
+        };
+        (anchor, ta, tb)
+    }
+
     pub(super) fn contact_manifold(
         &self,
         sa: &ShapeRecord2d,
@@ -1251,8 +1248,8 @@ impl<Pos: WorldPos2> BodyStore<Pos> {
     ) -> (baryx_geom2d::Manifold2d, [DVec2; 2]) {
         let mut errors = [DVec2::ZERO; 2];
         let frame = |s: &ShapeRecord2d| self.fixture_frame(s.body_id.index as usize, origin, false);
-        let (a, b) = (frame(sa), frame(sb));
         if !Pos::DOUBLE {
+            let (a, b) = (frame(sa), frame(sb));
             let patch = boxes::collide(
                 &sa.shape,
                 a.compose(sa.local_transform),
@@ -1264,16 +1261,7 @@ impl<Pos: WorldPos2> BodyStore<Pos> {
         }
         // Subtract the wide fixture positions before narrowing. Keep the projection
         // remainder of each published point for subsequent origin changes.
-        let anchor = a.wide_position(sa.local_transform.p);
-        let delta = b.wide_position(sb.local_transform.p).relative(anchor);
-        let ta = Transform2 {
-            p: Vec2::ZERO,
-            q: a.body.q * sa.local_transform.q,
-        };
-        let tb = Transform2 {
-            p: delta.sub_to_f32(DVec2::ZERO),
-            q: b.body.q * sb.local_transform.q,
-        };
+        let (anchor, ta, tb) = self.relative_fixture_pair(sa, sb, origin);
         let mut patch = boxes::collide(&sa.shape, ta, &sb.shape, tb, spec);
         let local = anchor.shifted(origin);
         for (pt, error) in patch.points_mut().iter_mut().zip(&mut errors) {

@@ -250,7 +250,12 @@ pub(crate) fn prepare_2d_step(
                 let scale = contact.mass_scale;
                 let ba = ba.scaled(scale.inv_mass[0], scale.inv_inertia[0]);
                 let bb = bb.scaled(scale.inv_mass[1], scale.inv_inertia[1]);
-                let warm_scale = impulse_scale(h, contact.last_h, warm_scale);
+                // Hook scales are transient. Only identity-to-identity impulses are reusable.
+                let warm_scale = if scale.is_identity() {
+                    impulse_scale(h, contact.last_h, warm_scale)
+                } else {
+                    0.0
+                };
                 let n = contact.manifold.normal;
                 batch.normal_x[lane] = n.x;
                 batch.normal_y[lane] = n.y;

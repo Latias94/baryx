@@ -121,6 +121,7 @@ impl<'a> PullStepCore<'a> {
                         self.tick,
                         self.dt,
                         self.filter,
+                        self.hooks,
                         &isolated,
                         self.scheduler,
                     );

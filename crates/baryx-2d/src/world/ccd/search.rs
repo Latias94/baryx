@@ -615,6 +615,89 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
 
+    // A swept AABB alone cannot establish a hook response. Cast from the
+    // sleeper toward the prescribed fixture so the normal matches later CCD.
+    pub(super) fn check_swept_wake(
+        &mut self,
+        key: ContactKey2d,
+        dt: f32,
+        hooks: &dyn PhysicsHooks2d,
+    ) -> Result<(), PhysicsError> {
+        let sa = &self.shapes[key.shape_a as usize];
+        let sb = &self.shapes[key.shape_b as usize];
+        let kin_a = self.body_type(sa.body_id) == Some(BodyType::Kinematic);
+        let (kin, sleeper) = if kin_a {
+            (key.shape_a, key.shape_b)
+        } else {
+            (key.shape_b, key.shape_a)
+        };
+        let k = self.shapes[kin as usize].body_id.index as usize;
+        let j = self.shapes[sleeper as usize].body_id.index as usize;
+        let body = &self.bodies[k];
+        let (delta, angle) = prediction::target_for(&self.targets, k).map_or_else(
+            || (body.lin_vel * dt, body.ang_vel * dt),
+            |t| (t.displacement, t.angle(body.transform.q)),
+        );
+        let stationary = Motion {
+            travelled: Vec2::ZERO,
+            rotation: Rot2::IDENTITY,
+            delta: Vec2::ZERO,
+            angle: 0.,
+            elapsed: 0.,
+            last: None,
+        };
+        let (pivot, arm, center) = stationary.fixture(sleeper, self).cast_frame::<Pos>(0.);
+        let (target, other_arm, other_center) =
+            stationary.fixture(kin, self).cast_frame::<Pos>(angle);
+        let Some(hit) = cast_pair_symmetric(
+            &self.shapes[sleeper as usize].shape,
+            pivot,
+            arm,
+            -delta,
+            0.,
+            &self.shapes[kin as usize].shape,
+            other_center.relative(center),
+            target.q,
+            other_arm,
+            angle,
+            1.,
+            128,
+        ) else {
+            return Ok(());
+        };
+        // Existing overlaps go through the ordinary discrete hooks and wake pass.
+        if !matches!(
+            hit.status,
+            ShapeCastStatus2d::Hit | ShapeCastStatus2d::IterationCap
+        ) {
+            return Ok(());
+        }
+        let id = |i| ShapeId::from_raw(i, self.shape_ids.generation_of(i).unwrap_or(0));
+        let (a, b) = (id(key.shape_a), id(key.shape_b));
+        let pair = ContactContext2d {
+            a: (a, sa.body_id),
+            b: (b, sb.body_id),
+            normal: if kin_a {
+                hit.contact_normal
+            } else {
+                -hit.contact_normal
+            },
+            continuous: true,
+        };
+        let mut out = self.mix_contact_material(sa, sb);
+        out.validate_material()?;
+        self.run_impact_hooks(hooks, pair, &mut out)?;
+        self.hook_cache.push((key, out));
+        if out.solves() {
+            self.wake_queue.push(j);
+        } else if out.mode == ContactResponseMode::Sensor {
+            let mut sensor = self.hook_sensor_hit(a, b, hit.fraction);
+            sensor.verify_transit = true;
+            self.sweep_sensor_hits.push(sensor);
+        }
+        Ok(())
+    }
+
     fn fixture_impact(
         &self,
         sweep: FixtureSweep,
@@ -812,7 +895,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let translation = motion.delta * t;
         hit.witness_query += translation;
         hit.witness_target += translation;
-        if slot.body_type() == BodyType::Static
+        // A cached sensor needs the geometric crossing, even inside the solid skin.
+        let sensor = opt.hooks.is_some()
+            && self
+                .cached_material(key)
+                .is_some_and(|m| m.mode == ContactResponseMode::Sensor);
+        if !sensor
+            && slot.body_type() == BodyType::Static
             && self.static_bvh.committed().leaf_count() > 1
             && !rear
         {
@@ -828,7 +917,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 },
                 q,
             };
-            if self.hidden_edge(id, pose, other, hit, opt.filter) {
+            if self.hidden_edge(id, pose, other, hit, |neighbor| {
+                self.allowed_pair(neighbor, opt.filter).is_some()
+                    && opt.hooks.is_none_or(|h| {
+                        !hooks::dispatch(h.hook_scope(), &self.shapes, neighbor)
+                            || self
+                                .cached_material(neighbor)
+                                .is_some_and(SolverContact2d::solves)
+                    })
+            }) {
                 return None;
             }
         }
@@ -838,7 +935,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if t == 0. && (rel + spin(r, angle) - spin(rt, other_angle)).dot(n) >= 0. {
                 return None;
             }
-        } else {
+        } else if !sensor {
             let support = |s: &ShapeRecord2d, offset: Vec2, q: Rot2, angle, lever| match s
                 .shape
                 .primitive()

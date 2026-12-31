@@ -1079,3 +1079,53 @@ fn usize_max_min_parallel_color_constraints_round_trips() {
     assert_eq!(b.config().min_parallel_color_constraints, usize::MAX);
     assert_eq!(saved, bytes!(b));
 }
+
+#[test]
+fn tiny_meta_cannot_reserve_unbounded_rollback_pools() {
+    use baryx_foundation::BinaryLimitKind::{Bodies, Shapes, TotalBytes};
+    let mut src = World2d::new();
+    src.reserve_rollback_capacity(1, 1, 1, 0).unwrap();
+    let frame = bytes!(src);
+    let mut dst = World2d::new();
+    let before = bytes!(dst);
+    for (counts, bytes, expected) in [
+        ([10_000_000_u64, 1, 1], 4096, Bodies),
+        ([1, 10_000_000, 1], 4096, Shapes),
+        ([1, 1, 10_000_000], 4096, TotalBytes),
+        ([1, 1, u64::MAX], 4096, TotalBytes),
+        ([1, 1, 4097], 16 << 20, TotalBytes),
+        ([2, 1, 1], 4096, TotalBytes),
+    ] {
+        let forged = corrupt(&frame, WorldKind::World2d, b"META", |m| {
+            assert_eq!(m[m.len() - 29], 4);
+            let offset = m.len() - 24;
+            for (chunk, n) in m[offset..].as_chunks_mut::<8>().0.iter_mut().zip(counts) {
+                chunk.copy_from_slice(&n.to_le_bytes());
+            }
+        });
+        let payload = decode_frame(&forged, WorldKind::World2d, BinaryLimits::default())
+            .unwrap()
+            .payload;
+        let meta_end = 16 + u64::from_le_bytes(payload[8..16].try_into().unwrap()) as usize;
+        let mut tiny = Vec::new();
+        encode_frame(&mut tiny, WorldKind::World2d, 0, &payload[..meta_end]).unwrap();
+        assert!(tiny.len() < 384);
+        assert!(forged.len() < 1024);
+        let limits = BinaryLimits {
+            max_bodies: 8,
+            max_shapes: 8,
+            max_total_bytes: bytes,
+            ..Default::default()
+        };
+        // Reject at META even without the topology, and reject the otherwise
+        // complete frame before any rollback pool allocation.
+        for input in [&tiny, &forged] {
+            let result = dst.decode_binary_state_with_limits(input, limits);
+            assert!(
+                matches!(result, Err(PhysicsError::BinaryLimitExceeded { kind, .. }) if kind == expected),
+                "{counts:?}: {result:?}"
+            );
+            assert_eq!(before, bytes!(dst));
+        }
+    }
+}

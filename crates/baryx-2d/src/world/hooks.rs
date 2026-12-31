@@ -387,12 +387,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.latches.retain(|l| {
             let a = &self.shapes[l.a.index as usize];
             let b = &self.shapes[l.b.index as usize];
-            let tf = |s: &ShapeRecord2d| {
-                self.bodies
-                    .relocated_fixture_transform(s, self.origin.to_dvec2())
+            let origin = self.origin.to_dvec2();
+            let (ta, tb) = if Pos::DOUBLE {
+                let (_, ta, tb) = self.bodies.relative_fixture_pair(a, b, origin);
+                (ta, tb)
+            } else {
+                (
+                    self.bodies.relocated_fixture_transform(a, origin),
+                    self.bodies.relocated_fixture_transform(b, origin),
+                )
             };
-            collide_shapes_2d(&two_sided(&a.shape), tf(a), &two_sided(&b.shape), tf(b), 0.)
-                .point_count
+            collide_shapes_2d(&two_sided(&a.shape), ta, &two_sided(&b.shape), tb, 0.).point_count
                 > 0
         });
     }

@@ -13,7 +13,6 @@ pub(super) struct Fixture {
     pub owner: BodyId,
     pub filter: CollisionFilter,
     pub dynamic: bool,
-    pub fixed: bool,
     pub teleported: bool,
     pub repeated: bool,
 }
@@ -709,7 +708,6 @@ fn cached_box_geometry_checks_every_input_and_zero_sign() {
         owner: BodyId::from_raw(0, 1),
         filter: CollisionFilter::ALL,
         dynamic: true,
-        fixed: false,
         teleported: false,
         repeated: true,
     };

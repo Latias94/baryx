@@ -227,6 +227,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn restore_trial_outputs(&mut self) {
         let mut t = self.take_trial();
         t.swap_outputs(self);
+        self.profile = t.profile.clone();
         self.trial = Some(t);
     }
 
@@ -370,14 +371,17 @@ fn trial_budget_exhaustion_restores_publication_and_resets_next_tick() {
         .step_with_scheduler(1. / 60., &baryx_core::scheduler::InlineScheduler)
         .unwrap();
     let before = world.state_digest(DigestMode::ExactInternal).unwrap();
+    world.profile.broadphase_pairs = 17;
     world.begin_trial_capture();
     for _ in 0..World2d::MAX_TRIAL_ATTEMPTS {
         world.begin_trial_attempt().unwrap();
+        world.profile.broadphase_pairs = 91;
         world.bodies[body.index as usize].lin_vel = Vec2::X;
         world.abort_trial_attempt(false).unwrap();
     }
     assert_eq!(world.begin_trial_attempt(), Err(PhysicsError::NonFinite));
     world.restore_trial_outputs();
+    assert_eq!(world.profile.broadphase_pairs, 17);
     assert_eq!(
         world.state_digest(DigestMode::ExactInternal).unwrap(),
         before

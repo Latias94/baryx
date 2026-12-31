@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use baryx_foundation::{
     binary::{
         BinaryBudget, BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section,
-        capability, decode_frame_with_budget, encode_frame,
+        capability, check_limit, decode_frame_with_budget, encode_frame,
     },
     error::{BinaryLimitKind, PhysicsError},
     math::{DVec2, Rot2, Transform2, Vec2},
@@ -361,9 +361,26 @@ fn decode_into<Pos: WorldPos2>(
         0.0
     };
     let rollback_limits = if flags & 4 != 0 {
-        let b = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let s = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let p = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+        // Saturate oversized wire counts on 32-bit receivers before checking ceilings.
+        let b = usize::try_from(r.u64()?).unwrap_or(usize::MAX);
+        let s = usize::try_from(r.u64()?).unwrap_or(usize::MAX);
+        let p = usize::try_from(r.u64()?).unwrap_or(usize::MAX);
+        // A tiny META can request large pools independently of the live topology.
+        check_limit(BinaryLimitKind::Bodies, b, limits.max_bodies)?;
+        check_limit(BinaryLimitKind::Shapes, s, limits.max_shapes)?;
+        let max_pairs =
+            (limits.max_total_bytes / 2048).min(limits.max_shapes.max(64).saturating_mul(64));
+        let pair_bytes = p.saturating_mul(2048);
+        check_limit(BinaryLimitKind::TotalBytes, pair_bytes, max_pairs * 2048)?;
+        let reserved = b
+            .saturating_mul(1024)
+            .saturating_add(s.saturating_mul(512))
+            .saturating_add(pair_bytes);
+        check_limit(
+            BinaryLimitKind::TotalBytes,
+            reserved,
+            limits.max_total_bytes,
+        )?;
         if b < body_count
             || s < shape_count
             || [b, s, p]
@@ -682,11 +699,10 @@ impl World2dF64 {
     ) -> Result<(), PhysicsError> {
         let decoded = decode_into(self, bytes, limits, WorldKind::World2dF64, registry)?;
         let origin = decoded.origin.ok_or(PhysicsError::BinaryMalformed)?;
-        let mut staged = Self {
-            origin,
-            moves: decoded.hybrid.moves,
-            ..decoded.world
-        };
+        let mut staged = decoded.world;
+        staged.origin = origin;
+        staged.moves.clear();
+        staged.moves.extend(decoded.hybrid.moves);
         for (i, (p, previous)) in decoded
             .positions
             .into_iter()
@@ -714,6 +730,19 @@ mod flat_v1_tests {
     use super::*;
     use crate::joint::JointSpring2d;
     use baryx_core::CoefficientCombineRule;
+
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn hybrid_decode_preserves_reserved_move_capacity() {
+        let mut src = World2dF64::new();
+        src.reserve_rollback_capacity(64, 1, 1, 0).unwrap();
+        let mut bytes = Vec::new();
+        src.encode_binary_state(&mut bytes).unwrap();
+        let mut dst = World2dF64::new();
+        dst.decode_binary_state(&bytes).unwrap();
+        assert!(dst.moves.is_empty());
+        assert!(dst.moves.capacity() >= 64);
+    }
 
     #[test]
     fn substep_metadata_requires_its_presence_flag() {

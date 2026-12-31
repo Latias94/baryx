@@ -96,6 +96,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         tick: u64,
         dt: f32,
         filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
         isolated: &[BodyId],
         scheduler: &dyn TaskScheduler,
     ) -> Result<(), PhysicsError> {
@@ -200,8 +201,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.commit_query_epoch();
         self.refresh_joints();
         self.check_static_edits(filter);
+        self.prune_latches();
+        self.hook_cache.clear();
+        self.sweep_sensor_hits.clear();
         if kinematics.into_inner() {
-            self.wake_swept_sleepers(dt, filter);
+            self.wake_swept_sleepers(dt, filter, hooks)?;
         }
         self.propagate_joint_wakes();
         if self.awake_bvh_dirty {
@@ -224,8 +228,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<(), PhysicsError> {
         // Stage 2: Sorted narrowphase merge with warm-start matching.
         self.prune_passages(true);
-        self.prune_latches();
-        self.hook_cache.clear();
         self.update_contacts_narrowphase(filter, scheduler)?;
         // A new impact or withdrawn support can wake a whole component. Rejoin the previous
         // sorted table before rebuilding manifolds so warm starts, hooks (cached per pair),
@@ -235,6 +237,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.modify_contacts(hooks)?;
                 self.islands.all_matched &= self.hook_cache.is_empty();
             }
+            self.weld_contacts();
             // A one-to-one merge already proves no support vanished before hooks.
             if !self.islands.all_matched {
                 self.wake_dropped_supports();
@@ -451,7 +454,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
         let filter = filter.unwrap_or(&AllowAllContactFilter);
-        self.step_stage_broadphase(tick, dt, filter, isolated, scheduler)?;
+        self.step_stage_broadphase(tick, dt, filter, hooks, isolated, scheduler)?;
         self.step_stage_narrowphase(tick, filter, hooks, scheduler)?;
         let cacheable = self.stage_islands(tick, dt, scheduler)?;
         // Pull steps retain their independent scopes. Keep joint-specific

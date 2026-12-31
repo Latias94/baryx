@@ -73,10 +73,22 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.record_ccd_contact(hit, impulse, friction, approach)?;
         }
         if dynamic {
+            let n = hit.hit.contact_normal;
+            let scale = hit.moving_scale();
+            let ma = self.bodies[i].mobility() * scale.inv_mass[0];
+            let mb = self.bodies[j].mobility() * scale.inv_mass[1];
+            let mass = crate::body::projected_mass(ma, n) + crate::body::projected_mass(mb, n);
+            // A continuation excludes this target. With no normal mobility,
+            // leave both bodies parked at TOI, including hits during a slide.
+            if mass == 0. {
+                self.solver_scratch.awake_states[slot] = st;
+                let target_slot = decode_state_index(self.solver_scratch.body_to_encoded[j]);
+                self.solver_scratch.awake_states[target_slot] = target;
+                return Ok(());
+            }
             if matches!(hit.segments[0], Segment::Slide(_)) {
                 self.follow_support(i, &st, hit, free);
             } else if sleeping && hit.hit.status != ShapeCastStatus2d::IterationCap {
-                let n = hit.hit.contact_normal;
                 let remaining = free - st.delta_pos;
                 let slide = free - n * remaining.dot(n);
                 self.follow_support(i, &st, hit, slide);
@@ -85,21 +97,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 // constrained. Keep the shared and tangential translation.
                 let a = &self.shapes[hit.trigger.index as usize].shape;
                 let b = &self.shapes[hit.surface.index as usize].shape;
-                let n = hit.hit.contact_normal;
                 let budget = penetration_budget(a, b, self.config.linear_slop);
                 if n.dot(st.delta_pos - target.delta_pos).abs() <= budget
                     && hit.hit.status != ShapeCastStatus2d::IterationCap
                 {
-                    let scale = hit.moving_scale();
-                    let ma = self.bodies[i].mobility() * scale.inv_mass[0];
-                    let mb = self.bodies[j].mobility() * scale.inv_mass[1];
-                    let mass =
-                        crate::body::projected_mass(ma, n) + crate::body::projected_mass(mb, n);
-                    let shift = if mass > 0. {
-                        n * (max_f32(0., n.dot(other - free)) * (1. - t) / mass)
-                    } else {
-                        Vec2::ZERO
-                    };
+                    let shift = n * (max_f32(0., n.dot(other - free)) * (1. - t) / mass);
                     self.follow_support(i, &st, hit, free + crate::body::response(shift, ma));
                     let mut reverse = hit;
                     core::mem::swap(&mut reverse.trigger, &mut reverse.surface);
@@ -125,10 +127,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &mut self,
         dt: f32,
         filter: &dyn PureParallelContactFilter,
-    ) {
+        hooks: Option<&dyn PhysicsHooks2d>,
+    ) -> Result<(), PhysicsError> {
         if self.sleeping_bvh.committed().leaf_count() == 0 {
-            return;
+            return Ok(());
         }
+        // gather_pairs rebuilds this buffer immediately after the wake pass.
+        let mut pending = core::mem::take(&mut self.candidate_pairs);
+        pending.clear();
+        let scope = hooks.map(PhysicsHooks2d::hook_scope);
         let mut wakes = core::mem::take(&mut self.wake_queue);
         for leaf in self.awake_bvh.committed().leaves() {
             let s = &self.shapes[leaf.leaf_id as usize];
@@ -169,13 +176,27 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             .get(j)
                             .is_some_and(|v| v.body_type() == BodyType::Dynamic)
                     {
-                        wakes.push(j);
+                        let key = ContactKey2d::new(leaf.leaf_id, other);
+                        if scope.is_some_and(|s| hooks::dispatch(s, &self.shapes, key)) {
+                            pending.push((key.shape_a, key.shape_b));
+                        } else {
+                            wakes.push(j);
+                        }
                     }
                 },
             );
         }
+        self.candidate_pairs = pending;
         self.wake_queue = wakes;
+        if let Some(hooks) = hooks {
+            self.candidate_pairs.sort_unstable();
+            for i in 0..self.candidate_pairs.len() {
+                let (a, b) = self.candidate_pairs[i];
+                self.check_swept_wake(ContactKey2d::new(a, b), dt, hooks)?;
+            }
+        }
         self.flush_wakes();
+        Ok(())
     }
     // OR is monotone in both operands of matches. A negative result rules
     // out every eligible fixture pair, including compounds with mixed masks.
@@ -388,7 +409,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .resize(self.bodies.len(), empty_aabb());
         let mut hits = core::mem::take(&mut self.recasts.extra.impacts);
         hits.clear();
-        self.sweep_sensor_hits.clear();
         let dyn_count = self.solver_scratch.dynamic_awake_bodies.len();
         let run_body =
             |world: &Self, id: u32, out: &mut Vec<Impact>, hooks: Option<&dyn PhysicsHooks2d>| {

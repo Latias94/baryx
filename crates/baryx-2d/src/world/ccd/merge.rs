@@ -41,7 +41,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     // Discrete decisions form a sorted prefix before the staged CCD decisions.
     // Repeated TOIs must reuse vetoes as well as accepted materials.
-    fn cached_material(&self, key: ContactKey2d) -> Option<SolverContact2d> {
+    pub(super) fn cached_material(&self, key: ContactKey2d) -> Option<SolverContact2d> {
         let (discrete, pending) = self.hook_cache.split_at(self.ccd_hook_start);
         if let Ok(i) = discrete.binary_search_by_key(&key, |e| e.0) {
             return Some(discrete[i].1);

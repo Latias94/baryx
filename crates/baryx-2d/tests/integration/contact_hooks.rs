@@ -765,3 +765,329 @@ fn two_point_elastic_batches_match_across_widths_and_replay() {
     #[cfg(target_arch = "x86_64")]
     assert_eq!(run(SimdMode::Avx2), baseline);
 }
+
+#[test]
+fn restoring_identity_mass_never_replays_scaled_friction() {
+    const H: f32 = 1. / 64.;
+    for simd_mode in [SimdMode::Scalar4, SimdMode::Auto] {
+        for spill in [false, true] {
+            let mut w = World2d::try_with_config(
+                -Vec2::Y * 8.,
+                SolverConfig {
+                    simd_mode,
+                    substeps: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let body = w
+                .create_body(BodyDesc2d {
+                    fixed_rotation: true,
+                    linear_velocity: Vec2::X * 0.125,
+                    ..BodyDesc2d::dynamic_at(Vec2::Y * 0.5)
+                })
+                .unwrap();
+            let mut disk = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+            disk.friction = 1.;
+            disk.enable_contact_hooks = true;
+            let ball = w.attach_shape(body, disk).unwrap();
+            w.set_body_mass_properties(body, 1., Vec2::ZERO, 1.)
+                .unwrap();
+            let floor = |w: &mut World2d, gap: f32| {
+                let base = w
+                    .create_body(BodyDesc2d::static_at(Vec2::new(0., -0.5 - gap)))
+                    .unwrap();
+                let mut slab =
+                    ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(4., 0.5)).unwrap()));
+                slab.friction = 1.;
+                w.attach_shape(base, slab).unwrap()
+            };
+            // Earlier speculative rows share this body and exhaust every graph color.
+            if spill {
+                for _ in 0..32 {
+                    floor(&mut w, 0.012);
+                }
+            }
+            let ground = floor(&mut w, 0.);
+            let mut h = Probe::default();
+            h.scale.inv_mass[0] = 1. / 1024.;
+            w.step_with_hooks(H, &InlineScheduler, &h).unwrap();
+            let load = w.contact_impulse(ball, ground, 0).unwrap();
+            assert!(load.load >= 127. && load.friction.abs() >= 127., "{load:?}");
+            if spill {
+                assert_eq!(h.modified.get(), 33);
+            }
+            let x = w.body_transform(body).unwrap().p.x;
+            h.scale = ContactMassScale2d::default();
+            w.step_with_hooks(H, &InlineScheduler, &h).unwrap();
+            assert_eq!(w.body_velocity(body).unwrap().0, Vec2::ZERO);
+            assert_eq!(w.body_transform(body).unwrap().p.x, x);
+        }
+    }
+}
+
+#[test]
+fn ignored_or_sensor_tile_cannot_weld_away_solid_neighbor() {
+    cross_filtered_seam(false);
+}
+
+#[test]
+fn cached_hook_veto_keeps_swept_seam_solid() {
+    cross_filtered_seam(true);
+}
+
+fn cross_filtered_seam(swept: bool) {
+    for mode in [ContactResponseMode::Ignore, ContactResponseMode::Sensor] {
+        let mut w = World2d::new();
+        let mut tile = |x, enabled| {
+            let base = w
+                .create_body(BodyDesc2d::static_at(Vec2::new(x, -0.5)))
+                .unwrap();
+            let mut s = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(1., 0.5)).unwrap()));
+            s.friction = 0.;
+            s.enable_contact_hooks = enabled;
+            w.attach_shape(base, s).unwrap()
+        };
+        tile(-1., true);
+        let right = tile(1., false);
+        // At y=0.5199 the left face is speculative but the right corner
+        // is outside the 0.02 band. Only a continuous hit can support it.
+        let body = w
+            .create_body(BodyDesc2d {
+                is_bullet: swept,
+                linear_velocity: Vec2::new(0.5, if swept { -6. } else { 0. }),
+                ..BodyDesc2d::dynamic_at(Vec2::new(-0.02, if swept { 0.5199 } else { 0.499 }))
+            })
+            .unwrap();
+        let ball = w
+            .attach_shape(
+                body,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        let h = Probe {
+            mode,
+            ..Default::default()
+        };
+        w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+        assert!(h.modified.get() > 0);
+        assert!(
+            w.contact_impulse(right, ball, 0)
+                .is_some_and(|imp| imp.load > 0.),
+            "{mode:?} swept={swept}"
+        );
+        for _ in 0..20 {
+            assert!(w.body_transform(body).unwrap().p.y >= 0.494);
+            w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+        }
+        assert!(w.body_transform(body).unwrap().p.x > 0.);
+    }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn far_overlapping_circles_keep_their_latch() {
+    struct Latch(Cell<u64>);
+    impl PhysicsHooks2d for Latch {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
+            self.0.set(out.latch_state);
+            out.latch_state += 1;
+            out.mode = ContactResponseMode::Ignore;
+        }
+    }
+    let mut w = World2dF64::try_with_origin(DVec2::ZERO, Vec2::ZERO, Default::default()).unwrap();
+    for x in [50_000.001_8, 50_000.501_99] {
+        let body = w
+            .create_body_f64(DVec2::new(x, 0.), BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        w.attach_shape(
+            body,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.2502).unwrap())),
+        )
+        .unwrap();
+    }
+    let hook = Latch(Cell::new(u64::MAX));
+    for expected in 0..3 {
+        w.step_with_hooks(DT, &InlineScheduler, &hook).unwrap();
+        assert_eq!(hook.0.get(), expected);
+    }
+}
+
+#[test]
+fn zero_mobility_ccd_stops_both_awake_circles_at_impact() {
+    let mut w = world();
+    let bullet = w
+        .create_body(BodyDesc2d {
+            is_bullet: true,
+            linear_velocity: Vec2::X * 180.,
+            ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+        })
+        .unwrap();
+    let target = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::X * 1.001))
+        .unwrap();
+    for body in [bullet, target] {
+        w.attach_shape(
+            body,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        assert_eq!(w.is_body_awake(body), Some(true));
+    }
+    let h = Probe {
+        scope: ContactHookScope::All,
+        scale: ContactMassScale2d::new(0., 0., 0., 0.),
+        ..Default::default()
+    };
+    w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+    assert_eq!(h.modified.get(), 1);
+    let x = w.body_transform(bullet).unwrap().p.x;
+    assert!((0.0009..0.0011).contains(&x), "{x}");
+    assert_eq!(w.body_transform(target).unwrap().p.x, 1.001);
+}
+
+#[test]
+fn kinematic_crossing_wakes_sleepers_only_for_solid_response() {
+    for mode in [
+        ContactResponseMode::Ignore,
+        ContactResponseMode::Sensor,
+        ContactResponseMode::Solve,
+    ] {
+        let mut w = world();
+        add(
+            &mut w,
+            BodyDesc2d {
+                linear_velocity: Vec2::X * 240.,
+                ..BodyDesc2d::kinematic_at(Vec2::ZERO)
+            },
+            true,
+        );
+        let (body, _) = add(
+            &mut w,
+            BodyDesc2d {
+                start_asleep: true,
+                ..BodyDesc2d::dynamic_at(Vec2::X * 2.)
+            },
+            false,
+        );
+        let h = Probe {
+            mode,
+            ..Default::default()
+        };
+        assert_eq!(w.is_body_awake(body), Some(false));
+        w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+        assert_eq!(h.modified.get(), 1);
+        assert_eq!(h.ordered.get(), 1);
+        assert_eq!(
+            w.is_body_awake(body),
+            Some(mode == ContactResponseMode::Solve)
+        );
+        assert_eq!(
+            w.events().sensors.len(),
+            if mode == ContactResponseMode::Sensor {
+                2
+            } else {
+                0
+            }
+        );
+    }
+}
+
+#[test]
+fn cached_sensor_reports_grazing_transit_inside_solid_slop() {
+    let mut w = world();
+    let (_, a) = add(&mut w, BodyDesc2d::static_at(Vec2::ZERO), true);
+    let (_, b) = add(
+        &mut w,
+        BodyDesc2d {
+            is_bullet: true,
+            linear_velocity: Vec2::X * (0.08 / DT),
+            ..BodyDesc2d::dynamic_at(Vec2::new(-0.04, 0.4999))
+        },
+        false,
+    );
+    let h = Probe {
+        mode: ContactResponseMode::Sensor,
+        ..Default::default()
+    };
+    w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+    assert_eq!(h.modified.get(), 1);
+    let events = &w.events().sensors;
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|e| (e.sensor_shape, e.visitor_shape) == (a, b))
+    );
+    assert!(events[0].entered && !events[1].entered);
+}
+
+#[test]
+fn changing_mass_scale_cold_starts_full_two_point_batches() {
+    use baryx_2d::foundation::hash::DeterminismStage;
+    let run = |simd_mode, enable_warm_starting| {
+        let mut w = World2d::try_with_config(
+            -Vec2::Y * 8.,
+            SolverConfig {
+                simd_mode,
+                enable_warm_starting,
+                enable_determinism_log: true,
+                substeps: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = w
+            .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+            .unwrap();
+        let ground = w
+            .attach_shape(
+                floor,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(20., 0.5)).unwrap())),
+            )
+            .unwrap();
+        let mut boxes = Vec::new();
+        for i in 0..8 {
+            let body = w
+                .create_body(BodyDesc2d::dynamic_at(Vec2::new(2. * i as f32, 0.5)))
+                .unwrap();
+            boxes.push(
+                w.attach_shape(
+                    body,
+                    ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+                )
+                .unwrap(),
+            );
+        }
+        w.step(1. / 64.).unwrap();
+        for shape in boxes {
+            assert!(
+                w.contact_impulse(ground, shape, 0)
+                    .unwrap()
+                    .point_loads
+                    .iter()
+                    .all(|&x| x > 0.)
+            );
+        }
+        let mut hook = Probe {
+            scope: ContactHookScope::All,
+            ..Default::default()
+        };
+        hook.scale.inv_mass[1] = 4.;
+        w.step_with_hooks(1. / 64., &InlineScheduler, &hook)
+            .unwrap();
+        w.last_determinism_log()
+            .entries()
+            .iter()
+            .find(|e| e.stage == DeterminismStage::PostWarmStart)
+            .unwrap()
+            .digest
+    };
+    let cold = run(SimdMode::Scalar4, false);
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        assert_eq!(run(mode, true), cold);
+    }
+}
