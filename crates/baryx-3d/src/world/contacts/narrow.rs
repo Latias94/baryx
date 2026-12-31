@@ -1103,7 +1103,7 @@ pub(super) struct Seam {
 pub(super) fn weld<P: WorldPos3>(
     s: &State<P>,
     blocks: &mut [NarrowBlock],
-    mut overrides: Option<&mut [Vec<SolverContact3d>]>,
+    mut overrides: Option<(&mut [Vec<u32>], &mut [SolverContact3d])>,
     entries: &mut Vec<SeamEntry>,
     items: &mut Vec<Seam>,
     dt: f32,
@@ -1163,7 +1163,8 @@ pub(super) fn weld<P: WorldPos3>(
             for point in (0..m.point_count as usize).rev() {
                 if overrides
                     .as_ref()
-                    .is_some_and(|edits| edits[block][index].disabled_points & (1 << point) != 0)
+                    .and_then(|(indices, pool)| pool.get(*indices[block].get(index)? as usize))
+                    .is_some_and(|edit| edit.disabled_points & (1 << point) != 0)
                 {
                     continue;
                 }
@@ -1222,10 +1223,11 @@ pub(super) fn weld<P: WorldPos3>(
                 let m = &mut blocks[e.block].manifolds[e.index];
                 // Hook point masks refer to original slots. Preserve those slots
                 // when only part of a patch disappears at the seam.
-                if let Some(edits) = &mut overrides
-                    && edits[e.block][e.index].disabled_points != 0
+                if let Some((indices, pool)) = &mut overrides
+                    && let Some(&slot) = indices[e.block].get(e.index)
+                    && let Some(edit) = pool.get_mut(slot as usize)
+                    && edit.disabled_points != 0
                 {
-                    let edit = &mut edits[e.block][e.index];
                     edit.disabled_points |= 1 << e.point;
                     if !edit.solves() {
                         m.point_count = 0;
@@ -1241,7 +1243,7 @@ pub(super) fn weld<P: WorldPos3>(
     }
     if changed {
         for (i, block) in blocks.iter_mut().enumerate() {
-            if let Some(edits) = &mut overrides {
+            if let Some((edits, _)) = &mut overrides {
                 let mut patches = block.manifolds.iter();
                 edits[i].retain(|_| patches.next().is_some_and(|m| m.point_count != 0));
             }

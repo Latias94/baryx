@@ -225,6 +225,9 @@ impl PureParallelContactFilter for Reject {
 }
 struct Edit(bool, f32, f32, f32);
 impl PhysicsHooks3d for Edit {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
         assert_eq!(c.articulation_links.iter().flatten().count(), 1);
         c.enabled = self.0;
@@ -506,6 +509,9 @@ fn unhooked_late_capacity_failure_rolls_back_the_tick() {
 fn disabled_link_patch_preserves_sleep_and_hook_latch() {
     struct Ignore(std::cell::RefCell<Vec<u64>>);
     impl PhysicsHooks3d for Ignore {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             self.0.borrow_mut().push(c.latch_state);
             c.latch_state += 1;

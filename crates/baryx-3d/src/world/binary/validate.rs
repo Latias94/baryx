@@ -675,6 +675,9 @@ mod invariant_tests {
     fn live_validate_accepts_articulation_self_sensor_and_retired_pending_exit() {
         struct ForceSensorHooks;
         impl PhysicsHooks3d for ForceSensorHooks {
+            fn hook_scope(&self) -> ContactHookScope {
+                ContactHookScope::All
+            }
             fn modify_solver_contacts(&self, contact: &mut SolverContact3d) {
                 contact.mode = ContactResponseMode::Sensor;
             }

@@ -451,8 +451,9 @@ where
         macro_rules! prepare {
             ($storage:ident) => {
                 for batch in &mut self.$storage.items[..self.$storage.len] {
-                    if broad.modified_contacts {
-                        batch.prepare::<P, true>(s, broad, budget, prep, combiners, false)?;
+                    if !broad.override_pool.is_empty() {
+                        self.modified |=
+                            batch.prepare::<P, true>(s, broad, budget, prep, combiners, false)?;
                     } else {
                         batch.prepare::<P, false>(s, broad, budget, prep, combiners, false)?;
                     }
@@ -463,7 +464,8 @@ where
         {
             self.fused = false;
         }
-        self.modified = broad.modified_contacts;
+        // Only groups that consume an override must opt out of the fused solver.
+        self.modified = false;
         prepare!(contacts);
         prepare!(spherical);
         prepare!(joints);

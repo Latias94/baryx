@@ -378,6 +378,21 @@ impl<P: WorldPos3> World3dCore<P> {
         check(!v || !self.s.passage.surfaces.iter().any(|s| s.0 == id))?;
         self.edit(id, |d| d.is_sensor = v)
     }
+    /// Change whether this shape opts into ordered hooks and wake affected islands.
+    pub fn set_shape_contact_hooks(&mut self, id: ShapeId, enabled: bool) -> Res {
+        let shape = self.s.shape(id)?;
+        let owner = shape.owner;
+        self.s.editable(owner)?;
+        if shape.data().enable_contact_hooks == enabled {
+            return Ok(());
+        }
+        let mut desc = shape.data().clone();
+        desc.enable_contact_hooks = enabled;
+        self.wake_shape_response(owner, &desc)?;
+        self.shape_mut(id)?.desc = Some(desc);
+        self.solver.invalidate_plan();
+        Ok(())
+    }
     fn wake_shape_response(&mut self, owner: BodyId, desc: &ShapeDesc3d) -> Res {
         let slot = self.s.editable(owner)?;
         self.preflight_body(owner)?;

@@ -317,6 +317,7 @@ impl<P: WorldPos3> WorldStateDiff3d<P> {
             | "enhanced_internal_edge_removal"
             | "is_sensor"
             | "enable_hit_events"
+            | "enable_contact_hooks"
             | "touching"
             | "bounced"
             | "collide_connected"

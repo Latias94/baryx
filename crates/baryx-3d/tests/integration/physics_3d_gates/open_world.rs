@@ -264,6 +264,9 @@ fn passage_survives_disabled_manifolds_ccd_and_rollback() {
 fn tier_two_controls_discrete_and_bullet_hits() {
     struct Disable;
     impl PhysicsHooks3d for Disable {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             c.friction = 0.;
             c.restitution = 0.;
@@ -587,6 +590,9 @@ fn one_way_kinematic_bullets_obey_local_normal() {
 fn enabled_hook_overrides_bounce_and_rejects_nan() {
     struct Bounce(f32);
     impl PhysicsHooks3d for Bounce {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             c.restitution = self.0;
             c.friction = 0.;
@@ -753,6 +759,9 @@ fn sixty_km_sweep_orders_millimeter_targets() {
 fn flat_grid_outer_edge_uses_lateral_sat() {
     struct Check(std::cell::Cell<bool>);
     impl PhysicsHooks3d for Check {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             assert!(c.normal.x.abs() > 0.9999, "{c:?}");
             assert!((c.separation + 0.01).abs() < 1e-4);

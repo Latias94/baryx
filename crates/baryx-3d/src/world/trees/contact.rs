@@ -142,13 +142,13 @@ impl<'a> Instance<'a> {
                 inertia,
                 ..
             } => {
-                if scale != ContactMassScale3d::default() {
+                if !scale.is_identity() {
                     let mut rigid = Rigid {
                         inv_mass: *mass,
                         inv_i: *inertia,
                         ..Default::default()
                     };
-                    scale.apply(&mut rigid, side);
+                    hooks::apply_mass_scale(scale, &mut rigid, side);
                     *mass = rigid.inv_mass;
                     *inertia = rigid.inv_i;
                 }
@@ -172,7 +172,7 @@ pub(super) struct LinkBounds {
     indices: Vec<(usize, usize)>,
     candidates: Vec<([ShapeId; 2], usize, Other)>,
     hits: Vec<u32>,
-    edits: HookCache,
+    pub(super) edits: HookCache,
 }
 impl LinkBounds {
     // BVH order is private. Publish pairs in canonical handle order even
@@ -338,8 +338,12 @@ impl Patches<'_> {
         edit.geometry(&m, self.origin);
         edit.articulation_links = [a.link, b.link];
         edit.latch_state = self.passage.get(shapes);
-        if let Some(h) = self.policy.hooks {
-            edit = self.edits.apply_link(h, edit, sub as usize)?;
+        if let Some(h) = self.policy.hooks
+            && hooks::accepts(h, a.desc, b.desc)
+        {
+            edit = self
+                .edits
+                .apply_immediate(h, edit, sub as usize, edit.latch_state)?;
             self.passage.set(shapes, edit.latch_state);
         } else {
             edit.validate()?;
@@ -359,6 +363,7 @@ impl Patches<'_> {
             let conveyor = (conveyor + velocity).flush_subnormal();
             finite(conveyor.is_finite())?;
             self.rows.push(Row {
+                report_solved: edit.report_solved,
                 point_index: index,
                 extra_load: 0.,
                 applied_tangent: Vec3::ZERO,
@@ -1127,7 +1132,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     // If hooks are active, defer waking to `tree_rows` + `wake_tree_contacts`
                     // when shapes already overlap, or skip if hooks reject swept contact.
-                    if let Some(h) = hooks {
+                    if let Some(h) = hooks
+                        && hooks::accepts(h, &c.desc, other.data())
+                    {
                         let link_first = c.id < other.id;
                         let descriptors = if link_first {
                             [&c.desc, other.data()]
@@ -1182,7 +1189,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 [None, Some(link_id)]
                             };
                             edit.latch_state = self.s.passage.get([sa, sb]);
-                            edits.apply_link(h, edit, 0)
+                            edits.apply_immediate(h, edit, 0, edit.latch_state)
                         });
                         let edit = match result {
                             Ok(e) => e,

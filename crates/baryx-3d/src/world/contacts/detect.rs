@@ -112,8 +112,8 @@ impl Broad {
         reserve(&mut self.mesh_cache_scratch, pairs)?;
         Ok(n)
     }
-    pub(in crate::world) fn modified(&self, index: usize) -> &SolverContact3d {
-        &self.overrides[index / BLOCK_STRIDE][index % BLOCK_STRIDE]
+    pub(in crate::world) fn modified(&self, index: usize) -> Option<&SolverContact3d> {
+        override_at(&self.override_indices, &self.override_pool, index)
     }
     pub(in crate::world) fn manifold(&self, index: usize) -> &Manifold3d {
         &self.blocks[index / BLOCK_STRIDE].manifolds[index % BLOCK_STRIDE]
@@ -500,30 +500,31 @@ impl<P: WorldPos3> World3dCore<P> {
             if hooks.is_some() && !s.trees.is_empty() {
                 s.trees.append_hook_sensors(&mut s.sensors.next);
             }
-            b.modified_contacts =
-                hooks.is_some() || !s.passage.surfaces.is_empty() || !s.materials.is_empty();
-            if b.modified_contacts {
-                persistent = false;
-                if n > b.overrides.len() {
-                    b.overrides.resize_with(n, Vec::new);
+            b.override_pool.clear();
+            b.modified_contacts = false;
+            if hooks.is_some() || !s.passage.surfaces.is_empty() {
+                if n > b.override_indices.len() {
+                    b.override_indices.resize_with(n, Vec::new);
                 }
-                for (block, overrides) in b.blocks[..n].iter_mut().zip(&mut b.overrides) {
-                    hooks::modify(
+                for (block, indices) in b.blocks[..n].iter_mut().zip(&mut b.override_indices) {
+                    b.modified_contacts |= hooks::modify(
                         s,
                         &mut b.hook_cache,
                         &mut block.hits,
                         &mut block.manifolds,
-                        overrides,
+                        (indices, &mut b.override_pool),
                         hooks,
                         self.combiners,
                     )?;
                 }
+                persistent &= !b.modified_contacts;
             }
             if multi_seam_targets
                 && weld(
                     s,
                     &mut b.blocks[..n],
-                    b.modified_contacts.then_some(&mut b.overrides[..]),
+                    b.modified_contacts
+                        .then_some((&mut b.override_indices[..], &mut b.override_pool[..])),
                     &mut b.seam_entries,
                     &mut b.seams,
                     dt,

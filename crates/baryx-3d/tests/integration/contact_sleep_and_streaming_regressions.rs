@@ -28,6 +28,9 @@ fn encoded(w: &World3d) -> Vec<u8> {
 }
 struct Hook<F: Fn(&mut SolverContact3d)>(F);
 impl<F: Fn(&mut SolverContact3d)> PhysicsHooks3d for Hook<F> {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
         (self.0)(c)
     }
@@ -625,6 +628,9 @@ mod trees {
         #[derive(Default)]
         struct Ignore(Cell<usize>, Cell<usize>);
         impl PhysicsHooks3d for Ignore {
+            fn hook_scope(&self) -> ContactHookScope {
+                ContactHookScope::All
+            }
             fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
                 self.0.set(self.0.get() + 1);
                 c.enabled = false;

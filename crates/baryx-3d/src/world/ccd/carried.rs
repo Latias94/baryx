@@ -662,6 +662,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut n = patch.normal;
         let (mut ma, mut mb) = (ma, mb);
         let mut mass = n.dot(product(ma + mb, n));
+        let hooks = hooks.filter(|&h| hooks::accepts(h, a.data(), b.data()));
         if excess > 0. && (mass > 0. || hooks.is_some()) {
             if let Some(h) = hooks {
                 let contact = SolverContact3d::from_slots(
@@ -678,7 +679,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 )?;
                 let mut contact = contact;
                 contact.geometry(&patch, origin.to_dvec3());
-                let edit = self.broad.hook_cache.apply(
+                let edit = self.broad.hook_cache.apply_immediate(
                     h,
                     contact,
                     0,
@@ -810,7 +811,9 @@ impl<P: WorldPos3> World3dCore<P> {
                             if delta.dot(h.contact_normal) >= 0. || h.fraction >= fraction {
                                 return;
                             }
-                            if let Some(hook) = hooks {
+                            if let Some(hook) = hooks
+                                && hooks::accepts(hook, d, dc)
+                            {
                                 match carried_hit_solves(
                                     &self.s,
                                     self.combiners,
@@ -969,6 +972,6 @@ fn carried_hit_solves<P: WorldPos3>(
     edit.positions[0] =
         origin.offset(hit.witness_query + (hit.witness_target - hit.witness_query) * 0.5);
     Ok(cache
-        .apply(hook, edit, 0, s.passage.get(edit.shapes))?
+        .apply_immediate(hook, edit, 0, s.passage.get(edit.shapes))?
         .solves())
 }

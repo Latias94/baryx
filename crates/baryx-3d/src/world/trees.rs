@@ -207,6 +207,7 @@ impl End {
     }
 }
 struct Row {
+    report_solved: bool,
     point_index: usize,
     extra_load: f32,
     applied_tangent: Vec3,

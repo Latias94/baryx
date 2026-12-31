@@ -1186,7 +1186,12 @@ impl<P: WorldPos3> Trees<P> {
         }
     }
     pub(in crate::world) fn capture_solved(&mut self) {
-        if self.pairs_emitted == 0 {
+        if self.pairs_emitted == 0
+            || !self
+                .bounds
+                .as_ref()
+                .is_some_and(|b| b.edits.reports_solved())
+        {
             return;
         }
         // Rows are sorted by canonical pair, primitive, then feature. Restore the
@@ -1196,7 +1201,7 @@ impl<P: WorldPos3> Trees<P> {
             .chunk_by(|a, b| a.cache.key.0 == b.cache.key.0 && a.cache.key.1 == b.cache.key.1)
         {
             let first = &group[0];
-            if !self.can_publish(first) {
+            if !first.report_solved || !self.can_publish(first) {
                 continue;
             }
             let bodies = first.ends.map(|end| match end {

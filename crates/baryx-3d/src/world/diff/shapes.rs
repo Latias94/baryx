@@ -181,6 +181,14 @@ pub(super) fn diff_shape_slot_3d<P: WorldPos3>(
                 u64::from(db.enable_hit_events),
             )
         })
+        .or_else(|| {
+            check_shape(
+                id,
+                "enable_contact_hooks",
+                u64::from(da.enable_contact_hooks),
+                u64::from(db.enable_contact_hooks),
+            )
+        })
         .or_else(|| check_shape(id, "user_data", da.user_data, db.user_data))
         .or_else(|| {
             check_shape(

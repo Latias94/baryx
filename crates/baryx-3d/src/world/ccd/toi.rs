@@ -34,6 +34,7 @@ pub(super) struct SweepOrder {
 
 #[derive(Clone, Copy)]
 pub(super) struct SweepHit {
+    pub(super) report_solved: bool,
     pub(super) time: f32,
     pub(super) capped: bool,
     pub(super) target_motion: (Vec3, Quat),

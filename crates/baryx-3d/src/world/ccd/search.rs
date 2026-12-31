@@ -59,7 +59,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         origin: DVec3,
         travel: Vec3,
         mut edge: ShapeCastHit3d,
-        decisions: Option<&hooks::HookCache>,
+        decisions: Option<(&dyn PhysicsHooks3d, &hooks::HookCache)>,
         mut candidates: Option<&mut geom::trimesh::MeshCandidateCache3d>,
     ) -> bool {
         let td = target.data();
@@ -153,8 +153,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 cache,
                 |sub, m, _, _| {
                     if subshape_material(fd, sub) != mat
-                        || decisions.is_some_and(|cache| {
-                            !cache.can_occlude([a.id, b.id], sweep_patch(face_frame.shape(fd), sub))
+                        || decisions.is_some_and(|(h, cache)| {
+                            hooks::accepts(h, a.data(), b.data())
+                                && !cache.can_occlude(
+                                    [a.id, b.id],
+                                    sweep_patch(face_frame.shape(fd), sub),
+                                )
                         })
                     {
                         return;
@@ -626,7 +630,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             let decisions = effects
                                 .as_ref()
                                 .and_then(|e| e.hooks.as_ref())
-                                .map(|(_, c)| &**c);
+                                .map(|(h, c)| (*h, &**c));
                             if self.hidden_seam(
                                 id, at, sh, other, origin, relative, edge, decisions, candidates,
                             ) {
@@ -664,14 +668,16 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             Shape3d::HeightField(_) => primitive / 2,
                             _ => primitive,
                         };
-                        if let Some((h, cache)) = effects.and_then(|e| e.hooks.as_mut()) {
+                        if let Some((h, cache)) = effects.and_then(|e| e.hooks.as_mut())
+                            && hooks::accepts(*h, a.data(), c.data())
+                        {
                             let patch = if matches!(frame.shape(dc).baked(), Shape3d::TriMesh(_)) {
                                 cache.mesh_sweep_patch(&material)
                             } else {
                                 None
                             }
                             .unwrap_or_else(|| sweep_patch(frame.shape(dc), primitive));
-                            material = match cache.apply(
+                            material = match cache.apply_immediate(
                                 *h,
                                 material,
                                 patch,
@@ -774,6 +780,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 Vec3::ZERO
                             };
                             best = Some(SweepHit {
+                                report_solved: material.report_solved,
                                 target_version: version,
                                 #[cfg(feature = "articulation")]
                                 link: None,
@@ -1149,8 +1156,14 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     };
                                     if let Some((hook, cache)) =
                                         effects.as_mut().and_then(|x| x.hooks.as_mut())
+                                        && hooks::accepts(*hook, da, desc)
                                     {
-                                        edit = cache.apply_link(*hook, edit, 0)?;
+                                        edit = cache.apply_immediate(
+                                            *hook,
+                                            edit,
+                                            0,
+                                            self.s.passage.get(edit.shapes),
+                                        )?;
                                         if h.status == ShapeCastStatus::Hit
                                             && (!edit.geometry_edited() || edit.separation <= 0.)
                                             && let Some(event) = edit.sensor_event()
@@ -1191,6 +1204,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             } else {
                                                 -edit.normal
                                             },
+                                            report_solved: edit.report_solved,
                                             link: Some(link),
                                             target_version: self.tree_versions
                                                 [self.s.trees.index(link.0)?],
@@ -1366,7 +1380,7 @@ impl SweepHit {
                 ..*b
             }
             .rigid(slot.locked_axes().0);
-            self.scale.apply(&mut rigid, usize::from(b.id != a.owner));
+            hooks::apply_mass_scale(self.scale, &mut rigid, usize::from(b.id != a.owner));
             let linear = product(rigid.inv_mass, n);
             let torque = lever.cross(n);
             let angular = rigid.inv_i.mul_vec3(torque);

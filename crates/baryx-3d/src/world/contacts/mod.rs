@@ -10,6 +10,17 @@ mod tests;
 
 use narrow::*;
 
+pub(super) fn override_at<'a>(
+    indices: &[Vec<u32>],
+    pool: &'a [SolverContact3d],
+    index: usize,
+) -> Option<&'a SolverContact3d> {
+    let slot = indices
+        .get(index / BLOCK_STRIDE)?
+        .get(index % BLOCK_STRIDE)?;
+    pool.get(*slot as usize)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Warm {
     pub normal: Vec3,
@@ -577,7 +588,8 @@ pub(super) struct Broad {
     pub planes_changed: bool,
     pub hook_cache: hooks::HookCache,
     pub modified_contacts: bool,
-    pub overrides: Vec<Vec<SolverContact3d>>,
+    pub override_indices: Vec<Vec<u32>>,
+    pub override_pool: Vec<SolverContact3d>,
     // Global invalidation (restore, decode or origin shift) takes precedence over local edits.
     pub chunks_changed: bool,
     pub chunk_awake_queries: u64,
@@ -631,7 +643,8 @@ impl Default for Broad {
             planes_changed: false,
             hook_cache: Default::default(),
             modified_contacts: false,
-            overrides: Vec::new(),
+            override_indices: Vec::new(),
+            override_pool: Vec::new(),
             chunks_changed: false,
             chunk_awake_queries: 0,
             chunk_dirty_bounds: Vec::new(),

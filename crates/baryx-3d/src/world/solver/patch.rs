@@ -134,7 +134,7 @@ impl<const W: usize> Patch<W> {
         second: bool,
     ) -> Res {
         let scale = edit.mass_scale;
-        if scale != ContactMassScale3d::default() {
+        if !scale.is_identity() {
             let cold = self.cold.get_or_insert_with(Box::default);
             if !self.scaled {
                 cold.mass_scale = [Column([1.; W]); 2];

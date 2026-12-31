@@ -7,6 +7,9 @@ const DT: f32 = 1. / 60.;
 
 struct Edit<F>(F);
 impl<F: Fn(&mut SolverContact3d)> PhysicsHooks3d for Edit<F> {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
         (self.0)(c);
     }
@@ -754,4 +757,72 @@ fn link_contact_downgrade_uses_the_same_sensor_table() {
     .unwrap();
     assert_eq!(w.events().sensors.len(), 1);
     assert!(!w.events().sensors[0].entered);
+}
+
+#[test]
+fn parallel_mesh_materials_match_ordered_edits_bit_for_bit() {
+    crate::measure();
+    let run = |ordered| {
+        let mut w = World3d::new();
+        surface(&mut w);
+        for x in [-5., 0., 5.] {
+            let (id, _) = box_body(&mut w, Vec3::new(x, 0.5, 0.));
+            w.set_body_linear_velocity(id, Vec3::Z * 2.).unwrap();
+        }
+        let mut result = Vec::new();
+        for _ in 0..8 {
+            if ordered {
+                w.step_with_hooks(DT, &InlineScheduler, &hook(|_| {}))
+                    .unwrap();
+            } else {
+                w.step(DT).unwrap();
+            }
+            result.push(digest(&w));
+        }
+        result
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
+fn requested_mesh_patch_tracks_its_ordinal_after_veto() {
+    crate::measure();
+    struct Select {
+        veto: bool,
+        edits: Cell<usize>,
+        report: Cell<Option<(usize, u32)>>,
+    }
+    impl PhysicsHooks3d for Select {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            let i = self.edits.get();
+            self.edits.set(i + 1);
+            c.report_solved = i == 1;
+            if self.veto && i == 0 {
+                c.mode = ContactResponseMode::Ignore;
+            }
+        }
+        fn on_contact_solved(&self, p: ContactContext3d, j: ContactImpulse3d) {
+            assert!(
+                self.report
+                    .replace(Some((p.patch, j.load.to_bits())))
+                    .is_none()
+            );
+        }
+    }
+    for veto in [false, true] {
+        let mut w = World3d::new();
+        let floor = surface(&mut w);
+        w.set_shape_contact_hooks(floor, true).unwrap();
+        let (_, body) = box_body(&mut w, Vec3::Y * 0.5);
+        let select = Select {
+            veto,
+            edits: Cell::new(0),
+            report: Cell::new(None),
+        };
+        w.step_with_hooks(DT, &InlineScheduler, &select).unwrap();
+        assert_eq!(select.edits.get(), 2);
+        let i = usize::from(!veto);
+        let j = w.contact_impulse(floor, body, i).unwrap();
+        assert_eq!(select.report.get(), Some((i, j.load.to_bits())));
+    }
 }

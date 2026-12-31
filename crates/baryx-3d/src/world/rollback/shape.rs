@@ -18,7 +18,11 @@ pub(in crate::world) fn hash_descriptor(h: &mut CanonicalHasher, d: &ShapeDesc3d
     h.push_u32(d.filter.memberships);
     h.push_u32(d.filter.filters);
     h.push_u32(d.is_sensor as u32);
-    h.push_u32(d.enable_hit_events as u32 | (u32::from(d.material_id) << 8));
+    h.push_u32(
+        d.enable_hit_events as u32
+            | ((d.enable_contact_hooks as u32) << 1)
+            | (u32::from(d.material_id) << 8),
+    );
     h.push_u64(d.user_data);
     hash_shape(h, &d.shape)?;
     if d.friction_combine_rule != CoefficientCombineRule::DEFAULT_FRICTION

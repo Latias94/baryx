@@ -409,7 +409,9 @@ pub(in crate::world) fn encode_desc(
     w.u32(d.filter.filters)?;
     w.u8(d.is_sensor as u8)?;
     // Bit 7 announces a nonzero fallback ID. Untagged descriptors keep their v1 bytes.
-    w.u8(d.enable_hit_events as u8 | (u8::from(d.material_id != 0) << 7))?;
+    w.u8(d.enable_hit_events as u8
+        | ((d.enable_contact_hooks as u8) << 1)
+        | (u8::from(d.material_id != 0) << 7))?;
     if d.material_id != 0 {
         w.u16(d.material_id)?;
     }
@@ -438,8 +440,9 @@ pub(in crate::world) fn decode_desc(
     };
     let is_sensor = flag(r)?;
     let flags = r.u8()?;
-    check(flags & 0x7e == 0)?;
+    check(flags & 0x7c == 0)?;
     let enable_hit_events = flags & 1 != 0;
+    let enable_contact_hooks = flags & 2 != 0;
     let material_id = if flags & 0x80 != 0 {
         let id = r.u16()?;
         check(id != 0)?;
@@ -464,6 +467,7 @@ pub(in crate::world) fn decode_desc(
         filter,
         is_sensor,
         enable_hit_events,
+        enable_contact_hooks,
         user_data,
     };
     d.shape.validate()?;

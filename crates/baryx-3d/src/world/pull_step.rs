@@ -413,7 +413,11 @@ impl<P: WorldPos3> World3dCore<P> {
             ),
             _ => {
                 if hooks.is_some() {
-                    self.broad.hook_cache.collect_solved(&self.s.contacts);
+                    self.broad.hook_cache.collect_solved(
+                        &self.s.contacts,
+                        &self.broad.override_indices,
+                        &self.broad.override_pool,
+                    );
                     #[cfg(feature = "articulation")]
                     self.s.trees.collect_solved(&mut self.broad.hook_cache);
                 }

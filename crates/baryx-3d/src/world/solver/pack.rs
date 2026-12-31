@@ -314,7 +314,7 @@ impl<const W: usize> Pack<W> {
         macro_rules! fill {
             ($storage:ident, $track_runs:expr, $track_bounce:expr, $track_break:expr) => {{
                 let batches = &mut self.$storage.items[..self.$storage.len];
-                let prepare = if !broad.modified_contacts {
+                let prepare = if broad.override_pool.is_empty() {
                     Batch::<W, _>::prepare::<P, false>
                 } else {
                     Batch::<W, _>::prepare::<P, true>

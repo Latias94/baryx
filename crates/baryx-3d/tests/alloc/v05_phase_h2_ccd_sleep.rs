@@ -50,6 +50,9 @@ fn sloped_mesh_impacts_match_ordered_sweeps_across_workers_and_simd() {
     // A no-op ordered hook forces the original serial CCD publication path.
     struct Ordered;
     impl PhysicsHooks3d for Ordered {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, _: &mut SolverContact3d) {}
     }
     let run = |mode, scheduler: &dyn TaskScheduler, hooks: Option<&dyn PhysicsHooks3d>| {

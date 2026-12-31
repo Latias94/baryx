@@ -246,6 +246,9 @@ impl DebugDraw3d for Lines {
 }
 struct Belt;
 impl PhysicsHooks3d for Belt {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, edit: &mut SolverContact3d) {
         edit.surface_motion.linear = Vec3::X * 2.;
     }

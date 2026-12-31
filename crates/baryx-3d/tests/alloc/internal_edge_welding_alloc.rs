@@ -272,7 +272,11 @@ fn saddle_ridge_keeps_its_support() {
 #[derive(Default)]
 struct Report(RefCell<Vec<(ContactContext3d, ContactImpulse3d)>>);
 impl PhysicsHooks3d for Report {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+        c.report_solved = true;
         for i in 0..c.point_count as usize {
             assert!(c.positions[i].is_finite() && c.separations[i].is_finite());
         }
@@ -378,6 +382,9 @@ fn solved_order_loads_and_zero_allocations() {
 }
 struct Edit(Vec3, f32);
 impl PhysicsHooks3d for Edit {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
         assert_eq!(c.point_count, 1);
         assert!((c.positions[0].x - 3.).abs() < 1e-5 && c.positions[0].y.abs() < 1e-5);
@@ -577,4 +584,68 @@ fn floating_link_reports_support_impulse() {
     let (pair, impulse) = entries[0];
     assert!(pair.a.0 == floor || pair.b.0 == floor);
     assert!(impulse.load > 0.);
+}
+
+#[test]
+fn sparse_opt_in_is_allocation_free_and_bit_exact() {
+    crate::measure();
+    #[derive(Default)]
+    struct Sparse(RefCell<Vec<[u32; 15]>>);
+    impl PhysicsHooks3d for Sparse {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.report_solved = true;
+            c.friction = 0.75;
+            c.surface_motion.linear = Vec3::X * 0.25;
+        }
+        fn on_contact_solved(&self, _: ContactContext3d, j: ContactImpulse3d) {
+            self.0.borrow_mut().push(impulse_bits(j));
+        }
+    }
+    let run = |mode, workers| {
+        let pool = ResidentThreadPool::new(workers);
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                simd_mode: mode,
+                enable_sleeping: false,
+                min_parallel_color_constraints: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = w
+            .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
+            .unwrap();
+        w.attach_shape(floor, ShapeDesc3d::new(cube(Vec3::new(100., 0.5, 2.))))
+            .unwrap();
+        for i in 0..99 {
+            let body = w
+                .create_body(BodyDesc3d::dynamic_at(Vec3::new(i as f32 - 49., 0.25, 0.)))
+                .unwrap();
+            let mut shape = ShapeDesc3d::new(sphere());
+            shape.enable_contact_hooks = i == 53;
+            w.attach_shape(body, shape).unwrap();
+        }
+        let log = Sparse::default();
+        let mut step = || {
+            log.0.borrow_mut().clear();
+            w.step_with_hooks(DT, &pool, &log).unwrap();
+            assert_eq!(log.0.borrow().len(), 1);
+        };
+        for _ in 0..8 {
+            step();
+        }
+        let before = crate::ALLOC.counts();
+        for _ in 0..4 {
+            step();
+        }
+        assert_eq!(before, crate::ALLOC.counts());
+        (digest(&w), log.0.into_inner())
+    };
+    let reference = run(SimdMode::Scalar4, 1);
+    for workers in 1..=8 {
+        for mode in [SimdMode::Scalar4, SimdMode::Auto] {
+            assert_eq!(run(mode, workers), reference, "{mode:?}, {workers}");
+        }
+    }
 }

@@ -56,7 +56,8 @@
 //!   and [WorldStep3d] drive the fixed tick stage-by-stage with bit-exact parity to
 //!   [World3dCore::step] and transactional rollback on drop or error, alongside composable
 //!   `PureParallelContactFilter` combinators (`FilterAnd`, `AllFilters`, `GroupFilterTable`) and
-//!   `PhysicsHooks3d::on_contact_solved`.
+//!   per-shape [ShapeDesc3d::enable_contact_hooks]. Set [SolverContact3d::report_solved]
+//!   to receive [PhysicsHooks3d::on_contact_solved] for a patch.
 //! - **Joints, cables & custom constraints**: 12 joint families including [SwingTwistJoint3d],
 //!   breakable limits (`set_joint_break_limits` / `joint_break_limits`), cubic Hermite
 //!   [PathConstraint3d] ([PathConstraintPathHermite3d]), obstacle-wrapping [Cable3d] winches, and
@@ -137,6 +138,7 @@ extern crate alloc;
 
 pub use baryx_core as core;
 pub use baryx_core::RollbackParticipant;
+pub use baryx_core::{ContactHookScope, ContactResponseMode};
 pub use baryx_foundation as foundation;
 pub use baryx_geom3d as geom;
 
@@ -225,8 +227,8 @@ pub use world::{
     BodyBatchItem3d, BodyMoveRecord3d, BodyPose3d, BodyRef3d, BodyWrite3d, CastControl3d,
     CellCapacityRequirements3d, CellKey3d, CommandBuffer3d, CompoundHandle3d, ConstraintRow,
     ConstraintStageContext, ContactCollector3d, ContactContext3d, ContactImpulse3d,
-    ContactMassScale3d, ContactResponseMode, CoreCheckpoint3d, CustomConstraintRegistry3d,
-    DebugDraw3d, DecodedConstraint3d, ExplosionDesc3d, LocalBodyId, LocalJointId, LocalShapeId,
+    ContactMassScale3d, CoreCheckpoint3d, CustomConstraintRegistry3d, DebugDraw3d,
+    DecodedConstraint3d, ExplosionDesc3d, LocalBodyId, LocalJointId, LocalShapeId,
     MAX_USER_CONSTRAINT_ROWS_3D, MaterialCombineMode, MaterialCombiner3d, MaterialId,
     MountedCellHandle3d, OneWaySurface3d, PhysicsHooks3d, PhysicsMaterial3d, PreparedBody3d,
     PreparedHaloPatch3d, PreparedJoint3d, PreparedPhysicsCell3d, PreparedShape3d, QueryEpoch3d,

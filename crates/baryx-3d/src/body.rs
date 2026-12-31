@@ -139,6 +139,8 @@ pub struct ShapeDesc3d {
     pub is_sensor: bool,
     /// If `true`, emits `ContactEventKind::Hit` on impacts.
     pub enable_hit_events: bool,
+    /// Enable ordered contact hooks on solid pairs involving this shape (off by default).
+    pub enable_contact_hooks: bool,
     /// Opaque 64-bit caller metadata.
     pub user_data: u64,
 }
@@ -162,6 +164,7 @@ impl ShapeDesc3d {
             filter: CollisionFilter::ALL,
             is_sensor: false,
             enable_hit_events: false,
+            enable_contact_hooks: false,
             user_data: 0,
         }
     }

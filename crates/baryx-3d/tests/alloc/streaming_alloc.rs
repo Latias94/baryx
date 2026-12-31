@@ -2,6 +2,9 @@
 use baryx_3d::*;
 struct Material;
 impl PhysicsHooks3d for Material {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
         c.friction = 0.4;
     }

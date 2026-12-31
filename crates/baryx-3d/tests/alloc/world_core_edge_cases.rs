@@ -979,6 +979,9 @@ fn endpoint_projection_respects_hook_separation_and_normal() {
     crate::measure();
     struct Edit(bool);
     impl PhysicsHooks3d for Edit {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             if self.0 {
                 c.separation = 0.01;

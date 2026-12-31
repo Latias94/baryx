@@ -2,6 +2,9 @@ use super::*;
 use std::sync::Arc;
 struct Edit(fn(&mut SolverContact3d));
 impl PhysicsHooks3d for Edit {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
         (self.0)(c);
     }
@@ -229,7 +232,12 @@ fn hit_load(w: &World3d) -> f32 {
 #[derive(Default)]
 struct Loads(std::cell::Cell<f32>);
 impl PhysicsHooks3d for Loads {
-    fn modify_solver_contacts(&self, _: &mut SolverContact3d) {}
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
+    fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+        c.report_solved = true;
+    }
     fn on_contact_solved(&self, _: ContactContext3d, i: ContactImpulse3d) {
         self.0.set(self.0.get() + i.load);
     }

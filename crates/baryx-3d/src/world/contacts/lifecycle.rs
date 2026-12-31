@@ -840,7 +840,9 @@ impl<P: WorldPos3> World3dCore<P> {
                                 {
                                     return;
                                 }
-                                if let Some(h) = hooks {
+                                if let Some(h) = hooks
+                                    && hooks::accepts(h, x.data(), y.data())
+                                {
                                     let edit = match SolverContact3d::from_slots(
                                         x,
                                         y,

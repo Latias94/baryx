@@ -49,6 +49,9 @@ impl RollbackParticipant<Vec3> for Participant {
 }
 struct Hook(Arc<Shared>, bool);
 impl PhysicsHooks3d for Hook {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
         self.0.value.fetch_add(1, SeqCst);
         if self.1 {

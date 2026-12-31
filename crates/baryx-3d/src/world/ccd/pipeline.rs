@@ -788,6 +788,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let tb = self.s.sets.awake_set.sims[j];
                     let tv = self.broad.ccd.states[j];
                     let target_push = SweepHit {
+                        report_solved: hit.report_solved,
                         key: (hit.key.1, hit.key.0, 0),
                         target_version: 0,
                         #[cfg(feature = "articulation")]
@@ -910,7 +911,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         ..*b
                     }
                     .rigid(locks);
-                    hit.scale.apply(&mut rigid, 0);
+                    hooks::apply_mass_scale(hit.scale, &mut rigid, 0);
                     let response = |dir: Vec3, link_mass: f32| {
                         let linear = product(rigid.inv_mass, dir);
                         let axis = hit.lever.cross(dir);
@@ -980,20 +981,22 @@ impl<P: WorldPos3> World3dCore<P> {
                         },
                     });
                 }
-                self.broad.hook_cache.record(
-                    [a.min(c), a.max(c)],
-                    bodies,
-                    0,
-                    true,
-                    ContactImpulse3d {
-                        normal: if first { n } else { -n },
-                        point_loads: [load, 0., 0., 0.],
-                        load,
-                        friction: if first { friction } else { -friction },
-                        rolling: Vec3::ZERO,
-                        twist: 0.,
-                    },
-                );
+                if hit.report_solved {
+                    self.broad.hook_cache.record(
+                        [a.min(c), a.max(c)],
+                        bodies,
+                        0,
+                        true,
+                        ContactImpulse3d {
+                            normal: if first { n } else { -n },
+                            point_loads: [load, 0., 0., 0.],
+                            load,
+                            friction: if first { friction } else { -friction },
+                            rolling: Vec3::ZERO,
+                            twist: 0.,
+                        },
+                    );
+                }
             }
             return Ok(());
         }
@@ -1045,9 +1048,11 @@ impl<P: WorldPos3> World3dCore<P> {
             None
         };
         if let Some(impact) = hit.resolve(&self.s, b, v, other)? {
-            self.broad
-                .hook_cache
-                .record(impact.shapes, impact.bodies, 0, true, impact.impulse);
+            if hit.report_solved {
+                self.broad
+                    .hook_cache
+                    .record(impact.shapes, impact.bodies, 0, true, impact.impulse);
+            }
             self.s.contacts.impact(
                 &mut self.broad.contact_index,
                 self.s.slots.len(),

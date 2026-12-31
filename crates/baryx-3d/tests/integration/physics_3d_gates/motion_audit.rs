@@ -19,6 +19,9 @@ fn ground(w: &mut World3d) -> ShapeId {
 fn invalid_ccd_hook_rolls_back_then_retries() {
     struct Hook(bool);
     impl PhysicsHooks3d for Hook {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             if self.0 {
                 c.restitution = f32::NAN;
@@ -225,6 +228,9 @@ fn unrelated_sensor_detach_preserves_passage() {
 fn disabled_contacts_do_not_wake_sleepers_or_repeat_hooks() {
     struct Ignore(Cell<usize>);
     impl PhysicsHooks3d for Ignore {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             self.0.set(self.0.get() + 1);
             c.enabled = false;
@@ -258,6 +264,9 @@ fn contact_latch_replays_and_resets_on_separation() {
     #[derive(Default)]
     struct Hook(RefCell<Vec<([ShapeId; 2], u64)>>);
     impl PhysicsHooks3d for Hook {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             c.latch_state += 1;
             c.enabled = false;
@@ -316,6 +325,9 @@ fn eccentric_linear_impact_adds_spin() {
 fn rejected_mesh_primitive_does_not_mask_second_wall() {
     struct RejectFirst(Cell<bool>);
     impl PhysicsHooks3d for RejectFirst {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             if c.normal.x.abs() > 0.9 {
                 self.0.set(true);
@@ -350,6 +362,9 @@ fn rejected_mesh_primitive_does_not_mask_second_wall() {
 fn spinning_kinematic_sweep_wakes_sleeper_once() {
     struct Count(Cell<usize>);
     impl PhysicsHooks3d for Count {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, _: &mut SolverContact3d) {
             self.0.set(self.0.get() + 1);
         }

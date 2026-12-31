@@ -107,6 +107,9 @@ fn sensor_target_moves_to_impact_then_waits() {
 fn seam_occluder_must_block_the_sweep_at_tick_start() {
     struct FacePolicy(ShapeId, ContactResponseMode, ::core::cell::Cell<usize>);
     impl PhysicsHooks3d for FacePolicy {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
             if c.shapes.contains(&self.0) {
                 self.2.set(self.2.get() + 1);
