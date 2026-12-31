@@ -41,6 +41,7 @@ impl Table {
         let width = tile_len - 1 - 2 * guard;
         let mut entries = Vec::new();
         entries.try_reserve_exact(side * side).ok()?;
+        let mut non_empty = 0usize;
         for tile in 0..side * side {
             let start = |i: usize| ((i << shift_usize) as u16) + guard;
             let x = start(tile % side);
@@ -56,7 +57,15 @@ impl Table {
                 }
                 node = &tree.nodes[child as usize];
             }
+            if entry != EMPTY {
+                non_empty += 1;
+            }
             entries.push(entry);
+        }
+        // Drop tables on overlapping multi-deck slabs where almost every tile
+        // falls back to root, avoiding wasted RAM and cold lookup overhead.
+        if non_empty * 8 < entries.len() {
+            return None;
         }
         Some(Self {
             axis: axis as u8,
@@ -301,5 +310,45 @@ mod tests {
                 assert_eq!(got, expected, "large terrain ray {i}");
             }
         }
+    }
+
+    #[test]
+    fn full_span_overlapping_flat_triangles_drop_low_utility_axial_table() {
+        // Every triangle spans the full diagonal [0, span] x [0, span], so all root
+        // children overlap across every projected XZ tile and non_empty == 0.
+        let count = 4200u32;
+        let span = 64.0f32;
+        let mut vertices = Vec::with_capacity((count * 3) as usize);
+        let mut indices = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let y = (i % 9) as f32 * 0.05;
+            let mid = (i as f32 + 0.5) / count as f32 * span;
+            let base = vertices.len() as u32;
+            vertices.extend([
+                Vec3::new(0.0, y, 0.0),
+                Vec3::new(span, y, span),
+                Vec3::new(mid, y, span - mid),
+            ]);
+            indices.push([base, base + 1, base + 2]);
+        }
+        let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
+        assert!(mesh.accel.packets.len() >= 1024);
+        assert!(
+            mesh.accel.axial.is_none(),
+            "fully overlapping flat triangles should drop low-utility axial table"
+        );
+        let reloaded = CookedMeshBlob::cook(&mesh).verify_and_load().unwrap();
+        assert!(reloaded.accel.axial.is_none());
+        let hit = mesh
+            .closest_ray_f64_with_mode(
+                Transform3::IDENTITY,
+                DVec3::new(32.0, 5.0, 32.0),
+                -Vec3::Y,
+                10.0,
+                BackFaceMode::CollideWithBackFaces,
+                SimdMode::Auto,
+            )
+            .expect("must hit overlapping flat mesh");
+        assert!(hit.0 > 4.0 && hit.0 < 5.5);
     }
 }

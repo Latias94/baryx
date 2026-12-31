@@ -93,6 +93,8 @@ pub use extension::RollbackParticipant;
 pub const MAX_USER_CONSTRAINT_ROWS_3D: usize = 136;
 const _: () = assert!(MAX_USER_CONSTRAINT_ROWS_3D == 136);
 pub mod graph;
+pub mod hooks;
+pub use hooks::{ContactHookScope, ContactMassScale, ContactResponseMode};
 mod ignored_pairs;
 pub use ignored_pairs::IgnoredPairs;
 pub mod island;
