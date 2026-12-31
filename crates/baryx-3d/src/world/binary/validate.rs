@@ -360,30 +360,16 @@ pub(super) fn restore<P: WorldPos3>(
     if let Some((b, s, p, pages)) = budget {
         // Bound worst-case rollback & narrow-block preallocation against limits.max_total_bytes
         // so a small frame cannot request multi-GB pools.
-        let max_pairs =
-            (limits.max_total_bytes / 4096).min(limits.max_shapes.max(64).saturating_mul(64));
-        let max_pages = 8192usize;
-        let est_bytes = b
-            .saturating_mul(1024)
-            .saturating_add(s.saturating_mul(512))
-            .saturating_add(p.saturating_mul(4096))
-            .saturating_add(
-                pages.saturating_mul(
-                    b.max(1)
-                        .saturating_mul(128)
-                        .saturating_add(s.max(1).saturating_mul(128)),
-                ),
-            );
-        check_limit(BinaryLimitKind::Bodies, b, limits.max_bodies)?;
-        check_limit(BinaryLimitKind::Shapes, s, limits.max_shapes)?;
-        check_limit(
-            BinaryLimitKind::TotalBytes,
-            est_bytes,
-            limits.max_total_bytes,
+        baryx_core::binary::validate_rollback_binary_limits(
+            b,
+            s,
+            p,
+            pages,
+            4096,
+            Some(8192),
+            limits,
         )?;
-        check(
-            b <= w.s.slots.len() && s <= w.s.shapes.len() && p <= max_pairs && pages <= max_pages,
-        )?;
+        check(b <= w.s.slots.len() && s <= w.s.shapes.len())?;
         w.reserve_rollback_capacity(b, s, p, pages)?;
     }
     w.publish()

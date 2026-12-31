@@ -243,7 +243,7 @@ impl SolverContact3d {
         Ok((velocity.flush_subnormal(), flush_subnormal_f32(spin)))
     }
     pub(super) fn sensor_event(&self) -> Option<SensorEvent> {
-        (self.mode == ContactResponseMode::Sensor).then_some(SensorEvent {
+        (self.mode.normalize(self.enabled) == ContactResponseMode::Sensor).then_some(SensorEvent {
             sensor_shape: self.shapes[0],
             visitor_shape: self.shapes[1],
             sensor_body: self.bodies[0],
@@ -252,8 +252,7 @@ impl SolverContact3d {
         })
     }
     pub(super) fn solves(&self) -> bool {
-        self.enabled
-            && self.mode == ContactResponseMode::Solve
+        self.mode.solves(self.enabled)
             && (!self.disabled_points & ((1u8 << self.point_count.min(4)) - 1)) != 0
     }
     /// Stable identity across disabled manifolds and rollback.
@@ -390,21 +389,21 @@ impl SolverContact3d {
     }
     pub(super) fn validate(&mut self) -> Res {
         self.mass_scale = self.mass_scale.validate_and_normalize(Self::EDIT_LIMIT)?;
-        for (value, min, max) in [
-            (&mut self.friction, 0., Self::EDIT_LIMIT),
-            (&mut self.restitution, 0., 1.),
-            (
-                &mut self.tangent_velocity,
-                -Self::EDIT_LIMIT,
-                Self::EDIT_LIMIT,
-            ),
-            (&mut self.rolling_resistance, 0., Self::EDIT_LIMIT),
-            (&mut self.twist_resistance, 0., Self::EDIT_LIMIT),
-        ] {
-            finite(value.is_finite())?;
-            check((min..=max).contains(value))?;
-            *value = flush_subnormal_f32(*value);
-        }
+        self.friction =
+            baryx_core::hooks::validate_nonnegative_hook_scalar(self.friction, Self::EDIT_LIMIT)?;
+        self.restitution = baryx_core::hooks::validate_unit_hook_scalar(self.restitution)?;
+        self.tangent_velocity = baryx_core::hooks::validate_signed_hook_scalar(
+            self.tangent_velocity,
+            Self::EDIT_LIMIT,
+        )?;
+        self.rolling_resistance = baryx_core::hooks::validate_nonnegative_hook_scalar(
+            self.rolling_resistance,
+            Self::EDIT_LIMIT,
+        )?;
+        self.twist_resistance = baryx_core::hooks::validate_nonnegative_hook_scalar(
+            self.twist_resistance,
+            Self::EDIT_LIMIT,
+        )?;
         let field = &mut self.surface_motion;
         for v in [
             &mut field.linear,
@@ -432,7 +431,7 @@ pub trait PhysicsHooks3d {
         ContactHookScope::OptInShapes
     }
     /// Override material response or disable this solver contact for one tick.
-    fn modify_solver_contacts(&self, contact: &mut SolverContact3d);
+    fn modify_solver_contacts(&self, _contact: &mut SolverContact3d) {}
     /// Serial geometry and response edits after the initial modification.
     fn ordered_pre_solve(&self, _contact: &mut SolverContact3d) {}
     /// Final impulses for patches requesting [`SolverContact3d::report_solved`], in canonical order.
@@ -952,12 +951,14 @@ impl HookCache {
                     continue;
                 }
                 let impulse = w.impulse();
-                if p.touching
-                    || impulse.load != 0.
-                    || impulse.friction != Vec3::ZERO
-                    || impulse.rolling != Vec3::ZERO
-                    || impulse.twist != 0.
-                {
+                if baryx_core::hooks::should_publish_solved_contact(
+                    false,
+                    p.touching,
+                    impulse.load != 0.
+                        || impulse.friction != Vec3::ZERO
+                        || impulse.rolling != Vec3::ZERO
+                        || impulse.twist != 0.,
+                ) {
                     self.record(p.shapes, p.bodies, i, false, impulse);
                 }
             }
@@ -1069,9 +1070,7 @@ impl HookCache {
         edit: &mut SolverContact3d,
     ) -> Res {
         edit.run_tier(|c| h.ordered_pre_solve(c))?;
-        if !edit.enabled && edit.mode == ContactResponseMode::Solve {
-            edit.mode = ContactResponseMode::Ignore;
-        }
+        edit.mode = edit.mode.normalize(edit.enabled);
         self.report_solved_count += usize::from(edit.report_solved);
         self.edits.push(key, *edit);
         Ok(())
