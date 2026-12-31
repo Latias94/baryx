@@ -1166,3 +1166,31 @@ fn prepared_mesh_survivors_match_unfiltered_triangle_contacts() {
     );
     assert_eq!(crease_out.len(), 2);
 }
+
+#[test]
+fn sphere_interior_and_boundary_witnesses_match_f64_voronoi_bits() {
+    use crate::precision::{TriFeature, closest_point_on_triangle_f64};
+    let key = |f| match f {
+        TriFeature::Face => (0, 0),
+        TriFeature::Edge(i) => (1, i),
+        TriFeature::Vertex(i) => (2, i),
+    };
+    for scale in [1e-5, 1., 4096.] {
+        for height in [1., 0.0001] {
+            let [a, b, c] = [Vec3::ZERO, Vec3::new(0.37, 0.1 * height, height), Vec3::X]
+                .map(|v| wide(v * scale));
+            for i in -1..=17 {
+                for j in -1..=17 {
+                    let p = b * (i as f64 / 16.) + c * (j as f64 / 16.) + wide(Vec3::Y * 0.1);
+                    let (expected, feature) = closest_point_on_triangle_f64(p, a, b, c);
+                    let (actual, f) = triangle::sphere_witness(p, [a, b, c]);
+                    assert_eq!(key(f), key(feature));
+                    assert_eq!(
+                        [actual.x, actual.y, actual.z].map(f64::to_bits),
+                        [expected.x, expected.y, expected.z].map(f64::to_bits)
+                    );
+                }
+            }
+        }
+    }
+}

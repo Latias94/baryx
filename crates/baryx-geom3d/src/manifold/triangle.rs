@@ -72,8 +72,8 @@ impl WeldPlane {
 // The box axes and corners live in mesh coordinates rebased at the box center.
 // Only a winning edge needs a segment witness. The axes are shared by all faces.
 pub(super) struct MeshBox {
-    axes: [Vec3; 3],
-    half: Vec3,
+    pub(super) axes: [Vec3; 3],
+    pub(super) half: Vec3,
     // Conservative mesh-space projection of the box on each coordinate axis.
     extent: Vec3,
     corners: [Vec3; 8],
@@ -687,7 +687,9 @@ pub(crate) fn triangle_patch_with_options(
     extra: f32,
     mesh: Option<&TriMesh3d>,
 ) -> Manifold3d {
-    let pair = PreparedMeshShape::new(a, ta, tb, mode, extra, None);
+    let mut hull =
+        matches!(a, Shape3d::ConvexHull(h) if h.vertices().len() <= 32).then(HullGeometry::default);
+    let pair = PreparedMeshShape::new(a, ta, tb, mode, extra, hull.as_mut());
     // CCD already rebases on A. With an unrotated target, all box axes
     // and triangle vertices are in the same frame used by the mesh SAT.
     if let Shape3d::Box(cube) = a
@@ -723,6 +725,31 @@ pub(crate) fn triangle_patch_with_options(
     )
 }
 
+// Use the very same f64 predicates and projection as the Voronoi oracle.
+// A rounded packet normal is insufficient, even on an interior hit: a
+// one-ulp witness change can alter the subsequent active-edge classification.
+pub(super) fn sphere_witness(
+    p: DVec3,
+    [a, b, c]: [DVec3; 3],
+) -> (DVec3, crate::precision::TriFeature) {
+    let ab = b - a;
+    let ap = p - a;
+    let n = ab.cross(c - a);
+    let area2 = n.length_squared();
+    let guard = area2 * (8. * f32::EPSILON as f64);
+    if area2 > 0.
+        && ab.cross(ap).dot(n) > guard
+        && (c - b).cross(p - b).dot(n) > guard
+        && (a - c).cross(p - c).dot(n) > guard
+    {
+        return (
+            p - n * (ap.dot(n) / area2),
+            crate::precision::TriFeature::Face,
+        );
+    }
+    crate::precision::closest_point_on_triangle_f64(p, a, b, c)
+}
+
 /// Analytic Sphere-vs-Triangle contact patch using Ericson Voronoi closest-point regions
 /// with plane-distance and squared-distance early-outs (zero `clip_segment`, zero `segment_distance_3d`).
 #[allow(clippy::too_many_arguments)]
@@ -751,11 +778,7 @@ fn sphere_triangle_patch(
         return Manifold3d::default();
     }
 
-    // After the cheap f32 plane-distance early-out, delegate Voronoi closest-point
-    // evaluation directly to the f64 SSOT so skinny or large-extent triangles never
-    // suffer f32 barycentric cancellation.
-    let (closest64, feat) =
-        crate::precision::closest_point_on_triangle_f64(wide(p), wide(a0), wide(b0), wide(c0));
+    let (closest64, feat) = sphere_witness(wide(p), [a0, b0, c0].map(wide));
     let closest = narrow(closest64);
     let (is_face, feat_idx) = match feat {
         crate::precision::TriFeature::Face => (true, 0u8),
@@ -857,7 +880,9 @@ impl<'a> PreparedMeshShape<'a> {
             } else {
                 PacketFilter::Capsule {
                     line: s.line,
+                    max_gap: limit + s.sweep.r,
                     threshold: limit + s.sweep.r + s.rot_err,
+                    one_sided,
                 }
             });
         }
@@ -867,6 +892,7 @@ impl<'a> PreparedMeshShape<'a> {
         {
             Some(PacketFilter::Hull {
                 vertices: &g.vertices[..h.vertices().len()],
+                planes: &g.planes[..g.planes.len().min(h.faces().len())],
                 translation: self.tb.p,
                 threshold: limit + poly.margin(),
             })

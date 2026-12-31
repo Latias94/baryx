@@ -32,11 +32,23 @@ pub(super) struct Edge {
 // Bounded pair-local storage. Keep the original half-edge IDs and iteration
 // order even though only one edge per twin pair is stored. Larger hulls use
 // the identical on-demand transforms below.
-#[derive(Default)]
+// Euler's formula bounds a closed convex hull with V vertices by
+// 2V - 4 faces and 3V - 6 undirected edges, including triangulated hulls.
 pub(super) struct HullGeometry {
     pub(super) vertices: [Vec3; 32],
-    normals: [Vec3; 32],
-    edges: [Edge; 32],
+    normals: [Vec3; 60],
+    pub(super) planes: [(Vec3, Vec3); 6],
+    edges: [Edge; 90],
+}
+impl Default for HullGeometry {
+    fn default() -> Self {
+        Self {
+            vertices: [Vec3::ZERO; 32],
+            normals: [Vec3::ZERO; 60],
+            planes: [(Vec3::ZERO, Vec3::ZERO); 6],
+            edges: [Edge::default(); 90],
+        }
+    }
 }
 impl HullGeometry {
     pub(super) fn prepare<'a>(&'a mut self, poly: &mut Poly<'a>) {
@@ -54,6 +66,14 @@ impl HullGeometry {
         }
         for (dst, plane) in self.normals.iter_mut().zip(h.planes()) {
             *dst = poly.tf.q.rotate(plane.normal);
+        }
+        // Sample actual hull faces around the hull. Their outward normals
+        // and origins are exactly the ones used by face_axis.
+        let count = self.planes.len().min(h.faces().len());
+        for (i, dst) in self.planes[..count].iter_mut().enumerate() {
+            let face = i * h.faces().len() / count;
+            let edge = h.half_edges()[h.faces()[face].first_edge as usize];
+            *dst = (self.normals[face], self.vertices[edge.origin as usize]);
         }
         let mut count = 0;
         for (id, e) in h.half_edges().iter().enumerate() {
@@ -129,6 +149,9 @@ impl<'a> Poly<'a> {
     }
     pub(super) fn support(self, n: Vec3) -> Vec3 {
         let d = self.tf.q.inv_rotate(n);
+        if let Core::Hull(h, Some(g)) = self.core {
+            return g.vertices[h.support_vertex_simd(d, self.mode).0];
+        }
         world(
             self.tf,
             match self.core {
@@ -335,6 +358,18 @@ impl<'a> Poly<'a> {
     }
     pub(super) fn local_edges(self) -> impl Iterator<Item = Edge> + 'a {
         (0..self.edge_count()).filter_map(move |i| self.local_edge(i))
+    }
+    pub(super) fn triangle_edges(self) -> Option<[Edge; 3]> {
+        let Core::Triangle(v, n, _) = self.core else {
+            return None;
+        };
+        let points = v.map(|p| world(self.tf, p));
+        let normals = [n, -n].map(|d| self.tf.q.rotate(d));
+        Some(core::array::from_fn(|i| Edge {
+            line: [points[i], points[(i + 1) % 3]],
+            normals,
+            id: i,
+        }))
     }
     pub(super) fn edge(self, i: usize) -> Option<Edge> {
         let e = self.local_edge(i)?;

@@ -432,3 +432,12 @@ pub(super) fn local_poly_sweep(a: Poly<'_>, prepared: LocalSweep, limit: f32) ->
     }
     m
 }
+
+impl crate::trimesh::qbvh::PacketFilter<'_> {
+    // With a strictly positive face gap the edge search is distance-bounded.
+    // A disjoint AABB rules out every edge, but the projected face clip still
+    // needs a certificate, even on needles and one-sided recovery surfaces.
+    pub(crate) fn outside_clip(line: [Vec3; 2], vertices: [Vec3; 3], normal: Vec3) -> bool {
+        super::clip::clip_segment(line, 3, |i| vertices[i], normal).is_none()
+    }
+}
