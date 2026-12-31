@@ -13,7 +13,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use baryx_foundation::{
     math::{Aabb3, Transform3, Vec3},
-    simd::SimdMode,
+    simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
 };
 
 /// Replaces the output with up to eight clustered patches, oriented from shape A toward mesh B.
@@ -175,6 +175,7 @@ pub(super) fn deepest_patch(
     result
 }
 
+const WELD_CAPACITY: usize = 12;
 struct MeshScratchBuf {
     clusters: Box<[ContactCluster]>,
     faces: Box<[SurfaceTriangle]>,
@@ -185,8 +186,8 @@ impl MeshScratchBuf {
     fn new_boxed() -> Box<Self> {
         let mut clusters = Vec::with_capacity(8);
         clusters.resize_with(8, ContactCluster::default);
-        let mut faces = Vec::with_capacity(12);
-        faces.resize_with(12, SurfaceTriangle::default);
+        let mut faces = Vec::with_capacity(WELD_CAPACITY);
+        faces.resize_with(WELD_CAPACITY, SurfaceTriangle::default);
         Box::new(Self {
             clusters: clusters.into_boxed_slice(),
             faces: faces.into_boxed_slice(),
@@ -584,7 +585,8 @@ pub fn visit_oriented_cached(
         _ => None,
     };
     let query = padded(bounds, limit, extra);
-    let mut hull = matches!(a, Shape3d::ConvexHull(_)).then(HullGeometry::default);
+    let mut hull =
+        matches!(a, Shape3d::ConvexHull(h) if h.vertices().len() <= 32).then(HullGeometry::default);
     let pair = PreparedMeshShape::new(a, ta, tb, mode, extra, hull.as_mut());
     let collect = |f: SurfaceTriangle| {
         let mut m = prepared_triangle_patch(
@@ -751,8 +753,142 @@ impl ContactCluster {
     }
 }
 
+// Keep the packet identity and the original lane order through welding.
+// Only a failed weld (or a full buffer) pays for the box projections.
+struct BoxPackets<'a> {
+    mesh: &'a TriMesh3d,
+    packets: &'a mut [(u32, u32)],
+    cube: &'a MeshBox,
+    rotation: baryx_foundation::math::Quat,
+    translation: Vec3,
+    limit: f32,
+}
+impl Simd4Dispatch for BoxPackets<'_> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd4>(self, s: S) {
+        let splat = |v: Vec3| [v.x, v.y, v.z].map(|x| s.splat_f32(x));
+        let dot = |a: [S::F32s; 3], b: [S::F32s; 3]| {
+            s.add(
+                s.add(s.mul(a[0], b[0]), s.mul(a[1], b[1])),
+                s.mul(a[2], b[2]),
+            )
+        };
+        let cross = |a: [S::F32s; 3], b: [S::F32s; 3]| {
+            core::array::from_fn::<_, 3, _>(|i| {
+                let j = (i + 1) % 3;
+                let k = (i + 2) % 3;
+                s.sub(s.mul(a[j], b[k]), s.mul(a[k], b[j]))
+            })
+        };
+        let q = self.rotation.conjugate();
+        let qv = splat(Vec3::new(q.x, q.y, q.z));
+        let offset = splat(self.translation);
+        let axes = self.cube.axes.map(splat);
+        let h = splat(self.cube.half);
+        let limit = s.splat_f32(self.limit);
+        for (id, mask) in self.packets {
+            let packet = &self.mesh.accel.packets[*id as usize];
+            let p = packet
+                .v
+                .each_ref()
+                .map(|v| core::array::from_fn(|i| s.add(s.load_f32s(&v[i]), offset[i])));
+            let n = packet.normal.each_ref().map(|v| s.load_f32s(v));
+            // Mirror Quat::inv_rotate in MeshBox::collide, including the
+            // order of both cross products. The absolute radius is even in n.
+            let t = cross(qv, n).map(|x| s.add(x, x));
+            let u = cross(qv, t);
+            let d = core::array::from_fn(|i| {
+                s.abs(s.add(s.add(n[i], s.mul(t[i], s.splat_f32(q.w))), u[i]))
+            });
+            let radius = dot(d, h);
+            let scale = s.add(radius, dot(p[0].map(|x| s.abs(x)), n.map(|x| s.abs(x))));
+            let slack = s.mul(s.splat_f32(16. * f32::EPSILON), scale);
+            *mask &= !s.bitmask(s.cmp_gt(s.abs(dot(p[0], n)), s.add(s.add(radius, limit), slack)));
+            for i in 0..3 {
+                if *mask == 0 {
+                    break;
+                }
+                // Compare each vertex separately so unordered values never
+                // disappear through a backend-specific min/max operation.
+                let mut low = *mask;
+                let mut high = *mask;
+                for v in p {
+                    let x = dot(v, axes[i]);
+                    low &= s.bitmask(s.cmp_gt(s.sub(x, h[i]), limit));
+                    high &= s.bitmask(s.cmp_gt(s.sub(s.neg(x), h[i]), limit));
+                }
+                *mask &= !(low | high);
+            }
+            // A terrain cell diagonal can pass all four face tests. For a
+            // tall box test its long edge against the triangle edges. Only
+            // reproduce the well-conditioned f32 branch of MeshBox::collide.
+            if self.cube.half.y
+                < baryx_foundation::math::max_f32(self.cube.half.x, self.cube.half.z)
+            {
+                continue;
+            }
+            let zero = s.splat_f32(0.);
+            let mut eligible = *mask;
+            for j in 0..3 {
+                if eligible == 0 {
+                    break;
+                }
+                let start = p[j];
+                let edge = core::array::from_fn(|k| s.sub(p[(j + 1) % 3][k], start[k]));
+                let length = dot(edge, edge);
+                // A collapsed earlier edge switches scalar SAT to polys.
+                eligible &= s.bitmask(s.mask_and(
+                    s.cmp_gt(length, zero),
+                    s.cmp_le(length, s.splat_f32(f32::MAX)),
+                ));
+                let axis = cross(axes[1], edge);
+                let len2 = dot(axis, axis);
+                let flip = s.cmp_gt(dot(axis, cross(edge, n)), zero);
+                let axis = axis.map(|v| s.neg_if(flip, v));
+                let u = s.mul(s.abs(dot(axis, axes[2])), h[2]);
+                let v = s.mul(s.abs(dot(axis, axes[0])), h[0]);
+                let raw = s.sub(s.sub(dot(start, axis), u), v);
+                let scale = s.add(
+                    s.add(dot(start.map(|x| s.abs(x)), axis.map(|x| s.abs(x))), u),
+                    v,
+                );
+                let safe = s.mask_and(
+                    s.cmp_gt(len2, s.mul(length, s.splat_f32(1e-12))),
+                    s.cmp_gt(raw, s.mul(scale, s.splat_f32(64. * f32::EPSILON))),
+                );
+                let candidates = eligible & s.bitmask(safe);
+                if candidates != 0 {
+                    let inv = s.div(
+                        s.splat_f32(1.),
+                        s.sqrt(s.select(safe, len2, s.splat_f32(1.))),
+                    );
+                    *mask &= !(candidates & s.bitmask(s.cmp_gt(s.mul(raw, inv), limit)));
+                    eligible &= *mask;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn visit_clustered_with_options(
+    a: &Shape3d,
+    ta: Transform3,
+    mesh: &impl Surface,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    options: ShapeQueryOptions3d,
+    cache: Option<&mut MeshCandidateCache3d>,
+    scratch: &mut MeshContactScratch3d,
+    visit: impl FnMut(Manifold3d),
+) {
+    visit_clustered_impl::<true>(a, ta, mesh, tb, limit, mode, options, cache, scratch, visit);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_clustered_impl<const FILTER: bool>(
     a: &Shape3d,
     ta: Transform3,
     mesh: &impl Surface,
@@ -820,7 +956,8 @@ pub(super) fn visit_clustered_with_options(
         (Shape3d::Box(b), Some(_)) if extra == 0.0 => Some(MeshBox::new(*b, at)),
         _ => None,
     };
-    let mut hull = matches!(a, Shape3d::ConvexHull(_)).then(HullGeometry::default);
+    let mut hull = (FILTER && matches!(a, Shape3d::ConvexHull(h) if h.vertices().len() <= 32))
+        .then(HullGeometry::default);
     let pair = PreparedMeshShape::new(a, at, bt, mode, extra, hull.as_mut());
     let mut collect = |face: SurfaceTriangle, prepared: Option<&MeshBox>| {
         let id = face.id;
@@ -866,25 +1003,49 @@ pub(super) fn visit_clustered_with_options(
         }
     };
     if let (Some(mesh), Some(b)) = (triangles, &mut prepared) {
-        // Buffer a small neighborhood for welding. Overflow streams the
-        // entire original sequence through SAT, including the saved prefix.
-
+        // A nonempty packet contributes at least one face. Twelve packet
+        // slots therefore cover every weldable group, even sparse leaves.
+        let mut packets = [(0, 0); WELD_CAPACITY];
+        let mut used = 0;
         let mut count = 0;
         let mut cache = cache;
-        mesh.visit_packets(query, mode, true, cache.as_deref_mut(), |face| {
-            if count < faces.len() {
-                faces[count] = face;
-            } else {
-                if count == faces.len() {
-                    for &f in faces.iter() {
-                        collect(f, Some(b));
-                    }
-                }
-                collect(face, Some(b));
+        let mut flush = |packets: &mut [(u32, u32)], cube: &MeshBox| {
+            if FILTER {
+                dispatch_simd4(
+                    mode,
+                    BoxPackets {
+                        mesh,
+                        packets,
+                        cube,
+                        rotation: at.q,
+                        translation: bt.p,
+                        limit,
+                    },
+                );
             }
-            count += 1;
+            for &(id, mask) in packets.iter() {
+                mesh.emit_packet(id, mask, |f| collect(f, Some(cube)));
+            }
+        };
+        mesh.visit_packet_masks(query, mode, true, cache.as_deref_mut(), None, |id, mask| {
+            if used == packets.len() {
+                flush(&mut packets, b);
+                used = 0;
+            }
+            packets[used] = (id, mask);
+            used += 1;
+            count += mask.count_ones() as usize;
         });
-        if let Some(group) = faces.get(..count) {
+        let packets = &mut packets[..used];
+        if let Some(group) = faces.get_mut(..count) {
+            let mut slots = group.iter_mut();
+            for &(id, mask) in packets.iter() {
+                mesh.emit_packet(id, mask, |f| {
+                    if let Some(slot) = slots.next() {
+                        *slot = f;
+                    }
+                });
+            }
             // Welded corner IDs persist while sliding, but a material boundary
             // needs independent friction constraints on each side.
             let mut temporary = super::triangle::WeldPlane::default();
@@ -910,17 +1071,19 @@ pub(super) fn visit_clustered_with_options(
                 }
                 b.reuse_footprint(&footprint, at);
             }
-            for &f in group {
-                collect(f, Some(b));
-            }
         }
+        flush(packets, b);
     } else if let Some(t) = triangles {
         t.visit_filtered_packets(
             query,
             mode,
             true,
             cache,
-            pair.packet_filter(limit, one_sided),
+            if FILTER {
+                pair.packet_filter(limit, one_sided)
+            } else {
+                None
+            },
             |f| collect(f, None),
         );
     } else {

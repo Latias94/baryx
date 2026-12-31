@@ -27,6 +27,13 @@ pub(super) fn face_axis(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Option<FaceAxis
         gap: f32::NEG_INFINITY,
     };
     let (center, r) = b.ball();
+    // Support ties are resolved by the original local vertex order. Only
+    // transform the triangle once, without changing how its support is chosen.
+    let triangle = if let (Core::Hull(_, Some(_)), Core::Triangle(v, ..)) = (a.core, b.core) {
+        Some((v, v.map(|x| world(b.tf, x))))
+    } else {
+        None
+    };
     for i in 0..a.face_count() {
         let n = a.normal(i);
         let p = a.vertex(i, 0);
@@ -35,7 +42,15 @@ pub(super) fn face_axis(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Option<FaceAxis
         if (center - p).dot(n) - r < best.gap - slack {
             continue;
         }
-        let gap = (b.support(-n) - p).dot(n);
+        let support = if let Some((v, points)) = &triangle {
+            let d = b.tf.q.inv_rotate(-n);
+            let [x, y, z] = v.map(|u| u.dot(d));
+            let j = usize::from(y > x);
+            points[if z > [x, y][j] { 2 } else { j }]
+        } else {
+            b.support(-n)
+        };
+        let gap = (support - p).dot(n);
         if gap > limit {
             return None;
         }
@@ -295,15 +310,19 @@ impl<const CAP: usize> SimdDispatch for EdgeQuery<'_, CAP> {
         let mut edges = [Edge::default(); CAP];
         let mut count = 0;
         let [mut dirs, mut left, mut right] = core::array::from_fn(|_| Directions([[0.0; CAP]; 3]));
-        for edge in self.b.edges() {
-            if count >= CAP {
-                break;
+        if let Some(triangle) = self.b.triangle_edges() {
+            edges[..3].copy_from_slice(&triangle);
+            count = 3;
+        } else {
+            for edge in self.b.edges().take(CAP) {
+                edges[count] = edge;
+                count += 1;
             }
-            edges[count] = edge;
-            dirs.set(count, edge.line[1] - edge.line[0]);
-            left.set(count, edge.normals[0]);
-            right.set(count, edge.normals[1]);
-            count += 1;
+        }
+        for (i, edge) in edges[..count].iter().enumerate() {
+            dirs.set(i, edge.line[1] - edge.line[0]);
+            left.set(i, edge.normals[0]);
+            right.set(i, edge.normals[1]);
         }
         let mut best = None;
         let mut highest = self.threshold;
@@ -843,10 +862,17 @@ pub(super) fn poly_sat<'a, const N: usize>(
     edge_axis: impl FnOnce(Poly<'a>, Poly<'a>, f32) -> Option<EdgeAxis>,
 ) -> Manifold3d {
     let max_gap = limit + a.margin() + b.margin();
-    let Some(fa) = face_axis(a, b, max_gap) else {
-        return Manifold3d::default();
+    // A triangle has at most two faces. Reject on its plane before
+    // walking the hull, preserving the independent face winners and ties.
+    let axes = || {
+        if matches!((a.core, b.core), (Core::Hull(..), Core::Triangle(..))) {
+            let fb = face_axis(b, a, max_gap)?;
+            Some((face_axis(a, b, max_gap)?, fb))
+        } else {
+            Some((face_axis(a, b, max_gap)?, face_axis(b, a, max_gap)?))
+        }
     };
-    let Some(fb) = face_axis(b, a, max_gap) else {
+    let Some((fa, fb)) = axes() else {
         return Manifold3d::default();
     };
     let choice = FaceChoice::new(b, fa, fb);
@@ -857,9 +883,12 @@ pub(super) fn poly_sat<'a, const N: usize>(
         choice,
         edge_axis(a, b, choice.edge_threshold(max_gap)),
         || {
-            separated_on_edges(a, b, max_gap, a.edges().map(|e| e.line), || {
-                b.edges().map(|e| e.line)
-            })
+            let lines = a.edges().map(|e| e.line);
+            if let Some(edges) = b.triangle_edges() {
+                separated_on_edges(a, b, max_gap, lines, || edges.iter().map(|e| e.line))
+            } else {
+                separated_on_edges(a, b, max_gap, lines, || b.edges().map(|e| e.line))
+            }
         },
         |_| None,
     ) {
