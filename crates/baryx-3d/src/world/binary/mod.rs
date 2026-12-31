@@ -675,6 +675,8 @@ impl<P: WorldPos3> World3dCore<P> {
         bindings::encode(w, &self.s)?;
         self.s.custom.encode(w, registry)?;
         baryx_core::binary::encode_shape_order(w, &self.s.shape_order_ranks())?;
+        #[cfg(feature = "articulation")]
+        self.s.trees.encode_loops(w)?;
         let mut payload = Vec::new();
         append_section(&mut payload, META, 1, &meta)?;
         append_section(&mut payload, STATE, 1, &state)?;
@@ -845,6 +847,10 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         decode_shape_order(r, &mut s)?;
+        #[cfg(feature = "articulation")]
+        if r.remaining() != 0 && caps & capability::ARTICULATION != 0 {
+            trees::Trees::decode_loops(r, &mut budget, &mut s)?;
+        }
         if r.remaining() != 0 || caps != capabilities(&s) {
             return Err(PhysicsError::BinaryMalformed);
         }

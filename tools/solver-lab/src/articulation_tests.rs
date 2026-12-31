@@ -655,3 +655,169 @@ fn double_pendulum_matches_lagrange_equations_in_motion() {
         );
     }
 }
+
+// Two collinear sliders. M = [[5,3],[3,3]], J1 = [1,0], J2 = [1,1].
+fn sliders(limit: Option<(f32, f32)>) -> ArticulationTree {
+    let mut t = fixed();
+    for (parent, mass, limits) in [(0, 2., limit), (1, 3., None)] {
+        t.add_link(
+            parent,
+            at(Vec3::ZERO),
+            body(mass, Vec3::ZERO),
+            Prismatic {
+                axis: Vec3::X,
+                limits,
+                drive: None,
+            },
+            angle(0.),
+        )
+        .unwrap();
+    }
+    t
+}
+fn slider_load(i: usize, f: f32) -> (usize, Vec3, Vec3, Vec3) {
+    (i, Vec3::ZERO, Vec3::X * f, Vec3::ZERO)
+}
+fn column(t: &mut ArticulationTree, i: usize) -> [f64; 2] {
+    t.project_loads(&[slider_load(i, 1.)]).unwrap();
+    [t.work[1].qdd[0], t.work[2].qdd[0]]
+}
+#[test]
+fn prepared_columns_and_paired_superposition() {
+    let mut t = sliders(None);
+    let a = column(&mut t, 1);
+    let b = column(&mut t, 2);
+    for (i, w, k) in [(1, a, 0.5), (2, b, 1. / 3.)] {
+        let v = [w[0], w[0] + w[1]];
+        assert!((v[i - 1] - k).abs() < 1e-12 && v[2 - i].abs() < 1e-12);
+        assert_eq!(
+            k as f32,
+            t.link_impulse_response(i, Vec3::ZERO, Vec3::X).unwrap()
+        );
+    }
+    t.project_loads(&[slider_load(1, 1.), slider_load(2, -1.)])
+        .unwrap();
+    for i in 0..2 {
+        assert!((t.work[i + 1].qdd[0] - (a[i] - b[i])).abs() < 1e-12);
+    }
+    assert!((-t.work[2].qdd[0] - 5. / 6.).abs() < 1e-12);
+    let (mut branch, _) = creature();
+    let loads = [
+        (1, Vec3::X, Vec3::Y, Vec3::Z),
+        (2, -Vec3::Y, -Vec3::Y, -Vec3::Z),
+        (1, Vec3::Z, Vec3::X, Vec3::ZERO),
+    ];
+    branch.project_loads(&loads).unwrap();
+    let grouped: Vec<_> = branch.work.iter().map(|w| w.qdd).collect();
+    let mut sum = vec![ZERO; grouped.len()];
+    for load in loads {
+        branch.project_loads(&[load]).unwrap();
+        for (v, w) in sum.iter_mut().zip(&branch.work) {
+            add_scaled(v, w.qdd, 1.);
+        }
+    }
+    for (x, y) in grouped.iter().flatten().zip(sum.iter().flatten()) {
+        assert!((x - y).abs() < 1e-11);
+    }
+}
+#[test]
+fn slider_stop_requires_fresh_active_set() {
+    // Exact one-stop ABA oracle. Refactor the locked system on outward motion.
+    let mut t = sliders(Some((-1., 0.)));
+    let prepared = match t.links[1].joint {
+        Prismatic {
+            limits: Some(_), ..
+        } => None,
+        _ => Some(column(&mut t, 1)),
+    };
+    assert!(prepared.is_none());
+    for (speed, expected) in [(0., 0.), (-1., 0.5)] {
+        t.states[1].joint.velocity.x = speed;
+        let w = prepared.unwrap_or_else(|| {
+            let trial = column(&mut t, 1);
+            if trial[0] + speed as f64 <= 0. {
+                return trial;
+            }
+            let saved = t.links[1];
+            t.links[1].n = 0;
+            t.links[1].st = SpatialMat6::default();
+            let locked = column(&mut t, 1);
+            t.links[1] = saved;
+            locked
+        });
+        assert_eq!(w[0], expected);
+    }
+}
+
+#[test]
+fn two_hands_against_ground_and_motors() {
+    // Independent prismatic hands close on a unit-mass bar. With the
+    // floor active, v_bar = 0 gives two independent analytical solutions.
+    let mut x = [-0.0001_f64, -0.00015];
+    let mut v = [0_f64; 2];
+    let mut lambda = [0_f64; 2];
+    let mut last_h = 0.;
+    for tick in 0..120 {
+        let h = if tick % 2 == 0 { 1. / 240. } else { 1. / 120. };
+        let (k, c) = (40000., 400.);
+        let gamma = 1. / (h * (c + h * k));
+        let bias = x.map(|d| d * k / (c + h * k));
+        let inv = [0.5, 1. / 3.];
+        let mut bar = -9.81 * h;
+        let mut normal = 0_f64;
+        let mut exact = [0.; 2];
+        let target = [-0.1, -0.15];
+        let motor_gamma = 1. / (30. * h);
+        let mut motor = [0.; 2];
+        for i in 0..2 {
+            // Eliminate the velocity motor analytically using
+            // motor = (target - v_final) / motor_gamma.
+            let a = inv[i] / motor_gamma;
+            exact[i] = -(v[i] + a * target[i] + (1. + a) * bias[i]) / (inv[i] + (1. + a) * gamma);
+            lambda[i] *= if last_h > 0. { h / last_h } else { 0. };
+            if tick >= 80 {
+                assert!((lambda[i] - exact[i]).abs() < 1e-9);
+            }
+            v[i] += inv[i] * lambda[i];
+            bar -= lambda[i];
+        }
+        for _ in 0..160 {
+            let next = if normal > bar { normal - bar } else { 0. };
+            bar += next - normal;
+            normal = next;
+            for i in 0..2 {
+                let dm = (target[i] - v[i] - motor_gamma * motor[i]) / (inv[i] + motor_gamma);
+                v[i] += inv[i] * dm;
+                motor[i] += dm;
+                let dl = -(v[i] - bar + bias[i] + gamma * lambda[i]) / (inv[i] + 1. + gamma);
+                lambda[i] += dl;
+                v[i] += inv[i] * dl;
+                bar -= dl;
+            }
+        }
+        assert!(normal > 0. && bar.abs() < 1e-10);
+        for i in 0..2 {
+            assert!((lambda[i] - exact[i]).abs() < 1e-10);
+            x[i] += h * (v[i] - bar);
+        }
+        last_h = h;
+    }
+    for (d, force) in x.into_iter().zip([3., 4.5]) {
+        assert!((40000. * d + force).abs() < 1e-8);
+    }
+
+    // Paired impulses at separated anchors transfer a pure couple to the base.
+    let b = [body(2., Vec3::ZERO), body(1., Vec3::ZERO)];
+    let mut tree = ArticulationTree::new(Base::Floating(b[0]), at(Vec3::ZERO)).unwrap();
+    tree.add_link(0, at(Vec3::X), b[1], hinge(), angle(0.))
+        .unwrap();
+    tree.project_loads(&[
+        (0, -Vec3::X, Vec3::Y, Vec3::ZERO),
+        (1, Vec3::X, -Vec3::Y, Vec3::ZERO),
+    ])
+    .unwrap();
+    tree.integrate(1., false).unwrap();
+    core::mem::swap(&mut tree.states, &mut tree.next);
+    let (p, l, _) = totals(&tree, 0, &b, Vec3::ZERO, 0.);
+    assert!(p.length() < 1e-6 && (l + Vec3::Z * 2.).length() < 1e-6);
+}

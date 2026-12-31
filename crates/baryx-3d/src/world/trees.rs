@@ -283,6 +283,7 @@ pub(super) struct Trees<P> {
     link_build: Bvh4BuildScratch3d,
     spare: Vec<Entry<P>>,
     empty: EmptyTopology,
+    loops: loops::Loops,
     cache: Vec<Impulse>,
     completed: Vec<Impulse>,
     // Validity is tick-local. Both storage arrays retain their high-water capacity.
@@ -715,6 +716,7 @@ impl<P: WorldPos3> Trees<P> {
     }
     pub fn bytes(&self) -> usize {
         self.entries.len() * size_of::<Entry<P>>()
+            + self.loops.bytes()
             + self.cache.len() * size_of::<Impulse>()
             + self
                 .entries
@@ -780,6 +782,7 @@ impl<P: WorldPos3> Trees<P> {
             }
             d.entries[i].clone_from(b);
         }
+        self.loops.copy_to(&mut d.loops);
         d.cache.clone_from(&self.cache);
         d.links_dirty = self.links_dirty;
         d.link_indices.clone_from(&self.link_indices);
@@ -798,6 +801,7 @@ impl<P: WorldPos3> Trees<P> {
         if self.ids.epoch() == 0 {
             return Ok(());
         }
+        self.loops.hash(h, exact)?;
         h.push_u64(self.entries.len() as u64);
         for e in &self.entries {
             h.push_u32(e.id.0);
@@ -909,10 +913,14 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Retire every link, attached collider and cached impulse.
     pub fn destroy_articulation(&mut self, id: ArticulationId) -> Res {
         self.collect_articulation_wakes(id, None)?;
+        self.collect_loop_component(ArticulationLoopEndpoint3d::Link(ArticulationLinkId(id, 0)))?;
+        self.preflight_wakes()?;
         self.commit_wakes()?;
         let t = &mut self.s.trees;
         let i = t.index(id)?;
         t.clear_step();
+        t.loops
+            .retire(ArticulationLoopEndpoint3d::Link(ArticulationLinkId(id, 0)));
         let entry = t.entries.remove(i);
         self.s.sensors.retire(id.body(), None, &mut self.s.pending);
         for c in entry.shapes.iter() {
@@ -1145,6 +1153,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Wakes a sleeping articulation tree and resets its sleep timer.
     pub fn wake_articulation(&mut self, id: ArticulationId) -> Res {
+        self.wake_loop_component(ArticulationLoopEndpoint3d::Link(ArticulationLinkId(id, 0)))?;
         self.s.trees.get_mut(id)?.wake();
         Ok(())
     }
@@ -1472,20 +1481,11 @@ impl<P: WorldPos3> World3dCore<P> {
 mod contact;
 pub(super) use contact::RigidBodies;
 mod coupling;
+mod loops;
+pub use loops::*;
 mod queries;
 mod supports;
 pub(super) use queries::{LinkSnapshot, LinkView};
-
-impl<P: WorldPos3> Trees<P> {
-    pub(super) fn rebase(&mut self, delta: DVec3, pad: f32) -> Res {
-        for entry in &mut self.entries {
-            entry.origin = P::from_dvec3(host::subtract(entry.origin.to_dvec3(), delta));
-            finite(valid_pos(entry.origin))?;
-            entry.refresh_aabb(pad)?;
-        }
-        self.rebuild_links()
-    }
-}
 
 pub use queries::{QueryTarget3d, UnifiedRayHit3d, UnifiedShapeCastHit3d};
 

@@ -842,6 +842,10 @@ impl<P: WorldPos3> World3dCore<P> {
         if sleeping {
             self.finish_sleep(c)?;
         }
+        #[cfg(feature = "articulation")]
+        if !sleeping {
+            self.finish_loop_sleep(c)?;
+        }
         Ok(())
     }
     fn stage_finalize_children(&mut self, scheduler: &dyn TaskScheduler) -> Res {
@@ -926,6 +930,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.islands.set_state(id, true, 0., x, y);
             }
         }
+        #[cfg(feature = "articulation")]
+        self.finish_loop_sleep(c)?;
         self.broad.sleep.sort_unstable();
         self.broad.sleep.dedup();
 

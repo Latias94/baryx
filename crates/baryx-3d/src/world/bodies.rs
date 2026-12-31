@@ -445,6 +445,8 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(keys) = self.broad.supports.get(id.index as usize) {
             self.broad.wakes.bodies.extend_from_slice(keys);
         }
+        #[cfg(feature = "articulation")]
+        self.collect_loop_component(ArticulationLoopEndpoint3d::Body(id))?;
         self.broad.wakes.bodies.sort_unstable();
         self.broad.wakes.bodies.dedup();
         if self.limits.is_some() {
@@ -549,6 +551,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let ids = Arc::get_mut(&mut self.s.ids).ok_or(BAD)?;
         ids.overrides.retain(|x| x.0 != id);
         ids.compounds.retire(id);
+        #[cfg(feature = "articulation")]
+        self.s.trees.retire_loop_body(id);
         self.s.custom.remove_body(id, &mut self.islands);
         self.s.passage.remove_body(id);
         self.take_unique(slot)?;
@@ -688,6 +692,8 @@ impl<P: WorldPos3> World3dCore<P> {
             rotation(q)?
         };
         self.validate_pose(&sim, p, q)?;
+        #[cfg(feature = "articulation")]
+        self.wake_loop_component(ArticulationLoopEndpoint3d::Body(id))?;
         if old.set_index == SET_STATIC {
             self.collect_static_body(sim)?;
             self.append_static_body(BodySim3d {

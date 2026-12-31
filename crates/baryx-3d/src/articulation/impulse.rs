@@ -267,14 +267,22 @@ impl ArticulationTree {
         linear: Vec3,
         angular: Vec3,
     ) -> Checked<()> {
-        let wide = |(i, arm): (usize, Vec3)| (i, DVec3::from(arm));
-        Self::project_wrench_into(
+        if second.is_some_and(|(i, _)| i == first.0) {
+            return Err(INVALID);
+        }
+        self.solve_contact_loads(
+            core::iter::once((first.0, first.1, linear, angular))
+                .chain(second.map(|(i, p)| (i, p, -linear, -angular))),
+        )
+    }
+    pub(super) fn solve_contact_loads(
+        &mut self,
+        loads: impl Iterator<Item = (usize, Vec3, Vec3, Vec3)>,
+    ) -> Checked<()> {
+        Self::project_loads(
             &self.links,
             &self.states,
-            wide(first),
-            second.map(wide),
-            linear,
-            angular,
+            loads.map(|(i, p, j, k)| (i, DVec3::from(p), j, k)),
             &mut self.work,
         )?;
         for (i, (w, previous)) in self.work.iter_mut().zip(&self.rnea_f).enumerate() {
@@ -326,6 +334,7 @@ impl ArticulationTree {
         let v = self.link_velocity(link)?;
         vector(v.linear + v.angular.cross(arm))
     }
+    #[cfg(test)]
     pub(crate) fn stage_contact(
         &mut self,
         first: (usize, Vec3),
@@ -352,6 +361,7 @@ impl ArticulationTree {
         }
         self.commit_impulses();
     }
+    #[cfg(test)]
     pub(crate) fn apply_contact_impulse(
         &mut self,
         first: (usize, Vec3),

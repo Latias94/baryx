@@ -4,7 +4,7 @@ use super::*;
 pub(in crate::world) struct Budget {
     pub(super) h: f32,
     pub(in crate::world) steps: u32,
-    pub(super) iters: u32,
+    pub(in crate::world) iters: u32,
     pub(super) initial_travel_sq: f32,
     pub(super) linear: Vec3,
     pub(super) angular: Vec3,
@@ -23,6 +23,15 @@ pub(in crate::world) struct Budget {
     pub(super) sample: bool,
     pub(super) motion: MotionLimits,
     pub(super) rotating: bool,
+}
+pub(super) fn linear_cap(motion: MotionLimits, bullet: bool) -> f32 {
+    if motion.linear != f32::MAX {
+        motion.linear
+    } else if bullet {
+        MAX_BULLET_LINEAR_SPEED_3D
+    } else {
+        MAX_LINEAR_SPEED_3D
+    }
 }
 impl Budget {
     #[inline]
@@ -101,13 +110,7 @@ impl Budget {
     }
     #[inline]
     pub(super) fn bounded_linear(&self, velocity: Vec3) -> Vec3 {
-        let cap = if self.motion.linear != f32::MAX {
-            self.motion.linear
-        } else if self.bullet {
-            MAX_BULLET_LINEAR_SPEED_3D
-        } else {
-            MAX_LINEAR_SPEED_3D
-        };
+        let cap = linear_cap(self.motion, self.bullet);
         clamp_vec3_speed(velocity, cap)
     }
 

@@ -1354,3 +1354,7 @@ fn locked_normal_hinge_push_is_continuous_as_inv_mass_approaches_zero() {
         "discontinuity as inv_mass -> 0+: locked={locked} near_zero={near_zero}"
     );
 }
+
+#[cfg(feature = "articulation")]
+#[path = "tree_scope_tests.rs"]
+mod tree_scope;

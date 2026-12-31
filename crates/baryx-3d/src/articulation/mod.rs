@@ -11,6 +11,8 @@ use core::f32::consts::PI;
 mod aba;
 mod ik;
 mod impulse;
+mod response;
+pub(crate) use response::{PreparedResponse, ResponseMode};
 mod kinematics;
 mod limits;
 mod spatial;

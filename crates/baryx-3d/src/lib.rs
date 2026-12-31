@@ -180,8 +180,9 @@ pub use geom::{
 };
 #[cfg(feature = "articulation")]
 pub use world::{
-    ArticulationId, ArticulationLinkId, ArticulationWrite3d, QueryTarget3d, UnifiedRayHit3d,
-    UnifiedShapeCastHit3d,
+    ArticulationId, ArticulationLinkId, ArticulationLoopDesc3d, ArticulationLoopEndpoint3d,
+    ArticulationLoopId, ArticulationLoopKind3d, ArticulationWrite3d, QueryTarget3d,
+    UnifiedRayHit3d, UnifiedShapeCastHit3d,
 };
 mod body;
 mod joint;

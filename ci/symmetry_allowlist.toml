@@ -93,6 +93,7 @@ only_3d = [
     "cast_ray_articulation",
     "cast_shape_articulation",
     "create_articulation",
+    "create_articulation_loop", "destroy_articulation_loop", "articulation_loop_count",
     "create_articulation_at",
     "destroy_articulation",
     "disable_articulation_self_collision_pair",

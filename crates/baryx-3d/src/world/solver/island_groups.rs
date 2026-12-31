@@ -7,12 +7,16 @@ pub(super) struct SolveComponents {
     pub(super) nodes: Vec<Node>,
     pub(super) budgets: SolveBudgets,
     has_kinematics: bool,
+    #[cfg(feature = "articulation")]
+    pub(super) scope: TreeScope,
 }
 #[derive(Default, Clone, Copy)]
 pub(super) struct Node {
     parent: usize,
     size: usize,
     excluded: bool,
+    #[cfg(feature = "articulation")]
+    coupled: bool,
     next: usize,
 }
 // Kinematics synchronize clocks but do not own dynamic writeback. Their
@@ -157,6 +161,98 @@ impl SolveComponents {
     }
 }
 
+#[cfg(feature = "articulation")]
+#[derive(Default)]
+pub(super) struct TreeScope {
+    reach: Vec<f32>,
+    bounds: Vec<Aabb3>,
+    excluded: Vec<bool>,
+    pub(super) custom_colors: bool,
+}
+
+#[cfg(feature = "articulation")]
+impl SolveComponents {
+    // Rigid graph edges already join contacts, joints and custom support
+    // writes. Mark their roots without joining clocks or iteration budgets.
+    pub(super) fn refresh_tree_scope<P: WorldPos3>(&mut self, s: &State<P>, dt: f32) -> Res<bool> {
+        let scope = &mut self.scope;
+        let awake = s.trees.any_awake();
+        if !awake && scope.excluded.is_empty() {
+            return Ok(false);
+        }
+        for node in &mut self.nodes {
+            node.coupled = false;
+        }
+        if awake {
+            s.trees.solver_envelopes(
+                s.config.speculative_distance,
+                &mut scope.reach,
+                &mut scope.bounds,
+            )?;
+            // Include even rows deferred until a common clock boundary.
+            for id in s.trees.coupled_bodies() {
+                let slot = s.slot(id)?;
+                if slot.set_index == SET_AWAKE {
+                    let root = self.nodes[slot.local_index as usize].parent;
+                    self.nodes[root].coupled = true;
+                }
+            }
+            if !scope.bounds.is_empty() {
+                for (i, b) in s.sets.awake_set.sims.iter().enumerate() {
+                    let root = self.nodes[i].parent;
+                    let slot = s.slot(b.id)?;
+                    if self.nodes[root].coupled
+                        || self.nodes[root].excluded
+                        || slot.body_type() != BodyType::Dynamic
+                    {
+                        continue;
+                    }
+                    // Bound travel after arbitrary constraint impulses, using
+                    // the same cap as Budget::integrate_position. Every fixture
+                    // may rotate through its entire COM-relative support ball.
+                    let speed = linear_cap(b.motion, slot.flags() & body_flags::IS_BULLET != 0);
+                    let mut next = b.head;
+                    while let Some(id) = next {
+                        let sh = s.shape(id)?;
+                        next = sh.next;
+                        let d = sh.data();
+                        if d.is_sensor || d.shape.is_empty() {
+                            continue;
+                        }
+                        let support = extent(b, d);
+                        let error =
+                            (b.center.abs() + d.local_transform.p.abs()) * (16. * f32::EPSILON);
+                        let half = Vec3::splat((support + speed * dt) * 1.01) + error;
+                        let center = b.position.to_dvec3().offset(b.rotation.rotate(b.center));
+                        let swept = Aabb3::from_f64_offset(Aabb3::new(-half, half), center);
+                        if matches!(d.shape.baked(), Shape3d::HalfSpace(_))
+                            || !half.is_finite()
+                            || scope.bounds.iter().any(|a| a.intersects(swept))
+                        {
+                            self.nodes[root].coupled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Compare the actual ownership partition, not coordinates, tree
+        // handles or the order in which contacts happened to be discovered.
+        let mut changed = false;
+        scope.excluded.resize(self.nodes.len(), false);
+        for (i, was) in scope.excluded.iter_mut().enumerate() {
+            let root = &self.nodes[self.nodes[i].parent];
+            let now = root.excluded || root.coupled;
+            changed |= now != *was;
+            *was = now;
+        }
+        if !awake {
+            scope.excluded.clear();
+        }
+        Ok(changed)
+    }
+}
+
 pub(super) const MAX_ISLAND_GROUP_BODIES: usize = 128;
 
 const GLOBAL: usize = usize::MAX;
@@ -215,17 +311,14 @@ impl<const W: usize> PartitionedIslandPlan<W> {
             }
         };
         for (node, (_, slot)) in topology.components.nodes.iter().zip(&topology.awake) {
-            if topology.components.nodes[node.parent].excluded {
+            let root = topology.components.nodes[node.parent];
+            #[cfg(feature = "articulation")]
+            let excluded = root.excluded || root.coupled;
+            #[cfg(not(feature = "articulation"))]
+            let excluded = root.excluded;
+            if excluded {
                 exclude(*slot);
             }
-        }
-        #[cfg(feature = "articulation")]
-        if s.trees.any_awake() {
-            // Later substeps can introduce new link contacts. Coupling writes
-            // global velocities, so no local copy may overwrite those impulses.
-            self.body_owner.fill((GLOBAL, 0));
-            self.built = true;
-            return Ok(());
         }
         for (_, slot) in &topology.awake {
             if slot.body_type() == BodyType::Kinematic {

@@ -83,6 +83,9 @@ impl<P: WorldPos3> Trees<P> {
                     || !self.failed_pair([e.body_a, e.body_b])
             });
         }
+        if events.quarantined.len() != first_failure {
+            self.store_loops();
+        }
         self.transaction.rigid.fill(None);
         // Healthy peers may have rebased before a later tree failed.
         for (tree, e) in self.entries.iter_mut().enumerate() {
@@ -103,7 +106,7 @@ impl<P: WorldPos3> Trees<P> {
                 && (!e.tree.is_floating() || gravity == Vec3::ZERO || e.supported)
             {
                 e.sleep_time = flush_subnormal_f32(e.sleep_time + dt);
-                if e.sleep_time >= cfg.sleep_time_threshold {
+                if e.sleep_time >= cfg.sleep_time_threshold && !self.loops.contains_tree(e.id) {
                     e.sleeping = true;
                     e.tree.zero_velocities();
                 }

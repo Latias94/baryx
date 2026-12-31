@@ -400,6 +400,7 @@ impl<P: WorldPos3> Trees<P> {
         self.shape_ids.is_valid(id.index, !id.generation)
     }
     pub(in crate::world) fn validate_invariants(&self, s: &State<P>) -> Res {
+        self.validate_loops(s)?;
         self.link_bvh.validate_invariants()?;
         check(self.entries.len() == self.ids.live_count())?;
         let mut seen_shapes = BTreeSet::new();
