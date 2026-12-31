@@ -257,3 +257,90 @@ fn parallel_filter_can_reject_unflagged_pairs() {
         assert!(speeds[1] > -0.1);
     }
 }
+
+#[test]
+fn mass_scale_checks_sign_before_flushing() {
+    fn field(scale: &mut ContactMassScale3d, inertia: bool) -> &mut f32 {
+        if inertia {
+            &mut scale.inv_inertia[1]
+        } else {
+            &mut scale.inv_mass[0]
+        }
+    }
+
+    let (w, floor, shapes) = scene(1, false);
+    let mut edit = SolverContact3d::from_slots(
+        w.s.shape(floor).unwrap(),
+        w.s.shape(shapes[0]).unwrap(),
+        Vec3::Y,
+        0.,
+        [0; 2],
+        &[],
+        w.combiners,
+    )
+    .unwrap();
+    for inertia in [false, true] {
+        for value in [-1e-25, -0., 1e-25, 1e-20] {
+            edit.mass_scale = ContactMassScale3d::default();
+            *field(&mut edit.mass_scale, inertia) = value;
+            if value < 0. {
+                assert_eq!(edit.validate(), Err(PhysicsError::InvalidParameter));
+            } else {
+                edit.validate().unwrap();
+                let expected: f32 = if value == 1e-20 { value } else { 0. };
+                assert_eq!(
+                    field(&mut edit.mass_scale, inertia).to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ordered_sweeps_survive_sleep_wake_permutation() {
+    for staged in [false, true] {
+        for churn in [false, true] {
+            let (mut w, floor, shapes) = scene(3, true);
+            for &shape in &shapes {
+                w.set_body_bullet(w.shape_owner(shape).unwrap(), staged)
+                    .unwrap();
+            }
+            w.set_shape_contact_hooks(floor, true).unwrap();
+            let first = w.shape_owner(shapes[0]).unwrap();
+            if churn {
+                w.set_body_sleeping(first, true).unwrap();
+                w.set_body_sleeping(first, false).unwrap();
+                w.set_body_linear_velocity(first, -Vec3::Y * 240.).unwrap();
+                assert_ne!(w.s.slot(first).unwrap().local_index, 0);
+            }
+            let probe = Probe::default();
+            w.step_with_hooks(DT, &InlineScheduler, &probe).unwrap();
+            let expected: Vec<_> = shapes.iter().map(|&s| [floor, s]).collect();
+            assert_eq!(*probe.ordered.borrow(), expected);
+            assert_eq!(*probe.notified.borrow(), expected);
+            assert_eq!(w.solver.tracks.bullets, staged);
+        }
+    }
+}
+
+#[test]
+fn quarantined_contact_is_not_reported_as_solved() {
+    let (mut w, floor, shapes) = scene(2, false);
+    w.set_shape_contact_hooks(floor, true).unwrap();
+    let doomed = w.shape_owner(shapes[0]).unwrap();
+    let good = w.shape_owner(shapes[1]).unwrap();
+    w.set_gravity(-Vec3::Y * 1e20).unwrap();
+    w.set_body_gravity_scale(doomed, 1e20).unwrap();
+    w.set_body_gravity_scale(good, 0.).unwrap();
+    let probe = Probe {
+        request: Some(floor),
+        ..Default::default()
+    };
+    w.step_with_hooks(DT, &InlineScheduler, &probe).unwrap();
+    assert_eq!(w.is_body_quarantined(doomed), Some(true));
+    assert_eq!(probe.modified.borrow().len(), 2);
+    let results = probe.solved.borrow();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].0.b.1, good);
+}

@@ -56,10 +56,13 @@ impl<P: WorldPos3> Trees<P> {
                 }
                 self.links_dirty = true;
                 e.wake();
-            } else if path.is_some() {
+                return Ok(true);
+            }
+            if path.is_some() {
                 e.tree.restore_step_checkpoint();
             }
-            Ok(true)
+            // A successful probe with zero effective mass committed no impulse.
+            Ok(false)
         })();
         match result {
             Err(error) if numerical_tree_error(error) => {

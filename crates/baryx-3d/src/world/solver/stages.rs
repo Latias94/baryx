@@ -419,7 +419,7 @@ impl<P: WorldPos3> Context<'_, P> {
                                 passage,
                                 self.layers,
                                 self.policy,
-                                false,
+                                step as f32 / steps as f32,
                             )?;
                         }
                         trees.prepare_trees(

@@ -194,7 +194,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn visit_relative_contacts_with_bodies(
         &self,
         origin: DVec3,
-        mut f: impl FnMut(&Pair, usize, &Manifold3d),
+        mut f: impl FnMut(&Pair, Option<usize>, &Manifold3d),
     ) {
         for c in ::core::iter::once(&self.s.contacts).chain(
             self.s
@@ -237,7 +237,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         p.normal_impulse = w.reported[i];
                         p.feature_id = FeatureId3d(w.ids[i]);
                     }
-                    f(pair, patch, &m);
+                    let active = ::core::ptr::eq(c, &self.s.contacts) && pair.sensor.is_none();
+                    f(pair, active.then_some(pair.start + patch), &m);
                 }
             }
         }

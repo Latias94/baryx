@@ -371,17 +371,14 @@ impl SolverContact3d {
         Ok(())
     }
     pub(super) fn validate(&mut self) -> Res {
+        self.mass_scale = self.mass_scale.validate_and_normalize(Self::EDIT_LIMIT)?;
         for value in [
             &mut self.friction,
             &mut self.restitution,
             &mut self.tangent_velocity,
             &mut self.rolling_resistance,
             &mut self.twist_resistance,
-        ]
-        .into_iter()
-        .chain(&mut self.mass_scale.inv_mass)
-        .chain(&mut self.mass_scale.inv_inertia)
-        {
+        ] {
             finite(value.is_finite())?;
             *value = flush_subnormal_f32(*value);
             check(abs_f32(*value) <= Self::EDIT_LIMIT)?;
@@ -404,8 +401,7 @@ impl SolverContact3d {
             }
         }
         check(
-            self.mass_scale.is_valid()
-                && self.rolling_resistance >= 0.
+            self.rolling_resistance >= 0.
                 && self.twist_resistance >= 0.
                 && self.friction >= 0.
                 && (0.0..=1.).contains(&self.restitution)
@@ -864,12 +860,36 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
 }
+// A sensor only needs one overlapping primitive. Avoid allocating the
+// temporary mesh aggregation buffers used for a deepest-patch query.
+pub(super) fn sensor_overlap(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    mode: SimdMode,
+) -> bool {
+    if !a.is_concave() && !b.is_concave() {
+        return geom::overlap_shape_3d(a, ta, b, tb, mode);
+    }
+    let (query, start, target, end) = if a.is_concave() {
+        (b, tb, a, ta)
+    } else {
+        (a, ta, b, tb)
+    };
+    let mut overlap = false;
+    geom::manifold::visit_contact_patches_3d(query, start, target, end, 0., mode, |_, _, _| {
+        overlap = true
+    });
+    overlap
+}
+
 mod edits;
 #[cfg(test)]
 mod scope_tests;
 #[derive(Default)]
 pub(super) struct HookCache {
-    pub(super) swept_sensors: Vec<(f32, SensorEvent)>,
+    pub(super) swept_sensors: Vec<(f32, SensorEvent, ccd::SensorLeg)>,
     edits: edits::Edits,
     report_solved_count: usize,
     solved: Vec<(ContactContext3d, ContactImpulse3d)>,
@@ -932,7 +952,18 @@ impl HookCache {
         self.solved
             .retain(|(pair, _)| !trees.failed_pair([pair.a.1, pair.b.1]));
     }
-    pub(super) fn publish_solved(&mut self, h: &dyn PhysicsHooks3d) {
+    pub(super) fn publish_solved(
+        &mut self,
+        h: &dyn PhysicsHooks3d,
+        quarantined: &[QuarantineEvent],
+    ) {
+        if !quarantined.is_empty() {
+            self.solved.retain(|(pair, _)| {
+                !quarantined
+                    .iter()
+                    .any(|e| e.body_id == pair.a.1 || e.body_id == pair.b.1)
+            });
+        }
         if self.solved.is_empty() {
             return;
         }
@@ -953,36 +984,36 @@ impl HookCache {
     // patch. Reuse only that triangle's decision, never a neighboring material
     // or a different primitive from the same mesh.
     pub(super) fn mesh_sweep_patch(&self, witness: &SolverContact3d) -> Option<usize> {
+        self.mesh_patch(
+            witness.shapes,
+            witness.subshapes[0],
+            witness.subshape_materials,
+        )
+    }
+    fn mesh_patch(
+        &self,
+        shapes: [ShapeId; 2],
+        subshape: [u32; 2],
+        materials: [u16; 2],
+    ) -> Option<usize> {
         self.edits
-            .from(Some((witness.shapes, 0)))
-            .take_while(|((pair, _), edit)| *pair == witness.shapes && edit.from_manifold)
+            .from(Some((shapes, 0)))
+            .take_while(|((pair, patch), _)| *pair == shapes && *patch < 8)
             .find_map(|((_, patch), edit)| {
-                (edit.subshape_materials == witness.subshape_materials
-                    && edit.subshapes[..edit.point_count as usize].contains(&witness.subshapes[0]))
+                (edit.from_manifold
+                    && edit.subshape_materials == materials
+                    && edit.subshapes[..edit.point_count as usize].contains(&subshape))
                 .then_some(*patch)
             })
     }
-    pub(super) fn solved_edit(
+    pub(super) fn can_occlude_mesh_primitive(
         &self,
         shapes: [ShapeId; 2],
-        patch: usize,
-    ) -> Option<&SolverContact3d> {
-        self.edits
-            .from(Some((shapes, 0)))
-            .take_while(|entry| entry.0.0 == shapes)
-            .map(|(_, edit)| edit)
-            .filter(|edit| edit.solves())
-            .nth(patch)
-    }
-
-    #[cfg(feature = "articulation")]
-    pub(super) fn link_overlaps(&self, out: &mut Vec<SensorEvent>) {
-        out.extend(
-            self.edits
-                .from(None)
-                .filter(|(_, edit)| edit.separation <= 0.)
-                .filter_map(|(_, edit)| edit.sensor_event()),
-        );
+        subshape: [u32; 2],
+        materials: [u16; 2],
+    ) -> bool {
+        self.mesh_patch(shapes, subshape, materials)
+            .is_some_and(|patch| self.can_occlude(shapes, patch))
     }
     // Sweeps and link rows can be discovered after the ordered discrete pass.
     pub fn apply_immediate(

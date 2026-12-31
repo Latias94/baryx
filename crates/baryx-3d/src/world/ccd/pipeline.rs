@@ -62,7 +62,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // A hook can turn either endpoint into the canonical sensor. Ignore
         // provisional casts beyond a solid stop and leave endpoint overlaps
         // to the discrete table. publish_passes orders and deduplicates hits.
-        for &(time, e) in &self.broad.hook_cache.swept_sensors {
+        for &(time, e, leg) in &self.broad.hook_cache.swept_sensors {
             if self
                 .s
                 .sensors
@@ -78,7 +78,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     let index = slot.local_index as usize;
                     Ok((
                         &self.finalized[index].as_ref().ok_or(BAD)?.sim,
-                        self.broad.ccd.solid_time[index],
+                        match leg {
+                            SensorLeg::Slide(source) if source == id => {
+                                self.broad.ccd.bends[index].map_or(0., |bend| bend.until)
+                            }
+                            _ => self.broad.ccd.solid_time[index],
+                        },
                     ))
                 } else {
                     Ok((self.s.sim(slot), 1.))
@@ -96,7 +101,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let desc = self.s.shape(rigid)?.data();
                     let origin = instance(sim, desc);
                     let (target, pose) = self.s.trees.collider_at(link, origin)?;
-                    if !geom::overlap_shape_3d(
+                    if !hooks::sensor_overlap(
                         &desc.shape,
                         relative_instance(sim, desc, origin),
                         &target.shape,
@@ -110,7 +115,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let (a, ta) = endpoint(e.sensor_body)?;
             let (b, tb) = endpoint(e.visitor_body)?;
-            if time >= min_f32(ta, tb) {
+            if !matches!(leg, SensorLeg::Projection) && time >= min_f32(ta, tb) {
                 continue;
             }
             let da = self.s.shape(e.sensor_shape)?.data();
@@ -118,7 +123,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let origin = contact_origin(a, da, b, db);
             let x = LocalFrameCollider3d::new(a, da, origin);
             let y = LocalFrameCollider3d::new(b, db, origin);
-            if !geom::overlap_shape_3d(
+            if !hooks::sensor_overlap(
                 x.shape(da),
                 x.pose,
                 y.shape(db),
@@ -610,7 +615,9 @@ impl<P: WorldPos3> World3dCore<P> {
         self.broad.ccd.states.resize(len, BodyState3d::default());
         self.broad.ccd.hits.resize(len, Ok(None));
         if ordered {
-            for i in 0..len {
+            self.broad.ccd.order_sources(&self.s.sets.awake_set.sims);
+            for rank in 0..len {
+                let i = self.broad.ccd.ordered_sources[rank];
                 let b = self.s.sets.awake_set.sims[i];
                 let v = self.s.sets.awake_set.states[i];
                 self.broad.ccd.states[i] = v;

@@ -456,6 +456,10 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.hook_cache.commit(&mut self.s.passage);
         }
         self.refresh_passage()?;
+        #[cfg(feature = "articulation")]
+        if hooks.is_some() && !self.s.trees.is_empty() {
+            self.s.commit_link_sensors(&mut self.events)?;
+        }
         self.s.sensors.publish_passes(&mut self.events);
         self.s.pending.finish(&mut self.events);
         // Hash the prospective publication before advancing any public clocks or moves.
@@ -480,7 +484,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 .record(next_tick, DeterminismStage::PostSleepAndEvents, digest);
         }
         if let Some(h) = hooks {
-            self.broad.hook_cache.publish_solved(h);
+            self.broad
+                .hook_cache
+                .publish_solved(h, &self.events.quarantined);
         }
         debug_assert!(
             self.s

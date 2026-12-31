@@ -233,7 +233,7 @@ impl<P: WorldPos3> World3dCore<P> {
 
         if flags.contacts || flags.contact_impulses || flags.surface_motion {
             let camera = origin.to_dvec3();
-            self.visit_relative_contacts_with_bodies(camera, |pair, patch, m| {
+            self.visit_relative_contacts_with_bodies(camera, |pair, active_index, m| {
                 let [ba, bb] = pair.bodies;
                 let color = if flags.graph_colors {
                     let c = colorer.assign(dyn_body(ba), dyn_body(bb));
@@ -276,7 +276,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 if flags.surface_motion
                     && !self.broad.relink
-                    && let Some(edit) = self.broad.hook_cache.solved_edit(pair.shapes, patch)
+                    && let Some(edit) = active_index.and_then(|i| self.broad.modified(i))
+                    && edit.shapes == pair.shapes
                     && let Ok((velocity, _)) = edit.surface_at(camera, center)
                 {
                     arrow(velocity * 0.25, 0x26c6daff);
