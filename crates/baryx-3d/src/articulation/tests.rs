@@ -741,3 +741,53 @@ fn multibody_ik_projects_initial_overshoot_and_escapes_asymmetric_collinear_sing
     assert!(ori_res.converged);
     assert_eq!(ori_arm.joint_state(1).unwrap().position, 0.0);
 }
+
+#[test]
+fn prepared_point_columns_match_direct_aba_before_and_after_integration() {
+    let mut tree = three_link_arm(None);
+    assert_eq!(tree.response_mode(0.01), ResponseMode::Linear);
+    let mut columns = Vec::with_capacity(6 * tree.link_count());
+    let impulse = Vec3::new(0.3, -0.7, 0.4);
+    let torque = Vec3::new(-0.2, 0.1, 0.5);
+    for _ in 0..2 {
+        for second in [None, Some((1, Vec3::new(0.1, 0.3, 0.2)))] {
+            let first = (3, Vec3::new(-0.1, 0.2, 0.3));
+            columns.clear();
+            let responses = [false, true].map(|angular| {
+                let prepared = tree
+                    .prepare_response(first, second, angular, &mut columns)
+                    .unwrap();
+                for dir in [Vec3::X, Vec3::Y, Vec3::Z, impulse.normalize_or_zero()] {
+                    let direct = tree.contact_response(first, second, dir, angular).unwrap();
+                    assert!(abs_f32(prepared.inverse(dir).unwrap() - direct) < 2e-6);
+                }
+                Some(prepared)
+            });
+            assert_eq!(columns.len(), 6 * tree.link_count());
+            let mut direct = tree.clone();
+            direct
+                .apply_contact_impulse(first, second, impulse, torque)
+                .unwrap();
+            tree.stage_prepared(responses, &columns, impulse, torque)
+                .unwrap();
+            tree.commit_contact();
+            for i in 0..tree.link_count() {
+                let a = tree.link_velocity(i).unwrap();
+                let b = direct.link_velocity(i).unwrap();
+                assert!(
+                    (a.linear - b.linear).length() < 2e-6
+                        && (a.angular - b.angular).length() < 2e-6
+                );
+            }
+        }
+        tree.substep(0.01, -Vec3::Y).unwrap();
+    }
+    assert_eq!(
+        three_link_arm(Some((-3., 3.))).response_mode(0.01),
+        ResponseMode::Linear
+    );
+    assert_eq!(
+        three_link_arm(Some((-0.01, 0.01))).response_mode(0.01),
+        ResponseMode::StopAware
+    );
+}

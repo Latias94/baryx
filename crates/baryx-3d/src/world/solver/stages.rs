@@ -151,7 +151,15 @@ impl<P: WorldPos3> Context<'_, P> {
         let verified: [Option<VerifiedColorPairs<'_, W>>; 33] =
             from_fn(|stage| pack.verified.stage_proof(stage));
         let steps = self.budget.iter().map(|r| r.steps).max().unwrap_or(0);
-        let iters = self.budget.iter().map(|r| r.iters).max().unwrap_or(1);
+        // Local groups already ran their own iteration loops.
+        let iters = self
+            .budget
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !local(*i))
+            .map(|(_, r)| r.iters)
+            .max()
+            .unwrap_or(1);
         #[cfg(feature = "articulation")]
         let (steps, iters) = if TREES {
             (
@@ -423,6 +431,13 @@ impl<P: WorldPos3> Context<'_, P> {
                                 step as f32 / steps as f32,
                             )?;
                         }
+                        // A local group already owns its entire tick. Verify
+                        // the envelope invariant before any global scatter.
+                        debug_assert!(trees.contact_bodies().all(|id| {
+                            rigid.slot(id).is_ok_and(|slot| {
+                                slot.set_index != SET_AWAKE || !local(slot.local_index as usize)
+                            })
+                        }));
                         trees.prepare_trees(
                             step, self.graph, custom, &rigid, states, budgets, gravity, events,
                         )?;
@@ -552,7 +567,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 }
                 #[cfg(feature = "articulation")]
                 if TREES {
-                    gang.serial(|| trees.integrate_poses(step, states, events))?;
+                    gang.serial(|| trees.integrate_poses(step, states, events, &rigid))?;
                 }
                 for i in 0..iters {
                     dispatch_pass!(Relax, step, i);

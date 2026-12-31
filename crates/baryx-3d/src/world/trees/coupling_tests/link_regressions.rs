@@ -192,20 +192,7 @@ fn concentric_hinges_keep_early_curvature_for_eccentric_fixture() {
 
 #[test]
 fn unloading_stop_response_matches_velocity_scatter() {
-    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
-    let link = tree
-        .add_link(
-            0,
-            Transform3::IDENTITY,
-            LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE),
-            ArticulationJoint::Prismatic {
-                axis: Vec3::X,
-                limits: Some((0., 1.)),
-                drive: None,
-            },
-            JointState::default(),
-        )
-        .unwrap();
+    let (mut tree, link) = slider_at_stop();
     let end = (link, Vec3::ZERO);
     tree.apply_contact_impulse(end, None, -Vec3::X * 1.5, Vec3::ZERO)
         .unwrap();
@@ -236,7 +223,10 @@ fn failed_second_tree_stage_does_not_publish_first_impulse() {
     };
     *arm = Vec3::splat(f32::NAN);
     let second = *second;
+    t.transaction.response.invalidate();
     let mut v = Velocities {
+        scratch: &mut t.transaction.response,
+        row: 0,
         entries: &mut t.entries,
         targets: &mut t.targets,
         awake: &mut [],
@@ -664,4 +654,178 @@ fn scaled_link_load_is_reported_but_cannot_seed_identity_response() {
         )
     };
     assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn tree_iterations_follow_only_the_contact_endpoint() {
+    let run = |extra, near, distance| {
+        let mut w = world();
+        let link = moving_link(
+            &mut w,
+            Vec3::ZERO,
+            Vec3::new(1., -3., 0.),
+            Vec3::Z * 2.,
+            ball(0.5),
+        );
+        let mut d = BodyDesc3d::dynamic_at(-Vec3::Y * 0.94);
+        d.extra_solver_iterations = near;
+        let id = w.create_body(d).unwrap();
+        w.attach_shape(id, ball(0.5)).unwrap();
+        let mut far = BodyDesc3d::dynamic_at(Vec3::X * distance);
+        far.extra_solver_iterations = extra;
+        let other = w.create_body(far).unwrap();
+        w.attach_shape(other, ball(0.5)).unwrap();
+        w.step(0.01).unwrap();
+        let t = &w.s.trees;
+        assert_eq!(
+            t.transaction.response.rows[0].iters,
+            1 + near.max(w.s.config.extra_solver_iterations)
+        );
+        let c = t.cache[0];
+        assert!(c.lambda > 0.);
+        (
+            c.lambda,
+            c.tangent,
+            w.body_velocity(id),
+            w.articulation_link_velocity(link).unwrap(),
+            w.articulation_link_pose(link).unwrap(),
+        )
+    };
+    // The global pass limit grows for the first unrelated island. The
+    // second island runs its iterations in a separate local group.
+    for distance in [4., 100.] {
+        assert_eq!(run(0, 0, distance), run(9, 0, distance));
+        assert_eq!(run(0, 3, distance), run(9, 3, distance));
+    }
+}
+
+#[test]
+fn relax_rotates_anisotropic_rigid_inertia_with_the_contact_arm() {
+    let mut w = world();
+    moving_link(&mut w, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, ball(0.5));
+    let mut d = BodyDesc3d::dynamic_at(Vec3::Y);
+    d.angular_velocity = Vec3::Z * 100.;
+    let body = w.create_body(d).unwrap();
+    w.attach_shape(body, ball(0.5)).unwrap();
+    let diagonal = Vec3::new(1., 4., 9.);
+    w.set_body_mass_properties(body, 1., Vec3::ZERO, SymMat3::from_diagonal(diagonal))
+        .unwrap();
+    w.step(0.01).unwrap();
+    let q = w.body_transform(body).unwrap().q;
+    let (inertia, arm) = w.s.trees.rows[0]
+        .ends
+        .iter()
+        .find_map(|e| match e {
+            End::Body { inertia, arm, .. } => Some((*inertia, *arm)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(abs_f32(inertia.xy) > 0.25);
+    assert!((arm - q.rotate(-Vec3::Y * 0.5)).length() < 1e-6);
+    for (axis, moment) in [(Vec3::X, 1.), (Vec3::Y, 4.), (Vec3::Z, 9.)] {
+        let n = q.rotate(axis);
+        assert!((inertia.mul_vec3(n) - n * (1. / moment)).length() < 1e-6);
+    }
+}
+
+#[test]
+fn stable_custom_tree_support_keeps_distant_rigid_plan() {
+    let mut w = world();
+    supported_chassis(&mut w);
+    let far = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::X * 100.))
+        .unwrap();
+    w.attach_shape(far, ball(0.5)).unwrap();
+    for _ in 0..3 {
+        w.step(0.001).unwrap();
+    }
+    assert!(w.step_profile().reused_solver_plan);
+    assert_eq!(w.step_profile().island_groups, 1);
+}
+
+fn slider_at_stop() -> (ArticulationTree, usize) {
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    let link = tree
+        .add_link(
+            0,
+            Transform3::IDENTITY,
+            LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE),
+            ArticulationJoint::Prismatic {
+                axis: Vec3::X,
+                limits: Some((0., 1.)),
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+    (tree, link)
+}
+
+#[test]
+fn world_row_recomputes_response_after_each_stop_reaction() {
+    let mut w = world();
+    let (tree, link) = slider_at_stop();
+    let id = w.create_articulation(tree).unwrap();
+    let slider = w.articulation_link(id, link).unwrap();
+    w.attach_articulation_shape(slider, ball(0.5)).unwrap();
+    let wall = w.create_body(BodyDesc3d::static_at(-Vec3::X)).unwrap();
+    w.attach_shape(wall, ball(0.5)).unwrap();
+    w.step(0.01).unwrap();
+    let t = &mut w.s.trees;
+    let row = &t.rows[0];
+    let dir = if matches!(row.ends[0], End::Link { .. }) {
+        Vec3::X
+    } else {
+        -Vec3::X
+    };
+    let mut v = Velocities {
+        scratch: &mut t.transaction.response,
+        row: 0,
+        entries: &mut t.entries,
+        targets: &mut t.targets,
+        awake: &mut [],
+        late: &mut [],
+        failed_tree: None,
+    };
+    row.apply(&mut v, dir * (-1.5), Vec3::ZERO).unwrap();
+    for expected in [0., 0.5] {
+        let k = row.inverse(&mut v, dir, false).unwrap();
+        assert_eq!(k, expected);
+        let before = row.relative(&mut v, false).unwrap();
+        row.apply(&mut v, dir, Vec3::ZERO).unwrap();
+        let after = row.relative(&mut v, false).unwrap();
+        assert_eq!((after - before).dot(dir), expected);
+    }
+}
+
+#[test]
+fn grouped_support_scatter_preserves_small_rate_and_stages_all_trees() {
+    let mut w = world();
+    let [a, b] = hinged_pair(&mut w, 2., 0., 1.);
+    let other = moving_link(&mut w, Vec3::Y * 5., Vec3::ZERO, Vec3::ZERO, ball(0.5));
+    let t = &mut w.s.trees;
+    t.targets.resize(2, TreeStep::Coupled([0.; 6]));
+    // Equal and opposite torques must cancel before rounding to f32.
+    let loads = |link| {
+        (
+            Vec3::ZERO,
+            if link == a {
+                Vec3::Z * 1e9
+            } else {
+                -Vec3::Z * 1e9
+            },
+        )
+    };
+    t.scatter_supports(&[(0, a), (0, b)], loads).unwrap();
+    assert_eq!(t.entries[0].tree.joint_state(a.1).unwrap().velocity.x, 1.);
+    let failed = t.scatter_supports(&[(0, a), (1, other)], |link| {
+        if link == other {
+            (Vec3::splat(f32::NAN), Vec3::ZERO)
+        } else {
+            loads(link)
+        }
+    });
+    assert!(failed.is_err());
+    assert_eq!(t.entries[0].tree.joint_state(a.1).unwrap().velocity.x, 1.);
+    assert!(matches!(t.targets[0], TreeStep::Coupled(x) if x == [0.; 6]));
 }

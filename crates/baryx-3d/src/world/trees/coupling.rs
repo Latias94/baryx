@@ -78,104 +78,9 @@ impl<P: WorldPos3> Trees<P> {
     }
 }
 
-struct Velocities<'a, P> {
-    entries: &'a mut [Entry<P>],
-    targets: &'a mut [TreeStep],
-    awake: &'a mut [BodyState3d],
-    late: &'a mut [(BodyId, BodyState3d, u32)],
-    failed_tree: Option<usize>,
-}
-impl<P: WorldPos3> Velocities<'_, P> {
-    fn check_tree<T>(&mut self, tree: usize, result: Res<T>) -> Res<T> {
-        if matches!(&result, Err(e) if numerical_tree_error(*e)) {
-            self.failed_tree = Some(tree);
-        }
-        result
-    }
-    fn state(&mut self, i: usize) -> &mut BodyState3d {
-        if i < self.awake.len() {
-            &mut self.awake[i]
-        } else {
-            &mut self.late[i - self.awake.len()].1
-        }
-    }
-    fn velocity(&mut self, end: End, angular: bool) -> Res<Vec3> {
-        match end {
-            End::Link {
-                tree, link, arm, ..
-            } => {
-                let t = &self.entries[tree].tree;
-                let result = if angular {
-                    t.link_velocity(link).map(|v| v.angular)
-                } else {
-                    t.velocity_at_arm(link, arm)
-                };
-                self.check_tree(tree, result)
-            }
-            End::Body { index, arm, .. } => {
-                let Some(i) = index else {
-                    return Ok(Vec3::ZERO);
-                };
-                let v = self.state(i);
-                Ok(if angular {
-                    v.ang_vel
-                } else {
-                    v.lin_vel + v.ang_vel.cross(arm)
-                })
-            }
-        }
-    }
-    fn inverse(&mut self, end: End, n: Vec3, angular: bool) -> Res<f32> {
-        match end {
-            End::Link {
-                tree, link, arm, ..
-            } => {
-                let t = &mut self.entries[tree].tree;
-                let result = t.contact_response((link, arm), None, n, angular);
-                self.check_tree(tree, result)
-            }
-            End::Body {
-                arm, mass, inertia, ..
-            } => {
-                let torque = if angular { n } else { arm.cross(n) };
-                Ok(torque.dot(inertia.mul_vec3(torque))
-                    + if angular { 0. } else { n.dot(product(mass, n)) })
-            }
-        }
-    }
-    fn apply(&mut self, end: End, p: Vec3, t: Vec3) -> Res {
-        if p == Vec3::ZERO && t == Vec3::ZERO {
-            return Ok(());
-        }
-        match end {
-            End::Link {
-                tree, link, arm, ..
-            } => {
-                let model = &mut self.entries[tree].tree;
-                let result = model
-                    .apply_contact_impulse((link, arm), None, p, t)
-                    .and_then(|_| model.link_world_pose(0));
-                let root = self.check_tree(tree, result)?.p;
-                let pivot = self.entries[tree].tree.link_world_pose(link)?.p;
-                self.targets[tree].add_load(pivot, root, arm, p, t)?;
-            }
-            End::Body {
-                index: Some(i),
-                arm,
-                mass,
-                inertia,
-                ..
-            } => {
-                let v = self.state(i);
-                v.lin_vel += product(mass, p);
-                v.ang_vel += inertia.mul_vec3(arm.cross(p) + t);
-                finite(v.lin_vel.is_finite() && v.ang_vel.is_finite())?;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-}
+#[path = "response.rs"]
+pub(super) mod response;
+use response::Velocities;
 fn capped(v: Vec3, limit: f32) -> Vec3 {
     if v.length_squared() > limit * limit {
         v.normalize_or_zero() * limit
@@ -239,122 +144,6 @@ impl Row {
             }
         }
         (steps, h)
-    }
-    fn relative<P: WorldPos3>(&self, v: &mut Velocities<'_, P>, angular: bool) -> Res<Vec3> {
-        Ok(v.velocity(self.ends[0], angular)? - v.velocity(self.ends[1], angular)?)
-    }
-    // Link responses are already reduced to a point or angular constraint.
-    // Rigid endpoints carry their scaled tensor and linear mass directly.
-    fn link_scale(&self, side: usize, angular: bool) -> f32 {
-        if matches!(self.ends[side], End::Body { .. }) {
-            1.
-        } else if angular {
-            self.scale.inv_inertia[side]
-        } else {
-            self.scale.inv_mass[side]
-        }
-    }
-    fn inverse<P: WorldPos3>(&self, v: &mut Velocities<'_, P>, n: Vec3, angular: bool) -> Res<f32> {
-        if let [
-            End::Link {
-                tree: ta,
-                link: la,
-                arm: pa,
-                ..
-            },
-            End::Link {
-                tree: tb,
-                link: lb,
-                arm: pb,
-                ..
-            },
-        ] = self.ends
-            && ta == tb
-        {
-            let t = &mut v.entries[ta].tree;
-            let response = t.contact_response((la, pa), Some((lb, pb)), n, angular);
-            return Ok(v.check_tree(ta, response)? * self.paired_scale(angular));
-        }
-        Ok(
-            v.inverse(self.ends[0], n, angular)? * self.link_scale(0, angular)
-                + v.inverse(self.ends[1], -n, angular)? * self.link_scale(1, angular),
-        )
-    }
-    // Self-collision has a single internal impulse and must preserve momentum.
-    fn paired_scale(&self, angular: bool) -> f32 {
-        self.link_scale(0, angular) * 0.5 + self.link_scale(1, angular) * 0.5
-    }
-    fn apply<P: WorldPos3>(&self, v: &mut Velocities<'_, P>, p: Vec3, t: Vec3) -> Res {
-        if p == Vec3::ZERO && t == Vec3::ZERO {
-            return Ok(());
-        }
-        if let [
-            End::Link {
-                tree: ta,
-                link: la,
-                arm: pa,
-                ..
-            },
-            End::Link {
-                tree: tb,
-                link: lb,
-                arm: pb,
-                ..
-            },
-        ] = self.ends
-            && ta == tb
-        {
-            // Self-collision is internal to tree `ta`: equal-and-opposite impulses
-            // at the same contact point preserve total tree momentum automatically.
-            let result = v.entries[ta].tree.apply_contact_impulse(
-                (la, pa),
-                Some((lb, pb)),
-                p * self.paired_scale(false),
-                t * self.paired_scale(true),
-            );
-            return v.check_tree(ta, result);
-        }
-        // Independent trees have distinct ABA scratch. Stage both solves and
-        // both momentum targets before publishing either side of the row.
-        if let [End::Link { tree: a, .. }, End::Link { tree: b, .. }] = self.ends {
-            let mut targets = [v.targets[a], v.targets[b]];
-            for (side, end) in self.ends.iter().enumerate() {
-                if let End::Link {
-                    tree, link, arm, ..
-                } = *end
-                {
-                    let sign = if side == 0 { 1. } else { -1. };
-                    let j = p * (sign * self.link_scale(side, false));
-                    let k = t * (sign * self.link_scale(side, true));
-                    let model = &mut v.entries[tree].tree;
-                    let result = model.stage_contact((link, arm), None, j, k).and_then(|()| {
-                        targets[side].add_load(
-                            model.link_world_pose(link)?.p,
-                            model.link_world_pose(0)?.p,
-                            arm,
-                            j,
-                            k,
-                        )
-                    });
-                    v.check_tree(tree, result)?;
-                }
-            }
-            for (tree, target) in [a, b].into_iter().zip(targets) {
-                v.entries[tree].tree.commit_contact();
-                v.targets[tree] = target;
-            }
-            return Ok(());
-        }
-        v.apply(
-            self.ends[0],
-            p * self.link_scale(0, false),
-            t * self.link_scale(0, true),
-        )?;
-        v.apply(
-            self.ends[1],
-            -p * self.link_scale(1, false),
-            -t * self.link_scale(1, true),
-        )
     }
     fn warm<P: WorldPos3>(&mut self, v: &mut Velocities<'_, P>, cfg: SolverConfig, h: f32) -> Res {
         let n = self.cache.n;
@@ -866,6 +655,12 @@ impl<P: WorldPos3> Trees<P> {
             custom,
             step,
         );
+        t.transaction.response.begin(
+            &t.rows,
+            &t.entries,
+            budgets,
+            1 + rigid.config.extra_solver_iterations,
+        )?;
         t.order.sort_unstable();
         for (e, target) in t.entries.iter_mut().zip(&mut t.targets) {
             if !e.quarantined
@@ -969,25 +764,32 @@ impl<P: WorldPos3> Trees<P> {
         iter: u32,
         events: &mut StepEvents,
     ) -> Res {
-        let mut v = Velocities {
-            entries: &mut self.entries,
-            targets: &mut self.targets,
-            awake: states,
-            late: &mut self.late,
-            failed_tree: None,
-        };
         while let Some(&(s, i)) = self.order.get(*cursor)
             && s < stage
         {
             let row = &mut self.rows[i];
             *cursor += 1;
-            if row
-                .ends
-                .iter()
-                .any(|end| matches!(end, End::Link { tree, .. } if v.entries[*tree].quarantined || self.transaction.blocked(*tree)))
+            if matches!(pass, solver::Pass::Push | solver::Pass::Relax)
+                && iter >= self.transaction.response.rows[i].iters
             {
                 continue;
             }
+            if row
+                .ends
+                .iter()
+                .any(|end| matches!(end, End::Link { tree, .. } if self.entries[*tree].quarantined || self.transaction.blocked(*tree)))
+            {
+                continue;
+            }
+            let mut v = Velocities {
+                entries: &mut self.entries,
+                targets: &mut self.targets,
+                awake: states,
+                late: &mut self.late,
+                failed_tree: None,
+                scratch: &mut self.transaction.response,
+                row: i,
+            };
             for end in row.ends {
                 if let End::Body { index: Some(i), .. } = end
                     && end.is_movable()
@@ -1008,7 +810,8 @@ impl<P: WorldPos3> Trees<P> {
                 Err(error) if numerical_tree_error(error) => {
                     if let Some(tree) = v.failed_tree.take() {
                         v.entries[tree].quarantine(events);
-                        self.transaction.rollback(tree, v.entries, v.awake, v.late);
+                        self.transaction
+                            .rollback(tree, &mut self.entries, states, &mut self.late);
                         continue;
                     } else {
                         for end in row.ends {
@@ -1032,6 +835,16 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
+    fn integrate_late(&mut self, step: u32) {
+        for (_, v, steps) in &mut self.late {
+            if step >= *steps {
+                continue;
+            }
+            let h_late = self.dt / *steps as f32;
+            v.delta_pos += v.lin_vel * h_late;
+            solver::integrate_rotation(v, h_late, false);
+        }
+    }
     // Integrates articulation poses + FK + coupled joint limits at the rigid Integrate
     // boundary (BEFORE Pass::Relax), then updates row gaps and contact lever arms.
     pub(in crate::world) fn integrate_poses(
@@ -1039,6 +852,7 @@ impl<P: WorldPos3> Trees<P> {
         step: u32,
         states: &mut [BodyState3d],
         events: &mut StepEvents,
+        rigid: &RigidBodies<'_, P>,
     ) -> Res {
         for (tree, (e, &target)) in self.entries.iter_mut().zip(&self.targets).enumerate() {
             if !e.sleeping && !e.quarantined && step < e.steps && !self.transaction.blocked(tree) {
@@ -1068,14 +882,8 @@ impl<P: WorldPos3> Trees<P> {
         if self.sampling {
             self.sample_sweeps(Some(step))?;
         }
-        for (_, v, steps) in &mut self.late {
-            if step >= *steps {
-                continue;
-            }
-            let h_late = self.dt / *steps as f32;
-            v.delta_pos += v.lin_vel * h_late;
-            solver::integrate_rotation(v, h_late, false);
-        }
+        self.integrate_late(step);
+        self.transaction.response.invalidate();
         let awake_len = states.len();
         for &(_, i) in &self.order {
             let r = &mut self.rows[i];
@@ -1101,6 +909,8 @@ impl<P: WorldPos3> Trees<P> {
                         local_arm,
                         prev_delta_pos,
                         base_rot,
+                        id,
+                        inertia,
                         ..
                     } => {
                         let st = if *idx < awake_len {
@@ -1109,6 +919,13 @@ impl<P: WorldPos3> Trees<P> {
                             self.late[*idx - awake_len].1
                         };
                         let new_rot = st.delta_rot * *base_rot;
+                        let slot = rigid.slot(*id)?;
+                        let mut body = Rigid {
+                            inv_i: rigid.sim(slot).world_inv_i(slot.locked_axes().0, new_rot),
+                            ..Default::default()
+                        };
+                        hooks::apply_mass_scale(r.scale, &mut body, side);
+                        *inertia = body.inv_i;
                         let new_arm = new_rot.rotate(*local_arm);
                         dp[side] = (st.delta_pos - *prev_delta_pos) + (new_arm - *arm);
                         *arm = new_arm;
@@ -1323,6 +1140,7 @@ impl<P: WorldPos3> Trees<P> {
 }
 
 mod finish;
+mod scope;
 
 #[cfg(test)]
 #[path = "coupling_tests.rs"]

@@ -145,19 +145,35 @@ impl<P: WorldPos3> World3dCore<P> {
         let g = &mut self.islands;
         let graph = &mut self.solver.graph;
         let topology = &mut self.solver.prepared.topology;
-        // Custom blocks and awake articulated rows can reserve colors independently
-        // of rigid endpoints. Rebuild throughout those epochs and on exit.
+        // Tree rows reserve colors on a private graph copy. Custom blocks
+        // reserve on the live graph, so refresh those colors independently.
         let active_custom = s.custom.has_active(s);
         let cacheable = !active_custom;
         #[cfg(feature = "articulation")]
-        let cacheable = cacheable && !s.trees.any_awake();
-        let reuse = topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !relinked;
-        if !reuse {
-            if !direct {
-                topology
-                    .components
-                    .build(s, &topology.contacts, &topology.joints)?;
-            }
+        let (plan_cacheable, refresh_custom) = {
+            // Custom memberships may change even if the rigid graph is the
+            // same. Recompute components and color reservations on each such
+            // tick and on exit. All custom writers are global, so unchanged
+            // ownership still permits reuse of rigid batches and lane proofs.
+            let previous =
+                ::core::mem::replace(&mut topology.components.scope.custom_colors, active_custom);
+            (cacheable || s.trees.any_awake(), previous || active_custom)
+        };
+        #[cfg(not(feature = "articulation"))]
+        let (plan_cacheable, refresh_custom) = (cacheable, active_custom);
+        let same_rigids =
+            topology.refresh(s, self.broad.persistent_contacts)? && plan_cacheable && !relinked;
+        let reuse = same_rigids && !refresh_custom;
+        if !reuse && !direct {
+            topology
+                .components
+                .build(s, &topology.contacts, &topology.joints)?;
+        }
+        #[cfg(feature = "articulation")]
+        let scope_changed = !direct && topology.components.refresh_tree_scope(s, dt)?;
+        #[cfg(not(feature = "articulation"))]
+        let scope_changed = false;
+        if !same_rigids || scope_changed {
             self.solver.w4.islands.built = false;
             self.solver.w8.islands.built = false;
             self.solver.w4.planned = false;
@@ -228,7 +244,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if !reuse && !direct {
             graph.sort_mesh_contacts();
         }
-        topology.valid = cacheable && !direct;
+        topology.valid = plan_cacheable && !direct;
         if cfg.enable_determinism_log {
             let mut h = CanonicalHasher::new("colors");
             // Canonicalize allocation-local island IDs by their lowest live body.

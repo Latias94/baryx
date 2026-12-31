@@ -298,9 +298,7 @@ fn late_wake_caps_rotation_and_skips_nonfinite_speed() {
             1,
         ));
     }
-    trees
-        .integrate_poses(0, &mut [], &mut StepEvents::default())
-        .unwrap();
+    trees.integrate_late(0);
     assert!((trees.late[0].1.delta_rot.rotate(Vec3::Y) - Vec3::Z).length() < 1e-5);
     assert!((trees.late[1].1.delta_rot.rotate(Vec3::Y) - Vec3::Z).length() < 1e-5);
     assert_eq!(trees.late[2].1.delta_rot, Quat::IDENTITY);

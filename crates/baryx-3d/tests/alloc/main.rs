@@ -147,6 +147,8 @@ fn test_plan() -> (usize, usize) {
 }
 
 mod analytic_shapes_and_compounds;
+#[cfg(feature = "articulation")]
+mod articulation_scope;
 #[cfg(feature = "std")]
 mod breakable_and_mechanical_joints;
 mod buoyancy;

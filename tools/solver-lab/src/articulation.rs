@@ -911,20 +911,25 @@ impl ArticulationTree {
         Ok(())
     }
     fn impulse(&mut self, link: usize, p: Vec3, linear: Vec3, angular: Vec3) -> Checked<()> {
-        let world = self.get(link)?.world;
-        let linear = vector(linear)?;
-        let wrench = SpatialVec6 {
-            linear,
-            angular: vector(angular)? + (vector(p)? - world.p).cross(linear),
-        };
-        let local = wrench.rotate(world.q.conjugate()).checked()?;
+        self.project_loads(&[(link, p, linear, angular)])
+    }
+    fn project_loads(&mut self, loads: &[(usize, Vec3, Vec3, Vec3)]) -> Checked<()> {
         for (w, l) in self.work.iter_mut().zip(&self.links) {
             *w = Work {
                 ia: l.inertia,
                 ..Work::default()
             };
         }
-        self.work[link].p = local.wide().map(|x| -x);
+        for &(link, p, linear, angular) in loads {
+            let world = self.get(link)?.world;
+            let linear = vector(linear)?;
+            let wrench = SpatialVec6 {
+                linear,
+                angular: vector(angular)? + (vector(p)? - world.p).cross(linear),
+            };
+            let local = wrench.rotate(world.q.conjugate()).checked()?;
+            add_scaled(&mut self.work[link].p, local.wide(), -1.);
+        }
         self.solve()
     }
     /// Directional inverse effective mass nᵀ J M⁻¹ Jᵀ n. Mutates scratch only.

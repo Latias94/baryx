@@ -21,6 +21,7 @@ impl TreeStep {
 // trees, independently of the pose integrator's whole-substep checkpoints.
 #[derive(Default)]
 pub(super) struct CouplingTransaction {
+    pub(super) response: coupling::response::ResponseScratch,
     // One dense union-find covers tree indices followed by awake and late
     // rigid indices. The first write retains the incoming rigid state.
     parent: Vec<usize>,
@@ -105,6 +106,7 @@ impl CouplingTransaction {
         if tree >= self.tree_count {
             return;
         }
+        self.response.invalidate();
         let root = self.parent[tree];
         for (i, e) in entries.iter_mut().enumerate() {
             if self.parent[i] == root {
@@ -174,6 +176,7 @@ impl<P: WorldPos3> Trees<P> {
         }
     }
     pub(in crate::world) fn restore_supports(&mut self) {
+        self.transaction.response.invalidate();
         let save = &self.transaction;
         for &(i, target, start) in &save.trees {
             let model = &mut self.entries[i].tree;
@@ -182,29 +185,5 @@ impl<P: WorldPos3> Trees<P> {
             model.rnea_f.copy_from_slice(&save.stops[start..end]);
             self.targets[i] = target;
         }
-    }
-    pub(in crate::world) fn support_velocity(&self, i: usize, link: usize) -> Res<SpatialVec6> {
-        let model = &self.entries[i].tree;
-        let mut velocity = model.link_velocity(link)?;
-        let arm = model.link_world_pose(link)?.q.rotate(model.links[link].com);
-        velocity.linear += velocity.angular.cross(arm);
-        Ok(velocity)
-    }
-    pub(in crate::world) fn scatter_support(
-        &mut self,
-        i: usize,
-        link: usize,
-        j: Vec3,
-        k: Vec3,
-    ) -> Res {
-        finite(j.is_finite() && k.is_finite())?;
-        if j == Vec3::ZERO && k == Vec3::ZERO {
-            return Ok(());
-        }
-        let model = &mut self.entries[i].tree;
-        let pose = model.link_world_pose(link)?;
-        let arm = pose.q.rotate(model.links[link].com);
-        model.apply_contact_impulse((link, arm), None, j, k)?;
-        self.targets[i].add_load(pose.p, model.link_world_pose(0)?.p, arm, j, k)
     }
 }

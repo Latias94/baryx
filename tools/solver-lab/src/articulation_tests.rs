@@ -655,3 +655,96 @@ fn double_pendulum_matches_lagrange_equations_in_motion() {
         );
     }
 }
+
+// Two collinear sliders. M = [[5,3],[3,3]], J1 = [1,0], J2 = [1,1].
+fn sliders(limit: Option<(f32, f32)>) -> ArticulationTree {
+    let mut t = fixed();
+    for (parent, mass, limits) in [(0, 2., limit), (1, 3., None)] {
+        t.add_link(
+            parent,
+            at(Vec3::ZERO),
+            body(mass, Vec3::ZERO),
+            Prismatic {
+                axis: Vec3::X,
+                limits,
+                drive: None,
+            },
+            angle(0.),
+        )
+        .unwrap();
+    }
+    t
+}
+fn slider_load(i: usize, f: f32) -> (usize, Vec3, Vec3, Vec3) {
+    (i, Vec3::ZERO, Vec3::X * f, Vec3::ZERO)
+}
+fn column(t: &mut ArticulationTree, i: usize) -> [f64; 2] {
+    t.project_loads(&[slider_load(i, 1.)]).unwrap();
+    [t.work[1].qdd[0], t.work[2].qdd[0]]
+}
+#[test]
+fn prepared_columns_and_paired_superposition() {
+    let mut t = sliders(None);
+    let a = column(&mut t, 1);
+    let b = column(&mut t, 2);
+    for (i, w, k) in [(1, a, 0.5), (2, b, 1. / 3.)] {
+        let v = [w[0], w[0] + w[1]];
+        assert!((v[i - 1] - k).abs() < 1e-12 && v[2 - i].abs() < 1e-12);
+        assert_eq!(
+            k as f32,
+            t.link_impulse_response(i, Vec3::ZERO, Vec3::X).unwrap()
+        );
+    }
+    t.project_loads(&[slider_load(1, 1.), slider_load(2, -1.)])
+        .unwrap();
+    for i in 0..2 {
+        assert!((t.work[i + 1].qdd[0] - (a[i] - b[i])).abs() < 1e-12);
+    }
+    assert!((-t.work[2].qdd[0] - 5. / 6.).abs() < 1e-12);
+    let (mut branch, _) = creature();
+    let loads = [
+        (1, Vec3::X, Vec3::Y, Vec3::Z),
+        (2, -Vec3::Y, -Vec3::Y, -Vec3::Z),
+        (1, Vec3::Z, Vec3::X, Vec3::ZERO),
+    ];
+    branch.project_loads(&loads).unwrap();
+    let grouped: Vec<_> = branch.work.iter().map(|w| w.qdd).collect();
+    let mut sum = vec![ZERO; grouped.len()];
+    for load in loads {
+        branch.project_loads(&[load]).unwrap();
+        for (v, w) in sum.iter_mut().zip(&branch.work) {
+            add_scaled(v, w.qdd, 1.);
+        }
+    }
+    for (x, y) in grouped.iter().flatten().zip(sum.iter().flatten()) {
+        assert!((x - y).abs() < 1e-11);
+    }
+}
+#[test]
+fn slider_stop_requires_fresh_active_set() {
+    // Exact one-stop ABA oracle. Refactor the locked system on outward motion.
+    let mut t = sliders(Some((-1., 0.)));
+    let prepared = match t.links[1].joint {
+        Prismatic {
+            limits: Some(_), ..
+        } => None,
+        _ => Some(column(&mut t, 1)),
+    };
+    assert!(prepared.is_none());
+    for (speed, expected) in [(0., 0.), (-1., 0.5)] {
+        t.states[1].joint.velocity.x = speed;
+        let w = prepared.unwrap_or_else(|| {
+            let trial = column(&mut t, 1);
+            if trial[0] + speed as f64 <= 0. {
+                return trial;
+            }
+            let saved = t.links[1];
+            t.links[1].n = 0;
+            t.links[1].st = SpatialMat6::default();
+            let locked = column(&mut t, 1);
+            t.links[1] = saved;
+            locked
+        });
+        assert_eq!(w[0], expected);
+    }
+}
