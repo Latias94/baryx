@@ -1,9 +1,19 @@
 # baryx-vehicle
 
 Deterministic 3D wheeled, motorcycle, and tracked vehicle physics for a host-owned
-`baryx-3d` world. Ray, sphere, and cylinder wheel probes support double-sided triangle
-meshes and heightfields while respecting live gravity, axis locks, and pending kinematic
+`baryx-3d` world. Ray, multi-ray, sphere, and cylinder probes support double-sided
+triangle meshes and heightfields while respecting live gravity, axis locks, and pending kinematic
 platform motion. The crate is `#![no_std]` with `alloc` and `#![forbid(unsafe_code)]`.
+
+Use `WheelProbeMode::CylinderCast` with a positive `shoulder_radius` to sweep rounded
+rims. A zero radius keeps the sharp cylinder. `WheelProbeMode::MultiRayPatch` samples
+the center, both shoulders and two points on the tread arc every tick, even when
+`probe_skip_ticks` is set. First contact sets travel and identifies the material for
+sinkage and effects. Samples on that same body or articulation link contribute to the
+contact point, normal and grip when their normal dot product is at least 0.95. Their
+weight falls linearly to zero over a travel difference of 10% of the wheel radius.
+The friction combiner runs per contributing sample. Each wheel still uses one load
+and one tire force budget.
 
 ## Controllers and capabilities
 

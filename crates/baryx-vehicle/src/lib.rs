@@ -164,7 +164,7 @@ pub use desc::{
     AeroSettings, AntiRollBarDesc, DifferentialDesc, DifferentialKind, EngineSettings, Gear,
     SelfRightingSettings, SlipCurve, SpringSettings, SteeringSettings, SuspensionSettings,
     TireSettings, TorquePoint, TransmissionMode, TransmissionSettings, VehicleDesc3d, VehicleInput,
-    WheelDesc3d, WheelProbeMode,
+    WheelDesc3d, WheelProbeMode, WheelProbeMode as WheelProbeMode3d,
 };
 pub use motorcycle::{
     MotorcycleController3d, MotorcycleDesc3d, MotorcycleInput3d, MotorcycleState3d,

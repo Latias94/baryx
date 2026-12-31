@@ -16,11 +16,14 @@ pub(crate) const MAX_WHEELS: usize = 32;
 pub enum WheelProbeMode {
     /// A centerline ray, with the wheel radius subtracted from the hit distance.
     #[default]
-    Raycast,
+    Raycast = 0,
     /// A sphere of the wheel's radius, suitable for rounded curb contact.
-    SphereCast,
+    SphereCast = 1,
     /// A cylinder aligned to the steered axle, with caps at half the tire width.
-    CylinderCast,
+    CylinderCast = 2,
+    /// Five steered rays sharing one suspension and tire budget. The first support
+    /// sets travel. Compatible samples on that body share the force and grip.
+    MultiRayPatch = 3,
 }
 
 /// Spring rates expressed directly or as a natural frequency of the sprung corner.
@@ -351,7 +354,7 @@ pub struct WheelDesc3d {
     pub orientation: baryx_3d::Quat,
     /// Optional local roll center for chassis forces.
     pub force_point: Option<Vec3>,
-    /// Cylinder shoulder rounding in metres, evaluated against the cast plane.
+    /// Inward rim rounding in metres for the swept cylinder. Zero preserves sharp rims.
     pub shoulder_radius: f32,
     /// Optional independent sphere radius.
     pub probe_radius: Option<f32>,
@@ -363,7 +366,7 @@ pub struct WheelDesc3d {
     pub mount: Vec3,
     /// Wheel radius in metres.
     pub radius: f32,
-    /// Full wheel width in metres.
+    /// Full wheel width in metres. Nonpositive widths collapse multi-ray shoulders.
     pub width: f32,
     /// Spin inertia in kg·m².
     pub inertia: f32,
@@ -408,14 +411,14 @@ impl WheelDesc3d {
 
     pub(crate) fn shape(self) -> Result<Option<Shape3d>> {
         match self.probe {
-            WheelProbeMode::Raycast => Ok(None),
+            WheelProbeMode::Raycast | WheelProbeMode::MultiRayPatch => Ok(None),
             WheelProbeMode::SphereCast => Ok(Some(Shape3d::Sphere(Sphere3d::try_new(
                 self.probe_radius.unwrap_or(self.radius),
             )?))),
-            WheelProbeMode::CylinderCast => Ok(Some(Shape3d::Cylinder(Cylinder3d::try_new(
-                self.width * 0.5,
-                self.radius,
-            )?))),
+            WheelProbeMode::CylinderCast => Ok(Some(Shape3d::from(
+                Cylinder3d::try_new(self.width * 0.5, self.radius)?
+                    .rounded_support(self.shoulder_radius)?,
+            ))),
         }
     }
 
@@ -436,11 +439,17 @@ impl WheelDesc3d {
                 && abs_f32(self.orientation.dot(self.orientation) - 1.) < 1e-5,
         )?;
         nonnegative(&[self.angular_damping, self.probe_clearance])?;
-        require(
-            self.shoulder_radius >= 0.
-                && self.shoulder_radius < self.width * 0.5
-                && self.shoulder_radius < self.radius,
-        )?;
+        if self.probe == WheelProbeMode::MultiRayPatch && self.width <= 0. {
+            finite(self.width.is_finite())?;
+            require(self.shoulder_radius == 0.)?;
+        } else {
+            positive(&[self.width])?;
+            require(
+                self.shoulder_radius >= 0.
+                    && self.shoulder_radius < self.width * 0.5
+                    && self.shoulder_radius < self.radius,
+            )?;
+        }
         if let Some(r) = self.probe_radius {
             positive(&[r])?;
             require(r <= self.radius)?;
@@ -453,7 +462,6 @@ impl WheelDesc3d {
 
         positive(&[
             self.radius,
-            self.width,
             self.inertia,
             s.rest_length,
             s.max_length,
@@ -749,6 +757,7 @@ pub struct VehicleDesc3d {
     /// World acceleration replacing chassis gravity.
     pub gravity_override: Option<Vec3>,
     /// Reuse a static contact plane between probes for this many ticks.
+    /// Multi-ray patches always resample their individual surfaces.
     pub probe_skip_ticks: u8,
     /// Between one and 32 wheels, in stable telemetry and axle index order.
     pub wheels: Vec<WheelDesc3d>,
