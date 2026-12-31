@@ -444,10 +444,22 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hits: &mut Vec<SensorSweepHit>,
         contained: bool,
     ) {
+        if self.sensor_count == 0 && !hits.iter().any(|h| h.verify_transit) {
+            return;
+        }
         self.recasts.last_slide.clear();
         self.recasts.last_slide.resize(self.bodies.len(), None);
         for (id, slide) in self.slides.iter().enumerate() {
             self.recasts.last_slide[slide.body] = Some(id);
+        }
+        for hit in hits.iter_mut().filter(|h| h.verify_transit) {
+            // Keep an unconfirmed pair for the independent endpoint overlap test.
+            hit.toi = self
+                .committed_sensor_fraction(hit.sensor_idx, hit.visitor_idx)
+                .unwrap_or(1.);
+        }
+        if self.sensor_count == 0 {
+            return;
         }
         // Free-flight bounds already contain every clamped prefix. A slide or
         // containment correction can leave that envelope, as can a new wake.
@@ -505,16 +517,50 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         filter: &dyn PureParallelContactFilter,
     ) -> Option<SensorSweepHit> {
         let moving = &self.shapes[id as usize];
-        let moving_body = moving.body_id.index as usize;
         let target = &self.shapes[other as usize];
-        let ti = target.body_id.index as usize;
         if target.body_id == moving.body_id || (!moving.is_sensor && !target.is_sensor) {
             return None;
         }
         let key = ContactKey2d::new(id, other);
         let (sid_a, sid_b) = self.allowed_pair(key, filter)?;
+        let toi = self.committed_sensor_fraction(id, other)?;
+        let (sensor_idx, visitor_idx, sensor_shape, visitor_shape, sensor_body, visitor_body) =
+            if self.sensor_is_b(key) == (id == key.shape_b) {
+                let (sm, st) = if id == key.shape_a {
+                    (sid_a, sid_b)
+                } else {
+                    (sid_b, sid_a)
+                };
+                (id, other, sm, st, moving.body_id, target.body_id)
+            } else {
+                let (st, sm) = if other == key.shape_a {
+                    (sid_a, sid_b)
+                } else {
+                    (sid_b, sid_a)
+                };
+                (other, id, st, sm, target.body_id, moving.body_id)
+            };
+        Some(SensorSweepHit {
+            verify_transit: false,
+            toi,
+            sensor_shape,
+            visitor_shape,
+            sensor_body,
+            visitor_body,
+            sensor_idx,
+            visitor_idx,
+        })
+    }
+
+    // Native sensors and unconverged hook sweeps must both prove transit on
+    // the final trajectory, including any clamped or sliding segments.
+    fn committed_sensor_fraction(&self, id: u32, other: u32) -> Option<f32> {
+        let moving = &self.shapes[id as usize];
+        let moving_body = moving.body_id.index as usize;
+        let target = &self.shapes[other as usize];
+        let ti = target.body_id.index as usize;
         let mut elapsed = 0.;
-        let toi = loop {
+        loop {
             let (a, ea) = self.committed_motion(moving_body, elapsed);
             let (b, eb) = self.committed_motion(ti, elapsed);
             let end = min_f32(ea, eb);
@@ -560,38 +606,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if let Some(t) = sensor_fraction(cast)
                 && (t < 1. || end < 1.)
             {
-                break elapsed + (end - elapsed) * t;
+                return Some(elapsed + (end - elapsed) * t);
             }
             if end >= 1. {
                 return None;
             }
             elapsed = end;
-        };
-        let (sensor_idx, visitor_idx, sensor_shape, visitor_shape, sensor_body, visitor_body) =
-            if self.sensor_is_b(key) == (id == key.shape_b) {
-                let (sm, st) = if id == key.shape_a {
-                    (sid_a, sid_b)
-                } else {
-                    (sid_b, sid_a)
-                };
-                (id, other, sm, st, moving.body_id, target.body_id)
-            } else {
-                let (st, sm) = if other == key.shape_a {
-                    (sid_a, sid_b)
-                } else {
-                    (sid_b, sid_a)
-                };
-                (other, id, st, sm, target.body_id, moving.body_id)
-            };
-        Some(SensorSweepHit {
-            toi,
-            sensor_shape,
-            visitor_shape,
-            sensor_body,
-            visitor_body,
-            sensor_idx,
-            visitor_idx,
-        })
+        }
     }
 
     fn fixture_impact(

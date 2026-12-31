@@ -311,6 +311,252 @@ fn hook_overlap_transitions_survive_replay_and_response_changes() {
 }
 
 #[test]
+fn stationary_speculative_gap_has_no_solved_callback() {
+    let mut w = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            linear_slop: 0.005,
+            speculative_distance: 0.02,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, a) = add(&mut w, BodyDesc2d::static_at(Vec2::ZERO), true);
+    let (_, b) = add(&mut w, BodyDesc2d::dynamic_at(Vec2::Y * 0.51), false);
+    let h = Probe {
+        report: true,
+        ..Default::default()
+    };
+    w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+    assert_eq!(h.modified.get(), 1);
+    assert_eq!(w.contact_impulse(a, b, 0).unwrap().load, 0.);
+    assert!(w.events().contacts.is_empty());
+    assert!(h.solved.borrow().is_empty());
+}
+
+#[test]
+fn disabled_rows_drop_warm_load_and_recover_across_widths() {
+    let run = |simd_mode| {
+        let mut w = World2d::try_with_config(
+            -Vec2::Y * 10.,
+            SolverConfig {
+                simd_mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let base = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let floor = w
+            .attach_shape(
+                base,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(2., 0.25)).unwrap())),
+            )
+            .unwrap();
+        let (body, ball) = add(&mut w, BodyDesc2d::dynamic_at(Vec2::Y * 0.5), true);
+        let mut h = Probe {
+            report: true,
+            ..Default::default()
+        };
+        for _ in 0..12 {
+            w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+        }
+        assert!(w.contact_impulse(floor, ball, 0).unwrap().load > 0.);
+        h.solved.borrow_mut().clear();
+        h.scale = ContactMassScale2d::new(0., 0., 0., 0.);
+        w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+        let unloaded = w.contact_impulse(floor, ball, 0).unwrap();
+        assert_eq!(
+            unloaded,
+            ContactImpulse2d {
+                normal: unloaded.normal,
+                ..Default::default()
+            }
+        );
+        assert_eq!(h.solved.take(), [(floor, ball, false, unloaded)]);
+        assert!(w.body_velocity(body).unwrap().0.y < -0.15);
+        assert_eq!(w.is_body_awake(body), Some(true));
+        let free = w.state_digest(DigestMode::ExactInternal).unwrap();
+        h.scale = ContactMassScale2d::default();
+        w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+        let restored = w.contact_impulse(floor, ball, 0).unwrap();
+        assert!(restored.load > 0.);
+        assert_eq!(h.solved.take(), [(floor, ball, false, restored)]);
+        (
+            free,
+            restored,
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+        )
+    };
+    assert_eq!(run(SimdMode::Scalar4), run(SimdMode::Auto));
+}
+
+#[test]
+fn disabled_tangent_and_rolling_drop_cached_impulses_under_normal_load() {
+    let mut w = World2d::try_with_config(-Vec2::Y * 10., SolverConfig::default()).unwrap();
+    let base = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let mut slab = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(2., 0.25)).unwrap()));
+    slab.rolling_resistance = 0.05;
+    let floor = w.attach_shape(base, slab).unwrap();
+    let (_, ball) = add(
+        &mut w,
+        BodyDesc2d {
+            locked_axes: LockedAxes2d::LOCK_LIN_X,
+            angular_velocity: 10.,
+            ..BodyDesc2d::dynamic_at(Vec2::Y * 0.5)
+        },
+        true,
+    );
+    w.step(DT).unwrap();
+    let before = w.contact_impulse(floor, ball, 0).unwrap();
+    assert!(before.friction != 0. && before.rolling != 0.);
+    let h = Probe {
+        scale: ContactMassScale2d::new(1., 1., 0., 0.),
+        report: true,
+        ..Default::default()
+    };
+    w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+    let after = w.contact_impulse(floor, ball, 0).unwrap();
+    assert!(after.load > 0.);
+    assert_eq!((after.friction, after.rolling), (0., 0.));
+    assert_eq!(h.solved.take(), [(floor, ball, false, after)]);
+}
+
+#[test]
+fn sleeping_hook_overlap_counts_after_each_restore() {
+    let mut w = world();
+    add(&mut w, BodyDesc2d::static_at(Vec2::ZERO), true);
+    let (body, _) = add(&mut w, BodyDesc2d::dynamic_at(Vec2::Y * 0.45), false);
+    let h = Probe {
+        mode: ContactResponseMode::Sensor,
+        ..Default::default()
+    };
+    w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+    w.set_body_sleeping(body, true).unwrap();
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    for binary in [false, true] {
+        if binary {
+            w.decode_binary_state(&bytes).unwrap();
+        } else {
+            w.restore_snapshot(&snap).unwrap();
+        }
+        assert_eq!(
+            w.count_awake_candidate_pairs_up_to(0),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(
+            w.validate_rollback_capacity(2, 2, 0, 0),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        w.reserve_rollback_capacity(2, 2, 0, 0).unwrap();
+        assert_eq!(
+            w.step_with_hooks(DT, &InlineScheduler, &h),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(w.count_awake_candidate_pairs_up_to(1), Ok(1));
+        w.validate_rollback_capacity(2, 2, 1, 0).unwrap();
+        w.reserve_rollback_capacity(2, 2, 1, 0).unwrap();
+        w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+        assert_eq!(w.is_body_awake(body), Some(false));
+        assert!(w.events().sensors.is_empty());
+    }
+}
+
+#[test]
+fn capped_spinning_arm_requires_confirmed_sensor_transit() {
+    use baryx_2d::geom::{ShapeCastStatus2d, cast_relative_2d};
+    let arm = Shape2d::Box(Box2d::try_new(Vec2::new(20., 0.05)).unwrap());
+    let disk = Shape2d::Circle(Circle2d::try_new(0.05).unwrap());
+    let offset = Vec2::new(0.04, 0.15);
+    for (angle, expected) in [(0.5, 0), (1., 1), (2.4, 2)] {
+        let hit = cast_relative_2d(
+            &arm,
+            Transform2::IDENTITY,
+            Vec2::ZERO,
+            Vec2::ZERO,
+            angle,
+            &disk,
+            offset.into(),
+            Rot2::IDENTITY,
+            Vec2::ZERO,
+            0.,
+            1.,
+            128,
+        )
+        .unwrap();
+        assert_eq!(hit.status, ShapeCastStatus2d::IterationCap);
+        assert!(hit.separation > 0.);
+        let mut w = world();
+        let body = w
+            .create_body(BodyDesc2d {
+                angular_velocity: angle / DT,
+                is_bullet: true,
+                ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+            })
+            .unwrap();
+        let target = w.create_body(BodyDesc2d::static_at(offset)).unwrap();
+        w.attach_shape(body, ShapeDesc2d::new(arm.clone())).unwrap();
+        let mut sensor = ShapeDesc2d::new(disk.clone());
+        sensor.enable_contact_hooks = true;
+        w.attach_shape(target, sensor).unwrap();
+        let h = Probe {
+            mode: ContactResponseMode::Sensor,
+            ..Default::default()
+        };
+        w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+        assert_eq!(h.modified.get(), 1, "angle {angle}");
+        assert_eq!(w.events().sensors.len(), expected, "angle {angle}");
+        for (i, event) in w.events().sensors.iter().enumerate() {
+            assert_eq!(event.entered, i == 0);
+        }
+    }
+}
+
+#[test]
+fn swept_pair_budgets_are_atomic_and_include_discrete_contacts() {
+    for (speed, discrete, mode, required) in [
+        (60., false, ContactResponseMode::Sensor, 1),
+        (60., true, ContactResponseMode::Sensor, 2),
+        (120., false, ContactResponseMode::Sensor, 1),
+        (120., true, ContactResponseMode::Solve, 2),
+    ] {
+        let mut w = world();
+        let [(_, a), (bullet, b)] = pair(&mut w, 0., true, true);
+        w.set_body_velocity(bullet, Vec2::X * speed, 0.).unwrap();
+        if discrete {
+            pair(&mut w, 3., false, false);
+        }
+        let h = Probe {
+            mode,
+            report: true,
+            ..Default::default()
+        };
+        w.reserve_rollback_capacity(4, 4, required - 1, 0).unwrap();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(
+            w.step_with_hooks(DT, &InlineScheduler, &h),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+        assert!(w.events().sensors.is_empty() && w.events().contacts.is_empty());
+        assert!(h.solved.borrow().is_empty());
+        w.reserve_rollback_capacity(4, 4, required, 0).unwrap();
+        w.step_with_hooks(DT, &InlineScheduler, &h).unwrap();
+        if mode == ContactResponseMode::Sensor {
+            let events = &w.events().sensors;
+            assert_eq!(events.len(), if speed == 60. { 1 } else { 2 });
+            assert!(events[0].entered);
+            assert_eq!((events[0].sensor_shape, events[0].visitor_shape), (a, b));
+        } else {
+            assert!(w.contact_impulse(a, b, 0).unwrap().load > 0.);
+            assert!(h.solved.borrow()[0].2);
+        }
+    }
+}
+
+#[test]
 fn swept_sensors_distinguish_pass_through_and_persistent_overlap() {
     for speed in [60., 120.] {
         let mut w = world();

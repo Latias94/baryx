@@ -714,6 +714,43 @@ fn nonempty_failures_are_atomic() {
     }
 }
 #[test]
+fn sleeping_hook_sensor_in_parked_stream_is_rejected_atomically() {
+    struct Sensor;
+    impl PhysicsHooks2d for Sensor {
+        fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
+            out.mode = baryx_2d::ContactResponseMode::Sensor;
+        }
+    }
+    let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let base = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let body = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::Y * 0.9))
+        .unwrap();
+    let mut shape = ball();
+    shape.enable_contact_hooks = true;
+    w.attach_shape(base, shape).unwrap();
+    w.attach_shape(body, ball()).unwrap();
+    w.step_with_hooks(DT, &InlineScheduler, &Sensor).unwrap();
+    assert!(w.events().sensors[0].entered);
+    w.set_body_sleeping(body, true).unwrap();
+    let valid = bytes!(w);
+    w.decode_binary_state(&valid).unwrap();
+    let bad = corrupt(&valid, WorldKind::World2d, b"CNST", |s| {
+        // No joints. Move the empty sleeping count before the active count and record.
+        const RECORD_BYTES: usize = 164;
+        assert_eq!(s[8..16], 1u64.to_le_bytes());
+        assert_eq!(s[16 + RECORD_BYTES..24 + RECORD_BYTES], [0; 8]);
+        s[8..24 + RECORD_BYTES].rotate_right(8);
+    });
+    w.set_body_sleeping(body, false).unwrap();
+    reject!(
+        w,
+        w.decode_binary_state(&bad),
+        PhysicsError::BinaryMalformed
+    );
+}
+
+#[test]
 fn pending_exits_keep_the_retired_generation() {
     let mut a = World2d::new();
     let floor = a.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();

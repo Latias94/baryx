@@ -228,9 +228,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
 
-    /// Counts unique awake broadphase candidate pairs (including static/sleeping/awake overlaps
-    /// and inactive sensor overlaps) up to `limit`, returning [`PhysicsError::CapacityExceeded`]
-    /// immediately if the budget is exceeded.
+    /// Counts unique next-step candidates, including inactive sensors and sleeping hook
+    /// overlaps. Returns [`PhysicsError::CapacityExceeded`] as soon as the count exceeds `limit`.
     pub fn count_awake_candidate_pairs_up_to(&self, limit: usize) -> Result<usize, PhysicsError> {
         let mut seen = alloc::collections::BTreeSet::<baryx_core::pair_table::PairKey>::new();
         let mut push_pair = |a: u32, b: u32| -> Result<(), PhysicsError> {
@@ -313,6 +312,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 contacts::LAYER_STATIC | contacts::LAYER_SLEEPING
             };
             visit_shape(sid, mask, true)?;
+        }
+        if self.bodies.sleeping_count() != 0 {
+            for c in &self.contacts {
+                if self.sleeping_hook_overlap(c) {
+                    push_pair(c.key.shape_a, c.key.shape_b)?;
+                }
+            }
         }
         Ok(seen.len())
     }

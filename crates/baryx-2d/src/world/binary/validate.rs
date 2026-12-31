@@ -74,6 +74,9 @@ fn contacts(w: &World2dCore<impl WorldPos2>, mode: Mode<'_>) -> Result<(), Physi
             return Err(BinaryMalformed);
         }
         for c in stream {
+            if stream_idx == 1 && c.is_sensor {
+                return Err(BinaryMalformed);
+            }
             if c.retired {
                 if !allow_retired {
                     return Err(InvalidHandle);

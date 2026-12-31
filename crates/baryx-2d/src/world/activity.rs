@@ -362,6 +362,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.include_sleeping_hook_overlaps()
     }
 
+    pub(super) fn sleeping_hook_overlap(&self, c: &ContactRecord2d) -> bool {
+        !c.has_manifold
+            && c.is_sensor
+            && !c.retired
+            && !self.bodies[c.body_a.index as usize].awake
+            && !self.bodies[c.body_b.index as usize].awake
+    }
+
     // Solid fixtures have no inactive sensor proxy. Keep an existing hook overlap
     // in the live stream even if both owners have since gone to sleep.
     fn include_sleeping_hook_overlaps(&mut self) -> Result<(), PhysicsError> {
@@ -371,12 +379,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let original = self.candidate_pairs.len();
         let limit = self.limits.map_or(usize::MAX, |l| l.2);
         for c in &self.contacts {
-            if !c.has_manifold
-                && c.is_sensor
-                && !c.retired
-                && !self.bodies[c.body_a.index as usize].awake
-                && !self.bodies[c.body_b.index as usize].awake
-            {
+            if self.sleeping_hook_overlap(c) {
                 if self.candidate_pairs.len() >= limit {
                     return Err(PhysicsError::CapacityExceeded);
                 }
@@ -581,5 +584,75 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     .set_awake_root(i, self.active[root as usize] as u32);
             }
         }
+    }
+}
+
+#[test]
+fn disabled_two_point_batches_and_spills_have_no_sleep_support() {
+    use baryx_foundation::simd::SimdMode;
+    use baryx_geom2d::Box2d;
+    struct Disabled;
+    impl PhysicsHooks2d for Disabled {
+        fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
+            out.mass_scale = ContactMassScale2d::new(0., 0., 0., 0.);
+        }
+    }
+    for simd_mode in [SimdMode::Scalar4, SimdMode::Auto] {
+        let mut w = World2d::try_with_config(
+            Vec2::ZERO,
+            SolverConfig {
+                simd_mode,
+                enable_sleeping: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        // Eight independent boxes fill a batch. Eight coincident fixtures on the
+        // same floor exhaust the seven static colors for each box.
+        for _ in 0..8 {
+            let mut slab =
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(12., 0.5)).unwrap()));
+            slab.enable_contact_hooks = true;
+            slab.rolling_resistance = 1.;
+            w.attach_shape(floor, slab).unwrap();
+        }
+        for i in 0..8 {
+            let body = w
+                .create_body(BodyDesc2d::dynamic_at(Vec2::new(2. * i as f32 - 7., 1.001)))
+                .unwrap();
+            w.attach_shape(
+                body,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        }
+        let dt = 1. / 60.;
+        w.step(dt).unwrap();
+        assert_eq!(w.contacts.len(), 64);
+        // Seed every matched feature, including rows which share the same load.
+        for c in &mut w.contacts {
+            assert!(c.last_h > 0. && c.manifold.point_count == 2);
+            c.manifold.rolling_impulse = 0.1;
+            for p in c.manifold.points_mut() {
+                assert!(p.separation > 0.);
+                p.normal_impulse = 1.;
+                p.tangent_impulse = 0.2;
+            }
+        }
+        w.step_with_hooks(dt, &crate::InlineScheduler, &Disabled)
+            .unwrap();
+        assert!(w.solver_scratch.batches.iter().any(|b| b.lane_count == 8));
+        assert!(!w.graph.static_overflow().contacts.is_empty());
+        assert_eq!(w.contacts.len(), 64);
+        for c in &w.contacts {
+            assert_eq!(c.total_normal_impulse, 0.);
+            assert_eq!(c.manifold.rolling_impulse, 0.);
+            for p in c.manifold.points() {
+                assert_eq!((p.normal_impulse, p.tangent_impulse), (0., 0.));
+            }
+        }
+        assert_eq!(w.sleep_flags.len(), 8);
+        assert!(w.sleep_flags.iter().all(|f| !f.supported));
     }
 }

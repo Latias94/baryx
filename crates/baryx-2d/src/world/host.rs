@@ -1224,6 +1224,27 @@ pub struct ContactImpulse2d {
     /// Rolling resistance impulse.
     pub rolling: f32,
 }
+impl ContactRecord2d {
+    pub(super) fn impulse(&self) -> ContactImpulse2d {
+        let m = &self.manifold;
+        let mut result = ContactImpulse2d {
+            normal: m.normal,
+            rolling: m.rolling_impulse,
+            ..Default::default()
+        };
+        for (load, p) in result.point_loads.iter_mut().zip(m.points()) {
+            *load = p.normal_impulse;
+            result.load += p.normal_impulse;
+            result.friction += p.tangent_impulse;
+        }
+        // The last substep may have released an elastic contact. Its warm-start
+        // cache then contains no trace of the load reported by the tick's Hit.
+        if self.restitution > 0. && self.total_normal_impulse > 0. {
+            result.load = self.total_normal_impulse;
+        }
+        result
+    }
+}
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn apply_force_with_arm(&mut self, i: usize, force: Vec2, arm: Vec2) -> Res {
         let b = &mut self.bodies[i];
@@ -1257,7 +1278,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub fn body_gravity_scale(&self, id: BodyId) -> Option<f32> {
         Some(self.bodies[self.body_index(id).ok()?].gravity_scale)
     }
-    fn pair_contact(&self, a: ShapeId, b: ShapeId) -> Option<&ContactRecord2d> {
+    pub(super) fn pair_contact(&self, a: ShapeId, b: ShapeId) -> Option<&ContactRecord2d> {
         let key = ContactKey2d::new(a.index, b.index);
         [&self.contacts, &self.sleeping_contacts]
             .into_iter()
@@ -1286,23 +1307,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return None;
         }
         let contact = self.pair_contact(a, b)?;
-        let m = &contact.manifold;
-        let mut result = ContactImpulse2d {
-            normal: m.normal,
-            rolling: m.rolling_impulse,
-            ..Default::default()
-        };
-        for (load, p) in result.point_loads.iter_mut().zip(m.points()) {
-            *load = p.normal_impulse;
-            result.load += p.normal_impulse;
-            result.friction += p.tangent_impulse;
-        }
-        // The last substep may have released an elastic contact. Its warm-start
-        // cache then contains no trace of the load reported by the tick's Hit.
-        if contact.restitution > 0. && contact.total_normal_impulse > 0. {
-            result.load = contact.total_normal_impulse;
-        }
-        Some(result)
+        Some(contact.impulse())
     }
     /// Read a joint's opaque host tag.
     pub fn joint_user_data(&self, id: JointId) -> Option<u64> {

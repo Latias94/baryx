@@ -42,7 +42,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hit: Impact,
         recasts: &mut ActiveRecasts,
         record_bounds: bool,
-    ) {
+    ) -> Result<(), PhysicsError> {
         let t = hit.hit.fraction;
         let enc = self.solver_scratch.body_to_encoded[i];
         let slot = decode_state_index(enc);
@@ -70,7 +70,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             &mut target,
             self.config.restitution_threshold,
         ) {
-            self.record_ccd_contact(hit, impulse, friction, approach);
+            self.record_ccd_contact(hit, impulse, friction, approach)?;
         }
         if dynamic {
             if matches!(hit.segments[0], Segment::Slide(_)) {
@@ -118,6 +118,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.follow_support(i, &st, hit, free);
         }
         self.solver_scratch.awake_states[slot] = st;
+        Ok(())
     }
 
     pub(in crate::world) fn wake_swept_sleepers(
@@ -242,6 +243,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<(), PhysicsError> {
         self.ccd_contacts.clear();
+        self.recasts.extra.contact_order.clear();
         self.ccd_hook_start = self.hook_cache.len();
         if [&self.awake_bvh, &self.static_bvh, &self.sleeping_bvh]
             .into_iter()
@@ -511,7 +513,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             for &hit in &hits.arena {
                 let [i, j] = self.impact_bodies(&hit);
                 match self.accept_impact(hit, None) {
-                    Ok(Some(hit)) => self.commit_impact(i, j, hit, &mut recasts, false),
+                    Ok(Some(hit)) => {
+                        if let Err(err) = self.commit_impact(i, j, hit, &mut recasts, false) {
+                            loop_err = Some(err);
+                            break;
+                        }
+                    }
                     Ok(None) => {}
                     Err(err) => {
                         loop_err = Some(err);
@@ -544,7 +551,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 };
                 let t = frontier;
                 let first_slide = self.slides.len();
-                self.commit_impact(i, j, hit, &mut recasts, true);
+                if let Err(err) = self.commit_impact(i, j, hit, &mut recasts, true) {
+                    loop_err = Some(err);
+                    break;
+                }
 
                 // Both endpoints now have their new segments. Do not run hooks,
                 // wake targets or apply impulses for a future slide prediction.
@@ -643,9 +653,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.limit_carried_pairs(region, kin_pad, filter, hooks)?;
         }
         let mut sensor_hits = core::mem::take(&mut self.sweep_sensor_hits);
-        if self.sensor_count > 0 {
-            self.collect_committed_sensors(filter, &mut sensor_hits, region.is_some());
-        }
+        self.collect_committed_sensors(filter, &mut sensor_hits, region.is_some());
         if !sensor_hits.is_empty() {
             sensor_hits.sort_unstable_by(|a, b| {
                 a.sensor_shape
@@ -668,11 +676,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let mut emitted_passes = 0usize;
             for sh in &sensor_hits {
                 let key = ContactKey2d::new(sh.sensor_idx, sh.visitor_idx);
-                if self
-                    .contacts
-                    .binary_search_by_key(&key, |c| c.key)
-                    .is_ok_and(|idx| self.contacts[idx].touching)
-                {
+                let existing = self.contacts.binary_search_by_key(&key, |c| c.key).ok();
+                if existing.is_some_and(|idx| self.contacts[idx].touching) {
                     continue;
                 }
                 let ss = &self.shapes[sh.sensor_idx as usize];
@@ -706,7 +711,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             p.point += sensor.local(self.local_origin());
                         }
                     }
-                    self.ccd_contacts.push(ContactRecord2d {
+                    let contact = ContactRecord2d {
                         key,
                         shape_a: sh.sensor_shape,
                         shape_b: sh.visitor_shape,
@@ -718,7 +723,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         is_sensor: true,
                         enable_hit_events: ss.enable_hit_events || sv.enable_hit_events,
                         ..Default::default()
-                    });
+                    };
+                    if let Some(idx) = existing {
+                        self.contacts[idx] = contact;
+                    } else if let Err(err) = self.stage_ccd_contact(contact) {
+                        self.sweep_sensor_hits = sensor_hits;
+                        return Err(err);
+                    }
                 } else if !end_touching && (ss.is_sensor || sv.is_sensor || sh.toi < 1.) {
                     if emitted_passes >= pair_limit {
                         self.sweep_sensor_hits = sensor_hits;

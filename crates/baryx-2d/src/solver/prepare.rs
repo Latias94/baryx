@@ -334,8 +334,17 @@ pub(crate) fn prepare_2d_step(
                             + (bb.inv_inertia * rt_b * rt_b);
                         pt.tangent_mass[lane] = if kt > 0.0 { 1.0 / kt } else { 0.0 };
                     }
-                    pt.normal_impulse[lane] = warm_scale * mp.normal_impulse;
-                    pt.tangent_impulse[lane] = warm_scale * mp.tangent_impulse;
+                    // A disabled row cannot release its cached impulse during the solve.
+                    pt.normal_impulse[lane] = if pt.normal_mass[lane] == 0. {
+                        0.
+                    } else {
+                        warm_scale * mp.normal_impulse
+                    };
+                    pt.tangent_impulse[lane] = if pt.tangent_mass[lane] == 0. {
+                        0.
+                    } else {
+                        warm_scale * mp.tangent_impulse
+                    };
                     pt.total_normal_impulse[lane] = 0.0;
 
                     let vra = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
@@ -426,6 +435,9 @@ pub(crate) fn prepare_2d_step(
                     let k = batch.inv_i_a[lane] + batch.inv_i_b[lane];
                     cold.rolling_resistance[lane] = resistance;
                     cold.rolling_mass[lane] = if rolling && k > 0. { 1. / k } else { 0. };
+                    if cold.rolling_mass[lane] == 0. {
+                        batch.rolling_impulse[lane] = 0.;
+                    }
                 }
             }
             if wide {
@@ -676,10 +688,18 @@ impl SimdDispatch for MassKernel<'_> {
                     let k = s.add(s.add(m, s.mul(s.mul(ia, a), a)), s.mul(s.mul(ib, b), b));
                     s.select(s.cmp_gt(k, zero), s.div(one, k), zero)
                 };
-                s.store_f32s(mass(mn, an[i], bn[i]), &mut p.normal_mass[off..]);
+                let normal = mass(mn, an[i], bn[i]);
+                let tangent = mass(mt, cross(x, y, tx, ty), cross(u, v, tx, ty));
+                s.store_f32s(normal, &mut p.normal_mass[off..]);
+                s.store_f32s(tangent, &mut p.tangent_mass[off..]);
+                let warm = |m, impulse| s.select(s.cmp_eq(m, zero), zero, impulse);
                 s.store_f32s(
-                    mass(mt, cross(x, y, tx, ty), cross(u, v, tx, ty)),
-                    &mut p.tangent_mass[off..],
+                    warm(normal, load(&p.normal_impulse)),
+                    &mut p.normal_impulse[off..],
+                );
+                s.store_f32s(
+                    warm(tangent, load(&p.tangent_impulse)),
+                    &mut p.tangent_impulse[off..],
                 );
             }
             let k = |i: usize, j: usize| {

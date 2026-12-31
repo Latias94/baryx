@@ -1,5 +1,26 @@
 //! Resolve accepted impacts and publish a canonical contact stream.
 use super::*;
+
+// Append in TOI order while keeping a searchable index of unique keys. The
+// sorted runs correspond to the set bits of the length, largest first.
+fn find_staged<T: Copy>(mut entries: &[(ContactKey2d, T)], key: ContactKey2d) -> Option<T> {
+    while !entries.is_empty() {
+        let (run, tail) = entries.split_at(1usize << entries.len().ilog2());
+        if let Ok(i) = run.binary_search_by_key(&key, |e| e.0) {
+            return Some(run[i].1);
+        }
+        entries = tail;
+    }
+    None
+}
+
+fn stage<T>(entries: &mut Vec<(ContactKey2d, T)>, start: usize, key: ContactKey2d, value: T) {
+    entries.push((key, value));
+    let n = entries.len() - start;
+    let run = 1usize << n.trailing_zeros();
+    entries[start + n - run..].sort_unstable_by_key(|e| e.0);
+}
+
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     // Only run these callbacks once a pair reaches the front of the TOI queue
     // or a carried pair actually intersects at the end of the sweep.
@@ -18,29 +39,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(())
     }
 
-    // Discrete decisions form a sorted prefix. The appended suffix consists of
-    // sorted runs whose lengths are the set bits of its size, largest first.
+    // Discrete decisions form a sorted prefix before the staged CCD decisions.
     // Repeated TOIs must reuse vetoes as well as accepted materials.
     fn cached_material(&self, key: ContactKey2d) -> Option<SolverContact2d> {
-        let (discrete, mut pending) = self.hook_cache.split_at(self.ccd_hook_start);
+        let (discrete, pending) = self.hook_cache.split_at(self.ccd_hook_start);
         if let Ok(i) = discrete.binary_search_by_key(&key, |e| e.0) {
             return Some(discrete[i].1);
         }
-        while !pending.is_empty() {
-            let (run, tail) = pending.split_at(1usize << pending.len().ilog2());
-            if let Ok(i) = run.binary_search_by_key(&key, |e| e.0) {
-                return Some(run[i].1);
-            }
-            pending = tail;
-        }
-        None
+        find_staged(pending, key)
     }
 
     fn stage_material(&mut self, key: ContactKey2d, material: SolverContact2d) {
-        self.hook_cache.push((key, material));
-        let n = self.hook_cache.len() - self.ccd_hook_start;
-        let run = 1usize << n.trailing_zeros();
-        self.hook_cache[self.ccd_hook_start + n - run..].sort_unstable_by_key(|e| e.0);
+        stage(&mut self.hook_cache, self.ccd_hook_start, key, material);
     }
 
     // Resolve equal-time rear passages before choosing a blocking fixture.
@@ -78,8 +88,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             }
             if impact.material.mode == ContactResponseMode::Sensor {
-                self.sweep_sensor_hits
-                    .push(self.hook_sensor_hit(a, b, impact.hit.fraction));
+                let mut hit = self.hook_sensor_hit(a, b, impact.hit.fraction);
+                hit.verify_transit = impact.hit.status == ShapeCastStatus2d::IterationCap;
+                self.sweep_sensor_hits.push(hit);
             }
             if !impact.material.solves() {
                 return Ok(None);
@@ -90,6 +101,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     pub(super) fn hook_sensor_hit(&self, a: ShapeId, b: ShapeId, toi: f32) -> SensorSweepHit {
         SensorSweepHit {
+            verify_transit: false,
             toi,
             sensor_shape: a,
             visitor_shape: b,
@@ -105,7 +117,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         impulse: f32,
         friction: f32,
         approach: f32,
-    ) {
+    ) -> Result<(), PhysicsError> {
         let key = ContactKey2d::new(impact.a.index, impact.b.index);
         if impact.material.report_solved {
             let pair = ContactContext2d {
@@ -149,7 +161,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 // them from the next discrete warm start.
                 manifold.points[0].normal_impulse = impulse;
                 manifold.points[0].tangent_impulse = friction;
-                self.ccd_contacts.push(ContactRecord2d {
+                self.stage_ccd_contact(ContactRecord2d {
                     mass_scale: Default::default(),
                     last_h: 0.0,
                     retired: false,
@@ -173,9 +185,37 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     enable_hit_events: sa.enable_hit_events || sb.enable_hit_events,
                     max_approach_speed: approach,
                     total_normal_impulse: impulse,
-                });
+                })?;
             }
         }
+        Ok(())
+    }
+
+    // Only keys absent from the discrete stream enter this staging area.
+    pub(super) fn stage_ccd_contact(
+        &mut self,
+        contact: ContactRecord2d,
+    ) -> Result<(), PhysicsError> {
+        let order = &mut self.recasts.extra.contact_order;
+        if let Some(index) = find_staged(order, contact.key) {
+            // Keep the first manifold and accumulate repeated impacts in TOI order.
+            let first = &mut self.ccd_contacts[index];
+            first.manifold.points[0].normal_impulse += contact.total_normal_impulse;
+            first.manifold.points[0].tangent_impulse += contact.manifold.points[0].tangent_impulse;
+            first.total_normal_impulse += contact.total_normal_impulse;
+            first.max_approach_speed =
+                max_f32(first.max_approach_speed, contact.max_approach_speed);
+            return Ok(());
+        }
+        if self
+            .limits
+            .is_some_and(|(_, _, limit)| self.contacts.len() + order.len() >= limit)
+        {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        stage(order, 0, contact.key, self.ccd_contacts.len());
+        self.ccd_contacts.push(contact);
+        Ok(())
     }
 
     pub(super) fn merge_ccd_contacts(&mut self) {
@@ -183,25 +223,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if pending.is_empty() {
             return;
         }
-        // Keep the earliest manifold and sum impulses in TOI order, even for repeat hits.
         let order = &mut self.recasts.extra.contact_order;
-        order.clear();
-        order.extend(pending.iter().enumerate().map(|(i, c)| (c.key, i)));
         order.sort_unstable();
-        order.dedup_by(|next, first| {
-            if first.0 != next.0 {
-                return false;
-            }
-            let impulse = pending[next.1].total_normal_impulse;
-            let speed = pending[next.1].max_approach_speed;
-            let tangent = pending[next.1].manifold.points[0].tangent_impulse;
-            let first = &mut pending[first.1];
-            first.manifold.points[0].normal_impulse += impulse;
-            first.manifold.points[0].tangent_impulse += tangent;
-            first.total_normal_impulse += impulse;
-            first.max_approach_speed = max_f32(first.max_approach_speed, speed);
-            true
-        });
         // New keys are absent from the original sorted stream. Merge from the back.
         let mut old = self.contacts.len();
         self.contacts
@@ -324,11 +347,26 @@ fn staged_impacts_preserve_first_manifold_and_accumulation_order() {
         friction: impulse,
         ..Default::default()
     };
+    world.reserve_rollback_capacity(0, 0, 5, 0).unwrap();
+    let capacities = |w: &World2d| {
+        (
+            w.contacts.capacity(),
+            w.ccd_contacts.capacity(),
+            w.recasts.extra.contact_order.capacity(),
+        )
+    };
+    let reserved = capacities(&world);
     world.contacts.extend([contact(2, 3.), contact(4, 1.)]);
     for (i, impulse) in [(5, 2.), (3, 1.), (1, 7.), (3, 4.), (3, 2.)] {
-        world.ccd_contacts.push(contact(i, impulse));
+        world.stage_ccd_contact(contact(i, impulse)).unwrap();
     }
+    assert_eq!(
+        world.stage_ccd_contact(contact(6, 1.)),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(world.ccd_contacts.len(), 3);
     world.merge_ccd_contacts();
+    assert_eq!(capacities(&world), reserved);
     assert!(world.ccd_contacts.is_empty());
     assert_eq!(world.contacts.len(), 5);
     for (i, c) in world.contacts.iter().enumerate() {

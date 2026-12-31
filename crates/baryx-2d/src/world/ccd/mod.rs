@@ -162,6 +162,7 @@ impl Slide {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SensorSweepHit {
+    verify_transit: bool,
     pub toi: f32,
 
     pub sensor_shape: ShapeId,

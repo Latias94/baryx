@@ -81,6 +81,8 @@ impl Default for SolverContact2d {
     }
 }
 impl SolverContact2d {
+    const EDIT_LIMIT: f32 = 1.0e6;
+
     pub(super) fn solves(self) -> bool {
         self.enabled && self.mode == ContactResponseMode::Solve
     }
@@ -101,31 +103,13 @@ impl SolverContact2d {
 
     pub(super) fn validate(&mut self) -> Result<(), PhysicsError> {
         self.validate_material()?;
-        if !self.mass_scale.is_valid() {
-            return Err(
-                if self
-                    .mass_scale
-                    .inv_mass
-                    .into_iter()
-                    .chain(self.mass_scale.inv_inertia)
-                    .all(f32::is_finite)
-                {
-                    PhysicsError::InvalidParameter
-                } else {
-                    PhysicsError::NonFinite
-                },
-            );
-        }
+        self.mass_scale = self.mass_scale.validate_and_normalize(Self::EDIT_LIMIT)?;
         for value in [
             &mut self.friction,
             &mut self.restitution,
             &mut self.tangent_velocity,
-        ]
-        .into_iter()
-        .chain(&mut self.mass_scale.inv_mass)
-        .chain(&mut self.mass_scale.inv_inertia)
-        {
-            if abs_f32(*value) > 1e6 {
+        ] {
+            if abs_f32(*value) > Self::EDIT_LIMIT {
                 return Err(PhysicsError::InvalidParameter);
             }
             *value = flush_subnormal_f32(*value);
@@ -514,8 +498,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         solved.sort_unstable_by_key(|(p, _)| (p.a.0, p.b.0, p.continuous));
         for &(pair, impact) in &self.recasts.extra.solved {
             // Quarantine can withdraw a pair during finalization.
-            if let Some(impulse) = self.contact_impulse(pair.a.0, pair.b.0, 0) {
-                hooks.on_contact_solved(pair, impact.unwrap_or(impulse));
+            if let Some(c) = self.pair_contact(pair.a.0, pair.b.0) {
+                let impulse = impact.unwrap_or_else(|| c.impulse());
+                if pair.continuous
+                    || c.touching
+                    || impulse.load != 0.
+                    || impulse.friction != 0.
+                    || impulse.rolling != 0.
+                {
+                    hooks.on_contact_solved(pair, impulse);
+                }
             }
         }
     }
@@ -530,4 +522,23 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<(), PhysicsError> {
         self.step_internal(dt, scheduler, Some(hooks.pair_filter()), Some(hooks))
     }
+}
+
+#[test]
+fn mass_scale_validates_before_flushing_at_the_shared_threshold() {
+    let mut contact = SolverContact2d {
+        mass_scale: ContactMassScale2d::new(-1e-25, -0., 1e-25, 1e-20),
+        ..Default::default()
+    };
+    assert_eq!(contact.validate(), Err(PhysicsError::InvalidParameter));
+    contact.mass_scale.inv_mass[0] = 1.;
+    contact.validate().unwrap();
+    assert_eq!(
+        contact.mass_scale.inv_mass.map(f32::to_bits),
+        [1f32.to_bits(), 0]
+    );
+    assert_eq!(
+        contact.mass_scale.inv_inertia.map(f32::to_bits),
+        [0, 1e-20f32.to_bits()]
+    );
 }
