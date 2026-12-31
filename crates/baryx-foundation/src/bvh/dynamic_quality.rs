@@ -62,6 +62,9 @@ struct Slot {
 // The low m bits describe the original grouping. When the group sizes match,
 // the upper half of masks are complements of earlier partitions.
 fn best_partition(slots: &[Slot], m: usize, mut cost: f64) -> Option<usize> {
+    if m == 0 || m >= slots.len() {
+        return None;
+    }
     let original = (1usize << m) - 1;
     let bits = slots.len() - usize::from(slots.len() == 2 * m);
     let mut best = None;
@@ -96,6 +99,9 @@ impl Tree {
             return;
         }
         self.probe(links, changes, 0, tick);
+        if budget <= 1 {
+            return;
+        }
         // Space probes across the node array. Each sweep advances the pair
         // phase without persisting a cursor in snapshots or rollback state.
         let stride = count.div_ceil((budget - 1) as u64);
