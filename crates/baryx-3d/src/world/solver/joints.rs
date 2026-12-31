@@ -404,7 +404,7 @@ impl<const W: usize> Anchors<W> {
             && bounded(ra, a.inv_i)
             && bounded(rb, b.inv_i);
         let soft = if d.hertz == 0.0 {
-            Softness::from_hertz_zeta_with_cap(60., 2., h, 0.25)
+            Softness::rigid_joint(h)
         } else {
             Softness::from_hertz_zeta(d.hertz, d.zeta, h)
         };

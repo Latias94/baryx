@@ -424,6 +424,15 @@ impl Softness {
         impulse_scale: 0.0,
     };
 
+    /// Structural joint preset for Push, followed by rigid velocity projection
+    /// in Relax. At 240 Hz this preserves the bias fraction of a critically
+    /// damped 60 Hz row while reducing static compliance by a factor of 1.44.
+    /// The higher cap is specific to bilateral joints, never contacts.
+    #[inline]
+    pub fn rigid_joint(h: f32) -> Self {
+        Self::from_hertz_zeta_with_cap(72.0, 1.2, h, 0.30)
+    }
+
     /// Derives Soft Step parameters from frequency `hertz` (capped at `1 / (8 * h)`),
     /// damping ratio `zeta >= 0`, and substep duration `h > 0`.
     #[inline]

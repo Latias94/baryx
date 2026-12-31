@@ -9,6 +9,8 @@ mod contact_kernel;
 mod independent_static;
 mod integrate;
 mod island_groups;
+#[cfg(test)]
+mod joint_regressions;
 mod joints;
 mod pack;
 mod patch;
@@ -367,6 +369,7 @@ impl Scratch {
 #[derive(Default)]
 pub(super) struct Tracks {
     pub bullets: bool,
+    pub(super) passage_limit: Option<f32>,
     offsets: Vec<usize>,
     parts: Vec<usize>,
     samples: Vec<(Vec3, Quat)>,
@@ -412,6 +415,16 @@ impl Scratch {
             && !t.has_phase_joints
             && t.joint_epoch == s.ids.joint.epoch()
             && t.joints.len() == s.links.len()
+    }
+    // A high-speed body already touching a thin wall can lose most of its
+    // speed in the discrete solve, yet still advance through the wall's core.
+    pub(super) fn fast_translation(&self, i: usize, delta: Vec3, threshold: f32) -> bool {
+        let limit = threshold * threshold;
+        delta.length_squared() >= limit
+            || self
+                .budget
+                .get(i)
+                .is_some_and(|b| b.initial_travel_sq >= limit)
     }
     pub fn path(&self, i: usize) -> &[(Vec3, Quat)] {
         if let Some(&start) = self.tracks.offsets.get(i) {

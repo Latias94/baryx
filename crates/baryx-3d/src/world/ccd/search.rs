@@ -13,15 +13,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         if v.flags != 0 || slot.body_type() != BodyType::Dynamic {
             return Ok(impacts);
         }
-        if !World3dCore::body_needs_sweep(
-            b,
-            v,
-            slot,
-            &self.s.shapes,
-            self.solver,
-            self.s.config,
-            dt,
-        ) {
+        if !World3dCore::body_needs_sweep(b, v, slot, &self.s.shapes, self.solver, dt) {
             return Ok(impacts);
         }
         let Some(hit) = self.search(b, v, slot, None, None)? else {
@@ -214,10 +206,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         let sweep_dynamics = self.s.config.enable_dynamic_ccd
             && (kinematic_push || (is_bullet && self.solver.tracks.bullets));
         let bullet = push.is_some() || is_bullet;
+        let body_index = slot.local_index as usize;
+        let passage_limit = self.solver.tracks.passage_limit;
+        let surfaces = &self.s.passage.surfaces;
         let path = if push.is_some() {
             &[][..]
         } else {
-            self.solver.path(slot.local_index as usize)
+            self.solver.path(body_index)
         };
         let ordered = effects.is_some();
         if !bullet
@@ -240,7 +235,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 continue;
             }
             let (origin, ta) = sweep_frame(b, da);
-            let thresh = sweep_threshold(&da.shape, self.s.config);
+            let thresh = sweep_threshold(&da.shape);
             let arm = b.rotation.rotate(da.local_transform.p - b.center);
             let cached = if push.is_none()
                 && slot.set_index == SET_AWAKE
@@ -249,7 +244,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     .sets
                     .awake_set
                     .states
-                    .get(slot.local_index as usize)
+                    .get(body_index)
                     .is_some_and(|st| st.delta_pos == v.delta_pos && st.delta_rot == v.delta_rot)
             {
                 let idx = self
@@ -293,15 +288,22 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 let area = Aabb3::from_f64_offset(swept.bounds, origin);
                 (swept, area)
             };
-            let sweep_static =
-                bullet || d.length_squared() >= thresh * thresh || swept.travel >= thresh;
-            if !sweep_static && self.moving.moving_kinematic_bounds.is_none() {
+            let sweep_static = bullet
+                || self.solver.fast_translation(body_index, d, thresh)
+                || swept.travel >= thresh;
+            let check_passage =
+                !sweep_static && passage_limit.is_some_and(|limit| swept.travel >= limit);
+            if !sweep_static && !check_passage && self.moving.moving_kinematic_bounds.is_none() {
                 continue;
             }
             let mode = self.s.config.simd_mode;
             let mut test = |i, travel: Option<f32>| {
                 let sh = self.s.by_index(i);
-                if sh.owner == b.id {
+                if sh.owner == b.id
+                    || (travel.is_none()
+                        && !sweep_static
+                        && surfaces.binary_search_by_key(&sh.id, |x| x.0).is_err())
+                {
                     return;
                 }
                 let Ok(s) = self.s.slot(sh.owner) else { return };
@@ -314,15 +316,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 };
                 let target = self.s.state(s);
                 let stopped = (version != 0).then(|| (self.cutoffs[j], self.finals[j]));
-                // Sum of the pivot paths bounds relative translation and both
-                // angular arcs, even for opposing motion and full rotations.
-                let relative_sweep = swept.travel + travel.unwrap_or(0.);
                 if (!sweep_dynamics && s.body_type() == BodyType::Dynamic)
                     || (s.body_type() == BodyType::Dynamic
                         && push.is_some_and(|h| {
                             self.s.shape(h.key.1).is_ok_and(|p| p.owner == sh.owner)
                         }))
-                    || (!bullet && dc.shape.is_concave() && relative_sweep < thresh)
                     || dc.is_sensor
                     || dc.shape.is_empty()
                     || !da.filter.matches(dc.filter)
@@ -346,13 +344,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     .sim(s)
                     .rotation
                     .rotate(dc.local_transform.p - self.s.sim(s).center);
-                if let Some(travel) = travel
-                    && let Shape3d::Box(cube) = dc.shape.baked()
+                // Static targets have identity motion and no sampled path.
+                if let Shape3d::Box(cube) = dc.shape.baked()
                     && box_wall_disjoint(
                         *cube,
                         tb,
                         swept.bounds,
-                        travel,
+                        travel.unwrap_or(0.),
                         target.delta_pos,
                         target.delta_rot,
                         target_arm,
@@ -574,6 +572,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         budget,
                                         -hit.separation,
                                     );
+                                    // This certifies only the starting normal. A later arc
+                                    // can leave an edge and re-enter on a different face.
                                     if core_budget > budget
                                         && fraction_plus_slop(
                                             (toi, a_hit, b_hit),
@@ -1009,7 +1009,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     t0 = t1;
                 }
             };
-            if sweep_static {
+            if sweep_static || check_passage {
                 for plane in &self.s.ids.planes {
                     test(plane.index, None)
                 }
@@ -1042,7 +1042,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     },
                 );
             }
-            if sweep_static {
+            if sweep_static || check_passage {
                 self.s
                     .chunks
                     .visit(area, da.filter, mode, |i| test(i, None));
