@@ -290,10 +290,8 @@ pub(crate) fn are_self_collision_excluded(
     split_dirty: bool,
     split_parent: &[u32],
     dyn_edges: &[[u32; 2]],
-    active_edges: usize,
-    base_edges: usize,
+    seams: &crate::asset::Csr,
     torn_edges: &[u32],
-    dyn_extra_torn_edges: &[u32],
     dyn_faces: &[[u32; 3]],
     torn_faces: &[u32],
     torn: bool,
@@ -304,16 +302,8 @@ pub(crate) fn are_self_collision_excluded(
             && asset.are_adjacent(i, j)
             && (!torn || asset.still_adjacent(i, j, torn_edges, torn_faces));
     }
-    let bi = if i < base_n {
-        i
-    } else {
-        split_parent[i - base_n] as usize
-    };
-    let bj = if j < base_n {
-        j
-    } else {
-        split_parent[j - base_n] as usize
-    };
+    let bi = crate::tearing::base_vertex(i, base_n, split_parent);
+    let bj = crate::tearing::base_vertex(j, base_n, split_parent);
     // Fresh and existing split siblings share the same original vertex and never blast apart.
     if bi == bj {
         return true;
@@ -333,17 +323,8 @@ pub(crate) fn are_self_collision_excluded(
             }
         }
     }
-    for (edge, &[a, b]) in dyn_edges
-        .iter()
-        .enumerate()
-        .take(active_edges)
-        .skip(base_edges)
-    {
-        if !is_bit_set(dyn_extra_torn_edges, edge - base_edges)
-            && ((a == i32_v && b == j32_v) || (a == j32_v && b == i32_v))
-        {
-            return true;
-        }
+    if seams.row(i).binary_search(&j32_v).is_ok() {
+        return true;
     }
     for &fi in asset.vert_faces.row(bi) {
         let face = fi as usize;
@@ -361,22 +342,11 @@ pub(crate) fn are_self_collision_excluded(
 #[cold]
 #[inline(never)]
 fn resolve_vertex_tri_narrow(
-    asset: &SoftBodyAsset3d,
+    excluded: &impl Fn(usize, usize) -> bool,
     x: &mut [Vec3],
     w: &[f32],
     radii: &[f32],
     vertex_normals: &[Vec3],
-    base_n: usize,
-    split_dirty: bool,
-    split_parent: &[u32],
-    dyn_edges: &[[u32; 2]],
-    active_edges: usize,
-    base_edges: usize,
-    torn_edges: &[u32],
-    dyn_extra_torn_edges: &[u32],
-    faces: &[[u32; 3]],
-    torn_faces: &[u32],
-    torn: bool,
     v: usize,
     lv: u8,
     a: usize,
@@ -386,55 +356,7 @@ fn resolve_vertex_tri_narrow(
     tri_min_l: u8,
     tri_max_l: u8,
 ) -> bool {
-    if lv >= tri_min_l
-        && lv <= tri_max_l
-        && (are_self_collision_excluded(
-            asset,
-            v,
-            a,
-            base_n,
-            split_dirty,
-            split_parent,
-            dyn_edges,
-            active_edges,
-            base_edges,
-            torn_edges,
-            dyn_extra_torn_edges,
-            faces,
-            torn_faces,
-            torn,
-        ) || are_self_collision_excluded(
-            asset,
-            v,
-            b,
-            base_n,
-            split_dirty,
-            split_parent,
-            dyn_edges,
-            active_edges,
-            base_edges,
-            torn_edges,
-            dyn_extra_torn_edges,
-            faces,
-            torn_faces,
-            torn,
-        ) || are_self_collision_excluded(
-            asset,
-            v,
-            c,
-            base_n,
-            split_dirty,
-            split_parent,
-            dyn_edges,
-            active_edges,
-            base_edges,
-            torn_edges,
-            dyn_extra_torn_edges,
-            faces,
-            torn_faces,
-            torn,
-        ))
-    {
+    if lv >= tri_min_l && lv <= tri_max_l && (excluded(v, a) || excluded(v, b) || excluded(v, c)) {
         return false;
     }
 
@@ -572,11 +494,9 @@ pub(crate) fn multilayer_self_collision(
     active_n: usize,
     split_dirty: bool,
     dyn_edges: &[[u32; 2]],
-    active_edges: usize,
-    base_edges: usize,
+    seams: &crate::asset::Csr,
     faces: &[[u32; 3]],
     torn_edges: &[u32],
-    dyn_extra_torn_edges: &[u32],
     torn_faces: &[u32],
     split_parent: &[u32],
     grid: &mut SpatialHashGrid,
@@ -629,6 +549,22 @@ pub(crate) fn multilayer_self_collision(
     // 2. Spatial-hash vertex-vertex separation with layer priority (O(1) cell lookup).
     // Size the grid cell to cover the full cross-layer back_limit search radius when multilayer is active.
     let torn = torn_edges.iter().chain(torn_faces).any(|&word| word != 0);
+    let excluded = |i, j| {
+        are_self_collision_excluded(
+            asset,
+            i,
+            j,
+            base_n,
+            split_dirty,
+            split_parent,
+            dyn_edges,
+            seams,
+            torn_edges,
+            faces,
+            torn_faces,
+            torn,
+        )
+    };
     let max_d = 2.0 * asset.max_radius;
     let vv_cell_size = if has_multilayer {
         let max_back = max_f32(3.0 * max_d, 0.06);
@@ -643,20 +579,8 @@ pub(crate) fn multilayer_self_collision(
         let pi = x[i];
         let wi = w[i];
         let ri = radii[i];
-        let cx = floor_cell_clamped(pi.x * inv_cell);
-        let cy = floor_cell_clamped(pi.y * inv_cell);
-        let cz = floor_cell_clamped(pi.z * inv_cell);
         let li = layer_of(i);
-        let x_lo = (cx - 1).max(grid.min_cx);
-        let x_hi = (cx + 1).min(grid.max_cx);
-        let y_lo = (cy - 1).max(grid.min_cy);
-        let y_hi = (cy + 1).min(grid.max_cy);
-        let z_lo = (cz - 1).max(grid.min_cz);
-        let z_hi = (cz + 1).min(grid.max_cz);
-        if x_lo > x_hi || y_lo > y_hi || z_lo > z_hi {
-            continue;
-        }
-        grid.visit_box([x_lo, y_lo, z_lo], [x_hi, y_hi, z_hi], |j| {
+        grid.visit_neighbors(pi, inv_cell, |j| {
             if j <= i {
                 return;
             }
@@ -717,22 +641,7 @@ pub(crate) fn multilayer_self_collision(
             if dist_sq >= d * d {
                 return;
             }
-            if are_self_collision_excluded(
-                asset,
-                i,
-                j,
-                base_n,
-                split_dirty,
-                split_parent,
-                dyn_edges,
-                active_edges,
-                base_edges,
-                torn_edges,
-                dyn_extra_torn_edges,
-                faces,
-                torn_faces,
-                torn,
-            ) {
+            if excluded(i, j) {
                 return;
             }
             let len = sqrt_f32(dist_sq);
@@ -846,22 +755,11 @@ pub(crate) fn multilayer_self_collision(
                         };
                         if pass {
                             let tri_modified = resolve_vertex_tri_narrow(
-                                asset,
+                                &excluded,
                                 x,
                                 w,
                                 radii,
                                 vertex_normals,
-                                base_n,
-                                split_dirty,
-                                split_parent,
-                                dyn_edges,
-                                active_edges,
-                                base_edges,
-                                torn_edges,
-                                dyn_extra_torn_edges,
-                                faces,
-                                torn_faces,
-                                torn,
                                 v,
                                 lv,
                                 a,

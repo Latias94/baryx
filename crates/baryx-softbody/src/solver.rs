@@ -13,9 +13,7 @@ use crate::{
         resolve_local_colliders_velocity,
     },
     local_space::{FrameMotionPlan, SubstepFrameDelta},
-    skinning::{
-        SpatialHashGrid, are_self_collision_excluded, floor_cell_clamped, multilayer_self_collision,
-    },
+    skinning::{SpatialHashGrid, are_self_collision_excluded, multilayer_self_collision},
     state::{
         Frame, Pin, effective_split_capacity, extra_edge_capacity_for, is_bit_set, mark_edge_torn,
         set_bit,
@@ -56,6 +54,9 @@ pub(crate) struct Solver<P: WorldPos3> {
     bend_out: Vec<bending::Output>,
     vol_out: Vec<volume::Output>,
     nh_out: Vec<neo_hookean::Output>,
+    pub(crate) topology_dirty: bool,
+    seams: crate::asset::Csr,
+    contacts: ContactScratch,
     self_grid: SpatialHashGrid,
     surface_tree: crate::skinning::SurfaceTree,
     vertex_normals: Vec<Vec3>,
@@ -78,13 +79,17 @@ impl<P: WorldPos3> Solver<P> {
         let max_n = base_n + split_cap;
         let extra_edges = extra_edge_capacity_for(a.distances.len(), split_cap)?;
         let mut self_grid = SpatialHashGrid::empty();
+        let collision = c.enable_self_collision || c.enable_surface_self_collision;
+        let mut contacts = ContactScratch::default();
         let mut vertex_normals = Vec::new();
         let mut face_cache = Vec::new();
-        if c.enable_self_collision || c.enable_surface_self_collision {
+        if collision {
             self_grid = SpatialHashGrid::try_new(max_n)?;
             let needs_surface = c.enable_surface_self_collision
                 || a.weight_map.as_ref().is_some_and(|wm| wm.has_multilayer());
-            if needs_surface {
+            if !needs_surface {
+                contacts = ContactScratch::try_new(max_n)?;
+            } else {
                 vertex_normals = vec![Vec3::ZERO; max_n];
                 face_cache = a
                     .faces
@@ -158,6 +163,9 @@ impl<P: WorldPos3> Solver<P> {
             bend_out: bending::scratch(a),
             vol_out: volume::scratch(a),
             nh_out: neo_hookean::scratch(a),
+            topology_dirty: true,
+            seams: crate::asset::Csr::for_seams(max_n, if collision { extra_edges } else { 0 })?,
+            contacts,
             self_grid,
             surface_tree: crate::skinning::SurfaceTree::new(vertex_normals.len()),
             vertex_normals,
@@ -327,15 +335,23 @@ impl<P: WorldPos3> Solver<P> {
         let g_accel_world = gravity * c.gravity_scale;
         let max_v_sq = c.max_linear_velocity * c.max_linear_velocity;
 
-        // Rebuild LRA components from the loaded frame so manual cuts, pin changes and restores need no dirty flag.
-        if !a.lra.is_empty() {
-            self.refresh_components(a, f);
-        }
-
         self.emitted_edges.fill(0);
         let mut last_frame_delta = SubstepFrameDelta::ZERO;
         for step in 1..=eff_substeps {
             let active_n = f.active_particles;
+            if self.topology_dirty {
+                if !a.lra.is_empty() {
+                    self.refresh_components(a, f);
+                }
+                if f.split_dirty && (c.enable_self_collision || c.enable_surface_self_collision) {
+                    self.seams.rebuild_seams(
+                        active_n,
+                        &f.dyn_edges[f.base_edges..f.active_edges],
+                        &f.dyn_extra_torn_edges,
+                    );
+                }
+                self.topology_dirty = false;
+            }
             self.sync_weights(a, f);
 
             // 0. Exact SE(3) consecutive substep relative frame delta T_s^{-1} * T_{s-1}.
@@ -659,7 +675,15 @@ impl<P: WorldPos3> Solver<P> {
                     apply_skinned(a, f, skin_alpha);
                 }
                 if c.enable_self_collision && !has_multilayer_or_surface_self {
-                    self_contacts_spatial_hash(a, f, &self.weights, &mut self.self_grid);
+                    self_contacts_spatial_hash(
+                        a,
+                        f,
+                        &self.weights,
+                        &mut self.self_grid,
+                        &self.seams,
+                        &mut self.contacts,
+                        scheduler,
+                    );
                 }
                 if !a.angle_limits.is_empty() {
                     solve_angle_limits(
@@ -785,11 +809,9 @@ impl<P: WorldPos3> Solver<P> {
                         active_n,
                         f.split_dirty,
                         &f.dyn_edges,
-                        f.active_edges,
-                        f.base_edges,
+                        &self.seams,
                         faces_slice,
                         &f.torn_edges,
-                        &f.dyn_extra_torn_edges,
                         &f.torn_faces,
                         &f.split_parent,
                         &mut self.self_grid,
@@ -937,9 +959,7 @@ impl<P: WorldPos3> Solver<P> {
                         }
                     }
                 }
-                if self.tear_events.len() != before && step < eff_substeps && !a.lra.is_empty() {
-                    self.refresh_components(a, f);
-                }
+                self.topology_dirty = self.tear_events.len() != before;
             }
         }
         // A later substep can break a lower ID. Each edge appears at most once per tick.

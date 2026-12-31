@@ -12,6 +12,7 @@ impl SoftBodyAsset3d {
     /// Both counts must be at least two. Mass is per particle in kg. The first row starts pinned.
     /// Every quad includes structural edges, crossed double-diagonal shear edges, outward CCW
     /// surface triangles (`faces`), and signed dihedral bending hinges across interior edges.
+    /// Chain [`Self::with_default_geodesic_lra`] to limit sag at low iteration counts.
     pub fn cloth_grid(
         nx: usize,
         ny: usize,
@@ -156,6 +157,7 @@ impl SoftBodyAsset3d {
     /// independent warp (vertical), weft (horizontal), shear (crossed diagonal), and directional
     /// dihedral bending compliances so pleated skirts and jackets resist vertical sagging while
     /// flowing freely horizontally.
+    /// Chain [`Self::with_default_geodesic_lra`] to limit sag at low iteration counts.
     #[allow(clippy::too_many_arguments)]
     pub fn cloth_anisotropic(
         nx: usize,

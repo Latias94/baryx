@@ -12,6 +12,7 @@ static COUNTER: CountingSystem = CountingSystem::new();
 // The counter includes other test threads, even during setup and teardown.
 static MEASURE: Mutex<()> = Mutex::new(());
 
+mod cloth;
 #[cfg(feature = "std")]
 mod field_forces_alloc;
 #[cfg(feature = "std")]
