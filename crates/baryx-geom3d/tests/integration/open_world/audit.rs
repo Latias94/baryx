@@ -239,9 +239,31 @@ fn terrain_tiny_direction() {
         dir: -V::Y * 1e-20,
         max_t: 1e20,
     };
-    let hit = raycast_heightfield_3d(&flat(), T::default(), ray, ray.max_t).unwrap();
+    // The rounded f32 reciprocal falls just short of reaching the plane.
+    let grid = flat();
+    assert!(-f64::from(ray.dir.y) * f64::from(ray.max_t) < 1.);
+    assert!(raycast_heightfield_3d(&grid, T::default(), ray, ray.max_t).is_none());
+    let longer = Ray3d {
+        max_t: ray.max_t.next_up(),
+        ..ray
+    };
+    let hit = raycast_heightfield_3d(&grid, T::default(), longer, longer.max_t).unwrap();
     assert_eq!(hit.t, ray.max_t);
     assert_eq!(hit.subshape_id, 0);
+
+    // A power-of-two direction has an exactly representable inclusive endpoint.
+    let max_t = (1u128 << 66) as f32;
+    let exact = Ray3d {
+        dir: -V::Y * (1. / max_t),
+        max_t,
+        ..ray
+    };
+    assert_eq!(
+        raycast_heightfield_3d(&grid, T::default(), exact, max_t)
+            .unwrap()
+            .t,
+        max_t
+    );
 }
 #[test]
 fn swept_relative_endpoint_bounds() {

@@ -2,6 +2,8 @@
 use crate::BackFaceMode;
 use crate::precision::{sqrt, unit, wide};
 use alloc::{sync::Arc, vec, vec::Vec};
+#[cfg(test)]
+mod audit_tests;
 pub(crate) mod qbvh;
 mod ray;
 use baryx_foundation::{
@@ -278,9 +280,12 @@ struct HaloIndex {
     tree: VertexBvh,
     verts: Vec<Vec3>,
     radii: Vec<f64>,
-    min_vertex: Vec<u32>,
-    /// Sorted unique `(ga, gb, min_u, min_v)` with `canon[u] != canon[v]`.
-    edges: Vec<(u32, u32, u32, u32)>,
+    // Both ranges retain input IDs in tie-break order. The BVH only provides
+    // an upper bound on the radius of any individual member.
+    members: Vec<u32>,
+    offsets: Vec<usize>,
+    edges: Vec<(u32, u32, core::ops::Range<usize>)>,
+    endpoints: Vec<(u32, u32)>,
 }
 
 impl HaloIndex {
@@ -304,7 +309,6 @@ impl HaloIndex {
                     (p.y + 0.).to_bits(),
                     (p.z + 0.).to_bits(),
                 ],
-                radii[u as usize].to_bits(),
                 canon[u as usize],
             )
         };
@@ -313,7 +317,7 @@ impl HaloIndex {
         v_to_g.resize(vertices.len(), u32::MAX);
         let mut verts = Vec::new();
         let mut group_radii = Vec::new();
-        let mut min_vertex = Vec::new();
+        let mut offsets = reserved(active.len() + 1)?;
         let mut i = 0;
         while i < active.len() {
             let rep = active[i];
@@ -325,17 +329,18 @@ impl HaloIndex {
             group_radii
                 .try_reserve(1)
                 .map_err(|_| PhysicsError::CapacityExceeded)?;
-            min_vertex
-                .try_reserve(1)
-                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            offsets.push(i);
             verts.push(vertices[rep as usize]);
-            group_radii.push(radii[rep as usize]);
-            min_vertex.push(rep);
+            let mut radius = 0.;
             while i < active.len() && gkey(active[i]) == k {
-                v_to_g[active[i] as usize] = gid;
+                let u = active[i] as usize;
+                v_to_g[u] = gid;
+                radius = max_f64(radius, radii[u]);
                 i += 1;
             }
+            group_radii.push(radius);
         }
+        offsets.push(active.len());
         let tree = VertexBvh::new(&verts, &group_radii)?;
         let mut edges = reserved(raw_edges.len())?;
         for &(u, v, _) in raw_edges {
@@ -348,21 +353,21 @@ impl HaloIndex {
             }
         }
         edges.sort_unstable();
-        let mut write = 0;
-        for read in 0..edges.len() {
-            let e = edges[read];
-            if write == 0 || (edges[write - 1].0, edges[write - 1].1) != (e.0, e.1) {
-                edges[write] = e;
-                write += 1;
-            }
+        let mut groups = reserved(edges.len())?;
+        let mut endpoints = reserved(edges.len())?;
+        for group in edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let start = endpoints.len();
+            endpoints.extend(group.iter().map(|&(_, _, u, v)| (u, v)));
+            groups.push((group[0].0, group[0].1, start..endpoints.len()));
         }
-        edges.truncate(write);
         Ok(Self {
             tree,
             verts,
             radii: group_radii,
-            min_vertex,
-            edges,
+            members: active,
+            offsets,
+            edges: groups,
+            endpoints,
         })
     }
 }
@@ -378,9 +383,8 @@ impl WeldGeometry<'_> {
             .then(a.cmp(&b))
     }
 
-    // Match actual endpoints before mapping to fans. Deduplicated (pos, radius, canon)
-    // groups collapse coincident real clouds to O(1), and min-side relational joins
-    // avoid quadratic star-hub scans while preserving exact tie-break semantics.
+    // Match actual endpoints before mapping to fans. Exact matches always
+    // accept the first member, regardless of the distribution of weld radii.
     fn ghost_owners(
         &self,
         halo: &HaloIndex,
@@ -389,6 +393,7 @@ impl WeldGeometry<'_> {
         cands: &mut [Vec<u32>; 3],
     ) -> [Option<u32>; 3] {
         let radii = weld_radii(points);
+        let accepts = |u: u32, error: f64| error <= self.radii[u as usize] * self.radii[u as usize];
         let mut nearest = [None; 3];
         for k in 0..3 {
             cands[k].clear();
@@ -399,7 +404,11 @@ impl WeldGeometry<'_> {
                 }
                 cands[k].push(g);
                 let error = (wide(halo.verts[gi]) - wide(points[k])).length_squared();
-                let key = (error.to_bits(), halo.min_vertex[gi]);
+                let members = &halo.members[halo.offsets[gi]..halo.offsets[gi + 1]];
+                let Some(&id) = members.iter().find(|&&u| error == 0. || accepts(u, error)) else {
+                    continue;
+                };
+                let key = (error.to_bits(), id);
                 if nearest[k].is_none_or(|old| key < old) {
                     nearest[k] = Some(key);
                 }
@@ -413,40 +422,44 @@ impl WeldGeometry<'_> {
             }
             for &ga in &cands[k] {
                 let err_a = (wide(halo.verts[ga as usize]) - wide(points[k])).length_squared();
-                let first = halo.edges.partition_point(|&(a, _, _, _)| a < ga);
+                let first = halo.edges.partition_point(|e| e.0 < ga);
                 if first == halo.edges.len() || halo.edges[first].0 != ga {
                     continue;
                 }
-                let end = first + halo.edges[first..].partition_point(|&(a, _, _, _)| a == ga);
+                let end = first + halo.edges[first..].partition_point(|e| e.0 == ga);
                 let deg = end - first;
-                if deg <= cands[prev].len() {
-                    for &(_, gb, u, v) in &halo.edges[first..end] {
-                        let gj = gb as usize;
-                        if !coincident(
-                            (points[prev], radii[prev]),
-                            (halo.verts[gj], halo.radii[gj]),
-                        ) {
-                            continue;
-                        }
-                        let total =
-                            err_a + (wide(halo.verts[gj]) - wide(points[prev])).length_squared();
-                        let pair = (total.to_bits(), u, v, k);
+                let mut consider = |gb: u32, range: &core::ops::Range<usize>| {
+                    let err_b =
+                        (wide(halo.verts[gb as usize]) - wide(points[prev])).length_squared();
+                    if err_b > radii[prev] * radii[prev] {
+                        return;
+                    }
+                    // Both radii must belong to the same directed edge. The
+                    // largest radii in the two groups may come from different faces.
+                    let pairs = &halo.endpoints[range.clone()];
+                    let hit = if err_a == 0. && err_b == 0. {
+                        pairs.first()
+                    } else {
+                        pairs
+                            .iter()
+                            .find(|&&(u, v)| accepts(u, err_a) && accepts(v, err_b))
+                    };
+                    if let Some(&(u, v)) = hit {
+                        let pair = ((err_a + err_b).to_bits(), u, v, k);
                         if matches[k].is_none_or(|old| pair < old) {
                             matches[k] = Some(pair);
                         }
                     }
+                };
+                let slice = &halo.edges[first..end];
+                if deg <= cands[prev].len() {
+                    for (_, gb, range) in slice {
+                        consider(*gb, range);
+                    }
                 } else {
-                    let slice = &halo.edges[first..end];
                     for &gb in &cands[prev] {
-                        if let Ok(pos) = slice.binary_search_by_key(&gb, |&(_, b, _, _)| b) {
-                            let (_, _, u, v) = slice[pos];
-                            let gj = gb as usize;
-                            let total = err_a
-                                + (wide(halo.verts[gj]) - wide(points[prev])).length_squared();
-                            let pair = (total.to_bits(), u, v, k);
-                            if matches[k].is_none_or(|old| pair < old) {
-                                matches[k] = Some(pair);
-                            }
+                        if let Ok(pos) = slice.binary_search_by_key(&gb, |e| e.1) {
+                            consider(gb, &slice[pos].2);
                         }
                     }
                 }
@@ -744,13 +757,10 @@ impl TriMesh3d {
         mut ghosts: Vec<[Vec3; 3]>,
     ) -> Result<Self, PhysicsError> {
         for v in vertices.iter_mut().chain(ghosts.iter_mut().flatten()) {
-            if !v.is_finite() {
+            if !(v.abs() * 2.0).is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
             *v = v.flush_subnormal();
-        }
-        if vertices.iter().any(|v| !(v.abs() * 2.0).is_finite()) {
-            return Err(PhysicsError::NonFinite);
         }
         if indices.len() > CHILD_INDEX_MASK as usize
             || vertices.len() > u32::MAX as usize

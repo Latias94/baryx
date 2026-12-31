@@ -269,7 +269,7 @@ impl Tree {
         }
         if self.leaves.is_empty() {
             if !self.nodes.is_empty()
-                || self.root_bounds.intersects(self.root_bounds)
+                || self.root_bounds != Area::EMPTY
                 || self.root_filter != CollisionFilter::NONE
             {
                 return Err(PhysicsError::BinaryMalformed);
@@ -285,29 +285,28 @@ impl Tree {
         }
         let mut seen_nodes = alloc::vec![false; self.nodes.len()];
         let mut seen_leaves = alloc::vec![false; self.leaves.len()];
-        let mut stack: Vec<(usize, Area, CollisionFilter)> =
-            alloc::vec![(0, self.root_bounds, self.root_filter)];
-        while let Some((node_idx, parent_bounds, parent_filter)) = stack.pop() {
-            if node_idx >= self.nodes.len() || core::mem::replace(&mut seen_nodes[node_idx], true) {
+        let mut stack = alloc::vec![(0usize, self.root_bounds, self.root_filter, 1usize)];
+        while let Some((node_idx, parent_bounds, parent_filter, depth)) = stack.pop() {
+            if depth > super::MAX_BVH_DEPTH || core::mem::replace(&mut seen_nodes[node_idx], true) {
                 return Err(PhysicsError::BinaryMalformed);
             }
             let node = &self.nodes[node_idx];
-            let mut occupied = false;
-            for k in 0..4 {
-                let cid = node.child_id[k];
+            let mut union = Area::EMPTY;
+            let mut filter = CollisionFilter::NONE;
+            for (k, &cid) in node.child_id.iter().enumerate() {
                 if cid == EMPTY_SLOT {
                     let empty = self.slot_aabb(node_idx, k);
-                    if empty.intersects(empty) || node.memberships[k] != 0 {
+                    if empty != Area::EMPTY
+                        || self.raw_slot_filter(node_idx, k) != CollisionFilter::NONE
+                    {
                         return Err(PhysicsError::BinaryMalformed);
                     }
                     continue;
                 }
-                occupied = true;
                 let slot_aabb = self.slot_aabb(node_idx, k);
                 if !slot_aabb.min.is_finite()
                     || !slot_aabb.max.is_finite()
                     || !slot_aabb.intersects(slot_aabb)
-                    || !area_contains(parent_bounds, slot_aabb)
                 {
                     return Err(PhysicsError::BinaryMalformed);
                 }
@@ -315,11 +314,12 @@ impl Tree {
                 let slot_filter = self.slot_filter(node_idx, k);
                 if ((cid & ALL_FILTERS_OPEN_BIT) != 0 && raw_filter.filters != u32::MAX)
                     || slot_filter != raw_filter
-                    || (raw_filter.memberships & !parent_filter.memberships) != 0
-                    || (raw_filter.filters & !parent_filter.filters) != 0
                 {
                     return Err(PhysicsError::BinaryMalformed);
                 }
+                union = union.union(slot_aabb);
+                filter.memberships |= raw_filter.memberships;
+                filter.filters |= raw_filter.filters;
                 let child = (cid & CHILD_INDEX_MASK) as usize;
                 if (cid & IS_LEAF_BIT) != 0 {
                     if child >= self.leaves.len()
@@ -328,10 +328,7 @@ impl Tree {
                         return Err(PhysicsError::BinaryMalformed);
                     }
                     let leaf = self.leaves[child];
-                    if !leaf.bounds.min.is_finite()
-                        || !leaf.bounds.max.is_finite()
-                        || !leaf.bounds.intersects(leaf.bounds)
-                        || !area_contains(slot_aabb, leaf.bounds)
+                    if slot_aabb != leaf.bounds
                         || raw_filter != leaf.filter
                         || (self.nodes.all_leaves_accept_all_filters
                             && !leaf.filter.matches(CollisionFilter::ALL))
@@ -342,10 +339,10 @@ impl Tree {
                     if child >= self.nodes.len() || seen_nodes[child] {
                         return Err(PhysicsError::BinaryMalformed);
                     }
-                    stack.push((child, slot_aabb, raw_filter));
+                    stack.push((child, slot_aabb, raw_filter, depth + 1));
                 }
             }
-            if !occupied {
+            if union != parent_bounds || filter != parent_filter {
                 return Err(PhysicsError::BinaryMalformed);
             }
         }
@@ -1342,6 +1339,9 @@ fn sah_partition(
     indices[split..].copy_from_slice(right_buf);
     split
 }
+
+#[cfg(test)]
+include!("tree_invariant_tests.rs");
 
 #[test]
 fn oversized_rebuild_preserves_tree() {

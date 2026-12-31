@@ -642,7 +642,7 @@ impl Accel {
         backside: bool,
     ) -> bool {
         const TOL: f32 = 0.0175;
-        const TOL_SQ: f32 = TOL * TOL;
+        const MAX_VERTEX_CONE_FAN: usize = 64;
         let Some(tri_ids) = mesh.indices.get(compacted_tri as usize) else {
             return true;
         };
@@ -684,6 +684,13 @@ impl Accel {
         let cv = fans.canon[tri_ids[corner] as usize] as usize;
         let start = fans.offsets[cv] as usize;
         let end = fans.offsets[cv + 1] as usize;
+        // A high-degree hub can be visited once per incident face. Keep
+        // the vertex active instead of rescanning the entire fan each time.
+        if end - start > MAX_VERTEX_CONE_FAN {
+            return true;
+        }
+        let outward = super::wide(outward_normal);
+        let tol_sq = f64::from(TOL) * f64::from(TOL);
         for &index in &fans.corners[start..end] {
             let face = index as usize / 3;
             let k = index as usize % 3;
@@ -702,9 +709,9 @@ impl Accel {
                 mesh.ghosts[face - real]
             };
             for other in [(k + 1) % 3, (k + 2) % 3] {
-                let ray = v[other] - v[k];
-                let lean = outward_normal.dot(ray);
-                if lean > 0.0 && lean * lean > TOL_SQ * ray.length_squared() {
+                let ray = super::wide(v[other]) - super::wide(v[k]);
+                let lean = outward.dot(ray);
+                if lean > 0.0 && lean * lean > tol_sq * ray.length_squared() {
                     return false;
                 }
             }

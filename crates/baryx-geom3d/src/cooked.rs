@@ -380,8 +380,7 @@ impl CookedMeshBlob {
         if vertices
             .iter()
             .chain(ghosts.iter().flatten())
-            .any(|p| !p.is_finite())
-            || vertices.iter().any(|p| !(p.abs() * 2.).is_finite())
+            .any(|p| !(p.abs() * 2.).is_finite())
         {
             return Err(NonFinite);
         }

@@ -159,15 +159,6 @@ fn longest_axis(ext: Vec3) -> usize {
 fn metric(area: Aabb3) -> f32 {
     area.half_area()
 }
-#[inline(always)]
-fn area_contains(outer: Aabb3, inner: Aabb3) -> bool {
-    inner.min.x >= outer.min.x
-        && inner.min.y >= outer.min.y
-        && inner.min.z >= outer.min.z
-        && inner.max.x <= outer.max.x
-        && inner.max.y <= outer.max.y
-        && inner.max.z <= outer.max.z
-}
 
 impl Tree {
     pub(super) fn reserve_nodes(&mut self, n: usize) -> Result<(), PhysicsError> {

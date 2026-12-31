@@ -240,7 +240,15 @@ mod tests {
 
     #[test]
     fn large_terrain_uses_fine_table_reaches_leaves_and_matches_root() {
-        let side = 225u32;
+        check_terrain(225, 8);
+    }
+
+    #[test]
+    fn middle_terrain_uses_128_squared_table_and_matches_root() {
+        check_terrain(129, 9);
+    }
+
+    fn check_terrain(side: u32, shift: u8) {
         let mut vertices = Vec::with_capacity((side * side) as usize);
         let mut indices = Vec::with_capacity(((side - 1) * (side - 1) * 2) as usize);
         for z in 0..side {
@@ -256,7 +264,11 @@ mod tests {
         let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
         let table = mesh.accel.axial.as_ref().unwrap();
         assert_eq!(table.axis, 1);
-        assert_eq!(table.shift, 8);
+        assert_eq!(table.shift, shift);
+        if shift == 9 {
+            assert!((8192..24576).contains(&mesh.accel.packets.len()));
+            assert_eq!(table.entries.len(), 128 * 128);
+        }
         let non_empty = table.entries.iter().filter(|&&e| e != EMPTY).count();
         let direct_leaves = table
             .entries
@@ -269,7 +281,7 @@ mod tests {
             table.entries.len()
         );
         assert!(
-            direct_leaves > 0,
+            shift != 8 || direct_leaves > 0,
             "expected fine table to reach direct leaf packets, got 0/{}",
             table.entries.len()
         );
@@ -282,9 +294,9 @@ mod tests {
         let mut seed = 0x51a7_9b23u32;
         for i in 0..400 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let x = f64::from(seed) / f64::from(u32::MAX) * 224.0;
+            let x = f64::from(seed) / f64::from(u32::MAX) * f64::from(side - 1);
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let z = f64::from(seed) / f64::from(u32::MAX) * 224.0;
+            let z = f64::from(seed) / f64::from(u32::MAX) * f64::from(side - 1);
             let o = DVec3::new(x, 12.0, z);
             let expected = root
                 .closest_ray_f64_with_mode(
