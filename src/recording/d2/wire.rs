@@ -338,6 +338,7 @@ pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d
 }
 
 const JOINT_EXTENSION_BIT: u8 = 1 << 1;
+const REVOLUTE_FRICTION_TAG: u8 = 0x80;
 
 pub(super) fn write_joint_desc_2d(
     w: &mut BinaryWriter<'_>,
@@ -355,8 +356,17 @@ pub(super) fn write_joint_desc_2d(
             enable_motor,
             motor_speed,
             max_motor_torque,
+            max_friction_torque,
         } => {
-            w.u8(0)?;
+            if !max_friction_torque.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            let has_friction = max_friction_torque != 0.0;
+            w.u8(if has_friction {
+                REVOLUTE_FRICTION_TAG
+            } else {
+                0
+            })?;
             write_vec2(w, local_anchor_a)?;
             write_vec2(w, local_anchor_b)?;
             w.finite_f32(reference_angle)?;
@@ -366,6 +376,9 @@ pub(super) fn write_joint_desc_2d(
             write_bool(w, enable_motor)?;
             w.finite_f32(motor_speed)?;
             w.finite_f32(max_motor_torque)?;
+            if has_friction {
+                w.finite_f32(max_friction_torque)?;
+            }
         }
         JointKind2d::Distance {
             local_anchor_a,
@@ -504,7 +517,7 @@ pub(super) fn write_joint_desc_2d(
 pub(super) fn read_joint_desc_2d(r: &mut BinaryReader<'_>) -> Result<JointDesc2d, PhysicsError> {
     let (body_a, body_b) = read_joint_bodies(r)?;
     let kind = match r.u8()? {
-        0 => JointKind2d::Revolute {
+        tag @ (0 | REVOLUTE_FRICTION_TAG) => JointKind2d::Revolute {
             local_anchor_a: read_vec2(r)?,
             local_anchor_b: read_vec2(r)?,
             reference_angle: r.finite_f32()?,
@@ -514,6 +527,15 @@ pub(super) fn read_joint_desc_2d(r: &mut BinaryReader<'_>) -> Result<JointDesc2d
             enable_motor: read_bool(r)?,
             motor_speed: r.finite_f32()?,
             max_motor_torque: r.finite_f32()?,
+            max_friction_torque: if tag == REVOLUTE_FRICTION_TAG {
+                let friction = r.finite_f32()?;
+                if friction == 0.0 {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                friction
+            } else {
+                0.0
+            },
         },
         1 => JointKind2d::Distance {
             local_anchor_a: read_vec2(r)?,

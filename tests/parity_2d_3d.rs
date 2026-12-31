@@ -2619,3 +2619,286 @@ fn parity_generic_facade_all_precisions() {
     spatial::<Vec3>();
     spatial::<DVec3>();
 }
+
+#[test]
+fn parity_2d_3d_auto_sleep_timer_preservation_and_wake_reset() {
+    use baryx::core::solver_sets::SolverConfig;
+    use baryx::d2::Box2d;
+    use baryx::d3::Box3d;
+
+    let config = SolverConfig {
+        enable_sleeping: true,
+        sleep_time_threshold: 0.25,
+        ..SolverConfig::default()
+    };
+    macro_rules! run_2d {
+        ($world:ty, $pos:ident) => {{
+            let mut w = <$world>::try_with_config(Vec2::new(0.0, -9.81), config).unwrap();
+            let floor = w
+                .create_body(BodyDesc2d::static_at($pos::new(0.0, -0.5)))
+                .unwrap();
+            w.attach_shape(
+                floor,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(10.0, 0.5)).unwrap())),
+            )
+            .unwrap();
+            let body = w
+                .create_body(BodyDesc2d::dynamic_at($pos::new(0.0, 0.5)))
+                .unwrap();
+            w.attach_shape(
+                body,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 0.5)).unwrap())),
+            )
+            .unwrap();
+            for _ in 0..90 {
+                w.step(DT).unwrap();
+            }
+            assert!(!w.is_body_awake(body).unwrap(), "2D box should auto-sleep");
+            let slept_time = w.body_sleep_time(body).unwrap();
+            assert!(
+                slept_time >= config.sleep_time_threshold,
+                "2D auto-sleep must preserve sleep_time >= threshold, got {slept_time}"
+            );
+            w.wake_body(body).unwrap();
+            assert!(w.is_body_awake(body).unwrap());
+            assert_eq!(w.body_sleep_time(body).unwrap().to_bits(), 0);
+        }};
+    }
+    macro_rules! run_3d {
+        ($world:ty, $pos:ident) => {{
+            let mut w = <$world>::try_with_config(Vec3::new(0.0, -9.81, 0.0), config).unwrap();
+            let floor = w
+                .create_body(BodyDesc3d::static_at($pos::new(0.0, -0.5, 0.0)))
+                .unwrap();
+            w.attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(10.0, 0.5, 10.0)).unwrap(),
+                )),
+            )
+            .unwrap();
+            let body = w
+                .create_body(BodyDesc3d::dynamic_at($pos::new(0.0, 0.5, 0.0)))
+                .unwrap();
+            w.attach_shape(
+                body,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(0.5, 0.5, 0.5)).unwrap(),
+                )),
+            )
+            .unwrap();
+            for _ in 0..90 {
+                w.step(DT).unwrap();
+            }
+            assert!(!w.is_body_awake(body).unwrap(), "3D box should auto-sleep");
+            let slept_time = w.body_sleep_time(body).unwrap();
+            assert!(
+                slept_time >= config.sleep_time_threshold,
+                "3D auto-sleep must preserve sleep_time >= threshold, got {slept_time}"
+            );
+            w.wake_body(body).unwrap();
+            assert!(w.is_body_awake(body).unwrap());
+            assert_eq!(w.body_sleep_time(body).unwrap().to_bits(), 0);
+        }};
+    }
+    run_2d!(World2d, Vec2);
+    run_2d!(World2dF64, DVec2);
+    run_3d!(World3d, Vec3);
+    run_3d!(World3dF64, DVec3);
+}
+
+#[test]
+fn parity_2d_3d_compound_invalid_contact_hook_reports_non_finite() {
+    use baryx::core::hooks::ContactHookScope;
+    use baryx::core::scheduler::InlineScheduler;
+    use baryx::core::solver_sets::SolverConfig;
+    use baryx::d2::{ContactContext2d, PhysicsHooks2d, SolverContact2d};
+    use baryx::d3::{PhysicsHooks3d, SolverContact3d};
+
+    struct BadCompoundHook;
+    impl PhysicsHooks2d for BadCompoundHook {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, _pair: ContactContext2d, contact: &mut SolverContact2d) {
+            contact.friction = -1.0;
+            contact.restitution = f32::NAN;
+        }
+    }
+    impl PhysicsHooks3d for BadCompoundHook {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, contact: &mut SolverContact3d) {
+            contact.friction = -1.0;
+            contact.restitution = f32::NAN;
+        }
+    }
+
+    macro_rules! check_2d {
+        ($world:ty, $pos:ident) => {{
+            let mut w =
+                <$world>::try_with_config(Vec2::new(0.0, -9.81), SolverConfig::default()).unwrap();
+            let a = w.create_body(BodyDesc2d::static_at($pos::ZERO)).unwrap();
+            w.attach_shape(
+                a,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            let b = w
+                .create_body(BodyDesc2d::dynamic_at($pos::new(0.0, 0.9)))
+                .unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            assert_eq!(
+                w.step_with_hooks(DT, &InlineScheduler, &BadCompoundHook),
+                Err(PhysicsError::NonFinite)
+            );
+        }};
+    }
+    macro_rules! check_3d {
+        ($world:ty, $pos:ident) => {{
+            let mut w =
+                <$world>::try_with_config(Vec3::new(0.0, -9.81, 0.0), SolverConfig::default())
+                    .unwrap();
+            let a = w.create_body(BodyDesc3d::static_at($pos::ZERO)).unwrap();
+            w.attach_shape(
+                a,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            let b = w
+                .create_body(BodyDesc3d::dynamic_at($pos::new(0.0, 0.9, 0.0)))
+                .unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            assert_eq!(
+                w.step_with_hooks(DT, &InlineScheduler, &BadCompoundHook),
+                Err(PhysicsError::NonFinite)
+            );
+        }};
+    }
+    check_2d!(World2d, Vec2);
+    check_2d!(World2dF64, DVec2);
+    check_3d!(World3d, Vec3);
+    check_3d!(World3dF64, DVec3);
+}
+
+#[test]
+fn parity_2d_3d_passive_revolute_friction_hold_setter_and_binary_roundtrip() {
+    use baryx::core::solver_sets::SolverConfig;
+    use baryx::d2::{Box2d, JointDesc2d};
+    use baryx::d3::{Box3d, JointDesc3d, JointFrame3d};
+
+    let config = SolverConfig {
+        enable_sleeping: false,
+        ..SolverConfig::default()
+    };
+    macro_rules! check_2d {
+        ($world:ty, $pos:ident) => {{
+            let mut w = <$world>::try_with_config(Vec2::ZERO, config).unwrap();
+            let pivot = w.create_body(BodyDesc2d::static_at($pos::ZERO)).unwrap();
+            let arm = w.create_body(BodyDesc2d::dynamic_at($pos::ZERO)).unwrap();
+            w.attach_shape(
+                arm,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 0.1)).unwrap())),
+            )
+            .unwrap();
+            let j = w
+                .create_joint(
+                    JointDesc2d::revolute(pivot, arm, Vec2::ZERO, Vec2::ZERO)
+                        .with_max_friction_torque(5.0),
+                )
+                .unwrap();
+            assert_eq!(
+                w.set_joint_max_friction_torque(j, -1.0),
+                Err(PhysicsError::InvalidParameter)
+            );
+            assert_eq!(
+                w.set_joint_max_friction_torque(j, f32::NAN),
+                Err(PhysicsError::NonFinite)
+            );
+            w.set_body_velocity(arm, Vec2::ZERO, 10.0).unwrap();
+            for _ in 0..20 {
+                w.step(DT).unwrap();
+            }
+            let (_, omega) = w.body_velocity(arm).unwrap();
+            assert!(
+                omega >= -1e-5 && omega < 2.0,
+                "2D friction slowed arm without reversal: {omega}"
+            );
+            w.set_joint_max_friction_torque(j, 2.5).unwrap();
+            let mut bytes = Vec::new();
+            w.encode_binary_state(&mut bytes).unwrap();
+            let mut restored = <$world>::try_with_config(Vec2::ZERO, config).unwrap();
+            restored.decode_binary_state(&bytes).unwrap();
+            assert_eq!(
+                w.state_digest(DigestMode2d::ExactInternal).unwrap(),
+                restored.state_digest(DigestMode2d::ExactInternal).unwrap()
+            );
+        }};
+    }
+    macro_rules! check_3d {
+        ($world:ty, $pos:ident) => {{
+            let mut w = <$world>::try_with_config(Vec3::ZERO, config).unwrap();
+            let pivot = w.create_body(BodyDesc3d::static_at($pos::ZERO)).unwrap();
+            let arm = w.create_body(BodyDesc3d::dynamic_at($pos::ZERO)).unwrap();
+            w.attach_shape(
+                arm,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(0.5, 0.1, 0.1)).unwrap(),
+                )),
+            )
+            .unwrap();
+            let frame = JointFrame3d {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+                local_rot_a: Quat::IDENTITY,
+                local_rot_b: Quat::IDENTITY,
+            };
+            let j = w
+                .create_joint(
+                    JointDesc3d::revolute(pivot, arm, frame, None, None)
+                        .with_max_friction_torque(5.0),
+                )
+                .unwrap();
+            assert_eq!(
+                w.set_joint_max_friction_torque(j, -1.0),
+                Err(PhysicsError::InvalidParameter)
+            );
+            assert_eq!(
+                w.set_joint_max_friction_torque(j, f32::NAN),
+                Err(PhysicsError::NonFinite)
+            );
+            w.set_body_velocity(arm, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0))
+                .unwrap();
+            for _ in 0..20 {
+                w.step(DT).unwrap();
+            }
+            let (_, omega) = w.body_velocity(arm).unwrap();
+            assert!(
+                omega.x >= -1e-5 && omega.x < 2.0,
+                "3D friction slowed arm without reversal: {omega:?}"
+            );
+            w.set_joint_max_friction_torque(j, 2.5).unwrap();
+            let mut bytes = Vec::new();
+            w.encode_binary_state(&mut bytes).unwrap();
+            let mut restored = <$world>::try_with_config(Vec3::ZERO, config).unwrap();
+            restored.decode_binary_state(&bytes).unwrap();
+            assert_eq!(
+                w.state_digest(DigestMode3d::ExactInternal).unwrap(),
+                restored.state_digest(DigestMode3d::ExactInternal).unwrap()
+            );
+        }};
+    }
+    check_2d!(World2d, Vec2);
+    check_2d!(World2dF64, DVec2);
+    check_3d!(World3d, Vec3);
+    check_3d!(World3dF64, DVec3);
+}

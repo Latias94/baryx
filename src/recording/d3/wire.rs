@@ -11,9 +11,9 @@ use baryx_3d::{
     AngularMotor3d, AngularMotorSpring3d, BodyDesc3d, Box3d, Capsule3d, ConvexHull3d, Cylinder3d,
     DVec3, EmptyShape3d, GearJoint3d, HalfSpace3d, JointAxis3d, JointDesc3d, JointDrive3d,
     JointFrame3d, JointKind3d, LockedAxes3d, OffsetCenterOfMassShape3d, PathConstraint3d, PathId,
-    PathMotor3d, PathRotationMode3d, PulleyJoint3d, Quat, RackAndPinionJoint3d, ScaledShape3d,
-    Shape3d, ShapeDesc3d, Sphere3d, SwingTwistJoint3d, TaperedCapsule3d, TaperedCylinder3d,
-    Transform3, Vec3, WorldPos3,
+    PathMotor3d, PathRotationMode3d, PulleyJoint3d, Quat, RackAndPinionJoint3d, RevoluteJoint3d,
+    ScaledShape3d, Shape3d, ShapeDesc3d, Sphere3d, SwingTwistJoint3d, TaperedCapsule3d,
+    TaperedCylinder3d, Transform3, Vec3, WorldPos3,
 };
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
@@ -486,6 +486,9 @@ fn read_spring(r: &mut BinaryReader<'_>) -> Result<AngularMotorSpring3d, Physics
     })
 }
 
+const REVOLUTE_FRICTION_TAG: u8 = 2 | 0x80;
+const SWING_TWIST_FRICTION_TAG: u8 = 10 | 0x80;
+
 pub(super) fn write_joint_desc_3d(
     w: &mut BinaryWriter<'_>,
     d: &JointDesc3d,
@@ -502,10 +505,21 @@ pub(super) fn write_joint_desc_3d(
             w.finite_f32(lo)?;
             w.finite_f32(hi)?;
         }
-        JointKind3d::Revolute(lim, drv) => {
-            w.u8(2)?;
-            write_opt_pair(w, lim)?;
-            write_opt_drive(w, drv)?;
+        JointKind3d::Revolute(rev) => {
+            if !rev.max_friction_torque.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            let has_friction = rev.max_friction_torque != 0.0;
+            w.u8(if has_friction {
+                REVOLUTE_FRICTION_TAG
+            } else {
+                2
+            })?;
+            write_opt_pair(w, rev.limits)?;
+            write_opt_drive(w, rev.drive)?;
+            if has_friction {
+                w.finite_f32(rev.max_friction_torque)?;
+            }
         }
         JointKind3d::Prismatic(lim, drv) => {
             w.u8(3)?;
@@ -560,7 +574,15 @@ pub(super) fn write_joint_desc_3d(
             write_bool(w, p.allow_slack)?;
         }
         JointKind3d::SwingTwist(st) => {
-            w.u8(10)?;
+            if !st.max_friction_torque.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            let has_friction = st.max_friction_torque != 0.0;
+            w.u8(if has_friction {
+                SWING_TWIST_FRICTION_TAG
+            } else {
+                10
+            })?;
             w.finite_f32(st.normal_half_cone_angle)?;
             w.finite_f32(st.plane_half_cone_angle)?;
             w.finite_f32(st.twist_min)?;
@@ -574,6 +596,9 @@ pub(super) fn write_joint_desc_3d(
                     write_spring(w, m.swing)?;
                     write_spring(w, m.twist)?;
                 }
+            }
+            if has_friction {
+                w.finite_f32(st.max_friction_torque)?;
             }
         }
         JointKind3d::Path(pc) => {
@@ -634,7 +659,24 @@ pub(super) fn read_joint_desc_3d(r: &mut BinaryReader<'_>) -> Result<JointDesc3d
     let kind = match r.u8()? {
         0 => JointKind3d::Spherical,
         1 => JointKind3d::Distance(r.finite_f32()?, r.finite_f32()?),
-        2 => JointKind3d::Revolute(read_opt_pair(r)?, read_opt_drive(r)?),
+        tag @ (2 | REVOLUTE_FRICTION_TAG) => {
+            let limits = read_opt_pair(r)?;
+            let drive = read_opt_drive(r)?;
+            let max_friction_torque = if tag == REVOLUTE_FRICTION_TAG {
+                let friction = r.finite_f32()?;
+                if friction == 0.0 {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                friction
+            } else {
+                0.0
+            };
+            JointKind3d::Revolute(RevoluteJoint3d {
+                limits,
+                drive,
+                max_friction_torque,
+            })
+        }
         3 => JointKind3d::Prismatic(read_opt_pair(r)?, read_opt_drive(r)?),
         4 => JointKind3d::Fixed,
         5 => JointKind3d::Motor(
@@ -676,7 +718,7 @@ pub(super) fn read_joint_desc_3d(r: &mut BinaryReader<'_>) -> Result<JointDesc3d
             max_length: r.finite_f32()?,
             allow_slack: read_bool(r)?,
         }),
-        10 => {
+        tag @ (10 | SWING_TWIST_FRICTION_TAG) => {
             let normal_half_cone_angle = r.finite_f32()?;
             let plane_half_cone_angle = r.finite_f32()?;
             let twist_min = r.finite_f32()?;
@@ -691,12 +733,22 @@ pub(super) fn read_joint_desc_3d(r: &mut BinaryReader<'_>) -> Result<JointDesc3d
                 }),
                 _ => return Err(PhysicsError::BinaryMalformed),
             };
+            let max_friction_torque = if tag == SWING_TWIST_FRICTION_TAG {
+                let friction = r.finite_f32()?;
+                if friction == 0.0 {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                friction
+            } else {
+                0.0
+            };
             JointKind3d::SwingTwist(SwingTwistJoint3d {
                 normal_half_cone_angle,
                 plane_half_cone_angle,
                 twist_min,
                 twist_max,
                 motor,
+                max_friction_torque,
             })
         }
         11 => {

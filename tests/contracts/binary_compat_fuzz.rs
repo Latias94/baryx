@@ -349,6 +349,7 @@ fn build_2d_golden_world(simd_mode: SimdMode) -> World2d {
             enable_motor: true,
             motor_speed: 0.4,
             max_motor_torque: 12.0,
+            max_friction_torque: 0.0,
         },
         ..JointDesc2d::revolute(ground, rev_bob, Vec2::new(4.0, 4.5), Vec2::new(-0.5, 0.0))
     })
@@ -878,6 +879,7 @@ mod ext_scene {
                     twist: (-0.35, 0.35),
                 },
                 drive,
+                max_friction_torque: 0.0,
             }),
         };
         let head = RagdollBoneDesc3d {
@@ -905,6 +907,7 @@ mod ext_scene {
                     twist: (-0.5, 0.5),
                 },
                 drive,
+                max_friction_torque: 0.0,
             }),
         };
         RagdollAsset3d::new(vec![pelvis, torso, head], &[]).unwrap()
