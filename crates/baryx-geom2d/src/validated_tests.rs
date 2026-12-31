@@ -54,7 +54,10 @@ fn words(m: Manifold2d) -> [u32; 19] {
 }
 #[test]
 fn validated_geometry_matches_checked_and_df48c09() {
-    let shapes = shapes();
+    let shapes: alloc::vec::Vec<_> = shapes()
+        .into_iter()
+        .map(|s| ValidatedShape2d::try_new(s).unwrap())
+        .collect();
     let mut signature = 0xcbf29ce484222325u64;
     for a in &shapes {
         for (p, delta, angle, margin) in [
@@ -89,18 +92,14 @@ fn validated_geometry_matches_checked_and_df48c09() {
                     expected,
                     words(collide_validated_shapes_2d(a, ta, b, tb, margin))
                 );
-                let (ra, rb) = (prepare_polygon_2d(a, ta), prepare_polygon_2d(b, tb));
-                assert_eq!(
-                    expected,
-                    words(collide_prepared_shapes_2d(
-                        a,
-                        ta,
-                        b,
-                        tb,
-                        margin,
-                        [ra.as_ref(), rb.as_ref()]
-                    ))
-                );
+                if let (Some(ra), Some(rb)) =
+                    (prepare_polygon_2d(a, ta.q), prepare_polygon_2d(b, tb.q))
+                {
+                    assert_eq!(
+                        expected,
+                        words(collide_prepared_shapes_2d(&ra, ta.p, &rb, tb.p, margin))
+                    );
+                }
                 for v in expected {
                     signature = (signature ^ v as u64).wrapping_mul(0x100000001b3);
                 }
@@ -119,6 +118,7 @@ fn validated_dispatch_still_checks_pose_and_margin() {
         ..valid
     };
     for shape in shapes() {
+        let shape = ValidatedShape2d::try_new(shape).unwrap();
         assert_eq!(
             compute_validated_aabb_2d(&shape, invalid),
             baryx_foundation::math::Aabb2::EMPTY
@@ -133,6 +133,78 @@ fn validated_dispatch_still_checks_pose_and_margin() {
                 collide_validated_shapes_2d(&shape, a, &shape, b, d),
                 Manifold2d::default()
             );
+        }
+    }
+}
+
+#[test]
+fn rejects_repeated_boundary_and_forged_normals() {
+    let square = Box2d::try_new(Vec2::splat(1.)).unwrap().to_polygon();
+    let mut twice = square;
+    twice.count = 8;
+    twice.vertices.copy_within(..4, 4);
+    twice.normals.copy_within(..4, 4);
+    let mut crossed = square;
+    crossed.vertices.swap(1, 2);
+    for i in 0..4 {
+        crossed.normals[i] =
+            crate::shape::baked_edge_normal(crossed.vertices[i], crossed.vertices[(i + 1) % 4]);
+    }
+    assert!(crossed.validate().is_err());
+    let mut inflated = square;
+    inflated.normals[1] = Vec2::new(1.009, 0.);
+    let mut missing = square;
+    missing.normals[1] = Vec2::ZERO;
+    let mut overflow = square;
+    overflow.count = 9;
+    for bad in [twice, inflated, missing, overflow] {
+        assert!(bad.validate().is_err());
+        assert!(ValidatedShape2d::try_new(Shape2d::Polygon(bad)).is_err());
+    }
+    let mut source = square;
+    let checked = ValidatedShape2d::try_new(Shape2d::Polygon(source)).unwrap();
+    source.count = 9;
+    assert!(source.validate().is_err());
+    let disk = ValidatedShape2d::try_new(Shape2d::Circle(Circle2d::try_new(1.).unwrap())).unwrap();
+    let pose = Transform2 {
+        p: Vec2::new(1.995, 0.),
+        q: Rot2::IDENTITY,
+    };
+    let hit = collide_validated_shapes_2d(&checked, Transform2::IDENTITY, &disk, pose, 0.);
+    assert_eq!(hit.point_count, 1);
+    assert!((hit.points[0].separation + 0.005).abs() < 1e-6);
+    assert!(prepare_polygon_2d(&checked, Rot2 { cos: 0., sin: 0. }).is_none());
+}
+
+#[test]
+fn signed_zero_bounds_match_on_every_axis() {
+    for mask in 0..256 {
+        let z = |i: u32| if mask & (1 << i) != 0 { -0.0 } else { 0.0 };
+        let mut p = Box2d::try_new(Vec2::splat(0.5)).unwrap().to_polygon();
+        p.vertices[..4].copy_from_slice(&[
+            Vec2::new(z(0), z(1)),
+            Vec2::new(1., z(2)),
+            Vec2::splat(1.),
+            Vec2::new(z(3), 1.),
+        ]);
+        p.radius = z(4);
+        let raw = Shape2d::Polygon(p);
+        let proof = ValidatedShape2d::try_new(raw.clone()).unwrap();
+        for (cos, sin) in [(1., z(7)), (-1., z(7)), (z(7), 1.), (z(7), -1.)] {
+            let t = Transform2 {
+                p: Vec2::new(z(5), z(6)),
+                q: Rot2 { cos, sin },
+            };
+            let checked = raw.compute_aabb(t);
+            let fast = compute_validated_aabb_2d(&proof, t);
+            for (a, b) in [(checked.min, fast.min), (checked.max, fast.max)] {
+                for (x, y) in [(a.x, b.x), (a.y, b.y)] {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                    if x == 0. {
+                        assert_eq!(x.to_bits(), 0);
+                    }
+                }
+            }
         }
     }
 }

@@ -91,7 +91,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     .map(Fixture::bits);
                 fixtures[index] = None;
                 let shape = &self.shapes[index];
-                let rect = if let Shape2d::Box(rect) = &shape.shape {
+                let rect = if let Shape2d::Box(rect) = shape.shape.shape() {
                     Some(rect)
                 } else {
                     None
@@ -117,7 +117,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let tf = self.fixture_transform(shape);
                 let mut rotation = usize::MAX;
                 if !box_kernel
-                    && let Some(rotated) = baryx_geom2d::prepare_polygon_2d(&shape.shape, tf)
+                    && let Some(rotated) = baryx_geom2d::prepare_polygon_2d(&shape.shape, tf.q)
                 {
                     rotation = self.islands.box_cache.rotations.len();
                     self.islands.box_cache.rotations.push(rotated);
@@ -157,7 +157,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if let Some(f) = &mut fixtures[index]
                     && f.rotation == usize::MAX
                     && let Some(r) =
-                        baryx_geom2d::prepare_polygon_2d(&self.shapes[index].shape, f.tf)
+                        baryx_geom2d::prepare_polygon_2d(&self.shapes[index].shape, f.tf.q)
                 {
                     f.rotation = rotations.len();
                     rotations.push(r);
@@ -273,14 +273,14 @@ fn clip(edge: &mut [(Vec2, usize); 2], n: Vec2, limit: f32) -> bool {
 
 #[inline(always)]
 pub(super) fn collide(
-    a: &Shape2d,
+    a: &ValidatedShape2d,
     ta: Transform2,
-    b: &Shape2d,
+    b: &ValidatedShape2d,
     tb: Transform2,
     margin: f32,
 ) -> Manifold2d {
     let generic = || collide_validated_shapes_2d(a, ta, b, tb, margin);
-    let (Shape2d::Box(ba), Shape2d::Box(bb)) = (a, b) else {
+    let (Shape2d::Box(ba), Shape2d::Box(bb)) = (a.shape(), b.shape()) else {
         return generic();
     };
     let origin = ta.p;
@@ -373,6 +373,7 @@ pub(super) fn collide(
 // Only a complete group of ordinary boxes reaches the wide kernel. Other
 // shapes and speculative or degenerate lanes retain the scalar oracle.
 pub(super) fn batch(
+    shapes: &[ShapeRecord2d],
     fixtures: &[Option<Fixture>],
     pairs: &[(u32, u32)],
     cache: &mut [CachedPatch],
@@ -439,7 +440,6 @@ pub(super) fn batch(
         );
     }
     if refresh != 0 {
-        let shape = |half_extents| Shape2d::Box(baryx_geom2d::Box2d { half_extents });
         for (i, (&(l, r), entry)) in pairs.iter().zip(cache).enumerate() {
             if refresh & (1 << i) == 0 {
                 continue;
@@ -447,9 +447,9 @@ pub(super) fn batch(
             if let (Some(left), Some(right)) = (&fixtures[l as usize], &fixtures[r as usize]) {
                 let patch = *out[i].get_or_insert_with(|| {
                     collide(
-                        &shape(left.half),
+                        &shapes[l as usize].shape,
                         left.tf,
-                        &shape(right.half),
+                        &shapes[r as usize].shape,
                         right.tf,
                         margin,
                     )
@@ -766,7 +766,8 @@ impl SimdDispatch for BoxKernel<'_> {
 fn wide_sat_clip_matches_scalar_bits() {
     use baryx_foundation::simd::SimdMode;
     let half = Vec2::splat(0.5);
-    let shape = Shape2d::Box(baryx_geom2d::Box2d { half_extents: half });
+    let shape = ValidatedShape2d::try_new(Shape2d::Box(baryx_geom2d::Box2d { half_extents: half }))
+        .unwrap();
     let bits = |p: Vec2| [p.x.to_bits(), p.y.to_bits()];
     for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
         let mut fast = 0;
@@ -854,8 +855,16 @@ fn cached_box_geometry_checks_every_input_and_zero_sign() {
     b.tf.p = Vec2::Y;
     let mut patches = [None; 8];
     let mut cache = [CachedPatch::default()];
+    let record = |f: Fixture| ShapeRecord2d {
+        shape: ValidatedShape2d::try_new(Shape2d::Box(baryx_geom2d::Box2d {
+            half_extents: f.half,
+        }))
+        .unwrap(),
+        ..Default::default()
+    };
     let run = |a, b, out: &mut [Option<Manifold2d>; 8], cache: &mut [CachedPatch]| {
         batch(
+            &[record(a), record(b)],
             &[Some(a), Some(b)],
             &[(0, 1)],
             cache,
@@ -872,6 +881,7 @@ fn cached_box_geometry_checks_every_input_and_zero_sign() {
     let mut pairs = [(0, 1); 8];
     pairs[3] = (0, 2);
     batch(
+        &[record(a), record(b), record(moving)],
         &[Some(a), Some(b), Some(moving)],
         &pairs,
         &mut lanes,
@@ -884,6 +894,7 @@ fn cached_box_geometry_checks_every_input_and_zero_sign() {
     }
     moving.tf.p.y = 2.;
     batch(
+        &[record(a), record(b), record(moving)],
         &[Some(a), Some(b), Some(moving)],
         &pairs,
         &mut lanes,

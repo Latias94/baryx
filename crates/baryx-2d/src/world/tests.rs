@@ -327,7 +327,13 @@ fn specialized_box_contacts_match_polygon_clipping() {
                     q: Rot2::from_radians(i as f32 * 0.018),
                 };
                 assert_eq!(
-                    boxes::collide(&a, ta, &b, tb, 0.02),
+                    boxes::collide(
+                        &ValidatedShape2d::try_new(a.clone()).unwrap(),
+                        ta,
+                        &ValidatedShape2d::try_new(b.clone()).unwrap(),
+                        tb,
+                        0.02
+                    ),
                     collide_shapes_2d(&a, ta, &b, tb, 0.02)
                 );
             }
@@ -866,7 +872,8 @@ fn m4_p1_6_bounded_project_point_visits_sublinear_leaves_and_matches_bruteforce(
                 },
                 s.local_transform,
             );
-            let h = baryx_geom2d::project_point_2d(&s.shape, tf, Vec2::ZERO, w.config.simd_mode);
+            let h =
+                baryx_geom2d::project_point_2d(s.shape.shape(), tf, Vec2::ZERO, w.config.simd_mode);
             VisitControl::Clip(h.distance * h.distance)
         },
     );

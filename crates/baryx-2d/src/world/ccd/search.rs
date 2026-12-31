@@ -42,12 +42,12 @@ fn fixture_relative_to_fixture(target: WidePosition2d, query: WidePosition2d) ->
 // frame, then transport the witnesses back into the original target frame.
 #[allow(clippy::too_many_arguments)]
 fn cast_pair_symmetric(
-    a: &Shape2d,
+    a: &ValidatedShape2d,
     start: Transform2,
     arm: Vec2,
     d: Vec2,
     angle: f32,
-    b: &Shape2d,
+    b: &ValidatedShape2d,
     relative: DVec2,
     q: Rot2,
     other_arm: Vec2,
@@ -103,11 +103,11 @@ fn cast_pair_symmetric(
 // A long rotating arm can exhaust the speed-bound iterations near its pivot.
 // Restart in chronological order from exact fractions of the original motion.
 // Only an interior restart can turn an initial overlap into evidence of transit.
-fn sensor_fraction(cast: impl Fn(f32, f32) -> Option<ShapeCastHit2d>) -> Option<f32> {
+fn sensor_fraction(cast: impl Fn(f32, f32) -> Option<ShapeCastHit2d>) -> Option<(f32, Vec2)> {
     use ShapeCastStatus2d::{Hit, InitialOverlap, IterationCap};
     let hit = cast(0., 1.)?;
     match hit.status {
-        Hit => return Some(hit.fraction),
+        Hit => return Some((hit.fraction, hit.contact_normal)),
         IterationCap => (),
         _ => return None,
     }
@@ -117,8 +117,8 @@ fn sensor_fraction(cast: impl Fn(f32, f32) -> Option<ShapeCastHit2d>) -> Option<
         let start = i as f32 * SPAN;
         if let Some(hit) = cast(start, SPAN) {
             match hit.status {
-                Hit => return Some(start + hit.fraction * SPAN),
-                InitialOverlap if i > 0 => return Some(start),
+                Hit => return Some((start + hit.fraction * SPAN, hit.contact_normal)),
+                InitialOverlap if i > 0 => return Some((start, hit.contact_normal)),
                 _ => (),
             }
         }
@@ -453,8 +453,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         filter: &dyn PureParallelContactFilter,
         hits: &mut Vec<SensorSweepHit>,
         contained: bool,
+        hooks: Option<&dyn PhysicsHooks2d>,
     ) {
-        if self.sensor_count == 0 && !hits.iter().any(|h| h.verify_transit) {
+        if self.sensor_count == 0 && hooks.is_none() && !hits.iter().any(|h| h.verify_transit) {
             return;
         }
         self.recasts.last_slide.clear();
@@ -466,9 +467,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             // Keep an unconfirmed pair for the independent endpoint overlap test.
             hit.toi = self
                 .committed_sensor_fraction(hit.sensor_idx, hit.visitor_idx)
-                .unwrap_or(1.);
+                .map_or(1., |(t, _)| t);
         }
-        if self.sensor_count == 0 {
+        if self.sensor_count == 0 && hooks.is_none() {
             return;
         }
         // Free-flight bounds already contain every clamped prefix. A slide or
@@ -511,7 +512,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             ] {
                 tree.query_aabb_with(leaf.bounds, leaf.filter, self.config.simd_mode, |other| {
                     if (!active || leaf.leaf_id < other)
-                        && let Some(hit) = self.sensor_sweep_hit(leaf.leaf_id, other, filter)
+                        && let Some(hit) = self.sensor_sweep_hit(leaf.leaf_id, other, filter, hooks)
                     {
                         hits.push(hit);
                     }
@@ -525,15 +526,27 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         id: u32,
         other: u32,
         filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Option<SensorSweepHit> {
         let moving = &self.shapes[id as usize];
         let target = &self.shapes[other as usize];
-        if target.body_id == moving.body_id || (!moving.is_sensor && !target.is_sensor) {
+        let native = moving.is_sensor || target.is_sensor;
+        let key = ContactKey2d::new(id, other);
+        if target.body_id == moving.body_id
+            || (!native
+                && (!hooks.is_some_and(|h| hooks::dispatch(h.hook_scope(), &self.shapes, key))
+                    || self.disabled_pairs.binary_search(&key).is_ok()))
+        {
             return None;
         }
-        let key = ContactKey2d::new(id, other);
         let (sid_a, sid_b) = self.allowed_pair(key, filter)?;
-        let toi = self.committed_sensor_fraction(id, other)?;
+        let (toi, normal) = self.committed_sensor_fraction(id, other)?;
+        if !native {
+            let mut hit = self.hook_sensor_hit(sid_a, sid_b, toi);
+            // The cast normal points from target to query. Hooks use A to B.
+            hit.hook_normal = Some(if id == key.shape_a { -normal } else { normal });
+            return Some(hit);
+        }
         let (sensor_idx, visitor_idx, sensor_shape, visitor_shape, sensor_body, visitor_body) =
             if self.sensor_is_b(key) == (id == key.shape_b) {
                 let (sm, st) = if id == key.shape_a {
@@ -552,6 +565,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             };
         Some(SensorSweepHit {
             verify_transit: false,
+            hook_normal: None,
             toi,
             sensor_shape,
             visitor_shape,
@@ -564,7 +578,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     // Native sensors and unconverged hook sweeps must both prove transit on
     // the final trajectory, including any clamped or sliding segments.
-    fn committed_sensor_fraction(&self, id: u32, other: u32) -> Option<f32> {
+    fn committed_sensor_fraction(&self, id: u32, other: u32) -> Option<(f32, Vec2)> {
         let moving = &self.shapes[id as usize];
         let moving_body = moving.body_id.index as usize;
         let target = &self.shapes[other as usize];
@@ -580,11 +594,20 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 path.angle *= fraction;
                 path
             };
-            let a = trim(a, ea).fixture(id, self);
-            let b = trim(b, eb).fixture(other, self);
+            let mut a = trim(a, ea).fixture(id, self);
+            a.angle = a.geometric_angle();
+            let mut b = trim(b, eb).fixture(other, self);
+            b.angle = b.geometric_angle();
             let (pivot, arm, center) = a.cast_frame::<Pos>(a.angle);
             let (other_pivot, other_arm, other_center) = b.cast_frame::<Pos>(b.angle);
             let delta = a.delta - b.delta;
+            if delta == Vec2::ZERO && a.angle == 0. && b.angle == 0. {
+                if end >= 1. {
+                    return None;
+                }
+                elapsed = end;
+                continue;
+            }
             let relative = fixture_relative_to_fixture(other_center, center);
             let cast = |from: f32, span: f32| {
                 let turn = |q, angle: f32| {
@@ -613,10 +636,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     64,
                 )
             };
-            if let Some(t) = sensor_fraction(cast)
+            if let Some((t, normal)) = sensor_fraction(cast)
                 && (t < 1. || end < 1.)
             {
-                return Some(elapsed + (end - elapsed) * t);
+                return Some((elapsed + (end - elapsed) * t, normal));
             }
             if end >= 1. {
                 return None;
@@ -818,16 +841,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let rel = delta - motion.delta;
         // Rotation of a centered disk changes surface velocity but cannot
         // separate and re-enter. Keep spin in the impulse calculation only.
-        let sweep_angle = |s: &ShapeRecord2d, arm: Vec2, angle: f32| {
-            if matches!(s.shape.primitive(), Shape2d::Circle(c) if c.center + arm == Vec2::ZERO) {
-                0.
-            } else {
-                angle
-            }
-        };
         let query_angle = angle;
-        let angle = sweep_angle(moving, offset, angle);
-        let other_angle = sweep_angle(target, target_arm, motion.angle);
+        let angle = sweep.geometric_angle();
+        let other_angle = other_sweep.geometric_angle();
         let two_sided;
         let shape = if rear {
             two_sided = hooks::two_sided(&target.shape);

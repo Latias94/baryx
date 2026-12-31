@@ -225,11 +225,15 @@ pub(super) fn behind(
     !was_above
         && (upper < 0. || (support < -slop && (speed > 0. || support + height * 0.5 < -slop)))
 }
-pub(super) fn two_sided(shape: &Shape2d) -> Shape2d {
-    match shape.primitive() {
-        Shape2d::ChainSegment(c) => Shape2d::Segment(baryx_geom2d::Segment2d { a: c.a, b: c.b }),
-        s => s.clone(),
+pub(super) fn two_sided(shape: &ValidatedShape2d) -> ValidatedShape2d {
+    if let Shape2d::ChainSegment(c) = shape.primitive() {
+        return ValidatedShape2d::try_new(Shape2d::Segment(baryx_geom2d::Segment2d {
+            a: c.a,
+            b: c.b,
+        }))
+        .unwrap_or_else(|_| shape.clone());
     }
+    shape.clone()
 }
 pub(super) fn passing(passages: &[Passage], body: BodyId, surface: ShapeId) -> bool {
     passages

@@ -282,6 +282,12 @@ pub struct ConvexPolygon2d {
     pub radius: f32,
 }
 
+// BARYXWLD v1 scaled assets use this exact f32 construction. Its last
+// bit can differ from the wide hull normal even for the same endpoints.
+pub(crate) fn baked_edge_normal(a: Vec2, b: Vec2) -> Vec2 {
+    let e = b - a;
+    Vec2::new(e.y, -e.x).normalize_or_zero().flush_subnormal()
+}
 fn edge_normal(a: Vec2, b: Vec2) -> Vec2 {
     let e = wide(b) - wide(a);
     let len = sqrt_f64(e.length_squared());
@@ -435,6 +441,36 @@ impl ConvexPolygon2d {
                 return Err(PhysicsError::NonFinite);
             }
         }
+        // A simple closed boundary with positive area turns once CCW.
+        // Keep topology independent of the shallow-notch tolerance.
+        for i in 0..k {
+            let a = wide(self.vertices[i]);
+            let b = wide(self.vertices[(i + 1) % k]);
+            let prev = wide(self.vertices[(i + k - 1) % k]);
+            if (prev - a).perp_dot(b - a) == 0. && (prev - a).dot(b - a) > 0. {
+                return Err(PhysicsError::DegenerateShape);
+            }
+            for j in i + 1..k {
+                let c = wide(self.vertices[j]);
+                if a == c {
+                    return Err(PhysicsError::DegenerateShape);
+                }
+                if j == i + 1 || (j + 1) % k == i {
+                    continue;
+                }
+                let d = wide(self.vertices[(j + 1) % k]);
+                let spans = |a: f64, b: f64, c: f64, d: f64| {
+                    min_f64(a, b) <= max_f64(c, d) && min_f64(c, d) <= max_f64(a, b)
+                };
+                if spans(a.x, b.x, c.x, d.x)
+                    && spans(a.y, b.y, c.y, d.y)
+                    && (b - a).perp_dot(c - a) * (b - a).perp_dot(d - a) <= 0.
+                    && (d - c).perp_dot(a - c) * (d - c).perp_dot(b - c) <= 0.
+                {
+                    return Err(PhysicsError::DegenerateShape);
+                }
+            }
+        }
         // Translation-invariant signed area relative to `vertices[0]`.
         let ref_p = wide(self.vertices[0]);
         let mut area2 = 0.;
@@ -457,13 +493,15 @@ impl ConvexPolygon2d {
             let expected_n = edge_normal(v0, v1);
             let n = self.normals[i];
             let n_len_sq = n.length_squared();
-            if !(0.98..=1.02).contains(&n_len_sq) || n.dot(expected_n) < 0.999 {
+            if (n_len_sq - 1.).abs() > 8. * f32::EPSILON
+                || (n - expected_n).length_squared() > 1e-10
+            {
                 return Err(PhysicsError::DegenerateShape);
             }
             let mut max_depth = 0.;
             for &v in self.vertices() {
                 let delta = wide(v) - wide(v0);
-                let depth = wide(n).dot(delta);
+                let depth = wide(expected_n).dot(delta);
                 if depth > max_f64(face_tol, rel * sqrt_f64(delta.length_squared())) {
                     return Err(PhysicsError::DegenerateShape);
                 }
@@ -511,6 +549,69 @@ pub enum Shape2d {
     ChainSegment(ChainSegment2d),
     /// Convex polygon (`3..=8` vertices).
     Polygon(ConvexPolygon2d),
+}
+
+/// Immutable collision geometry checked and canonicalized at ingestion.
+///
+/// Unchecked input cannot enter a prepared or validated path.
+/// ~~~compile_fail
+/// use baryx_geom2d::{Shape2d, prepare_polygon_2d};
+/// fn prepare(raw: &Shape2d) { let _ = prepare_polygon_2d(raw, Default::default()); }
+/// ~~~
+/// ~~~compile_fail
+/// use baryx_geom2d::PreparedPolygon2d;
+/// let forged = PreparedPolygon2d::default();
+/// ~~~
+/// ~~~compile_fail
+/// use baryx_geom2d::{PreparedPolygon2d, collide_prepared_shapes_2d};
+/// use baryx_foundation::math::Transform2;
+/// fn change_rotation(cache: &PreparedPolygon2d, pose: Transform2) {
+///     collide_prepared_shapes_2d(cache, pose, cache, pose, 0.);
+/// }
+/// ~~~
+///
+/// ~~~compile_fail
+/// use baryx_geom2d::{Shape2d, ValidatedShape2d};
+/// fn corrupt(shape: &mut ValidatedShape2d) {
+///     if let Shape2d::Polygon(p) = shape.shape() { p.count = 9; }
+/// }
+/// ~~~
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValidatedShape2d(Shape2d);
+
+impl ValidatedShape2d {
+    /// Checks all active geometry. Scaled assets are already canonical at bake time.
+    pub fn try_new(mut shape: Shape2d) -> Result<Self, PhysicsError> {
+        shape.validate()?;
+        if let Shape2d::Polygon(p) = &mut shape {
+            let k = usize::from(p.count);
+            for i in 0..k {
+                let (a, b) = (p.vertices[i], p.vertices[(i + 1) % k]);
+                let n = edge_normal(a, b);
+                // Preserve both deterministic unit-normal encodings from v1.
+                if p.normals[i] != n && p.normals[i] != baked_edge_normal(a, b) {
+                    p.normals[i] = n;
+                }
+            }
+            p.vertices[k..].fill(Vec2::ZERO);
+            p.normals[k..].fill(Vec2::ZERO);
+        }
+        Ok(Self(shape))
+    }
+    /// Computes mass without rechecking immutable vertices during compound rebuilds.
+    pub fn try_mass_properties(&self, density: f32) -> Result<MassProperties2d, PhysicsError> {
+        self.0.checked_mass(density)
+    }
+    /// Borrows the canonical shape without exposing mutable access.
+    pub fn shape(&self) -> &Shape2d {
+        &self.0
+    }
+}
+impl core::ops::Deref for ValidatedShape2d {
+    type Target = Shape2d;
+    fn deref(&self) -> &Shape2d {
+        self.shape()
+    }
 }
 
 impl Shape2d {
@@ -563,10 +664,13 @@ impl Shape2d {
     /// Checked mass and inverse inertia for a solid at positive area density.
     pub fn try_mass_properties(&self, density: f32) -> Result<MassProperties2d, PhysicsError> {
         self.validate()?;
+        self.checked_mass(density)
+    }
+    fn checked_mass(&self, density: f32) -> Result<MassProperties2d, PhysicsError> {
         if self.is_surface() || density <= 0. {
             return Err(PhysicsError::InvalidParameter);
         }
-        let m = self.compute_mass_properties(density);
+        let m = self.mass_for_density(density);
         if m.mass == 0. {
             Err(PhysicsError::NonFinite)
         } else {
@@ -576,7 +680,13 @@ impl Shape2d {
 
     /// Computes exact 2D mass, center of mass, and rotational inertia for `density` (`kg / m^2`).
     pub fn compute_mass_properties(&self, density: f32) -> MassProperties2d {
-        if density <= 0.0 || !density.is_finite() || self.validate().is_err() {
+        if self.validate().is_err() {
+            return MassProperties2d::default();
+        }
+        self.mass_for_density(density)
+    }
+    pub(crate) fn mass_for_density(&self, density: f32) -> MassProperties2d {
+        if density <= 0.0 || !density.is_finite() {
             return MassProperties2d::default();
         }
         let m = match *self {

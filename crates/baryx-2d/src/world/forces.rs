@@ -374,8 +374,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 b.transform.p - blast_local
             };
             let shape_tf_rel = self.bodies.relocated_fixture_transform(srec, blast_world);
-            let proj =
-                project_point_2d(&srec.shape, shape_tf_rel, Vec2::ZERO, self.config.simd_mode);
+            let proj = project_point_2d(
+                srec.shape.shape(),
+                shape_tf_rel,
+                Vec2::ZERO,
+                self.config.simd_mode,
+            );
             let (distance, closest_rel) = if proj.inside {
                 let centroid_local = shape_local_centroid_2d(&srec.shape);
                 let centroid_rel = shape_tf_rel.p + shape_tf_rel.q.rotate(centroid_local);
@@ -909,7 +913,7 @@ fn chain_lift_uses_rotated_left_normal() {
     for angle in [0., 0.63] {
         let q = Rot2::from_radians(angle);
         let s = ShapeRecord2d {
-            shape: Shape2d::ChainSegment(chain),
+            shape: ValidatedShape2d::try_new(Shape2d::ChainSegment(chain)).unwrap(),
             local_transform: Transform2 { p: Vec2::ZERO, q },
             ..Default::default()
         };

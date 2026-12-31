@@ -657,3 +657,21 @@ fn warmed_opt_in_contacts_and_swept_reports_do_not_allocate() {
     }
     assert_eq!(before, crate::ALLOC.counts());
 }
+
+#[test]
+fn reserved_initial_sleepers_reuse_full_order_without_allocating() {
+    crate::measure();
+    let mut w = World2d::new();
+    w.reserve_rollback_capacity(8, 8, 8, 4).unwrap();
+    let d = BodyDesc2d {
+        start_asleep: true,
+        ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+    };
+    let ids: [_; 8] = std::array::from_fn(|_| w.create_body(d).unwrap());
+    let before = crate::ALLOC.counts();
+    for id in ids {
+        w.destroy_body(id).unwrap();
+        assert_eq!(w.create_body(d).unwrap().index, id.index);
+    }
+    assert_eq!(before, crate::ALLOC.counts());
+}

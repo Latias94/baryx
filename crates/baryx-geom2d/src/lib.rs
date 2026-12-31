@@ -116,7 +116,7 @@ pub use query::{ShapeRayHit2d, point_in_shape_2d, raycast_shape_2d};
 pub use scaled::*;
 pub use shape::{
     Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, MAX_POLYGON_VERTICES_2D,
-    MIN_SHAPE_THICKNESS_2D, MassProperties2d, Segment2d, Shape2d,
+    MIN_SHAPE_THICKNESS_2D, MassProperties2d, Segment2d, Shape2d, ValidatedShape2d,
 };
 pub use sweep::*;
 
@@ -140,13 +140,4 @@ fn valid_tf(t: Transform2) -> bool {
     t.p.is_finite()
         && t.q.is_finite()
         && abs_f32(t.q.cos * t.q.cos + t.q.sin * t.q.sin - 1.) < 0.001
-}
-
-// The validated entry points still guard indices derived from public fields.
-#[inline]
-fn valid_core_count(shape: &Shape2d) -> bool {
-    match shape {
-        Shape2d::Polygon(p) => (3..=MAX_POLYGON_VERTICES_2D).contains(&(p.count as usize)),
-        _ => true,
-    }
 }

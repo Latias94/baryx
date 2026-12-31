@@ -894,18 +894,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         } else {
             (
                 patch.unwrap_or_else(|| {
+                    let rotations = &self.islands.box_cache.rotations;
                     if let Some((a, b)) = prepared
-                        && (a.rotation != usize::MAX || b.rotation != usize::MAX)
-                        && !matches!((&sa.shape, &sb.shape), (Shape2d::Box(_), Shape2d::Box(_)))
+                        && let (Some(ra), Some(rb)) =
+                            (rotations.get(a.rotation), rotations.get(b.rotation))
+                        && !matches!(
+                            (sa.shape.shape(), sb.shape.shape()),
+                            (Shape2d::Box(_), Shape2d::Box(_))
+                        )
                     {
-                        let rotations = &self.islands.box_cache.rotations;
                         return baryx_geom2d::collide_prepared_shapes_2d(
-                            &sa.shape,
-                            tf_a,
-                            &sb.shape,
-                            tf_b,
-                            spec,
-                            [rotations.get(a.rotation), rotations.get(b.rotation)],
+                            ra, tf_a.p, rb, tf_b.p, spec,
                         );
                     }
                     boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec)
@@ -1046,6 +1045,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             for i in 0..self.candidate_pairs.len() {
                 if i % 8 == 0 {
                     boxes::batch(
+                        &self.shapes,
                         &fixtures,
                         &self.candidate_pairs[i..],
                         if use_cache { &mut cache[i..] } else { &mut [] },
@@ -1092,6 +1092,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     for (i, slot) in out.iter_mut().enumerate() {
                         if i % 8 == 0 {
                             boxes::batch(
+                                &self.shapes,
                                 &fixtures,
                                 &pairs[base + i..base + out_len],
                                 if use_cache {

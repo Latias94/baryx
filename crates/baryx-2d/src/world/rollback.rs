@@ -627,6 +627,21 @@ pub type CoreCheckpoint2dF64 = CoreCheckpoint2d<DVec2>;
 /// Scratch for [World2dF64::try_core_transaction].
 pub type World2dF64CoreCheckpoint = CoreCheckpoint2dF64;
 
+// IdPool exposes in-place copy but no capacity constructor. Start with a
+// fully vacant destination to provision both the generation table and free
+// heap, then copy back the exact live state, including epoch and generations.
+fn reserve_ids(pool: &mut IdPool, count: usize) -> Result<(), PhysicsError> {
+    if count == 0 {
+        return Ok(());
+    }
+    let mut vacant = Vec::new();
+    reserve(&mut vacant, count)?;
+    vacant.resize(count, 2);
+    let mut reserved = IdPool::from_binary(0, &vacant)?;
+    pool.copy_into(&mut reserved);
+    *pool = reserved;
+    Ok(())
+}
 fn reserve<T>(v: &mut Vec<T>, count: usize) -> Result<(), PhysicsError> {
     v.try_reserve(count.saturating_sub(v.len()))
         .map_err(|_| PhysicsError::CapacityExceeded)
@@ -730,6 +745,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.sweep_sensor_hits, pairs)?;
         self.pending_lifecycle_events.try_reserve(pairs)?;
         let joint_budget = self.joints.len().max(pairs);
+        self.removals
+            .reserve(bodies, joint_budget.saturating_add(pairs))?;
+        reserve_ids(&mut self.body_ids, bodies)?;
+        reserve_ids(&mut self.shape_ids, shapes)?;
         self.trial_mut().try_reserve(bodies, pairs, joint_budget)?;
         self.undo.try_reserve(bodies, pairs, joint_budget)?;
         self.user_pool.try_reserve_pages_only(pages)?;

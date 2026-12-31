@@ -161,43 +161,26 @@ pub fn collide_shapes_2d(
     tf_b: Transform2,
     speculative_distance: f32,
 ) -> Manifold2d {
-    if shape_a.validate().is_err() || shape_b.validate().is_err() {
+    let (Ok(a), Ok(b)) = (
+        crate::ValidatedShape2d::try_new(shape_a.clone()),
+        crate::ValidatedShape2d::try_new(shape_b.clone()),
+    ) else {
         return Manifold2d::default();
-    }
-    collide_validated_shapes_2d(shape_a, tf_a, shape_b, tf_b, speculative_distance)
+    };
+    collide_validated_shapes_2d(&a, tf_a, &b, tf_b, speculative_distance)
 }
 
 #[doc(hidden)]
-pub use polygon::{PreparedPolygon2d, prepare_polygon_2d};
+pub use polygon::{PreparedPolygon2d, collide_prepared_shapes_2d, prepare_polygon_2d};
 
 /// Internal boundary for immutable, already validated world fixtures.
 #[doc(hidden)]
 pub fn collide_validated_shapes_2d(
-    shape_a: &Shape2d,
+    shape_a: &crate::ValidatedShape2d,
     tf_a: Transform2,
-    shape_b: &Shape2d,
+    shape_b: &crate::ValidatedShape2d,
     tf_b: Transform2,
     speculative_distance: f32,
-) -> Manifold2d {
-    collide_prepared_shapes_2d(
-        shape_a,
-        tf_a,
-        shape_b,
-        tf_b,
-        speculative_distance,
-        [None, None],
-    )
-}
-
-/// Each supplied rotation cache must correspond to the same shape and pose.
-#[doc(hidden)]
-pub fn collide_prepared_shapes_2d(
-    shape_a: &Shape2d,
-    tf_a: Transform2,
-    shape_b: &Shape2d,
-    tf_b: Transform2,
-    speculative_distance: f32,
-    prepared: [Option<&PreparedPolygon2d>; 2],
 ) -> Manifold2d {
     if !crate::valid_tf(tf_a)
         || !crate::valid_tf(tf_b)
@@ -207,9 +190,6 @@ pub fn collide_prepared_shapes_2d(
         return Manifold2d::default();
     }
     let (shape_a, shape_b) = (shape_a.primitive(), shape_b.primitive());
-    if !crate::valid_core_count(shape_a) || !crate::valid_core_count(shape_b) {
-        return Manifold2d::default();
-    }
     if let (Shape2d::Segment(a), Shape2d::Segment(b)) = (shape_a, shape_b) {
         return segment_intersection(*a, tf_a, *b, tf_b);
     }
@@ -254,26 +234,15 @@ pub fn collide_prepared_shapes_2d(
             &b.to_polygon(),
             tf_b,
             speculative_distance,
-            prepared,
         ),
-        (Shape2d::Box(a), Shape2d::Polygon(b)) => collide_polygons(
-            &a.to_polygon(),
-            tf_a,
-            b,
-            tf_b,
-            speculative_distance,
-            prepared,
-        ),
-        (Shape2d::Polygon(a), Shape2d::Box(b)) => collide_polygons(
-            a,
-            tf_a,
-            &b.to_polygon(),
-            tf_b,
-            speculative_distance,
-            prepared,
-        ),
+        (Shape2d::Box(a), Shape2d::Polygon(b)) => {
+            collide_polygons(&a.to_polygon(), tf_a, b, tf_b, speculative_distance)
+        }
+        (Shape2d::Polygon(a), Shape2d::Box(b)) => {
+            collide_polygons(a, tf_a, &b.to_polygon(), tf_b, speculative_distance)
+        }
         (Shape2d::Polygon(a), Shape2d::Polygon(b)) => {
-            collide_polygons(a, tf_a, b, tf_b, speculative_distance, prepared)
+            collide_polygons(a, tf_a, b, tf_b, speculative_distance)
         }
         (Shape2d::Capsule(a), Shape2d::Circle(b)) => {
             collide_capsule_circle(*a, tf_a, *b, tf_b, speculative_distance)

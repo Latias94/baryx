@@ -2,9 +2,10 @@
 use baryx_foundation::math::{Aabb2, DVec2, Vec2, narrow_down_f32, narrow_up_f32};
 
 pub(crate) fn outward(lo: DVec2, hi: DVec2, dx: f64, dy: f64) -> Aabb2 {
+    // Adding positive zero clears the sign of zero without changing the bounds.
     Aabb2::new(
-        Vec2::new(narrow_down_f32(lo.x - dx), narrow_down_f32(lo.y - dy)),
-        Vec2::new(narrow_up_f32(hi.x + dx), narrow_up_f32(hi.y + dy)),
+        Vec2::new(narrow_down_f32(lo.x - dx), narrow_down_f32(lo.y - dy)) + Vec2::ZERO,
+        Vec2::new(narrow_up_f32(hi.x + dx), narrow_up_f32(hi.y + dy)) + Vec2::ZERO,
     )
 }
 

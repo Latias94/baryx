@@ -298,8 +298,7 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
         Ok(())
     }
 }
-fn start(shape: &Shape2d, q: Rot2) -> Res<Transform2> {
-    shape.validate()?;
+fn start(q: Rot2) -> Res<Transform2> {
     if !q.is_finite() {
         return Err(PhysicsError::NonFinite);
     }
@@ -859,7 +858,8 @@ impl<P: WorldPos2> World2dCore<P> {
     ) -> Res<Option<WorldShapeCastHit2d<P>>> {
         let (position, rotation) = P::pose_parts(tf);
         let frame = self.frame(position);
-        let ta = start(a, rotation)?;
+        let a = &ValidatedShape2d::try_new(a.clone())?;
+        let ta = start(rotation)?;
         if !angle.is_finite() || !d.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -871,7 +871,8 @@ impl<P: WorldPos2> World2dCore<P> {
         }
         let inflated_storage;
         let query_shape = if options.extra_convex_radius != 0.0 {
-            inflated_storage = inflate_shape_2d(a, options.extra_convex_radius)?;
+            inflated_storage =
+                ValidatedShape2d::try_new(inflate_shape_2d(a, options.extra_convex_radius)?)?;
             &inflated_storage
         } else {
             a
@@ -1117,7 +1118,8 @@ impl<P: WorldPos2> World2dCore<P> {
     ) -> Res<()> {
         let (position, rotation) = P::pose_parts(tf);
         let frame = self.frame(position);
-        let ta = start(a, rotation)?;
+        let a = &ValidatedShape2d::try_new(a.clone())?;
+        let ta = start(rotation)?;
         if !margin.is_finite() || margin < 0. {
             return Err(PhysicsError::InvalidParameter);
         }
@@ -1197,7 +1199,8 @@ impl<P: WorldPos2> World2dCore<P> {
         let filter = filter.into();
         let (position, rotation) = P::pose_parts(tf);
         let frame = self.frame(position);
-        let ta = start(a, rotation)?;
+        let a = &ValidatedShape2d::try_new(a.clone())?;
+        let ta = start(rotation)?;
         out.clear();
         let bounds = match a.primitive() {
             Shape2d::Box(b) if ta.q == Rot2::IDENTITY => {
@@ -1287,7 +1290,7 @@ impl<P: WorldPos2> World2dCore<P> {
             let generation = w.shape_ids.generation_of(index)?;
             let id = ShapeId::from_raw(index, generation);
             let tf = frame.fixture_transform(s);
-            let h = project_point_2d(&s.shape, tf, Vec2::ZERO, w.config.simd_mode);
+            let h = project_point_2d(s.shape.shape(), tf, Vec2::ZERO, w.config.simd_mode);
             if filter.back_face_mode == BackFaceMode::IgnoreBackFaces
                 && (target_surface_2d(&s.shape, tf, -h.point).1
                     || (!filter.treat_convex_as_solid && h.inside && h.distance > 0.))

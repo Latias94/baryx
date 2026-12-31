@@ -8,6 +8,8 @@ use baryx_foundation::math::clamp_f32;
 use baryx_geom2d::cast_relative_2d;
 use baryx_geom2d::{MIN_SHAPE_THICKNESS_2D, ShapeCastHit2d, ShapeCastStatus2d};
 
+#[cfg(test)]
+mod audit_tests;
 mod carried;
 mod merge;
 mod pipeline;
@@ -199,6 +201,8 @@ impl Slide {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SensorSweepHit {
     verify_transit: bool,
+    // Unclassified hook candidate on the final, committed path.
+    hook_normal: Option<Vec2>,
     pub toi: f32,
 
     pub sensor_shape: ShapeId,
@@ -319,6 +323,7 @@ struct Motion {
 struct FixtureSweep {
     id: u32,
     offset: Vec2,
+    centered: bool,
     start: Transform2,
     pivot: Transform2,
     fixture_position: WidePosition2d,
@@ -328,6 +333,9 @@ struct FixtureSweep {
     last: Option<u32>,
 }
 impl FixtureSweep {
+    fn geometric_angle(&self) -> f32 {
+        if self.centered { 0. } else { self.angle }
+    }
     // Rotation requires a COM pivot. For translation the fixture origin is an
     // equivalent pivot and keeps both cores small in the cast's local frame.
     // The physical COM and arm remain untouched for impulse resolution.
@@ -350,7 +358,7 @@ impl Motion {
     fn fixture<P: WorldPos2>(self, id: u32, w: &World2dCore<P>) -> FixtureSweep {
         let shape = &w.shapes[id as usize];
         let body = &w.bodies[shape.body_id.index as usize];
-        let offset = arm(shape, body);
+        let SweepArm { offset, orbit } = SweepArm::new(shape, body);
         let (start, fixture_position) = w.sweep_pose(shape, self.rotation, self.travelled);
         let center = if P::DOUBLE {
             fixture_position
@@ -361,6 +369,7 @@ impl Motion {
         };
         FixtureSweep {
             id,
+            centered: orbit == Some(0.),
             offset,
             pivot: Transform2 {
                 p: center,
@@ -381,10 +390,44 @@ fn spin(v: Vec2, w: f32) -> Vec2 {
 fn radius(b: Aabb2, c: Vec2) -> f32 {
     (b.max - c).abs().max((b.min - c).abs()).length()
 }
+// Fixture offset in cast axes, plus the circular core's conservative orbit
+// radius. A non-circular core always retains its angular sweep.
+struct SweepArm {
+    offset: Vec2,
+    orbit: Option<f32>,
+}
+impl SweepArm {
+    fn new(s: &ShapeRecord2d, b: &BodyData2d) -> Self {
+        let local = s.local_transform;
+        let relative = local.p - b.local_center;
+        let offset = local.q.inv_rotate(relative);
+        let orbit = if let Shape2d::Circle(c) = s.shape.primitive() {
+            // Subtract the COM before adding the center. The kernel works in
+            // fixture axes, so require cancellation in both frames. Bound the
+            // residual of rounded products/subtractions on long opposing arms.
+            let arm = relative + local.q.rotate(c.center);
+            let kernel = offset + c.center;
+            let magnitude = relative.abs().max(c.center.abs());
+            let scale = max_f32(magnitude.x, magnitude.y);
+            // Only a zero offset and zero center eliminate both rotations
+            // exactly. A tiny nonzero arm may underflow when squared.
+            Some(if relative == Vec2::ZERO && c.center == Vec2::ZERO {
+                0.
+            } else {
+                let residual = max_f32(f32::MIN_POSITIVE, 8. * f32::EPSILON * scale);
+                max_f32(arm.length(), kernel.length()) + residual
+            })
+        } else {
+            None
+        };
+        Self { offset, orbit }
+    }
+}
+pub(super) fn circle_orbit(s: &ShapeRecord2d, b: &BodyData2d) -> Option<f32> {
+    SweepArm::new(s, b).orbit
+}
 fn arm(s: &ShapeRecord2d, b: &BodyData2d) -> Vec2 {
-    s.local_transform
-        .q
-        .inv_rotate(s.local_transform.p - b.local_center)
+    SweepArm::new(s, b).offset
 }
 fn bounds(b: Aabb2, c: Vec2, d: Vec2, angle: f32) -> Aabb2 {
     let r = Vec2::splat(radius(b, c) * min_f32(2., angle));
