@@ -137,29 +137,111 @@ struct IndependentStaticState<S: Simd, C: ContactMass<S>> {
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize>(
+fn vec_eq<S: Simd>(s: S, a: V<S>, b: V<S>) -> S::Mask {
+    s.mask_and(a.0.eq(b.0), s.mask_and(a.1.eq(b.1), a.2.eq(b.2)))
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn vec_finite<S: Simd>(s: S, v: V<S>, z: X<S>) -> S::Mask {
+    let d = v * z;
+    s.mask_and(d.0.eq(z), s.mask_and(d.1.eq(z), d.2.eq(z)))
+}
+
+// Keep every SIMD pass free of closures so Release builds inline completely
+// inside the caller's AVX2 target-feature boundary while Debug builds isolate
+// each pass into its own small stack frame.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
+    s: S,
     batch: &mut Batch<W, Patches<W>>,
     state: &mut IndependentStaticState<S, C>,
     fixed: &mut ContactBody<S, C>,
     zero: V<S>,
-    mut invoke: impl FnMut(&mut Patch<W>, &mut DynSideA<S, C>, &mut ContactBody<S, C>, bool),
+    step: u32,
+    h: X<S>,
+    cfg: SolverConfig,
+    active: &[bool; W],
+    all: bool,
 ) {
-    if batch.data.extra_len == 0 {
-        let c = &mut batch.data.first;
+    for idx in 0..=batch.data.extra_len {
+        let c = if idx == 0 {
+            &mut batch.data.first
+        } else {
+            &mut batch.data.extra[idx - 1]
+        };
         if !batch.static_a {
             fixed.v = zero;
             fixed.w = zero;
         }
-        invoke(c, &mut state.body, fixed, batch.static_a);
-    } else {
-        for c in ::core::iter::once(&mut batch.data.first)
-            .chain(&mut batch.data.extra[..batch.data.extra_len])
-        {
-            if !batch.static_a {
-                fixed.v = zero;
-                fixed.w = zero;
+        match decode_pass(PASS) {
+            Pass::Warm => {
+                if batch.static_a {
+                    patch_warm(
+                        s,
+                        c,
+                        &mut StaticSideA,
+                        &mut state.body.0,
+                        step,
+                        h,
+                        active,
+                        step != 0,
+                    );
+                } else {
+                    patch_warm(s, c, &mut state.body, fixed, step, h, active, step != 0);
+                }
             }
-            invoke(c, &mut state.body, fixed, batch.static_a);
+            Pass::Push => {
+                if batch.static_a {
+                    patch_push(
+                        s,
+                        c,
+                        &mut StaticSideA,
+                        &mut state.body.0,
+                        h,
+                        cfg,
+                        active,
+                        all,
+                        step != 0,
+                    );
+                } else {
+                    patch_push(s, c, &mut state.body, fixed, h, cfg, active, all, step != 0);
+                }
+            }
+            Pass::Relax => {
+                if batch.static_a {
+                    patch_relax(
+                        s,
+                        c,
+                        &mut StaticSideA,
+                        &mut state.body.0,
+                        h,
+                        cfg,
+                        active,
+                        all,
+                        true,
+                    );
+                } else {
+                    patch_relax(s, c, &mut state.body, fixed, h, cfg, active, all, true);
+                }
+            }
+            Pass::Finish => {
+                if batch.static_a {
+                    patch_finish(
+                        s,
+                        c,
+                        &mut StaticSideA,
+                        &mut state.body.0,
+                        1,
+                        cfg,
+                        active,
+                        true,
+                    );
+                } else {
+                    patch_finish(s, c, &mut state.body, fixed, 1, cfg, active, true);
+                }
+            }
+            Pass::Propagate => {}
         }
     }
 }
@@ -226,11 +308,9 @@ fn integrate_and_refresh_step<S: Simd, C: ContactMass<S>, const W: usize>(
         if let Some((base, w, local)) = initial {
             let (xyz, w) = compose(body.q, body.qw, base, w);
             let next = rotate_tensor(s, xyz, w, local);
-            let same =
-                |a: V<S>, b: V<S>| s.mask_and(a.0.eq(b.0), s.mask_and(a.1.eq(b.1), a.2.eq(b.2)));
             let equal = s.mask_and(
-                same(next.0, current.0),
-                s.mask_and(same(next.1, current.1), same(next.2, current.2)),
+                vec_eq(s, next.0, current.0),
+                s.mask_and(vec_eq(s, next.1, current.1), vec_eq(s, next.2, current.2)),
             );
             let update = s.mask_and(rotated, s.mask_not(equal));
             let updates = s.bitmask(update);
@@ -348,35 +428,15 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
         }
         // Move the vector value through the existing side policy. The static
         // endpoint has zero inverse mass and an identity rotation throughout.
-        run_contact_pass(
-            batch,
-            &mut state,
-            &mut fixed,
-            zero,
-            |c, body, fixed, static_a| {
-                if static_a {
-                    patch_warm(
-                        s,
-                        c,
-                        &mut StaticSideA,
-                        &mut body.0,
-                        step,
-                        h,
-                        &active,
-                        step != 0,
-                    );
-                } else {
-                    patch_warm(s, c, body, fixed, step, h, &active, step != 0);
-                }
-            },
+        run_contact_pass::<S, C, W, { Pass::Warm as u8 }>(
+            s, batch, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
         );
         // Preserve the same exceptional-lane quarantine as the shared path.
-        let finite = |v: V<S>| {
-            let d = v * z;
-            s.mask_and(d.0.eq(z), s.mask_and(d.1.eq(z), d.2.eq(z)))
-        };
         if step == 0
-            && s.any_true(s.mask_not(s.mask_and(finite(state.body.0.v), finite(state.body.0.w))))
+            && s.any_true(s.mask_not(s.mask_and(
+                vec_finite(s, state.body.0.v, z),
+                vec_finite(s, state.body.0.w, z),
+            )))
         {
             state.body.0.scatter(lanes, &active, all);
             sanitize(&mut lanes[..batch.len]);
@@ -384,28 +444,8 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
             state.body.0 = ContactBody::gather(s, mass, lanes, true);
         }
         for _ in 0..iters {
-            run_contact_pass(
-                batch,
-                &mut state,
-                &mut fixed,
-                zero,
-                |c, body, fixed, static_a| {
-                    if static_a {
-                        patch_push(
-                            s,
-                            c,
-                            &mut StaticSideA,
-                            &mut body.0,
-                            h,
-                            cfg,
-                            &active,
-                            all,
-                            step != 0,
-                        );
-                    } else {
-                        patch_push(s, c, body, fixed, h, cfg, &active, all, step != 0);
-                    }
-                },
+            run_contact_pass::<S, C, W, { Pass::Push as u8 }>(
+                s, batch, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
             );
         }
         integrate_and_refresh_step(
@@ -427,42 +467,12 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
             budgets,
         );
         for _ in 0..iters {
-            run_contact_pass(
-                batch,
-                &mut state,
-                &mut fixed,
-                zero,
-                |c, body, fixed, static_a| {
-                    if static_a {
-                        patch_relax(
-                            s,
-                            c,
-                            &mut StaticSideA,
-                            &mut body.0,
-                            h,
-                            cfg,
-                            &active,
-                            all,
-                            true,
-                        );
-                    } else {
-                        patch_relax(s, c, body, fixed, h, cfg, &active, all, true);
-                    }
-                },
+            run_contact_pass::<S, C, W, { Pass::Relax as u8 }>(
+                s, batch, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
             );
         }
-        run_contact_pass(
-            batch,
-            &mut state,
-            &mut fixed,
-            zero,
-            |c, body, fixed, static_a| {
-                if static_a {
-                    patch_finish(s, c, &mut StaticSideA, &mut body.0, 1, cfg, &active, true);
-                } else {
-                    patch_finish(s, c, body, fixed, 1, cfg, &active, true);
-                }
-            },
+        run_contact_pass::<S, C, W, { Pass::Finish as u8 }>(
+            s, batch, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
         );
     }
     state.body.0.scatter(lanes, &active, all);
