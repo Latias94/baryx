@@ -333,16 +333,16 @@ fn reconcile(observer: &mut Host, server: &Host, stale: bool) -> [ReconcileOutco
         observer.world.body_velocity(observer.ball).unwrap(),
     );
     let before_actor = (observer.actor.position(), observer.actor.linear_velocity());
+    let wheel_state = |host: &Host| {
+        [0, 1, 2, 3].map(|i| {
+            let w = host.car.wheel_state(&host.world, i).unwrap();
+            (w.angular_velocity, w.spin_angle, w.compression)
+        })
+    };
     let before_car_pose = (
         observer.world.body_transform(observer.chassis).unwrap(),
         observer.world.body_velocity(observer.chassis).unwrap(),
-        [0, 1, 2, 3].map(|i| {
-            observer
-                .car
-                .wheel_state(&observer.world, i)
-                .unwrap()
-                .angular_velocity
-        }),
+        wheel_state(observer),
     );
     let policy = soft_policy();
     let mut ball_pose = server.world.body_transform(server.ball).unwrap();
@@ -454,16 +454,10 @@ fn reconcile(observer: &mut Host, server: &Host, stale: bool) -> [ReconcileOutco
                     (car_v, car_w)
                 );
                 for (i, wheel) in wheels.iter().enumerate() {
-                    assert!(
-                        (observer
-                            .car
-                            .wheel_state(&observer.world, i)
-                            .unwrap()
-                            .angular_velocity
-                            - wheel.angular_velocity)
-                            .abs()
-                            <= 1e-5
-                    );
+                    let actual = observer.car.wheel_state(&observer.world, i).unwrap();
+                    assert!((actual.angular_velocity - wheel.angular_velocity).abs() <= 1e-5);
+                    assert_eq!(actual.spin_angle, wheel.spin_angle);
+                    assert_eq!(actual.compression, wheel.compression);
                 }
             }
             ReconcileOutcome::Skipped => {
@@ -471,13 +465,7 @@ fn reconcile(observer: &mut Host, server: &Host, stale: bool) -> [ReconcileOutco
                     (
                         observer.world.body_transform(observer.chassis).unwrap(),
                         observer.world.body_velocity(observer.chassis).unwrap(),
-                        [0, 1, 2, 3].map(|i| {
-                            observer
-                                .car
-                                .wheel_state(&observer.world, i)
-                                .unwrap()
-                                .angular_velocity
-                        }),
+                        wheel_state(observer),
                     ),
                     before_car_pose
                 );

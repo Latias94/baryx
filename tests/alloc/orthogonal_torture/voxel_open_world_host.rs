@@ -523,6 +523,29 @@ impl Host {
 }
 
 #[test]
+fn voxel_open_world_64_chunk_steady_state_zero_alloc_f64() {
+    let _guard = crate::MEASURE.lock().unwrap();
+    let mut host = Host::new(8, SimdMode::Auto, 45.5);
+    host.pool = Some(humanoid(&mut host.world));
+    // Warm the character, vehicle, ragdoll settling/sleep and terrain queries. Keep
+    // chunk construction, streaming edits and snapshot encoding outside this window.
+    for _ in 0..90 {
+        host.tick();
+    }
+    host.assert_humanoid_awake(false);
+    let start = host.car_pos().z;
+    let before = crate::COUNTER.counts();
+    for _ in 0..60 {
+        host.tick();
+    }
+    let after = crate::COUNTER.counts();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (0, 0));
+    assert_eq!(host.terrain.chunks.len(), 64);
+    assert!(host.car_pos().z > start + 12.0);
+    host.world.validate_invariants().unwrap();
+}
+
+#[test]
 fn voxel_open_world_64_chunk_streaming_dig_origin_shift_and_extensions_f64() {
     let _guard = crate::MEASURE.lock().unwrap();
     let mut host = Host::new(8, SimdMode::Auto, 45.5);
@@ -582,6 +605,7 @@ fn voxel_open_world_64_chunk_streaming_dig_origin_shift_and_extensions_f64() {
     assert_eq!(host.terrain.seen, 80);
     assert_eq!(host.terrain.chunks.len(), 64);
     assert!(host.walk_pos().z > 65.0 && host.car_pos().z > 112.0);
+    host.assert_humanoid_awake(false);
     host.world.validate_invariants().unwrap();
     roundtrip(host);
 }
@@ -595,11 +619,12 @@ fn roundtrip(mut host: Host) {
     host.world
         .encode_binary_state_with_registry(&mut wire, &registry)
         .unwrap();
-    // BARYXWLD v1 including the solver options and sleep drift sections.
-    assert_eq!(wire.len(), 83_525);
+    // BARYXWLD v1 including the solver options section (humanoid settles to sleep
+    // after both cuts, so the optional awake sleep-drift section is omitted).
+    assert_eq!(wire.len(), 81_305);
     let mut budget = BinaryBudget::new(BinaryLimits::default());
     decode_frame_with_budget(&wire, WorldKind::World3dF64, &mut budget).unwrap();
-    assert_eq!(budget.used(BinaryLimitKind::Sections), 6);
+    assert_eq!(budget.used(BinaryLimitKind::Sections), 5);
     let bones = host.pool.as_ref().unwrap().instance(0).unwrap();
     let bodies = host.terrain.chunks.len() + bones.body_ids().len() + 1; // chassis
     let limits = BinaryLimits {
@@ -707,7 +732,7 @@ fn roundtrip(mut host: Host) {
 
 fn seam_run(mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
     let mut host = Host::new(4, mode, 13.5);
-    let balls = [7.5, 11.5].map(|x| {
+    let balls = [1.5, 3.5, 5.5, 7.5, 9.5, 11.5, 13.5, 15.5].map(|x| {
         let mut body = BodyDesc3d::dynamic_at(BASE + DVec3::new(x, 0.5, 13.5));
         body.linear_velocity = Vec3::Z * 6.0;
         body.angular_velocity = Vec3::X * 12.0;
@@ -756,11 +781,18 @@ fn seam_run(mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
 fn voxel_open_world_halo_seam_and_cross_simd_parity_f64() {
     let _guard = crate::MEASURE.lock().unwrap();
     let scalar = seam_run(SimdMode::Scalar4);
-    let auto = seam_run(SimdMode::Auto);
     assert_eq!(scalar.len(), 22 + 3);
-    assert_eq!(auto.len(), scalar.len());
-    for (sample, (a, b)) in scalar.iter().zip(&auto).enumerate() {
-        assert_eq!(a, b, "SIMD divergence at sample {sample}");
+    for mode in [
+        SimdMode::Wide4,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+        SimdMode::Auto,
+    ] {
+        let observed = seam_run(mode);
+        assert_eq!(observed.len(), scalar.len());
+        for (sample, (a, b)) in scalar.iter().zip(&observed).enumerate() {
+            assert_eq!(a, b, "{mode:?} divergence at sample {sample}");
+        }
     }
 }
 

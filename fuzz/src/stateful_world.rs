@@ -43,6 +43,9 @@ fn tf3_pos(p: Vec3) -> Transform3 {
 }
 
 use crate::SeedRng;
+use {baryx_2d as d2, baryx_3d as d3};
+#[path = "stateful_support.rs"]
+mod support;
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -230,8 +233,28 @@ pub fn fuzz_world2d_api_stateful(data: &[u8]) {
 
     for step_i in 0..48 {
         let Some(op) = s.u8() else { break };
-        let op_kind = op % 15;
+        let op_kind = if step_i % 16 == 15 { 11 } else { op % 18 };
         match op_kind {
+            15 => {
+                let flags = s.u8().unwrap_or(0);
+                if let Some(&id) = shapes.get(usize::from(flags >> 1) % shapes.len().max(1))
+                    && world.shape(id).is_some()
+                {
+                    world.set_shape_contact_hooks(id, flags & 1 != 0).unwrap();
+                    assert_eq!(
+                        world.shape(id).unwrap().enable_contact_hooks,
+                        flags & 1 != 0
+                    );
+                }
+            }
+            16 => {
+                let hooks = support::Hooks(s.u8().unwrap_or(0));
+                world
+                    .step_with_hooks(DT, &d2::InlineScheduler, &hooks)
+                    .unwrap();
+                shadow.apply(world.events(), "fuzz2d-hook");
+            }
+            17 => support::reserve!(world, s.u8().unwrap_or(0)),
             // 0..=1: Create body + shape / compound / chain.
             0 | 1 => {
                 if bodies.len() < 16 {
@@ -272,6 +295,8 @@ pub fn fuzz_world2d_api_stateful(data: &[u8]) {
                             let _ = world.attach_chain(bid, &chain);
                         } else {
                             let mut sd = ShapeDesc2d::new(make_shape_2d(stag, desc.body_type));
+                            sd.enable_contact_hooks = stag & 128 != 0;
+                            sd.material_id = 1 + u16::from(stag & 1);
                             sd.is_sensor = (stag & 16) != 0;
                             if let Ok(sid) = world.attach_shape(bid, sd) {
                                 if desc.body_type != BodyType::Dynamic
@@ -699,7 +724,7 @@ fn make_shape_3d(tag: u8, body_type: BodyType) -> Shape3d {
                 vec![[0, 1, 2], [0, 2, 3]],
             )
             .unwrap();
-            Shape3d::TriMesh(Arc::new(mesh))
+            Shape3d::TriMesh(Arc::new(mesh.with_triangle_materials(vec![1, 2]).unwrap()))
         }
         11 if body_type != BodyType::Dynamic => {
             let hf = HeightField3d::try_new(
@@ -780,8 +805,29 @@ pub fn fuzz_world3d_api_stateful(data: &[u8]) {
 
     for step_i in 0..44 {
         let Some(op) = s.u8() else { break };
-        let op_kind = op % 16;
+        let op_kind = if step_i % 16 == 15 { 12 } else { op % 20 };
         match op_kind {
+            16 => {
+                let flags = s.u8().unwrap_or(0);
+                if let Some(&id) = shapes.get(usize::from(flags >> 1) % shapes.len().max(1))
+                    && world.shape(id).is_some()
+                {
+                    world.set_shape_contact_hooks(id, flags & 1 != 0).unwrap();
+                    assert_eq!(
+                        world.shape(id).unwrap().enable_contact_hooks,
+                        flags & 1 != 0
+                    );
+                }
+            }
+            17 => {
+                let hooks = support::Hooks(s.u8().unwrap_or(0));
+                world
+                    .step_with_hooks(DT, &d2::InlineScheduler, &hooks)
+                    .unwrap();
+                shadow.apply(world.events(), "fuzz3d-hook");
+            }
+            18 => support::reserve!(world, s.u8().unwrap_or(0)),
+            19 => support::edit_material(&mut world, s.u8().unwrap_or(0)),
             // 0..=1: Create body + diverse 3D shape or compound.
             0 | 1 => {
                 if bodies.len() < 14 {
@@ -819,6 +865,8 @@ pub fn fuzz_world3d_api_stateful(data: &[u8]) {
                             let is_empty_or_plane =
                                 matches!(shape.baked(), Shape3d::Empty(_) | Shape3d::HalfSpace(_));
                             let mut sd = ShapeDesc3d::new(shape);
+                            sd.enable_contact_hooks = stag & 128 != 0;
+                            sd.material_id = 1 + u16::from(stag & 1);
                             sd.is_sensor = (stag & 32) != 0 && !is_vox;
                             if let Ok(sid) = world.attach_shape(bid, sd) {
                                 if desc.body_type != BodyType::Dynamic
@@ -1362,6 +1410,10 @@ pub fn fuzz_world3d_api_stateful(data: &[u8]) {
 
 /// Deterministic seed harness for `world2d_api_stateful`.
 pub fn run_seed_harness_world2d_api_stateful() {
+    // Overlap the floor, toggle scope and response, then persist the active pair.
+    fuzz_world2d_api_stateful(&[
+        0, 0, 2, 128, 78, 1, 15, 1, 16, 0, 16, 5, 16, 6, 16, 7, 17, 32, 16, 12, 11,
+    ]);
     let mut rng = SeedRng(0x5EED_000B);
     let mut buf = vec![0u8; 384];
     for _ in 0..crate::fuzz_iters(96) {
@@ -1372,6 +1424,11 @@ pub fn run_seed_harness_world2d_api_stateful() {
 
 /// Deterministic seed harness for `world3d_api_stateful`.
 pub fn run_seed_harness_world3d_api_stateful() {
+    // The sphere uses material 1. Replace and remove it around a binary checkpoint.
+    fuzz_world3d_api_stateful(&[
+        0, 0, 2, 128, 78, 128, 0, 16, 1, 19, 0, 17, 0, 17, 5, 17, 6, 17, 7, 18, 32, 17, 12, 12, 19,
+        2,
+    ]);
     let mut rng = SeedRng(0x5EED_000C);
     let mut buf = vec![0u8; 384];
     for _ in 0..crate::fuzz_iters(96) {

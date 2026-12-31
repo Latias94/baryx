@@ -549,6 +549,9 @@ fn passivity_all_unpowered_joint_kinds_2d_and_3d() {
     run2("2D Weld", |first, second| {
         JointDesc2d::weld(first, second, Vec2::X * 0.5, -Vec2::X * 0.5)
     });
+    run2("2D Pogo", |first, second| {
+        JointDesc2d::pogo(first, second, Vec2::ZERO, Vec2::ZERO, Vec2::X, 1., 5., 0.8)
+    });
     run2("2D Wheel", |first, second| {
         let mut desc = JointDesc2d::wheel(first, second, Vec2::X * 0.5, -Vec2::X * 0.5, Vec2::X);
         if let JointKind2d::Wheel { spring_hertz, .. } = &mut desc.kind {
@@ -639,6 +642,249 @@ fn passivity_all_unpowered_joint_kinds_2d_and_3d() {
     run3("3D RackAndPinion", |first, second, _| {
         JointDesc3d::rack_and_pinion(first, second, Vec3::X, Vec3::X, 0.5)
     });
+}
+
+#[test]
+fn passivity_planar_hard_and_soft_stops() {
+    for soft in [false, true] {
+        for slider in [false, true] {
+            let mut w = d2::World2d::try_with_config(Vec2::ZERO, passive_config()).unwrap();
+            let base = w
+                .create_body(d2::BodyDesc2d::static_at(Vec2::ZERO))
+                .unwrap();
+            let id = w
+                .create_body(d2::BodyDesc2d::dynamic_at(Vec2::ZERO))
+                .unwrap();
+            w.attach_shape(id, d2::ShapeDesc2d::new(ball2(0.2)))
+                .unwrap();
+            w.set_body_mass_properties(id, 1., Vec2::ZERO, 1.).unwrap();
+            let mut joint = if slider {
+                d2::JointDesc2d::prismatic(base, id, Vec2::ZERO, Vec2::ZERO, Vec2::X)
+            } else {
+                d2::JointDesc2d::revolute(base, id, Vec2::ZERO, Vec2::ZERO)
+            };
+            match &mut joint.kind {
+                d2::JointKind2d::Prismatic {
+                    enable_limit,
+                    lower_translation: lo,
+                    upper_translation: hi,
+                    ..
+                }
+                | d2::JointKind2d::Revolute {
+                    enable_limit,
+                    lower_angle: lo,
+                    upper_angle: hi,
+                    ..
+                } => {
+                    *enable_limit = true;
+                    *lo = -0.2;
+                    *hi = 0.2;
+                }
+                _ => unreachable!(),
+            }
+            if soft {
+                joint = joint.with_limit_spring(d2::LimitSpring2d::new(8., 0.8));
+            }
+            w.create_joint(joint).unwrap();
+            let (v, spin) = if slider {
+                (Vec2::X, 0.)
+            } else {
+                (Vec2::ZERO, 1.)
+            };
+            w.set_body_velocity(id, v, spin).unwrap();
+            let mut peak = 0f32;
+            for tick in 1..=60 {
+                step2(&mut w);
+                let (v, spin) = w.body_velocity(id).unwrap();
+                assert_energy_bound(
+                    0.5 * (v.length_squared() + spin * spin),
+                    0.505,
+                    "planar stop",
+                    tick,
+                );
+                let pose = w.body_transform(id).unwrap();
+                let x = if slider {
+                    pose.p.x
+                } else {
+                    pose.q.to_radians()
+                };
+                peak = baryx::math::max_f32(peak, x);
+                assert!(x.abs() < 0.25, "slider={slider} soft={soft}: {x}");
+            }
+            assert!(
+                peak > 0.19,
+                "slider={slider} soft={soft} did not reach stop: {peak}"
+            );
+            let (v, spin) = w.body_velocity(id).unwrap();
+            assert!(v.x + spin < 0.1);
+        }
+    }
+}
+
+#[test]
+fn passivity_unpowered_path_and_hard_and_soft_stops() {
+    use d3::{JointDesc3d, JointFrame3d, PathConstraintPathHermite3d, PathHermitePoint3d};
+    // Start on the rail. Transverse motion must be rejected while the cart coasts.
+    let mut w = d3::World3d::try_with_config(Vec3::ZERO, passive_config()).unwrap();
+    let rail = w
+        .create_body(d3::BodyDesc3d::static_at(Vec3::ZERO))
+        .unwrap();
+    let cart = w.create_body(d3::BodyDesc3d::dynamic_at(Vec3::X)).unwrap();
+    let shape = ball3(0.2);
+    let mass = shape.mass_properties(1.);
+    w.attach_shape(cart, d3::ShapeDesc3d::new(shape)).unwrap();
+    let path = PathConstraintPathHermite3d::try_new(
+        [0., 4.]
+            .map(|x| PathHermitePoint3d::new(Vec3::X * x, Vec3::X * 4., Vec3::Y))
+            .to_vec(),
+        false,
+    )
+    .unwrap();
+    let path = w.register_path(path.into()).unwrap();
+    w.create_joint(JointDesc3d::path(
+        rail,
+        cart,
+        JointFrame3d::default(),
+        d3::PathConstraint3d::new(path),
+    ))
+    .unwrap();
+    w.set_body_velocity(cart, Vec3::X + Vec3::Y, Vec3::ZERO)
+        .unwrap();
+    let initial = energy3(&w, &[(cart, mass)], 0.).total();
+    for tick in 1..=60 {
+        step3(&mut w);
+        assert_energy_bound(
+            energy3(&w, &[(cart, mass)], 0.).total(),
+            initial * 1.01,
+            "Path",
+            tick,
+        );
+        assert!(w.body_transform(cart).unwrap().p.y.abs() < 0.01);
+    }
+    assert!(w.body_transform(cart).unwrap().p.x > 1.9);
+
+    for soft in [false, true] {
+        for name in ["Revolute", "Slider", "SwingTwist"] {
+            let mut w = d3::World3d::try_with_config(Vec3::ZERO, passive_config()).unwrap();
+            let base = w
+                .create_body(d3::BodyDesc3d::static_at(Vec3::ZERO))
+                .unwrap();
+            let id = w
+                .create_body(d3::BodyDesc3d::dynamic_at(Vec3::ZERO))
+                .unwrap();
+            w.attach_shape(id, d3::ShapeDesc3d::new(ball3(0.2)))
+                .unwrap();
+            w.set_body_mass_properties(id, 1., Vec3::ZERO, d3::SymMat3::from_diagonal(Vec3::ONE))
+                .unwrap();
+            let frame = JointFrame3d::default();
+            let limits = Some((-0.2, 0.2));
+            let mut joint = match name {
+                "Revolute" => JointDesc3d::revolute(base, id, frame, limits, None),
+                "Slider" => JointDesc3d::prismatic(base, id, frame, limits, None),
+                _ => JointDesc3d::swing_twist(
+                    base,
+                    id,
+                    frame,
+                    d3::SwingTwistJoint3d::new(0.3, 0.3, -0.2, 0.2),
+                ),
+            };
+            if soft {
+                joint = joint.with_limit_spring(d3::LimitSpring3d::new(8., 0.8));
+            }
+            w.create_joint(joint).unwrap();
+            let (v, omega) = if name == "Slider" {
+                (Vec3::X, Vec3::ZERO)
+            } else {
+                (Vec3::ZERO, Vec3::X)
+            };
+            w.set_body_velocity(id, v, omega).unwrap();
+            let mut peak = 0f32;
+            for tick in 1..=60 {
+                step3(&mut w);
+                let (v, omega) = w.body_velocity(id).unwrap();
+                assert_energy_bound(
+                    0.5 * (v.length_squared() + omega.length_squared()),
+                    0.505,
+                    name,
+                    tick,
+                );
+                let pose = w.body_transform(id).unwrap();
+                let x = if name == "Slider" {
+                    pose.p.x
+                } else {
+                    2. * baryx::foundation::math::atan2(pose.q.x, pose.q.w)
+                };
+                peak = baryx::math::max_f32(peak, x);
+                assert!(x.abs() < 0.25, "{name} soft={soft}: {x}");
+            }
+            assert!(
+                peak > 0.19,
+                "{name} soft={soft} did not reach the stop: {peak}"
+            );
+            let (v, omega) = w.body_velocity(id).unwrap();
+            assert!(v.x + omega.x < 0.1, "{name} did not arrest motion");
+        }
+    }
+}
+
+#[test]
+fn passivity_eccentric_ccd_wall_impact() {
+    let mut w = d3::World3d::try_with_config(Vec3::ZERO, passive_config()).unwrap();
+    // At impact the +X support point is (1,1,0) relative to the mass center.
+    let mut desc = d3::BodyDesc3d::dynamic_at(Vec3::ZERO);
+    desc.is_bullet = true;
+    desc.linear_velocity = Vec3::new(10., -5., 0.);
+    desc.angular_damping = 0.;
+    let initial = 0.5 * desc.linear_velocity.length_squared();
+    let body = w.create_body(desc).unwrap();
+    let mut sphere = d3::ShapeDesc3d::new(ball3(0.05));
+    sphere.local_transform.p = Vec3::new(0.95, 1., 0.);
+    sphere.restitution = 1.;
+    sphere.friction = 1.;
+    sphere.enable_hit_events = true;
+    w.attach_shape(body, sphere).unwrap();
+    w.set_body_mass_properties(body, 1., Vec3::ZERO, d3::SymMat3::from_diagonal(Vec3::ONE))
+        .unwrap();
+    let wall = w
+        .create_body(d3::BodyDesc3d::static_at(Vec3::X * 1.15))
+        .unwrap();
+    let mut slab = d3::ShapeDesc3d::new(box3(Vec3::new(0.05, 3., 3.)));
+    slab.restitution = 1.;
+    slab.friction = 1.;
+    w.attach_shape(wall, slab).unwrap();
+    #[derive(Default)]
+    struct Impact(std::cell::Cell<bool>);
+    impl d3::PhysicsHooks3d for Impact {
+        fn hook_scope(&self) -> d3::ContactHookScope {
+            d3::ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, c: &mut d3::SolverContact3d) {
+            c.report_solved = true;
+        }
+        fn on_contact_solved(&self, pair: d3::ContactContext3d, impulse: d3::ContactImpulse3d) {
+            if pair.continuous && impulse.load > 0. {
+                assert!((pair.normal - Vec3::X).length() < 1e-4);
+                self.0.set(true);
+            }
+        }
+    }
+    let impact = Impact::default();
+    w.step_with_hooks(DT, &d3::InlineScheduler, &impact)
+        .unwrap();
+    assert!(impact.0.get(), "no continuous impact");
+    assert!(w.events().quarantined.is_empty());
+    w.validate_invariants().unwrap();
+    let (v, omega) = w.body_velocity(body).unwrap();
+    assert!(
+        v.x < 9. && omega.z.abs() > 0.1,
+        "missed eccentric impact: {v:?} {omega:?}"
+    );
+    assert_energy_bound(
+        0.5 * (v.length_squared() + omega.length_squared()),
+        initial + 1e-4,
+        "eccentric CCD",
+        1,
+    );
 }
 
 #[test]
@@ -1353,6 +1599,57 @@ fn anti_dos_coincident_trimesh_bvh_and_vhacd() {
         WORK_LIMIT,
         "coincident and stacked triangle workloads",
     );
+}
+
+#[test]
+fn anti_dos_book_spine_sphere_contact() {
+    let mut vertices = vec![Vec3::ZERO, Vec3::X];
+    let mut indices = Vec::new();
+    for i in 0..10_000 {
+        vertices.push(Vec3::new(0., 1., i as f32 * 0.0001));
+        indices.push([0, 1, i + 2]);
+    }
+    let mesh = d3::TriMesh3d::try_new(vertices, indices).unwrap();
+    assert_eq!(mesh.indices().len(), 10_000);
+    let mut world = d3::World3d::try_with_config(Vec3::ZERO, passive_config()).unwrap();
+    let hub = world
+        .create_body(d3::BodyDesc3d::static_at(Vec3::ZERO))
+        .unwrap();
+    world
+        .attach_shape(hub, d3::ShapeDesc3d::new(d3::Shape3d::TriMesh(mesh.into())))
+        .unwrap();
+    let sphere = world
+        .create_body(d3::BodyDesc3d::dynamic_at(Vec3::new(-0.1, -0.1, 0.1)))
+        .unwrap();
+    world
+        .attach_shape(sphere, d3::ShapeDesc3d::new(ball3(0.25)))
+        .unwrap();
+    let start = Instant::now();
+    world.step(DT).unwrap();
+    assert_elapsed(start, Duration::from_millis(100), "book spine contact");
+    assert!(world.stats().contact_point_count > 0);
+    assert!(world.events().quarantined.is_empty());
+    world.validate_invariants().unwrap();
+}
+
+#[test]
+fn anti_dos_distinct_radii_halo_index_cook_and_load() {
+    const N: usize = 4000;
+    let mut vertices = Vec::with_capacity(3 * N);
+    let mut indices = Vec::with_capacity(N);
+    for i in 0..N {
+        let j = vertices.len() as u32;
+        vertices.extend([Vec3::ZERO, Vec3::X, Vec3::Y * (0.01 + i as f32 * 1e-6)]);
+        indices.push([j, j + 1, j + 2]);
+    }
+    let ghosts = vec![[Vec3::X, Vec3::ZERO, -Vec3::Y]; N];
+    let start = Instant::now();
+    let mesh = d3::TriMesh3d::try_new_with_ghost_halo(vertices, indices, ghosts).unwrap();
+    let blob = d3::CookedMeshBlob::cook(&mesh);
+    let loaded = blob.verify_and_load().unwrap();
+    assert_elapsed(start, Duration::from_secs(2), "distinct radii halo index");
+    assert_eq!(loaded.indices().len(), N);
+    assert_eq!(d3::CookedMeshBlob::cook(&loaded), blob);
 }
 
 #[test]

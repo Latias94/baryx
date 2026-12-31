@@ -2,6 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+// Compile the facade's actual command codecs and replay engine against the same
+// two engine dependencies as the fuzz targets. The facade re-exports this core.
+extern crate alloc;
+extern crate self as baryx_core;
+pub use baryx_2d::core::{
+    CoefficientCombineRule, TransactionError, rollback, scheduler, solver_sets,
+};
+#[path = "../../src/recording/mod.rs"]
+pub mod recording;
+
 mod geom_cook;
 mod stateful_world;
 
@@ -78,11 +88,13 @@ fn read_vec3(bytes: &[u8]) -> Vec3 {
 pub fn fuzz_baryxwld_decode(data: &[u8]) {
     let mut w3 = World3d::new();
     if w3.decode_binary_state(data).is_ok() {
+        w3.validate_invariants().unwrap();
         let mut re = Vec::new();
         let _ = w3.encode_binary_state(&mut re);
     }
     let mut w2 = World2d::new();
     if w2.decode_binary_state(data).is_ok() {
+        w2.validate_invariants().unwrap();
         let mut re = Vec::new();
         let _ = w2.encode_binary_state(&mut re);
     }
@@ -227,8 +239,49 @@ pub fn fuzz_baryxrec_decode(data: &[u8]) {
             ..BinaryLimits::default()
         },
     };
+    // Raw command seeds can mutate past the archive checksum. Also decode the
+    // commands in authenticated frames and replay short, bounded sequences.
+    if data.len() <= limits.max_command_bytes {
+        if data.starts_with(b"BC2D") {
+            let _ = recording::decode_commands_2d(data);
+        }
+        if data.starts_with(b"BC3D") {
+            let _ = recording::decode_commands_3d(data);
+        }
+    }
     let _ = decode_recording(data, limits);
     if let Ok(decoded) = decode_recording_owned(data, limits) {
+        macro_rules! replay {
+            ($replayer:ident,$world:ident,$decode:ident) => {{
+                let replay_limits = RecordingLimits {
+                    max_frames: 8,
+                    binary_limits: BinaryLimits {
+                        max_bodies: 64,
+                        max_shapes: 128,
+                        ..limits.binary_limits
+                    },
+                    ..limits
+                };
+                if let Ok(player) =
+                    recording::$replayer::from_bytes_with_limits(data, replay_limits)
+                {
+                    let mut world = $world::new();
+                    for i in 0..player.frame_count() {
+                        if let Some(bytes) = player.frame(i).unwrap().commands {
+                            let _ = recording::$decode(bytes);
+                        }
+                        if player.restore_next_frame(i, &mut world).is_ok() {
+                            world.validate_invariants().unwrap();
+                        }
+                    }
+                }
+            }};
+        }
+        match decoded.archive.world_kind {
+            WorldKind::World2d => replay!(WorldReplayer2d, World2d, decode_commands_2d),
+            WorldKind::World3d => replay!(WorldReplayer3d, World3d, decode_commands_3d),
+            _ => {}
+        }
         let mut re_raw = Vec::new();
         let _ = encode_recording(&decoded.archive, &mut re_raw);
         let mut re_comp = Vec::new();
@@ -325,6 +378,22 @@ pub fn run_seed_harness_baryxwld() {
     w.encode_binary_state(&mut seed).unwrap();
 
     let mut rng = SeedRng(0x5EED_0001);
+    mutate_and_fuzz(&seed, &mut rng, fuzz_baryxwld_decode);
+    let mut planar = World2d::new();
+    let id = planar
+        .create_body(baryx_2d::BodyDesc2d::dynamic_at(Vec2::Y))
+        .unwrap();
+    planar
+        .attach_shape(
+            id,
+            baryx_2d::ShapeDesc2d::new(baryx_2d::Shape2d::Circle(
+                baryx_2d::Circle2d::try_new(0.5).unwrap(),
+            )),
+        )
+        .unwrap();
+    planar.step(1. / 60.).unwrap();
+    seed.clear();
+    planar.encode_binary_state(&mut seed).unwrap();
     mutate_and_fuzz(&seed, &mut rng, fuzz_baryxwld_decode);
 }
 
@@ -468,6 +537,51 @@ pub fn run_seed_harness_baryxrec() {
     compress_block(&bxlz_input, &mut seed_bxlz).unwrap();
 
     let mut rng = SeedRng(0x5EED_0006);
+    macro_rules! command_seed {
+        ($world:ident,$rec:ident,$replay:ident,$cmd:ident,$apply:ident,$body:expr,$magic:expr) => {{
+            let mut world = $world::new();
+            let dt = 1. / 60.;
+            let mut rec = recording::$rec::try_new(dt, "commands")
+                .unwrap()
+                .with_keyframe_interval(8);
+            rec.record_keyframe(&world, None).unwrap();
+            let commands = [recording::$cmd::CreateBody {
+                desc: $body,
+                shapes: Vec::new(),
+            }];
+            recording::$apply(&mut world, &commands).unwrap();
+            world.step(dt).unwrap();
+            rec.record_frame_with_commands(&world, &commands, None)
+                .unwrap();
+            let bytes = rec.to_bytes().unwrap();
+            let replay = recording::$replay::from_bytes(&bytes).unwrap();
+            let frame = replay.frame(1).unwrap();
+            assert!(frame.world_state.is_none());
+            let payload = frame.commands.unwrap();
+            assert!(payload.starts_with($magic));
+            assert_eq!(replay.restore_frame(1, &mut $world::new()).unwrap(), 1);
+            mutate_and_fuzz(payload, &mut rng, fuzz_baryxrec_decode);
+            mutate_and_fuzz(&bytes, &mut rng, fuzz_baryxrec_decode);
+        }};
+    }
+    command_seed!(
+        World2d,
+        WorldRecorder2d,
+        WorldReplayer2d,
+        RecordedCommand2d,
+        apply_commands_2d,
+        baryx_2d::BodyDesc2d::dynamic_at(Vec2::Y),
+        b"BC2D"
+    );
+    command_seed!(
+        World3d,
+        WorldRecorder3d,
+        WorldReplayer3d,
+        RecordedCommand3d,
+        apply_commands_3d,
+        BodyDesc3d::dynamic_at(Vec3::Y),
+        b"BC3D"
+    );
     mutate_and_fuzz(&seed_minimal, &mut rng, fuzz_baryxrec_decode);
     mutate_and_fuzz(&seed_comp, &mut rng, fuzz_baryxrec_decode);
     mutate_and_fuzz(&stream_bytes, &mut rng, fuzz_baryxrec_decode);

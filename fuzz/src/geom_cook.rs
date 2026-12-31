@@ -16,6 +16,13 @@ use baryx_geom3d::{
 
 use crate::{SeedRng, mutate_and_fuzz};
 
+const OTHER_MODES: &[SimdMode] = &[
+    SimdMode::Wide4,
+    #[cfg(target_arch = "x86_64")]
+    SimdMode::Avx2,
+    SimdMode::Auto,
+];
+
 struct ByteReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -71,6 +78,10 @@ impl<'a> ByteReader<'a> {
 /// `TriangleBvh3d` raycasts, collision/sweep queries, scaling, and `split_mesh_by_plane_3d`.
 pub fn fuzz_trimesh_cook(data: &[u8]) {
     let mut r = ByteReader::new(data);
+    // Keep the expensive terrain path rare and independent of arbitrary index validity.
+    if data.starts_with(b"AX") {
+        return axial_grid(&data[2..]);
+    }
     let Some(flags) = r.u8() else { return };
     let Some(v_raw) = r.u8() else { return };
     let Some(t_raw) = r.u8() else { return };
@@ -127,8 +138,13 @@ pub fn fuzz_trimesh_cook(data: &[u8]) {
         };
         for bf in [BackFaceMode::DoubleSided, BackFaceMode::Cull] {
             let h_s = tbvh.raycast_closest(ray, bf, SimdMode::Scalar4);
-            let h_w = tbvh.raycast_closest(ray, bf, SimdMode::Wide4);
-            assert_eq!(h_s, h_w, "TriangleBvh3d Scalar4 vs Wide4 raycast mismatch");
+            for &mode in OTHER_MODES {
+                assert_eq!(
+                    h_s,
+                    tbvh.raycast_closest(ray, bf, mode),
+                    "TriangleBvh3d {mode:?}"
+                );
+            }
             if let Some(h) = h_s {
                 assert!(h.t.is_finite() && h.precise_t.is_finite() && h.normal.is_finite());
             }
@@ -211,8 +227,13 @@ pub fn fuzz_trimesh_cook(data: &[u8]) {
         max_t: 30.0,
     };
     let r_s = raycast_shape_3d(&shape_mesh, Transform3::IDENTITY, ray, SimdMode::Scalar4);
-    let r_w = raycast_shape_3d(&shape_mesh, Transform3::IDENTITY, ray, SimdMode::Wide4);
-    assert_eq!(r_s, r_w, "TriMesh3d Scalar4 vs Wide4 raycast mismatch");
+    for &mode in OTHER_MODES {
+        assert_eq!(
+            r_s,
+            raycast_shape_3d(&shape_mesh, Transform3::IDENTITY, ray, mode),
+            "mesh ray {mode:?}"
+        );
+    }
 
     let proj = try_project_point_3d(
         &shape_mesh,
@@ -281,15 +302,21 @@ pub fn fuzz_trimesh_cook(data: &[u8]) {
         }
     }
 
-    let sweep = cast_shape_3d(
-        &probe,
-        probe_tf,
-        ray.dir,
-        &shape_mesh,
-        Transform3::IDENTITY,
-        10.0,
-        SimdMode::Scalar4,
-    );
+    let cast = |mode| {
+        cast_shape_3d(
+            &probe,
+            probe_tf,
+            ray.dir * 10.,
+            &shape_mesh,
+            Transform3::IDENTITY,
+            1.0,
+            mode,
+        )
+    };
+    let sweep = cast(SimdMode::Scalar4);
+    for &mode in OTHER_MODES {
+        assert_eq!(sweep, cast(mode), "mesh sweep {mode:?}");
+    }
     if let Some(hit) = sweep {
         assert!(
             hit.fraction.is_finite()
@@ -413,10 +440,13 @@ pub fn fuzz_voxel_grid_ops(data: &[u8]) {
         dir: Vec3::new(0.6, -0.8, 0.0),
         max_t: 25.0,
     };
-    assert_eq!(
-        raycast_shape_3d(&shape, Transform3::IDENTITY, ray, SimdMode::Scalar4),
-        raycast_shape_3d(&shape, Transform3::IDENTITY, ray, SimdMode::Wide4),
-    );
+    let reference = raycast_shape_3d(&shape, Transform3::IDENTITY, ray, SimdMode::Scalar4);
+    for &mode in OTHER_MODES {
+        assert_eq!(
+            reference,
+            raycast_shape_3d(&shape, Transform3::IDENTITY, ray, mode)
+        );
+    }
     let ball = Shape3d::Sphere(Sphere3d::try_new(0.45).unwrap());
     let ball_tf = Transform3 {
         p: Vec3::new(
@@ -534,6 +564,7 @@ pub fn fuzz_voxel_grid_ops(data: &[u8]) {
 
 /// Deterministic seed harness for `trimesh_cook`.
 pub fn run_seed_harness_trimesh_cook() {
+    fuzz_trimesh_cook(b"AX\x81\x22\xff\x00");
     let mut rng = SeedRng(0x5EED_0009);
     let mut seed = vec![0u8; 320];
     // Structured cube/sliver seed + mutated random fuzzing.
@@ -567,5 +598,62 @@ pub fn run_seed_harness_voxel_grid_ops() {
             buf[3] = (buf[3] & !3) | (i as u8 & 1);
         }
         fuzz_voxel_grid_ops(&buf);
+    }
+}
+
+// Four triangles per packet. A 64 x 32 grid reaches the 1024-packet axial table.
+fn axial_grid(data: &[u8]) {
+    let byte = |i: usize| data.get(i % data.len().max(1)).copied().unwrap_or(128);
+    let mut vertices = Vec::with_capacity(65 * 33);
+    let mut indices = Vec::with_capacity(4096);
+    for z in 0..=32 {
+        for x in 0..=64 {
+            let i = z * 65 + x;
+            vertices.push(Vec3::new(
+                x as f32,
+                f32::from(byte(i as usize)) / 1024.,
+                z as f32,
+            ));
+            if x < 64 && z < 32 {
+                indices.extend([[i, i + 65, i + 1], [i + 1, i + 65, i + 66]]);
+            }
+        }
+    }
+    let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
+    assert_eq!(mesh.indices().len(), 4096);
+    let terrain = Shape3d::TriMesh(Arc::new(mesh));
+    let sphere = Shape3d::Sphere(Sphere3d::try_new(0.2).unwrap());
+    let origin = Vec3::new(
+        1. + f32::from(byte(0)) * 0.24,
+        2.,
+        1. + f32::from(byte(1)) * 0.115,
+    );
+    let query = |mode| {
+        let ray = Ray3d {
+            origin,
+            dir: -Vec3::Y,
+            max_t: 4.,
+        };
+        let pose = Transform3 {
+            p: origin,
+            q: Quat::IDENTITY,
+        };
+        (
+            raycast_shape_3d(&terrain, Transform3::IDENTITY, ray, mode).unwrap(),
+            cast_shape_3d(
+                &sphere,
+                pose,
+                -Vec3::Y * 4.,
+                &terrain,
+                Transform3::IDENTITY,
+                1.,
+                mode,
+            )
+            .unwrap(),
+        )
+    };
+    let expected = query(SimdMode::Scalar4);
+    for &mode in OTHER_MODES {
+        assert_eq!(expected, query(mode), "axial grid {mode:?}");
     }
 }

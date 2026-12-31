@@ -607,7 +607,7 @@ fn downward_toi(mesh: &TriMesh3d, origin: DVec3, d: DVec3, radius: f64) -> Optio
     best.is_finite().then_some(best)
 }
 
-fn check_sweeps(mesh: &TriMesh3d, scalar: &World3d, wide: &World3d) {
+fn check_sweeps(mesh: &TriMesh3d, scalar: &World3d, wide: &World3d, builtin: bool) {
     let half = 0.25;
     let radius = 0.125;
     let capsule = Shape3d::Capsule(Capsule3d::try_vertical(half, radius).unwrap());
@@ -659,6 +659,11 @@ fn check_sweeps(mesh: &TriMesh3d, scalar: &World3d, wide: &World3d) {
         if i >= 32 {
             assert!(hit.is_none(), "impact outside the mesh bounds");
         }
+        // Arbitrary external soups may be sparse or open. Keep bit parity on
+        // every cast and use the independent TOI oracle on the built-in terrain.
+        if !builtin {
+            continue;
+        }
         let expected = downward_toi(
             mesh,
             (start - Vec3::Y * half).to_dvec3(),
@@ -679,10 +684,12 @@ fn check_sweeps(mesh: &TriMesh3d, scalar: &World3d, wide: &World3d) {
             hits += 1;
         }
     }
-    assert!(
-        hits > 0 && hits <= 32,
-        "expected both hits and misses, got {hits} hits"
-    );
+    if builtin {
+        assert!(
+            hits > 0 && hits <= 32,
+            "expected both hits and misses, got {hits} hits"
+        );
+    }
 }
 
 fn mount(mesh: &Arc<TriMesh3d>, simd_mode: SimdMode) -> (World3d, baryx::d3::BodyId) {
@@ -857,9 +864,14 @@ fn exercise(soup: Soup, walk: Option<(Vec3, Vec3)>) {
     let (scalar, mesh_body_scalar) = mount(&mesh, SimdMode::Scalar4);
     let (wide, mesh_body_wide) = mount(&mesh, SimdMode::Wide4);
     check_rays(&mesh, &scalar, &wide, walk.is_some());
-    if walk.is_some() {
-        check_sweeps(&mesh, &scalar, &wide);
-    }
+    check_sweeps(&mesh, &scalar, &wide, walk.is_some());
+    #[cfg(target_arch = "x86_64")]
+    let avx = {
+        let pair = mount(&mesh, SimdMode::Avx2);
+        check_rays(&mesh, &scalar, &pair.0, walk.is_some());
+        check_sweeps(&mesh, &scalar, &pair.0, walk.is_some());
+        pair
+    };
     let reference = simulate(scalar, mesh_body_scalar, &mesh, walk);
     let check_trace = |mode, (world, body)| {
         let trace = simulate(world, body, &mesh, walk);
@@ -871,7 +883,7 @@ fn exercise(soup: Soup, walk: Option<(Vec3, Vec3)>) {
     check_trace(SimdMode::Wide4, (wide, mesh_body_wide));
     #[cfg(target_arch = "x86_64")]
     if walk.is_some() {
-        check_trace(SimdMode::Avx2, mount(&mesh, SimdMode::Avx2));
+        check_trace(SimdMode::Avx2, avx);
     }
 }
 

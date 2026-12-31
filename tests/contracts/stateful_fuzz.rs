@@ -18,6 +18,8 @@ use baryx::foundation::{
     simd::SimdMode,
 };
 
+#[path = "../../fuzz/src/stateful_support.rs"]
+mod support;
 use crate::DT;
 use baryx::d3::{PhysicsAreaState3d, PhysicsAreaSystem3d};
 use baryx::{TransactionError, d2, d3};
@@ -263,6 +265,8 @@ fn terrain_3d(w: &mut World3d, floor: BodyId) {
                 vec![Vec3::ZERO, Vec3::Z * 2.0, Vec3::new(2.0, 0.5, 0.0)],
                 vec![[0, 1, 2]],
             )
+            .unwrap()
+            .with_triangle_materials(vec![1])
             .unwrap()
             .into(),
         ),
@@ -593,9 +597,10 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
             .unwrap();
     }
     w.attach_mutable_compound(a, &compound).unwrap();
-    let primary = w
-        .attach_shape(b, ShapeDesc2d::new(shape_2d(variant % 6)))
-        .unwrap();
+    let mut primary_desc = ShapeDesc2d::new(shape_2d(variant % 6));
+    primary_desc.enable_contact_hooks = seed & 1 != 0;
+    primary_desc.material_id = 2;
+    let primary = w.attach_shape(b, primary_desc).unwrap();
     for (id, fixture) in [(a, None), (b, Some(primary))] {
         shadow.live.insert(
             id,
@@ -609,6 +614,7 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
     shadow
         .joints
         .push(w.create_joint(joint_2d(a, b, variant % 7)).unwrap());
+    let mut edits = SplitMix64(!seed);
     for step in 0..ops {
         let op = if step == ops / 2 { 17 } else { rng.range(20) };
         let _context = FuzzStep {
@@ -619,6 +625,18 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
             mode,
         };
 
+        let flags = edits.next_u64() as u8;
+        if step % 9 == 0
+            && let Some(id) = shadow.live.values().find_map(|b| b.fixture)
+        {
+            w.set_shape_contact_hooks(id, flags & 1 != 0).unwrap();
+            assert_eq!(w.shape(id).unwrap().enable_contact_hooks, flags & 1 != 0);
+            w.validate_invariants().unwrap();
+        }
+        if step % 23 == 0 {
+            support::reserve!(w, flags);
+            w.validate_invariants().unwrap();
+        }
         match op {
             0..=2 => {
                 if shadow.live.len() < 18 {
@@ -634,6 +652,8 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                     }
                     let id = w.create_body(desc).unwrap();
                     let mut sdesc = ShapeDesc2d::new(shape_2d(rng.range(6)));
+                    sdesc.enable_contact_hooks = flags & 1 != 0;
+                    sdesc.material_id = 1 + u16::from(flags & 1);
                     sdesc.is_sensor = kind == 0 && rng.range(4) == 0;
                     let fixture = w.attach_shape(id, sdesc).unwrap();
                     shadow.live.insert(
@@ -649,6 +669,8 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
             3 => {
                 if let Some(id) = shadow.pick_live(&mut rng) {
                     let mut sdesc = ShapeDesc2d::new(shape_2d(rng.range(6)));
+                    sdesc.enable_contact_hooks = flags & 1 != 0;
+                    sdesc.material_id = 1 + u16::from(flags & 1);
                     sdesc.local_transform.p = Vec2::new(rng.f32_signed(0.4), rng.f32_signed(0.4));
                     shadow.live.get_mut(&id).unwrap().fixture =
                         Some(w.attach_shape(id, sdesc).unwrap());
@@ -837,7 +859,12 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                 );
             }
             _ => {
-                w.step(DT).unwrap();
+                if op == 18 {
+                    w.step_with_hooks(DT, &d2::InlineScheduler, &support::Hooks(flags))
+                        .unwrap();
+                } else {
+                    w.step(DT).unwrap();
+                }
                 w.validate_invariants().unwrap();
                 shadow.apply_events(w.events(), "2D", seed, step);
             }
@@ -936,9 +963,10 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
             .unwrap();
     }
     w.attach_mutable_compound(a, &compound).unwrap();
-    let primary = w
-        .attach_shape(b, ShapeDesc3d::new(shape_3d(variant % 11)))
-        .unwrap();
+    let mut primary_desc = ShapeDesc3d::new(shape_3d(variant % 11));
+    primary_desc.enable_contact_hooks = seed & 1 != 0;
+    primary_desc.material_id = 2;
+    let primary = w.attach_shape(b, primary_desc).unwrap();
     for (id, fixture) in [(a, None), (b, Some(primary))] {
         shadow.live.insert(
             id,
@@ -952,6 +980,7 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
     shadow
         .joints
         .push(w.create_joint(joint_3d(a, b, variant % 9)).unwrap());
+    let mut edits = SplitMix64(!seed);
     for step in 0..ops {
         let op = if step == ops / 2 { 17 } else { rng.range(20) };
         let _context = FuzzStep {
@@ -977,6 +1006,22 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
             )
             .unwrap();
         }
+        let flags = edits.next_u64() as u8;
+        if step % 9 == 0
+            && let Some(id) = shadow.live.values().find_map(|b| b.fixture)
+        {
+            w.set_shape_contact_hooks(id, flags & 1 != 0).unwrap();
+            assert_eq!(w.shape(id).unwrap().enable_contact_hooks, flags & 1 != 0);
+            w.validate_invariants().unwrap();
+        }
+        if step % 23 == 0 {
+            support::reserve!(w, flags);
+            w.validate_invariants().unwrap();
+        }
+        if step % 8 == 0 {
+            support::edit_material(&mut w, flags);
+            w.validate_invariants().unwrap();
+        }
         match op {
             0..=2 => {
                 if shadow.live.len() < 18 {
@@ -996,6 +1041,8 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                     }
                     let id = w.create_body(desc).unwrap();
                     let mut sdesc = ShapeDesc3d::new(shape_3d(rng.range(11)));
+                    sdesc.enable_contact_hooks = flags & 1 != 0;
+                    sdesc.material_id = 1 + u16::from(flags & 1);
                     sdesc.is_sensor = kind == 0 && rng.range(4) == 0;
                     let fixture = w.attach_shape(id, sdesc).unwrap();
                     shadow.live.insert(
@@ -1011,6 +1058,8 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
             3 => {
                 if let Some(id) = shadow.pick_live(&mut rng) {
                     let mut sdesc = ShapeDesc3d::new(shape_3d(rng.range(11)));
+                    sdesc.enable_contact_hooks = flags & 1 != 0;
+                    sdesc.material_id = 1 + u16::from(flags & 1);
                     sdesc.local_transform.p = Vec3::new(
                         rng.f32_signed(0.4),
                         rng.f32_signed(0.4),
@@ -1230,7 +1279,12 @@ fn run_fuzz_sequence_3d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
             }
             _ => {
                 areas.apply(&mut w, DT).unwrap();
-                w.step(DT).unwrap();
+                if op == 18 {
+                    w.step_with_hooks(DT, &d2::InlineScheduler, &support::Hooks(flags))
+                        .unwrap();
+                } else {
+                    w.step(DT).unwrap();
+                }
                 w.validate_invariants().unwrap();
                 shadow.apply_events(w.events(), "3D", seed, step);
             }

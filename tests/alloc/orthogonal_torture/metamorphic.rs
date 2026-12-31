@@ -843,7 +843,7 @@ fn thermodynamic_passivity_zero_external_work() {
             let sb_ke: f32 = sb
                 .particle_velocities()
                 .iter()
-                .map(|v| 0.5 * 0.1 * v.length_squared())
+                .map(|v| 0.5 * 0.03 * v.length_squared())
                 .sum();
             tree_ke + sb_ke
         };
@@ -967,15 +967,36 @@ fn thermodynamic_passivity_zero_external_work() {
                 .sum()
         };
         let e0 = energy(&w);
+        let mut travel = [0.0_f32; 3];
         for tick in 0..180 {
             w.step(DT).unwrap();
             w.validate_invariants().unwrap();
+            assert!(w.events().quarantined.is_empty());
+            let mut anchor = Vec3::ZERO;
+            let mut axis = Vec3::X;
+            for (i, &link) in links.iter().enumerate() {
+                let pose = w.body_transform(link).unwrap();
+                let offset = pose.q.rotate(Vec3::Y * 0.5);
+                let gap = pose.p + offset - anchor;
+                // Only the slider permits separation along its parent's local X.
+                let slide = if i == 1 {
+                    baryx::math::clamp_f32(gap.dot(axis), -0.4, 0.4)
+                } else {
+                    0.0
+                };
+                let error = (gap - axis * slide).length();
+                assert!(error < 0.01, "joint {i} tick {tick}: {error}");
+                anchor = pose.p - offset;
+                axis = pose.q.rotate(Vec3::X);
+                travel[i] = max_f32(travel[i], (pose.p + Vec3::Y * (0.5 + i as f32)).length());
+            }
             let e = energy(&w);
             assert!(
                 e <= e0 * 1.01,
                 "passive mechanism tick={tick}: e={e} initial={e0}"
             );
         }
+        assert!(travel.iter().all(|&d| d > 0.05), "travel {travel:?}");
     }
 }
 

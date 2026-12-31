@@ -7,6 +7,9 @@ max-threads = 2
 [test-groups.soak]
 max-threads = 2
 
+[test-groups.timing-gate]
+max-threads = 1
+
 [profile.default]
 retries = 0
 fail-fast = true
@@ -15,6 +18,10 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 [[profile.default.overrides]]
 filter = 'test(/mesh_drop_replays|worker_parity|and_workers|worker_counts|1_to_16|thread_bit_exact|combined_arms|parallel_kinematic_joint_fan|across_widths_and_workers|multi_worker|threads_match|parallel_solver/)'
 test-group = 'multi-worker'
+
+[[profile.default.overrides]]
+filter = 'test(/anti_dos_/)'
+test-group = 'timing-gate'
 
 [[profile.default.overrides]]
 filter = 'test(/soak|fuzz_long|same_humanoid_lands_and_keeps_pivots_coincident_under_impulse|world_space_control_default_60hz_and_chest_monotonic_settling|native_active_targets_track_and_rollback_through_floor_contact|car_drives_onto_articulated_plank_with_repeatable_reaction|layer4_dual_space_physics_control_hit_reaction_partial_and_detach|layer6_fifty_cycle_pool_reuse_determinism_rollback_and_f64_25km/)'
@@ -30,6 +37,11 @@ filter = 'test(/mesh_drop_replays|worker_parity|and_workers|worker_counts|1_to_1
 test-group = 'multi-worker'
 slow-timeout = { period = "30s", terminate-after = 3 }
 
+[[profile.fast.overrides]]
+filter = 'test(/anti_dos_/)'
+test-group = 'timing-gate'
+slow-timeout = { period = "30s", terminate-after = 3 }
+
 [profile.ci]
 fail-fast = false
 slow-timeout = { period = "45s", terminate-after = 4 }
@@ -37,6 +49,10 @@ slow-timeout = { period = "45s", terminate-after = 4 }
 [[profile.ci.overrides]]
 filter = 'test(/mesh_drop_replays|worker_parity|and_workers|worker_counts|1_to_16|thread_bit_exact|combined_arms|parallel_kinematic_joint_fan|across_widths_and_workers|multi_worker|threads_match|parallel_solver/)'
 test-group = 'multi-worker'
+
+[[profile.ci.overrides]]
+filter = 'test(/anti_dos_/)'
+test-group = 'timing-gate'
 
 [[profile.ci.overrides]]
 filter = 'test(/soak|fuzz_long|same_humanoid_lands_and_keeps_pivots_coincident_under_impulse|world_space_control_default_60hz_and_chest_monotonic_settling|native_active_targets_track_and_rollback_through_floor_contact|car_drives_onto_articulated_plank_with_repeatable_reaction|layer4_dual_space_physics_control_hit_reaction_partial_and_detach|layer6_fifty_cycle_pool_reuse_determinism_rollback_and_f64_25km/)'

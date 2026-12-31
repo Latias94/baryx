@@ -655,3 +655,24 @@ fn recorded_body_preserves_legacy_rotation_and_independent_locks() {
         }
     }
 }
+
+#[test]
+fn recorded_shape_hook_and_hit_flags_are_independent() {
+    for flags in 0_u8..4 {
+        let mut desc = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+        desc.enable_hit_events = flags & 1 != 0;
+        desc.enable_contact_hooks = flags & 2 != 0;
+        let mut bytes = Vec::new();
+        write_shape_desc_2d(&mut BinaryWriter::new(&mut bytes), &desc).unwrap();
+        let offset = bytes.len() - 9; // Flags precede the trailing user_data.
+        assert_eq!(bytes[offset], flags);
+        let decoded = read_shape_desc_2d(&mut BinaryReader::new(&bytes)).unwrap();
+        assert_eq!(decoded.enable_contact_hooks, desc.enable_contact_hooks);
+        assert_eq!(decoded.enable_hit_events, desc.enable_hit_events);
+        bytes[offset] |= 4;
+        assert!(matches!(
+            read_shape_desc_2d(&mut BinaryReader::new(&bytes)),
+            Err(PhysicsError::BinaryMalformed)
+        ));
+    }
+}

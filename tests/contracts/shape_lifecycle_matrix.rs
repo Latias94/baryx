@@ -321,14 +321,30 @@ macro_rules! large_world {
     };
 }
 
-// Change the geometry observably, then restore the row's asset for persistence checks.
+// Exercise both persistence formats while the edited geometry is still live.
 macro_rules! fixture_edits {
     () => {
+        fn persist_edit(w: &mut World, check: impl Fn(&mut World)) {
+            let mut snapshot = Snapshot::default();
+            w.capture_snapshot(&mut snapshot);
+            let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+            let mut decoded = roundtrip!(w, World);
+            check(&mut decoded);
+            let mut restored = World::new();
+            checked!(restored, restored.restore_snapshot(&snapshot));
+            assert_eq!(
+                restored.state_digest(DigestMode::ExactInternal).unwrap(),
+                digest
+            );
+            check(&mut restored);
+        }
+
         fn replace(w: &mut World, id: ShapeId, original: &Shape) {
             let body = w.shape_owner(id).unwrap();
             let p = w.body_transform(body).unwrap().p;
             checked!(w, w.replace_shape(id, ball(0.375)));
             queries(w, body, id, p + V::Y * 0.375, true);
+            persist_edit(w, |peer| queries(peer, body, id, p + V::Y * 0.375, true));
             checked!(w, w.replace_shape(id, original.clone()));
         }
 
@@ -339,6 +355,10 @@ macro_rules! fixture_edits {
             let second = w.compound_child_shape_id(handle, added).unwrap();
             assert_ne!(second, id);
             assert_eq!(w.shape_owner(second), w.shape_owner(id));
+            persist_edit(w, |peer| {
+                assert_eq!(peer.compound_child_shape_id(handle, added).unwrap(), second);
+                assert_eq!(peer.shape_owner(second), peer.shape_owner(id));
+            });
             checked!(w, w.remove_compound_child(handle, added));
             assert!(w.compound_child_shape_id(handle, added).is_err());
             assert_eq!(w.shape_owner(second), None);
@@ -690,19 +710,31 @@ mod spatial {
                 let original = grid.is_solid(0, 1, 0);
                 for value in [!original, original] {
                     checked!(w, w.modify_voxel_cells(id, &[([0, 1, 0], value)]));
-                    let Shape::Voxels(updated) = &w.shape(id).unwrap().shape else {
-                        panic!("lost voxel grid")
+                    let check = |w: &mut World| {
+                        let Shape::Voxels(updated) = &w.shape(id).unwrap().shape else {
+                            panic!("lost voxel grid")
+                        };
+                        assert_eq!(updated.is_solid(0, 1, 0), value);
                     };
-                    assert_eq!(updated.is_solid(0, 1, 0), value);
+                    check(w);
+                    if value != original {
+                        persist_edit(w, check);
+                    }
                 }
             }
             Shape::HeightField(_) => {
                 for value in [0.25, 0.0] {
                     checked!(w, w.modify_heightfield_samples(id, 0, 0, 1, 1, &[value]));
-                    let Shape::HeightField(updated) = &w.shape(id).unwrap().shape else {
-                        panic!("lost height field")
+                    let check = |w: &mut World| {
+                        let Shape::HeightField(updated) = &w.shape(id).unwrap().shape else {
+                            panic!("lost height field")
+                        };
+                        assert_eq!(updated.samples()[0], value);
                     };
-                    assert_eq!(updated.samples()[0], value);
+                    check(w);
+                    if value != 0.0 {
+                        persist_edit(w, check);
+                    }
                 }
             }
             _ => {}

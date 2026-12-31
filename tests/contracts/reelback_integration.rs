@@ -146,20 +146,31 @@ fn p0_count_awake_candidate_pairs_and_validate_rollback_capacity_2d_and_3d() {
         bodies2.push(b);
     }
     w2.sync_queries().unwrap();
-    let count2 = w2.count_awake_candidate_pairs_up_to(64).unwrap();
-    assert!(
-        count2 >= 5,
-        "expected >= 5 overlapping pairs in 2D, got {count2}"
-    );
-    assert_eq!(
-        w2.count_awake_candidate_pairs_up_to(count2 - 1),
-        Err(d2::PhysicsError::CapacityExceeded)
-    );
-    assert!(w2.validate_rollback_capacity(8, 8, count2, 4).is_ok());
-    assert_eq!(
-        w2.validate_rollback_capacity(8, 8, count2 - 1, 4),
-        Err(d2::PhysicsError::CapacityExceeded)
-    );
+    // Three circle-circle and three circle-ground pairs.
+    let check_pairs = |world: &World2d, expected| {
+        assert_eq!(
+            world.count_awake_candidate_pairs_up_to(expected),
+            Ok(expected)
+        );
+        assert_eq!(
+            world.count_awake_candidate_pairs_up_to(expected - 1),
+            Err(d2::PhysicsError::CapacityExceeded)
+        );
+        world.validate_rollback_capacity(8, 8, expected, 4).unwrap();
+        assert_eq!(
+            world.validate_rollback_capacity(8, 8, expected - 1, 4),
+            Err(d2::PhysicsError::CapacityExceeded)
+        );
+    };
+    check_pairs(&w2, 6);
+    let mut sensor = d2::ShapeDesc2d::new(d2::Shape2d::Box(
+        d2::Box2d::try_new(d2::Vec2::new(5.0, 0.5)).unwrap(),
+    ));
+    sensor.is_sensor = true;
+    w2.attach_shape(ground2, sensor).unwrap();
+    w2.sync_queries().unwrap();
+    // One additional pair per dynamic circle. The ground cannot pair with itself.
+    check_pairs(&w2, 9);
 
     // 3D with solid HalfSpace plane (1 touching body + 1 far-away body that must NOT pair).
     let mut w3 = World3d::new();

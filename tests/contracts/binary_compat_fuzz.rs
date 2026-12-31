@@ -2401,6 +2401,120 @@ fn cooked_mesh_baryxmsh_hostile_corpus() {
 // ============================================================================
 
 #[test]
+fn compressed_block_and_authenticated_stream_respect_expansion_budget() {
+    use baryx::recording::{
+        ChunkedRecordingDecoder, ChunkedRecordingWriter, RecordingFrame, RecordingLimits,
+        StreamChunkConfig, compress_block, decompress_block,
+    };
+    let mut block = Vec::new();
+    compress_block(&[7; 128], &mut block).unwrap();
+    assert_eq!(&block[..4], b"BXLZ");
+    block[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+    let mut out = vec![1, 2, 3];
+    let capacity = out.capacity();
+    assert_eq!(
+        decompress_block(&block, 4096, &mut out),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(out, [1, 2, 3]);
+    assert_eq!(out.capacity(), capacity);
+
+    // Use an authenticated stream so the logical byte limit is reached after
+    // checksum verification. The wire itself fits comfortably within the cap.
+    let mut writer = ChunkedRecordingWriter::try_new(
+        WorldKind::World2d,
+        DT,
+        "expansion",
+        StreamChunkConfig {
+            compress: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    writer
+        .push_frame(RecordingFrame {
+            tick: 0,
+            digest: [0; 32],
+            world_state: Some(vec![0; 65536]),
+            commands: None,
+            profile: None,
+            note: None,
+        })
+        .unwrap();
+    let stream = writer.finish().unwrap();
+    assert_eq!(&stream[..8], b"BARYXSTR");
+    assert!(stream.windows(4).any(|s| s == b"BXLZ"));
+    ChunkedRecordingDecoder::decode_all(&stream, RecordingLimits::default()).unwrap();
+    let limits = RecordingLimits {
+        max_total_bytes: 4096,
+        ..Default::default()
+    };
+    assert!(stream.len() < limits.max_total_bytes);
+    assert!(matches!(
+        ChunkedRecordingDecoder::decode_all(&stream, limits),
+        Err(PhysicsError::BinaryLimitExceeded {
+            kind: baryx::foundation::BinaryLimitKind::TotalBytes,
+            limit: 4096,
+            requested,
+        }) if requested >= 65536
+    ));
+    #[cfg(feature = "std")]
+    assert!(
+        baryx::recording::StreamingRecordingReader::new(stream.as_slice(), limits)
+            .unwrap()
+            .next_frame()
+            .is_err()
+    );
+}
+
+#[test]
+fn rollback_limits_in_tiny_planar_meta_cannot_reserve_unbounded_pools() {
+    use baryx::foundation::BinaryLimitKind;
+    let limits = BinaryLimits::default();
+    let mut target = build_prepopulated_2d();
+    let mut bytes = Vec::new();
+    let mut source = World2d::new();
+    source.reserve_rollback_capacity(8, 8, 8, 0).unwrap();
+    source.encode_binary_state(&mut bytes).unwrap();
+    let frame = decode_frame(&bytes, WorldKind::World2d, limits).unwrap();
+    let sections = split_sections(frame.payload);
+    let meta = &sections[0].data;
+    let counts = meta.len() - 24;
+    // No origin or previous substep. A single high word follows the flags.
+    assert_eq!(meta[counts - 5], 4);
+    let encode = |sections: &[RawSection]| {
+        reframe_sections(WorldKind::World2d, frame.required_capabilities, sections)
+    };
+    World2d::new()
+        .decode_binary_state(&encode(&sections))
+        .unwrap();
+    for (index, kind, limit) in [
+        (0, BinaryLimitKind::Bodies, limits.max_bodies),
+        (1, BinaryLimitKind::Shapes, limits.max_shapes),
+        (
+            2,
+            BinaryLimitKind::TotalBytes,
+            (limits.max_total_bytes / 2048).min(limits.max_shapes.max(64) * 64) * 2048,
+        ),
+    ] {
+        let mut bad = sections.clone();
+        let offset = counts + index * 8;
+        bad[0].data[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_2d_rejects_atomically(
+            &mut target,
+            &encode(&bad),
+            limits,
+            Some(PhysicsError::BinaryLimitExceeded {
+                kind,
+                limit,
+                requested: usize::MAX,
+            }),
+            "planar rollback META",
+        );
+    }
+}
+
+#[test]
 fn oom_bomb_and_capacity_exhaustion_matrix() {
     let default_limits = BinaryLimits::default();
     let mut w2 = build_prepopulated_2d();
