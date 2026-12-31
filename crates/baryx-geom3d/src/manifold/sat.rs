@@ -54,6 +54,25 @@ pub(super) fn clip_faces<const N: usize>(
     clip_prepared::<N>(a, b, face, limit, None, false)
 }
 
+pub(super) fn clip_prepared<const N: usize>(
+    a: Poly<'_>,
+    b: Poly<'_>,
+    face: FaceAxis,
+    limit: f32,
+    corners: Option<&[Vec3; 8]>,
+    defer_reduce: bool,
+) -> Manifold3d {
+    clip_incident::<N>(
+        a,
+        b,
+        face,
+        limit,
+        corners,
+        defer_reduce,
+        b.find_incident_face(face.n),
+    )
+}
+
 #[cold]
 #[inline(never)]
 fn clip_prepared_large(
@@ -63,17 +82,19 @@ fn clip_prepared_large(
     limit: f32,
     corners: Option<&[Vec3; 8]>,
     defer_reduce: bool,
+    incident: usize,
 ) -> Manifold3d {
-    clip_prepared::<256>(a, b, face, limit, corners, defer_reduce)
+    clip_incident::<256>(a, b, face, limit, corners, defer_reduce, incident)
 }
 
-pub(super) fn clip_prepared<const N: usize>(
+fn clip_incident<const N: usize>(
     a: Poly<'_>,
     b: Poly<'_>,
     face: FaceAxis,
     limit: f32,
     corners: Option<&[Vec3; 8]>,
     defer_reduce: bool,
+    incident: usize,
 ) -> Manifold3d {
     let vertex = |poly: Poly<'_>, face: usize, i: usize| {
         if let Some(corners) = corners
@@ -89,11 +110,10 @@ pub(super) fn clip_prepared<const N: usize>(
         assert!(crate::MAX_FAST_HULL_EDGES <= 128);
     }
     let FaceAxis { index, n, .. } = face;
-    let incident = b.find_incident_face(n);
     let ref_sides = a.sides(index);
     let sub_sides = b.sides(incident);
     if N < 256 && (ref_sides > N || sub_sides > N) {
-        return clip_prepared_large(a, b, face, limit, corners, defer_reduce);
+        return clip_prepared_large(a, b, face, limit, corners, defer_reduce, incident);
     }
     use super::clip::{ClipVertex, SupportingFace, clip_polygon};
     use super::types::reduce_cluster_points;
@@ -122,7 +142,7 @@ pub(super) fn clip_prepared<const N: usize>(
         },
     ) else {
         if N < 256 {
-            return clip_prepared_large(a, b, face, limit, corners, defer_reduce);
+            return clip_prepared_large(a, b, face, limit, corners, defer_reduce, incident);
         }
         return Manifold3d::default();
     };
@@ -829,18 +849,19 @@ pub(super) fn poly_sat<'a, const N: usize>(
     let Some(fb) = face_axis(b, a, max_gap) else {
         return Manifold3d::default();
     };
+    let choice = FaceChoice::new(b, fa, fb);
     if let Some(patch) = finish_sat::<N>(
         a,
         b,
         limit,
-        fa,
-        fb,
-        |threshold| edge_axis(a, b, threshold),
+        choice,
+        edge_axis(a, b, choice.edge_threshold(max_gap)),
         || {
             separated_on_edges(a, b, max_gap, a.edges().map(|e| e.line), || {
                 b.edges().map(|e| e.line)
             })
         },
+        |_| None,
     ) {
         return patch;
     }
@@ -874,31 +895,67 @@ pub(super) fn separated_on_edges<B: Iterator<Item = [Vec3; 2]>>(
     false
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct IncidentVertex {
+    pub(super) index: usize,
+    pub(super) local_n: Vec3,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FaceChoice {
+    faces: [FaceAxis; 2],
+    use_fb: bool,
+    pub(super) gap: f32,
+    one_sided_tri: Option<Vec3>,
+}
+
+impl FaceChoice {
+    #[inline]
+    pub(super) fn edge_threshold(self, max_gap: f32) -> f32 {
+        min_f32(self.gap + 1.0e-5, max_gap)
+    }
+
+    #[inline]
+    pub(super) fn new(b: Poly<'_>, fa: FaceAxis, fb: FaceAxis) -> Self {
+        let one_sided_tri = match b.core {
+            Core::Triangle(_, _, true) => Some(b.normal(0)),
+            _ => None,
+        };
+        let pushing_down = one_sided_tri.is_some_and(|tri_n| fa.n.dot(tri_n) > 0.25);
+        let use_fb = pushing_down || fb.gap > fa.gap + 1.0e-6;
+        let gap = if pushing_down {
+            fb.gap
+        } else {
+            max_f32(fa.gap, fb.gap)
+        };
+        Self {
+            faces: [fa, fb],
+            use_fb,
+            gap,
+            one_sided_tri,
+        }
+    }
+}
+
 // None requests the segment search for disjoint planar projections.
 pub(super) fn finish_sat<const N: usize>(
     a: Poly<'_>,
     b: Poly<'_>,
     limit: f32,
-    fa: FaceAxis,
-    fb: FaceAxis,
-    edge_axis: impl FnOnce(f32) -> Option<EdgeAxis>,
+    choice: FaceChoice,
+    edge_cand: Option<EdgeAxis>,
     separated: impl FnOnce() -> bool,
+    incident_vertex: impl FnOnce(bool) -> Option<IncidentVertex>,
 ) -> Option<Manifold3d> {
     let max_gap = limit + a.margin() + b.margin();
-    let one_sided_tri = match b.core {
-        Core::Triangle(_, _, true) => Some(b.normal(0)),
-        _ => None,
-    };
-    let pushing_down = one_sided_tri.is_some_and(|tri_n| fa.n.dot(tri_n) > 0.25);
-    let use_fb = pushing_down || fb.gap > fa.gap + 1.0e-6;
-    let gap = if pushing_down {
-        fb.gap
-    } else {
-        max_f32(fa.gap, fb.gap)
-    };
+    let FaceChoice {
+        faces: [fa, fb],
+        use_fb,
+        gap,
+        one_sided_tri,
+    } = choice;
     let edge_bias = edge_axis_bias(a.ball().1, b.ball().1);
     let strong_edge_threshold = min_f32(gap + edge_bias, max_gap);
-    let edge_cand = edge_axis(min_f32(gap + 1.0e-5, max_gap));
     if let Some(edge) = edge_cand
         && edge.gap > max_gap
     {
@@ -924,11 +981,18 @@ pub(super) fn finish_sat<const N: usize>(
     {
         return Some(emit_edge(edge));
     }
-    let mut patch = if use_fb {
-        clip_faces::<N>(b, a, fb, limit).flip()
-    } else {
-        clip_faces::<N>(a, b, fa, limit)
+    let (ref_p, inc_p, ref_axis) = if use_fb { (b, a, fb) } else { (a, b, fa) };
+    let (incident, support) = match (inc_p.core, incident_vertex(use_fb)) {
+        (Core::Hull(h, _), Some(v)) => (
+            h.find_incident_face_from_vertex(v.index, v.local_n),
+            Some(h.vertices()[v.index]),
+        ),
+        _ => (inc_p.find_incident_face(ref_axis.n), None),
     };
+    let mut patch = clip_incident::<N>(ref_p, inc_p, ref_axis, limit, None, false, incident);
+    if use_fb {
+        patch = patch.flip();
+    }
     if patch.point_count == 0
         && let Some(edge) = edge_cand
         && !one_sided_tri.is_some_and(|tri_n| edge.n.dot(tri_n) > 0.25)
@@ -944,13 +1008,8 @@ pub(super) fn finish_sat<const N: usize>(
         if separated() {
             return Some(Manifold3d::default());
         }
-        let (ref_p, inc_p, ref_axis, flip) = if use_fb {
-            (b, a, fb, true)
-        } else {
-            (a, b, fa, false)
-        };
         let n = ref_axis.n;
-        let wb = inc_p.support(-n);
+        let wb = support.map_or_else(|| inc_p.support(-n), |v| world(inc_p.tf, v));
         let plane_gap = (wb - ref_p.vertex(ref_axis.index, 0)).dot(n);
         let mut fallback = Manifold3d::with_normal(n);
         fallback.add(
@@ -961,7 +1020,7 @@ pub(super) fn finish_sat<const N: usize>(
             FeatureId3d::new(1, ref_axis.index as u8, 255, false),
             limit,
         );
-        patch = if flip { fallback.flip() } else { fallback };
+        patch = if use_fb { fallback.flip() } else { fallback };
     }
     if patch.point_count != 0 || max_gap == 0.0 || gap <= 0.0 {
         return Some(patch);

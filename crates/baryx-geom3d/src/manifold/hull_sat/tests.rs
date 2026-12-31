@@ -238,3 +238,276 @@ fn speculative_slabs_preserve_closest_segment_witness() {
         }
     }
 }
+
+const MODES: &[SimdMode] = &[
+    SimdMode::Scalar4,
+    SimdMode::Wide4,
+    #[cfg(target_arch = "x86_64")]
+    SimdMode::Avx2,
+];
+
+#[test]
+fn support_max_dot_matches_indexed_and_scalar_projections() {
+    struct Project<'a>(&'a ConvexHull3d, Vec3);
+    impl SimdDispatch for Project<'_> {
+        type Output = (u32, usize);
+        fn call<S: Simd>(self, s: S) -> Self::Output {
+            (
+                self.0.support_max_dot(s, self.1).to_bits(),
+                self.0.support_index_with_simd(s, self.1),
+            )
+        }
+    }
+    let Shape3d::ConvexHull(h) = ellipsoid(0.) else {
+        unreachable!()
+    };
+    // A partial packet duplicates vertex zero, which must still win ties.
+    let padded = ConvexHull3d::try_from_points(&h.vertices()[..29], 0.).unwrap();
+    let cube = ConvexHull3d::from_box(Vec3::ONE).unwrap();
+    for hull in [h.as_ref(), &padded, &cube] {
+        for d in [
+            Vec3::ZERO,
+            -Vec3::ZERO,
+            Vec3::X,
+            -Vec3::Y,
+            Vec3::new(1., 1e-7, 0.),
+        ]
+        .into_iter()
+        .chain((0..96).map(|i| pose(i).p))
+        {
+            let vertices = hull.vertices();
+            let best = (1..vertices.len()).fold(0, |best, i| {
+                if vertices[i].dot(d) > vertices[best].dot(d) {
+                    i
+                } else {
+                    best
+                }
+            });
+            let expected = (vertices[best].dot(d) + 0.).to_bits();
+            for &mode in MODES {
+                assert_eq!(
+                    dispatch_simd(SimdLevel::resolve(mode), Project(hull, d)),
+                    (expected, best)
+                );
+                assert_eq!(hull.support_vertex_simd(d, mode), (best, vertices[best]));
+            }
+        }
+    }
+}
+
+#[test]
+fn incident_face_from_vertex_matches_fresh_lookup() {
+    let Shape3d::ConvexHull(h) = ellipsoid(0.) else {
+        unreachable!()
+    };
+    let cube = ConvexHull3d::from_box(Vec3::new(1., 2., 3.)).unwrap();
+    for hull in [h.as_ref(), &cube] {
+        for n in hull
+            .planes()
+            .iter()
+            .map(|p| p.normal)
+            .chain((0..96).map(|i| pose(i).p))
+        {
+            let (index, _) = hull.support_vertex_simd(-n, SimdMode::Scalar4);
+            let face = hull.find_incident_face_from_vertex(index, n);
+            assert!(hull.face_vertex_indices(face).any(|v| v as usize == index));
+            for &mode in MODES {
+                assert_eq!(face, hull.find_incident_face(n, mode));
+            }
+        }
+    }
+}
+
+fn solid<'a>(shape: &'a Shape3d, tf: Transform3, corners: &'a mut [Vec3; 8]) -> Solid<'a> {
+    Solid::new(Poly::new(shape, tf, SimdMode::Scalar4).unwrap(), corners).unwrap()
+}
+
+#[test]
+fn floor_b_preserves_the_winning_face_and_rejections() {
+    let s = baryx_foundation::simd::Scalar4Token;
+    let h = ellipsoid(0.);
+    let slab = Shape3d::Box(Box3d::try_new(Vec3::new(0.5, 4., 3.)).unwrap());
+    let mut scratch = [0.; NF];
+    let mut changed = 0;
+    let mut b_wins = 0;
+    let mut rejected = 0;
+    for (x, y) in [(&h, &h), (&slab, &h), (&h, &slab)] {
+        let mut ca = [Vec3::ZERO; 8];
+        let a = solid(x, Transform3::IDENTITY, &mut ca);
+        for i in 0..192 {
+            let tf = pose(i);
+            let mut cb = [Vec3::ZERO; 8];
+            let b = solid(y, tf, &mut cb);
+            let ab = Frame {
+                r: Mat3::from_quat(tf.q),
+                p: tf.p,
+            };
+            let inv = ab.r.transpose();
+            let ba = Frame {
+                r: inv,
+                p: inv.mul_vec3(-tf.p),
+            };
+            let bounds = FaceBounds {
+                radius_bound: a.radius + b.radius - 0.01,
+                max_gap: 0.025,
+                error: 1e-4,
+            };
+            let Some(fa) = faces(s, a, b, ab, bounds, f32::NEG_INFINITY, &mut scratch) else {
+                continue;
+            };
+            let baseline = faces(s, b, a, ba, bounds, f32::NEG_INFINITY, &mut scratch);
+            let pruned = faces(s, b, a, ba, bounds, fa.axis.gap, &mut scratch);
+            assert_eq!(baseline.is_none(), pruned.is_none());
+            let (Some(full), Some(fast)) = (baseline, pruned) else {
+                rejected += 1;
+                continue;
+            };
+            changed += usize::from(full.axis.index != fast.axis.index);
+            let winner = |fb: FaceHit| {
+                let use_b = fb.axis.gap > fa.axis.gap + 1e-6;
+                let index = if use_b { fb.axis.index } else { fa.axis.index };
+                (use_b, index, max_f32(fa.axis.gap, fb.axis.gap).to_bits())
+            };
+            b_wins += usize::from(winner(full).0);
+            assert_eq!(winner(full), winner(fast));
+        }
+    }
+    assert!(changed > 0 && b_wins > 0 && rejected > 0);
+}
+
+#[test]
+fn edge_query_cap_tiers_match_full_capacity_and_eager_transforms() {
+    struct Query<'a>(EdgeQuery<'a>);
+    impl SimdDispatch for Query<'_> {
+        type Output = Option<EdgeAxis>;
+        fn call<S: Simd>(self, s: S) -> Self::Output {
+            self.0.run(s)
+        }
+    }
+    let h = ellipsoid(0.);
+    let mut corners_a = [Vec3::ZERO; 8];
+    let a = solid(&h, Transform3::IDENTITY, &mut corners_a);
+    let key = |axis: EdgeAxis| {
+        (
+            axis.a.id,
+            axis.b.id,
+            axis.gap.to_bits(),
+            [axis.n.x.to_bits(), axis.n.y.to_bits(), axis.n.z.to_bits()],
+        )
+    };
+    for len in [1, 7, 8, 9, 16, 17, 32, 33, 90] {
+        let mut hits = 0;
+        for i in 1..=24 {
+            let tf = pose(i);
+            let mut corners_b = [Vec3::ZERO; 8];
+            let b = solid(&h, tf, &mut corners_b);
+            let ab = Frame {
+                r: Mat3::from_quat(tf.q),
+                p: tf.p,
+            };
+            let vertices: [_; 32] = core::array::from_fn(|j| ab.point(b.vertices[j]));
+            let ids: [_; 90] = core::array::from_fn(|j| ((j + 7 * i) % 90) as u8);
+            for count in [8, 9, 90] {
+                let query = EdgeQuery {
+                    a,
+                    b,
+                    ca: &ids[..len],
+                    cb: &ids[..count],
+                    vertices: Some(&vertices),
+                    ab,
+                    threshold: f32::NEG_INFINITY,
+                    max_gap: f32::INFINITY,
+                    error: 0.,
+                };
+                let expected = query
+                    .edge_query_cap::<_, NE>(baryx_foundation::simd::Scalar4Token)
+                    .map(key);
+                hits += usize::from(expected.is_some());
+                for &mode in MODES {
+                    let q = Query(EdgeQuery {
+                        vertices: (count > 8).then_some(vertices.as_slice()),
+                        ..query
+                    });
+                    assert_eq!(
+                        dispatch_simd(SimdLevel::resolve(mode), q).map(key),
+                        expected
+                    );
+                }
+            }
+        }
+        assert!(hits > 0, "no edge axes at length {len}");
+    }
+}
+
+#[test]
+fn packed_edge_planes_match_scalar_arc_filter_in_order() {
+    struct Collect<'a>(Solid<'a>, Vec3, f32);
+    impl SimdDispatch for Collect<'_> {
+        type Output = Candidates;
+        fn call<S: Simd>(self, s: S) -> Candidates {
+            Candidates::collect(s, self.0, self.1, self.2, &mut [0.; NF])
+        }
+    }
+    let h = ellipsoid(0.);
+    let cube = Shape3d::ConvexHull(ConvexHull3d::from_box(Vec3::ONE).unwrap().into());
+    for shape in [&h, &cube] {
+        let mut corners = [Vec3::ZERO; 8];
+        let a = solid(shape, Transform3::IDENTITY, &mut corners);
+        for i in 0..48 {
+            let p = pose(i).p;
+            for bound in [-2., -0.25, 0., 0.15, 0.9, 2.] {
+                let mut scalar = Candidates {
+                    indices: [0; NE],
+                    len: 0,
+                };
+                scalar.filter::<_, true>(
+                    baryx_foundation::simd::Scalar4Token,
+                    a,
+                    p,
+                    bound,
+                    &mut [0.; NF],
+                );
+                for &mode in MODES {
+                    let packed = dispatch_simd(SimdLevel::resolve(mode), Collect(a, p, bound));
+                    assert_eq!(packed.slice(), scalar.slice());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_hull_with_more_than_64_faces_matches_world_axes() {
+    let offset = Vec3::new(4096., -2048., 1024.);
+    let points: [Vec3; 40] = core::array::from_fn(|i| {
+        let x = 2. * i as f32 / 39. - 1.;
+        let r = sqrt_f32(1. - x * x);
+        let (s, c) = sin_cos(2.399_963_1 * i as f32);
+        offset + Vec3::new(x, r * s, r * c)
+    });
+    let hull = ConvexHull3d::try_from_points(&points, 0.).unwrap();
+    assert!(hull.faces().len() > 64);
+    let h = Shape3d::ConvexHull(hull.into());
+    let slab = Shape3d::Box(Box3d::try_new(Vec3::new(0.5, 4., 3.)).unwrap());
+    let ta = Transform3 {
+        p: -offset,
+        q: Quat::IDENTITY,
+    };
+    for gap in [-0.01, 0., 0.01] {
+        let tb = Transform3 {
+            p: Vec3::X * (1.5 + gap),
+            q: Quat::IDENTITY,
+        };
+        let a = Poly::new(&h, ta, SimdMode::Scalar4).unwrap();
+        let b = Poly::new(&slab, tb, SimdMode::Scalar4).unwrap();
+        let touching = full_sat(a, b) <= 0.;
+        for (a, ta, b, tb) in [(&h, ta, &slab, tb), (&slab, tb, &h, ta)] {
+            let patch = |mode| collide_shapes_3d(a, ta, b, tb, 0., mode);
+            let scalar = patch(SimdMode::Scalar4);
+            assert_eq!(scalar.point_count != 0, touching);
+            for &mode in MODES {
+                assert_bits(scalar, patch(mode));
+            }
+        }
+    }
+}

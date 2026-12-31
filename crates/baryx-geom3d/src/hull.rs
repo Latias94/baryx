@@ -56,6 +56,32 @@ pub(crate) struct HullEdge {
     pub cos_dihedral: f32,
 }
 
+// Eight pairs of adjacent planes per packet. The center probe touches every
+// edge of a fast hull. Cook the two planes together to avoid indexed
+// gathers in that pass, preserving the order of the half-edge table.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EdgePlanes {
+    pub planes: [[[f32; 8]; 4]; 2],
+    pub cosine: [f32; 8],
+}
+
+impl EdgePlanes {
+    fn pack(edges: &[HullEdge], planes: &[Plane3]) -> Self {
+        let mut packet = Self::default();
+        for (lane, e) in edges.iter().enumerate() {
+            packet.cosine[lane] = e.cos_dihedral;
+            for (out, face) in packet.planes.iter_mut().zip([e.face0, e.face1]) {
+                let Plane3 { normal, offset } = planes[face as usize];
+                out[0][lane] = normal.x;
+                out[1][lane] = normal.y;
+                out[2][lane] = normal.z;
+                out[3][lane] = offset;
+            }
+        }
+        packet
+    }
+}
+
 /// Immutable polyhedral core plus a spherical collision margin.
 #[derive(Clone, Debug)]
 pub struct ConvexHull3d {
@@ -70,9 +96,11 @@ pub struct ConvexHull3d {
     face_offset: Vec<f32>,
     pub(crate) aabb: Aabb3,
     pub(crate) edges: Vec<HullEdge>,
+    pub(crate) edge_planes: Vec<EdgePlanes>,
     faces: Vec<HullFace>,
     half_edges: Vec<HullHalfEdge>,
     edge_ids: Vec<u16>,
+    edge_axes: Vec<Vec3>,
     vertex_edge: Vec<u16>,
     centroid: Vec3,
     inscribed_radius: f32,
@@ -446,6 +474,23 @@ impl ConvexHull3d {
             face_ny: pack_face(|p| p.normal.y),
             face_nz: pack_face(|p| p.normal.z),
             face_offset: pack_face(|p| p.offset),
+            // Incident selection uses |axis dot normal|, so twins share one
+            // normalized axis. Keep the original rounding and tie order.
+            edge_axes: edges
+                .iter()
+                .map(|e| {
+                    (vertices[e.twin_origin as usize] - vertices[e.origin as usize])
+                        .normalize_or_zero()
+                })
+                .collect(),
+            edge_planes: if tier == HullDispatchTier::FastSimdSat {
+                edges
+                    .chunks(8)
+                    .map(|chunk| EdgePlanes::pack(chunk, &planes))
+                    .collect()
+            } else {
+                Vec::new()
+            },
             edges,
             aabb: vertices
                 .iter()
@@ -544,7 +589,15 @@ impl ConvexHull3d {
     /// `-local_ref_normal`, picks the incident edge most perpendicular to `local_ref_normal`,
     /// then chooses the adjacent face most anti-parallel to `local_ref_normal`.
     pub(crate) fn find_incident_face(&self, local_ref_normal: Vec3, mode: SimdMode) -> usize {
-        let (v_idx, origin) = self.support_vertex_simd(-local_ref_normal, mode);
+        let (v_idx, _) = self.support_vertex_simd(-local_ref_normal, mode);
+        self.find_incident_face_from_vertex(v_idx, local_ref_normal)
+    }
+
+    pub(crate) fn find_incident_face_from_vertex(
+        &self,
+        v_idx: usize,
+        local_ref_normal: Vec3,
+    ) -> usize {
         let start = self.vertex_edge[v_idx];
         if start == u16::MAX {
             let mut best = 0;
@@ -565,7 +618,7 @@ impl ConvexHull3d {
         for _ in 0..max_walk {
             let e = self.half_edges[edge_idx as usize];
             let twin = self.half_edges[e.twin as usize];
-            let axis = (self.vertices[twin.origin as usize] - origin).normalize_or_zero();
+            let axis = self.edge_axes[self.edge_ids[edge_idx as usize] as usize];
             if axis != Vec3::ZERO {
                 let proj = abs_f32(axis.dot(local_ref_normal));
                 if proj < min_proj {
@@ -590,8 +643,58 @@ impl ConvexHull3d {
             f2
         }
     }
-    pub(crate) fn face_dots<const PLANES: bool>(&self, d: Vec3, mode: SimdMode, out: &mut [f32]) {
-        dispatch_simd(SimdLevel::resolve(mode), FaceDots::<PLANES>(self, d, out));
+    #[inline(always)]
+    pub(crate) fn face_dots<S: Simd, const PLANES: bool>(&self, s: S, d: Vec3, out: &mut [f32]) {
+        for i in (0..self.face_nx.len()).step_by(S::LANES) {
+            let x = s.mul(s.load_f32s(&self.face_nx[i..]), s.splat_f32(d.x));
+            let y = s.mul(s.load_f32s(&self.face_ny[i..]), s.splat_f32(d.y));
+            let z = s.mul(s.load_f32s(&self.face_nz[i..]), s.splat_f32(d.z));
+            let mut dot = s.add(s.add(x, y), z);
+            if PLANES {
+                dot = s.sub(dot, s.load_f32s(&self.face_offset[i..]));
+            }
+            s.store_f32s(dot, &mut out[i..]);
+        }
+    }
+
+    #[inline(always)]
+    fn vertex_dots<S: Simd>(&self, s: S, i: usize, d: Vec3) -> S::F32s {
+        let x = s.mul(s.load_f32s(&self.soa_x[i..]), s.splat_f32(d.x));
+        let y = s.mul(s.load_f32s(&self.soa_y[i..]), s.splat_f32(d.y));
+        let z = s.mul(s.load_f32s(&self.soa_z[i..]), s.splat_f32(d.z));
+        s.add(s.add(x, y), z)
+    }
+
+    // Padding duplicates vertex zero, so no tail mask or index tags are needed.
+    #[inline(always)]
+    pub(crate) fn support_max_dot<S: Simd>(&self, s: S, d: Vec3) -> f32 {
+        let mut best = s.splat_f32(f32::NEG_INFINITY);
+        for i in (0..self.soa_x.len()).step_by(S::LANES) {
+            best = s.max(best, self.vertex_dots(s, i, d));
+        }
+        horizontal_max(s, best)
+    }
+
+    #[inline(always)]
+    pub(crate) fn support_index_with_simd<S: Simd>(&self, s: S, d: Vec3) -> usize {
+        debug_assert!(self.vertices.len() <= 128);
+        let mut best = s.splat_f32(f32::NEG_INFINITY);
+        // Compare full projections before tagging. Embedding directly into a projection
+        // would discard seven significant bits for nearly coplanar support vertices.
+        let bias = s.splat_f32(1.0 + 16.0 * f32::EPSILON);
+        let mut tags = s.embed_index(bias, 0);
+        for i in (0..self.soa_x.len()).step_by(S::LANES) {
+            let dot = self.vertex_dots(s, i, d);
+            let take = s.cmp_gt(dot, best);
+            tags = s.select(take, s.embed_index(bias, i as u32), tags);
+            best = s.select(take, dot, best);
+        }
+        let max = horizontal_max(s, best);
+        s.min_index(s.select(
+            s.cmp_eq(best, s.splat_f32(max)),
+            tags,
+            s.splat_f32(f32::INFINITY),
+        )) as usize
     }
 
     /// Maximizes the local dot product, taking the first vertex on exact ties.
@@ -659,23 +762,23 @@ fn check_edge_widths(
     }
     Ok(())
 }
-struct FaceDots<'a, const PLANES: bool>(&'a ConvexHull3d, Vec3, &'a mut [f32]);
-impl<const PLANES: bool> SimdDispatch for FaceDots<'_, PLANES> {
-    type Output = ();
-    #[inline(always)]
-    fn call<S: Simd>(self, s: S) {
-        let Self(h, d, out) = self;
-        for i in (0..h.face_nx.len()).step_by(S::LANES) {
-            let x = s.mul(s.load_f32s(&h.face_nx[i..]), s.splat_f32(d.x));
-            let y = s.mul(s.load_f32s(&h.face_ny[i..]), s.splat_f32(d.y));
-            let z = s.mul(s.load_f32s(&h.face_nz[i..]), s.splat_f32(d.z));
-            let mut dot = s.add(s.add(x, y), z);
-            if PLANES {
-                dot = s.sub(dot, s.load_f32s(&h.face_offset[i..]));
-            }
-            s.store_f32s(dot, &mut out[i..]);
-        }
-    }
+#[inline(always)]
+fn horizontal_max<S: Simd>(s: S, values: S::F32s) -> f32 {
+    let mut lanes = [0.; 8];
+    s.store_f32s(values, &mut lanes);
+    let four = |i: usize| {
+        max_f32(
+            max_f32(lanes[i], lanes[i + 1]),
+            max_f32(lanes[i + 2], lanes[i + 3]),
+        )
+    };
+    let high = if S::LANES == 8 {
+        max_f32(four(0), four(4))
+    } else {
+        four(0)
+    };
+    // Equal zero projections may have different signs in different lanes.
+    high + 0.0
 }
 
 struct Support<'a>(&'a ConvexHull3d, Vec3);
@@ -683,32 +786,7 @@ impl SimdDispatch for Support<'_> {
     type Output = usize;
     #[inline(always)]
     fn call<S: Simd>(self, s: S) -> usize {
-        let Self(h, d) = self;
-        let mut best = s.splat_f32(f32::NEG_INFINITY);
-        // Compare full projections before tagging. Embedding directly into a projection
-        // would discard seven significant bits for nearly coplanar support vertices.
-        let bias = s.splat_f32(1.0 + 16.0 * f32::EPSILON);
-        let mut tags = s.embed_index(bias, 0);
-        for i in (0..h.soa_x.len()).step_by(S::LANES) {
-            let x = s.mul(s.load_f32s(&h.soa_x[i..]), s.splat_f32(d.x));
-            let y = s.mul(s.load_f32s(&h.soa_y[i..]), s.splat_f32(d.y));
-            let z = s.mul(s.load_f32s(&h.soa_z[i..]), s.splat_f32(d.z));
-            let dot = s.add(s.add(x, y), z);
-            let take = s.cmp_gt(dot, best);
-            tags = s.select(take, s.embed_index(bias, i as u32), tags);
-            best = s.select(take, dot, best);
-        }
-        let mut lanes = [0.0; 8];
-        s.store_f32s(best, &mut lanes);
-        let max = lanes[..S::LANES]
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, max_f32);
-        s.min_index(s.select(
-            s.cmp_eq(best, s.splat_f32(max)),
-            tags,
-            s.splat_f32(f32::INFINITY),
-        )) as usize
+        self.0.support_index_with_simd(s, self.1)
     }
 }
 

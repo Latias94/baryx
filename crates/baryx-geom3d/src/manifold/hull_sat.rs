@@ -3,7 +3,7 @@
 mod tests;
 use super::{
     poly::{Core, Edge, Poly},
-    sat::{Directions, EdgeAxis, FaceAxis, finish_sat, on_arc},
+    sat::{Directions, EdgeAxis, FaceAxis, FaceChoice, finish_sat, on_arc},
     types::{LINEAR_SLOP, Manifold3d, PARALLEL_EDGE_SIN_SQ},
 };
 use crate::{
@@ -85,9 +85,10 @@ impl<'a> Solid<'a> {
         })
     }
 
-    fn dots<const PLANES: bool>(self, d: Vec3, out: &mut [f32; NF]) {
+    #[inline(always)]
+    fn dots<S: Simd, const PLANES: bool>(self, s: S, d: Vec3, out: &mut [f32]) {
         if let Core::Hull(h, _) = self.poly.core {
-            h.face_dots::<PLANES>(d, self.poly.mode, out);
+            h.face_dots::<S, PLANES>(s, d, out);
         } else {
             let h = self.bounds.max;
             for (i, (v, extent)) in [(d.x, h.x), (d.y, h.y), (d.z, h.z)].into_iter().enumerate() {
@@ -98,9 +99,19 @@ impl<'a> Solid<'a> {
         }
     }
 
-    fn support(self, d: Vec3) -> usize {
+    #[inline(always)]
+    fn support_max_dot<S: Simd>(self, s: S, d: Vec3) -> f32 {
         if let Core::Hull(h, _) = self.poly.core {
-            h.support_vertex_simd(d, self.poly.mode).0
+            h.support_max_dot(s, d)
+        } else {
+            self.bounds.max.dot(d.abs())
+        }
+    }
+
+    #[inline(always)]
+    fn support<S: Simd>(self, s: S, d: Vec3) -> usize {
+        if let Core::Hull(h, _) = self.poly.core {
+            h.support_index_with_simd(s, d)
         } else {
             usize::from(d.x >= 0.) | (usize::from(d.y >= 0.) << 1) | (usize::from(d.z >= 0.) << 2)
         }
@@ -139,7 +150,9 @@ impl Frame {
 #[derive(Clone, Copy)]
 struct FaceHit {
     axis: FaceAxis,
-    support: usize,
+    // Reference normal in the incident solid's frame. Reuse the exact
+    // projection direction when resolving ties for probing and clipping.
+    local_n: Vec3,
 }
 
 // At an exact vertex touch the defining face corner or edge endpoint can
@@ -153,17 +166,59 @@ fn verified_gap(a: Poly<'_>, b: Poly<'_>, n: Vec3, gap: f32, limit: f32, error: 
     }
 }
 
-fn faces(
-    a: Solid<'_>,
-    b: Solid<'_>,
-    ab: Frame,
-    delta: Vec3,
+#[derive(Clone, Copy)]
+struct FaceBounds {
     radius_bound: f32,
     max_gap: f32,
     error: f32,
+}
+
+impl FaceBounds {
+    #[inline(always)]
+    fn test<S: Simd>(
+        self,
+        s: S,
+        a: Solid<'_>,
+        b: Solid<'_>,
+        ab: Frame,
+        inv: Mat3,
+        index: usize,
+    ) -> FaceHit {
+        let Self { max_gap, error, .. } = self;
+        let n = a.poly.local_normal(index);
+        let local_n = inv.mul_vec3(n);
+        // Subtract the reference corner before projecting. The cooked
+        // offset was rounded separately and can lose a translated gap.
+        let plane_sep = (ab.p - a.poly.local_vertex(index, 0)).dot(n);
+        let gap = plane_sep - b.support_max_dot(s, -local_n);
+        let gap = if gap > max_gap {
+            verified_gap(a.poly, b.poly, a.poly.tf.q.rotate(n), gap, max_gap, error)
+        } else {
+            gap
+        };
+        FaceHit {
+            axis: FaceAxis { index, n, gap },
+            local_n,
+        }
+    }
+}
+
+#[inline(always)]
+fn faces<S: Simd>(
+    s: S,
+    a: Solid<'_>,
+    b: Solid<'_>,
+    ab: Frame,
+    bounds: FaceBounds,
+    initial_floor: f32,
+    dots: &mut [f32],
 ) -> Option<FaceHit> {
-    let mut dots = [0.; NF];
-    a.dots::<false>(delta, &mut dots);
+    let FaceBounds {
+        radius_bound,
+        max_gap,
+        ..
+    } = bounds;
+    a.dots::<S, false>(s, ab.point(b.center) - a.center, dots);
     let dots = &dots[..a.poly.face_count()];
     let mut seed = 0;
     for i in 1..dots.len() {
@@ -172,32 +227,18 @@ fn faces(
         }
     }
     let inv = ab.r.transpose();
-    let test = |index| {
-        let n = a.poly.local_normal(index);
-        let support = b.support(-inv.mul_vec3(n));
-        // Subtract a point on the plane before projecting to retain precision
-        // for hulls cooked far from their local origin.
-        let gap = (ab.point(b.vertices[support]) - a.poly.local_vertex(index, 0)).dot(n);
-        let gap = if gap > max_gap {
-            verified_gap(a.poly, b.poly, a.poly.tf.q.rotate(n), gap, max_gap, error)
-        } else {
-            gap
-        };
-        FaceHit {
-            axis: FaceAxis { index, n, gap },
-            support,
-        }
-    };
-    let mut best = test(seed);
+    let mut best = bounds.test(s, a, b, ab, inv, seed);
     if best.axis.gap > max_gap {
         return None;
     }
-    let floor = min_f32(best.axis.gap, max_gap);
+    // B only needs to beat A or reject the pair. Keep a real B face
+    // even when the seed is below A, for the probe and speculative slabs.
+    let floor = min_f32(max_f32(initial_floor, best.axis.gap), max_gap);
     for (i, &dot) in dots.iter().enumerate() {
         if i == seed || dot - radius_bound < max_f32(floor, best.axis.gap) {
             continue;
         }
-        let hit = test(i);
+        let hit = bounds.test(s, a, b, ab, inv, i);
         if hit.axis.gap > max_gap {
             return None;
         }
@@ -220,22 +261,78 @@ fn test_edge_candidate_sorted(a1: f32, a2: f32, c: f32, bound: f32) -> bool {
     (hi >= bound) | ((u >= 0.) & ((u * u >= (bound - hi) * (bound + hi) * s) | (s < 1e-4)))
 }
 
+#[inline(always)]
+fn project_plane<S: Simd>(s: S, plane: &[[f32; 8]; 4], i: usize, p: Vec3) -> S::F32s {
+    let x = s.mul(s.load_f32s(&plane[0][i..]), s.splat_f32(p.x));
+    let y = s.mul(s.load_f32s(&plane[1][i..]), s.splat_f32(p.y));
+    let z = s.mul(s.load_f32s(&plane[2][i..]), s.splat_f32(p.z));
+    s.sub(s.add(s.add(x, y), z), s.load_f32s(&plane[3][i..]))
+}
+
+// Same predicate and arithmetic order as test_edge_candidate_sorted.
+#[inline(always)]
+fn arc_mask<S: Simd>(s: S, a: S::F32s, b: S::F32s, c: S::F32s, bound: S::F32s) -> u32 {
+    let hi = s.max(a, b);
+    let lo = s.min(a, b);
+    let u = s.sub(lo, s.mul(c, hi));
+    let sin_sq = s.sub(s.splat_f32(1.), s.mul(c, c));
+    let rhs = s.mul(s.mul(s.sub(bound, hi), s.add(bound, hi)), sin_sq);
+    let interior = s.mask_or(
+        s.cmp_ge(s.mul(u, u), rhs),
+        s.cmp_lt(sin_sq, s.splat_f32(1e-4)),
+    );
+    s.bitmask(s.mask_or(
+        s.cmp_ge(hi, bound),
+        s.mask_and(s.cmp_ge(u, s.splat_f32(0.)), interior),
+    ))
+}
+
 struct Candidates {
     indices: [u8; NE],
     len: usize,
 }
 impl Candidates {
-    fn collect(a: Solid<'_>, center: Vec3, bound: f32) -> Self {
+    #[inline(always)]
+    fn collect<S: Simd>(s: S, a: Solid<'_>, center: Vec3, bound: f32, planes: &mut [f32]) -> Self {
         let mut list = Self {
             indices: [0; NE],
             len: 0,
         };
-        list.filter::<true>(a, center, bound);
+        if let Core::Hull(h, _) = a.poly.core {
+            let threshold = s.splat_f32(bound);
+            for (packet, data) in h.edge_planes.iter().enumerate() {
+                for i in (0..8).step_by(S::LANES) {
+                    let base = packet * 8 + i;
+                    let x = project_plane(s, &data.planes[0], i, center);
+                    let y = project_plane(s, &data.planes[1], i, center);
+                    let c = s.load_f32s(&data.cosine[i..]);
+                    let mut hits = arc_mask(s, x, y, c, threshold);
+                    while hits != 0 {
+                        let id = base + hits.trailing_zeros() as usize;
+                        if id >= a.edges.len() {
+                            break;
+                        }
+                        list.indices[list.len] = id as u8;
+                        list.len += 1;
+                        hits &= hits - 1;
+                    }
+                }
+            }
+        } else {
+            list.filter::<S, true>(s, a, center, bound, planes);
+        }
         list
     }
-    fn filter<const FIRST: bool>(&mut self, a: Solid<'_>, point: Vec3, bound: f32) {
-        let mut planes = [0.; NF];
-        a.dots::<true>(point, &mut planes);
+    #[inline(always)]
+    fn filter<S: Simd, const FIRST: bool>(
+        &mut self,
+        s: S,
+        a: Solid<'_>,
+        point: Vec3,
+        bound: f32,
+        planes: &mut [f32],
+    ) {
+        a.dots::<S, true>(s, point, planes);
         let mut count = 0;
         for i in 0..if FIRST { a.edges.len() } else { self.len } {
             let id = if FIRST { i } else { self.indices[i] as usize };
@@ -260,39 +357,63 @@ struct EdgeQuery<'a> {
     b: Solid<'a>,
     ca: &'a [u8],
     cb: &'a [u8],
-    vertices: &'a [Vec3],
-    r: Mat3,
+    vertices: Option<&'a [Vec3]>,
+    ab: Frame,
     threshold: f32,
     max_gap: f32,
     error: f32,
 }
-impl SimdDispatch for EdgeQuery<'_> {
-    type Output = Option<EdgeAxis>;
+impl EdgeQuery<'_> {
     #[inline(always)]
-    fn call<S: Simd>(self, s: S) -> Self::Output {
+    fn run<S: Simd>(&self, s: S) -> Option<EdgeAxis> {
+        match self.ca.len() {
+            0..=8 => self.edge_query_cap::<S, 8>(s),
+            9..=16 => self.edge_query_cap::<S, 16>(s),
+            17..=32 => self.edge_query_cap::<S, 32>(s),
+            _ => self.edge_query_cap::<S, NE>(s),
+        }
+    }
+
+    #[inline(always)]
+    fn edge_query_cap<S: Simd, const CAP: usize>(&self, s: S) -> Option<EdgeAxis> {
+        debug_assert!(self.ca.len() <= CAP && CAP.is_multiple_of(S::LANES));
         // Zero tails cannot strictly straddle an arc. Both backends reduce
         // hits in (B half-edge, A half-edge) order, including partial packets.
-        let [mut dirs, mut left, mut right] =
-            core::array::from_fn(|_| Directions([[0.; NE + 8]; 3]));
+        let [mut dirs, mut left, mut right] = core::array::from_fn(|_| Directions([[0.; CAP]; 3]));
         for (i, &id) in self.ca.iter().enumerate() {
             let e = self.a.edge(self.a.edges[id as usize]);
             dirs.set(i, e.line[1] - e.line[0]);
             left.set(i, e.normals[0]);
             right.set(i, e.normals[1]);
         }
-        let mut normals = [Vec3::ZERO; NF];
-        for (i, n) in normals[..self.b.poly.face_count()].iter_mut().enumerate() {
-            *n = self.r.mul_vec3(self.b.poly.local_normal(i));
-        }
+        let mut normals;
+        let prepared = if let Some(vertices) = self.vertices {
+            normals = [Vec3::ZERO; NF];
+            for (i, n) in normals[..self.b.poly.face_count()].iter_mut().enumerate() {
+                *n = self.ab.r.mul_vec3(self.b.poly.local_normal(i));
+            }
+            Some((vertices, &normals))
+        } else {
+            None
+        };
         let mut highest = self.threshold;
         let mut best = None;
         let zero = s.splat_f32(0.);
         for &id in self.cb {
             let e = self.b.edges[id as usize];
-            let eb = Edge {
-                line: line(self.vertices, e),
-                normals: [normals[e.face0 as usize], normals[e.face1 as usize]],
-                id: e.half_edge_id as usize,
+            let eb = if let Some((vertices, normals)) = prepared {
+                Edge {
+                    line: line(vertices, e),
+                    normals: [normals[e.face0 as usize], normals[e.face1 as usize]],
+                    id: e.half_edge_id as usize,
+                }
+            } else {
+                let local = self.b.edge(e);
+                Edge {
+                    line: local.line.map(|p| self.ab.point(p)),
+                    normals: local.normals.map(|n| self.ab.r.mul_vec3(n)),
+                    id: local.id,
+                }
             };
             let v = eb.line[1] - eb.line[0];
             for i in (0..self.ca.len()).step_by(S::LANES) {
@@ -302,44 +423,13 @@ impl SimdDispatch for EdgeQuery<'_> {
                 while hits != 0 {
                     let id = self.ca[i + hits.trailing_zeros() as usize];
                     hits &= hits - 1;
-                    let ea = self.a.edge(self.a.edges[id as usize]);
-                    let u = ea.line[1] - ea.line[0];
-                    let cross = u.cross(v);
-                    let cross_sq = cross.length_squared();
-                    let uv2 = u.length_squared() * v.length_squared();
-                    let mut n = if cross_sq <= 1e-3 * uv2 {
-                        unit(wide(u).cross(wide(v)))
-                    } else {
-                        cross.normalize_or_zero()
-                    };
-                    if n == Vec3::ZERO {
+                    let Some(axis) = self.refine(id, eb, v) else {
                         continue;
-                    }
-                    if !on_arc(ea, n) {
-                        n = -n;
-                    }
-                    if !on_arc(ea, n) || !on_arc(eb, -n) {
-                        continue;
-                    }
-                    let gap = if cross_sq <= PARALLEL_EDGE_SIN_SQ * uv2 {
-                        let axis = wide(u).cross(wide(v)).normalize_or_zero();
-                        self.a.poly.gap(
-                            self.b.poly,
-                            if wide(n).dot(axis) < 0. { -axis } else { axis },
-                        ) as f32
-                    } else {
-                        (eb.line[0] - ea.line[0]).dot(n)
                     };
-                    let gap =
-                        verified_gap(self.a.poly, self.b.poly, n, gap, self.max_gap, self.error);
+                    let gap = axis.gap;
                     if gap > highest {
                         highest = gap;
-                        best = Some(EdgeAxis {
-                            gap,
-                            n,
-                            a: ea,
-                            b: eb,
-                        });
+                        best = Some(axis);
                         if gap > self.max_gap {
                             return best;
                         }
@@ -348,6 +438,44 @@ impl SimdDispatch for EdgeQuery<'_> {
             }
         }
         best
+    }
+
+    fn refine(&self, id: u8, eb: Edge, v: Vec3) -> Option<EdgeAxis> {
+        let ea = self.a.edge(self.a.edges[id as usize]);
+        let u = ea.line[1] - ea.line[0];
+        let cross = u.cross(v);
+        let cross_sq = cross.length_squared();
+        let uv2 = u.length_squared() * v.length_squared();
+        let mut n = if cross_sq <= 1e-3 * uv2 {
+            unit(wide(u).cross(wide(v)))
+        } else {
+            cross.normalize_or_zero()
+        };
+        if n == Vec3::ZERO {
+            return None;
+        }
+        if !on_arc(ea, n) {
+            n = -n;
+        }
+        if !on_arc(ea, n) || !on_arc(eb, -n) {
+            return None;
+        }
+        let gap = if cross_sq <= PARALLEL_EDGE_SIN_SQ * uv2 {
+            let axis = wide(u).cross(wide(v)).normalize_or_zero();
+            self.a.poly.gap(
+                self.b.poly,
+                if wide(n).dot(axis) < 0. { -axis } else { axis },
+            ) as f32
+        } else {
+            (eb.line[0] - ea.line[0]).dot(n)
+        };
+        let gap = verified_gap(self.a.poly, self.b.poly, n, gap, self.max_gap, self.error);
+        Some(EdgeAxis {
+            gap,
+            n,
+            a: ea,
+            b: eb,
+        })
     }
 }
 
@@ -367,7 +495,7 @@ pub(super) fn collide(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
     let (Some(a), Some(b)) = (Solid::new(a, &mut corners_a), Solid::new(b, &mut corners_b)) else {
         return Manifold3d::default();
     };
-    let mut patch = local_sat(a, b, limit);
+    let mut patch = dispatch_simd(SimdLevel::resolve(a.poly.mode), LocalSat { a, b, limit });
     if patch.point_count != 0 {
         patch.normal = ta.q.rotate(patch.normal).flush_subnormal();
         for p in patch.points_mut() {
@@ -377,7 +505,21 @@ pub(super) fn collide(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
     patch
 }
 
-fn local_sat(a: Solid<'_>, b: Solid<'_>, limit: f32) -> Manifold3d {
+struct LocalSat<'a> {
+    a: Solid<'a>,
+    b: Solid<'a>,
+    limit: f32,
+}
+impl SimdDispatch for LocalSat<'_> {
+    type Output = Manifold3d;
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) -> Self::Output {
+        local_sat(s, self.a, self.b, self.limit)
+    }
+}
+
+#[inline(always)]
+fn local_sat<S: Simd>(s: S, a: Solid<'_>, b: Solid<'_>, limit: f32) -> Manifold3d {
     let max_gap = limit + a.poly.margin() + b.poly.margin();
     let ab = Frame {
         r: Mat3::from_quat(b.poly.tf.q),
@@ -402,53 +544,96 @@ fn local_sat(a: Solid<'_>, b: Solid<'_>, limit: f32) -> Manifold3d {
     let error = 64. * f32::EPSILON * (magnitude(a.bounds) + magnitude(b.bounds) + distance);
     let slack = 0.001 * (distance + radius) + error;
     let radius_bound = radius - (LINEAR_SLOP + slack);
-    let Some(fa) = faces(a, b, ab, delta, radius_bound, max_gap, error) else {
+    // Face projections and both candidate passes consume the same scratch
+    // sequentially. Every call overwrites all active lanes before reading.
+    let mut small;
+    let mut large;
+    let scratch: &mut [f32] = if a.poly.face_count().max(b.poly.face_count()) <= 64 {
+        small = [0.; 64];
+        &mut small
+    } else {
+        large = [0.; NF];
+        &mut large
+    };
+    let bounds = FaceBounds {
+        radius_bound,
+        max_gap,
+        error,
+    };
+    let Some(fa) = faces(s, a, b, ab, bounds, f32::NEG_INFINITY, scratch) else {
         return Manifold3d::default();
     };
-    let Some(fb) = faces(b, a, ba, center_a - b.center, radius_bound, max_gap, error) else {
+    let Some(fb) = faces(s, b, a, ba, bounds, fa.axis.gap, scratch) else {
         return Manifold3d::default();
     };
-    let gap = max_f32(fa.axis.gap, fb.axis.gap);
     let fb_axis = FaceAxis {
-        n: ab.r.mul_vec3(fb.axis.n),
+        n: fb.local_n,
         ..fb.axis
     };
-    let mut vertices = [Vec3::ZERO; NV];
-    let transform = |dst: &mut [Vec3]| {
-        for (v, &p) in dst.iter_mut().zip(b.vertices) {
-            *v = ab.point(p);
+    let choice = FaceChoice::new(b.poly, fa.axis, fb_axis);
+    let gap = choice.gap;
+    let bound = gap - (LINEAR_SLOP + slack);
+    let mut ca = Candidates::collect(s, a, center_b, bound + b.radius, scratch);
+    let mut cb = Candidates::collect(s, b, center_a, bound + a.radius, scratch);
+    let probes = if ca.len * cb.len >= 40 {
+        let probe_bound = gap - (0.1 * LINEAR_SLOP + slack);
+        let ia = a.support(s, -fb.local_n);
+        let ib = b.support(s, -fa.local_n);
+        ca.filter::<S, false>(s, a, ab.point(b.vertices[ib]), probe_bound, scratch);
+        cb.filter::<S, false>(s, b, ba.point(a.vertices[ia]), probe_bound, scratch);
+        Some((ia, ib))
+    } else {
+        None
+    };
+    let incident = |use_fb: bool| {
+        let (solid, local_n, cached) = if use_fb {
+            (a, fb.local_n, probes.map(|p| p.0))
+        } else {
+            (b, fa.local_n, probes.map(|p| p.1))
+        };
+        if let Core::Hull(h, _) = solid.poly.core {
+            let index = match cached {
+                Some(index) => index,
+                None => h.support_index_with_simd(s, -local_n),
+            };
+            Some(super::sat::IncidentVertex { index, local_n })
+        } else {
+            None
         }
     };
-    let bound = gap - (LINEAR_SLOP + slack);
-    let mut ca = Candidates::collect(a, center_b, bound + b.radius);
-    let mut cb = Candidates::collect(b, center_a, bound + a.radius);
-    if ca.len * cb.len >= 40 {
-        let probe_bound = gap - (0.1 * LINEAR_SLOP + slack);
-        ca.filter::<false>(a, ab.point(b.vertices[fa.support]), probe_bound);
-        cb.filter::<false>(b, ba.point(a.vertices[fb.support]), probe_bound);
-    }
     let ready = ca.len != 0 && cb.len != 0;
-    if ready {
-        transform(&mut vertices);
-    }
-    let edge_axis = |threshold| {
-        if !ready {
-            return None;
+    let transform = || {
+        let mut vertices = [Vec3::ZERO; NV];
+        for (v, &p) in vertices.iter_mut().zip(b.vertices) {
+            *v = ab.point(p);
         }
-        dispatch_simd(
-            SimdLevel::resolve(a.poly.mode),
-            EdgeQuery {
-                a,
-                b,
-                ca: ca.slice(),
-                cb: cb.slice(),
-                vertices: &vertices,
-                r: ab.r,
-                threshold,
-                max_gap,
-                error,
-            },
-        )
+        vertices
+    };
+    let storage;
+    let vertices = if ready && cb.len > 8 {
+        storage = transform();
+        Some(storage.as_slice())
+    } else {
+        None
+    };
+    // Run the packet loop directly inside the dispatched kernel. An
+    // out-of-line closure can lose the AVX2 target feature on x86_64.
+    let edge_axis = if ready {
+        let threshold = choice.edge_threshold(max_gap);
+        EdgeQuery {
+            a,
+            b,
+            ca: ca.slice(),
+            cb: cb.slice(),
+            vertices,
+            ab,
+            threshold,
+            max_gap,
+            error,
+        }
+        .run(s)
+    } else {
+        None
     };
     // A degenerate clip may need an independent projection check. The same
     // arc bounds apply without relying on any SIMD straddle decisions.
@@ -462,21 +647,30 @@ fn local_sat(a: Solid<'_>, b: Solid<'_>, limit: f32) -> Manifold3d {
                     .iter()
                     .map(|&i| line(a.vertices, a.edges[i as usize])),
                 || {
-                    cb.slice()
-                        .iter()
-                        .map(|&i| line(&vertices, b.edges[i as usize]))
+                    cb.slice().iter().map(|&i| {
+                        let e = b.edges[i as usize];
+                        match vertices {
+                            Some(v) => line(v, e),
+                            None => line(b.vertices, e).map(|p| ab.point(p)),
+                        }
+                    })
                 },
             )
     };
     if let Some(patch) = finish_sat::<16>(
-        a.poly, b.poly, limit, fa.axis, fb_axis, edge_axis, separated,
+        a.poly, b.poly, limit, choice, edge_axis, separated, incident,
     ) {
         return patch;
     }
-    if !ready {
-        transform(&mut vertices);
-    }
-    speculative_edges(a, b, &vertices, fa.axis, fb_axis, limit, max_gap)
+    let fallback;
+    let vertices = match vertices {
+        Some(v) => v,
+        None => {
+            fallback = transform();
+            &fallback
+        }
+    };
+    speculative_edges(a, b, vertices, fa.axis, fb_axis, limit, max_gap)
 }
 
 // Every witness must be in both face slabs, even if only one face has
