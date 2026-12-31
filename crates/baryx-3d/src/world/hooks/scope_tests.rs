@@ -483,3 +483,241 @@ fn changing_contact_mass_scale_cannot_launch_or_teleport_a_resting_body() {
     assert_eq!(run(SimdMode::Scalar4, true), cold);
     assert_eq!(run(SimdMode::Auto, true), cold);
 }
+
+#[test]
+fn live_hook_count_survives_restores_and_rejects_drift() {
+    let mut w = World3d::new();
+    let body = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut d = ball();
+    d.enable_contact_hooks = true;
+    let a = w.attach_shape(body, d).unwrap();
+    let b = w.attach_shape(body, ball()).unwrap();
+    assert_eq!(w.s.hooked_shape_count, 1);
+    for _ in 0..2 {
+        w.set_shape_contact_hooks(b, true).unwrap();
+    }
+    assert_eq!(w.s.hooked_shape_count, 2);
+    w.validate_invariants().unwrap();
+    w.s.hooked_shape_count -= 1;
+    assert!(w.validate_invariants().is_err());
+    w.s.hooked_shape_count += 1;
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    w.set_shape_contact_hooks(a, false).unwrap();
+    w.detach_shape(b).unwrap();
+    assert_eq!(w.s.hooked_shape_count, 0);
+    w.restore_snapshot(&snap).unwrap();
+    assert_eq!(w.s.hooked_shape_count, 2);
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    w.destroy_body(body).unwrap();
+    assert_eq!(w.s.hooked_shape_count, 0);
+    w.decode_binary_state(&bytes).unwrap();
+    assert_eq!(w.s.hooked_shape_count, 2);
+    w.validate_invariants().unwrap();
+    let mut again = Vec::new();
+    w.encode_binary_state(&mut again).unwrap();
+    assert_eq!(bytes, again);
+}
+
+struct RejectAll;
+impl PureParallelContactFilter for RejectAll {
+    fn should_collide(&self, _: ShapeId, _: BodyId, _: u64, _: ShapeId, _: BodyId, _: u64) -> bool {
+        false
+    }
+}
+impl PhysicsHooks3d for RejectAll {
+    fn pair_filter(&self) -> &dyn PureParallelContactFilter {
+        self
+    }
+    fn modify_solver_contacts(&self, _: &mut SolverContact3d) {
+        panic!("unexpected ordered hook");
+    }
+}
+#[test]
+fn dormant_opt_in_keeps_pair_filter() {
+    for bullet in [false, true] {
+        let (mut w, _, _) = scene(3, bullet);
+        let (mut reference, _, _) = scene(3, bullet);
+        w.step_with_hooks(DT, &InlineScheduler, &RejectAll).unwrap();
+        reference
+            .step_with_filter(DT, &InlineScheduler, RejectAll.pair_filter())
+            .unwrap();
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            reference.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+        assert!(w.s.effective_hooks(Some(&RejectAll)).is_none());
+    }
+}
+
+struct Invalid;
+impl PhysicsHooks3d for Invalid {
+    fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+        c.friction = f32::NAN;
+    }
+}
+#[test]
+fn sparse_invalid_discrete_and_ccd_retry_exactly() {
+    for bullet in [false, true] {
+        let setup = || {
+            let (mut w, _, shapes) = scene(99, bullet);
+            w.set_shape_contact_hooks(shapes[91], true).unwrap();
+            w
+        };
+        let mut w = setup();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(
+            w.step_with_hooks(DT, &InlineScheduler, &Invalid),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(before, w.state_digest(DigestMode::ExactInternal).unwrap());
+        w.validate_invariants().unwrap();
+        let mut reference = setup();
+        reference.step(DT).unwrap();
+        w.step(DT).unwrap();
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            reference.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn link_opt_in_counts_with_rigid_shapes() {
+    let (mut w, floor, _) = scene(0, false);
+    w.set_shape_contact_hooks(floor, true).unwrap();
+    let tree = crate::ArticulationTree::new(crate::Base::Fixed, Transform3::IDENTITY).unwrap();
+    let id = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    let mut shape = ball();
+    shape.enable_contact_hooks = true;
+    w.attach_articulation_shape(link, shape).unwrap();
+    assert_eq!(w.s.hooked_shape_count, 2);
+    let mut wire = Vec::new();
+    w.encode_binary_state(&mut wire).unwrap();
+    w.destroy_articulation(id).unwrap();
+    assert_eq!(w.s.hooked_shape_count, 1);
+    w.decode_binary_state(&wire).unwrap();
+    assert_eq!(w.s.hooked_shape_count, 2);
+    w.validate_invariants().unwrap();
+}
+
+#[cfg(feature = "std")]
+mod sparse {
+    use super::*;
+    use crate::SimdMode;
+    use ::core::cell::Cell;
+    use baryx_core::disjoint::CountingSystem;
+    use baryx_core::scheduler::ResidentThreadPool;
+
+    #[global_allocator]
+    static COUNTER: CountingSystem = CountingSystem::new();
+
+    struct Policy {
+        mode: ContactResponseMode,
+        solved: Cell<u32>,
+    }
+    impl PhysicsHooks3d for Policy {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.friction = 0.37;
+            c.restitution = 0.05;
+            c.mass_scale.inv_mass[1] = 0.75;
+            c.report_solved = true;
+        }
+        fn ordered_pre_solve(&self, c: &mut SolverContact3d) {
+            if c.shapes[1].index == 46 {
+                c.mode = self.mode;
+            }
+            if c.shapes[1].index == 179 {
+                c.separation -= 0.00001;
+            }
+        }
+        fn on_contact_solved(&self, pair: ContactContext3d, _: ContactImpulse3d) {
+            assert!(pair.b.0.index > self.solved.get());
+            self.solved.set(pair.b.0.index);
+        }
+    }
+    fn stack(simd_mode: SimdMode) -> World3d {
+        let (mut w, _, shapes) = scene(199, false);
+        w.set_config(SolverConfig {
+            simd_mode,
+            enable_sleeping: false,
+            min_parallel_color_constraints: 32,
+            ..*w.config()
+        })
+        .unwrap();
+        w.set_gravity(-Vec3::Y * 10.).unwrap();
+        for i in [45, 178] {
+            w.set_shape_contact_hooks(shapes[i], true).unwrap();
+        }
+        w
+    }
+    #[test]
+    fn opt_in_one_percent_replays_across_workers_and_widths() {
+        use ContactResponseMode::{Ignore, Sensor, Solve};
+        let mut expected = None;
+        for workers in [1, 8] {
+            let scheduler = ResidentThreadPool::new(workers);
+            for simd_mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+                let mut w = stack(simd_mode);
+                let mut reference = stack(simd_mode);
+                let mut replay = Vec::new();
+                for mode in [Solve, Solve, Solve, Sensor, Ignore, Solve] {
+                    let policy = Policy {
+                        mode,
+                        solved: Cell::new(0),
+                    };
+                    w.step_with_hooks(DT, &scheduler, &policy).unwrap();
+                    assert_eq!(policy.solved.get(), 179);
+                    if mode == Sensor {
+                        assert!(w.events().sensors.iter().any(|e| e.entered));
+                    }
+                    w.validate_invariants().unwrap();
+                    let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+                    if replay.len() == 2 {
+                        assert!(w.broad.persistent_contacts);
+                    }
+                    reference.s.contacts.mutated = true;
+                    policy.solved.set(0);
+                    reference
+                        .step_with_hooks(DT, &InlineScheduler, &policy)
+                        .unwrap();
+                    assert_eq!(policy.solved.get(), 179);
+                    assert_eq!(
+                        digest,
+                        reference.state_digest(DigestMode::ExactInternal).unwrap()
+                    );
+                    replay.push(digest);
+                }
+                assert_eq!(expected.get_or_insert_with(|| replay.clone()), &replay);
+            }
+        }
+    }
+    #[test]
+    fn opt_in_one_percent_steady_step_does_not_allocate() {
+        extern crate std;
+        // Process-wide counters include unrelated tests under parallel libtest.
+        let isolated = std::env::args().any(|arg| arg == "--exact");
+        let mut w = stack(SimdMode::Auto);
+        let scheduler = ResidentThreadPool::new(8);
+        let policy = Policy {
+            mode: ContactResponseMode::Solve,
+            solved: Cell::new(0),
+        };
+        for _ in 0..12 {
+            policy.solved.set(0);
+            w.step_with_hooks(DT, &scheduler, &policy).unwrap();
+        }
+        let before = COUNTER.counts();
+        for _ in 0..4 {
+            policy.solved.set(0);
+            w.step_with_hooks(DT, &scheduler, &policy).unwrap();
+            assert_eq!(policy.solved.get(), 179);
+        }
+        if isolated {
+            assert_eq!(COUNTER.counts(), before);
+        }
+    }
+}

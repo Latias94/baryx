@@ -123,6 +123,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 s.attached_at = self.shape_ids.epoch() - u64::from(offset);
             }
             self.sensor_count += usize::from(s.is_sensor);
+            self.hooked_shape_count += u32::from(s.enable_contact_hooks);
             sensors_only &= s.is_sensor;
             let id = cursor;
             cursor = s.next_body_shape;

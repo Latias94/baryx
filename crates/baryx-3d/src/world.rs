@@ -268,6 +268,7 @@ struct State<P> {
     ids: Arc<Ids>,
     slots: PagedCowVec<BodySlot, 256>,
     shapes: PagedCowVec<ShapeSlot3d, 256>,
+    hooked_shape_count: u32,
     users: PagedCowVec<u64, 512>,
     sets: Sets<P>,
     cold: ColdSets<P>,
@@ -698,8 +699,9 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
         self.s.next_tick()?;
+        let hooks = self.s.effective_hooks(hooks);
         if self.needs_step_journal(dt, hooks) {
-            self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
+            self.step_transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
         } else {
             let publication = (
                 self.epoch,

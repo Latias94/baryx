@@ -948,13 +948,21 @@ impl HookCache {
     pub(super) fn collect_solved(
         &mut self,
         c: &Contacts,
+        offsets: &[usize],
         indices: &[Vec<u32>],
         pool: &[SolverContact3d],
     ) {
         if !self.reports_solved() || pool.is_empty() {
             return;
         }
-        for p in c.live_pairs().filter(|p| p.sensor.is_none()) {
+        // Merged pair ranges exclude skipped sleepers and sensors. They follow
+        // canonical block order across both full merges and persistent refresh.
+        let pairs = offsets
+            .windows(2)
+            .zip(indices)
+            .filter(|(_, slots)| !slots.is_empty())
+            .flat_map(|(range, _)| &c.pairs[range[0]..range[1]]);
+        for p in pairs.filter(|p| !p.shapes[0].is_null() && p.sensor.is_none()) {
             for (i, w) in c.warm(p).iter().enumerate() {
                 // Use the post-weld patch ordinal. A veto or a hidden seam can remove
                 // arbitrary patches between the original edit and this warm row.
@@ -1308,4 +1316,22 @@ fn back_side_first_touch_cannot_weld_away_solid_neighbor() {
             .iter()
             .any(|p| p.shapes.contains(&right) && p.shapes.contains(&ball) && p.count > 0)
     );
+}
+
+impl<P: WorldPos3> State<P> {
+    pub(super) fn count_hooked_shapes(&self) -> u32 {
+        let count = (0..self.shapes.len())
+            .filter_map(|i| self.shapes.get(i))
+            .filter(|s| !s.id.is_null() && s.desc.as_ref().is_some_and(|d| d.enable_contact_hooks))
+            .count() as u32;
+        #[cfg(feature = "articulation")]
+        let count = count + self.trees.count_hooked_shapes();
+        count
+    }
+    pub(super) fn effective_hooks<'a>(
+        &self,
+        hooks: Option<&'a dyn PhysicsHooks3d>,
+    ) -> Option<&'a dyn PhysicsHooks3d> {
+        hooks.filter(|h| self.hooked_shape_count != 0 || h.hook_scope() == ContactHookScope::All)
+    }
 }

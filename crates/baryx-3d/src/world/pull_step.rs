@@ -140,14 +140,12 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
         let undo = self.world.pools.cow_undo.take().unwrap_or_default();
         let mut result = Ok(());
         if let Some(mut j) = self.checkpoint.take() {
-            match self.world.restore_core(&j.before, undo.original) {
+            match self.world.restore_checkpoint(&mut j, undo.original) {
                 Ok(()) => {
                     self.world.epoch = self.saved_epoch;
                     self.world.epoch_kind = self.saved_kind;
                     self.world.dirty = self.saved_dirty;
                     self.world.profile.clone_from(&self.saved_profile);
-                    self.world.moves.clone_from(&j.moves);
-                    self.world.broad.candidates.clone_from(&j.candidates);
                 }
                 Err(e) => {
                     self.world.dirty = true;
@@ -356,6 +354,13 @@ impl<P: WorldPos3> World3dCore<P> {
             || !self.s.sensors.ids.is_empty()
             || self.body_count() > non_sleeping
     }
+    pub(super) fn has_due_operations(&self) -> bool {
+        self.s
+            .queue
+            .first()
+            .is_some_and(|op| op.tick() <= self.s.tick)
+    }
+
     pub(super) fn needs_step_journal(&self, dt: f32, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
         hooks.is_some()
             || self.combiners.friction.is_some()
@@ -363,21 +368,12 @@ impl<P: WorldPos3> World3dCore<P> {
             || (self.s.config.enable_determinism_log && !self.s.custom.is_empty())
             || self.s.custom.requires_step_journal()
             || self.reserved_step_can_fail_late()
-            || self
-                .s
-                .queue
-                .first()
-                .is_some_and(|op| op.tick() <= self.s.tick)
+            || self.has_due_operations()
             || self.kinematic_spin_may_exceed_parts(dt)
     }
 
     pub(super) fn prepare_step_stages(&mut self, dt: f32) -> Res {
-        if self
-            .s
-            .queue
-            .first()
-            .is_some_and(|x| x.tick() <= self.s.tick)
-        {
+        if self.has_due_operations() {
             self.commit_due(true)?;
         }
         self.preflight_trajectories(dt)?;
@@ -417,6 +413,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 if hooks.is_some() {
                     self.broad.hook_cache.collect_solved(
                         &self.s.contacts,
+                        &self.broad.merge_pair_offsets,
                         &self.broad.override_indices,
                         &self.broad.override_pool,
                     );
@@ -582,6 +579,7 @@ impl<P: WorldPos3> World3dCore<P> {
             step.exec.rollback_if_needed()?;
             return Err(err);
         }
+        step.exec.hooks = step.exec.world.s.effective_hooks(hooks);
         Ok(step)
     }
 }

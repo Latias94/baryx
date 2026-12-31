@@ -917,6 +917,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.sensors.retire(id.body(), None, &mut self.s.pending);
         for c in entry.shapes.iter() {
             t.shape_ids.free(c.id.index, !c.id.generation);
+            self.s.hooked_shape_count -= u32::from(c.desc.enable_contact_hooks);
             t.cache.retain(|x| !x.key.0.contains(&c.id));
             self.s.passage.detach(c.id, id.body());
         }
@@ -960,6 +961,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let (slot, generation) = trees.shape_ids.try_alloc()?;
         collider.id = ShapeId::from_raw(slot, !generation);
         trees.set_shape_owner(collider.id, id.0.body());
+        self.s.hooked_shape_count += u32::from(collider.desc.enable_contact_hooks);
         trees.clear_step();
         let e = &mut trees.entries[i];
         Arc::make_mut(&mut e.shapes).push(collider);

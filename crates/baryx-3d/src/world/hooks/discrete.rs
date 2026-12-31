@@ -25,16 +25,16 @@ pub(in crate::world) fn latch_passages<P: WorldPos3>(
     Ok(())
 }
 
-pub(in crate::world) fn modify<P: WorldPos3>(
-    s: &mut State<P>,
-    cache: &mut HookCache,
-    hits: &mut Vec<(PairKey, usize)>,
-    patches: &mut Vec<Manifold3d>,
-    (indices, pool): (&mut Vec<u32>, &mut Vec<SolverContact3d>),
+// Passage policy can suppress a whole pair. Rebuild the selection only for
+// that dense policy or an explicit request to edit every solid pair.
+fn select_hits<P: WorldPos3>(
+    s: &State<P>,
+    block: &mut contacts::NarrowBlock,
     hooks: Option<&dyn PhysicsHooks3d>,
-    combiners: MaterialCombiners,
-) -> Res<bool> {
-    indices.clear();
+) -> Res {
+    let hits = &mut block.hits;
+    let patches = &mut block.manifolds;
+    block.hooked_hits.clear();
     let mut read = 0;
     let mut write = 0;
     let mut pairs = 0;
@@ -61,22 +61,48 @@ pub(in crate::world) fn modify<P: WorldPos3>(
             read += count;
             continue;
         }
-        let Some(h) = hooks.filter(|&h| !sensor && accepts(h, a.data(), b.data())) else {
-            if write != read {
-                patches.copy_within(read..read + count, write);
-            }
+        if !sensor && hooks.is_some_and(|h| accepts(h, a.data(), b.data())) {
+            block.hooked_hits.push((pairs as u8, write as u8));
+        }
+        if write != read {
+            patches.copy_within(read..read + count, write);
             hits[pairs] = (key, count);
-            pairs += 1;
-            write += count;
-            read += count;
-            continue;
-        };
+        }
+        pairs += 1;
+        write += count;
+        read += count;
+    }
+    patches.truncate(write);
+    hits.truncate(pairs);
+    Ok(())
+}
+
+pub(in crate::world) fn modify<P: WorldPos3>(
+    s: &mut State<P>,
+    cache: &mut HookCache,
+    block: &mut contacts::NarrowBlock,
+    (indices, pool): (&mut Vec<u32>, &mut Vec<SolverContact3d>),
+    hooks: Option<&dyn PhysicsHooks3d>,
+    combiners: MaterialCombiners,
+) -> Res {
+    indices.clear();
+    if !s.passage.surfaces.is_empty()
+        || hooks.is_some_and(|h| h.hook_scope() == ContactHookScope::All)
+    {
+        select_hits(s, block, hooks)?;
+    }
+    let Some(h) = hooks else { return Ok(()) };
+    for &(hit, start) in &block.hooked_hits {
+        let (key, count) = block.hits[hit as usize];
+        let read = start as usize;
+        let (x, y) = key.shapes();
+        let (a, b) = (s.by_index(x), s.by_index(y));
         let mut update = None;
         let ba = s.sim(s.slot(a.owner)?);
         let bb = s.sim(s.slot(b.owner)?);
         let anchor = contact_origin(ba, a.data(), bb, b.data());
-        for m in read..read + count {
-            let patch = patches[m];
+        indices.resize(read, u32::MAX);
+        for (ordinal, patch) in block.manifolds[read..read + count].iter().enumerate() {
             let gap = patch
                 .points()
                 .iter()
@@ -90,10 +116,10 @@ pub(in crate::world) fn modify<P: WorldPos3>(
                 &s.materials,
                 combiners,
             )?;
-            edit.geometry(&patch, anchor);
+            edit.geometry(patch, anchor);
             let latch = update.unwrap_or_else(|| s.passage.get(edit.shapes));
-            if cache.edits.get((edit.shapes, m - read)).is_some() {
-                edit = cache.apply(h, edit, m - read, latch)?;
+            if cache.edits.get((edit.shapes, ordinal)).is_some() {
+                edit = cache.apply(h, edit, ordinal, latch)?;
             } else {
                 edit.latch_state = latch;
                 edit.run_tier(|c| h.modify_solver_contacts(c))?;
@@ -102,28 +128,18 @@ pub(in crate::world) fn modify<P: WorldPos3>(
             if pool.len() >= u32::MAX as usize {
                 return Err(PhysicsError::CapacityExceeded);
             }
-            indices.resize(write, u32::MAX);
             indices.push(pool.len() as u32);
             pool.push(edit);
-            patches[write] = patch;
-            write += 1;
         }
-        hits[pairs] = (key, count);
-        pairs += 1;
-        read += count;
     }
-    patches.truncate(write);
-    hits.truncate(pairs);
-    Ok(write != read || !indices.is_empty())
+    Ok(())
 }
 
-// Only start Tier 3 once every narrowphase block has finished Tier 2. The sparse
-// override indices double as staging storage until disabled patches are removed.
+// Tier 3 starts only after every block has completed Tier 2.
 pub(in crate::world) fn order_and_pack<P: WorldPos3>(
     s: &mut State<P>,
     cache: &mut HookCache,
-    hits: &mut Vec<(PairKey, usize)>,
-    patches: &mut Vec<Manifold3d>,
+    block: &mut contacts::NarrowBlock,
     indices: &mut Vec<u32>,
     pool: &mut [SolverContact3d],
     h: &dyn PhysicsHooks3d,
@@ -131,29 +147,21 @@ pub(in crate::world) fn order_and_pack<P: WorldPos3>(
     if indices.is_empty() {
         return Ok(());
     }
-    let (mut read, mut write, mut pairs) = (0, 0, 0);
-    for i in 0..hits.len() {
-        let (key, count) = hits[i];
-        let (x, y) = key.shapes();
-        let (a, b) = (s.by_index(x), s.by_index(y));
+    let mut any_vetoed = false;
+    for &(hit, start) in &block.hooked_hits {
+        let (key, count) = block.hits[hit as usize];
+        let read = start as usize;
         let mut overlap = None;
-        let first = write;
-        for m in read..read + count {
-            let mut patch = patches[m];
-            let index = indices.get(m).copied().unwrap_or(u32::MAX);
-            let Some(edit) = pool.get_mut(index as usize) else {
-                patches[write] = patch;
-                if let Some(slot) = indices.get_mut(write) {
-                    *slot = u32::MAX;
-                }
-                write += 1;
-                continue;
-            };
-            let key = (edit.shapes, m - read);
-            if cache.edits.get(key).is_none() {
-                cache.order(h, key, edit)?;
+        for (ordinal, &index) in indices[read..read + count].iter().enumerate() {
+            let edit = &mut pool[index as usize];
+            let patch_key = (edit.shapes, ordinal);
+            if cache.edits.get(patch_key).is_none() {
+                cache.order(h, patch_key, edit)?;
             }
             if edit.geometry_edited() {
+                let patch = &mut block.manifolds[read + ordinal];
+                let (x, y) = key.shapes();
+                let (a, b) = (s.by_index(x), s.by_index(y));
                 let ba = s.sim(s.slot(a.owner)?);
                 let bb = s.sim(s.slot(b.owner)?);
                 let anchor = contact_origin(ba, a.data(), bb, b.data());
@@ -203,27 +211,49 @@ pub(in crate::world) fn order_and_pack<P: WorldPos3>(
                     }
                 }
             }
-            if edit.solves() {
-                patches[write] = patch;
-                indices[write] = index;
-                write += 1;
-            } else if edit.separation <= 0.
-                && let Some(event) = edit.sensor_event()
-            {
-                overlap = Some(event);
+            if !edit.solves() {
+                any_vetoed = true;
+                if edit.separation <= 0.
+                    && let Some(event) = edit.sensor_event()
+                {
+                    overlap = Some(event);
+                }
             }
         }
         if let Some(event) = overlap {
             s.sensors.next.push(event);
         }
-        if write > first {
-            hits[pairs] = (key, write - first);
-            pairs += 1;
-        }
-        read += count;
     }
-    patches.truncate(write);
-    hits.truncate(pairs);
-    indices.truncate(write);
+    if any_vetoed {
+        compact(block, indices, pool);
+    }
     Ok(())
+}
+
+fn compact(block: &mut contacts::NarrowBlock, indices: &mut Vec<u32>, pool: &[SolverContact3d]) {
+    let (mut read, mut write) = (0, 0);
+    block.hits.retain_mut(|(_, count)| {
+        let first = write;
+        for m in read..read + *count {
+            let index = indices.get(m).copied().unwrap_or(u32::MAX);
+            if pool.get(index as usize).is_some_and(|e| !e.solves()) {
+                continue;
+            }
+            if write != m {
+                block.manifolds[write] = block.manifolds[m];
+                if let Some(slot) = indices.get_mut(write) {
+                    *slot = index;
+                }
+            }
+            write += 1;
+        }
+        read += *count;
+        *count = write - first;
+        *count != 0
+    });
+    block.manifolds.truncate(write);
+    indices.truncate(write);
+    while indices.last() == Some(&u32::MAX) {
+        indices.pop();
+    }
 }

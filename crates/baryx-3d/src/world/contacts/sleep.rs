@@ -245,13 +245,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_)
                 )
             });
-        let in_place = self.s.sensors.ids.is_empty()
+        let in_place_base = self.s.sensors.ids.is_empty()
             && !has_phase_joints
-            && hooks.is_none()
             && self.s.passage.surfaces.is_empty();
         #[cfg(feature = "articulation")]
-        let in_place = in_place && self.s.trees.is_empty();
-        let static_only = in_place
+        let in_place_base = in_place_base && self.s.trees.is_empty();
+        let static_only = in_place_base
             && self.s.continuous.is_empty()
             && !self.solver.tracks.kinematic
             && !self.solver.tracks.bullets
@@ -322,12 +321,15 @@ impl<P: WorldPos3> World3dCore<P> {
         // Staged impacts may have woken a sleeping target. Rebuilding the graph
         // on the next eligible tick drains all old nodes before adding new ones.
         let sleeping = c.enable_sleeping && self.has_sleep_eligible_awake();
-        if !staged && in_place && self.s.continuous.is_empty() {
+        // Already staged moving CCD can still owe sensor passes from hook edits.
+        let mut in_place = in_place_base && hooks.is_none();
+        if !staged && in_place_base && self.s.continuous.is_empty() && (!sweep || hooks.is_none()) {
             if sweep {
                 self.time_ccd(|world| world.stage_static_sweeps(filter, scheduler, dt))?;
             }
             // No remaining moving targets or untested static sweeps.
             staged = true;
+            in_place = true;
         }
         let len = self.s.sets.awake_set.sims.len();
         if in_place {

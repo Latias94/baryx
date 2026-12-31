@@ -1,4 +1,5 @@
 use super::*;
+mod hook_scope;
 mod rollback_and_motion;
 use baryx_core::scheduler::InlineScheduler;
 use baryx_geom2d::Circle2d;

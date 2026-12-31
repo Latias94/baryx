@@ -447,6 +447,7 @@ fn decode_state3<P: WorldPos3>(
         ids,
         slots,
         shapes,
+        hooked_shape_count: 0,
         users,
         sets,
         cold,
@@ -871,6 +872,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         s.config.simd_mode = self.s.config.simd_mode;
+        s.hooked_shape_count = s.count_hooked_shapes();
         let mut staged = Self {
             s,
             combiners: self.combiners,

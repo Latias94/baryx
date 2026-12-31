@@ -40,6 +40,13 @@ impl<P: WorldPos3> World3dCore<P> {
             self.limits.is_some(),
         )
     }
+    pub(super) fn retire_shape_slot(&mut self, id: ShapeId) -> Res {
+        let slot = self.shape_mut(id)?;
+        let hooked = slot.data().enable_contact_hooks;
+        *slot = Default::default();
+        self.s.hooked_shape_count -= u32::from(hooked);
+        Ok(())
+    }
 
     pub(super) fn proxy(&mut self, id: ShapeId, insert: bool) -> Res {
         self.set_proxy(id, |state, shape| insert.then(|| state.bounds(shape)))
@@ -220,6 +227,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.sensors.attach(id, self.s.ids.shape.epoch());
         self.s.sensors.register(id, d.is_sensor);
         let next = self.s.sim(s).head;
+        let hooked = d.enable_contact_hooks;
         *self.shape_mut(id)? = ShapeSlot3d {
             sqrt_friction: sqrt_f32(d.friction),
             desc: Some(d),
@@ -228,6 +236,7 @@ impl<P: WorldPos3> World3dCore<P> {
             next,
             proxy_owner: ProxyOwner::Disabled,
         };
+        self.s.hooked_shape_count += u32::from(hooked);
         if parked {
             let slab = self.s.sets.sleeping_set_mut(s.set_index).ok_or(BAD)?;
             let body = &mut slab.bodies[s.local_index as usize];
@@ -282,7 +291,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.passage.detach(id, owner);
         Arc::make_mut(&mut self.s.ids).compounds.detach(owner, id);
         self.s.sensors.register(id, false);
-        *self.shape_mut(id)? = Default::default();
+        self.retire_shape_slot(id)?;
         Arc::make_mut(&mut self.s.ids)
             .shape
             .free(id.index, id.generation);
@@ -390,6 +399,11 @@ impl<P: WorldPos3> World3dCore<P> {
         desc.enable_contact_hooks = enabled;
         self.wake_shape_response(owner, &desc)?;
         self.shape_mut(id)?.desc = Some(desc);
+        if enabled {
+            self.s.hooked_shape_count += 1;
+        } else {
+            self.s.hooked_shape_count -= 1;
+        }
         self.solver.invalidate_plan();
         Ok(())
     }

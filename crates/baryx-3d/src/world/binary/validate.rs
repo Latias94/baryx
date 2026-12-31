@@ -566,6 +566,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// mutating the world.
     pub fn validate_invariants(&self) -> Res {
         bodies(self)?;
+        check(self.s.hooked_shape_count == self.s.count_hooked_shapes())?;
         constraints(&self.s)?;
         chunks(&self.s)?;
         live_bindings_and_proxies(self)

@@ -204,6 +204,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(e);
         }
         self.one_way_count -= usize::from(old.one_way.is_some());
+        self.hooked_shape_count = self.hooked_shape_count - u32::from(old.enable_contact_hooks)
+            + u32::from(self.shapes[i].alive && self.shapes[i].enable_contact_hooks);
         self.sensor_count = self.sensor_count - usize::from(old.is_sensor)
             + usize::from(self.shapes[i].alive && self.shapes[i].is_sensor);
         Ok(())
@@ -400,6 +402,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if shape.enable_contact_hooks != enabled {
             Arc::make_mut(&mut self.shape_revision);
             shape.enable_contact_hooks = enabled;
+            if enabled {
+                self.hooked_shape_count += 1;
+            } else {
+                self.hooked_shape_count -= 1;
+            }
             self.wake_body_internal(owner);
             self.wake_shape_contact_neighbors(id);
             self.wake_shape_footprint_filtered(id.index, self.shapes[id.index as usize].filter);

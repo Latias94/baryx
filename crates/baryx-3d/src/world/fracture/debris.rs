@@ -434,8 +434,12 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.sets.awake_set.states[next.local_index as usize] = state;
         }
         let sh = self.shape_mut(slot.shape)?;
+        let old_hook = sh.data().enable_contact_hooks;
+        let new_hook = fixture.enable_contact_hooks;
         sh.sqrt_friction = sqrt_f32(fixture.friction);
         sh.desc = Some(fixture);
+        self.s.hooked_shape_count =
+            self.s.hooked_shape_count - u32::from(old_hook) + u32::from(new_hook);
         self.s.sensors.register(slot.shape, false);
         self.clear_mass_override(id);
         let body = self.s.slot(id)?;

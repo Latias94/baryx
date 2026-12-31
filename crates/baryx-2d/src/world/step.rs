@@ -70,6 +70,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<(), PhysicsError> {
         let tick = self.validate_step(dt)?;
+        let hooks = self.effective_hooks(hooks);
         let _fp_guard = DeterministicFpGuard::enter();
 
         self.compact_contacts();

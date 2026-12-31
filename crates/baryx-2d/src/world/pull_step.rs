@@ -588,6 +588,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hooks: Option<&'a dyn PhysicsHooks2d>,
     ) -> Result<WorldStep2d<'a, Pos>, PhysicsError> {
         let (tick, total_substeps) = self.prepare_pull_step(dt)?;
+        let hooks = self.effective_hooks(hooks);
         let plan = build_pull_plan(total_substeps);
         let mut session = core::mem::take(&mut self.step_session);
         session.begin_step(tick, &plan);
