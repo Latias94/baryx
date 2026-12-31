@@ -420,6 +420,13 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
     const Fixture *f = &s->fixture;
     unsigned n = f->body_count;
     unsigned displaced = 0;
+    unsigned dyn_count = 0;
+    double y_drop_sum = 0;
+    double min_dyn_y = 1e9;
+    double chain_mom[1000];
+    double root_vy_sum = 0, tail_vy_sum = 0;
+    if (s->work == WakeStorm)
+        memset(chain_mom, 0, sizeof chain_mom);
     q->awake = 0;
     q->momentum_y = 0;
     for (unsigned i = 0; i < n; i++) {
@@ -449,8 +456,19 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
         if (d->body_type != Dynamic)
             continue;
         q->awake += !!v->awake;
-        if (s->work == WakeStorm)
-            q->momentum_y += (double)d->mass * v->linear[1];
+        dyn_count++;
+        y_drop_sum += (double)d->pose.position[1] - p[1];
+        if (p[1] < min_dyn_y)
+            min_dyn_y = p[1];
+        if (s->work == WakeStorm) {
+            double py = (double)d->mass * v->linear[1];
+            q->momentum_y += py;
+            chain_mom[i % 1000] += py;
+            if (i < 1000)
+                root_vy_sum += v->linear[1];
+            else if (i >= 19000)
+                tail_vy_sum += v->linear[1];
+        }
         if (s->work == BroadphaseChurn) {
             for (int k = 0; k < 3; k++) {
                 double expected = d->pose.position[k] + (double)tick * DT * d->linear[k];
@@ -466,8 +484,9 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
             }
             if (!v->awake)
                 q->failure = "unexpected sleep";
-            if (s->work == ConvexPolyPile && tick == 1 && p[1] >= d->pose.position[1])
-                q->failure = "polygon did not fall";
+            if (tick == 1 && p[1] >= d->pose.position[1])
+                q->failure = s->work == SmallScene ? "small scene body did not fall"
+                                                   : "polygon did not fall";
         }
         if (s->work == Sleeping && !!v->awake == !!d->start_asleep)
             q->failure = "wrong sleeping partition";
@@ -519,7 +538,8 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
                 q->failure = "irregular terrain escape";
             } else {
                 int tunnel;
-                double mm = 1000 * irregular_depth(s, d->shapes, v, o->ob[i].axis, &tunnel);
+                double mm = 1000 * irregular_depth(s, d->shapes, v,
+                                                   (const double (*)[3])o->ob[i].axis, &tunnel);
                 q->peak_mm = fmax(q->peak_mm, mm);
                 if (tail)
                     q->tail_mm = fmax(q->tail_mm, mm);
@@ -580,10 +600,27 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
             q->failure = "not all bodies awake by tick two";
         if (tick && fabs(q->momentum_y - 2000) > 20)
             q->failure = "Y momentum outside 1% of 2000 kg m/s";
+        if (tick) {
+            for (unsigned c = 0; c < 1000; c++) {
+                if (fabs(chain_mom[c] - 2.0) > 0.1) {
+                    q->failure = "per-chain Y momentum outside 5% of 2 kg m/s";
+                    break;
+                }
+            }
+            if (tick == 1 && root_vy_sum / 1000.0 <= tail_vy_sum / 1000.0 + 0.01)
+                q->failure = "wake storm impulse did not accelerate chain roots";
+        }
     }
     if (s->work == JointChain || s->work == ArticulationChain)
         check_chains(o, s, states, q, last);
     if (s->work == SmallScene || s->work == ConvexPolyPile) {
+        double mean_drop = dyn_count ? y_drop_sum / dyn_count : 0;
+        if (last) {
+            if (s->work == SmallScene && mean_drop < 0.05)
+                q->failure = "small scene did not settle onto floor";
+            if (s->work == ConvexPolyPile && (mean_drop < 0.15 || min_dyn_y > 0.32))
+                q->failure = "polygon pile did not land and settle";
+        }
         double mm = polygon_peak(s, o->ob, o->polygons);
         q->peak_mm = fmax(q->peak_mm, mm);
         if (tail)

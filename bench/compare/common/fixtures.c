@@ -356,12 +356,13 @@ static void small_scene(Scene *s) {
     for (unsigned i = 0; i < 100; i++) {
         unsigned k = i % 10;
         float x = (i / 10 - 4.5f) * 6;
+        /* Start 8 cm above the floor so gravity settling is observable by the oracle. */
         if (k < 6)
-            body(s, i + 1, Dynamic, x - 1.8f + .65f * (k % 3), .25f + .5f * (k / 3), 0, Box, .25f, .25f, 0);
+            body(s, i + 1, Dynamic, x - 1.8f + .65f * (k % 3), .33f + .5f * (k / 3), 0, Box, .25f, .25f, 0);
         else if (k < 9)
-            body(s, i + 1, Dynamic, x + .15f + .55f * (k - 6), .25f, 0, Sphere, .25f, 0, 0);
+            body(s, i + 1, Dynamic, x + .15f + .55f * (k - 6), .33f, 0, Sphere, .25f, 0, 0);
         else
-            body(s, i + 1, Dynamic, x + 2, .5f, 0, Capsule, .2f, .3f, 0);
+            body(s, i + 1, Dynamic, x + 2, .58f, 0, Capsule, .2f, .3f, 0);
     }
 }
 static void polygon_body(Scene *s, unsigned slot, float x, float y, unsigned n, double angle) {

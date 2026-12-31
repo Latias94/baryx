@@ -393,10 +393,25 @@ int compare_quality(void) {
             observe(o, &s, states, &q, 0, 0, 0);
             CHECK(q.failure);
             q = (Quality){0};
+            /* Uniform 0.1 m/s across all bodies must fail root-acceleration check on tick 1. */
             for (unsigned i = 0; i < r->count; i++) {
                 states[i].awake = 1;
                 states[i].linear[1] = .1f;
             }
+            observe(o, &s, states, &q, 1, 0, 0);
+            CHECK(q.failure);
+            q = (Quality){0};
+            /* Tail-applied impulse must also fail on tick 1. */
+            for (unsigned i = 0; i < r->count; i++)
+                states[i].linear[1] = i >= 19000 ? 2.f : 0.f;
+            observe(o, &s, states, &q, 1, 0, 0);
+            CHECK(q.failure);
+            q = (Quality){0};
+            /* Valid root impulse accelerating roots > tails with per-chain momentum 2.0 passes. */
+            for (unsigned i = 0; i < r->count; i++)
+                states[i].linear[1] = i < 1000 ? .4f : i < 19000 ? .1f : -.2f;
+            observe(o, &s, states, &q, 1, 0, 0);
+            CHECK(!q.failure && fabs(q.momentum_y - 2000) < .01);
             observe(o, &s, states, &q, 2, 1, 1);
             CHECK(!q.failure && fabs(q.momentum_y - 2000) < .01);
             states[0].awake = 0;
@@ -435,6 +450,25 @@ int compare_quality(void) {
                 }
             }
         } else if (r->work == SmallScene || r->work == ConvexPolyPile) {
+            /* Frozen spawn poses (or 1 mm hover freeze) must fail the anti-skip checks. */
+            observe(o, &s, states, &q, 1, 0, 0);
+            CHECK(q.failure);
+            q = (Quality){0};
+            for (unsigned i = 0; i < r->count; i++)
+                if (s.bodies[i].body_type == Dynamic)
+                    states[i].pose.position[1] -= .001f;
+            observe(o, &s, states, &q, 2, 1, 1);
+            CHECK(q.failure);
+            q = (Quality){0};
+            /* Physically settled positions pass without overlap. */
+            for (unsigned i = 0; i < r->count; i++)
+                if (s.bodies[i].body_type == Dynamic) {
+                    if (r->work == SmallScene)
+                        states[i].pose.position[1] = s.bodies[i].pose.position[1] - .08f;
+                    else
+                        states[i].pose.position[1] =
+                            s.bodies[i].pose.position[1] - (.06f + .025f * ((i - 3) / 200));
+                }
             observe(o, &s, states, &q, 2, 1, 1);
             CHECK(!q.failure && q.peak_mm < .001);
             states[4].pose.position[0] = states[3].pose.position[0];

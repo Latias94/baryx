@@ -106,17 +106,24 @@ def rejection(row, query):
     return f"FAIL ({timing}; {quality_metric(row)})"
 
 
-def cell(rows, query):
+def cell(rows, query, name=""):
     # A failed repeat disqualifies the complete entry. Never select just the passing runs.
     rejected = [rejection(r, query) for r in rows if r["status"] != "passed"]
     if rejected:
         return "<br>".join(sorted(rejected)), None
-    field = "ns_per_query" if query else "p50_ms"
-    value = median(r[field] for r in rows)
     if query:
+        value = median(r["ns_per_query"] for r in rows)
         return f"PASS {value:.2f}", value
+    p50 = median(r["p50_ms"] for r in rows)
+    if name == "3D-WakeStorm-20k" and all(
+        isinstance(r.get("first_step_ms"), (float, int)) and math.isfinite(r["first_step_ms"])
+        for r in rows
+    ):
+        # WakeStorm's primary cost is the tick-1 mass wake event rather than steady ticks.
+        wake = median(r["first_step_ms"] for r in rows)
+        return f"PASS {wake:.2f} wake / {p50:.2f} p50", wake
     p99 = median(r["p99_ms"] for r in rows)
-    return f"PASS {value:.4f} / {p99:.4f}", value
+    return f"PASS {p50:.4f} / {p99:.4f}", p50
 
 
 def render(rows):
@@ -137,7 +144,7 @@ def render(rows):
         cells = []
         for engine, (_, dims) in ENGINES.items():
             if engine in entries:
-                cells.append(cell(entries[engine], query))
+                cells.append(cell(entries[engine], query, name))
             else:
                 cells.append(("MISSING" if dim in dims else "-", None))
         times = [t for _, t in cells if t is not None]

@@ -2,10 +2,10 @@ use super::protocol::*;
 use baryx::d2::geom::{Box2d, Capsule2d, Circle2d, ConvexPolygon2d, Shape2d};
 use baryx::d2::{BodyDesc2d, JointDesc2d, QueryFilter2d, ShapeDesc2d, World2d};
 use baryx::d3::{
-    ArticulationJoint, ArticulationLinkId, ArticulationTree, Base, BodyDesc3d, Box3d, Capsule3d,
-    ConvexHull3d, InlineScheduler, JointDesc3d, JointFrame3d, JointState, LinkBody, QueryFilter3d,
-    ResidentThreadPool, Shape3d, ShapeDesc3d, SolverConfig, Sphere3d, TaskScheduler, TriMesh3d,
-    World3d,
+    Aabb3, ArticulationJoint, ArticulationLinkId, ArticulationTree, Base, BodyDesc3d, Box3d,
+    Capsule3d, ConvexHull3d, InlineScheduler, JointDesc3d, JointFrame3d, JointState, LinkBody,
+    QueryFilter3d, ResidentThreadPool, Shape3d, ShapeDesc3d, SolverConfig, Sphere3d, TaskScheduler,
+    TriMesh3d, World3d,
 };
 use baryx::foundation::{
     bvh::{CollisionFilter, Ray2d, Ray3d},
@@ -38,11 +38,14 @@ pub fn build(f: &Fixture, t: u32) -> Result<Box<dyn Engine>> {
 // link frame is at the inboard pivot, while the protocol uses the box center.
 struct Articulations {
     world: World3d,
-    links: Vec<(ArticulationLinkId, u32)>,
+    links: Vec<(ArticulationLinkId, ShapeId)>,
     scheduler: Box<dyn TaskScheduler>,
+    profile_enabled: bool,
+    step_idx: u64,
 }
 impl Articulations {
     fn build(f: &Fixture, scheduler: Box<dyn TaskScheduler>) -> Result<Box<dyn Engine>> {
+        let profile_enabled = std::env::var_os("BARYX_PROFILE").is_some();
         let mut world = World3d::try_with_config(
             Vec3::Y * f.gravity,
             SolverConfig {
@@ -50,6 +53,9 @@ impl Articulations {
                 ..Default::default()
             },
         )?;
+        if profile_enabled {
+            world.enable_profile();
+        }
         let mut links = Vec::with_capacity(f.body_count as usize);
         let mut joints = f.joints().iter();
         while links.len() < f.bodies().len() {
@@ -107,16 +113,37 @@ impl Articulations {
                 shape.friction = d.friction;
                 shape.user_data = d.id.into();
                 world.attach_articulation_shape(link, shape)?;
-                links.push((link, d.id));
+                links.push((link, ShapeId::NULL));
             }
         }
         if joints.next().is_some() {
             return Err("extra articulation joints".into());
         }
+        // Resolve the engine-owned ShapeId for every link so read() independently
+        // verifies shape attachment and reads fixture IDs back from live world state.
+        let mut by_link = std::collections::BTreeMap::new();
+        world.visit_articulation_shapes_in_aabb(
+            Vec3::ZERO,
+            Aabb3::new(Vec3::splat(-1.0e6), Vec3::splat(1.0e6)),
+            QueryFilter3d::ALL,
+            |link, shape_id, _, _| {
+                by_link.insert(link, shape_id);
+            },
+        )?;
+        for (link, slot) in &mut links {
+            *slot = by_link
+                .remove(link)
+                .ok_or("missing registered articulation shape")?;
+        }
+        if !by_link.is_empty() {
+            return Err("unexpected extra articulation shape".into());
+        }
         Ok(Box::new(Self {
             world,
             links,
             scheduler,
+            profile_enabled,
+            step_idx: 0,
         }))
     }
 }
@@ -124,13 +151,25 @@ impl Engine for Articulations {
     fn step(&mut self, dt: f32) -> Result {
         self.world
             .step_with_scheduler(dt, self.scheduler.as_ref())?;
+        self.step_idx += 1;
         if !self.world.events().quarantined.is_empty() {
             return Err("articulation quarantined".into());
         }
         Ok(())
     }
     fn read(&mut self, out: &mut [State]) -> Result {
-        for (&(link, id), state) in self.links.iter().zip(out) {
+        if self.profile_enabled && self.step_idx > 0 {
+            self.world.log_profile(self.step_idx);
+        }
+        for (&(link, shape_id), state) in self.links.iter().zip(out) {
+            let (actual_link, desc) = self
+                .world
+                .articulation_shape(shape_id)
+                .ok_or("lost articulation shape")?;
+            if actual_link != link {
+                return Err("articulation shape link mismatch".into());
+            }
+            let id = u32::try_from(desc.user_data).map_err(|_| "invalid shape user_data")?;
             let t = self.world.articulation_link_pose(link)?;
             let r = self.world.articulation_link_com_offset(link)?;
             let v = self.world.articulation_link_velocity(link)?;
@@ -404,9 +443,6 @@ macro_rules! dimension {
             fn step(&mut self, dt: f32) -> Result {
                 self.world.$step(dt, self.scheduler.as_ref())?;
                 self.step_idx += 1;
-                if self.profile_enabled {
-                    self.world.log_profile(self.step_idx);
-                }
                 if !self.world.events().quarantined.is_empty() {
                     return Err("body quarantined".into());
                 }
@@ -440,6 +476,9 @@ macro_rules! dimension {
                 Ok(())
             }
             fn read(&mut self, out: &mut [State]) -> Result {
+                if self.profile_enabled && self.step_idx > 0 {
+                    self.world.log_profile(self.step_idx);
+                }
                 if self.world.body_count() != out.len() {
                     return Err("wrong live count".into());
                 }
