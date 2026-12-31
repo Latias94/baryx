@@ -120,15 +120,7 @@ impl<P: WorldPos3> World3dCore<P> {
         out.clone_from(&self.moves);
     }
     pub(super) fn note_move(&mut self, b: &BodySim3d<P>, sleep: bool, wake: bool, teleport: bool) {
-        let pending = &mut self.s.pending_moves;
-        let i = match pending.binary_search_by_key(&b.id, |m| m.body_id) {
-            Ok(i) => i,
-            Err(i) => {
-                pending.insert(i, BodyMoveRecord3d::initial(b));
-                i
-            }
-        };
-        let m = &mut pending[i];
+        let m = self.s.note(b);
         m.went_to_sleep |= sleep;
         m.woke_up |= wake;
         m.teleported |= teleport;
@@ -140,14 +132,10 @@ impl<P: WorldPos3> World3dCore<P> {
             return;
         }
         self.broad.deferred_stage_moves = false;
-        self.staging.clone_from(&self.s.pending_moves);
+        self.staging.clear();
+        self.staging.extend(self.s.ordered_moves().copied());
         for b in &self.s.sets.awake_set.sims {
-            if self
-                .s
-                .pending_moves
-                .binary_search_by_key(&b.id, |m| m.body_id)
-                .is_err()
-            {
+            if self.s.pending_row(b.id).is_none() {
                 self.staging.push(BodyMoveRecord3d::initial(b));
             }
         }
@@ -176,7 +164,7 @@ impl<P: WorldPos3> World3dCore<P> {
             m.angular_velocity = v.ang_vel;
             true
         });
-        self.s.pending_moves.clear();
+        self.s.clear_moves();
         ::core::mem::swap(&mut self.moves, &mut self.staging);
     }
     /// Set both velocities atomically, respecting world-axis locks.
@@ -376,7 +364,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.slot_mut(i)?;
             }
         }
-        let prefix = self.s.pending_moves.len();
         for k in 0..self.broad.members.len() {
             let i = self.broad.members[k];
             let s = *self.s.slots.get(i as usize).ok_or(BAD)?;
@@ -385,16 +372,8 @@ impl<P: WorldPos3> World3dCore<P> {
             b.clear_forces();
             b.sleep = threshold;
             let b = *self.s.sim(s);
-            let pending = &mut self.s.pending_moves;
-            if let Ok(i) = pending[..prefix].binary_search_by_key(&b.id, |m| m.body_id) {
-                pending[i].went_to_sleep = true;
-            } else {
-                let mut m = BodyMoveRecord3d::initial(&b);
-                m.went_to_sleep = true;
-                pending.push(m);
-            }
+            self.note_move(&b, true, false, false);
         }
-        self.s.pending_moves.sort_unstable_by_key(|m| m.body_id);
         self.broad.sleep.clear();
         self.broad.sleep.push(root);
         self.freeze_ready()
@@ -519,19 +498,19 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn joint_desc(&self, id: JointId) -> Option<&JointDesc3d> {
         self.joint_link(id).map(|j| &j.desc)
     }
-    fn joint_link(&self, id: JointId) -> Option<&Link> {
+    pub(super) fn joint_link(&self, id: JointId) -> Option<&Link> {
+        if let Some(i) = self.s.links.position(id) {
+            return Some(&self.s.links[i]);
+        }
+        let (set, row) = self.s.links.sleeping(id)?;
         self.s
-            .links
-            .iter()
-            .chain(
-                self.s
-                    .sets
-                    .sleeping_directory()
-                    .iter()
-                    .flatten()
-                    .flat_map(|slab| &slab.joints),
-            )
-            .find(|j| j.id == id)
+            .sets
+            .sleeping_directory()
+            .get(set)?
+            .as_ref()?
+            .joints
+            .get(row)
+            .filter(|j| j.id == id)
     }
     /// Seconds accumulated towards sleep for a live body.
     pub fn body_sleep_time(&self, id: BodyId) -> Option<f32> {
@@ -542,10 +521,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let current = self.body_transform(id)?;
         Some(
             self.s
-                .pending_moves
-                .iter()
-                .chain(&self.moves)
-                .find(|m| m.body_id == id)
+                .pending_row(id)
+                .map(|i| &self.s.pending_moves[i])
+                .or_else(|| self.moves.iter().find(|m| m.body_id == id))
                 .map_or(current, |m| m.prev_pose),
         )
     }
@@ -718,23 +696,19 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Update the opaque host tag stored on a live joint without waking or resetting warm starts.
     pub fn set_joint_user_data(&mut self, id: JointId, user_data: u64) -> Res {
-        if let Some(j) = self.s.links.iter_mut().find(|j| j.id == id) {
-            j.desc.user_data = user_data;
-            return Ok(());
+        if let Some(i) = self.s.links.position(id) {
+            self.s.links[i].desc.user_data = user_data;
+        } else {
+            self.joint_link(id).ok_or(BAD)?;
+            let (set, row) = self.s.links.sleeping(id).ok_or(BAD)?;
+            let slab = self
+                .s
+                .sets
+                .sleeping_set_mut(set as u32 + FIRST_SLEEPING_SET)
+                .ok_or(BAD)?;
+            slab.joints[row].desc.user_data = user_data;
         }
-        for slab in Arc::make_mut(self.s.sets.sleeping_directory_mut())
-            .iter_mut()
-            .flatten()
-        {
-            if slab.joints.iter().any(|j| j.id == id) {
-                let slab = Arc::make_mut(slab);
-                if let Some(j) = slab.joints.iter_mut().find(|j| j.id == id) {
-                    j.desc.user_data = user_data;
-                    return Ok(());
-                }
-            }
-        }
-        Err(BAD)
+        Ok(())
     }
     /// Clear cached warm-start impulses for one joint while preserving its mechanical phase.
     pub fn reset_joint_warm_start(&mut self, id: JointId) -> Res {

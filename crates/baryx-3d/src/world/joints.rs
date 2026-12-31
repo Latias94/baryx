@@ -79,18 +79,8 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Returns the last solved path fraction for a live [`JointKind3d::Path`] joint.
     pub fn path_joint_fraction(&self, id: JointId) -> Option<f32> {
-        self.s
-            .links
-            .iter()
-            .chain(
-                self.s
-                    .sets
-                    .sleeping_directory()
-                    .iter()
-                    .flatten()
-                    .flat_map(|slab| &slab.joints),
-            )
-            .find(|j| j.id == id && matches!(j.desc.kind, JointKind3d::Path(_)))
+        self.joint_link(id)
+            .filter(|j| matches!(j.desc.kind, JointKind3d::Path(_)))
             .map(|j| j.cache.phase)
     }
 
@@ -120,35 +110,34 @@ impl<P: WorldPos3> World3dCore<P> {
         let id = JointId::from_raw(i, g);
         self.broad.relink = true;
         self.broad.link_order = Default::default();
-        let pos = self.s.links.partition_point(|j| j.id < id);
-        self.s.links.insert(
-            pos,
-            Link {
-                id,
-                desc: d,
-                cache: Cache {
-                    phase: initial_phase,
-                    ..Default::default()
-                },
+        self.s.links.append(&[Link {
+            id,
+            desc: d,
+            cache: Cache {
+                phase: initial_phase,
+                ..Default::default()
             },
-        );
+        }]);
+        self.s.links.materialize();
         Ok(id)
     }
     pub(super) fn joint_index(&mut self, id: JointId) -> Res<usize> {
         if !self.s.ids.joint.is_valid(id.index, id.generation) {
             return Err(BAD);
         }
-        if let Some(b) = self
+        if let Some(i) = self.s.links.position(id) {
+            return Ok(i);
+        }
+        let (set, _) = self.s.links.sleeping(id).ok_or(BAD)?;
+        let slab = self
             .s
             .sets
             .sleeping_directory()
-            .iter()
-            .flatten()
-            .find_map(|s| s.joints.iter().find(|j| j.id == id).map(|_| s.bodies[0].id))
-        {
-            self.wake_body(b)?;
-        }
-        self.s.links.iter().position(|j| j.id == id).ok_or(BAD)
+            .get(set)
+            .and_then(Option::as_ref)
+            .ok_or(BAD)?;
+        self.wake_body(slab.bodies[0].id)?;
+        self.s.links.position(id).ok_or(BAD)
     }
     /// Retire a joint.
     pub fn destroy_joint(&mut self, id: JointId) -> Res {

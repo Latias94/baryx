@@ -243,9 +243,10 @@ fn encode_state3<P: WorldPos3>(
     pool(w, &s.ids.joint)?;
     pool(w, &s.chunks.ids)?;
     w.u64(s.slots.len() as u64)?;
+    let mut local = s.local_indices();
     for i in 0..s.slots.len() {
         let x = *s.slots.get(i).ok_or(PhysicsError::BinaryMalformed)?;
-        for v in [x.set_index, x.local_index, x.type_and_flags, x.shape_count] {
+        for v in [x.set_index, local(x), x.type_and_flags, x.shape_count] {
             w.u32(v)?;
         }
     }
@@ -273,7 +274,7 @@ fn encode_state3<P: WorldPos3>(
         })?;
     }
     encode_sets(w, s)?;
-    encode_links(w, &s.links)?;
+    encode_links(w, s.links.iter())?;
     encode_contacts(w, &s.contacts)?;
     encode_pending(w, &s.pending)?;
     w.u64(s.sensors.prev.len() as u64)?;
@@ -294,7 +295,7 @@ fn encode_state3<P: WorldPos3>(
         f32w(w, inv)?;
         sw(w, inertia)?;
     }
-    outputs::write_moves(w, &s.pending_moves)?;
+    outputs::write_moves(w, s.pending_moves.len(), s.ordered_moves())?;
     encode_paths(w, &s.paths)?;
     Ok(())
 }
@@ -376,7 +377,7 @@ fn decode_state3<P: WorldPos3>(
     let mut decoded_contacts = 0usize;
     let (static_set, disabled_set, awake_set, sleeping) =
         decode_sets(r, budget, &mut decoded_joints, &mut decoded_contacts)?;
-    let links = decode_links(r, budget, &mut decoded_joints)?;
+    let links = ActiveLinks::decoded(decode_links(r, budget, &mut decoded_joints)?, &joint_ids)?;
     let contacts = decode_contacts(r, budget, &mut decoded_contacts)?;
     let pending = decode_pending(r, l)?;
     let mut sensors = sensors::SensorTable::default();
@@ -444,6 +445,7 @@ fn decode_state3<P: WorldPos3>(
         config,
         ignored: Default::default(),
         pending_moves,
+        move_index: Default::default(),
         ids,
         slots,
         shapes,
@@ -685,7 +687,8 @@ impl<P: WorldPos3> World3dCore<P> {
         solver_options::encode(&self.s, &mut payload)?;
         let mut drift = Vec::new();
         let w = &mut BinaryWriter::new(&mut drift);
-        for (i, b) in self.s.sets.awake_set.sims.iter().enumerate() {
+        for (i, row) in self.s.awake_rows().enumerate() {
+            let b = &self.s.sets.awake_set.sims[row];
             if b.sleep_drift != [Vec3::ZERO; 3] {
                 w.u64(i as u64)?;
                 for d in b.sleep_drift {

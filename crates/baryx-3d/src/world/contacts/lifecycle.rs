@@ -31,7 +31,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     // Reverse edges include suspended joints whose anchors may be far outside
     // either shape. Geometry additions query the sleeping layer separately.
-    pub(in crate::world) fn index_slab(&mut self, slab: &SleepingIslandSlab3d<P>, insert: bool) {
+    pub(in crate::world) fn index_slab(&mut self, slab: &SleepingIslandSlab3d<P>) {
         let key = slab.bodies[0].id;
         let custom = self.s.custom.slab_supports(&self.s, |id| {
             slab.bodies
@@ -39,10 +39,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 .ok()
                 .map(|_| key)
         });
-        Self::index_supports(&self.s, &mut self.broad.supports, custom, insert);
-        self.index_slab_edges(slab, insert);
+        Self::index_supports(&self.s, &mut self.broad.supports, custom);
+        self.index_slab_edges(slab);
     }
-    pub(super) fn index_slab_edges(&mut self, slab: &SleepingIslandSlab3d<P>, insert: bool) {
+    pub(super) fn index_slab_edges(&mut self, slab: &SleepingIslandSlab3d<P>) {
         let key = slab.bodies[0].id;
         let edges = slab
             .contacts
@@ -55,13 +55,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     .flat_map(|j| [j.desc.body_a, j.desc.body_b]),
             )
             .map(|id| (key, id));
-        Self::index_supports(&self.s, &mut self.broad.supports, edges, insert);
+        Self::index_supports(&self.s, &mut self.broad.supports, edges);
     }
     pub(super) fn index_supports(
         s: &State<P>,
-        lists: &mut Vec<Vec<BodyId>>,
+        lists: &mut SupportIndex,
         edges: impl Iterator<Item = (BodyId, BodyId)>,
-        insert: bool,
     ) {
         for (key, id) in edges {
             if s.slot(id)
@@ -69,18 +68,7 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 continue;
             }
-            let i = id.index as usize;
-            if i >= lists.len() {
-                lists.resize_with(i + 1, Vec::new);
-            }
-            let list = &mut lists[i];
-            match (list.binary_search(&key), insert) {
-                (Ok(k), false) => {
-                    list.remove(k);
-                }
-                (Err(k), true) => list.insert(k, key),
-                _ => {}
-            }
+            lists.add(key, id);
         }
     }
     pub(in crate::world) fn plan_static_shape(
@@ -191,28 +179,9 @@ impl<P: WorldPos3> World3dCore<P> {
         self.flush_wakes(true)
     }
     fn flush_wakes(&mut self, invalidated: bool) -> Res {
-        let mut woke_contacts = false;
-        let mut woke_joints = false;
-        let mut res = Ok(());
         for i in 0..self.broad.wakes.bodies.len() {
-            match self.wake_body_inner(self.broad.wakes.bodies[i], invalidated, false) {
-                Ok((c, j)) => {
-                    woke_contacts |= c;
-                    woke_joints |= j;
-                }
-                Err(e) => {
-                    res = Err(e);
-                    break;
-                }
-            }
+            self.wake_body_inner(self.broad.wakes.bodies[i], invalidated)?;
         }
-        if woke_contacts && self.s.contacts.sort_by_key() {
-            self.broad.contact_index.reset();
-        }
-        if woke_joints && !self.s.links.is_sorted_by_key(|j| j.id) {
-            self.s.links.sort_unstable_by_key(|j| j.id);
-        }
-        res?;
         #[cfg(feature = "articulation")]
         self.s.trees.commit_wakes(&self.broad.wakes.trees);
         self.broad.wakes.clear();
@@ -266,21 +235,15 @@ impl<P: WorldPos3> World3dCore<P> {
         check(self.s.slot(id)?.flags() & body_flags::QUARANTINED == 0)?;
         #[cfg(feature = "articulation")]
         self.wake_loop_component(ArticulationLoopEndpoint3d::Body(id))?;
-        self.wake_body_inner(id, false, true)?;
-        Ok(())
+        self.wake_body_inner(id, false)
     }
-    fn wake_body_inner(
-        &mut self,
-        id: BodyId,
-        invalidated: bool,
-        sort_now: bool,
-    ) -> Res<(bool, bool)> {
+    fn wake_body_inner(&mut self, id: BodyId, invalidated: bool) -> Res {
         let slot = self.s.slot(id)?;
         if slot.set_index < FIRST_SLEEPING_SET {
             if slot.set_index == SET_AWAKE {
                 self.sim_mut(slot).reset_sleep();
             }
-            return Ok((false, false));
+            return Ok(());
         }
         self.preflight_wake(id)?;
         if !invalidated {
@@ -288,7 +251,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.s.sets.prepare_sleeping_write(&mut self.pools.roots);
         let slab = self.s.sets.take_sleeping_set(slot.set_index).ok_or(BAD)?;
-        self.index_slab(&slab, false);
+        self.broad.supports.detach(slab.bodies[0].id);
         for &b in &slab.bodies {
             self.note_move(&b, false, true, false);
             let mut s = self.s.slot(b.id)?;
@@ -309,28 +272,20 @@ impl<P: WorldPos3> World3dCore<P> {
             )?;
             self.proxies(self.s.slot(b.id)?, true)?;
         }
-        let woke_contacts = !slab.contacts.pairs.is_empty();
         for &p in &slab.contacts.pairs {
             self.s
                 .contacts
-                .add(Pair { start: 0, ..p }, slab.contacts.warm(&p));
-        }
-        if sort_now && woke_contacts && self.s.contacts.sort_by_key() {
-            self.broad.contact_index.reset();
+                .append_wake(Pair { start: 0, ..p }, slab.contacts.warm(&p));
         }
         self.s.contacts.mutated = true;
-        let woke_joints = !slab.joints.is_empty();
-        if woke_joints {
+        if !slab.joints.is_empty() {
             self.broad.link_order = Default::default();
-            self.s.links.extend_from_slice(&slab.joints);
-            if sort_now && !self.s.links.is_sorted_by_key(|j| j.id) {
-                self.s.links.sort_unstable_by_key(|j| j.id);
-            }
+            self.s.links.append(&slab.joints);
         }
         if Arc::strong_count(&slab) == 1 && self.pools.sleep.len() < self.pools.sleep.capacity() {
             self.pools.sleep.push(slab);
         }
-        Ok((woke_contacts, woke_joints))
+        Ok(())
     }
     pub(in crate::world) fn unlink(&mut self, a: BodyId, b: BodyId) {
         if let Some(i) = self.islands.island_of(a.index)
@@ -958,6 +913,63 @@ impl Broad {
         bounded: bool,
     ) -> Res {
         let moved = source.moved_proxies();
+        let other = target.unwrap_or_else(|| source.committed());
+        if moved.is_empty()
+            || !source
+                .committed()
+                .root_filter()
+                .matches(other.root_filter())
+        {
+            self.found.clear();
+            return Ok(());
+        }
+        // Both schedulers use dual-tree traversal for a full publication. Split
+        // the canonical sort, never the traversal into N redundant leaf probes.
+        if moved.len() == source.committed().leaf_count() {
+            self.found.clear();
+            if target.is_some() {
+                source.committed().query_cross_pairs(other, &mut self.found);
+            } else {
+                source.committed().query_self_pairs(&mut self.found);
+                self.found.retain(|(a, b)| a != b);
+            }
+            let mid = self.found.len().div_ceil(2);
+            let scratch = &mut self.query_chunks[0];
+            if self.found.len() >= 64
+                && scheduler.worker_count() > 1
+                && (!bounded || mid <= scratch.capacity())
+            {
+                let (a, b) = self.found.split_at_mut(mid);
+                for_each_dense_chunk(
+                    &mut [a, b],
+                    1,
+                    TaskKind::TreeRebuild,
+                    scheduler,
+                    |_, runs| {
+                        for run in runs {
+                            run.sort_unstable();
+                        }
+                    },
+                )?;
+                scratch.clear();
+                scratch.extend_from_slice(&self.found[..mid]);
+                let (mut left, mut right) = (0, mid);
+                while left < mid {
+                    let dst = left + right - mid;
+                    if right < self.found.len() && self.found[right] < scratch[left] {
+                        self.found[dst] = self.found[right];
+                        right += 1;
+                    } else {
+                        self.found[dst] = scratch[left];
+                        left += 1;
+                    }
+                }
+            } else {
+                self.found.sort_unstable();
+            }
+            self.found.dedup();
+            return Ok(());
+        }
         if moved.len() < 128 || scheduler.worker_count() <= 1 {
             if let Some(other) = target {
                 source.query_moved_vs_tree(other, mode, &mut self.found);
@@ -966,7 +978,6 @@ impl Broad {
             }
             return Ok(());
         }
-        let other = target.unwrap_or_else(|| source.committed());
         let width = moved.len().div_ceil(self.query_chunks.len()).max(64);
         let overflow = ::core::sync::atomic::AtomicBool::new(false);
         let chunks = &mut self.query_chunks[..moved.len().div_ceil(width)];

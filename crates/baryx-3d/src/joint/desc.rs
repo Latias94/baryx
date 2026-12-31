@@ -490,25 +490,27 @@ impl JointDesc3d {
         use JointKind3d::*;
         let f = self.frame;
         let gap = gap + qb.rotate(f.local_anchor_b) - qa.rotate(f.local_anchor_a);
-        let a = qa * f.local_rot_a;
-        let b = qb * f.local_rot_b;
-        let x = a.inv_rotate(gap);
-        let err = angular_error(a, b);
-        let q = a.inv_mul(if a.dot(b) < 0. { -b } else { b });
-        let (q_swing, q_twist) = decompose_swing_twist_x(q);
-        let st_angles = [
-            2.0 * atan2(q_twist.x, q_twist.w),
-            2.0 * atan2(q_swing.y, q_swing.w),
-            2.0 * atan2(q_swing.z, q_swing.w),
-        ];
+        let frames = || (qa * f.local_rot_a, qb * f.local_rot_b);
+        let swing_twist = |a: Quat, b: Quat| {
+            let q = a.inv_mul(if a.dot(b) < 0. { -b } else { b });
+            decompose_swing_twist_x(q)
+        };
+        let angles = |s: Quat, t: Quat| {
+            [
+                2. * atan2(t.x, t.w),
+                2. * atan2(s.y, s.w),
+                2. * atan2(s.z, s.w),
+            ]
+        };
         let drive = |d: JointDrive3d| d.max_effort > 0. && d.speed != 0.;
-        let ang_tol = max_f32(tol, baryx_core::solver_sets::ANGULAR_SLEEP_TOLERANCE);
+        let angular_tolerance = || max_f32(tol, baryx_core::solver_sets::ANGULAR_SLEEP_TOLERANCE);
         let outside = |v, l, u, angular| {
             if angular {
                 match normalize_angular_limits(l, u) {
                     AngularLimitRange3d::Free => false,
                     AngularLimitRange3d::Locked(target) => abs_f32(wrap(v - target)) > tol,
                     AngularLimitRange3d::Limited(lo, hi) => {
+                        let ang_tol = angular_tolerance();
                         let (dl, du) = limit_gaps(v, lo, hi, true);
                         self.limit_spring.is_none() && (dl < -ang_tol || du > ang_tol)
                     }
@@ -532,7 +534,10 @@ impl JointDesc3d {
                 error > tol || (!p.allow_slack && error < -tol)
             }
             Spherical => anchor,
-            Fixed => anchor || err.length_squared() > tol * tol,
+            Fixed => {
+                let (a, b) = frames();
+                anchor || angular_error(a, b).length_squared() > tol * tol
+            }
             Distance(l, u) => outside(gap.length(), l, u, false),
             Motor(v, w, f, t) => (f > 0. && v != Vec3::ZERO) || (t > 0. && w != Vec3::ZERO),
             Revolute(RevoluteJoint3d {
@@ -540,19 +545,29 @@ impl JointDesc3d {
                 drive: d,
                 ..
             }) => {
+                let (a, b) = frames();
                 let (_, [c0, c1]) = hinge_perpendicular_rows(a, b);
                 anchor
                     || d.is_some_and(drive)
                     || c0 * c0 + c1 * c1 > tol * tol
-                    || bounds.is_some_and(|(l, u)| outside(st_angles[0], l, u, true))
+                    || bounds.is_some_and(|(l, u)| {
+                        let (_, twist) = swing_twist(a, b);
+                        outside(2. * atan2(twist.x, twist.w), l, u, true)
+                    })
             }
             Prismatic(bounds, d) => {
+                let (a, b) = frames();
+                let x = a.inv_rotate(gap);
+                let err = angular_error(a, b);
                 x.y * x.y + x.z * x.z > tol * tol
                     || err.length_squared() > tol * tol
                     || d.is_some_and(drive)
                     || bounds.is_some_and(|(l, u)| outside(x.x, l, u, false))
             }
             SwingTwist(st) => {
+                let (a, b) = frames();
+                let (q_swing, q_twist) = swing_twist(a, b);
+                let st_angles = angles(q_swing, q_twist);
                 if anchor || outside(st_angles[0], st.twist_min, st.twist_max, true) {
                     return true;
                 }
@@ -576,6 +591,7 @@ impl JointDesc3d {
                 }
                 let ay = st.plane_half_cone_angle;
                 let az = st.normal_half_cone_angle;
+                let ang_tol = angular_tolerance();
                 if self.limit_spring.is_some() && (ay > 1e-4 || az > 1e-4) {
                     return (ay <= 1e-4 && abs_f32(st_angles[1]) > tol)
                         || (az <= 1e-4 && abs_f32(st_angles[2]) > tol);
@@ -599,23 +615,31 @@ impl JointDesc3d {
                     nx * nx + ny * ny > 1.0
                 }
             }
-            Generic6Dof(axes) => axes.into_iter().enumerate().any(|(i, axis)| {
-                let e = [Vec3::X, Vec3::Y, Vec3::Z][i % 3];
-                match axis {
-                    JointAxis3d::Free => false,
-                    JointAxis3d::Motorized(d) => drive(d),
-                    JointAxis3d::Locked => {
-                        abs_f32(if i < 3 { x.dot(e) } else { st_angles[i - 3] }) > tol
+            Generic6Dof(axes) => {
+                let (a, b) = frames();
+                let x = a.inv_rotate(gap);
+                let (s, t) = swing_twist(a, b);
+                let st_angles = angles(s, t);
+                axes.into_iter().enumerate().any(|(i, axis)| {
+                    let e = [Vec3::X, Vec3::Y, Vec3::Z][i % 3];
+                    match axis {
+                        JointAxis3d::Free => false,
+                        JointAxis3d::Motorized(d) => drive(d),
+                        JointAxis3d::Locked => {
+                            abs_f32(if i < 3 { x.dot(e) } else { st_angles[i - 3] }) > tol
+                        }
+                        JointAxis3d::Limited(l, u) => outside(
+                            if i < 3 { x.dot(e) } else { st_angles[i - 3] },
+                            l,
+                            u,
+                            i >= 3,
+                        ),
                     }
-                    JointAxis3d::Limited(l, u) => outside(
-                        if i < 3 { x.dot(e) } else { st_angles[i - 3] },
-                        l,
-                        u,
-                        i >= 3,
-                    ),
-                }
-            }),
+                })
+            }
             Path(pc) => {
+                let (a, b) = frames();
+                let x = a.inv_rotate(gap);
                 let Some(path) = paths.get(pc.path_id) else {
                     return false;
                 };

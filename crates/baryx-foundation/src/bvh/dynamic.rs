@@ -457,6 +457,9 @@ impl Manager {
     }
     fn query(&self, other: &Tree, mode: SimdMode, same: bool, out: &mut Vec<(u32, u32)>) {
         out.clear();
+        if self.moved_leaves.is_empty() || !self.front.root_filter().matches(other.root_filter()) {
+            return;
+        }
         // Dense commits can traverse the two trees together. Sparse commits
         // only seed queries from changed leaves, independent of sleeper count.
         if self.moved_leaves.len() == self.front.leaf_count() {

@@ -1,10 +1,11 @@
 //! Published events refer to historical generations, including retired joints.
 use super::*;
-pub(super) fn write_moves<P: WorldPos3>(
+pub(super) fn write_moves<'a, P: WorldPos3 + 'a>(
     w: &mut BinaryWriter<'_>,
-    moves: &[BodyMoveRecord3d<P>],
+    len: usize,
+    moves: impl Iterator<Item = &'a BodyMoveRecord3d<P>>,
 ) -> Res {
-    w.u64(moves.len() as u64)?;
+    w.u64(len as u64)?;
     for m in moves {
         idw(w, m.body_id.raw())?;
         posw(w, m.prev_pose.p)?;
@@ -102,7 +103,7 @@ pub(super) fn encode<P: WorldPos3>(world: &World3dCore<P>) -> Res<Vec<u8>> {
     }
     // Transient DeterminismLog diagnostic output is excluded from binary checkpoints
     // (symmetric across 2D and 3D) and cleared unconditionally on decode.
-    write_moves(&mut w, &world.moves)?;
+    write_moves(&mut w, world.moves.len(), world.moves.iter())?;
     Ok(out)
 }
 pub(super) fn decode<P: WorldPos3>(

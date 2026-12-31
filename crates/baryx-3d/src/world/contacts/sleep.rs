@@ -286,7 +286,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     pub(in crate::world) fn finalize_ccd_contacts(&mut self, prev_contacts: usize) {
-        if self.s.contacts.pairs.len() != prev_contacts && self.s.contacts.sort_by_key() {
+        if self.s.contacts.pairs.len() != prev_contacts && self.s.contacts.materialize() {
             self.broad.contact_index.reset();
         }
     }
@@ -1052,10 +1052,10 @@ impl<P: WorldPos3> World3dCore<P> {
             .s
             .custom
             .slab_supports(&self.s, |id| job(id).map(|i| jobs[i].bodies[0].id));
-        Self::index_supports(&self.s, &mut self.broad.supports, custom, true);
+        Self::index_supports(&self.s, &mut self.broad.supports, custom);
         jobs.sort_unstable_by_key(|s| ::core::cmp::Reverse(s.bodies[0].id));
         while let Some(slab) = self.pools.freezing.pop() {
-            self.index_slab_edges(&slab, true);
+            self.index_slab_edges(&slab);
             self.install_slab(slab)?;
         }
         Ok(())
@@ -1071,7 +1071,7 @@ impl<P: WorldPos3> World3dCore<P> {
             sleep_drift: Default::default(),
             ..*self.s.sim(self.s.slot(id)?)
         });
-        self.index_slab(&slab, true);
+        self.index_slab(&slab);
         self.install_slab(slab)
     }
     fn install_slab(&mut self, slab: Arc<SleepingIslandSlab3d<P>>) -> Res {
@@ -1084,6 +1084,14 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.s.sets.prepare_sleeping_write(&mut self.pools.roots);
         let set = self.s.sets.alloc_sleeping_set(slab);
+        let frozen = self
+            .s
+            .sets
+            .sleeping_directory()
+            .get((set - FIRST_SLEEPING_SET) as usize)
+            .and_then(Option::as_ref)
+            .ok_or(BAD)?;
+        self.s.links.park(set, &frozen.joints);
         for k in 0..self.broad.members.len() {
             let s = self.slot_mut(self.broad.members[k])?;
             s.set_index = set;
