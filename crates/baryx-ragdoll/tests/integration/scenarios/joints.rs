@@ -33,6 +33,7 @@ fn pair(limits: RagdollJointLimits3d, rotation: Quat) -> RagdollAsset3d {
             ..Transform3::IDENTITY
         },
         joint: Some(RagdollJointDesc3d {
+            max_friction_torque: 0.0,
             parent_frame: Transform3::IDENTITY,
             child_frame: Transform3::IDENTITY,
             limits,
@@ -810,5 +811,136 @@ fn projection_respects_locked_revolute_and_swing_twist() {
         let b = world.body_transform(b).unwrap();
         assert_eq!(a.q, b.q);
         assert!((a.p + Vec3::Y - b.p).length() < 1e-5);
+    }
+}
+
+#[test]
+fn passive_friction_settles_preserves_motor_and_survives_detachment() {
+    let raw = pair(Revolute { angle: (-PI, PI) }, Quat::IDENTITY);
+    let asset = raw.clone().with_passive_joint_friction(20.).unwrap();
+    let (mut w, mut pool) = start(asset.clone(), RagdollMode::Dynamic);
+    let instance = pool.instance(0).unwrap();
+    let (a, b) = (instance.body_ids()[0], instance.body_ids()[1]);
+    let id = instance.joint_ids()[0];
+    w.set_body_velocity(b, Vec3::ZERO, Vec3::X * 2.).unwrap();
+    for _ in 0..15 {
+        pool.step(&mut w, DT).unwrap();
+    }
+    assert!((w.body_velocity(a).unwrap().1 - w.body_velocity(b).unwrap().1).length() < 1e-4);
+    let q = Quat::from_axis_angle(Vec3::X, 0.5);
+    assert!(track(asset.clone(), q).dot(q).abs() > 0.999);
+    let mut snap = baryx_3d::World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let mut payload = Vec::new();
+    pool.capture_state(&mut payload);
+    let (_, mut other) = start(raw, RagdollMode::Dynamic);
+    assert!(other.restore_state(&payload).is_err());
+    pool.detach_limb(&mut w, 0, 1).unwrap();
+    assert!(w.joint_desc(id).is_none());
+    pool.park(&mut w, 0).unwrap();
+    let poses = bind(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY));
+    pool.spawn(&mut w, RagdollMode::Dynamic, &poses, &poses, DT)
+        .unwrap();
+    let check = |w: &World3d, pool: &RagdollPool3d| {
+        let id = pool.instance(0).unwrap().live_joint_id(0).unwrap();
+        let baryx_3d::JointKind3d::SwingTwist(st) = w.joint_desc(id).unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(st.max_friction_torque, 20.);
+    };
+    check(&w, &pool);
+    w.restore_snapshot(&snap).unwrap();
+    pool.restore_state(&payload).unwrap();
+    check(&w, &pool);
+}
+
+#[test]
+fn passive_friction_asset_validation_and_weights() {
+    let raw = RagdollAsset3d::humanoid_preset().unwrap();
+    assert!(
+        raw.bones()
+            .iter()
+            .filter_map(|b| b.joint)
+            .all(|j| j.max_friction_torque.to_bits() == 0)
+    );
+    let asset = RagdollAsset3d::humanoid_with_passive_friction(32.).unwrap();
+    let torque = |i: usize| asset.bones()[i].joint.unwrap().max_friction_torque;
+    assert_eq!(torque(8), 32.);
+    assert!(torque(5) > 0. && torque(5) < torque(8));
+    for t in [-1e-25, -1., f32::INFINITY, f32::NAN] {
+        assert!(raw.clone().with_passive_joint_friction(t).is_err());
+        let mut bones = raw.bones().to_vec();
+        bones[1].joint.as_mut().unwrap().max_friction_torque = t;
+        assert!(RagdollAsset3d::new(bones, &[]).is_err());
+    }
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn articulated_passive_friction_respects_explicit_dynamics() {
+    let asset = free_ball(Quat::IDENTITY)
+        .with_passive_joint_friction(2.)
+        .unwrap();
+    let mut w = World3d::new();
+    for (dynamics, expected) in [
+        (&[][..], 2.),
+        (&[baryx_3d::ArticulationJointDynamics::default()][..], 0.),
+    ] {
+        let tree = baryx_ragdoll::ArticulatedRagdoll3d::spawn_with_options(
+            &mut w,
+            asset.clone(),
+            drop_pose(),
+            false,
+            dynamics,
+        )
+        .unwrap();
+        assert_eq!(
+            w.articulation_joint_dynamics(tree.link_ids()[1])
+                .unwrap()
+                .friction,
+            expected
+        );
+    }
+}
+
+#[test]
+fn passive_friction_brace_is_validated_and_rebuilt() {
+    use baryx_ragdoll::AdditionalJointDesc3d;
+    let raw = free_ball(Quat::IDENTITY);
+    assert_eq!(
+        RagdollJointDesc3d::default().max_friction_torque.to_bits(),
+        0
+    );
+    let mut brace = AdditionalJointDesc3d::default();
+    assert_eq!(brace.max_friction_torque.to_bits(), 0);
+    for t in [-1e-25, -1., f32::NAN, f32::INFINITY] {
+        brace.max_friction_torque = t;
+        assert!(raw.with_additional_joints(&[brace]).is_err());
+    }
+    brace.max_friction_torque = 1e-25;
+    assert_eq!(
+        raw.with_additional_joints(&[brace])
+            .unwrap()
+            .additional_joints()[0]
+            .max_friction_torque
+            .to_bits(),
+        0
+    );
+    brace.max_friction_torque = 1.5;
+    let asset = raw.with_additional_joints(&[brace]).unwrap();
+    let (mut w, mut pool) = start(asset.clone(), RagdollMode::Dynamic);
+    let poses = bind(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY));
+    for life in 0..2 {
+        if life == 1 {
+            pool.detach_limb(&mut w, 0, 1).unwrap();
+            assert!(pool.instance(0).unwrap().live_joint_id(1).is_none());
+            pool.park(&mut w, 0).unwrap();
+            pool.spawn(&mut w, RagdollMode::Dynamic, &poses, &poses, DT)
+                .unwrap();
+        }
+        let id = pool.instance(0).unwrap().live_joint_id(1).unwrap();
+        assert!(
+            matches!(w.joint_desc(id).unwrap().kind,baryx_3d::JointKind3d::SwingTwist(st) if st.max_friction_torque == 1.5)
+        );
     }
 }

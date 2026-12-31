@@ -667,6 +667,10 @@ pub(crate) fn hash_asset(hash: &mut CanonicalHasher, asset: &RagdollAsset3d) -> 
                 hash.push_quat(frame.q)?;
             }
             hash_limits(hash, joint.limits)?;
+            if joint.max_friction_torque > 0. {
+                hash.push_u32(u32::MAX);
+                hash.push_f32(joint.max_friction_torque)?;
+            }
             for gain in [
                 joint.drive.stiffness,
                 joint.drive.damping,
@@ -685,6 +689,10 @@ pub(crate) fn hash_asset(hash: &mut CanonicalHasher, asset: &RagdollAsset3d) -> 
         hash.push_quat(brace.frame.local_rot_a)?;
         hash.push_quat(brace.frame.local_rot_b)?;
         hash_limits(hash, brace.limits)?;
+        if brace.max_friction_torque > 0. {
+            hash.push_u32(u32::MAX);
+            hash.push_f32(brace.max_friction_torque)?;
+        }
     }
     for mass in asset.mass_properties() {
         let tensor = mass.inertia;

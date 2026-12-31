@@ -1,4 +1,26 @@
 use super::*;
+
+const HAS_FRICTION_3D: u32 = 0x8000_0000;
+
+pub(in crate::world) fn friction_tag(kind: u32, torque: f32) -> u32 {
+    if torque > 0. {
+        kind | HAS_FRICTION_3D
+    } else {
+        kind
+    }
+}
+
+fn decode_friction(r: &mut BinaryReader<'_>, tag: u32) -> Res<f32> {
+    if tag & HAS_FRICTION_3D == 0 {
+        return Ok(0.);
+    }
+    let value = f32r(r)?;
+    if value < 1e-20 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok(value)
+}
+
 fn encode_joint_kind(w: &mut BinaryWriter<'_>, k: JointKind3d) -> Result<(), PhysicsError> {
     use JointKind3d::*;
     match k {
@@ -9,10 +31,13 @@ fn encode_joint_kind(w: &mut BinaryWriter<'_>, k: JointKind3d) -> Result<(), Phy
             f32w(w, a)?;
             f32w(w, b)?
         }
-        Revolute(l, m) => {
-            w.u32(3)?;
-            encode_limit(w, l)?;
-            encode_drive(w, m)?
+        Revolute(j) => {
+            w.u32(friction_tag(3, j.max_friction_torque))?;
+            encode_limit(w, j.limits)?;
+            encode_drive(w, j.drive)?;
+            if j.max_friction_torque > 0. {
+                f32w(w, j.max_friction_torque)?;
+            }
         }
         Prismatic(l, m) => {
             w.u32(4)?;
@@ -66,7 +91,7 @@ fn encode_joint_kind(w: &mut BinaryWriter<'_>, k: JointKind3d) -> Result<(), Phy
             w.u8(x.allow_slack as u8)?
         }
         SwingTwist(st) => {
-            w.u32(10)?;
+            w.u32(friction_tag(10, st.max_friction_torque))?;
             f32w(w, st.normal_half_cone_angle)?;
             f32w(w, st.plane_half_cone_angle)?;
             f32w(w, st.twist_min)?;
@@ -80,6 +105,9 @@ fn encode_joint_kind(w: &mut BinaryWriter<'_>, k: JointKind3d) -> Result<(), Phy
                     f32w(w, sp.damping_ratio)?;
                     f32w(w, sp.max_torque)?;
                 }
+            }
+            if st.max_friction_torque > 0. {
+                f32w(w, st.max_friction_torque)?;
             }
         }
         Path(pc) => {
@@ -160,7 +188,11 @@ fn decode_joint_kind(r: &mut BinaryReader<'_>) -> Result<JointKind3d, PhysicsErr
         0 => Spherical,
         1 => Fixed,
         2 => Distance(f32r(r)?, f32r(r)?),
-        3 => Revolute(decode_limit(r)?, decode_drive(r)?),
+        3 | 0x8000_0003 => Revolute(crate::RevoluteJoint3d {
+            limits: decode_limit(r)?,
+            drive: decode_drive(r)?,
+            max_friction_torque: decode_friction(r, tag)?,
+        }),
         4 => Prismatic(decode_limit(r)?, decode_drive(r)?),
         5 => Motor(v3r(r)?, v3r(r)?, f32r(r)?, f32r(r)?),
         6 => {
@@ -196,7 +228,7 @@ fn decode_joint_kind(r: &mut BinaryReader<'_>) -> Result<JointKind3d, PhysicsErr
             max_length: f32r(r)?,
             allow_slack: flag(r)?,
         }),
-        10 => {
+        10 | 0x8000_000a => {
             let normal_half_cone_angle = f32r(r)?;
             let plane_half_cone_angle = f32r(r)?;
             let twist_min = f32r(r)?;
@@ -229,6 +261,7 @@ fn decode_joint_kind(r: &mut BinaryReader<'_>) -> Result<JointKind3d, PhysicsErr
                 twist_min,
                 twist_max,
                 motor,
+                max_friction_torque: decode_friction(r, tag)?,
             })
         }
         11 => {
@@ -541,4 +574,47 @@ pub(super) fn decode_links(
         a.push(decode_link(r)?);
     }
     Ok(a)
+}
+
+#[cfg(test)]
+#[test]
+fn passive_friction_tags_are_canonical_and_strict() {
+    for (tag, kind) in [
+        (3u32, JointKind3d::Revolute(Default::default())),
+        (10, JointKind3d::SwingTwist(Default::default())),
+    ] {
+        let mut old = Vec::new();
+        encode_joint_kind(&mut BinaryWriter::new(&mut old), kind).unwrap();
+        assert_eq!(old.len(), if tag == 3 { 6 } else { 21 });
+        assert_eq!(old[..4], tag.to_le_bytes());
+        let mut bytes = old.clone();
+        bytes[..4].copy_from_slice(&(tag | HAS_FRICTION_3D).to_le_bytes());
+        for bad in [
+            0.,
+            -0.,
+            -1.,
+            1e-25,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            bytes.truncate(old.len());
+            bytes.extend(bad.to_le_bytes());
+            assert!(decode_joint_kind(&mut BinaryReader::new(&bytes)).is_err());
+        }
+        bytes.truncate(old.len());
+        bytes.extend(2.5f32.to_le_bytes());
+        for end in old.len()..bytes.len() {
+            assert!(decode_joint_kind(&mut BinaryReader::new(&bytes[..end])).is_err());
+        }
+        let decoded = decode_joint_kind(&mut BinaryReader::new(&bytes)).unwrap();
+        let mut roundtrip = Vec::new();
+        encode_joint_kind(&mut BinaryWriter::new(&mut roundtrip), decoded).unwrap();
+        assert_eq!(bytes, roundtrip);
+    }
+    for tag in [0, 1, 2, 4, 5, 6, 7, 8, 9, 11, 12, 0x4000_0003] {
+        let mut bytes = [0; 128];
+        bytes[..4].copy_from_slice(&(tag | HAS_FRICTION_3D).to_le_bytes());
+        assert!(decode_joint_kind(&mut BinaryReader::new(&bytes)).is_err());
+    }
 }

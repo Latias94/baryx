@@ -157,13 +157,13 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Allocate a generational body handle.
     pub fn create_body(&mut self, d: BodyDesc3d<P>) -> Res<BodyId> {
         let rotation = validate_body(&d)?;
-        if self.limits.is_some_and(|v| self.body_count() >= v.0) {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        baryx_core::capacity::check_dense_growth(
+            self.body_count(),
+            1,
+            self.limits.map(|v| v.0),
+            self.s.ids.body.next_slot(),
+        )?;
         self.preflight_creates(1)?;
-        if self.s.ids.body.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
-            return Err(PhysicsError::CapacityExceeded);
-        }
         let (i, g) = Arc::make_mut(&mut self.s.ids).body.try_alloc()?;
         let id = BodyId::from_raw(i, g);
         let k = i as usize;

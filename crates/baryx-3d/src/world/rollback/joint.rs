@@ -57,7 +57,7 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
                 h.push_u32(p.allow_slack as u32);
             }
             SwingTwist(st) => {
-                h.push_u32(10);
+                h.push_u32(binary::friction_tag(10, st.max_friction_torque));
                 h.push_f32(st.normal_half_cone_angle)?;
                 h.push_f32(st.plane_half_cone_angle)?;
                 h.push_f32(st.twist_min)?;
@@ -71,6 +71,9 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
                         h.push_f32(sp.damping_ratio)?;
                         h.push_f32(sp.max_torque)?;
                     }
+                }
+                if st.max_friction_torque > 0. {
+                    h.push_f32(st.max_friction_torque)?;
                 }
             }
             Path(pc) => {
@@ -115,8 +118,18 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
                 h.push_f32(l)?;
                 h.push_f32(u)?
             }
-            Revolute(b, m) | Prismatic(b, m) => {
-                h.push_u32(if matches!(d.kind, Revolute(..)) { 3 } else { 4 });
+            Revolute(crate::RevoluteJoint3d {
+                limits: b,
+                drive: m,
+                ..
+            })
+            | Prismatic(b, m) => {
+                let (tag, torque) = if let Revolute(r) = d.kind {
+                    (3, r.max_friction_torque)
+                } else {
+                    (4, 0.)
+                };
+                h.push_u32(binary::friction_tag(tag, torque));
                 h.push_u32(b.is_some() as u32);
                 if let Some((l, u)) = b {
                     h.push_f32(l)?;
@@ -126,6 +139,9 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
                 if let Some(v) = m {
                     h.push_f32(v.speed)?;
                     h.push_f32(v.max_effort)?;
+                }
+                if torque > 0. {
+                    h.push_f32(torque)?;
                 }
             }
             Motor(v, w, f, t) => {

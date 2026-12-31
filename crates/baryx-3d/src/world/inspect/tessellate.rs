@@ -96,7 +96,10 @@ pub(super) fn draw_joint_limits_3d(
     sink: &mut dyn DebugDraw3d,
 ) {
     match kind {
-        JointKind3d::Revolute(Some((lo, hi)), _) => {
+        JointKind3d::Revolute(crate::RevoluteJoint3d {
+            limits: Some((lo, hi)),
+            ..
+        }) => {
             let axis = qa.rotate(Vec3::X);
             let ref_y = qa.rotate(Vec3::Y);
             draw_arrow_3d(p, p + axis * 0.25, AXIS_X, sink);

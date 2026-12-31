@@ -9,6 +9,7 @@ mod binary_state;
 mod ccd_rollback_and_persistence_oracles;
 mod contact_sleep_and_streaming_regressions;
 mod host_debug_and_ffi_layout_regressions;
+mod passive_friction;
 mod physics_3d_gates;
 mod rotated_stack_oracles;
 mod solver_restitution_and_terrain_regressions;

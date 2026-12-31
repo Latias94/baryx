@@ -146,6 +146,7 @@ fn shoulder_brace_reset_snapshot_and_binary_replay() {
     let raw = RagdollAsset3d::humanoid_preset().unwrap();
     let pivot = raw.bind_poses()[2].p;
     let brace = AdditionalJointDesc3d {
+        max_friction_torque: 0.0,
         bone_a: 4,
         bone_b: 6,
         frame: JointFrame3d {

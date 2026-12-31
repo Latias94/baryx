@@ -201,7 +201,7 @@ pub use body::{BodyDesc3d, ShapeDesc3d, WorldPos3};
 pub use joint::{
     AngularLimitRange3d, AngularMotor3d, AngularMotorSpring3d, BreakableJointDesc3d, GearJoint3d,
     JointAxis3d, JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d, JointOptions3d,
-    LimitSpring3d, PulleyJoint3d, RackAndPinionJoint3d, SwingTwistJoint3d,
+    LimitSpring3d, PulleyJoint3d, RackAndPinionJoint3d, RevoluteJoint3d, SwingTwistJoint3d,
     normalize_angular_limits,
 };
 pub use path::{

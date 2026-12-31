@@ -329,14 +329,24 @@ impl<const W: usize> Pack<W> {
                 let (kind, chunk) = splitter.preparation(batches.len(), chunk);
                 let any_err = ::core::sync::atomic::AtomicBool::new(false);
                 for_each_dense_chunk(batches, chunk, kind, scheduler, |_, batches| {
+                    let mut endpoint = prep.batch_endpoints();
                     let mut local_err = false;
                     let mut local_bounce = false;
                     let mut local_break = 0usize;
                     let mut cur_run = usize::MAX;
                     let mut cur_bad = 0u8;
                     for batch in batches {
-                        batch.error =
-                            prepare(batch, s, broad, budget, prep, combiners, rebuild).err();
+                        batch.error = prepare(
+                            batch,
+                            s,
+                            broad,
+                            budget,
+                            prep,
+                            combiners,
+                            rebuild,
+                            &mut endpoint,
+                        )
+                        .err();
                         local_err |= batch.error.is_some();
                         if $track_bounce {
                             local_bounce |= batch.bounce;

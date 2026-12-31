@@ -3,7 +3,7 @@ use super::*;
 
 // The plan packs at most 128 states. Verify its existing lane ownership
 // before changing loop order, without constructing another graph.
-pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) -> bool {
+pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) -> u128 {
     if !cfg.enable_warm_starting
         || g.modified
         || cfg.enable_determinism_log
@@ -12,37 +12,59 @@ pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) ->
         || g.joints.len != 0
         || g.states.len() > 128
     {
-        return false;
+        return 0;
     }
     let mut seen = 0u128;
+    let mut eligible = 0u128;
     for b in &g.contacts.items[..g.contacts.len] {
-        let patches_ok = ::core::iter::once(&b.data.first)
-            .chain(&b.data.extra[..b.data.extra_len])
-            .all(|p| !p.scaled && !p.has_paired && !p.has_rolling);
-        if b.static_a == b.static_b || !b.uniform || b.has_invalid || b.bounce || !patches_ok {
-            return false;
+        // Prove disjointness across *all* batches, including those left on the
+        // staged path. A special lane excludes only its own complete batch.
+        if b.static_a == b.static_b {
+            return 0;
         }
+        let mut normal = b.uniform
+            && !b.has_invalid
+            && !b.bounce
+            && ::core::iter::once(&b.data.first)
+                .chain(&b.data.extra[..b.data.extra_len])
+                .all(|p| !p.scaled && !p.has_paired && !p.has_rolling);
         let ids = if b.static_a { &b.states.1 } else { &b.states.0 };
+        let mut mask = 0;
         for &id in &ids[..b.len] {
             if !is_dynamic_state(id) {
-                return false;
+                return 0;
             }
             let i = decode_state_index(id);
             if i >= g.states.len() || seen & (1u128 << i) != 0 {
-                return false;
+                return 0;
             }
             let r = &g.budgets[i];
-            if r.bits != 0
-                || r.motion.linear != f32::MAX
-                || r.motion.angular != f32::MAX
-                || step::invalid_state(&g.states[i])
-            {
-                return false;
-            }
+            normal &= r.bits == 0
+                && !r.sample
+                && r.motion.linear == f32::MAX
+                && r.motion.angular == f32::MAX
+                && !step::invalid_state(&g.states[i]);
+            mask |= 1u128 << i;
             seen |= 1u128 << i;
         }
+        if normal {
+            eligible |= mask;
+        }
     }
-    seen.count_ones() as usize == g.states.len()
+    eligible
+}
+
+#[inline(always)]
+pub(super) fn selected<const W: usize>(batch: &Batch<W, Patches<W>>, states: u128) -> bool {
+    if states == 0 {
+        return false;
+    }
+    let first = if batch.static_a {
+        batch.states.1[0]
+    } else {
+        batch.states.0[0]
+    };
+    states & (1 << decode_state_index(first)) != 0
 }
 
 pub(super) struct IndependentStaticBatch<'a, const W: usize> {
@@ -62,6 +84,9 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
             g.fused = true;
         }
         for batch in &mut g.contacts.items[..g.contacts.len] {
+            if !selected(batch, g.fused_states) {
+                continue;
+            }
             let mut lanes = [BodyState3d::default(); W];
             let mut indices = [0usize; W];
             let ids = if batch.static_a {
@@ -103,8 +128,7 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
     }
 }
 
-// Only the gyro and axis-angle routines need a scalar angular view. The
-// constraint passes operate directly on one wide body, including its pose.
+// Gyroscopic solves and exceptional speeds retain the scalar guarded path.
 struct IndependentStaticState<S: Simd, C: ContactMass<S>> {
     body: ContactBody<S, C>,
     dv: V<S>,
@@ -145,16 +169,45 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
         m: C::read(s, &Mass::<W>::default()),
     };
     let Rate { steps, iters } = batch.rate[0];
+    let cap = X::splat(s, ::core::f32::consts::FRAC_PI_2) / h;
+    let gyro = live
+        .iter()
+        .any(|&i| budgets[i].rotating && budgets[i].motion.gyro);
+    let angular_damping =
+        one / (one + h * X::load::<W>(s, |k| budgets[indices[k]].angular_damping));
+    let no_torque = live.iter().all(|&i| budgets[i].torque == Vec3::ZERO);
+    // Tiny inverse inertias require the scalar f64 rescaling in rotate_sym.
+    let wide = no_torque
+        && live.iter().all(|&i| {
+            let r = &budgets[i];
+            let m = r.local_inv_i;
+            r.rotating && (m.xx >= 1e-12 || m.yy >= 1e-12 || m.zz >= 1e-12)
+        });
+    let initial = wide.then(|| {
+        let base = V::load::<W>(s, |k| {
+            let q = budgets[indices[k]].rotation;
+            Vec3::new(q.x, q.y, q.z)
+        });
+        let w = X::load::<W>(s, |k| budgets[indices[k]].rotation.w);
+        (base, w, tensor(s, indices, budgets, |r| r.local_inv_i))
+    });
+    let mut current = mass.read_inertia(s);
     for step in 0..steps {
         let body = &mut state.body;
         body.v = ((body.v + state.dv) * state.damping).flush();
-        let mut omega = body.w.lanes::<W>();
-        for (k, &i) in live.iter().enumerate() {
-            omega[k] = budgets[i].angular_velocity(omega[k], lanes[k].delta_rot);
+        let damped = body.w * angular_damping;
+        if !gyro && no_torque && below_cap(s, damped, cap) {
+            body.w = damped.flush();
+        } else {
+            let mut omega = body.w.lanes::<W>();
+            for (k, &i) in live.iter().enumerate() {
+                omega[k] = budgets[i].angular_velocity(omega[k], lanes[k].delta_rot);
+            }
+            body.w = V::load::<W>(s, |k| omega[k]);
         }
-        body.w = V::load::<W>(s, |k| omega[k]);
         if cfg.enable_sleeping && step + 1 == steps {
             let linear = body.v.lanes::<W>();
+            let omega = body.w.lanes::<W>();
             for (k, &i) in live.iter().enumerate() {
                 free[i] = (linear[k], omega[k]);
             }
@@ -215,52 +268,68 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
             X::splat(s, MAX_LINEAR_SPEED_3D * MAX_LINEAR_SPEED_3D * 0.25).gt(body.v.dot(body.v)),
             X::splat(s, 1.0e28).gt(body.w.dot(body.w)),
         );
-        if !s.any_true(s.mask_not(regular)) {
+        let speed_sq = body.w.dot(body.w);
+        let tiny = s.mask_and(
+            X::splat(s, f32::MIN_POSITIVE).gt(speed_sq),
+            s.mask_not(s.mask_and(body.w.0.eq(z), s.mask_and(body.w.1.eq(z), body.w.2.eq(z)))),
+        );
+        let integrated =
+            !s.any_true(s.mask_or(s.mask_not(regular), tiny)) && below_cap(s, body.w, cap);
+        let rotated = if integrated {
             body.p = body.p + body.v * h;
-            let mut angular = body.w.lanes::<W>();
-            for (k, &i) in live.iter().enumerate() {
-                let r = &mut budgets[i];
-                let v = &mut lanes[k];
-                v.ang_vel = clamp_vec3_speed(angular[k], r.angular_cap());
-                angular[k] = v.ang_vel;
-                if integrate_rotation(v, r.h, false) && r.rotating && r.refresh_inertia(v, step + 1)
-                {
-                    changed[k] = true;
-                }
+            let rotated = integrate_wide(s, body, speed_sq, h);
+            if gyro || !wide {
+                store_rotations(body, lanes);
             }
-            body.w = V::load::<W>(s, |k| angular[k]);
-            body.q = V::load::<W>(s, |k| {
-                let q = lanes[k].delta_rot;
-                Vec3::new(q.x, q.y, q.z)
-            });
-            body.qw = X::load::<W>(s, |k| lanes[k].delta_rot.w);
+            rotated
         } else {
             body.scatter(lanes, &active, all);
+            store_rotations(body, lanes);
             let positions = body.p.lanes::<W>();
             for (k, &i) in live.iter().enumerate() {
-                let r = &mut budgets[i];
-                let v = &mut lanes[k];
-                v.delta_pos = positions[k];
-                if r.integrate_position(v) && r.rotating && r.refresh_inertia(v, step + 1) {
-                    changed[k] = true;
-                }
+                lanes[k].delta_pos = positions[k];
+                changed[k] = budgets[i].integrate_position(&mut lanes[k]);
             }
             let previous = body.m;
             *body = ContactBody::gather(s, mass, lanes, true);
             body.m = previous;
+            X::load::<W>(s, |k| u8::from(changed[k]) as f32).gt(z)
+        };
+        let rotated = s.mask_and(rotated, s.active_lanes_mask(batch.len));
+        if s.any_true(rotated) {
+            let bits = s.bitmask(rotated);
+            if let Some((base, w, local)) = initial {
+                let (xyz, w) = compose(body.q, body.qw, base, w);
+                let next = rotate_tensor(s, xyz, w, local);
+                let same = |a: V<S>, b: V<S>| {
+                    s.mask_and(a.0.eq(b.0), s.mask_and(a.1.eq(b.1), a.2.eq(b.2)))
+                };
+                let equal = s.mask_and(
+                    same(next.0, current.0),
+                    s.mask_and(same(next.1, current.1), same(next.2, current.2)),
+                );
+                let update = s.mask_and(rotated, s.mask_not(equal));
+                let updates = s.bitmask(update);
+                changed = from_fn(|k| updates & (1 << k) != 0);
+                current = M(
+                    next.0.when(update, current.0),
+                    next.1.when(update, current.1),
+                    next.2.when(update, current.2),
+                );
+            } else {
+                for (k, &i) in live.iter().enumerate() {
+                    let r = &mut budgets[i];
+                    changed[k] = bits & (1 << k) != 0
+                        && r.rotating
+                        && r.refresh_inertia(&lanes[k], step + 1);
+                }
+                if changed.contains(&true) {
+                    current = tensor(s, indices, budgets, |r| r.inv_i);
+                }
+            }
         }
         if changed.contains(&true) {
-            // Only the budget and this body own the evolving inertia. The
-            // prepared columns are immutable until the next tick. Load each
-            // symmetric component once, without allocating extra mass columns.
-            let tensors = from_fn::<_, W, _>(|i| budgets[indices[i]].inv_i);
-            let xx = X::load::<W>(s, |i| tensors[i].xx);
-            let xy = X::load::<W>(s, |i| tensors[i].xy);
-            let xz = X::load::<W>(s, |i| tensors[i].xz);
-            let yy = X::load::<W>(s, |i| tensors[i].yy);
-            let yz = X::load::<W>(s, |i| tensors[i].yz);
-            let zz = X::load::<W>(s, |i| tensors[i].zz);
-            let inertia = M(V(xx, xy, xz), V(xy, yy, yz), V(xz, yz, zz));
+            let inertia = current;
             body.m.set_inertia(inertia);
             let response = FullMass {
                 mass: body.m.linear_vec(),
@@ -282,7 +351,165 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
         pass!(patch_finish, 1, cfg, &active, true);
     }
     state.body.scatter(lanes, &active, all);
+    store_rotations(&state.body, lanes);
     for (v, p) in lanes.iter_mut().zip(state.body.p.lanes::<W>()) {
         v.delta_pos = p;
+    }
+}
+
+#[inline(always)]
+fn below_cap<S: Simd>(s: S, v: V<S>, cap: X<S>) -> bool {
+    // Strictly inside clamp_vec3_speed's component-wise early return.
+    let limit = cap * X::splat(s, 0.5);
+    !s.any_true(s.mask_not((limit * limit).gt(v.dot(v))))
+}
+
+#[inline(always)]
+fn store_rotations<S: Simd, C: ContactMass<S>, const W: usize>(
+    body: &ContactBody<S, C>,
+    lanes: &mut [BodyState3d; W],
+) {
+    let xyz = body.q.lanes::<W>();
+    let w = body.qw.lanes::<W>();
+    for k in 0..W {
+        lanes[k].delta_rot = Quat::from_xyzw(xyz[k].x, xyz[k].y, xyz[k].z, w[k]);
+    }
+}
+
+// Preserve the exact addition order of verim's Hamilton product.
+#[inline(always)]
+fn compose<S: Simd>(V(x, y, z): V<S>, w: X<S>, V(a, b, c): V<S>, d: X<S>) -> (V<S>, X<S>) {
+    (
+        V(
+            w * a + x * d + y * c - z * b,
+            w * b - x * c + y * d + z * a,
+            w * c + x * b - y * a + z * d,
+        ),
+        w * d - x * a - y * b - z * c,
+    )
+}
+
+#[inline(always)]
+fn integrate_wide<S: Simd, C: ContactMass<S>>(
+    s: S,
+    body: &mut ContactBody<S, C>,
+    sq: X<S>,
+    h: X<S>,
+) -> S::Mask {
+    let one = X::splat(s, 1.);
+    let speed = X(s, s.sqrt(sq.1));
+    let moving = speed.gt(X::splat(s, 1e-20));
+    if !s.any_true(moving) {
+        return moving;
+    }
+    let half = X::splat(s, 0.5) * (speed * h).min(X::splat(s, ::core::f32::consts::FRAC_PI_2));
+    let (sin, cos) = sin_cos_simd(s, half.1);
+    let axis = body.w * (one / speed.when(moving, one));
+    let (v, w) = compose(axis * X(s, sin), X(s, cos), body.q, body.qw);
+    let scale = one / X(s, s.sqrt((v.dot(v) + w * w).1));
+    let v = (v * scale).flush();
+    let w = (w * scale).flush();
+    let same = s.mask_and(
+        s.mask_and(body.q.0.eq(v.0), body.q.1.eq(v.1)),
+        s.mask_and(body.q.2.eq(v.2), body.qw.eq(w)),
+    );
+    body.q = v.when(moving, body.q);
+    body.qw = w.when(moving, body.qw);
+    s.mask_and(moving, s.mask_not(same))
+}
+
+#[inline(always)]
+fn tensor<S: Simd, const W: usize>(
+    s: S,
+    indices: &[usize; W],
+    budgets: &[Budget],
+    get: impl Fn(&Budget) -> SymMat3,
+) -> M<S> {
+    let t = indices.map(|i| get(&budgets[i]));
+    let xx = X::load::<W>(s, |i| t[i].xx);
+    let xy = X::load::<W>(s, |i| t[i].xy);
+    let xz = X::load::<W>(s, |i| t[i].xz);
+    let yy = X::load::<W>(s, |i| t[i].yy);
+    let yz = X::load::<W>(s, |i| t[i].yz);
+    let zz = X::load::<W>(s, |i| t[i].zz);
+    M(V(xx, xy, xz), V(xy, yy, yz), V(xz, yz, zz))
+}
+
+// Rows of Mat3::from_quat followed by the six independent products in rotate_sym.
+#[inline(always)]
+fn rotate_tensor<S: Simd>(s: S, V(x, y, z): V<S>, w: X<S>, local: M<S>) -> M<S> {
+    let one = X::splat(s, 1.);
+    let (x2, y2, z2) = (x + x, y + y, z + z);
+    let (xx, xy, xz, yy, yz, zz) = (x * x2, x * y2, x * z2, y * y2, y * z2, z * z2);
+    let (wx, wy, wz) = (w * x2, w * y2, w * z2);
+    let a = V(one - (yy + zz), xy - wz, xz + wy);
+    let b = V(xy + wz, one - (xx + zz), yz - wx);
+    let c = V(xz - wy, yz + wx, one - (xx + yy));
+    let (u, v, t) = (local.mul(a), local.mul(b), local.mul(c));
+    let (xy, xz, yz) = (a.dot(v).flush(), a.dot(t).flush(), b.dot(t).flush());
+    M(
+        V(a.dot(u).flush(), xy, xz),
+        V(xy, b.dot(v).flush(), yz),
+        V(xz, yz, c.dot(t).flush()),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn independent_static_isolates_special_lanes_without_changing_results() {
+    let run = |simd_mode, enable_determinism_log| {
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                simd_mode,
+                enable_determinism_log,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ground = w
+            .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
+            .unwrap();
+        w.attach_shape(
+            ground,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(32., 0.5, 3.)).unwrap(),
+            )),
+        )
+        .unwrap();
+        for k in 0..19 {
+            let mut d = BodyDesc3d::dynamic_at(Vec3::new(k as f32, 0.2, 0.));
+            if k == 0 {
+                d.locked_axes = LockedAxes3d::LOCK_ANG_X;
+            }
+            d.angular_velocity = Vec3::new(0.02, 0.05, -0.07);
+            let id = w.create_body(d).unwrap();
+            w.attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.2).unwrap())),
+            )
+            .unwrap();
+        }
+        for _ in 0..4 {
+            w.step(1. / 60.).unwrap();
+        }
+        if !enable_determinism_log {
+            let bits = if SimdLevel::resolve(solver_mode(simd_mode)).lanes() == 8 {
+                w.solver.w8.islands.groups[0].fused_states
+            } else {
+                w.solver.w4.islands.groups[0].fused_states
+            };
+            assert!(bits != 0 && bits & 1 == 0);
+        }
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let oracle = run(SimdMode::Scalar4, true);
+    for mode in [
+        SimdMode::Scalar4,
+        SimdMode::Wide4,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        assert_eq!(oracle, run(mode, false));
     }
 }

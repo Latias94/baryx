@@ -467,7 +467,10 @@ fn tree_joint_desc(asset: &RagdollAsset3d, bodies: &[BodyId], child: usize) -> R
         bodies[parent],
         bodies[child],
         joint.frame(),
-        joint.limits.settings(),
+        joint
+            .limits
+            .settings()
+            .with_max_friction_torque(joint.max_friction_torque),
     );
     if asset.has_constraint_priorities() {
         let min_prio = asset
@@ -490,7 +493,10 @@ fn additional_joint_desc(asset: &RagdollAsset3d, bodies: &[BodyId], k: usize) ->
         bodies[brace.bone_a],
         bodies[brace.bone_b],
         brace.frame,
-        brace.limits.settings(),
+        brace
+            .limits
+            .settings()
+            .with_max_friction_torque(brace.max_friction_torque),
     );
     if asset.has_constraint_priorities() {
         desc.extra_solver_iterations = 4;

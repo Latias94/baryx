@@ -5,6 +5,7 @@ use super::*;
 /// Receives `(coeff_a, user_data_a, coeff_b, user_data_b)` in canonical shape order.
 /// Must be pure, deterministic, and return finite nonnegative values (`0.0..=1.0` for restitution).
 pub use baryx_core::MaterialCombiner as MaterialCombiner3d;
+use baryx_core::hooks::{CONTACT_EDIT_LIMIT, ContactEditScalars};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct MaterialCombiners {
@@ -239,7 +240,7 @@ impl SolverContact3d {
         }
         let spin = self.normal.dot(field.angular);
         finite(velocity.is_finite() && spin.is_finite())?;
-        check(velocity.length_squared() <= Self::EDIT_LIMIT * Self::EDIT_LIMIT)?;
+        check(velocity.length_squared() <= CONTACT_EDIT_LIMIT * CONTACT_EDIT_LIMIT)?;
         Ok((velocity.flush_subnormal(), flush_subnormal_f32(spin)))
     }
     pub(super) fn sensor_event(&self) -> Option<SensorEvent> {
@@ -336,8 +337,6 @@ impl SolverContact3d {
     pub(super) fn geometry_edited(&self) -> bool {
         self.normal_edited || self.gap_edits != 0
     }
-    // Leave headroom for squared lever arms, mass scaling and friction products.
-    const EDIT_LIMIT: f32 = 1e6;
     fn finish_geometry(&mut self, original: &Self) -> Res {
         self.positions = original.positions;
         self.normal = self.normal.flush_subnormal();
@@ -348,7 +347,7 @@ impl SolverContact3d {
             self.normal = self.normal.normalize_or_zero().flush_subnormal();
             check(self.normal != Vec3::ZERO && self.normal.is_finite())?;
         }
-        check(abs_f32(self.separation) <= Self::EDIT_LIMIT)?;
+        check(abs_f32(self.separation) <= CONTACT_EDIT_LIMIT)?;
         let shift = self.separation - original.separation;
         self.separations = self.separations.map(flush_subnormal_f32);
         // Never cache edits to slots outside the original manifold.
@@ -361,7 +360,7 @@ impl SolverContact3d {
             }
             finite(self.separations[i].is_finite())?;
             self.separations[i] = flush_subnormal_f32(self.separations[i]);
-            check(abs_f32(self.separations[i]) <= Self::EDIT_LIMIT)?;
+            check(abs_f32(self.separations[i]) <= CONTACT_EDIT_LIMIT)?;
             if self.separations[i] != original.separations[i] {
                 self.gap_edits |= 1 << i;
             }
@@ -388,21 +387,24 @@ impl SolverContact3d {
         Ok(())
     }
     pub(super) fn validate(&mut self) -> Res {
-        self.mass_scale = self.mass_scale.validate_and_normalize(Self::EDIT_LIMIT)?;
-        self.friction =
-            baryx_core::hooks::validate_nonnegative_hook_scalar(self.friction, Self::EDIT_LIMIT)?;
-        self.restitution = baryx_core::hooks::validate_unit_hook_scalar(self.restitution)?;
-        self.tangent_velocity = baryx_core::hooks::validate_signed_hook_scalar(
-            self.tangent_velocity,
-            Self::EDIT_LIMIT,
-        )?;
+        let scalars = ContactEditScalars {
+            friction: self.friction,
+            restitution: self.restitution,
+            tangent_velocity: self.tangent_velocity,
+            mass_scale: self.mass_scale,
+        }
+        .validate_and_normalize()?;
+        self.mass_scale = scalars.mass_scale;
+        self.friction = scalars.friction;
+        self.restitution = scalars.restitution;
+        self.tangent_velocity = scalars.tangent_velocity;
         self.rolling_resistance = baryx_core::hooks::validate_nonnegative_hook_scalar(
             self.rolling_resistance,
-            Self::EDIT_LIMIT,
+            CONTACT_EDIT_LIMIT,
         )?;
         self.twist_resistance = baryx_core::hooks::validate_nonnegative_hook_scalar(
             self.twist_resistance,
-            Self::EDIT_LIMIT,
+            CONTACT_EDIT_LIMIT,
         )?;
         let field = &mut self.surface_motion;
         for v in [
@@ -413,7 +415,7 @@ impl SolverContact3d {
             finite(v.is_finite())?;
             *v = v.flush_subnormal();
             finite(v.length_squared().is_finite())?;
-            check(v.length_squared() <= Self::EDIT_LIMIT * Self::EDIT_LIMIT)?;
+            check(v.length_squared() <= CONTACT_EDIT_LIMIT * CONTACT_EDIT_LIMIT)?;
         }
         if let Some(p) = &mut self.reference_offset_f64 {
             finite(p.is_finite())?;
@@ -1334,4 +1336,25 @@ impl<P: WorldPos3> State<P> {
     ) -> Option<&'a dyn PhysicsHooks3d> {
         hooks.filter(|h| self.hooked_shape_count != 0 || h.hook_scope() == ContactHookScope::All)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compound_invalid_contact_edit_prioritizes_nonfinite() {
+    let d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()));
+    let mut contact = SolverContact3d::from_descriptors(
+        [ShapeId::NULL; 2],
+        [BodyId::NULL; 2],
+        [&d, &d],
+        [1.; 2],
+        Vec3::X,
+        0.,
+        [0; 2],
+        &[],
+        Default::default(),
+    )
+    .unwrap();
+    contact.friction = -1.;
+    contact.restitution = f32::NAN;
+    assert_eq!(contact.validate(), Err(PhysicsError::NonFinite));
 }

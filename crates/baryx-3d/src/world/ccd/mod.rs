@@ -12,7 +12,9 @@ mod carried;
 #[cfg(test)]
 mod hook_regressions;
 mod pipeline;
+mod response;
 mod search;
+mod static_sweep;
 #[cfg(test)]
 mod static_tests;
 #[cfg(test)]
@@ -61,6 +63,24 @@ const CCD_BLOCK: usize = 64;
 const LINEAR_TARGETS: usize = 16;
 
 #[derive(Clone, Copy)]
+pub(super) struct ImpactSeed {
+    pub source: BodyId,
+    pub shapes: [ShapeId; 2],
+    pub bodies: [BodyId; 2],
+    pub hit: Option<(f32, f32)>,
+}
+impl From<CcdImpact> for ImpactSeed {
+    fn from(i: CcdImpact) -> Self {
+        Self {
+            source: i.source,
+            shapes: i.shapes,
+            bodies: i.bodies,
+            hit: i.hit,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct CcdImpact {
     pub source: BodyId,
     pub shapes: [ShapeId; 2],
@@ -75,7 +95,7 @@ pub(super) struct CcdScratch {
     states: Vec<BodyState3d>,
     hits: Vec<Res<Option<SweepHit>>>,
     // Same dense indices as the finalize proxies. A tangent recast can add a second impact.
-    static_impacts: Vec<Res<[Option<CcdImpact>; 2]>>,
+    static_impacts: Vec<Res<[Option<ImpactSeed>; 2]>>,
     order: BinaryHeap<Reverse<SweepOrder>>,
     clamped: Vec<bool>,
     solid_time: Vec<f32>,
@@ -253,6 +273,14 @@ fn sweep_path<const BOUNDS: bool>(
 
 impl CcdScratch {
     // Sleeping and waking swap dense slots. Hook order follows stable body handles.
+    pub(in crate::world) fn prepare_general(&mut self, n: usize) {
+        self.versions.clear();
+        self.versions.resize(n, 0);
+        self.bends.clear();
+        self.bends.resize(n, None);
+        self.solid_time.clear();
+        self.solid_time.resize(n, 1.);
+    }
     pub(super) fn order_sources<P>(&mut self, sims: &[BodySim3d<P>]) {
         self.ordered_sources.clear();
         self.ordered_sources.extend(0..sims.len());

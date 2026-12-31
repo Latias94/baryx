@@ -443,7 +443,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             .and_then(|_| {
                 self.profile.mark(7);
-                self.publish_with(scheduler)?;
+                self.publish_with_optimization(scheduler, Some(self.s.tick.wrapping_add(1)))?;
                 self.profile.mark(8);
                 Ok(())
             }),

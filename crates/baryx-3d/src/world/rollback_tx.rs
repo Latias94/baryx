@@ -238,17 +238,18 @@ impl<P: WorldPos3> World3dCore<P> {
         pairs: usize,
         pages: usize,
     ) -> Res {
-        check(
-            bodies >= self.body_count()
-                && shapes >= self.s.ids.shape.live_count()
-                && [bodies, shapes, pairs]
-                    .into_iter()
-                    .all(|v| v <= baryx_core::MAX_DENSE_SLOTS)
-                && pages <= 8192,
-        )?;
-        if pairs < self.broad.candidates.len() {
-            return Err(PhysicsError::CapacityExceeded);
+        use baryx_core::capacity::{CapacityUsage, RollbackCapacity};
+        RollbackCapacity {
+            bodies,
+            shapes,
+            pairs,
+            pages,
         }
+        .validate_request(CapacityUsage {
+            bodies: self.body_count(),
+            shapes: self.s.ids.shape.live_count(),
+            pairs: self.broad.candidates.len(),
+        })?;
         self.count_awake_candidate_pairs_up_to(pairs)?;
         Ok(())
     }
@@ -339,6 +340,23 @@ mod tests {
 
     fn sphere() -> ShapeDesc3d {
         ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()))
+    }
+    #[test]
+    fn exhausted_dense_shape_slot_does_not_wake_owner() {
+        let mut w = World3d::new();
+        let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.set_body_sleeping(body, true).unwrap();
+        let time = w.body_sleep_time(body);
+        assert!(time.unwrap() > 0.);
+        // Retired slots exhaust the index space without hitting the live limit.
+        Arc::make_mut(&mut w.s.ids).shape =
+            IdPool::from_binary(0, &alloc::vec![0;baryx_core::MAX_DENSE_SLOTS]).unwrap();
+        assert_eq!(
+            w.attach_shape(body, sphere()),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(w.is_body_awake(body), Some(false));
+        assert_eq!(w.body_sleep_time(body), time);
     }
     fn check_budget(w: &World3d, count: usize) {
         assert_eq!(w.count_awake_candidate_pairs_up_to(count), Ok(count));

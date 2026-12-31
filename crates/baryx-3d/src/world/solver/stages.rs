@@ -65,7 +65,8 @@ impl<P: WorldPos3> Context<'_, P> {
         }
         let awake = &mut s.sets.awake_set;
         let read = self.read;
-        read.clear();
+        // The static dummy never changes. Kinematics are copied before each
+        // read and dynamic sleep velocities are overwritten on the final step.
         read.resize(awake.states.len() + 1, Default::default());
         let plan = &mut pack.islands;
         let groups = &mut plan.groups[..plan.count];

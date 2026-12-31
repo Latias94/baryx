@@ -24,82 +24,111 @@ impl Joint {
         let axis_z = twist_to_world.rotate(Vec3::Z);
 
         // 1. Solve optional angular PositionAndVelocity motor first so hard limits get last word.
-        if let Some(m) = st.motor {
-            let q_desired = qa * m.target_orientation;
-            let e_world = q_desired.rotate(angular_error(q_desired, qb));
-            let w_target = qa.rotate(m.target_angular_velocity);
+        let y_locked = st.plane_half_cone_angle <= 1e-4;
+        let z_locked = st.normal_half_cone_angle <= 1e-4;
+        let twist_range = normalize_angular_limits(st.twist_min, st.twist_max);
+        let m = st.motor.unwrap_or_default();
+        let passive = st.max_friction_torque;
+        let (e_world, w_target) = if st.motor.is_some() {
+            let desired = qa * m.target_orientation;
+            (
+                desired.rotate(angular_error(desired, qb)),
+                qa.rotate(m.target_angular_velocity),
+            )
+        } else {
+            (Vec3::ZERO, Vec3::ZERO)
+        };
 
-            // Twist motor channel (about axis_x, stored in self.angular.x).
-            if m.twist.max_torque > 0.0 {
-                let cap = m.twist.max_torque * h;
-                if warm {
-                    self.angular.x = clamp_f32(self.angular.x, -cap, cap);
-                    torque(a, b, axis_x * self.angular.x);
-                } else {
-                    let den = axis_x.dot(angular_k.mul_vec3(axis_x));
-                    if den > 1e-20 && den.is_finite() {
-                        let (sm, cfm) = if cache_ok {
-                            (self.st_cache.twist_soft, self.st_cache.twist_cfm)
-                        } else {
-                            m.twist.coefficients(h)
-                        };
-                        let old = self.angular.x;
-                        let w_err = (b.state.ang_vel - a.state.ang_vel) - w_target;
-                        let v = axis_x.dot(w_err);
-                        let err_x = axis_x.dot(e_world);
-                        let dp = -sm.mass_scale * (v + sm.bias_rate * err_x + cfm * old)
-                            / (den + cfm)
-                            - sm.impulse_scale * old;
-                        let next = flush_subnormal_f32(clamp_f32(old + dp, -cap, cap));
-                        self.angular.x = next;
-                        torque(a, b, axis_x * (next - old));
-                    }
-                }
+        // Twist motor channel (about axis_x, stored in self.angular.x).
+        if m.twist.max_torque > 0.0 {
+            let cap = m.twist.max_torque * h;
+            if warm {
+                self.angular.x = clamp_f32(self.angular.x, -cap, cap);
+                torque(a, b, axis_x * self.angular.x);
             } else {
-                self.angular.x = 0.0;
-            }
-
-            // Coupled 2x2 swing motor channel (about axis_y & axis_z, stored in self.angular.y/z).
-            if m.swing.max_torque > 0.0 {
-                let cap = m.swing.max_torque * h;
-                if warm {
-                    let (py, pz) = clamp_disk_2d(self.angular.y, self.angular.z, cap);
-                    self.angular.y = py;
-                    self.angular.z = pz;
-                    torque(a, b, axis_y * py + axis_z * pz);
-                } else {
-                    let ky = angular_k.mul_vec3(axis_y);
-                    let kz = angular_k.mul_vec3(axis_z);
+                let den = axis_x.dot(angular_k.mul_vec3(axis_x));
+                if den > 1e-20 && den.is_finite() {
                     let (sm, cfm) = if cache_ok {
-                        (self.st_cache.swing_soft, self.st_cache.swing_cfm)
+                        (self.st_cache.twist_soft, self.st_cache.twist_cfm)
                     } else {
-                        m.swing.coefficients(h)
+                        m.twist.coefficients(h)
                     };
-                    let mass = crate::mass::solve_spd2(SymMat2 {
-                        xx: axis_y.dot(ky) + cfm,
-                        xy: axis_z.dot(ky),
-                        yy: axis_z.dot(kz) + cfm,
-                    });
-                    let old_y = self.angular.y;
-                    let old_z = self.angular.z;
+                    let old = self.angular.x;
                     let w_err = (b.state.ang_vel - a.state.ang_vel) - w_target;
-                    let rhs_y = axis_y.dot(w_err + e_world * sm.bias_rate) + cfm * old_y;
-                    let rhs_z = axis_z.dot(w_err + e_world * sm.bias_rate) + cfm * old_z;
-                    let dy = -(mass.xx * rhs_y + mass.xy * rhs_z) * sm.mass_scale
-                        - old_y * sm.impulse_scale;
-                    let dz = -(mass.xy * rhs_y + mass.yy * rhs_z) * sm.mass_scale
-                        - old_z * sm.impulse_scale;
-                    let (ny, nz) = clamp_disk_2d(old_y + dy, old_z + dz, cap);
-                    self.angular.y = ny;
-                    self.angular.z = nz;
-                    torque(a, b, axis_y * (ny - old_y) + axis_z * (nz - old_z));
+                    let v = axis_x.dot(w_err);
+                    let err_x = axis_x.dot(e_world);
+                    let dp = -sm.mass_scale * (v + sm.bias_rate * err_x + cfm * old) / (den + cfm)
+                        - sm.impulse_scale * old;
+                    let next = flush_subnormal_f32(clamp_f32(old + dp, -cap, cap));
+                    self.angular.x = next;
+                    torque(a, b, axis_x * (next - old));
                 }
+            }
+        } else if passive > 0. && !matches!(twist_range, AngularLimitRange3d::Locked(_)) {
+            passive_axis(
+                a,
+                b,
+                angular_k,
+                axis_x,
+                &mut self.angular.x,
+                passive * h,
+                warm,
+            );
+        } else {
+            self.angular.x = 0.0;
+        }
+
+        // Coupled 2x2 swing motor channel (about axis_y & axis_z, stored in self.angular.y/z).
+        let driven = m.swing.max_torque > 0.0;
+        if driven || (passive > 0. && !y_locked && !z_locked) {
+            let cap = if driven { m.swing.max_torque } else { passive } * h;
+            if warm {
+                let (py, pz) = clamp_disk_2d(self.angular.y, self.angular.z, cap);
+                self.angular.y = py;
+                self.angular.z = pz;
+                torque(a, b, axis_y * py + axis_z * pz);
             } else {
-                self.angular.y = 0.0;
-                self.angular.z = 0.0;
+                let ky = angular_k.mul_vec3(axis_y);
+                let kz = angular_k.mul_vec3(axis_z);
+                let (sm, cfm) = if !driven {
+                    (Softness::RIGID, 0.)
+                } else if cache_ok {
+                    (self.st_cache.swing_soft, self.st_cache.swing_cfm)
+                } else {
+                    m.swing.coefficients(h)
+                };
+                let mass = crate::mass::solve_spd2(SymMat2 {
+                    xx: axis_y.dot(ky) + cfm,
+                    xy: axis_z.dot(ky),
+                    yy: axis_z.dot(kz) + cfm,
+                });
+                let old_y = self.angular.y;
+                let old_z = self.angular.z;
+                let w_err = (b.state.ang_vel - a.state.ang_vel)
+                    - if driven { w_target } else { Vec3::ZERO };
+                let rhs_y = axis_y.dot(w_err + e_world * sm.bias_rate) + cfm * old_y;
+                let rhs_z = axis_z.dot(w_err + e_world * sm.bias_rate) + cfm * old_z;
+                let dy =
+                    -(mass.xx * rhs_y + mass.xy * rhs_z) * sm.mass_scale - old_y * sm.impulse_scale;
+                let dz =
+                    -(mass.xy * rhs_y + mass.yy * rhs_z) * sm.mass_scale - old_z * sm.impulse_scale;
+                let (ny, nz) = clamp_disk_2d(old_y + dy, old_z + dz, cap);
+                self.angular.y = ny;
+                self.angular.z = nz;
+                torque(a, b, axis_y * (ny - old_y) + axis_z * (nz - old_z));
             }
         } else {
-            self.angular = Vec3::ZERO;
+            // Restrict the disk to the free coordinate before inverting the mass.
+            for (axis, locked, impulse) in [
+                (axis_y, y_locked, &mut self.angular.y),
+                (axis_z, z_locked, &mut self.angular.z),
+            ] {
+                if !locked && passive > 0. {
+                    passive_axis(a, b, angular_k, axis, impulse, passive * h, warm);
+                } else {
+                    *impulse = 0.;
+                }
+            }
         }
 
         let limit = self.limit_softness.unwrap_or(s);
@@ -107,8 +136,6 @@ impl Joint {
         // 2. Elliptical swing cone limit (stored in self.rows[0..2]).
         let ay_max = st.plane_half_cone_angle;
         let az_max = st.normal_half_cone_angle;
-        let y_locked = ay_max <= 1e-4;
-        let z_locked = az_max <= 1e-4;
         let y_free = ay_max >= PI - 1e-5;
         let z_free = az_max >= PI - 1e-5;
         if y_locked && z_locked {
@@ -256,7 +283,7 @@ impl Joint {
             return;
         }
         let twist_angle = 2.0 * atan2(q_twist.x, q_twist.w);
-        match normalize_angular_limits(st.twist_min, st.twist_max) {
+        match twist_range {
             AngularLimitRange3d::Free => {
                 self.rows[2] = 0.0;
             }
@@ -290,4 +317,28 @@ impl Joint {
             }
         }
     }
+}
+
+/// Rigid zero-speed row shared by twist and the one-dimensional swing disk.
+fn passive_axis(
+    a: &mut Rigid,
+    b: &mut Rigid,
+    k: SymMat3,
+    axis: Vec3,
+    impulse: &mut f32,
+    cap: f32,
+    warm: bool,
+) {
+    let old = *impulse;
+    let candidate = if warm {
+        old
+    } else {
+        let den = axis.dot(k.mul_vec3(axis));
+        if den <= 1e-20 || !den.is_finite() {
+            return;
+        }
+        old - axis.dot(b.state.ang_vel - a.state.ang_vel) / den
+    };
+    *impulse = flush_subnormal_f32(clamp_f32(candidate, -cap, cap));
+    torque(a, b, axis * if warm { *impulse } else { *impulse - old });
 }

@@ -20,7 +20,7 @@ fn within_window<P: WorldPos3>(
     c: SolverConfig,
     dt: f32,
 ) -> bool {
-    let radius = max_f32(c.linear_slop, 1.0e-5);
+    let radius = baryx_core::sleep::sleep_window_radius(c.linear_slop);
     // Ignore translation-only solver jitter while the window is empty.
     // Even persistent jitter consumes at most half the radius over one timeout.
     let jitter = radius * 0.5 * (dt / max_f32(dt, c.sleep_time_threshold));
@@ -92,7 +92,7 @@ pub(super) fn finish_body<P: WorldPos3>(
         && v.ang_vel.length_squared() <= c.sleep_angular_threshold * c.sleep_angular_threshold
         && within_window(&mut sim, b.rotation, v.delta_pos, extent, c, dt)
     {
-        sim.sleep += dt;
+        sim.sleep = baryx_core::sleep::advance_sleep_time(sim.sleep, dt, true);
     } else {
         sim.reset_sleep();
     }
@@ -411,7 +411,12 @@ impl<P: WorldPos3> World3dCore<P> {
             // No remaining moving targets or untested static sweeps.
             staged = true;
             in_place = true;
-        } else if !staged && !self.s.links.is_empty() && !self.s.cold.static_set.sims.is_empty() {
+        } else if !staged {
+            self.broad
+                .ccd
+                .prepare_general(self.s.sets.awake_set.sims.len());
+        }
+        if !staged && !self.s.links.is_empty() && !self.s.cold.static_set.sims.is_empty() {
             // Ordered hooks and sensors must see the same joint cutoffs as
             // the parallel static path, before any body is finalized.
             self.time_ccd(|world| world.stage_ordered_joint_sweeps(filter, hooks, dt))?;
@@ -619,7 +624,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         let (_, time, steps, iters) = self.islands.state(root).ok_or(BAD)?;
                         self.islands
                             .set_state(root, true, min_f32(time, sim.sleep), steps, iters);
-                        if sim.sleep > 0.0 && sim.sleep >= c.sleep_time_threshold {
+                        if baryx_core::sleep::sleep_ready(sim.sleep, c.sleep_time_threshold) {
                             self.broad.sleep.push(root);
                         }
                     }
@@ -827,7 +832,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let (_, time, steps, iters) = self.islands.state(root).ok_or(BAD)?;
                     self.islands
                         .set_state(root, true, min_f32(time, sim.sleep), steps, iters);
-                    if sim.sleep > 0.0 && sim.sleep >= c.sleep_time_threshold {
+                    if baryx_core::sleep::sleep_ready(sim.sleep, c.sleep_time_threshold) {
                         self.broad.sleep.push(root);
                     }
                 }
@@ -926,9 +931,9 @@ impl<P: WorldPos3> World3dCore<P> {
 
         let islands = &self.islands;
         self.broad.sleep.retain(|&root| {
-            islands
-                .state(root)
-                .is_some_and(|(_, t, _, _)| t > 0.0 && t >= c.sleep_time_threshold)
+            islands.state(root).is_some_and(|(_, t, _, _)| {
+                baryx_core::sleep::sleep_ready(t, c.sleep_time_threshold)
+            })
         });
         if !self.broad.sleep.is_empty() {
             // Only newly parked islands generate a transition. A soft pose
@@ -959,7 +964,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut eligible = 0;
         for i in 0..count {
             let b = &self.s.sets.awake_set.sims[i];
-            if b.sleep + dt < cfg.sleep_time_threshold {
+            if !baryx_core::sleep::sleep_ready(
+                baryx_core::sleep::advance_sleep_time(b.sleep, dt, true),
+                cfg.sleep_time_threshold,
+            ) {
                 continue;
             }
             let slot = self.s.slot(b.id)?;

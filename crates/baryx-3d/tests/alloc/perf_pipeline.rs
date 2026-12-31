@@ -236,7 +236,7 @@ fn joint_islands(mode: SimdMode, workers: usize, groups: usize) -> Vec<Frame> {
         let kind = match i % 6 {
             0 => Fixed,
             1 => Distance(1., 1.),
-            2 => Revolute(None, None),
+            2 => Revolute(Default::default()),
             3 => Prismatic(None, None),
             4 => Distance(0.8, 1.3),
             _ => Spherical,
@@ -309,5 +309,62 @@ fn stacked_pipeline_parity_rollback_and_allocations() {
         }
         assert_eq!(overflow(mode), serial);
         allocation_audit(mode);
+    }
+}
+
+#[test]
+fn passive_friction_is_allocation_free_and_worker_invariant() {
+    crate::measure();
+    let mut expected = None;
+    for workers in 1..=16 {
+        let pool = ResidentThreadPool::new(workers);
+        for simd_mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            let mut w = World3d::try_with_config(
+                Vec3::ZERO,
+                SolverConfig {
+                    simd_mode,
+                    enable_sleeping: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let anchor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+            for i in 0..17 {
+                let mut b = BodyDesc3d::dynamic_at(Vec3::X * i as f32);
+                b.angular_velocity = Vec3::new(2., -0.5, 1.);
+                let body = w.create_body(b).unwrap();
+                w.attach_shape(body, cube(Vec3::new(0.2, 0.3, 0.25)))
+                    .unwrap();
+                let frame = JointFrame3d {
+                    local_anchor_a: Vec3::X * i as f32,
+                    ..Default::default()
+                };
+                let d = if i % 2 == 0 {
+                    JointDesc3d::revolute(anchor, body, frame, None, None)
+                } else {
+                    JointDesc3d::swing_twist(anchor, body, frame, Default::default())
+                };
+                w.create_joint(d.with_max_friction_torque(0.02)).unwrap();
+            }
+            for _ in 0..4 {
+                w.step_with_scheduler(DT, &pool).unwrap();
+            }
+            let before = crate::ALLOC.counts();
+            for h in [DT, DT * 0.5, DT] {
+                w.step_with_scheduler(h, &pool).unwrap();
+            }
+            assert_eq!(before, crate::ALLOC.counts());
+            let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+            assert_eq!(
+                digest,
+                *expected.get_or_insert(digest),
+                "{workers} {simd_mode:?}"
+            );
+        }
     }
 }

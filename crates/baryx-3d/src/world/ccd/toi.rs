@@ -23,12 +23,7 @@ pub(super) struct SweepScene<'a, P> {
 }
 
 impl<P: WorldPos3> SweepScene<'_, P> {
-    pub(super) fn search_static(
-        &self,
-        b: &BodySim3d<P>,
-        v: &BodyState3d,
-        dt: f32,
-    ) -> Res<Option<SweepHit>> {
+    fn static_source(&self, b: &BodySim3d<P>, v: &BodyState3d, dt: f32) -> Res<Option<BodySlot>> {
         let slot = self.s.slot(b.id)?;
         if v.flags != 0
             || slot.body_type() != BodyType::Dynamic
@@ -36,6 +31,18 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         {
             return Ok(None);
         }
+        Ok(Some(slot))
+    }
+
+    pub(super) fn search_static(
+        &self,
+        b: &BodySim3d<P>,
+        v: &BodyState3d,
+        dt: f32,
+    ) -> Res<Option<SweepHit>> {
+        let Some(slot) = self.static_source(b, v, dt)? else {
+            return Ok(None);
+        };
         self.search(b, v, slot, None, None)
     }
 
@@ -44,7 +51,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         b: &BodySim3d<P>,
         v: &mut BodyState3d,
         hit: SweepHit,
-    ) -> Res<[Option<CcdImpact>; 2]> {
+    ) -> Res<[Option<ImpactSeed>; 2]> {
         let mut impacts = [None; 2];
         let slot = self.s.slot(b.id)?;
         impacts[0] = hit.resolve(self.s, b, v, None)?;
@@ -55,7 +62,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 v.delta_pos += hit.carry;
             }
         }
-        Ok(impacts)
+        Ok(impacts.map(|i| i.map(Into::into)))
     }
 
     pub(super) fn sweep_static(
@@ -64,8 +71,15 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         v: &mut BodyState3d,
         cutoff: &mut f32,
         dt: f32,
-    ) -> Res<[Option<CcdImpact>; 2]> {
-        let Some(hit) = self.search_static(b, v, dt)? else {
+    ) -> Res<[Option<ImpactSeed>; 2]> {
+        *cutoff = 1.;
+        let Some(slot) = self.static_source(b, v, dt)? else {
+            return Ok([None; 2]);
+        };
+        if let Some(result) = self.direct_face(b, v, cutoff, slot)? {
+            return Ok(result);
+        }
+        let Some(hit) = self.search(b, v, slot, None, None)? else {
             return Ok([None; 2]);
         };
         *cutoff = hit.time;

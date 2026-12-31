@@ -41,7 +41,11 @@ fn joint_families() {
     for kind in [
         Spherical,
         Distance(1., 1.),
-        Revolute(Some((3., -3.)), None),
+        Revolute(baryx_3d::RevoluteJoint3d {
+            limits: Some((3., -3.)),
+            drive: None,
+            max_friction_torque: 0.0,
+        }),
         Prismatic(Some((-0.5, 0.5)), None),
         Fixed,
         Motor(Vec3::X, Vec3::ZERO, 100., 1.),
@@ -294,7 +298,11 @@ fn full_turn_limits_do_not_brake_at_branch_cut() {
     let mut axes = [JointAxis3d::Free; 6];
     axes[3] = JointAxis3d::Limited(-PI, PI);
     for kind in [
-        JointKind3d::Revolute(Some((-PI, PI)), None),
+        JointKind3d::Revolute(baryx_3d::RevoluteJoint3d {
+            limits: Some((-PI, PI)),
+            drive: None,
+            max_friction_torque: 0.0,
+        }),
         JointKind3d::Generic6Dof(axes),
     ] {
         let mut w = one_step_world(SimdMode::Auto);

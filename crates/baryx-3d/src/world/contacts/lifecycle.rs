@@ -527,6 +527,13 @@ impl<P: WorldPos3> World3dCore<P> {
         self.publish_with(&InlineScheduler)
     }
     pub(in crate::world) fn publish_with(&mut self, scheduler: &dyn TaskScheduler) -> Res {
+        self.publish_with_optimization(scheduler, None)
+    }
+    pub(in crate::world) fn publish_with_optimization(
+        &mut self,
+        scheduler: &dyn TaskScheduler,
+        optimization_tick: Option<u64>,
+    ) -> Res {
         self.s.prepare_shape_order();
         if !self.dirty {
             return Ok(());
@@ -556,7 +563,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     for (kind, job) in jobs.iter_mut() {
                         if let Some(tree) = job {
                             match *kind {
-                                0 => tree.commit_updates(1.0),
+                                0 => tree.commit_updates_with_optimization(1.0, optimization_tick),
                                 2 => tree.commit_updates(0.25),
                                 _ => tree.commit_sparse_updates(),
                             }
@@ -565,7 +572,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 },
             )?;
         } else {
-            layers.awake.commit_updates(1.0);
+            layers
+                .awake
+                .commit_updates_with_optimization(1.0, optimization_tick);
             if sleeping {
                 layers.sleeping.commit_sparse_updates();
             }

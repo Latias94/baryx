@@ -400,7 +400,11 @@ fn limits_win_over_servo_and_wrap_short_arc() {
     });
     for kind in [
         Prismatic(Some((0., 0.)), drive),
-        Revolute(Some((-0.01, 0.01)), drive),
+        Revolute(baryx_3d::RevoluteJoint3d {
+            limits: Some((-0.01, 0.01)),
+            drive,
+            max_friction_torque: 0.0,
+        }),
     ] {
         let (mut w, b) = joint_world(kind, Default::default(), Default::default());
         tick(&mut w, 10);
@@ -409,7 +413,15 @@ fn limits_win_over_servo_and_wrap_short_arc() {
     }
     let mut d = BodyDesc3d::default();
     d.rotation = Quat::from_axis_angle(Vec3::X, -3.13);
-    let (mut w, b) = joint_world(Revolute(Some((3.13, 3.13)), None), d, Default::default());
+    let (mut w, b) = joint_world(
+        Revolute(baryx_3d::RevoluteJoint3d {
+            limits: Some((3.13, 3.13)),
+            drive: None,
+            max_friction_torque: 0.0,
+        }),
+        d,
+        Default::default(),
+    );
     tick(&mut w, 1);
     let q = w.body_transform(b).unwrap().q;
     assert!(abs_f32(q.dot(d.rotation)) > 0.999);
