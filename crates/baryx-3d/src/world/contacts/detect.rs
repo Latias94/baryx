@@ -245,7 +245,6 @@ impl<P: WorldPos3> World3dCore<P> {
                         combiners: self.combiners,
                         pairs: pair_limit,
                     },
-                    true,
                 )?;
                 self.wake_tree_contacts()?;
             } else {
@@ -496,10 +495,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             s.sensors.next.clear();
-            #[cfg(feature = "articulation")]
-            if hooks.is_some() && !s.trees.is_empty() {
-                s.trees.append_hook_sensors(&mut s.sensors.next);
-            }
             b.override_pool.clear();
             b.modified_contacts = false;
             if hooks.is_some() || !s.passage.surfaces.is_empty() {
@@ -1114,6 +1109,10 @@ impl<P: WorldPos3> World3dCore<P> {
         if !persistent {
             ::core::mem::swap(&mut s.contacts, &mut b.next);
             b.contact_index.reset();
+        }
+        #[cfg(feature = "articulation")]
+        if hooks.is_some() && !s.trees.is_empty() {
+            s.trees.drain_initial_sensors(&mut s.sensors.next);
         }
         s.sensors.advance(&mut self.events);
         b.persistent_contacts = persistent && !mutated;

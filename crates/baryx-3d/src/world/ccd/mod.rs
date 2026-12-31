@@ -9,6 +9,8 @@ use ::core::cmp::Reverse;
 use alloc::collections::BinaryHeap;
 
 mod carried;
+#[cfg(test)]
+mod hook_regressions;
 mod pipeline;
 mod search;
 #[cfg(test)]
@@ -18,6 +20,38 @@ mod toi;
 use pipeline::sample_path;
 pub(super) use toi::sweep_threshold;
 use toi::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum SensorLeg {
+    Initial,
+    Slide(BodyId),
+    Projection,
+}
+
+// Casts identify triangles. Discrete grid manifolds identify their parent cells.
+fn contact_subshape(target: &Shape3d, primitive: u32) -> u32 {
+    match target.baked() {
+        Shape3d::Voxels(_) => primitive / 12,
+        Shape3d::HeightField(_) => primitive / 2,
+        _ => primitive,
+    }
+}
+
+fn sweep_patch(
+    cache: &hooks::HookCache,
+    contact: &SolverContact3d,
+    target: &Shape3d,
+    primitive: u32,
+) -> usize {
+    if !target.is_concave() {
+        return 0;
+    }
+    // Reserve the first eight keys for aggregate discrete patches. Keep the raw
+    // primitive key for unclustered casts, including different sides of one cell.
+    cache
+        .mesh_sweep_patch(contact)
+        .unwrap_or(8 + primitive as usize)
+}
 
 const MAX_CCD_RECASTS_PER_BODY: u8 = 4;
 const CCD_BLOCK: usize = 64;
@@ -50,6 +84,7 @@ pub(super) struct CcdScratch {
     versions: Vec<u32>,
     #[cfg(feature = "articulation")]
     tree_versions: Vec<u32>,
+    pub(super) ordered_sources: Vec<usize>,
     recasts: Vec<usize>,
     recast_count: Vec<u8>,
     pushes: Vec<Option<SweepHit>>,
@@ -214,6 +249,13 @@ fn sweep_path<const BOUNDS: bool>(
 }
 
 impl CcdScratch {
+    // Sleeping and waking swap dense slots. Hook order follows stable body handles.
+    pub(super) fn order_sources<P>(&mut self, sims: &[BodySim3d<P>]) {
+        self.ordered_sources.clear();
+        self.ordered_sources.extend(0..sims.len());
+        self.ordered_sources.sort_unstable_by_key(|&i| sims[i].id);
+    }
+
     // When one body exhausts its recast budget, halt only that body at the
     // certified frontier so unrelated free trajectories keep advancing.
     fn stop_recasts(&mut self, i: usize, frontier: f32, path: &[(Vec3, Quat)]) {
@@ -262,6 +304,7 @@ impl CcdScratch {
         reserve(&mut self.solid_time, bodies)?;
         reserve(&mut self.bends, bodies)?;
         reserve(&mut self.versions, bodies)?;
+        reserve(&mut self.ordered_sources, bodies)?;
         reserve(&mut self.recasts, shapes)?;
         reserve(&mut self.recast_count, bodies)?;
         reserve(&mut self.moving.moving_kinematic_bodies, bodies)?;

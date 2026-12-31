@@ -350,10 +350,19 @@ pub(super) fn diff_articulations_3d<P: WorldPos3>(
             }
         }
         for si in 0..sc_a {
-            let (sid_a, link_a, _) = a.s.trees.entry_shape(i, si);
-            let (sid_b, link_b, _) = b.s.trees.entry_shape(i, si);
+            let (sid_a, link_a, desc_a) = a.s.trees.entry_shape(i, si);
+            let (sid_b, link_b, desc_b) = b.s.trees.entry_shape(i, si);
             if let Some(d) = check_art(ida, link_a, "collider.id", sid_a.raw(), sid_b.raw())
                 .or_else(|| check_art(ida, link_a, "collider.link", link_a as u64, link_b as u64))
+                .or_else(|| {
+                    check_art(
+                        ida,
+                        link_a,
+                        "collider.enable_contact_hooks",
+                        u64::from(desc_a.enable_contact_hooks),
+                        u64::from(desc_b.enable_contact_hooks),
+                    )
+                })
             {
                 return Some(d);
             }

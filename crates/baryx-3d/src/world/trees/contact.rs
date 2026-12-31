@@ -173,6 +173,7 @@ pub(super) struct LinkBounds {
     candidates: Vec<([ShapeId; 2], usize, Other)>,
     hits: Vec<u32>,
     pub(super) edits: HookCache,
+    overlaps: Vec<(f32, SensorEvent)>,
 }
 impl LinkBounds {
     // BVH order is private. Publish pairs in canonical handle order even
@@ -229,12 +230,19 @@ struct Patches<'a> {
     rows: &'a mut Vec<Row>,
     passage: &'a mut Passage,
     pairs: usize,
+    time: f32,
     edits: &'a mut HookCache,
     materials: &'a [(u16, PhysicsMaterial3d)],
     origin: DVec3,
 }
 impl Patches<'_> {
-    fn pair(&mut self, a: Instance<'_>, b: Instance<'_>, area: Aabb3) -> Res {
+    fn pair(
+        &mut self,
+        overlaps: &mut Vec<(f32, SensorEvent)>,
+        a: Instance<'_>,
+        b: Instance<'_>,
+        area: Aabb3,
+    ) -> Res {
         if a.desc.shape.is_empty()
             || b.desc.shape.is_empty()
             || !a.desc.filter.matches(b.desc.filter)
@@ -301,7 +309,7 @@ impl Patches<'_> {
             self.cfg.simd_mode,
             |sub, m, _| {
                 if result.is_ok() {
-                    result = self.emit([x, y], sub, if reversed { m.flip() } else { m });
+                    result = self.emit(overlaps, [x, y], sub, if reversed { m.flip() } else { m });
                 }
             },
         );
@@ -314,7 +322,13 @@ impl Patches<'_> {
         }
         Ok(())
     }
-    fn emit(&mut self, [a, b]: [Instance<'_>; 2], sub: u32, m: Manifold3d) -> Res {
+    fn emit(
+        &mut self,
+        overlaps: &mut Vec<(f32, SensorEvent)>,
+        [a, b]: [Instance<'_>; 2],
+        sub: u32,
+        m: Manifold3d,
+    ) -> Res {
         let shapes = [a.shape, b.shape];
         let bodies = [a.body, b.body];
         let gap = m
@@ -349,6 +363,12 @@ impl Patches<'_> {
             edit.validate()?;
         }
         if !edit.solves() {
+            // The policy is cached, but the current gap can change on every rebuild.
+            if edit.separation <= 0.
+                && let Some(event) = edit.sensor_event()
+            {
+                overlaps.push((self.time, event));
+            }
             return Ok(());
         }
         let conveyor = solver::conveyor_axis(edit.normal) * edit.tangent_velocity;
@@ -669,13 +689,18 @@ impl<P: WorldPos3> Trees<P> {
             };
             let area = a.desc.shape.compute_aabb(a.pose);
             patches.origin = anchor.to_dvec3();
-            patches.pair(a, b, Aabb3::new(area.min - pad, area.max + pad))?;
+            patches.pair(
+                &mut broad.overlaps,
+                a,
+                b,
+                Aabb3::new(area.min - pad, area.max + pad),
+            )?;
         }
         Ok(())
     }
-    pub(in crate::world) fn append_hook_sensors(&self, out: &mut Vec<SensorEvent>) {
-        if let Some(bounds) = self.bounds.as_deref() {
-            bounds.edits.link_overlaps(out);
+    pub(in crate::world) fn drain_initial_sensors(&mut self, out: &mut Vec<SensorEvent>) {
+        if let Some(bounds) = self.bounds.as_deref_mut() {
+            out.extend(bounds.overlaps.drain(..).map(|(_, e)| e));
         }
     }
     pub(in crate::world) fn pair_overlaps(&self, s: &State<P>, ids: [ShapeId; 2]) -> Res<bool> {
@@ -688,16 +713,13 @@ impl<P: WorldPos3> Trees<P> {
         ids: [ShapeId; 2],
     ) -> Res<bool> {
         let mut parts = [None; 2];
-        let (entry, collider) = self
-            .entries
-            .iter()
-            .find_map(|e| {
-                e.shapes
-                    .iter()
-                    .find(|c| ids.contains(&c.id))
-                    .map(|c| (e, c))
-            })
+        // Preserve the original tree/collider traversal order for the shared frame.
+        let link = ids
+            .into_iter()
+            .filter(|id| id.generation & 1 == 0)
+            .min_by_key(|id| self.link_indices.get(id.index as usize))
             .ok_or(BAD)?;
+        let (entry, collider) = self.collider(link)?;
         let origin = link_anchor(entry, collider)?;
         for (id, part) in ids.into_iter().zip(&mut parts) {
             if id.generation & 1 != 0 {
@@ -714,12 +736,9 @@ impl<P: WorldPos3> Trees<P> {
                     origin.to_dvec3(),
                 ));
             } else {
-                for (i, e) in self.entries.iter().enumerate() {
-                    if let Some(c) = e.shapes.iter().find(|c| c.id == id) {
-                        *part = Some(Instance::link(i, e, c, origin)?);
-                        break;
-                    }
-                }
+                let (entry, collider) = self.collider(id)?;
+                let (tree, _) = self.link_indices[id.index as usize];
+                *part = Some(Instance::link(tree, entry, collider, origin)?);
             }
         }
         let [Some(a), Some(b)] = parts else {
@@ -727,7 +746,7 @@ impl<P: WorldPos3> Trees<P> {
         };
         let pa = a.plane.map(Shape3d::HalfSpace);
         let pb = b.plane.map(Shape3d::HalfSpace);
-        Ok(geom::overlap_shape_3d(
+        Ok(hooks::sensor_overlap(
             pa.as_ref().unwrap_or(&a.desc.shape),
             a.pose,
             pb.as_ref().unwrap_or(&b.desc.shape),
@@ -737,6 +756,45 @@ impl<P: WorldPos3> Trees<P> {
     }
 }
 impl<P: WorldPos3> State<P> {
+    pub(in crate::world) fn commit_link_sensors(&mut self, events: &mut StepEvents) -> Res {
+        let Some(bounds) = self.trees.bounds.as_deref_mut() else {
+            return Ok(());
+        };
+        if bounds.overlaps.is_empty() {
+            return Ok(());
+        }
+        let mut samples = ::core::mem::take(&mut bounds.overlaps);
+        samples.sort_unstable_by_key(|(t, e)| (sensors::key(e), t.to_bits()));
+        samples.dedup_by_key(|(_, e)| sensors::key(e));
+        let initial = self.sensors.prev.len();
+        for (time, e) in samples.drain(..) {
+            let key = sensors::key(&e);
+            if self.sensors.prev[..initial]
+                .binary_search_by_key(&key, sensors::key)
+                .is_ok()
+                || self.trees.failed_pair([e.sensor_body, e.visitor_body])
+                || events
+                    .quarantined
+                    .iter()
+                    .any(|q| [e.sensor_body, e.visitor_body].contains(&q.body_id))
+            {
+                continue;
+            }
+            if self.trees.pair_overlaps(self, [key.0, key.1])? {
+                self.sensors.prev.push(e);
+                events.sensors.push(e);
+            } else {
+                self.sensors.passes.push((time, e));
+            }
+        }
+        if self.sensors.prev.len() != initial {
+            self.sensors.prev.sort_unstable_by_key(sensors::key);
+        }
+        if let Some(bounds) = self.trees.bounds.as_deref_mut() {
+            bounds.overlaps = samples;
+        }
+        Ok(())
+    }
     pub(in crate::world) fn refresh_link_passage(&mut self) -> Res {
         let mut passage = ::core::mem::take(&mut self.passage);
         let result = self.trees.refresh_link_passage(
@@ -751,7 +809,6 @@ impl<P: WorldPos3> State<P> {
         &mut self,
         layers: &SpatialLayers3d,
         policy: Policy<'_>,
-        step_zero: bool,
     ) -> Res {
         let rigid = RigidBodies {
             storage: BodyStorageView {
@@ -773,7 +830,7 @@ impl<P: WorldPos3> State<P> {
             &mut self.passage,
             layers,
             policy,
-            step_zero,
+            0.,
         )
     }
 }
@@ -813,8 +870,9 @@ impl<P: WorldPos3> Trees<P> {
         passage: &mut hooks::Passage,
         layers: &SpatialLayers3d,
         policy: Policy<'_>,
-        step_zero: bool,
+        time: f32,
     ) -> Res {
+        let step_zero = time == 0.;
         let mut rows = ::core::mem::take(&mut self.rows);
         rows.clear();
         let mut bounds = self.bounds.take().unwrap_or_default();
@@ -825,6 +883,7 @@ impl<P: WorldPos3> Trees<P> {
             rows: &mut rows,
             passage,
             pairs: 0,
+            time,
             edits: &mut edits,
             materials: rigid.materials,
             origin: DVec3::ZERO,
@@ -876,6 +935,7 @@ impl<P: WorldPos3> World3dCore<P> {
             rows: &mut rows,
             passage: &mut passage,
             pairs: 0,
+            time: 0.,
             edits: &mut edits,
         };
         let result = s.trees.gather(
@@ -928,6 +988,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // Support probes, newly awake rows and substeps share one hook decision per patch.
         if let Some(bounds) = self.s.trees.bounds.as_deref_mut() {
             bounds.edits.clear();
+            bounds.overlaps.clear();
         }
         // 1. Wake any sleeping tree if sleeping is disabled, external wrench exists,
         //    or an awake rigid body / awake tree overlaps its cached AABB.

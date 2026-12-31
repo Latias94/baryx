@@ -1,14 +1,5 @@
 use super::*;
 
-// Aggregate discrete mesh patches occupy slots 0..8.
-fn sweep_patch(target: &Shape3d, primitive: u32) -> usize {
-    if target.is_concave() {
-        8 + primitive as usize
-    } else {
-        0
-    }
-}
-
 impl<P: WorldPos3> SweepScene<'_, P> {
     pub(super) fn sweep_static(
         &self,
@@ -154,11 +145,19 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 |sub, m, _, _| {
                     if subshape_material(fd, sub) != mat
                         || decisions.is_some_and(|(h, cache)| {
-                            hooks::accepts(h, a.data(), b.data())
-                                && !cache.can_occlude(
-                                    [a.id, b.id],
-                                    sweep_patch(face_frame.shape(fd), sub),
-                                )
+                            if !hooks::accepts(h, a.data(), b.data()) {
+                                return false;
+                            }
+                            let shapes = [a.id, b.id];
+                            if !fd.shape.is_concave() {
+                                return !cache.can_occlude(shapes, 0);
+                            }
+                            let side = usize::from(a.id == mover);
+                            let mut ids = [0; 2];
+                            ids[side] = contact_subshape(&fd.shape, sub);
+                            let mut materials = [a.data().material_id, b.data().material_id];
+                            materials[side] = mat;
+                            !cache.can_occlude_mesh_primitive(shapes, ids, materials)
                         })
                     {
                         return;
@@ -663,20 +662,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 + (hit.witness_target - hit.witness_query) * 0.5
                                 + (te - tp) * hit.fraction,
                         );
-                        material.subshapes[0][side] = match dc.shape.baked() {
-                            Shape3d::Voxels(_) => primitive / 12,
-                            Shape3d::HeightField(_) => primitive / 2,
-                            _ => primitive,
-                        };
+                        material.subshapes[0][side] = contact_subshape(&dc.shape, primitive);
                         if let Some((h, cache)) = effects.and_then(|e| e.hooks.as_mut())
                             && hooks::accepts(*h, a.data(), c.data())
                         {
-                            let patch = if matches!(frame.shape(dc).baked(), Shape3d::TriMesh(_)) {
-                                cache.mesh_sweep_patch(&material)
-                            } else {
-                                None
-                            }
-                            .unwrap_or_else(|| sweep_patch(frame.shape(dc), primitive));
+                            let patch = sweep_patch(cache, &material, &dc.shape, primitive);
                             material = match cache.apply_immediate(
                                 *h,
                                 material,
@@ -695,7 +685,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     && (!material.geometry_edited() || material.separation <= 0.)
                                     && let Some(event) = material.sensor_event()
                                 {
-                                    cache.swept_sensors.push((toi, event));
+                                    let leg = if push.is_some() {
+                                        SensorLeg::Slide(b.id)
+                                    } else {
+                                        SensorLeg::Initial
+                                    };
+                                    cache.swept_sensors.push((toi, event, leg));
                                 }
                                 return;
                             }
@@ -1168,7 +1163,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             && (!edit.geometry_edited() || edit.separation <= 0.)
                                             && let Some(event) = edit.sensor_event()
                                         {
-                                            cache.swept_sensors.push((time, event));
+                                            cache.swept_sensors.push((
+                                                time,
+                                                event,
+                                                SensorLeg::Initial,
+                                            ));
                                         }
                                     }
                                     let hit_tangent_speed = if rigid_first {

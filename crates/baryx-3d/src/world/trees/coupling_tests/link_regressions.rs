@@ -451,3 +451,103 @@ fn link_shape_opt_in_and_solved_requests_are_independent() {
         assert_eq!(w.s.trees.solved.len(), h.1.get());
     }
 }
+
+#[test]
+fn mid_substep_link_sensor_distinguishes_pass_and_overlap() {
+    struct Sensor;
+    impl PhysicsHooks3d for Sensor {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.mode = ContactResponseMode::Sensor;
+        }
+    }
+    for pass in [true, false] {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 8,
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wall = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let mut rigid = ball(0.2);
+        rigid.enable_contact_hooks = true;
+        let sid = w.attach_shape(wall, rigid).unwrap();
+        let speed = if pass { 120. } else { 60. };
+        let link = moving_link(&mut w, -Vec3::X, Vec3::X * speed, Vec3::ZERO, ball(0.15));
+        w.step_with_hooks(1. / 60., &InlineScheduler, &Sensor)
+            .unwrap();
+        let events = &w.events().sensors;
+        assert_eq!(events.len(), if pass { 2 } else { 1 }, "pass={pass}");
+        assert!(events[0].entered);
+        assert!([events[0].sensor_shape, events[0].visitor_shape].contains(&sid));
+        assert!([events[0].sensor_body, events[0].visitor_body].contains(&link.0.body()));
+        if pass {
+            assert_eq!(
+                events[1],
+                SensorEvent {
+                    entered: false,
+                    ..events[0]
+                }
+            );
+        }
+        assert_eq!(w.s.sensors.prev.len(), usize::from(!pass));
+        w.step_with_hooks(1. / 60., &InlineScheduler, &Sensor)
+            .unwrap();
+        assert!(w.events().sensors.is_empty());
+    }
+}
+
+#[test]
+fn zero_mass_ccd_probe_does_not_report_a_link_impulse() {
+    #[derive(Default)]
+    struct Hook(::core::cell::Cell<bool>, ::core::cell::Cell<bool>);
+    impl PhysicsHooks3d for Hook {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            self.0.set(true);
+            c.mass_scale.inv_mass = [0.; 2];
+            c.mass_scale.inv_inertia = [0.; 2];
+            c.report_solved = true;
+        }
+        fn on_contact_solved(&self, _: ContactContext3d, _: ContactImpulse3d) {
+            self.1.set(true);
+        }
+    }
+    let mut w = world();
+    let mut desc = ball(0.3);
+    desc.enable_contact_hooks = true;
+    let link = moving_link(&mut w, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, desc);
+    let body = bullet(&mut w, -Vec3::X * 2., Vec3::X * 240., 0.1);
+    let h = Hook::default();
+    w.step_with_hooks(1. / 60., &InlineScheduler, &h).unwrap();
+    assert!(h.0.get());
+    assert!(!h.1.get());
+    assert!(w.events().quarantined.is_empty());
+    assert_eq!(
+        w.articulation_link_velocity(link).unwrap().linear,
+        Vec3::ZERO
+    );
+    assert_eq!(w.body_velocity(body).unwrap().0, Vec3::X * 240.);
+}
+
+#[test]
+fn link_collider_hook_flag_has_a_structured_diff() {
+    let [a, b] = [false, true].map(|enabled| {
+        let mut w = world();
+        let mut d = ball(0.25);
+        d.enable_contact_hooks = enabled;
+        moving_link(&mut w, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, d);
+        w
+    });
+    assert!(matches!(
+        crate::diff_world_state_3d(&a, &b),
+        Some(crate::WorldStateDiff3d::ArticulationField {
+            link: 0,
+            field: "collider.enable_contact_hooks",
+            a_bits: 0,
+            b_bits: 1,
+            ..
+        })
+    ));
+}

@@ -637,7 +637,16 @@ impl<P: WorldPos3> World3dCore<P> {
             )?;
             // Complete CCD and validate every compound before publishing any pose.
             let prev_contacts = self.s.contacts.pairs.len();
-            for i in 0..self.finalized.len() {
+            let ordered = !staged && hooks.is_some();
+            if ordered {
+                self.broad.ccd.order_sources(&self.s.sets.awake_set.sims);
+            }
+            for rank in 0..self.finalized.len() {
+                let i = if ordered {
+                    self.broad.ccd.ordered_sources[rank]
+                } else {
+                    rank
+                };
                 if self.finalized[i].is_some() {
                     continue;
                 }

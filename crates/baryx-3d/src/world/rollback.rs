@@ -595,6 +595,8 @@ impl<P: WorldPos3> World3dCore<P> {
         self.refresh_islands()?;
         // Solver overlays belong to the abandoned timeline.
         self.broad.hook_cache.clear();
+        self.broad.override_pool.clear();
+        self.broad.modified_contacts = false;
         self.clear_triangle_cache();
         self.publish()?;
         self.broad.compact_keys();

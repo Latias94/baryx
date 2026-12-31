@@ -29,6 +29,15 @@
 //!   this pass via `SolverConfig { enable_kinematic_containment: false, ..Default::default() }`.
 use super::*;
 
+// An overlap sampled by the iterative wall pass may lie off the final path.
+// Retain its primitive and the two poses before any projection corrections.
+struct ProjectionOverlap {
+    indices: [usize; 2],
+    start: [Transform3; 2],
+    primitive: u32,
+    event: SensorEvent,
+}
+
 /// Reusable active-set state for post-CCD kinematic containment projection.
 ///
 /// Encapsulates CCD-carried marks, pre-projection baselines, dirty frontier
@@ -38,6 +47,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct CarriedFrontier {
     ccd_carried: Vec<bool>,
+    projection_sensors: Vec<(f32, SensorEvent)>,
+    endpoint_sensors: Vec<ProjectionOverlap>,
     wall_pairs: Vec<(ShapeId, ShapeId)>,
     dyn_pairs: Vec<(ShapeId, ShapeId)>,
     before_projection: Vec<Vec3>,
@@ -58,6 +69,8 @@ impl CarriedFrontier {
         reserve(&mut self.gathered, bodies)?;
         reserve(&mut self.gather_pos, bodies)?;
         reserve(&mut self.gather_shift, bodies)?;
+        reserve(&mut self.projection_sensors, shapes)?;
+        reserve(&mut self.endpoint_sensors, shapes)?;
         reserve(&mut self.wall_pairs, shapes)?;
         reserve(&mut self.dyn_pairs, shapes)?;
         Ok(())
@@ -81,6 +94,7 @@ impl CarriedFrontier {
 
     fn begin_projection(&mut self, states: &[BodyState3d]) {
         let len = states.len();
+        self.endpoint_sensors.clear();
         self.before_projection.clear();
         self.before_projection
             .extend(states.iter().map(|v| v.delta_pos));
@@ -651,21 +665,22 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             return Ok(0.);
         }
-        let patch = geom::collide_shape_3d(da, ta, db, tb, 0., mode);
-        let depth = patch
-            .points()
-            .iter()
-            .map(|p| -p.separation)
-            .fold(0., max_f32);
         let budget = penetration_budget(da, db, self.s.config.linear_slop);
-        let mut excess = depth - budget;
-        let mut n = patch.normal;
-        let (mut ma, mut mb) = (ma, mb);
-        let mut mass = n.dot(product(ma + mb, n));
         let hooks = hooks.filter(|&h| hooks::accepts(h, a.data(), b.data()));
-        if excess > 0. && (mass > 0. || hooks.is_some()) {
+        let mut best = None;
+        let mut worst = 0.;
+        let mut consider = |primitive: u32, patch: Manifold3d| -> Res {
+            let depth = patch
+                .points()
+                .iter()
+                .map(|p| -p.separation)
+                .fold(0., max_f32);
+            if depth <= budget {
+                return Ok(());
+            }
+            let (mut n, mut excess, mut ma, mut mb) = (patch.normal, depth - budget, ma, mb);
             if let Some(h) = hooks {
-                let contact = SolverContact3d::from_slots(
+                let mut contact = SolverContact3d::from_slots(
                     a,
                     b,
                     n,
@@ -677,30 +692,74 @@ impl<P: WorldPos3> World3dCore<P> {
                     &self.s.materials,
                     self.combiners,
                 )?;
-                let mut contact = contact;
                 contact.geometry(&patch, origin.to_dvec3());
-                let edit = self.broad.hook_cache.apply_immediate(
-                    h,
-                    contact,
-                    0,
-                    self.s.passage.get(contact.shapes),
-                )?;
+                let side = usize::from(db.is_concave());
+                let cache = &mut self.broad.hook_cache;
+                let key = sweep_patch(cache, &contact, [da, db][side], primitive);
+                let edit =
+                    cache.apply_immediate(h, contact, key, self.s.passage.get(contact.shapes))?;
+                if let Some(event) = edit.sensor_event() {
+                    if edit.separation <= 0. {
+                        let scratch = &mut self.broad.ccd;
+                        let shift = |k: usize| {
+                            scratch.states[k].delta_pos - scratch.carried.before_projection[k]
+                        };
+                        let start = [
+                            Transform3 {
+                                p: ta.p - shift(i),
+                                ..ta
+                            },
+                            Transform3 {
+                                p: tb.p - shift(j),
+                                ..tb
+                            },
+                        ];
+                        scratch.carried.endpoint_sensors.push(ProjectionOverlap {
+                            indices: [i, j],
+                            start,
+                            primitive,
+                            event,
+                        });
+                    }
+                    return Ok(());
+                }
                 if !edit.solves() {
-                    return Ok(0.);
+                    return Ok(());
                 }
                 excess = -edit.separation - budget;
                 n = edit.normal;
                 ma = ma * edit.mass_scale.inv_mass[0];
                 mb = mb * edit.mass_scale.inv_mass[1];
-                mass = n.dot(product(ma + mb, n));
-                if excess <= 0. || mass <= 0. {
-                    return Ok(0.);
-                }
             }
-            self.shift_carried_endpoints(i, j, ma, mb, n, excess / mass)?;
-            return Ok(excess);
+            let mass = n.dot(product(ma + mb, n));
+            if excess > worst && mass > 0. {
+                worst = excess;
+                best = Some((ma, mb, n, excess / mass));
+            }
+            Ok(())
+        };
+        if hooks.is_some() && (da.is_concave() || db.is_concave()) {
+            // Select the deepest *solving* face. A deeper ignored neighbor cannot mask it.
+            let flip = da.is_concave();
+            let (x, tx, y, ty) = if flip {
+                (db, tb, da, ta)
+            } else {
+                (da, ta, db, tb)
+            };
+            let mut result = Ok(());
+            geom::manifold::visit_contact_patches_3d(x, tx, y, ty, 0., mode, |primitive, m, _| {
+                if result.is_ok() {
+                    result = consider(primitive, if flip { m.flip() } else { m });
+                }
+            });
+            result?;
+        } else {
+            consider(0, geom::collide_shape_3d(da, ta, db, tb, 0., mode))?;
         }
-        Ok(0.)
+        if let Some((ma, mb, n, distance)) = best {
+            self.shift_carried_endpoints(i, j, ma, mb, n, distance)?;
+        }
+        Ok(worst)
     }
 
     fn shift_carried_endpoints(
@@ -762,6 +821,8 @@ impl<P: WorldPos3> World3dCore<P> {
             // used by the primary sweep, including its integrated rotation.
             let mut cursor = body.head;
             let mut fraction = 1.;
+            let sensors = &mut self.broad.ccd.carried.projection_sensors;
+            sensors.clear();
             while let Some(id) = cursor {
                 let sh = self.s.shape(id)?;
                 cursor = sh.next;
@@ -814,7 +875,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             if let Some(hook) = hooks
                                 && hooks::accepts(hook, d, dc)
                             {
-                                match carried_hit_solves(
+                                match carried_hit_edit(
                                     &self.s,
                                     self.combiners,
                                     &mut self.broad.hook_cache,
@@ -823,8 +884,16 @@ impl<P: WorldPos3> World3dCore<P> {
                                     origin,
                                     h,
                                 ) {
-                                    Ok(true) => (),
-                                    Ok(false) => return,
+                                    Ok(edit) if edit.solves() => (),
+                                    Ok(edit) => {
+                                        if h.status == ShapeCastStatus::Hit
+                                            && (!edit.geometry_edited() || edit.separation <= 0.)
+                                            && let Some(event) = edit.sensor_event()
+                                        {
+                                            sensors.push((h.fraction, event));
+                                        }
+                                        return;
+                                    }
                                     Err(e) => {
                                         error = Some(e);
                                         return;
@@ -857,6 +926,64 @@ impl<P: WorldPos3> World3dCore<P> {
             if fraction < 1. {
                 self.broad.ccd.states[i].delta_pos = start + delta * fraction;
             }
+            // Projection runs at the tick endpoint. Only the retained prefix was traversed.
+            for &(at, event) in sensors.iter() {
+                if at < fraction {
+                    self.broad
+                        .hook_cache
+                        .swept_sensors
+                        .push((1., event, SensorLeg::Projection));
+                }
+            }
+        }
+        // A later iteration or a wall clamp may retract a tentative endpoint.
+        let scratch = &self.broad.ccd;
+        let shift = |k: usize| scratch.states[k].delta_pos - scratch.carried.before_projection[k];
+        for sample in &scratch.carried.endpoint_sensors {
+            let [i, j] = sample.indices;
+            let relative = shift(i) - shift(j);
+            if relative == Vec3::ZERO {
+                continue;
+            }
+            let event = sample.event;
+            let a = &self.s.shape(event.sensor_shape)?.data().shape;
+            let b = &self.s.shape(event.visitor_shape)?.data().shape;
+            let [ta, tb] = sample.start;
+            let (query, start, delta, target, end) = if a.is_concave() {
+                (b, tb, -relative, a, ta)
+            } else {
+                (a, ta, relative, b, tb)
+            };
+            // Both bodies may have been clamped independently. Only their committed
+            // relative motion can confirm a transient overlap between two dynamics.
+            geom::visit_pivot_hits_3d(
+                query,
+                start,
+                delta,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                target,
+                end,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                1.,
+                mode,
+                |hit| {
+                    if hit.subshape == sample.primitive
+                        && hit.fraction < 1.
+                        && matches!(
+                            hit.status,
+                            ShapeCastStatus::Hit | ShapeCastStatus::InitialOverlap
+                        )
+                    {
+                        self.broad.hook_cache.swept_sensors.push((
+                            1.,
+                            event,
+                            SensorLeg::Projection,
+                        ));
+                    }
+                },
+            );
         }
         Ok(())
     }
@@ -939,7 +1066,7 @@ fn carried_wall<P: WorldPos3>(
 }
 
 // Keep canonical shape order for the hook while the cast is query-first.
-fn carried_hit_solves<P: WorldPos3>(
+fn carried_hit_edit<P: WorldPos3>(
     s: &State<P>,
     combiners: hooks::MaterialCombiners,
     cache: &mut hooks::HookCache,
@@ -947,7 +1074,7 @@ fn carried_hit_solves<P: WorldPos3>(
     [query, wall]: [&ShapeSlot3d; 2],
     origin: DVec3,
     hit: ShapeCastHit3d,
-) -> Res<bool> {
+) -> Res<SolverContact3d> {
     let (a, b, normal) = if query.id < wall.id {
         (query, wall, -hit.contact_normal)
     } else {
@@ -971,7 +1098,61 @@ fn carried_hit_solves<P: WorldPos3>(
     )?;
     edit.positions[0] =
         origin.offset(hit.witness_query + (hit.witness_target - hit.witness_query) * 0.5);
-    Ok(cache
-        .apply_immediate(hook, edit, 0, s.passage.get(edit.shapes))?
-        .solves())
+    let side = usize::from(a.id == query.id);
+    edit.subshapes[0][side] = contact_subshape(&wall.data().shape, hit.subshape);
+    let patch = sweep_patch(cache, &edit, &wall.data().shape, hit.subshape);
+    cache.apply_immediate(hook, edit, patch, s.passage.get(edit.shapes))
+}
+
+#[test]
+fn kinematic_mesh_projection_selects_the_solving_face() {
+    use ::core::cell::RefCell;
+    struct Policy(u32, RefCell<Vec<u32>>);
+    impl PhysicsHooks3d for Policy {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            let face = c.subshapes[0][1];
+            self.1.borrow_mut().push(face);
+            if face != self.0 {
+                c.mode = ContactResponseMode::Ignore;
+            }
+        }
+    }
+    // Both wings of a moving V penetrate the sphere at the prescribed pose.
+    // Swapping which wing is solid must reverse the lateral correction.
+    let shifts = [0, 1].map(|solid| {
+        let mut w = World3d::new();
+        let body = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::Y * 0.4))
+            .unwrap();
+        let child = w
+            .attach_shape(
+                body,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        let piston = w.create_body(BodyDesc3d::kinematic_at(-Vec3::Y)).unwrap();
+        let mesh = geom::TriMesh3d::try_new(
+            alloc::vec![
+                Vec3::new(0., 0., -2.),
+                Vec3::new(0., 0., 2.),
+                Vec3::new(2., 1., 0.),
+                Vec3::new(-2., 1., 0.),
+            ],
+            alloc::vec![[0, 1, 2], [1, 0, 3]],
+        )
+        .unwrap();
+        let mut d = ShapeDesc3d::new(Shape3d::TriMesh(mesh.into()));
+        d.enable_contact_hooks = true;
+        let wall = w.attach_shape(piston, d).unwrap();
+        let h = Policy(solid, RefCell::default());
+        w.broad.ccd.states.clone_from(&w.s.sets.awake_set.states);
+        w.broad.ccd.states[1].delta_pos = Vec3::Y;
+        w.broad.ccd.carried.reset_ccd_marks(2);
+        w.broad.ccd.carried.begin_projection(&w.broad.ccd.states);
+        w.project_carried_pair((child, wall), Some(&h)).unwrap();
+        h.1.borrow_mut().sort_unstable();
+        assert_eq!(*h.1.borrow(), [0, 1]);
+        w.broad.ccd.states[0].delta_pos.x
+    });
+    assert!(shifts[0] < 0. && shifts[1] > 0., "{shifts:?}");
 }
