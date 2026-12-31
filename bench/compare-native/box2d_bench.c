@@ -5,9 +5,6 @@
 #define BOX_DRIVER_NO_MAIN
 #define DIM 2
 #define API(x) b2##x
-#define JOINT b2RevoluteJointDef
-#define DEFAULT_JOINT b2DefaultRevoluteJointDef
-#define CREATE_JOINT b2CreateRevoluteJoint
 #define MATERIAL material
 #define LABEL "box2d"
 typedef b2Vec2 Vector;

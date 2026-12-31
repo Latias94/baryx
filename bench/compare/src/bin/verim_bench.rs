@@ -561,7 +561,6 @@ fn simba_batch(inputs: &Transcendentals) {
     } else {
         "simba wide"
     };
-    let load = |x: &[f32]| Wide::from(<[f32; 4]>::try_from(x).unwrap());
     measure(
         "sin_cos",
         label,
@@ -569,8 +568,13 @@ fn simba_batch(inputs: &Transcendentals) {
         (0., 0.),
         Some(&trig(&inputs.x)),
         |src, dst| {
-            for (x, out) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                let (sin, cos) = load(x).simd_sin_cos();
+            for (x, out) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
+                let (sin, cos) = Wide::from(*x).simd_sin_cos();
                 let sins: [f32; 4] = sin.into();
                 let cosines: [f32; 4] = cos.into();
                 for i in 0..4 {

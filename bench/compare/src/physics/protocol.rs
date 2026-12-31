@@ -3,6 +3,8 @@ use std::ffi::{CString, c_char, c_void};
 use std::{ptr, slice};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T = ()> = std::result::Result<T, Error>;
+pub const MATCHED: u32 = 1;
+pub const REVOLUTE: u32 = 1;
 pub const BOX: u32 = 0;
 pub const SPHERE: u32 = 1;
 pub const CAPSULE: u32 = 2;
@@ -57,6 +59,10 @@ pub struct Joint {
     pub collide: u32,
     pub anchor_a: [f32; 3],
     pub anchor_b: [f32; 3],
+    pub axis: [f32; 3],
+    pub lower_limit: f32,
+    pub upper_limit: f32,
+    pub enable_limit: u32,
 }
 #[repr(C)]
 pub struct Command {
@@ -90,6 +96,7 @@ pub struct Fixture {
     bodies: *const Body,
     joints: *const Joint,
     pub queries: Batch,
+    pub preset: u32,
 }
 #[repr(C)]
 pub struct State {
@@ -275,6 +282,11 @@ mod tests {
             offset_of!(Geometry, vertices),
             offset_of!(Body, shapes),
             offset_of!(Fixture, queries),
+            offset_of!(Fixture, preset),
+            offset_of!(Joint, axis),
+            offset_of!(Joint, enable_limit),
+            MATCHED as usize,
+            REVOLUTE as usize,
             offset_of!(Adapter, query),
             BOX as usize,
             SPHERE as usize,

@@ -4,6 +4,7 @@
 typedef struct {
     API(WorldId) world;
     unsigned joints;
+    int substeps;
     MeshStorage mesh;
     API(BodyId) ids[];
 } World;
@@ -68,6 +69,7 @@ static void *create(const Fixture *f, uint32_t threads, char *reason) {
         def.maximumLinearSpeed = 300;
     w->world = API(CreateWorld)(&def);
     w->joints = f->joint_count;
+    w->substeps = 4; /* Both presets use the native four-substep budget. */
     w->mesh = NULL;
     if (!API(World_IsValid)(w->world)) {
         free(w);
@@ -84,13 +86,32 @@ static void *create(const Fixture *f, uint32_t threads, char *reason) {
         }
     for (unsigned i = 0; i < f->joint_count; i++) {
         const JointDesc *j = f->joints + i;
-        JOINT joint = DEFAULT_JOINT();
-        joint.base.bodyIdA = w->ids[j->a];
-        joint.base.bodyIdB = w->ids[j->b];
-        joint.base.collideConnected = j->collide_connected != 0;
-        joint.base.localFrameA.p = vec(j->anchor_a);
-        joint.base.localFrameB.p = vec(j->anchor_b);
-        if (!API(Joint_IsValid)(CREATE_JOINT(w->world, &joint))) {
+        API(RevoluteJointDef) hinge = API(DefaultRevoluteJointDef)();
+        hinge.enableLimit = j->enable_limit != 0;
+        hinge.lowerAngle = j->lower_limit;
+        hinge.upperAngle = j->upper_limit;
+        API(JointDef) *base = &hinge.base;
+#if DIM == 3
+        b3SphericalJointDef ball = b3DefaultSphericalJointDef();
+        if (j->kind == Spherical)
+            base = &ball.base;
+        else
+            base->localFrameA.q = base->localFrameB.q =
+                b3ComputeQuatBetweenUnitVectors(b3Vec3_axisZ, vec(j->axis));
+#endif
+        base->bodyIdA = w->ids[j->a];
+        base->bodyIdB = w->ids[j->b];
+        base->collideConnected = j->collide_connected != 0;
+        base->localFrameA.p = vec(j->anchor_a);
+        base->localFrameB.p = vec(j->anchor_b);
+        API(JointId) id;
+#if DIM == 3
+        if (j->kind == Spherical)
+            id = b3CreateSphericalJoint(w->world, &ball);
+        else
+#endif
+            id = API(CreateRevoluteJoint)(w->world, &hinge);
+        if (!API(Joint_IsValid)(id)) {
             snprintf(reason, REASON_SIZE, "joint rejected at slot %u", i);
             goto fail;
         }
@@ -98,8 +119,11 @@ static void *create(const Fixture *f, uint32_t threads, char *reason) {
     for (unsigned i = 0; i < f->body_count; i++)
         if (f->bodies[i].start_asleep)
             API(Body_SetAwake)(w->ids[i], false);
-    if (f->queries.count)
-        API(World_Step)(w->world, 0, 4);
+    unsigned fixed = 0;
+    while (fixed < f->body_count && f->bodies[fixed].body_type == Static)
+        fixed++;
+    if (f->queries.count && fixed == f->body_count)
+        API(World_Step)(w->world, 0, w->substeps);
     return w;
 fail:
     destroy(w);
@@ -122,7 +146,7 @@ static int command(void *p, const TickCommand *c) {
 }
 static int step(void *p, float dt) {
     World *w = p;
-    API(World_Step)(w->world, dt, 4);
+    API(World_Step)(w->world, dt, w->substeps);
     return 1;
 }
 static int read_states(void *p, State *out, unsigned n) {

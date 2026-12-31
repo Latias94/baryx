@@ -9,6 +9,7 @@ extern "C" {
    (cos angle, sin angle, 0, 0) in 2D. All arrays borrowed for the run. */
 typedef enum { Box, Sphere, Capsule, ConvexHull, TriMesh, Compound } ShapeKind;
 typedef enum { Static, Dynamic, Kinematic } BodyType;
+enum { PresetDefault = 0, PresetMatched = 1 };
 typedef enum { Spherical, Revolute } JointKind;
 typedef enum { KinematicTarget, DestroyBatch, CreateBatch } CommandKind;
 typedef enum { Simulation, Raycast, CapsuleSweep, BoxOverlapExact } QueryKind;
@@ -35,6 +36,9 @@ typedef struct {
 typedef struct {
     uint32_t kind, a, b, collide_connected;
     float anchor_a[3], anchor_b[3];
+    /* Unit hinge axis in both local frames (3D), limits in radians. */
+    float axis[3], lower_limit, upper_limit;
+    uint32_t enable_limit;
 } JointDesc;
 typedef struct {
     uint32_t kind, first, count;
@@ -54,6 +58,7 @@ typedef struct {
     const BodyDesc *bodies;
     const JointDesc *joints;
     QueryBatch queries;
+    uint32_t preset;
 } Fixture;
 typedef struct {
     Pose pose;

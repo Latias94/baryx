@@ -71,7 +71,7 @@ impl ProfileHook for World2d {
                 p.nanos[3] as f64 / 1e6,
                 p.nanos[4] as f64 / 1e6,
                 p.nanos[5] as f64 / 1e6,
-                p.ccd_us() as f64 / 1e3,
+                p.ccd_us() / 1e3,
                 p.nanos[6] as f64 / 1e6,
             );
         }
@@ -103,7 +103,7 @@ impl ProfileHook for World3d {
                 p.nanos[5] as f64 / 1e6,
                 p.nanos[6] as f64 / 1e6,
                 p.nanos[7] as f64 / 1e6,
-                p.ccd_us() as f64 / 1e3,
+                p.ccd_us() / 1e3,
                 p.nanos[8] as f64 / 1e6,
                 p.nanos[9] as f64 / 1e6,
             );
@@ -149,18 +149,35 @@ fn geom2(g: &Geometry) -> Result<Shape2d> {
     })
 }
 fn joint3(a: BodyId, b: BodyId, j: &Joint) -> JointDesc3d {
-    JointDesc3d::spherical(
-        a,
-        b,
-        JointFrame3d {
-            local_anchor_a: vec3(j.anchor_a),
-            local_anchor_b: vec3(j.anchor_b),
-            ..Default::default()
-        },
-    )
+    let mut frame = JointFrame3d {
+        local_anchor_a: vec3(j.anchor_a),
+        local_anchor_b: vec3(j.anchor_b),
+        ..Default::default()
+    };
+    if j.kind == REVOLUTE {
+        let [x, y, z, w] = glam::Quat::from_rotation_arc(glam::Vec3::X, j.axis.into()).to_array();
+        frame.local_rot_a = Quat::from_xyzw(x, y, z, w);
+        frame.local_rot_b = frame.local_rot_a;
+        let limits = (j.enable_limit != 0).then_some((j.lower_limit, j.upper_limit));
+        JointDesc3d::revolute(a, b, frame, limits, None)
+    } else {
+        JointDesc3d::spherical(a, b, frame)
+    }
 }
 fn joint2(a: BodyId, b: BodyId, j: &Joint) -> JointDesc2d {
-    JointDesc2d::revolute(a, b, vec2(j.anchor_a), vec2(j.anchor_b))
+    let mut joint = JointDesc2d::revolute(a, b, vec2(j.anchor_a), vec2(j.anchor_b));
+    if let baryx::d2::JointKind2d::Revolute {
+        enable_limit,
+        lower_angle,
+        upper_angle,
+        ..
+    } = &mut joint.kind
+    {
+        *enable_limit = j.enable_limit != 0;
+        *lower_angle = j.lower_limit;
+        *upper_angle = j.upper_limit;
+    }
+    joint
 }
 fn ray3(w: &World3d, r: Ray3d) -> Result<f32> {
     Ok(w.cast_ray(r, QueryFilter3d::ALL)?
@@ -174,6 +191,7 @@ macro_rules! dimension {
     ($world:ty,$body:ident,$desc:ident,$geom:ident,$vec:ident,$array:ident,$rot:expr,$ang:expr,$outrot:expr,$outang:expr,$joint:ident,$step:ident,$ray:ident,$cast:ident,$tf:ident,$filter:ident,$shape:ident,$box:ident,$cap:ident) => {
         impl Baryx<$world> {
             fn build(f: &Fixture, scheduler: Box<dyn TaskScheduler>) -> Result<Box<dyn Engine>> {
+                // Both presets use the stock four TGS substeps.
                 let config = SolverConfig {
                     enable_sleeping: f.sleeping > 0,
                     ..Default::default()
@@ -201,7 +219,7 @@ macro_rules! dimension {
                     desc.collide_connected = j.collide != 0;
                     this.world.create_joint(desc)?;
                 }
-                if f.queries.kind != 0 {
+                if f.queries.kind != 0 && f.bodies().iter().all(|b| b.body_type == STATIC) {
                     this.step(1. / 60.)?;
                 }
                 Ok(Box::new(this))

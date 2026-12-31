@@ -52,6 +52,93 @@ static double ray_mesh(const Scene *s, const Query *q) {
     }
     return -1;
 }
+/* Slab intersection in box-local coordinates, with a closed finite ray interval. */
+double ray_box(const double origin[3], const double dir[3], const double half[3], double length) {
+    double lo = 0, hi = length;
+    for (int k = 0; k < 3; k++) {
+        if (!dir[k]) {
+            if (fabs(origin[k]) > half[k])
+                return -1;
+            continue;
+        }
+        double a = (-half[k] - origin[k]) / dir[k], b = (half[k] - origin[k]) / dir[k];
+        lo = fmax(lo, fmin(a, b));
+        hi = fmin(hi, fmax(a, b));
+        if (hi < lo)
+            return -1;
+    }
+    return lo;
+}
+static void cross3(const double a[3], const double b[3], double v[3]) {
+    for (int i = 0; i < 3; i++)
+        v[i] = a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3];
+}
+static double dot3(const double a[3], const double b[3]) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+static double triangle(const Scene *s, const Query *q, unsigned index) {
+    const uint32_t *t = s->indices[index];
+    double a[3], b[3], p[3], v[3], r[3], d[3];
+    for (int i = 0; i < 3; i++) {
+        double base = s->vertices[t[0]][i];
+        a[i] = s->vertices[t[1]][i] - base;
+        b[i] = s->vertices[t[2]][i] - base;
+        p[i] = q->origin[i] - base;
+        d[i] = q->direction[i];
+    }
+    cross3(d, b, v);
+    double det = dot3(a, v);
+    if (det == 0)
+        return -1;
+    double u = dot3(p, v) / det;
+    cross3(p, a, r);
+    double w = dot3(d, r) / det;
+    double distance = dot3(b, r) / det;
+    return u >= 0 && w >= 0 && u + w <= 1 && distance >= 0 && distance <= q->length ? distance : -1;
+}
+/* Traverse the infinite lattice over [0,length], skipping out-of-bounds cells.
+   Mesh cells have no Y boundaries. Each candidate is wholly inside its cell. */
+static double trace_grid(const Scene *s, const Query *q) {
+    int mesh = s->work == MeshDiagonal;
+    double next[3], delta[3];
+    int cell[3], step[3];
+    for (int k = 0; k < 3; k++) {
+        double width = mesh ? 1 : k == 1 ? 4 : 2;
+        double p = q->origin[k] / width + (mesh ? 0 : .5);
+        double v = mesh && k == 1 ? 0 : q->direction[k] / width;
+        cell[k] = (int)floor(p);
+        step[k] = v < 0 ? -1 : 1;
+        next[k] = v ? (cell[k] + (v > 0) - p) / v : INFINITY;
+        delta[k] = v ? 1 / fabs(v) : INFINITY;
+    }
+    for (;;) {
+        int x = cell[0], y = cell[1], z = cell[2];
+        if (mesh && x >= 0 && x < 256 && z >= 0 && z < 256) {
+            unsigned index = 2 * (z * 256 + x);
+            double a = triangle(s, q, index), b = triangle(s, q, index + 1);
+            if (a >= 0 || b >= 0)
+                return a < 0 ? b : b < 0 ? a : fmin(a, b);
+        } else if (!mesh && x >= 0 && x < 125 && y >= 0 && y < 4 && z >= 0 && z < 100) {
+            const BodyDesc *body = s->bodies + y * 12500 + z * 125 + x;
+            double origin[3], dir[3], half[3];
+            for (int k = 0; k < 3; k++) {
+                origin[k] = (double)q->origin[k] - body->pose.position[k];
+                dir[k] = q->direction[k];
+                half[k] = body->shapes->half[k];
+            }
+            double t = ray_box(origin, dir, half, q->length);
+            if (t >= 0)
+                return t;
+        }
+        int k = next[0] < next[1] ? 0 : 1;
+        if (next[2] < next[k])
+            k = 2;
+        if (next[k] > q->length)
+            return -1;
+        cell[k] += step[k];
+        next[k] += delta[k];
+    }
+}
 void query_oracle(const Scene *s, Expected *out) {
     const Fixture *f = &s->fixture;
     int three = f->dimension == 3, width = three ? 125 : 100;
@@ -59,6 +146,10 @@ void query_oracle(const Scene *s, Expected *out) {
         const Query *q = s->queries + i;
         Expected *e = out + i;
         *e = (Expected){.distance = -1};
+        if (s->work == Diagonal || s->work == MeshDiagonal) {
+            e->distance = trace_grid(s, q);
+            continue;
+        }
         if (s->work == TerrainRay) {
             e->distance = ray_mesh(s, q);
             continue;

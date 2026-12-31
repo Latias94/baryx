@@ -28,6 +28,7 @@ function(compare_engine target file library)
 endfunction()
 
 if(EXISTS "${JOLT_DIR}/Build/CMakeLists.txt")
+    message(STATUS "Jolt CROSS_PLATFORM_DETERMINISTIC=${CROSS_PLATFORM_DETERMINISTIC}")
     # CPU rigid-body benchmarks need no graphics or compute backends.
     set(JPH_USE_DX12 OFF)
     set(JPH_USE_VK OFF)

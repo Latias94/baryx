@@ -17,6 +17,9 @@
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Constraints/PointConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
+#include <algorithm>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
 #include <cstdio>
@@ -69,16 +72,22 @@ RefConst<Shape> primitive(const ShapeDesc &g) {
     const auto h = g.half;
     switch (g.kind) {
     case Box:
-        return new BoxShape(vec(h), 0);
+        return new BoxShape(vec(h), std::min(cDefaultConvexRadius, .25f * vec(h).ReduceMin()));
     case ::Sphere:
         return new SphereShape(h[0]);
     case Capsule:
         return new CapsuleShape(h[1], h[0]);
     case ConvexHull: {
         Array<Vec3> vertices;
-        for (unsigned i = 0; i < g.vertex_count; i++)
-            vertices.push_back(vec(g.vertices[i]));
-        return cook(ConvexHullShapeSettings(vertices, 0));
+        Vec3 lo = vec(g.vertices[0]), hi = lo;
+        for (unsigned i = 0; i < g.vertex_count; i++) {
+            Vec3 v = vec(g.vertices[i]);
+            vertices.push_back(v);
+            lo = Vec3::sMin(lo, v);
+            hi = Vec3::sMax(hi, v);
+        }
+        float radius = std::min(cDefaultConvexRadius, .25f * (hi - lo).ReduceMin());
+        return cook(ConvexHullShapeSettings(vertices, radius));
     }
     case TriMesh: {
         VertexList vertices;
@@ -111,6 +120,8 @@ RefConst<Shape> geometry(const BodyDesc &d) {
     return cook(settings);
 }
 struct World {
+    int collision_steps = 1;
+    Ref<GroupFilterTable> exclusions;
     Layers layers;
     Broad broad;
     Pairs pairs;
@@ -127,6 +138,8 @@ struct World {
                                                : EMotionType::Kinematic;
         BodyCreationSettings b(shape, RVec3(vec(d.pose.position)), rot(d.pose.rotation), motion,
                                ObjectLayer(d.collision_group | (d.collision_mask << 2)));
+        if (exclusions)
+            b.mCollisionGroup = CollisionGroup(exclusions, 0, slot);
         b.mUserData = d.id;
         b.mAllowSleeping = d.start_asleep != 0;
         b.mLinearDamping = b.mAngularDamping = 0;
@@ -154,6 +167,16 @@ void *create(const Fixture *f, uint32_t threads, char *reason) {
             std::make_unique<JobSystemThreadPool>(cMaxPhysicsJobs, cMaxPhysicsBarriers, int(threads) - 1);
     w->physics.Init(f->body_count + 64, 0, 200000, 100000, w->layers, w->broad, w->pairs);
     w->physics.SetGravity(Vec3(0, f->gravity, 0));
+    w->collision_steps = f->preset == PresetMatched ? 4 : 1;
+    // Skip the exclusion table for joint grids whose layer masks already disable contacts.
+    for (unsigned i = 0; i < f->joint_count; i++) {
+        const auto &j = f->joints[i];
+        if (!j.collide_connected && (f->bodies[j.a].collision_mask & f->bodies[j.b].collision_group)) {
+            if (!w->exclusions)
+                w->exclusions = new GroupFilterTable(f->body_count);
+            w->exclusions->DisableCollision(j.a, j.b);
+        }
+    }
     w->ids.resize(f->body_count);
     for (unsigned i = 0; i < f->body_count; i++)
         if (!w->add(i, f->bodies[i])) {
@@ -163,11 +186,26 @@ void *create(const Fixture *f, uint32_t threads, char *reason) {
     const auto &lock = w->physics.GetBodyLockInterfaceNoLock();
     for (unsigned i = 0; i < f->joint_count; i++) {
         const auto &j = f->joints[i];
+        Body &a = *lock.TryGetBody(w->ids[j.a]), &b = *lock.TryGetBody(w->ids[j.b]);
+        if (j.kind == Revolute) {
+            HingeConstraintSettings h;
+            h.mSpace = EConstraintSpace::LocalToBodyCOM;
+            h.mPoint1 = RVec3(vec(j.anchor_a));
+            h.mPoint2 = RVec3(vec(j.anchor_b));
+            h.mHingeAxis1 = h.mHingeAxis2 = vec(j.axis);
+            h.mNormalAxis1 = h.mNormalAxis2 = h.mHingeAxis1.GetNormalizedPerpendicular();
+            if (j.enable_limit) {
+                h.mLimitsMin = j.lower_limit;
+                h.mLimitsMax = j.upper_limit;
+            }
+            w->physics.AddConstraint(h.Create(a, b));
+            continue;
+        }
         PointConstraintSettings c;
         c.mSpace = EConstraintSpace::LocalToBodyCOM;
         c.mPoint1 = RVec3(vec(j.anchor_a));
         c.mPoint2 = RVec3(vec(j.anchor_b));
-        w->physics.AddConstraint(c.Create(*lock.TryGetBody(w->ids[j.a]), *lock.TryGetBody(w->ids[j.b])));
+        w->physics.AddConstraint(c.Create(a, b));
     }
     w->physics.OptimizeBroadPhase();
     return w.release();
@@ -177,7 +215,7 @@ void destroy(void *p) {
 }
 int step(void *p, float dt) {
     auto &w = *static_cast<World *>(p);
-    return w.physics.Update(dt, 1, &w.temp, w.jobs.get()) == EPhysicsUpdateError::None;
+    return w.physics.Update(dt, w.collision_steps, &w.temp, w.jobs.get()) == EPhysicsUpdateError::None;
 }
 int command(void *p, const TickCommand *c) {
     auto &w = *static_cast<World *>(p);
@@ -340,7 +378,8 @@ int diff_worker() {
             shape = cook(MeshShapeSettings(std::move(verts), std::move(tris)));
         }
         if (!shape) {
-            std::fprintf(stderr, "jolt diff-worker: shape creation failed at body %u (%s)\n", i, kind.c_str());
+            std::fprintf(stderr, "jolt diff-worker: shape creation failed at body %u (%s)\n", i,
+                         kind.c_str());
             return 3;
         }
         EMotionType motion = is_static ? EMotionType::Static : EMotionType::Dynamic;
@@ -358,8 +397,8 @@ int diff_worker() {
             b.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
             b.mMassPropertiesOverride.mMass = mass;
         }
-        w.ids[i] = w.physics.GetBodyInterface().CreateAndAddBody(
-            b, is_static ? EActivation::DontActivate : EActivation::Activate);
+        w.ids[i] = w.physics.GetBodyInterface().CreateAndAddBody(b, is_static ? EActivation::DontActivate
+                                                                              : EActivation::Activate);
         if (w.ids[i].IsInvalid()) {
             std::fprintf(stderr, "jolt diff-worker: CreateAndAddBody failed at %u\n", i);
             return 3;
@@ -440,6 +479,11 @@ int main(int argc, char **argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--diff-worker") == 0) {
         result = diff_worker();
     } else {
+#ifdef JPH_CROSS_PLATFORM_DETERMINISTIC
+        std::fprintf(stderr, "Jolt CROSS_PLATFORM_DETERMINISTIC=ON\n");
+#else
+        std::fprintf(stderr, "Jolt CROSS_PLATFORM_DETERMINISTIC=OFF\n");
+#endif
         const Adapter engine{"jolt", 3, create, destroy, command, step, read_states, query};
         result = benchmark_main(argc, argv, &engine, 1);
     }

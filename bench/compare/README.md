@@ -1,7 +1,7 @@
 # Cross-Engine Physics Benchmark
 
 This isolated workspace compares seven engine columns using six adapters. The C17 driver owns
-all 26 Tier-1 workloads, commands, timing, independent double-precision checks and output.
+26 core and seven extended workloads, commands, timing, independent double-precision checks and output.
 Rust and CMake compile the same [source list](common/sources.txt). The Rust lockfile is local to
 this workspace. No root workspace features or dependencies are changed.
 
@@ -40,20 +40,46 @@ reports `missing` for PhysX. Default Cargo features enable Rapier parallelism an
 parallelism emits a missing 8T row. Baryx uses the inline scheduler or a resident pool. Rapier
 steps in a dedicated Rayon pool. Jolt counts the calling thread in its job budget. Box2D and
 Box3D verify the SDK worker count and use four substeps. PhysX uses its TGS solver (`PxSolverType::Tgs`)
-with an inline dispatcher for 1T or eight dispatcher workers for 8T. The default preset uses each
-engine's normal joint settings with no extra grid solver budget.
+with an inline dispatcher for 1T or eight dispatcher workers for 8T.
 
-All physics executables accept `--suite core|quick|queries|sim`, `--scenario NAME`, `--quick`,
+All physics executables accept `--suite core|quick|queries|sim|extended|all`,
+`--preset default|matched`, `--scenario NAME`, `--quick`,
 `--soak` and `--json`. The Rust runner accepts `--engine all|baryx|rapier|physx`. A native
 executable selects its own engine. Scenario names are case sensitive. With no flags the runner
 prints the core suite in Markdown. A completed invocation returns zero even when a gate rejects
 a row. Inspect every status. Invalid options and empty selections return a nonzero exit code.
 
+The default `core` suite keeps the original 26 scenarios. `quick` selects the same 26 with the short
+profile. `extended` selects just the seven additional 3D scenarios and `all` selects all 33.
+`queries` and `sim` select all nine standalone query and 24 simulation scenarios respectively.
+A scenario name alone searches both suites. An explicit suite also filters a named scenario.
+
+## Solver presets
+
+The default preset keeps the adapter's stock solver budget. The matched preset increases selected
+budgets to target comparable stability. Both tracks use the same geometry, commands, timing and gates.
+Iteration counts have different meanings across engines. Compare speeds within a track and inspect
+quality before drawing conclusions.
+
+| Adapter | default | matched |
+|---|---|---|
+| Baryx | Default TGS Soft, four substeps | Same |
+| Jolt | One collision step | Four collision steps per update |
+| PhysX | TGS, 4 position and 1 velocity iteration | TGS, 8 and 4 iterations, two half-duration simulate/fetch pairs |
+| Rapier 2D and 3D | Default integration parameters | 8 solver iterations, 2 internal PGS iterations |
+| Box2D and Box3D | Four substeps | Same |
+
+For both presets Jolt uses `min(0.05 m, 0.25 × minimum half-extent)` for box convex radius,
+preserving outer dimensions including the 20 mm wall. Hull radius uses the minimum full extent
+of the vertex bounds in the same formula. CMake defaults `CROSS_PLATFORM_DETERMINISTIC` to `ON`.
+Configure with `-DCROSS_PLATFORM_DETERMINISTIC=OFF` to disable it. Jolt prints the compiled mode
+to stderr. Keep these builds in separate reports.
+
 ## Timing contract
 
 All adapters receive the [same descriptors](common/protocol.h) in metres, kilograms and seconds.
 Simulation uses f32 at 60 Hz, gravity along negative Y at 9.81 m/s², friction 0.6, zero restitution
-and zero damping. CCD uses zero gravity. Sleep and bullet flags are scenario-specific. Shape
+and zero damping. The original CCD-Wall uses zero gravity. Sleep and bullet flags are scenario-specific. Shape
 vertices and triangle indices are borrowed during setup. A compound uses one body with multiple
 local shapes. C issues commands against stable slots and assigns each new generation a unique ID.
 
@@ -65,9 +91,9 @@ local shapes. C issues commands against stable slots and assigns each new genera
 
 Quick keeps the full population, geometry and thread matrix. Use it for smoke checks only.
 It may end before terrain impact or a full rotation. `--suite quick` selects the whole short
-matrix. `--quick` also works with a single scenario or suite filter. Soak and quick are mutually
+core matrix. `--quick` also works with a single scenario or suite filter. Soak and quick are mutually
 exclusive. Core Tumbler measures 720 ticks for a full turn. Core and soak RainChurn warm up for
-320 ticks to replace every slot. CCD measures one simultaneous 10,000-projectile step in every
+320 ticks to replace every slot. CCD-Wall measures one simultaneous 10,000-projectile step in every
 profile. Its p50 and p99 describe that single sample.
 
 The timer covers target submission, destruction, insertion, attachment and a completed step.
@@ -119,9 +145,29 @@ extruded along Z. The Oracle computes vertical penetration on each intersected s
 clipping projected box or hull edges and evaluating circular support for spheres and capsules.
 A MeshDrop body resting more than 30 mm above support for 60 tail ticks fails.
 
+## Extended scenarios
+
+Run `physics-compare --engine rapier --suite extended --preset matched --quick --json` for a short
+run. All five simulations run at 1T and 8T. Each standalone query runs at 1T. Every simulated
+body undergoes the same per-tick identity, finite state and rotation checks as the core suite.
+
+| Scenario | Workload and acceptance |
+|---|---|
+| 3D-ConvexHullPile-2k | 2,000 hulls on a 50 × 50 m floor. Sixteen irregular 32-vertex variants with volume-derived density. No escapes. At the end of normal and soak runs each centre must be ≤5 m high and speed ≤2 m/s. |
+| 3D-CompoundPile-2k | 2,000 L-shaped compounds with three offset boxes apiece. Same floor and escape bounds. |
+| 3D-RagdollPile-100 | Four staggered layers of 25 ragdolls. Each has a two-box pelvis/torso rigid body, head and eight limb segments. Five spherical joints at the neck, shoulders and hips, four limited hinges at elbows and knees. Only connected pairs suppress contact. All 900 anchors are checked every tick for RMS ≤15 mm and maximum ≤60 mm. |
+| 3D-HighSpeed-DynamicWall | 64 bullet spheres and boxes at 120 m/s strike 500 dynamic bricks. No centre below the floor or past the rear wall. At least 20 bricks must move horizontally over 0.1 m in one frame relative to spawn. The peak count is recorded in `impacts`. Timing starts with tick one. |
+| 3D-RayDiagonal-50k | 10,000 normalized diagonal rays of 20–80 m against the 50,000-box grid. 34.75% misses. Double-precision 3D grid DDA and slab intersections. |
+| 3D-RayMeshDiag-128k | 10,000 oblique and grazing rays over the original 256 × 256 terrain. Double-precision XZ grid DDA and Möller–Trumbore intersections against both indexed triangles. |
+| 3D-QueryChurn-2k | 2,048 moving boxes in a walled arena. Each timed sample includes one step and 1,000 diagonal rays. Readback and double-precision ray tests against post-step oriented boxes, walls and floor run outside timing, including during warm-up. Reported in ms per tick. |
+
+The three piles require all centres within ±25 m horizontally and 0–12 m vertically at every tick.
+Quick runs can end during the fall. All three ray workloads require exact hit/miss parity and
+absolute closest-distance error ≤1 mm on every ray.
+
 ## Spatial queries
 
-Each row is 1T with 10,000 deterministic queries per batch. The [query Oracle](common/queries.c)
+Each standalone row is 1T with 10,000 deterministic queries per batch. The [query Oracle](common/queries.c)
 uses double precision and fixture geometry only. Downward casts select the nearest surface across
 candidate layers. Misses, unexpected hits, non-finite distances, duplicate IDs and overflow fail.
 
@@ -158,6 +204,9 @@ It separates profiles, presets, workloads and thread counts, takes medians over 
 and excludes the whole entry if any repeat failed. Bold marks the lowest eligible value among
 at least two passing engines. An absent applicable column shows MISSING. Inapplicable dimensions
 show a dash. The excluded-results table preserves reasons, including setup failures.
+Each timed quality failure remains visible in its cell, for example `FAIL (1.2900 / 1.5200; pen=22.4mm)`
+or `FAIL (454.30; mis=12)`. These raw measurements never qualify for bold. Failures without usable
+timing retain their status label. The JSON keeps all numeric metrics for each repeat.
 
 ## Verim math
 

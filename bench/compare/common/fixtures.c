@@ -1,19 +1,38 @@
 #include "internal.h"
 
-const Scenario scenarios[] = {
-    {"3D-Pyramid-5k", Pyramid, 3, 5001, 8},      {"3D-Stacks-5k", Stacks, 3, 5001, 8},
-    {"3D-Sleeping-50k", Sleeping, 3, 50201, 1},  {"3D-JointGrid-10k", Grid, 3, 10000, 8},
-    {"3D-ManyIslands-4k", Many, 3, 4352, 8},     {"3D-OneIsland-4k", One, 3, 4352, 8},
-    {"3D-Tumbler-2k", Tumbler, 3, 2001, 8},      {"3D-MixedMesh-2k", Mixed, 3, 2049, 8},
-    {"3D-MeshDrop-4k", DropMesh, 3, 4097, 8},    {"3D-HeavyOnLight-100", Heavy, 3, 513, 8},
-    {"3D-RainChurn-2k", Rain, 3, 2049, 8},       {"3D-CCD-Wall", Wall, 3, 10001, 1},
-    {"2D-Pyramid-500", Pyramid, 2, 529, 8},      {"2D-Sleeping-10k", Sleeping, 2, 10201, 1},
-    {"2D-JointGrid-10k", Grid, 2, 10000, 8},     {"2D-Tumbler-1k", Tumbler, 2, 1025, 8},
-    {"2D-HeavyOnLight-100", Heavy, 2, 513, 8},   {"2D-RainChurn-1k", Rain, 2, 1025, 8},
-    {"2D-CCD-Wall", Wall, 2, 10001, 1},          {"3D-Raycast-50k", Rays, 3, 50000, 1},
-    {"3D-RayMesh-128k", TerrainRay, 3, 1, 1},    {"3D-CapsuleSweep-50k", Sweep, 3, 50000, 1},
-    {"3D-BoxOverlap-50k", Overlap, 3, 50000, 1}, {"2D-Raycast-10k", Rays, 2, 10000, 1},
-    {"2D-CapsuleSweep-10k", Sweep, 2, 10000, 1}, {"2D-BoxOverlap-10k", Overlap, 2, 10000, 1}};
+const Scenario scenarios[] = {{"3D-Pyramid-5k", Pyramid, 3, 5001, 8},
+                              {"3D-Stacks-5k", Stacks, 3, 5001, 8},
+                              {"3D-Sleeping-50k", Sleeping, 3, 50201, 1},
+                              {"3D-JointGrid-10k", Grid, 3, 10000, 8},
+                              {"3D-ManyIslands-4k", Many, 3, 4352, 8},
+                              {"3D-OneIsland-4k", One, 3, 4352, 8},
+                              {"3D-Tumbler-2k", Tumbler, 3, 2001, 8},
+                              {"3D-MixedMesh-2k", Mixed, 3, 2049, 8},
+                              {"3D-MeshDrop-4k", DropMesh, 3, 4097, 8},
+                              {"3D-HeavyOnLight-100", Heavy, 3, 513, 8},
+                              {"3D-RainChurn-2k", Rain, 3, 2049, 8},
+                              {"3D-CCD-Wall", Wall, 3, 10001, 1},
+                              {"2D-Pyramid-500", Pyramid, 2, 529, 8},
+                              {"2D-Sleeping-10k", Sleeping, 2, 10201, 1},
+                              {"2D-JointGrid-10k", Grid, 2, 10000, 8},
+                              {"2D-Tumbler-1k", Tumbler, 2, 1025, 8},
+                              {"2D-HeavyOnLight-100", Heavy, 2, 513, 8},
+                              {"2D-RainChurn-1k", Rain, 2, 1025, 8},
+                              {"2D-CCD-Wall", Wall, 2, 10001, 1},
+                              {"3D-Raycast-50k", Rays, 3, 50000, 1},
+                              {"3D-RayMesh-128k", TerrainRay, 3, 1, 1},
+                              {"3D-CapsuleSweep-50k", Sweep, 3, 50000, 1},
+                              {"3D-BoxOverlap-50k", Overlap, 3, 50000, 1},
+                              {"2D-Raycast-10k", Rays, 2, 10000, 1},
+                              {"2D-CapsuleSweep-10k", Sweep, 2, 10000, 1},
+                              {"2D-BoxOverlap-10k", Overlap, 2, 10000, 1},
+                              {"3D-ConvexHullPile-2k", HullPile, 3, 2001, 8},
+                              {"3D-CompoundPile-2k", CompoundPile, 3, 2001, 8},
+                              {"3D-RagdollPile-100", Ragdolls, 3, 1001, 8},
+                              {"3D-HighSpeed-DynamicWall", DynamicWall, 3, 566, 8},
+                              {"3D-RayDiagonal-50k", Diagonal, 3, 50000, 1},
+                              {"3D-RayMeshDiag-128k", MeshDiagonal, 3, 1, 1},
+                              {"3D-QueryChurn-2k", QueryChurn, 3, 2053, 8}};
 const size_t scenario_count = sizeof scenarios / sizeof *scenarios;
 static const float octahedron[][3] = {{.4f, 0, 0},  {-.4f, 0, 0}, {0, .4f, 0},
                                       {0, -.4f, 0}, {0, 0, .4f},  {0, 0, -.4f}};
@@ -158,6 +177,189 @@ static void tumbler(Scene *s, int three) {
              .15f);
     }
 }
+static double sample(uint32_t *seed) {
+    *seed = *seed * 1664525u + 1013904223u;
+    return (*seed >> 8) / 16777216.0;
+}
+/* Each point lies on a strictly convex ellipsoid. Sum tetrahedra from the
+   origin to supporting triangles once per variant for density-only APIs. */
+static float hull_density(const float v[][3]) {
+    double volume = 0;
+    for (int i = 0; i < 30; i++)
+        for (int j = i + 1; j < 31; j++)
+            for (int k = j + 1; k < 32; k++) {
+                double a[3], b[3];
+                for (int c = 0; c < 3; c++) {
+                    a[c] = (double)v[j][c] - v[i][c];
+                    b[c] = (double)v[k][c] - v[i][c];
+                }
+                double n[] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                              a[0] * b[1] - a[1] * b[0]};
+                double d = 0;
+                for (int c = 0; c < 3; c++)
+                    d += n[c] * v[i][c];
+                int face = 1;
+                for (int m = 0; m < 32 && face; m++) {
+                    if (m == i || m == j || m == k)
+                        continue;
+                    double p = 0;
+                    for (int c = 0; c < 3; c++)
+                        p += n[c] * v[m][c];
+                    if ((p - d) * d > 0)
+                        face = 0;
+                }
+                if (face)
+                    volume += fabs(d) / 6;
+            }
+    return (float)(1 / volume);
+}
+static int pile(Scene *s) {
+    uint32_t seed = 721;
+    float density[16];
+    if (s->work == HullPile) {
+        s->vertices = calloc(16 * 32, sizeof *s->vertices);
+        if (!s->vertices)
+            return 0;
+        for (unsigned h = 0; h < 16; h++) {
+            double rx = .31 + .09 * sample(&seed);
+            double ry = .3 + .1 * sample(&seed);
+            for (unsigned j = 0; j < 32; j++) {
+                double y = (j + .2 + .6 * sample(&seed)) / 16 - 1;
+                double angle = 2.399963229728653 * j + .45 * sample(&seed) + h;
+                double r = sqrt(1 - y * y);
+                float *v = s->vertices[h * 32 + j];
+                v[0] = (float)(rx * r * cos(angle));
+                v[1] = (float)(ry * y);
+                v[2] = (float)(.37 * r * sin(angle));
+            }
+            density[h] = hull_density((const float (*)[3])(s->vertices + h * 32));
+        }
+    }
+    for (unsigned i = 0; i < 2000; i++) {
+        float x = (i % 16 - 7.5f) * .86f + .18f * (i / 256 % 2);
+        float z = (i / 16 % 16 - 7.5f) * .86f + .12f * (i / 256 % 3);
+        float y = .52f + .88f * (i / 256);
+        if (s->work == HullPile) {
+            unsigned h = (i * 7 + i / 16) % 16;
+            BodyDesc *d = body(s, i + 1, Dynamic, x, y, z, ConvexHull, .4f, 0, 0);
+            d->density = density[h];
+            s->shapes[i + 1].vertices = (const float (*)[3])(s->vertices + h * 32);
+            s->shapes[i + 1].vertex_count = 32;
+        } else {
+            BodyDesc *d = body(s, i + 1, Dynamic, x, y, z, Compound, .18f, .18f, .23f);
+            d->density /= 3;
+            d->shape_count = 3;
+            ShapeDesc *child = s->shapes + s->fixture.body_count + i * 3;
+            d->shapes = child;
+            for (int j = 0; j < 3; j++) {
+                child[j] = (ShapeDesc){.kind = Box,
+                                       .half = {.18f, .18f, .23f},
+                                       .offset = {j == 1 ? .24f : -.12f, j == 2 ? .24f : -.12f, 0}};
+            }
+            d->angular[1] = (float)(sample(&seed) - .5);
+        }
+    }
+    return 1;
+}
+/* Root is one rigid torso/pelvis with two equal-volume boxes and COM at the origin. */
+static void ragdolls(Scene *s) {
+    for (unsigned i = 0; i < 100; i++) {
+        unsigned root = 1 + 10 * i, layer = i / 25;
+        float x = (i % 5 - 2.f) * 1.18f + .32f * (layer % 2);
+        float y = 1.27f + layer * 2.1f;
+        float z = (i / 5 % 5 - 2.f) * .7f + .21f * (layer % 2);
+        BodyDesc *d = body(s, root, Dynamic, x, y, z, Compound, .19f, .15f, .12f);
+        ShapeDesc *parts = s->shapes + s->fixture.body_count + 2 * i;
+        d->shape_count = 2;
+        d->shapes = parts;
+        d->mass = 4;
+        d->density *= 2;
+        for (int j = 0; j < 2; j++)
+            parts[j] =
+                (ShapeDesc){.kind = Box, .half = {.19f, .15f, .12f}, .offset = {0, j ? .15f : -.15f, 0}};
+        d->linear[2] = i % 2 ? .6f : -.6f;
+        body(s, root + 1, Dynamic, x, y + .45f, z, Sphere, .14f, 0, 0);
+        joint(s, root, root + 1);
+        for (unsigned limb = 0; limb < 4; limb++) {
+            unsigned upper = root + 2 + 2 * limb;
+            int arm = limb < 2;
+            float sign = limb % 2 ? 1.f : -1.f;
+            float dx = sign * (arm ? .31f : .105f), dy = arm ? .10f : -.5f;
+            float r = arm ? .07f : .086f;
+            body(s, upper, Dynamic, x + dx, y + dy, z, Capsule, r, .19f - r, 0);
+            body(s, upper + 1, Dynamic, x + dx, y + dy - .4f, z, Capsule, r, .19f - r, 0);
+            joint(s, root, upper);
+            JointDesc *socket = s->joints + s->fixture.joint_count - 1;
+            socket->anchor_a[0] = dx;
+            socket->anchor_a[1] = dy + .2f;
+            socket->anchor_b[0] = 0;
+            socket->anchor_b[1] = .2f;
+            joint(s, upper, upper + 1);
+            JointDesc *hinge = s->joints + s->fixture.joint_count - 1;
+            hinge->kind = Revolute;
+            hinge->axis[0] = 1;
+            hinge->enable_limit = 1;
+            hinge->lower_limit = arm ? -2.3f : -.08f;
+            hinge->upper_limit = arm ? .08f : 2.3f;
+        }
+    }
+}
+static void dynamic_wall(Scene *s) {
+    body(s, 1, Static, 0, 10, 3, Box, 30, 10, 1);
+    for (unsigned i = 0; i < 500; i++)
+        body(s, 2 + i, Dynamic, (i % 25 - 12.f) * .8f + .4f * (i / 25 % 2), .2f + .4f * (i / 25), 0, Box,
+             .399f, .2f, .22f);
+    for (unsigned i = 0; i < 64; i++) {
+        BodyDesc *d = body(s, 502 + i, Dynamic, (i % 8 - 3.5f) * 2.4f, .6f + .9f * (i / 8), -3.f,
+                           i % 2 ? Sphere : Box, .14f, i % 2 ? 0 : .14f, i % 2 ? 0 : .14f);
+        d->is_bullet = 1;
+        d->linear[2] = 120;
+    }
+}
+static void diagonal(Scene *s) {
+    uint32_t seed = 49197;
+    for (unsigned i = 0; i < s->fixture.queries.count; i++) {
+        Query *q = s->queries + i;
+        double angle = 6.283185307179586 * sample(&seed);
+        double slope = s->work == MeshDiagonal ? .085 + .33 * sample(&seed) : .22 + .88 * sample(&seed);
+        double scale = 1 / sqrt(1 + slope * slope);
+        q->direction[0] = (float)(cos(angle) * scale);
+        q->direction[1] = (float)(-slope * scale);
+        q->direction[2] = (float)(sin(angle) * scale);
+        q->length = (float)(20 + 60 * sample(&seed));
+        if (s->work == QueryChurn) {
+            q->origin[0] = (float)(12 * sample(&seed) - 6);
+            q->origin[1] = 8;
+            q->origin[2] = (float)(12 * sample(&seed) - 6);
+        } else if (s->work == MeshDiagonal) {
+            q->origin[0] = (float)(256 * sample(&seed));
+            q->origin[1] = (float)(1 + 6 * sample(&seed));
+            q->origin[2] = (float)(256 * sample(&seed));
+        } else {
+            q->origin[0] = (float)(248 * sample(&seed));
+            q->origin[1] = (float)(24 + 5 * sample(&seed));
+            q->origin[2] = (float)(198 * sample(&seed));
+        }
+    }
+}
+static void churn(Scene *s) {
+    uint32_t seed = 6203;
+    for (unsigned i = 0; i < 4; i++) {
+        float side = i % 2 ? 6.75f : -6.75f;
+        body(s, i + 1, Static, i < 2 ? side : 0, 3.5f, i < 2 ? 0 : side, Box, i < 2 ? .25f : 6.5f, 3.5f,
+             i < 2 ? 6.5f : .25f);
+    }
+    for (unsigned i = 0; i < 2048; i++) {
+        BodyDesc *d = body(s, i + 5, Dynamic, (i % 16 - 7.5f) * .78f, .45f + .74f * (i / 256),
+                           (i / 16 % 16 - 7.5f) * .78f, Box, .29f, .24f, .31f);
+        for (int k = 0; k < 3; k++) {
+            d->linear[k] = (float)(6 * sample(&seed) - 3);
+            d->angular[k] = (float)(4 * sample(&seed) - 2);
+        }
+    }
+    s->fixture.queries = (QueryBatch){Raycast, CHURN_RAYS, s->queries};
+    diagonal(s);
+}
 static void spatial(Scene *s, int three) {
     Fixture *f = &s->fixture;
     f->queries = (QueryBatch){s->work == Sweep     ? CapsuleSweep
@@ -165,12 +367,16 @@ static void spatial(Scene *s, int three) {
                                                    : Raycast,
                               BATCH, s->queries};
     unsigned width = three ? 125 : 100;
-    if (s->work != TerrainRay)
+    if (s->work != TerrainRay && s->work != MeshDiagonal)
         for (unsigned i = 0; i < f->body_count; i++) {
             int round = s->work == Overlap && i % 3 == 1;
             body(s, i, Static, 2.f * (i % width), 4.f * (three ? i / 12500 : i / 100),
                  three ? 2.f * (i / 125 % 100) : 0, round ? Sphere : Box, .5f, round ? 0 : .5f, .5f);
         }
+    if (s->work == Diagonal || s->work == MeshDiagonal) {
+        diagonal(s);
+        return;
+    }
     uint32_t rng = 20261224;
     for (unsigned i = 0; i < BATCH; i++) {
         rng = rng * 1664525u + 1013904223u;
@@ -203,7 +409,10 @@ int generate(Scene *s, const Scenario *r) {
     unsigned n = r->count;
     int three = r->dimension == 3;
     s->bodies = calloc(n, sizeof *s->bodies);
-    s->shapes = calloc(n + 6, sizeof *s->shapes);
+    s->shapes = calloc(n + (r->work == CompoundPile ? 6000
+                            : r->work == Ragdolls   ? 200
+                                                    : 6),
+                       sizeof *s->shapes);
     s->joints = calloc(n * 2, sizeof *s->joints);
     s->queries = calloc(BATCH, sizeof *s->queries);
     if (!s->bodies || !s->shapes || !s->joints || !s->queries)
@@ -211,11 +420,11 @@ int generate(Scene *s, const Scenario *r) {
     s->fixture = (Fixture){.body_count = n,
                            .dimension = r->dimension,
                            .gravity = r->work == Wall ? 0 : -9.81f,
-                           .bullets = r->work == Wall,
+                           .bullets = r->work == Wall || r->work == DynamicWall,
                            .bodies = s->bodies,
                            .joints = s->joints};
     if (r->work >= Rays) {
-        if (r->work == TerrainRay && !terrain(s, 256))
+        if ((r->work == TerrainRay || r->work == MeshDiagonal) && !terrain(s, 256))
             return 0;
         spatial(s, three);
         return 1;
@@ -223,6 +432,19 @@ int generate(Scene *s, const Scenario *r) {
     body(s, 0, Static, 0, -.5f, 0, Box, three ? 256 : 2048, .5f, 256);
     unsigned next = 1;
     switch (r->work) {
+    case HullPile:
+    case CompoundPile:
+        body(s, 0, Static, 0, -.5f, 0, Box, 25, .5f, 25);
+        return pile(s);
+    case Ragdolls:
+        ragdolls(s);
+        break;
+    case DynamicWall:
+        dynamic_wall(s);
+        break;
+    case QueryChurn:
+        churn(s);
+        break;
     case Grid:
         grid(s);
         break;

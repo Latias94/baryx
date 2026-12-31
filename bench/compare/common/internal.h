@@ -17,7 +17,14 @@ typedef enum {
     Heavy,
     Rain,
     Wall,
+    HullPile,
+    CompoundPile,
+    Ragdolls,
+    DynamicWall,
+    QueryChurn,
     Rays,
+    Diagonal,
+    MeshDiagonal,
     TerrainRay,
     Sweep,
     Overlap
@@ -29,6 +36,8 @@ typedef struct {
 } Scenario;
 extern const Scenario scenarios[];
 extern const size_t scenario_count;
+#define CORE_COUNT 26
+#define CHURN_RAYS 1000
 #define BATCH 10000
 #define DT (1.0f / 60.0f)
 typedef struct {
@@ -51,17 +60,20 @@ typedef struct {
     double distance;
     uint32_t count, ids[16];
 } Expected;
+double ray_box(const double origin[3], const double dir[3], const double half[3], double length);
 void query_oracle(const Scene *, Expected *);
 int check_hit(const Expected *, Hit *, QueryKind, double *max_error);
 double terrain_depth(const Scene *, const State *, const ShapeDesc *);
 
 typedef struct {
     double peak_mm, tail_mm, drift, rms_mm, anchor_mm, moving, speed, error_mm, drop;
+    double final_height, final_speed;
     uint32_t awake, escapes, mismatches, stale, tunnels, impacts;
     const char *failure;
 } Quality;
 typedef struct Oracle Oracle;
 Oracle *oracle_create(const Scene *);
+void check_churn(const Oracle *, const Scene *, Hit *, Quality *);
 void oracle_free(Oracle *);
 void observe(Oracle *, const Scene *, const State *, Quality *, uint32_t tick, int tail, int last);
 int audit(const Scene *, const Adapter *, void *, Quality *);

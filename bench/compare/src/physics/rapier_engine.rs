@@ -7,6 +7,38 @@ pub fn build(f: &p::Fixture, t: u32) -> p::Result<Box<dyn p::Engine>> {
         d2::build(f, t)
     }
 }
+fn joint3(j: &p::Joint) -> rapier3d::prelude::GenericJoint {
+    use rapier3d::prelude::*;
+    let a = Vector::from_array(j.anchor_a);
+    let b = Vector::from_array(j.anchor_b);
+    if j.kind == p::REVOLUTE {
+        let mut hinge = RevoluteJointBuilder::new(Vector::from_array(j.axis))
+            .local_anchor1(a)
+            .local_anchor2(b)
+            .contacts_enabled(j.collide != 0);
+        if j.enable_limit != 0 {
+            hinge = hinge.limits([j.lower_limit, j.upper_limit]);
+        }
+        hinge.into()
+    } else {
+        SphericalJointBuilder::new()
+            .local_anchor1(a)
+            .local_anchor2(b)
+            .contacts_enabled(j.collide != 0)
+            .into()
+    }
+}
+fn joint2(j: &p::Joint) -> rapier2d::prelude::GenericJoint {
+    use rapier2d::prelude::*;
+    let mut hinge = RevoluteJointBuilder::new()
+        .local_anchor1(Vector::new(j.anchor_a[0], j.anchor_a[1]))
+        .local_anchor2(Vector::new(j.anchor_b[0], j.anchor_b[1]))
+        .contacts_enabled(j.collide != 0);
+    if j.enable_limit != 0 {
+        hinge = hinge.limits([j.lower_limit, j.upper_limit]);
+    }
+    hinge.into()
+}
 macro_rules! adapter {
     ($module:ident,$rapier:ident,$vec:expr,$array:expr,$rot:expr,$outrot:expr,$ang:expr,$outang:expr,$joint:ident) => {
         mod $module {
@@ -75,6 +107,10 @@ macro_rules! adapter {
                     return Err("missing: Rapier parallel feature disabled".into());
                 }
                 let mut world = PhysicsWorld::new();
+                if f.preset == p::MATCHED {
+                    world.integration_parameters.num_solver_iterations = 8;
+                    world.integration_parameters.num_internal_pgs_iterations = 2;
+                }
                 world.gravity = Vector::Y * f.gravity;
                 let ids = f
                     .bodies()
@@ -85,17 +121,14 @@ macro_rules! adapter {
                     world.insert_impulse_joint(
                         ids[j.a as usize],
                         ids[j.b as usize],
-                        $joint::new()
-                            .local_anchor1(vector(j.anchor_a))
-                            .local_anchor2(vector(j.anchor_b))
-                            .contacts_enabled(j.collide != 0),
+                        super::$joint(j),
                     );
                 }
                 #[cfg(feature = "parallel")]
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(t as usize)
                     .build()?;
-                if f.queries.kind != 0 {
+                if f.queries.kind != 0 && f.bodies().iter().all(|b| b.body_type == p::STATIC) {
                     world.detect_collisions(&(), &());
                 }
                 Ok(Box::new(Rapier {
@@ -213,7 +246,7 @@ adapter!(
     |q: &Rotation| q.to_array(),
     Vector::from_array,
     |v: Vector| v.to_array(),
-    SphericalJointBuilder
+    joint3
 );
 adapter!(
     d2,
@@ -224,5 +257,5 @@ adapter!(
     |q: &Rotation| [q.re, q.im, 0., 0.],
     |v: [f32; 3]| v[2],
     |w| [0., 0., w],
-    RevoluteJointBuilder
+    joint2
 );

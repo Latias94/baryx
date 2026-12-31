@@ -15,6 +15,7 @@ impl Drop for Actor {
     }
 }
 struct World {
+    matched: bool,
     actors: Vec<Option<Actor>>,
     joints: Vec<NonNull<PxJoint>>,
     scene: *mut PxScene,
@@ -84,6 +85,7 @@ unsafe extern "C" fn filter(info: *mut FilterShaderCallbackInfo) -> PxFilterFlag
 }
 pub fn build(f: &Fixture, t: u32) -> Result<Box<dyn Engine>> {
     let mut w = World {
+        matched: f.preset == MATCHED,
         actors: Vec::with_capacity(f.body_count as usize),
         joints: vec![],
         scene: null_mut(),
@@ -120,14 +122,28 @@ pub fn build(f: &Fixture, t: u32) -> Result<Box<dyn Engine>> {
             w.actors.push(Some(actor));
         }
         for j in f.joints() {
-            let ptr = phys_PxSphericalJointCreate(
-                physics,
-                w.actor(j.a)?,
-                &at(j.anchor_a),
-                w.actor(j.b)?,
-                &at(j.anchor_b),
-            );
-            let joint = NonNull::new(ptr.cast::<PxJoint>()).ok_or("spherical joint rejected")?;
+            let (a, b) = (w.actor(j.a)?, w.actor(j.b)?);
+            let (mut fa, mut fb) = (at(j.anchor_a), at(j.anchor_b));
+            let ptr = if j.kind == REVOLUTE {
+                let [x, y, z, w] =
+                    glam::Quat::from_rotation_arc(glam::Vec3::X, j.axis.into()).to_array();
+                fa.q = PxQuat { x, y, z, w };
+                fb.q = fa.q;
+                let hinge = phys_PxRevoluteJointCreate(physics, a, &fa, b, &fb);
+                if !hinge.is_null() && j.enable_limit != 0 {
+                    let limits = PxJointAngularLimitPair_new(j.lower_limit, j.upper_limit, -1.);
+                    PxRevoluteJoint_setLimit_mut(hinge, &limits);
+                    PxRevoluteJoint_setRevoluteJointFlag_mut(
+                        hinge,
+                        PxRevoluteJointFlag::LimitEnabled,
+                        true,
+                    );
+                }
+                hinge.cast::<PxJoint>()
+            } else {
+                phys_PxSphericalJointCreate(physics, a, &fa, b, &fb).cast()
+            };
+            let joint = NonNull::new(ptr).ok_or("joint rejected")?;
             PxJoint_setConstraintFlag_mut(
                 joint.as_ptr(),
                 PxConstraintFlag::CollisionEnabled,
@@ -262,6 +278,9 @@ impl World {
                 if d.body_type == KINEMATIC {
                     PxRigidBody_setRigidBodyFlag_mut(body, PxRigidBodyFlag::Kinematic, true);
                 } else {
+                    if self.matched {
+                        PxRigidDynamic_setSolverIterationCounts_mut(rb, 8, 4);
+                    }
                     if !PxRigidBodyExt_updateMassAndInertia_1(body, d.density, null(), false) {
                         return Err("mass calculation failed".into());
                     }
@@ -293,14 +312,23 @@ impl Engine for World {
         let mut error = 0;
         // SAFETY: block for completion before any readback or mutation.
         unsafe {
-            if PxScene_simulate_mut(self.scene, dt, null_mut(), null_mut(), 0, true)
-                && PxScene_fetchResults_mut(self.scene, true, &mut error)
-                && error == 0
-            {
-                return Ok(());
+            let steps = if self.matched { 2 } else { 1 };
+            for _ in 0..steps {
+                if !PxScene_simulate_mut(
+                    self.scene,
+                    dt / steps as f32,
+                    null_mut(),
+                    null_mut(),
+                    0,
+                    true,
+                ) || !PxScene_fetchResults_mut(self.scene, true, &mut error)
+                    || error != 0
+                {
+                    return Err("PhysX simulate/fetch failed".into());
+                }
             }
         }
-        Err("PhysX simulate/fetch failed".into())
+        Ok(())
     }
     fn command(&mut self, c: &Command) -> Result {
         let first = c.first as usize;
