@@ -87,7 +87,7 @@ fn clip_prepared_large(
     clip_incident::<256>(a, b, face, limit, corners, defer_reduce, incident)
 }
 
-fn clip_incident<const N: usize>(
+pub(super) fn clip_incident<const N: usize>(
     a: Poly<'_>,
     b: Poly<'_>,
     face: FaceAxis,

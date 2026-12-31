@@ -17,7 +17,6 @@ mod types;
 mod tests;
 
 pub(crate) use capsule::segment_point;
-pub(crate) use mesh::BoxMeshContact;
 pub use mesh::{
     MeshContactScratch3d, collide_shape_trimesh_3d, collide_surface_3d,
     collide_surface_3d_with_options, collide_surface_3d_with_options_and_scratch,

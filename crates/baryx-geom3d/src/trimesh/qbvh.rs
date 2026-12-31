@@ -17,8 +17,8 @@ pub(super) const STACK: usize = 1 + MAX_DEPTH * 3;
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C, align(64))]
 pub(crate) struct Node {
-    pub(crate) lo: [[u16; 4]; 3],
-    pub(crate) hi: [[u16; 4]; 3],
+    // Low XYZ followed by high XYZ, in cooked wire order.
+    pub(crate) planes: [[[u16; 4]; 3]; 2],
     pub child: [u32; 4],
 }
 const _: () = assert!(size_of::<Node>() == 64);
@@ -259,8 +259,7 @@ impl Packet {
 }
 impl Node {
     pub(crate) const EMPTY_NODE: Self = Self {
-        lo: [[0; 4]; 3],
-        hi: [[0; 4]; 3],
+        planes: [[[0; 4]; 3]; 2],
         child: [EMPTY; 4],
     };
 }
@@ -577,8 +576,8 @@ impl Accel {
     fn encode_lane(&self, node: &mut Node, l: usize, id: u32, b: Aabb3) {
         node.child[l] = id;
         for k in 0..3 {
-            node.lo[k][l] = self.encode(k, xyz(b.min)[k], false);
-            node.hi[k][l] = self.encode(k, xyz(b.max)[k], true);
+            node.planes[0][k][l] = self.encode(k, xyz(b.min)[k], false);
+            node.planes[1][k][l] = self.encode(k, xyz(b.max)[k], true);
         }
     }
     fn encode(&self, k: usize, x: f32, upper: bool) -> u16 {
@@ -631,7 +630,7 @@ impl Accel {
                 s.mul(s.splat_f32(self.step[k] as f32), v),
             )
         };
-        (decode(&node.lo[k]), decode(&node.hi[k]))
+        (decode(&node.planes[0][k]), decode(&node.planes[1][k]))
     }
     pub fn is_in_vertex_cone(
         &self,
@@ -758,7 +757,7 @@ impl Accel {
                 continue;
             }
             let node = &self.nodes[id as usize];
-            let mask = s.aabb_overlap_u16x4(&node.lo, &node.hi, min_q, max_q);
+            let mask = s.aabb_overlap_u16x4(&node.planes[0], &node.planes[1], min_q, max_q);
             for l in (0..4).rev() {
                 if mask & (1 << l) != 0 && node.child[l] != EMPTY {
                     stack[len] = node.child[l];
@@ -831,7 +830,7 @@ impl Accel {
 pub struct MeshCandidateCache3d {
     asset: Weak<Accel>,
     pub(crate) patch_slot: Option<u8>,
-    pub(crate) standalone_patch: Option<alloc::boxed::Box<crate::manifold::BoxMeshContact>>,
+    pub(crate) standalone: Option<alloc::boxed::Box<crate::MeshContactScratch3d>>,
     pub(crate) plane: crate::manifold::WeldPlane,
     bounds: Aabb3,
     packets: [u32; 16],
@@ -1008,14 +1007,20 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
                 }
                 return;
             }
+            // Packet order is fixed inside the fat bounds. Exact lane masks
+            // identify the ordered, unfiltered weld group without a hash.
+            let previous = cache.masks;
             cache.active = 0;
             for (i, &id) in cache.packets[..cache.len].iter().enumerate() {
                 let mask = tree.packets[id as usize].overlaps(s, b, plane);
+                cache.masks[i] = mask as u8;
                 if mask != 0 {
                     cache.active |= 1 << i;
-                    cache.masks[i] = mask as u8;
                     packet(id, mask);
                 }
+            }
+            if previous != cache.masks {
+                cache.plane = Default::default();
             }
             cache.last_query = b;
             cache.last_plane = plane;

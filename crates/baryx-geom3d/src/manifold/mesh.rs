@@ -131,60 +131,17 @@ pub fn visit_cached_trimesh_3d(
     limit: f32,
     mode: SimdMode,
     cache: &mut MeshCandidateCache3d,
-    mut emit: impl FnMut(Manifold3d),
+    emit: impl FnMut(Manifold3d),
 ) {
-    let baked = a.baked();
-    if let Shape3d::Box(cube) = baked {
-        let key = box_mesh_key(cube.half_extents, limit, ta, tb);
-        if let Some(saved) = cache.standalone_patch.as_deref()
-            && saved.matches(mesh, key)
-        {
-            emit(saved.patch);
-            return;
-        }
-        let mut first = None;
-        let mut count = 0usize;
-        visit_clustered_with_options(
-            baked,
-            ta,
-            mesh,
-            tb,
-            limit,
-            mode,
-            ShapeQueryOptions3d::default(),
-            Some(cache),
-            &mut MeshContactScratch3d::default(),
-            |m| {
-                count += 1;
-                if count == 1 {
-                    first = Some(m);
-                }
-                emit(m);
-            },
-        );
-        if let Some(patch) = first
-            && count == 1
-        {
-            if let Some(saved) = cache.standalone_patch.as_deref_mut() {
-                saved.update(mesh, key, patch);
-            } else {
-                cache.standalone_patch = Some(Box::new(BoxMeshContact::new(mesh, key, patch)));
-            }
-        }
-        return;
-    }
-    visit_clustered_with_options(
-        baked,
-        ta,
-        mesh,
-        tb,
-        limit,
-        mode,
-        ShapeQueryOptions3d::default(),
-        Some(cache),
-        &mut MeshContactScratch3d::default(),
-        emit,
-    );
+    // A standalone pair needs only one exact patch slot. Retain its reduction
+    // buffers as well so moving poses no longer allocate on each cache miss.
+    let mut scratch = cache.standalone.take().unwrap_or_else(|| {
+        let mut scratch = Box::<MeshContactScratch3d>::default();
+        scratch.patches.push(None);
+        scratch
+    });
+    visit_cached_trimesh_3d_with_scratch(a, ta, mesh, tb, limit, mode, cache, &mut scratch, emit);
+    cache.standalone = Some(scratch);
 }
 
 // Keep the reduction buffers out of the recursive shape dispatch frame.
@@ -252,6 +209,11 @@ pub struct MeshContactScratch3d {
 }
 
 impl MeshContactScratch3d {
+    #[cfg(test)]
+    pub(super) fn has_saved_patch(&self) -> bool {
+        self.patches.iter().any(Option::is_some)
+    }
+
     /// Pre-allocates the internal heap reduction buffers so subsequent surface queries perform
     /// zero heap allocations.
     pub fn warm(&mut self) {
@@ -271,7 +233,7 @@ impl MeshContactScratch3d {
 
 // A hot result is valid only for identical geometric inputs, including signed
 // zero. Material overrides and sidedness may differ on clones sharing a QBVH.
-pub(crate) struct BoxMeshContact {
+struct BoxMeshContact {
     tree: alloc::sync::Weak<crate::trimesh::qbvh::Accel>,
     materials: alloc::sync::Weak<Vec<u16>>,
     side: BackFaceMode,
@@ -854,23 +816,16 @@ pub(super) fn visit_clustered_with_options(
             v
         }
     });
-    let prepared = match (a, triangles) {
+    let mut prepared = match (a, triangles) {
         (Shape3d::Box(b), Some(_)) if extra == 0.0 => Some(MeshBox::new(*b, at)),
         _ => None,
     };
     let mut hull = matches!(a, Shape3d::ConvexHull(_)).then(HullGeometry::default);
     let pair = PreparedMeshShape::new(a, at, bt, mode, extra, hull.as_mut());
-    let mut collect = |face: crate::trimesh::SurfaceTriangle| {
+    let mut collect = |face: SurfaceTriangle, prepared: Option<&MeshBox>| {
         let id = face.id;
         let mut m = prepared_triangle_patch(
-            &pair,
-            face,
-            limit,
-            bf_mode,
-            local_move,
-            prepared.as_ref(),
-            triangles,
-            true,
+            &pair, face, limit, bf_mode, local_move, prepared, triangles, true,
         );
         if m.point_count == 0 {
             return;
@@ -910,7 +865,7 @@ pub(super) fn visit_clustered_with_options(
             }
         }
     };
-    if let (Some(mesh), Some(b)) = (triangles, &prepared) {
+    if let (Some(mesh), Some(b)) = (triangles, &mut prepared) {
         // Buffer a small neighborhood for welding. Overflow streams the
         // entire original sequence through SAT, including the saved prefix.
 
@@ -922,57 +877,41 @@ pub(super) fn visit_clustered_with_options(
             } else {
                 if count == faces.len() {
                     for &f in faces.iter() {
-                        collect(f);
+                        collect(f, Some(b));
                     }
                 }
-                collect(face);
+                collect(face, Some(b));
             }
             count += 1;
         });
         if let Some(group) = faces.get(..count) {
             // Welded corner IDs persist while sliding, but a material boundary
             // needs independent friction constraints on each side.
-            if let Some((first, rest)) = group.split_first()
-                && let Some(footprint) = b.footprint(first, bt, one_sided)
-                && let material = mesh.material(first.id)
-                && (mesh.triangle_materials().is_empty()
-                    || rest.iter().all(|f| mesh.material(f.id) == material))
-                && let Some(mut patch) = b
-                    .welded_face(
-                        group,
-                        &footprint,
-                        query,
-                        at,
-                        bt,
-                        limit,
-                        one_sided,
-                        cache.as_deref_mut().map(|c| &mut c.plane),
-                    )
-                    .or_else(|| {
-                        if local_move.is_some() {
-                            return None;
-                        }
-                        b.crease_face(
-                            group,
-                            &footprint,
-                            at,
-                            bt,
-                            limit,
-                            cache.map(|c| &mut c.plane),
-                        )
-                    })
+            let mut temporary = super::triangle::WeldPlane::default();
+            let plane = cache.map_or(&mut temporary, |c| &mut c.plane);
+            if let Some(material) = plane.classify(mesh, group)
+                && (plane.planar() || (local_move.is_none() && plane.possible_crease()))
+                && let Some(footprint) = b.footprint(&group[0], bt, one_sided)
             {
-                patch.subshape_materials[1] = material;
-                // All points already share one normal and material. Apply
-                // canonical deduplication without a second cluster copy.
-                patch.point_count = reduce_cluster_points(&mut patch.points, 4, patch.normal) as u8;
-                patch.points[patch.point_count as usize..].fill(ManifoldPoint3d::default());
-                publish_patch(patch, tb, origin, true, &mut visit);
-                return;
-            } else {
-                for &f in group {
-                    collect(f);
+                let patch = if plane.planar() {
+                    b.welded_face(group, &footprint, query, at, bt, limit, one_sided, plane)
+                } else {
+                    b.crease_face(group, &footprint, at, bt, limit, plane)
+                };
+                if let Some(mut patch) = patch {
+                    patch.subshape_materials[1] = material;
+                    // All points already share one normal and material. Apply
+                    // canonical deduplication without a second cluster copy.
+                    patch.point_count =
+                        reduce_cluster_points(&mut patch.points, 4, patch.normal) as u8;
+                    patch.points[patch.point_count as usize..].fill(ManifoldPoint3d::default());
+                    publish_patch(patch, tb, origin, true, &mut visit);
+                    return;
                 }
+                b.reuse_footprint(&footprint, at);
+            }
+            for &f in group {
+                collect(f, Some(b));
             }
         }
     } else if let Some(t) = triangles {
@@ -982,10 +921,10 @@ pub(super) fn visit_clustered_with_options(
             true,
             cache,
             pair.packet_filter(limit, one_sided),
-            &mut collect,
+            |f| collect(f, None),
         );
     } else {
-        mesh.visit_faces(query, mode, collect);
+        mesh.visit_faces(query, mode, |f| collect(f, None));
     }
     let single_point = matches!(a, Shape3d::Sphere(_));
     for cluster in &mut clusters[..len] {

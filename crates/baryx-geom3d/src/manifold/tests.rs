@@ -1115,7 +1115,7 @@ fn prepared_mesh_survivors_match_unfiltered_triangle_contacts() {
     }
     assert!(warm_hits > 0);
 
-    // Public `visit_cached_trimesh_3d` must populate and hit `standalone_patch` on repeat calls
+    // Public `visit_cached_trimesh_3d` must populate and hit the standalone patch on repeat calls
     // for single-cluster contact (flat half x in [-0.75, -0.25]), without mis-hitting when moved
     // onto the x=0 crease (two normal clusters).
     let box_shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap());
@@ -1133,7 +1133,13 @@ fn prepared_mesh_survivors_match_unfiltered_triangle_contacts() {
         |m| first_out.push(m),
     );
     assert_eq!(first_out.len(), 1);
-    assert!(standalone_cache.standalone_patch.is_some());
+    assert!(
+        standalone_cache
+            .standalone
+            .as_ref()
+            .unwrap()
+            .has_saved_patch()
+    );
     let mut second_out = Vec::new();
     visit_cached_trimesh_3d(
         &box_shape,

@@ -23,7 +23,7 @@ pub(super) fn write_nodes(b: &mut Vec<u8>, tree: &Accel) {
         for id in n.child {
             push(b, id);
         }
-        for x in n.lo.into_iter().chain(n.hi).flatten() {
+        for x in n.planes.into_iter().flatten().flatten() {
             b.extend(x.to_le_bytes());
         }
     }
@@ -177,9 +177,9 @@ pub(super) fn restore(
     for bytes in nodes[24..].as_chunks::<64>().0 {
         let mut node = Node::EMPTY_NODE;
         for (dst, data) in node
-            .lo
+            .planes
             .iter_mut()
-            .chain(&mut node.hi)
+            .flatten()
             .flatten()
             .zip(bytes[16..].as_chunks::<2>().0)
         {

@@ -199,6 +199,83 @@ fn cold_and_hot_box_mesh_contacts_are_bit_exact() {
 }
 
 #[test]
+fn box_mesh_cache_reset_is_bit_exact_across_slip_tilt_and_changing_masks() {
+    use baryx_foundation::math::Quat;
+    let shape = Shape3d::Box(crate::Box3d::try_new(Vec3::new(0.12, 0.4, 0.14)).unwrap());
+    let mut warm = MeshCandidateCache3d::default();
+    let mut scratch = MeshContactScratch3d::default();
+    scratch.warm();
+    for slope in [0., 0.03125, 0.25] {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut materials = Vec::new();
+        for z in 0..5 {
+            for x in 0..5 {
+                let u = x as f32 - 2.;
+                vertices.push(Vec3::new(
+                    u,
+                    if u > 0. { u * slope } else { 0. },
+                    z as f32 - 2.,
+                ));
+                if x < 4 && z < 4 {
+                    let i = 5 * z + x;
+                    indices.extend([[i, i + 5, i + 1], [i + 1, i + 5, i + 6]]);
+                    materials.extend([if x < 2 { 3 } else { 7 }; 2]);
+                }
+            }
+        }
+        let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
+        let split = mesh.clone().with_triangle_materials(materials).unwrap();
+        for surface in [&mesh, &split, &mesh] {
+            // At x=-0.13 the padded box enters the next column without
+            // leaving the cached bounds. Vary depth to force SAT fallback.
+            for i in [0, 1, 2, 3, 4, 5, 6, 4, 2, 0] {
+                let pose = Transform3 {
+                    p: Vec3::new(
+                        -0.1315 + i as f32 * 0.0005,
+                        if i == 4 { 0.38 } else { 0.4 },
+                        0.25,
+                    ),
+                    q: Quat::from_axis_angle(Vec3::Z, i as f32 * 0.0001),
+                };
+                let run =
+                    |mode, cache: &mut MeshCandidateCache3d, scratch: &mut MeshContactScratch3d| {
+                        let mut out = Vec::new();
+                        visit_cached_trimesh_3d_with_scratch(
+                            &shape,
+                            pose,
+                            surface,
+                            Transform3::IDENTITY,
+                            0.01,
+                            mode,
+                            cache,
+                            scratch,
+                            |m| out.push(m),
+                        );
+                        out
+                    };
+                let cold = run(
+                    SimdMode::Scalar4,
+                    &mut MeshCandidateCache3d::default(),
+                    &mut MeshContactScratch3d::default(),
+                );
+                assert!(!cold.is_empty());
+                let mode = if i % 2 == 0 {
+                    SimdMode::Wide4
+                } else {
+                    SimdMode::Auto
+                };
+                let hot = run(mode, &mut warm, &mut scratch);
+                assert_eq!(hot.len(), cold.len());
+                for (a, b) in hot.iter().zip(&cold) {
+                    assert_patch_bits(a, b);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn shallow_valley_uses_both_planes_and_preserves_materials_across_cache_hits() {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
