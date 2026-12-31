@@ -133,6 +133,91 @@ descriptor_replay!(
     decode_commands_3d_f64
 );
 
+macro_rules! descriptor_replay_2d {
+    ($test:ident,$world:ty,$pos:ty,$cmd:ident,$create:expr,$record:ty,$stream:ident,$replay:ty,$encode:ident,$decode:ident) => {
+        #[test]
+        fn $test() {
+            let mut world = <$world>::new();
+            let a = world
+                .create_body(d2::BodyDesc2d::static_at(<$pos>::ZERO))
+                .unwrap();
+            let b = world
+                .create_body(d2::BodyDesc2d::dynamic_at(<$pos>::X))
+                .unwrap();
+            let circle =
+                || d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.25).unwrap()));
+            world.attach_shape(b, circle()).unwrap();
+            let mut record = <$record>::try_new(DT, "commands2d")
+                .unwrap()
+                .with_keyframe_interval(2);
+            let mut stream =
+                $stream::try_new(Vec::new(), DT, "commands2d", StreamChunkConfig::default())
+                    .unwrap()
+                    .with_keyframe_interval(2);
+            record.record_frame(&world, None).unwrap();
+            stream.record_frame(&world, &[], None).unwrap();
+            let mut shape = circle();
+            shape.material_id = 0x0042;
+            shape.enable_hit_events = true;
+            shape.enable_contact_hooks = true;
+            let mut desc = d2::BodyDesc2d::dynamic_at(Vec2::Y * 3.);
+            desc.is_bullet = true;
+            let commands = [
+                ($create)(desc, vec![shape.clone()]),
+                $cmd::AttachShape { body_id: a, shape },
+            ];
+            let mut bytes = Vec::new();
+            $encode(&commands, &mut bytes).unwrap();
+            let decoded = $decode(&bytes).unwrap();
+            assert_eq!(decoded, commands);
+            if let $cmd::AttachShape { shape, .. } = &decoded[1] {
+                assert!(shape.enable_hit_events && shape.enable_contact_hooks);
+            } else {
+                panic!("expected AttachShape command");
+            }
+            record.step_and_record(&mut world, &commands, None).unwrap();
+            stream.record_frame(&world, &commands, None).unwrap();
+            let expected = world.state_digest(ExactInternal).unwrap();
+            for blob in [record.to_bytes().unwrap(), stream.finish().unwrap()] {
+                let replay = <$replay>::from_bytes(&blob).unwrap();
+                assert!(replay.frame(1).unwrap().world_state.is_none());
+                let mut restored = <$world>::new();
+                assert_eq!(replay.restore_frame(1, &mut restored), Ok(1));
+                assert_eq!(restored.state_digest(ExactInternal).unwrap(), expected);
+            }
+        }
+    };
+}
+descriptor_replay_2d!(
+    extended_descriptors_2d,
+    d2::World2d,
+    Vec2,
+    RecordedCommand2d,
+    |desc, shapes| RecordedCommand2d::CreateBody { desc, shapes },
+    WorldRecorder2d,
+    StreamingWorldRecorder2d,
+    WorldReplayer2d,
+    encode_commands_2d,
+    decode_commands_2d
+);
+#[cfg(feature = "f64-world")]
+descriptor_replay_2d!(
+    extended_descriptors_2d_f64,
+    d2::World2dF64,
+    d2::DVec2,
+    RecordedCommand2dF64,
+    |desc, shapes| RecordedCommand2dF64::CreateBody {
+        desc,
+        position: d2::DVec2::new(0.0, 3.0),
+        shapes,
+    },
+    WorldRecorder2dF64,
+    StreamingWorldRecorder2dF64,
+    WorldReplayer2dF64,
+    encode_commands_2d_f64,
+    decode_commands_2d_f64
+);
+
 #[test]
 fn rounded_frustum_and_phase_nanos_survive_binary_capture() {
     let mut world = d3::World3d::new();

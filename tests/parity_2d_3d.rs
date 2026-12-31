@@ -1673,6 +1673,32 @@ fn parity_opt_in_contact_hooks_mass_scale_sensor_and_report_solved_2d_3d() {
         .unwrap();
     assert!((m3w.body_velocity(ma3).unwrap().0.x - 4.0).abs() < 1e-4);
     assert!(m3w.body_velocity(mb3).unwrap().0.x > 3.0);
+
+    // 4. Shared ContactMassScale validation order matches bit-for-bit across 2D & 3D:
+    //    -1e-25 must be rejected as InvalidParameter (not silently flushed to +0.0),
+    //    while -0.0 and +1e-25 flush to +0.0 and 1e-20 is accepted.
+    let tiny_neg = SymHooks::new(
+        ContactHookScope::OptInShapes,
+        ContactResponseMode::Solve,
+        ContactMassScale2d::new(-1.0e-25, 1.0, 1.0, 1.0),
+        false,
+    );
+    assert_eq!(
+        w2.step_with_hooks(DT, &InlineScheduler, &tiny_neg),
+        Err(baryx::d2::PhysicsError::InvalidParameter)
+    );
+    assert_eq!(
+        w3.step_with_hooks(DT, &InlineScheduler, &tiny_neg),
+        Err(baryx::d3::PhysicsError::InvalidParameter)
+    );
+    let edge_ok = SymHooks::new(
+        ContactHookScope::OptInShapes,
+        ContactResponseMode::Solve,
+        ContactMassScale2d::new(-0.0, 1.0e-25, 1.0e-20, 1.0),
+        false,
+    );
+    assert!(w2.step_with_hooks(DT, &InlineScheduler, &edge_ok).is_ok());
+    assert!(w3.step_with_hooks(DT, &InlineScheduler, &edge_ok).is_ok());
 }
 
 #[test]
