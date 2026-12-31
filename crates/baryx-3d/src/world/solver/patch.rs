@@ -845,7 +845,15 @@ impl<const W: usize> Patch<W> {
         } else {
             Vec3::ZERO
         };
-        w.last_h = h;
+        // A SIMD batch can mix scaled and ordinary contacts. Invalidate only this lane.
+        let scaled = self.scaled
+            && self.cold.as_deref().is_some_and(|c| {
+                c.mass_scale
+                    .iter()
+                    .chain(&c.inertia_scale)
+                    .any(|scale| scale.0[i] != 1.)
+            });
+        w.last_h = if scaled { 0. } else { h };
         w.lambda.iter().chain(&w.reported).all(|v| v.is_finite())
             && w.slide.is_finite()
             && w.roll.is_finite()

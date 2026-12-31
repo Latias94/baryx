@@ -863,6 +863,13 @@ impl<P: WorldPos3> World3dCore<P> {
                                         self.combiners,
                                     ) {
                                         Ok(mut edit) => {
+                                            edit.subshapes[0] = [x, y].map(|slot| {
+                                                if slot.id == id {
+                                                    ccd::contact_subshape(&a.shape, hit.subshape)
+                                                } else {
+                                                    0
+                                                }
+                                            });
                                             edit.positions[0] = anchor
                                                 .offset(hit.witness_target + d * hit.fraction);
                                             edit

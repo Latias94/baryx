@@ -83,7 +83,7 @@ fn box_ray_hit(
         } else {
             (face - x) / speed
         };
-        return (t >= 0.).then_some((t, n, exit, inside && !exit));
+        return (t >= 0.).then_some((t, n, exit, inside));
     }
     let (enter, enter_n, exit, exit_n, inside) =
         slab_interval(local, dir, limit, DVec3::ZERO, Aabb3::new(-half, half))?;
@@ -96,7 +96,7 @@ fn box_ray_hit(
             };
             Some((0.0, n, false, true))
         } else if exit <= limit {
-            Some((exit, exit_n, true, false))
+            Some((exit, exit_n, true, true))
         } else {
             None
         }
@@ -315,7 +315,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                                             subshape_id: 0,
                                             normal,
                                             back_face: inside && !f.treat_convex_as_solid,
-                                            started_inside: false,
+                                            started_inside: inside,
                                             body_id: leaf.body,
                                             material: leaf.material,
                                             user_data: leaf.user_data,
@@ -556,7 +556,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 } else if speed > 0.0 {
                     let t = -gap / speed;
                     if t <= *limit {
-                        emit(on_hit, sh, t, n, 0, true, false, limit, stop);
+                        emit(on_hit, sh, t, n, 0, true, true, limit, stop);
                     }
                 }
             } else if speed < 0.0 {
@@ -605,7 +605,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     n,
                     0,
                     inside && !f.treat_convex_as_solid,
-                    inside && f.treat_convex_as_solid,
+                    inside,
                     limit,
                     stop,
                 );
@@ -654,8 +654,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             let t = offset + f64::from(hit.t);
             if t <= *limit {
                 let started_inside = inside
-                    && f.treat_convex_as_solid
-                    && t == 0.0
+                    && (!f.treat_convex_as_solid || t == 0.0)
                     && geom::point_in_shape_3d(&d.shape, tf, ray.origin);
                 emit(
                     on_hit,
@@ -901,7 +900,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                                             exit_n,
                                             leaf.leaf_id,
                                             true,
-                                            false,
+                                            true,
                                             limit,
                                             stop,
                                         );

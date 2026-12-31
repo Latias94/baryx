@@ -966,14 +966,35 @@ fn compound_filter_keeps_the_only_matching_dynamic_target() {
 
 #[test]
 fn cascade_of_parked_bullets_blocks_each_follower() {
+    cascade(false);
+}
+
+#[test]
+fn distant_kinematic_keeps_bullet_rescheduling_with_containment() {
+    cascade(true);
+}
+
+fn cascade(containment: bool) {
     let mut world = World3d::try_with_config(
         Vec3::ZERO,
         SolverConfig {
             enable_dynamic_ccd: true,
+            enable_kinematic_containment: containment,
             ..Default::default()
         },
     )
     .unwrap();
+    if containment {
+        let mut d = BodyDesc3d::kinematic_at(Vec3::Y * 100.);
+        d.linear_velocity = Vec3::X;
+        let id = world.create_body(d).unwrap();
+        world
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap())),
+            )
+            .unwrap();
+    }
     let wall = world
         .create_body(BodyDesc3d::static_at(Vec3::ZERO))
         .unwrap();

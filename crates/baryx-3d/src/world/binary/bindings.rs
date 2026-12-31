@@ -68,7 +68,7 @@ pub(super) fn decode<P: WorldPos3>(
             body: body(r)?,
             ordinal: r.u32()?,
         };
-        s.editable(handle.body)?;
+        check(s.slot(handle.body)?.flags() & MOUNTED == 0)?;
         let ordinal = bindings
             .0
             .last()

@@ -292,7 +292,13 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 };
                 let corners =
                     box_pair || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
-                let warm_scale = policy::warm_scale(rate.h, w.last_h);
+                // A scaled response has no compatible cross-tick impulse cache.
+                let warm_scale =
+                    if w.last_h == 0. || edit.is_some_and(|e| !e.mass_scale.is_identity()) {
+                        0.
+                    } else {
+                        policy::warm_scale(rate.h, w.last_h)
+                    };
                 let (w_slide, w_roll, w_spin) = if warm_scale == 1.0 {
                     (w.slide, w.roll, w.spin)
                 } else {

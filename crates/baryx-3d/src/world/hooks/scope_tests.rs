@@ -344,3 +344,142 @@ fn quarantined_contact_is_not_reported_as_solved() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].0.b.1, good);
 }
+
+#[test]
+fn raw_material_sign_is_checked_before_flushing() {
+    let (w, floor, shapes) = scene(1, false);
+    let original = SolverContact3d::from_slots(
+        w.s.shape(floor).unwrap(),
+        w.s.shape(shapes[0]).unwrap(),
+        Vec3::Y,
+        0.,
+        [0; 2],
+        &[],
+        w.combiners,
+    )
+    .unwrap();
+    let fields: [fn(&mut SolverContact3d) -> &mut f32; 4] = [
+        |c| &mut c.friction,
+        |c| &mut c.restitution,
+        |c| &mut c.rolling_resistance,
+        |c| &mut c.twist_resistance,
+    ];
+    for field in fields {
+        let mut edit = original;
+        *field(&mut edit) = -1e-25;
+        assert_eq!(edit.validate(), Err(PhysicsError::InvalidParameter));
+        *field(&mut edit) = -0.;
+        edit.validate().unwrap();
+        assert_eq!(field(&mut edit).to_bits(), 0);
+    }
+}
+
+#[test]
+fn explicit_sensor_survives_disabled_solve() {
+    struct Disabled;
+    impl PhysicsHooks3d for Disabled {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.enabled = false;
+            c.mode = ContactResponseMode::Sensor;
+        }
+    }
+    let (mut w, floor, shapes) = scene(1, false);
+    w.step_with_hooks(DT, &InlineScheduler, &Disabled).unwrap();
+    assert_eq!(w.events().sensors.len(), 1);
+    assert!(w.events().sensors[0].entered);
+    assert_eq!(sensors::key(&w.events().sensors[0]), (floor, shapes[0]));
+    assert_eq!(w.manifold_count(floor, shapes[0]), 0);
+}
+
+#[test]
+fn discrete_tiers_are_ordered_across_narrowphase_blocks() {
+    struct Order(RefCell<Vec<(u8, [ShapeId; 2])>>);
+    impl PhysicsHooks3d for Order {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            self.0.borrow_mut().push((2, c.shapes));
+            c.friction = -0.;
+        }
+        fn ordered_pre_solve(&self, c: &mut SolverContact3d) {
+            assert_eq!(c.friction.to_bits(), 0);
+            self.0.borrow_mut().push((3, c.shapes));
+        }
+    }
+    let (mut w, floor, shapes) = scene(65, false);
+    let hook = Order(Default::default());
+    w.step_with_hooks(DT, &InlineScheduler, &hook).unwrap();
+    let expected = [2, 3]
+        .into_iter()
+        .flat_map(|tier| shapes.iter().map(move |&id| (tier, [floor, id])))
+        .collect::<Vec<_>>();
+    assert_eq!(hook.0.into_inner(), expected);
+}
+
+#[test]
+fn changing_contact_mass_scale_cannot_launch_or_teleport_a_resting_body() {
+    struct Scale(f32);
+    impl PhysicsHooks3d for Scale {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.mass_scale.inv_mass[0] = self.0;
+            c.friction = 1.;
+        }
+    }
+    let run = |simd_mode, enable_warm_starting| {
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * 8.,
+            SolverConfig {
+                simd_mode,
+                enable_warm_starting,
+                substeps: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut d = BodyDesc3d::dynamic_at(Vec3::Y * 0.25);
+        d.linear_velocity = Vec3::X * 0.125;
+        let body = w.create_body(d).unwrap();
+        w.attach_shape(body, ball()).unwrap();
+        w.set_body_mass_properties(body, 1., Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+            .unwrap();
+        w.set_body_locked_axes(body, LockedAxes3d::ROTATION_LOCKED)
+            .unwrap();
+        let floor = w
+            .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
+            .unwrap();
+        w.attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(10., 0.5, 10.)).unwrap(),
+            )),
+        )
+        .unwrap();
+        let dt = 1. / 64.;
+        w.step_with_hooks(dt, &InlineScheduler, &Scale(1. / 1024.))
+            .unwrap();
+        let warm = &w.s.contacts.warm(&w.s.contacts.pairs[0])[0];
+        assert!(warm.lambda[0] > 100.);
+        assert_eq!(warm.last_h, 0.);
+        let x = w.body_transform(body).unwrap().p.x;
+        w.step_with_hooks(dt, &InlineScheduler, &Scale(1.)).unwrap();
+        let p = w.body_transform(body).unwrap().p;
+        let v = w.body_velocity(body).unwrap();
+        assert_eq!(p.x, x);
+        assert_eq!(v.0.x, 0.);
+        assert!(v.0.length_squared() < 1e-12);
+        assert_eq!(v.1, Vec3::ZERO);
+        (p, v)
+    };
+    // The ordinary cold solve can leave a small vertical rounding residual.
+    // Require the entire pose and velocity to match it exactly.
+    let cold = run(SimdMode::Scalar4, false);
+    assert_eq!(run(SimdMode::Scalar4, true), cold);
+    assert_eq!(run(SimdMode::Auto, true), cold);
+}

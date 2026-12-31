@@ -451,7 +451,7 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                                 false,
                             )
                         } else if exit <= cur_limit {
-                            (exit, exit_n, false, true)
+                            (exit, exit_n, true, true)
                         } else {
                             return;
                         }
@@ -533,8 +533,8 @@ impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
                                 origin.z + d.z,
                             )),
                             normal: h.normal,
-                            started_inside: f.treat_convex_as_solid
-                                && t == 0.
+                            started_inside: inside
+                                && (!f.treat_convex_as_solid || t == 0.)
                                 && geom::point_in_shape_3d(&c.desc.shape, local, ray.origin),
                             back_face: h.back_face,
                             shape_id: c.id,

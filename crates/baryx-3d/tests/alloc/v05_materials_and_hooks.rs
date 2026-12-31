@@ -765,8 +765,12 @@ fn parallel_mesh_materials_match_ordered_edits_bit_for_bit() {
     let run = |ordered| {
         let mut w = World3d::new();
         surface(&mut w);
-        for x in [-5., 0., 5.] {
-            let (id, _) = box_body(&mut w, Vec3::new(x, 0.5, 0.));
+        // Exceed the 128-pair parallel merge grain with independent mesh contacts.
+        let pool = ResidentThreadPool::new(4);
+        for i in 0..256 {
+            let x = (i % 16) as f32 * 2. - 15.;
+            let z = (i / 16) as f32 * 2. - 15.;
+            let (id, _) = box_body(&mut w, Vec3::new(x, 0.5, z));
             w.set_body_linear_velocity(id, Vec3::Z * 2.).unwrap();
         }
         let mut result = Vec::new();
@@ -775,7 +779,7 @@ fn parallel_mesh_materials_match_ordered_edits_bit_for_bit() {
                 w.step_with_hooks(DT, &InlineScheduler, &hook(|_| {}))
                     .unwrap();
             } else {
-                w.step(DT).unwrap();
+                w.step_with_scheduler(DT, &pool).unwrap();
             }
             result.push(digest(&w));
         }
@@ -824,5 +828,42 @@ fn requested_mesh_patch_tracks_its_ordinal_after_veto() {
         let i = usize::from(!veto);
         let j = w.contact_impulse(floor, body, i).unwrap();
         assert_eq!(select.report.get(), Some((i, j.load.to_bits())));
+    }
+}
+
+#[test]
+fn reserved_cross_generation_contact_churn_does_not_grow_either_event_buffer() {
+    crate::measure();
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let mut fixtures = Vec::new();
+    for i in 0..16 {
+        let p = Vec3::X * (i as f32 * 3.);
+        let floor = w.create_body(BodyDesc3d::static_at(p)).unwrap();
+        let sh = w.attach_shape(floor, cube(Vec3::splat(0.5))).unwrap();
+        box_body(&mut w, p + Vec3::Y);
+        fixtures.push((floor, sh));
+    }
+    w.reserve_rollback_capacity(32, 32, 16, 2).unwrap();
+    for _ in 0..6 {
+        w.step(DT).unwrap();
+    }
+    // Warm the topology changes before measuring the first cross-generation peak.
+    for (floor, sh) in &mut fixtures {
+        w.detach_shape(*sh).unwrap();
+        *sh = w.attach_shape(*floor, cube(Vec3::splat(0.5))).unwrap();
+    }
+    w.sync_queries().unwrap();
+    for _ in 0..2 {
+        let before = crate::ALLOC.counts();
+        w.step(DT).unwrap();
+        let after = crate::ALLOC.counts();
+        assert_eq!(w.events().contacts.len(), 32);
+        assert_eq!(before, after);
+        for (floor, sh) in &mut fixtures {
+            w.detach_shape(*sh).unwrap();
+            *sh = w.attach_shape(*floor, cube(Vec3::splat(0.5))).unwrap();
+        }
+        w.sync_queries().unwrap();
     }
 }

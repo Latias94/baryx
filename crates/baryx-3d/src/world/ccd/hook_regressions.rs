@@ -297,3 +297,146 @@ fn debug_motion_uses_the_surviving_welded_patch() {
     );
     assert_eq!(sink.0.first(), Some(&(Vec3::Z * 0.25)));
 }
+
+fn sensor_bullet(distance: f32) -> (World3d, ShapeId, ShapeId, BodyId) {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            enable_dynamic_ccd: true,
+            substeps: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wall = fixed(&mut w, Vec3::ZERO, curtain());
+    let mut d = BodyDesc3d::dynamic_at(-Vec3::X * 2.);
+    d.is_bullet = true;
+    d.linear_velocity = Vec3::X * (distance * 64.);
+    let body = w.create_body(d).unwrap();
+    let visitor = w.attach_shape(body, ball(0.1)).unwrap();
+    (w, wall, visitor, body)
+}
+#[test]
+fn swept_hook_endpoint_enters_immediately_and_only_once() {
+    let (mut w, wall, visitor, body) = sensor_bullet(2.);
+    w.step_with_hooks(1. / 64., &InlineScheduler, &Sensor)
+        .unwrap();
+    assert_eq!(w.events().sensors.len(), 1);
+    let event = w.events().sensors[0];
+    assert!(event.entered);
+    assert_eq!(sensors::key(&event), (wall, visitor));
+    assert_eq!(w.s.sensors.prev, [event]);
+    w.set_body_linear_velocity(body, Vec3::ZERO).unwrap();
+    w.step_with_hooks(1. / 64., &InlineScheduler, &Sensor)
+        .unwrap();
+    assert!(w.events().sensors.is_empty());
+    w.detach_shape(wall).unwrap();
+    w.step_with_hooks(1. / 64., &InlineScheduler, &Sensor)
+        .unwrap();
+    assert_eq!(
+        w.events().sensors,
+        [SensorEvent {
+            entered: false,
+            ..event
+        }]
+    );
+}
+#[test]
+fn swept_hooks_obey_zero_pair_budget_without_native_sensors() {
+    for distance in [2., 4.] {
+        let (mut w, _, _, _) = sensor_bullet(distance);
+        w.reserve_rollback_capacity(2, 2, 0, 2).unwrap();
+        assert!(w.s.sensors.ids.is_empty());
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(
+            w.step_with_hooks(1. / 64., &InlineScheduler, &Sensor),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    }
+}
+
+#[test]
+fn eccentric_elastic_impact_friction_is_passive() {
+    let mut w = World3d::new();
+    let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let mut sphere = ball(1.);
+    sphere.local_transform.p = Vec3::Y;
+    let moving = w.attach_shape(body, sphere).unwrap();
+    w.set_body_mass_properties(body, 1., Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+        .unwrap();
+    let wall = fixed(&mut w, Vec3::X * 2., cube(Vec3::splat(1.)));
+    let hit = SweepHit {
+        report_solved: false,
+        time: 0.,
+        capped: false,
+        target_motion: (Vec3::ZERO, Quat::IDENTITY),
+        target_carry: Vec3::ZERO,
+        target_lever: Vec3::ZERO,
+        carry: Vec3::ZERO,
+        key: (moving, wall, 0),
+        motion: (Vec3::ZERO, Quat::IDENTITY),
+        lever: Vec3::new(1., 1., 0.),
+        normal: Vec3::X,
+        bounce: 1.,
+        friction: 1.,
+        tangent_speed: 0.,
+        surface_velocity: Vec3::ZERO,
+        scale: Default::default(),
+        target_version: 0,
+        #[cfg(feature = "articulation")]
+        link: None,
+    };
+    let mut v = BodyState3d {
+        lin_vel: Vec3::new(10., -5., 0.),
+        ..Default::default()
+    };
+    let energy = |v: BodyState3d| (v.lin_vel.length_squared() + v.ang_vel.length_squared()) * 0.5;
+    let initial = energy(v);
+    hit.resolve(&w.s, w.s.sim(w.s.slot(body).unwrap()), &mut v, None)
+        .unwrap()
+        .unwrap();
+    assert!(energy(v) <= initial + 1e-4, "{initial} -> {}", energy(v));
+    assert_eq!(v.ang_vel.z, 7.5);
+}
+
+#[test]
+fn kinematic_mesh_wake_sweep_reports_the_hit_triangle_on_the_correct_side() {
+    struct Faces(RefCell<Vec<[u32; 2]>>);
+    impl PhysicsHooks3d for Faces {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            self.0.borrow_mut().push(c.subshapes[0]);
+            c.mode = ContactResponseMode::Ignore;
+        }
+    }
+    let mut w = containment_world();
+    let mut d = BodyDesc3d::dynamic_at(Vec3::ZERO);
+    d.start_asleep = true;
+    let sleeper = w.create_body(d).unwrap();
+    w.attach_shape(sleeper, ball(0.1)).unwrap();
+    let mut k = BodyDesc3d::kinematic_at(-Vec3::X);
+    k.linear_velocity = Vec3::X * 120.;
+    let mover = w.create_body(k).unwrap();
+    let mesh = geom::TriMesh3d::try_new(
+        alloc::vec![
+            Vec3::new(0., 5., -1.),
+            Vec3::new(0., 7., -1.),
+            Vec3::new(0., 6., 1.),
+            Vec3::new(0., -1., -1.),
+            Vec3::new(0., 1., -1.),
+            Vec3::new(0., 0., 1.)
+        ],
+        alloc::vec![[0, 1, 2], [3, 4, 5]],
+    )
+    .unwrap();
+    let mut shape = ShapeDesc3d::new(Shape3d::TriMesh(mesh.into()));
+    shape.enable_contact_hooks = true;
+    w.attach_shape(mover, shape).unwrap();
+    w.sync_queries().unwrap();
+    assert_eq!(w.is_body_awake(sleeper), Some(false));
+    let hook = Faces(Default::default());
+    w.step_with_hooks(1. / 60., &InlineScheduler, &hook)
+        .unwrap();
+    assert_eq!(hook.0.borrow().first(), Some(&[0, 1]));
+    assert_eq!(w.is_body_awake(sleeper), Some(false));
+}

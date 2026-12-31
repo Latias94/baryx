@@ -266,7 +266,14 @@ fn m4_p1_5_raycast_back_face_and_treat_convex_as_solid() {
         assert!(!solid.back_face);
 
         let exit = w.cast_ray(ray, hollow).unwrap().unwrap();
-        assert!(!exit.started_inside);
+        assert!(exit.started_inside);
+        let frozen = w
+            .capture_query_snapshot()
+            .cast_ray(ray, hollow)
+            .unwrap()
+            .unwrap();
+        assert!(frozen.started_inside && frozen.back_face);
+        assert_eq!(frozen.t, exit.t);
         assert!(exit.back_face);
         assert!(
             abs_f64(exit.t - expect_exit_t) < 1.0e-3,
@@ -300,7 +307,7 @@ fn m4_p1_5_raycast_back_face_and_treat_convex_as_solid() {
         max_t: 10.0,
     };
     let hs_exit = wh.cast_ray(up_from_inside, hollow).unwrap().unwrap();
-    assert!(!hs_exit.started_inside);
+    assert!(hs_exit.started_inside);
     assert!(hs_exit.back_face);
     assert!(abs_f64(hs_exit.t - 3.0) < 1.0e-5);
     assert!(hs_exit.normal.y > 0.999);
@@ -631,4 +638,33 @@ fn m5_shape_query_options_and_body_write_commands() {
         w_cmd.state_digest(DigestMode::ExactInternal).unwrap(),
         before
     );
+}
+
+#[test]
+fn hollow_exit_keeps_origin_classification_in_static_cache_and_snapshot() {
+    for shape in [
+        Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()),
+        Shape3d::Box(Box3d::try_new(Vec3::ONE).unwrap()),
+    ] {
+        let mut w = World3d::new();
+        let id = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+        w.sync_queries().unwrap();
+        let frozen = w.capture_query_snapshot();
+        let f = QueryFilter3d {
+            treat_convex_as_solid: false,
+            ..QueryFilter3d::ALL
+        };
+        for dir in [Vec3::X, Vec3::new(1., 0.5, 0.)] {
+            let ray = Ray3d {
+                origin: Vec3::ZERO,
+                dir,
+                max_t: 3.,
+            };
+            for hit in [w.cast_ray(ray, f), frozen.cast_ray(ray, f)] {
+                let hit = hit.unwrap().unwrap();
+                assert!(hit.started_inside && hit.back_face && hit.t > 0.);
+            }
+        }
+    }
 }

@@ -1414,9 +1414,9 @@ impl SweepHit {
         let mut target_spin = t.ang_vel + target_angular * impulse;
         let mut friction = Vec3::ZERO;
         if self.friction > 0. {
-            let slip = v.lin_vel + v.ang_vel.cross(self.lever)
-                - t.lin_vel
-                - t.ang_vel.cross(self.target_lever);
+            let slip = velocity + spin.cross(self.lever)
+                - target_velocity
+                - target_spin.cross(self.target_lever);
             let (tangent, slip_speed) = self.tangent(n, slip)?;
             let (la, wa, ka) = response(b, slot, self.motion.1, self.lever, tangent);
             let (lb, wb, kb) = if other.is_some() {

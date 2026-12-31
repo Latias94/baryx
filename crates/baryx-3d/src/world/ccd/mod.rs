@@ -29,7 +29,7 @@ pub(super) enum SensorLeg {
 }
 
 // Casts identify triangles. Discrete grid manifolds identify their parent cells.
-fn contact_subshape(target: &Shape3d, primitive: u32) -> u32 {
+pub(super) fn contact_subshape(target: &Shape3d, primitive: u32) -> u32 {
     match target.baked() {
         Shape3d::Voxels(_) => primitive / 12,
         Shape3d::HeightField(_) => primitive / 2,

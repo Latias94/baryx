@@ -551,3 +551,117 @@ fn link_collider_hook_flag_has_a_structured_diff() {
         })
     ));
 }
+
+#[test]
+fn awake_link_rigid_and_link_link_pairs_share_the_rollback_budget() {
+    let mut w = world();
+    let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y)).unwrap();
+    w.attach_shape(floor, ball(0.5)).unwrap();
+    for p in [Vec3::ZERO, Vec3::Y] {
+        moving_link(&mut w, p, Vec3::ZERO, Vec3::ZERO, ball(0.5));
+    }
+    for _ in 0..2 {
+        assert_eq!(w.count_awake_candidate_pairs_up_to(2), Ok(2));
+        assert_eq!(
+            w.validate_rollback_capacity(4, 4, 1, 2),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(w.validate_rollback_capacity(4, 4, 2, 2), Ok(()));
+        w.sync_queries().unwrap();
+    }
+    w.reserve_rollback_capacity(4, 4, 1, 2).unwrap();
+    assert_eq!(w.step(0.01), Err(PhysicsError::CapacityExceeded));
+    w.reserve_rollback_capacity(4, 4, 2, 2).unwrap();
+    w.step(0.01).unwrap();
+}
+
+#[test]
+fn zero_link_response_discards_cached_load_and_hit() {
+    #[derive(Default)]
+    struct Zero(::core::cell::Cell<Option<f32>>);
+    impl PhysicsHooks3d for Zero {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.mass_scale.inv_mass = [0.; 2];
+            c.mass_scale.inv_inertia = [0.; 2];
+            c.report_solved = true;
+        }
+        fn on_contact_solved(&self, _: ContactContext3d, impulse: ContactImpulse3d) {
+            self.0.set(Some(impulse.load));
+        }
+    }
+    let mut w = world();
+    let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y)).unwrap();
+    let mut sh = ball(0.5);
+    sh.enable_hit_events = true;
+    w.attach_shape(floor, sh).unwrap();
+    let link = moving_link(&mut w, Vec3::ZERO, -Vec3::Y * 2., Vec3::ZERO, ball(0.5));
+    w.step(0.01).unwrap();
+    assert!(w.s.trees.cache[0].lambda > 0.);
+    w.apply_articulation_link_impulse(link, Vec3::ZERO, -Vec3::Y * 3., Vec3::ZERO)
+        .unwrap();
+    let h = Zero::default();
+    w.step_with_hooks(0.01, &InlineScheduler, &h).unwrap();
+    assert_eq!(w.s.trees.cache[0].lambda, 0.);
+    assert_eq!(h.0.get(), Some(0.));
+    assert!(
+        !w.events()
+            .contacts
+            .iter()
+            .any(|e| matches!(e.kind, ContactEventKind::Hit { .. }))
+    );
+}
+
+#[test]
+fn normal_impulse_on_eccentric_link_creates_tangential_slip() {
+    let mut w = world();
+    let mut target = ball(0.5);
+    target.local_transform.p = Vec3::Y;
+    target.friction = 1.;
+    let link = moving_link(&mut w, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, target);
+    let source = bullet(&mut w, Vec3::new(-2., 1., 0.), Vec3::X * 240., 0.5);
+    w.step(1. / 60.).unwrap();
+    let (v, omega) = w.body_velocity(source).unwrap();
+    let t = w.articulation_link_velocity(link).unwrap();
+    // Initial y slip is zero. Normal torque on the link alone produces slip.
+    assert!(v.y > 0. && t.linear.y < 0., "{v:?} {t:?}");
+    assert!((v.y + 0.5 * omega.z - (t.linear.y - 0.5 * t.angular.z)).abs() < 1e-3);
+}
+
+#[test]
+fn scaled_link_load_is_reported_but_cannot_seed_identity_response() {
+    struct Scale;
+    impl PhysicsHooks3d for Scale {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.mass_scale.inv_mass = [1. / 1024.; 2];
+        }
+    }
+    let run = |enable_warm_starting| {
+        let mut w = world();
+        w.set_config(SolverConfig {
+            enable_warm_starting,
+            ..*w.config()
+        })
+        .unwrap();
+        w.set_gravity(-Vec3::Y * 8.).unwrap();
+        let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y)).unwrap();
+        w.attach_shape(floor, ball(0.5)).unwrap();
+        let link = moving_link(&mut w, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, ball(0.5));
+        w.step_with_hooks(1. / 64., &InlineScheduler, &Scale)
+            .unwrap();
+        let cache = w.s.trees.cache[0];
+        assert!(cache.lambda > 0.);
+        assert_eq!(cache.last_h, 0.);
+        w.step(1. / 64.).unwrap();
+        (
+            w.articulation_link_pose(link).unwrap().p,
+            w.articulation_link_velocity(link).unwrap().linear,
+        )
+    };
+    assert_eq!(run(true), run(false));
+}

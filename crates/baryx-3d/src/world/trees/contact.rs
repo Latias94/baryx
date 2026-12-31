@@ -219,7 +219,8 @@ impl LinkBounds {
         Ok(())
     }
 }
-enum GatherPhase {
+enum GatherPhase<'a, P: WorldPos3> {
+    Capacity(&'a World3dCore<P>),
     Start,
     Substep,
     SleepingSupports,
@@ -459,7 +460,7 @@ impl<P: WorldPos3> Trees<P> {
         layers: &SpatialLayers3d,
         broad: &mut LinkBounds,
         patches: &mut Patches<'_>,
-        phase: GatherPhase,
+        phase: GatherPhase<'_, P>,
     ) -> Res {
         let step_zero = !matches!(phase, GatherPhase::Substep);
         let check_support = matches!(phase, GatherPhase::SleepingSupports);
@@ -559,13 +560,31 @@ impl<P: WorldPos3> Trees<P> {
                     Other::Body(sh.id),
                 ));
             };
-            layers.static_tree.committed().query_aabb_with(
-                leaf.bounds,
-                leaf.filter,
-                mode,
-                &mut visit_rigid,
-            );
-            sleeping_tree.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
+            if let GatherPhase::Capacity(world) = phase {
+                // Pending proxies have not reached the committed BVHs yet.
+                let filter = QueryFilter3d {
+                    collision: leaf.filter,
+                    ..QueryFilter3d::ALL
+                };
+                world
+                    .query_context()
+                    .visit(leaf.bounds, filter, false, |sh, _| {
+                        if !matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_)) {
+                            visit_rigid(sh.id.index);
+                        }
+                    });
+            } else {
+                layers.static_tree.committed().query_aabb_with(
+                    leaf.bounds,
+                    leaf.filter,
+                    mode,
+                    &mut visit_rigid,
+                );
+                sleeping_tree.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
+                if step_zero {
+                    awake_snap.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
+                }
+            }
             if !s.chunks.entries.is_empty() {
                 s.chunks.visit(
                     chunk_search(leaf.bounds, s.config.speculative_distance),
@@ -573,9 +592,6 @@ impl<P: WorldPos3> Trees<P> {
                     mode,
                     &mut visit_rigid,
                 );
-            }
-            if step_zero {
-                awake_snap.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
             }
             if let Some(e) = cap_err {
                 return Err(e);
@@ -911,6 +927,38 @@ impl<P: WorldPos3> Trees<P> {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
+    // Count only pairs which actually emit rows, using the same filters, link
+    // self-collision rules and speculative contact geometry as the first substep.
+    pub(in crate::world) fn count_tree_pairs(&self, limit: usize) -> Res<usize> {
+        let s = &self.s;
+        let mut passage = Passage::default();
+        s.passage.copy_to(&mut passage);
+        let mut patches = Patches {
+            policy: Policy {
+                filter: &AllowAllContactFilter,
+                hooks: None,
+                combiners: self.combiners,
+                pairs: limit,
+            },
+            cfg: s.config,
+            materials: &s.materials,
+            origin: DVec3::ZERO,
+            rows: &mut Vec::new(),
+            passage: &mut passage,
+            pairs: 0,
+            time: 0.,
+            edits: &mut HookCache::default(),
+        };
+        s.trees.gather(
+            &RigidBodies::from_state(s),
+            &s.sets.awake_set.states,
+            &self.layers,
+            &mut LinkBounds::default(),
+            &mut patches,
+            GatherPhase::Capacity(self),
+        )?;
+        Ok(patches.pairs)
+    }
     // Revalidate only sleeping colliders against the current BVHs. This also
     // covers filtered, moved and retired supports after snapshot restoration,
     // without persisting dense indices or relying on last frame's impulses.
