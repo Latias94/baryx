@@ -78,6 +78,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod binary;
+pub mod capacity;
 mod debug_draw;
 pub use debug_draw::{DebugColorMode, DebugDrawFlags, DebugShapeMode};
 mod diff;
@@ -110,6 +111,7 @@ pub use reconcile::{
 };
 pub mod rollback;
 pub mod scheduler;
+pub mod sleep;
 pub mod solver_sets;
 
 /// How a host fluid buoyancy sample interacts with a sleeping island.

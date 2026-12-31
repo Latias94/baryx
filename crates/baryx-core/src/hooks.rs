@@ -3,6 +3,9 @@
 use baryx_foundation::{error::PhysicsError, math::flush_subnormal_f32};
 use core::mem::{align_of, offset_of, size_of};
 
+/// Shared upper magnitude limit for contact-hook scalar edits across 2D and 3D.
+pub const CONTACT_EDIT_LIMIT: f32 = 1.0e6;
+
 /// Controls which solid contact pairs invoke Tier-2/3 `PhysicsHooks` callbacks.
 ///
 /// Tier-1 parallel pair filters ([`crate::PureParallelContactFilter`]) always run on all
@@ -190,6 +193,74 @@ impl ContactMassScale {
             ],
         })
     }
+
+    /// Returns `true` when cached impulses from a previous step (`last_h`) may warm-start
+    /// the current contact. Any non-identity mass scale isolates cross-frame warm-start.
+    #[inline]
+    pub fn permits_cached_impulses(self, last_h: f32) -> bool {
+        permits_cached_contact_impulses(last_h, !self.is_identity())
+    }
+
+    /// Returns the `last_h` cache step to store after solving a step of duration `h`.
+    /// Non-identity mass scales write `0.0` so scaled impulses cannot leak into the next step.
+    #[inline]
+    pub fn cache_step(self, h: f32) -> f32 {
+        contact_cache_step(h, !self.is_identity())
+    }
+}
+
+/// Scalar warm-start eligibility predicate for packed solver lanes.
+#[inline]
+pub const fn permits_cached_contact_impulses(last_h: f32, has_mass_scale: bool) -> bool {
+    last_h > 0.0 && !has_mass_scale
+}
+
+/// Scalar post-step cache-duration helper for packed solver lanes.
+#[inline]
+pub const fn contact_cache_step(h: f32, has_mass_scale: bool) -> f32 {
+    if has_mass_scale { 0.0 } else { h }
+}
+
+/// Shared scalar fields editable by 2D and 3D contact modification hooks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactEditScalars {
+    /// Contact friction coefficient (`[0.0, CONTACT_EDIT_LIMIT]`).
+    pub friction: f32,
+    /// Contact restitution coefficient (`[0.0, 1.0]`).
+    pub restitution: f32,
+    /// Contact surface tangent velocity (`[-CONTACT_EDIT_LIMIT, CONTACT_EDIT_LIMIT]`).
+    pub tangent_velocity: f32,
+    /// Per-side inverse mass and inertia multipliers (`[0.0, CONTACT_EDIT_LIMIT]`).
+    pub mass_scale: ContactMassScale,
+}
+
+impl ContactEditScalars {
+    /// Validates and normalizes hook-edited scalars with deterministic error priority across
+    /// 2D and 3D:
+    /// 1. `mass_scale` validation and normalization;
+    /// 2. overall finiteness check across `friction`, `restitution`, and `tangent_velocity`
+    ///    so compound invalid inputs (e.g. `friction = -1.0`, `restitution = NaN`) always
+    ///    report [`PhysicsError::NonFinite`];
+    /// 3. per-field range checks, `-0.0` canonicalization, and `1e-20` subnormal flush.
+    #[inline]
+    pub fn validate_and_normalize(self) -> Result<Self, PhysicsError> {
+        let mass_scale = self.mass_scale.validate_and_normalize(CONTACT_EDIT_LIMIT)?;
+        if !self.friction.is_finite()
+            || !self.restitution.is_finite()
+            || !self.tangent_velocity.is_finite()
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(Self {
+            friction: validate_nonnegative_hook_scalar(self.friction, CONTACT_EDIT_LIMIT)?,
+            restitution: validate_unit_hook_scalar(self.restitution)?,
+            tangent_velocity: validate_signed_hook_scalar(
+                self.tangent_velocity,
+                CONTACT_EDIT_LIMIT,
+            )?,
+            mass_scale,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -307,5 +378,42 @@ mod tests {
         assert!(should_publish_solved_contact(true, false, false));
         assert!(should_publish_solved_contact(false, true, false));
         assert!(should_publish_solved_contact(false, false, true));
+
+        let id = ContactMassScale::default();
+        let scaled = ContactMassScale::new(0.5, 1.0, 1.0, 1.0);
+        assert!(id.permits_cached_impulses(1.0 / 60.0));
+        assert!(!id.permits_cached_impulses(0.0));
+        assert!(!scaled.permits_cached_impulses(1.0 / 60.0));
+        assert_eq!(id.cache_step(1.0 / 60.0), 1.0 / 60.0);
+        assert_eq!(scaled.cache_step(1.0 / 60.0), 0.0);
+        assert!(permits_cached_contact_impulses(0.016, false));
+        assert!(!permits_cached_contact_impulses(0.016, true));
+        assert_eq!(contact_cache_step(0.016, false), 0.016);
+        assert_eq!(contact_cache_step(0.016, true), 0.0);
+
+        // Compound invalid input must consistently report NonFinite before range errors.
+        let compound = ContactEditScalars {
+            friction: -1.0,
+            restitution: f32::NAN,
+            tangent_velocity: 0.0,
+            mass_scale: id,
+        };
+        assert_eq!(
+            compound.validate_and_normalize(),
+            Err(PhysicsError::NonFinite)
+        );
+
+        let ok = ContactEditScalars {
+            friction: -0.0,
+            restitution: 1.0e-25,
+            tangent_velocity: -1.0e-25,
+            mass_scale: ContactMassScale::new(-0.0, 1.0, 1.0, 1.0),
+        }
+        .validate_and_normalize()
+        .unwrap();
+        assert_eq!(ok.friction.to_bits(), 0);
+        assert_eq!(ok.restitution.to_bits(), 0);
+        assert_eq!(ok.tangent_velocity.to_bits(), 0);
+        assert_eq!(ok.mass_scale.inv_mass[0].to_bits(), 0);
     }
 }
