@@ -169,6 +169,10 @@ impl Tree {
         // Each internal node branches at least twice except a single-leaf root.
         self.reserve_nodes(count)?;
         reserve(&mut self.leaves, count)?;
+        Self::reserve_scratch(scratch, count)
+    }
+
+    pub(super) fn reserve_scratch(scratch: &mut Scratch, count: usize) -> Result<(), PhysicsError> {
         reserve(&mut scratch.indices, count)?;
         reserve(&mut scratch.left_buf, count)?;
         reserve(&mut scratch.right_buf, count)?;
