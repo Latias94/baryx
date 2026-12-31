@@ -84,6 +84,9 @@ unsafe extern "C" fn filter(info: *mut FilterShaderCallbackInfo) -> PxFilterFlag
     }
 }
 pub fn build(f: &Fixture, t: u32) -> Result<Box<dyn Engine>> {
+    if f.joint_model != RIGID {
+        return Err("missing: reduced-coordinate articulation adapter".into());
+    }
     let mut w = World {
         matched: f.preset == MATCHED,
         actors: Vec::with_capacity(f.body_count as usize),
@@ -342,11 +345,25 @@ impl Engine for World {
                     *a = None
                 }
             }
-            _ => {
+            APPLY_IMPULSE => {
+                for slot in c.first..c.first + c.count {
+                    // SAFETY: the fixture addresses live dynamic actors between steps.
+                    unsafe {
+                        PxRigidBody_addForce_mut(
+                            self.actor(slot)?.cast(),
+                            &vec3(c.impulse),
+                            PxForceMode::Impulse,
+                            true,
+                        )
+                    };
+                }
+            }
+            CREATE => {
                 for (i, d) in c.bodies().iter().enumerate() {
                     self.actors[first + i] = Some(self.add(d)?);
                 }
             }
+            _ => return Err("unknown tick command".into()),
         }
         Ok(())
     }

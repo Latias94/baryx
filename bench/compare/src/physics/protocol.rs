@@ -14,6 +14,10 @@ pub const STATIC: u32 = 0;
 pub const KINEMATIC: u32 = 2;
 pub const TARGET: u32 = 0;
 pub const DESTROY: u32 = 1;
+pub const CREATE: u32 = 2;
+pub const APPLY_IMPULSE: u32 = 3;
+pub const RIGID: u32 = 0;
+pub const REDUCED: u32 = 1;
 pub const RAY: u32 = 1;
 pub const SWEEP: u32 = 2;
 #[repr(C)]
@@ -71,6 +75,7 @@ pub struct Command {
     pub count: u32,
     pub target: Pose,
     bodies: *const Body,
+    pub impulse: [f32; 3],
 }
 #[repr(C)]
 pub struct Query {
@@ -97,6 +102,7 @@ pub struct Fixture {
     joints: *const Joint,
     pub queries: Batch,
     pub preset: u32,
+    pub joint_model: u32,
 }
 #[repr(C)]
 pub struct State {
@@ -297,6 +303,12 @@ mod tests {
             KINEMATIC as usize,
             TARGET as usize,
             DESTROY as usize,
+            CREATE as usize,
+            APPLY_IMPULSE as usize,
+            offset_of!(Command, impulse),
+            offset_of!(Fixture, joint_model),
+            RIGID as usize,
+            REDUCED as usize,
             RAY as usize,
             SWEEP as usize,
         ];

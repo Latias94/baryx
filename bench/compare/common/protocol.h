@@ -11,7 +11,8 @@ typedef enum { Box, Sphere, Capsule, ConvexHull, TriMesh, Compound } ShapeKind;
 typedef enum { Static, Dynamic, Kinematic } BodyType;
 enum { PresetDefault = 0, PresetMatched = 1 };
 typedef enum { Spherical, Revolute } JointKind;
-typedef enum { KinematicTarget, DestroyBatch, CreateBatch } CommandKind;
+typedef enum { KinematicTarget, DestroyBatch, CreateBatch = 2, ApplyImpulseBatch = 3 } CommandKind;
+enum { JointModelRigidConstraints = 0, JointModelReducedCoordinate = 1 };
 typedef enum { Simulation, Raycast, CapsuleSweep, BoxOverlapExact } QueryKind;
 typedef struct {
     float position[3], rotation[4];
@@ -44,6 +45,8 @@ typedef struct {
     uint32_t kind, first, count;
     Pose target;
     const BodyDesc *bodies;
+    /* World-space COM impulse (N*s). Wake slots [first, first + count) in ascending order. */
+    float impulse[3];
 } TickCommand;
 typedef struct {
     float origin[3], direction[3], length, half[3];
@@ -59,6 +62,7 @@ typedef struct {
     const JointDesc *joints;
     QueryBatch queries;
     uint32_t preset;
+    uint32_t joint_model;
 } Fixture;
 typedef struct {
     Pose pose;

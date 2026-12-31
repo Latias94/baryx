@@ -1,10 +1,11 @@
 use super::protocol::*;
-use baryx::d2::geom::{Box2d, Capsule2d, Circle2d, Shape2d};
+use baryx::d2::geom::{Box2d, Capsule2d, Circle2d, ConvexPolygon2d, Shape2d};
 use baryx::d2::{BodyDesc2d, JointDesc2d, QueryFilter2d, ShapeDesc2d, World2d};
 use baryx::d3::{
-    BodyDesc3d, Box3d, Capsule3d, ConvexHull3d, InlineScheduler, JointDesc3d, JointFrame3d,
-    QueryFilter3d, ResidentThreadPool, Shape3d, ShapeDesc3d, SolverConfig, Sphere3d, TaskScheduler,
-    TriMesh3d, World3d,
+    ArticulationJoint, ArticulationLinkId, ArticulationTree, Base, BodyDesc3d, Box3d, Capsule3d,
+    ConvexHull3d, InlineScheduler, JointDesc3d, JointFrame3d, JointState, LinkBody, QueryFilter3d,
+    ResidentThreadPool, Shape3d, ShapeDesc3d, SolverConfig, Sphere3d, TaskScheduler, TriMesh3d,
+    World3d,
 };
 use baryx::foundation::{
     bvh::{CollisionFilter, Ray2d, Ray3d},
@@ -21,10 +22,140 @@ pub fn build(f: &Fixture, t: u32) -> Result<Box<dyn Engine>> {
     if scheduler.worker_count() != t as usize {
         return Err("resident pool worker count mismatch".into());
     }
+    if f.joint_model == REDUCED && f.dimension == 3 {
+        return Articulations::build(f, scheduler);
+    }
+    if f.joint_model != RIGID {
+        return Err("missing: unsupported joint model".into());
+    }
     if f.dimension == 3 {
         Baryx::<World3d>::build(f, scheduler)
     } else {
         Baryx::<World2d>::build(f, scheduler)
+    }
+}
+// Fixed roots and their descendants occur in parent-first slot order. The tree's
+// link frame is at the inboard pivot, while the protocol uses the box center.
+struct Articulations {
+    world: World3d,
+    links: Vec<(ArticulationLinkId, u32)>,
+    scheduler: Box<dyn TaskScheduler>,
+}
+impl Articulations {
+    fn build(f: &Fixture, scheduler: Box<dyn TaskScheduler>) -> Result<Box<dyn Engine>> {
+        let mut world = World3d::try_with_config(
+            Vec3::Y * f.gravity,
+            SolverConfig {
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )?;
+        let mut links = Vec::with_capacity(f.body_count as usize);
+        let mut joints = f.joints().iter();
+        while links.len() < f.bodies().len() {
+            let first = links.len();
+            let root = &f.bodies()[first];
+            if root.body_type != STATIC {
+                return Err("expected fixed articulation base".into());
+            }
+            let mut tree = ArticulationTree::new(
+                Base::Fixed,
+                Transform3 {
+                    p: vec3(root.pose.position),
+                    ..Default::default()
+                },
+            )?;
+            let mut offsets = vec![Vec3::ZERO];
+            for (i, d) in f.bodies().iter().enumerate().skip(first + 1) {
+                if d.body_type == STATIC {
+                    break;
+                }
+                let j = joints.next().ok_or("missing articulation joint")?;
+                if j.kind != REVOLUTE || j.b as usize != i || j.a as usize != i - 1 || d.kind != BOX
+                {
+                    return Err("unsupported articulation topology".into());
+                }
+                let parent = i - first - 1;
+                let pivot = offsets[parent] + vec3(j.anchor_a);
+                let com = -vec3(j.anchor_b);
+                let [x, y, z] = d.shapes()[0].half.map(|v| v * v);
+                let inertia = Vec3::new(y + z, x + z, x + y) * (d.mass / 3.);
+                tree.add_link(
+                    parent,
+                    Transform3 {
+                        p: pivot,
+                        ..Default::default()
+                    },
+                    LinkBody::from_diagonal(d.mass, com, inertia),
+                    ArticulationJoint::Revolute {
+                        axis: vec3(j.axis),
+                        limits: None,
+                        drive: None,
+                    },
+                    JointState::default(),
+                )?;
+                offsets.push(com);
+            }
+            let id = world.create_articulation(tree)?;
+            for (i, com) in offsets.into_iter().enumerate() {
+                let link = world.articulation_link(id, i)?;
+                let d = &f.bodies()[first + i];
+                let mut shape = ShapeDesc3d::new(geom3(&d.shapes()[0])?);
+                shape.local_transform.p = com;
+                shape.filter = CollisionFilter::new(d.group, d.mask);
+                shape.density = d.density;
+                shape.friction = d.friction;
+                shape.user_data = d.id.into();
+                world.attach_articulation_shape(link, shape)?;
+                links.push((link, d.id));
+            }
+        }
+        if joints.next().is_some() {
+            return Err("extra articulation joints".into());
+        }
+        Ok(Box::new(Self {
+            world,
+            links,
+            scheduler,
+        }))
+    }
+}
+impl Engine for Articulations {
+    fn step(&mut self, dt: f32) -> Result {
+        self.world
+            .step_with_scheduler(dt, self.scheduler.as_ref())?;
+        if !self.world.events().quarantined.is_empty() {
+            return Err("articulation quarantined".into());
+        }
+        Ok(())
+    }
+    fn read(&mut self, out: &mut [State]) -> Result {
+        for (&(link, id), state) in self.links.iter().zip(out) {
+            let t = self.world.articulation_link_pose(link)?;
+            let r = self.world.articulation_link_com_offset(link)?;
+            let v = self.world.articulation_link_velocity(link)?;
+            *state = State {
+                id,
+                pose: Pose {
+                    position: array3(t.p + r),
+                    rotation: [t.q.x, t.q.y, t.q.z, t.q.w],
+                },
+                linear: array3(v.linear + v.angular.cross(r)),
+                angular: array3(v.angular),
+                awake: (!self
+                    .world
+                    .is_articulation_sleeping(link.articulation())
+                    .ok_or("lost tree")?)
+                .into(),
+            };
+        }
+        Ok(())
+    }
+    fn command(&mut self, _: &Command) -> Result {
+        Err("unsupported articulation command".into())
+    }
+    fn query(&mut self, _: &Batch, _: &mut [Hit]) -> Result {
+        Err("unsupported articulation query".into())
     }
 }
 struct Baryx<W> {
@@ -145,6 +276,10 @@ fn geom2(g: &Geometry) -> Result<Shape2d> {
         BOX => Shape2d::Box(Box2d::try_new(vec2(g.half))?),
         SPHERE => Shape2d::Circle(Circle2d::try_new(x)?),
         CAPSULE => Shape2d::Capsule(Capsule2d::try_vertical(y, x)?),
+        HULL => {
+            let points: Vec<_> = g.vertices().iter().copied().map(vec2).collect();
+            Shape2d::Polygon(ConvexPolygon2d::try_from_points(&points, 0.)?)
+        }
         _ => return Err("missing: unknown 2D primitive".into()),
     })
 }
@@ -219,6 +354,14 @@ macro_rules! dimension {
                     desc.collide_connected = j.collide != 0;
                     this.world.create_joint(desc)?;
                 }
+                // Inserting a constraint can wake the entire connected component.
+                if f.sleeping > 0 && !f.joints().is_empty() {
+                    for (d, &(id, _)) in f.bodies().iter().zip(&this.ids) {
+                        if d.start_asleep != 0 && this.world.is_body_awake(id) == Some(true) {
+                            this.world.set_body_sleeping(id, true)?;
+                        }
+                    }
+                }
                 if f.queries.kind != 0 && f.bodies().iter().all(|b| b.body_type == STATIC) {
                     this.step(1. / 60.)?;
                 }
@@ -282,11 +425,17 @@ macro_rules! dimension {
                             self.world.destroy_body(id)?;
                         }
                     }
-                    _ => {
+                    APPLY_IMPULSE => {
+                        for &(id, _) in &self.ids[first..first + c.count as usize] {
+                            self.world.apply_impulse(id, $vec(c.impulse))?;
+                        }
+                    }
+                    CREATE => {
                         for (i, d) in c.bodies().iter().enumerate() {
                             self.ids[first + i] = (self.add(d)?, d.id);
                         }
                     }
+                    _ => return Err("unknown tick command".into()),
                 }
                 Ok(())
             }

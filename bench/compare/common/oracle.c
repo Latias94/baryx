@@ -98,7 +98,93 @@ static double max_penetration(OrientedBox *ob, size_t count, uint32_t dimensions
     return peak;
 }
 
+/* Convex cores with a circular skin. Polygons and boxes have zero skin,
+   circles have a single core point, and capsules a two-point segment. */
+typedef struct {
+    double p[8][2], radius, lo[2], hi[2];
+    unsigned count;
+    int fixed;
+} Polygon;
+static Polygon polygon(const BodyDesc *d, const OrientedBox *b) {
+    const ShapeDesc *g = d->shapes;
+    Polygon a = {.lo = {DBL_MAX, DBL_MAX}, .hi = {-DBL_MAX, -DBL_MAX}, .fixed = d->body_type == Static};
+    a.count = g->kind == Box ? 4 : g->kind == ConvexHull ? g->vertex_count : g->kind == Capsule ? 2 : 1;
+    if (a.count <= 2)
+        a.radius = g->half[0];
+    for (unsigned i = 0; i < a.count; i++) {
+        double x = 0, y = 0;
+        if (g->kind == Box) {
+            x = i == 1 || i == 2 ? b->half[0] : -b->half[0];
+            y = i >= 2 ? b->half[1] : -b->half[1];
+        } else if (g->kind == ConvexHull) {
+            x = g->vertices[i][0];
+            y = g->vertices[i][1];
+        } else if (g->kind == Capsule)
+            y = i ? b->half[1] : -b->half[1];
+        for (int k = 0; k < 2; k++) {
+            double v = b->center[k] + x * b->axis[0][k] + y * b->axis[1][k];
+            a.p[i][k] = v;
+            a.lo[k] = fmin(a.lo[k], v - a.radius);
+            a.hi[k] = fmax(a.hi[k], v + a.radius);
+        }
+    }
+    return a;
+}
+static double axis_depth(const Polygon *a, const Polygon *b, double x, double y) {
+    double norm = sqrt(x * x + y * y);
+    if (norm < 1e-12)
+        return DBL_MAX;
+    double lo[2] = {DBL_MAX, DBL_MAX}, hi[2] = {-DBL_MAX, -DBL_MAX};
+    for (int k = 0; k < 2; k++) {
+        const Polygon *g = k ? b : a;
+        for (unsigned i = 0; i < g->count; i++) {
+            double v = g->p[i][0] * x + g->p[i][1] * y;
+            lo[k] = fmin(lo[k], v);
+            hi[k] = fmax(hi[k], v);
+        }
+    }
+    return fmin(hi[0] - lo[1], hi[1] - lo[0]) / norm + a->radius + b->radius;
+}
+static double sat_2d(const Polygon *a, const Polygon *b) {
+    double depth = DBL_MAX;
+    for (int k = 0; k < 2; k++) {
+        const Polygon *g = k ? b : a;
+        for (unsigned i = 0, j = g->count - 1; i < g->count; j = i++) {
+            depth = fmin(depth, axis_depth(a, b, g->p[j][1] - g->p[i][1], g->p[i][0] - g->p[j][0]));
+            if (depth <= 0)
+                return 0;
+        }
+    }
+    /* A rounded corner can separate along the vector between two vertices. */
+    if (a->radius + b->radius > 0) {
+        depth = fmin(depth, axis_depth(a, b, 1, 0));
+        for (unsigned i = 0; i < a->count; i++)
+            for (unsigned j = 0; j < b->count; j++)
+                depth = fmin(depth, axis_depth(a, b, a->p[i][0] - b->p[j][0], a->p[i][1] - b->p[j][1]));
+    }
+    return fmax(0, depth);
+}
+static int polygon_order(const void *a, const void *b) {
+    double d = ((const Polygon *)a)->lo[0] - ((const Polygon *)b)->lo[0];
+    return (d > 0) - (d < 0);
+}
+static double polygon_peak(const Scene *s, const OrientedBox *ob, Polygon *p) {
+    unsigned n = s->fixture.body_count;
+    for (unsigned i = 0; i < n; i++)
+        p[i] = polygon(s->bodies + i, ob + i);
+    qsort(p, n, sizeof *p, polygon_order);
+    double peak = 0;
+    for (unsigned i = 0; i < n; i++)
+        for (unsigned j = i + 1; j < n && p[j].lo[0] < p[i].hi[0]; j++) {
+            if ((p[i].fixed && p[j].fixed) || p[j].lo[1] >= p[i].hi[1] || p[j].hi[1] <= p[i].lo[1])
+                continue;
+            peak = fmax(peak, sat_2d(p + i, p + j));
+        }
+    return peak * 1000;
+}
+
 struct Oracle {
+    Polygon *polygons;
     OrientedBox *ob;
     double (*local)[3];
     double *travel, *world_travel;
@@ -110,6 +196,13 @@ Oracle *oracle_create(const Scene *s) {
     size_t n = s->fixture.body_count;
     Oracle *o = calloc(1, sizeof *o);
     if (o) {
+        if (s->work == SmallScene || s->work == ConvexPolyPile) {
+            o->polygons = calloc(n, sizeof *o->polygons);
+            if (!o->polygons) {
+                oracle_free(o);
+                return NULL;
+            }
+        }
         o->ob = calloc(n, sizeof *o->ob);
         o->local = calloc(n, sizeof *o->local);
         o->travel = calloc(n, sizeof(double));
@@ -125,6 +218,7 @@ Oracle *oracle_create(const Scene *s) {
 }
 void oracle_free(Oracle *o) {
     if (o) {
+        free(o->polygons);
         free(o->ob);
         free(o->local);
         free(o->travel);
@@ -155,7 +249,7 @@ static void joints(const Scene *s, const OrientedBox *ob, Quality *q) {
         if (q->rms_mm > 15 || q->anchor_mm > 60)
             q->failure = "anchor RMS > 15 mm or maximum > 60 mm";
     } else if (q->rms_mm > 10 || q->anchor_mm > 50)
-        q->failure = "tail anchor RMS > 10 mm or maximum > 50 mm";
+        q->failure = "anchor RMS > 10 mm or maximum > 50 mm";
 }
 /* Terrain is a quantized ridge extruded along Z. Each column's triangles
    project to one line segment. Clip the projected convex hull to each strip;
@@ -293,11 +387,41 @@ void check_churn(const Oracle *o, const Scene *s, Hit *hits, Quality *q) {
     if (q->mismatches)
         q->failure = "post-step ray parity or distance mismatch";
 }
+static void check_chains(Oracle *o, const Scene *s, const State *states, Quality *q, int last) {
+    unsigned swinging = 0;
+    for (unsigned root = 0; root < s->fixture.body_count; root += 11) {
+        double gain = 0, available = 0;
+        for (unsigned i = root + 1; i <= root + 10; i++) {
+            const OrientedBox *b = o->ob + i;
+            const State *v = states + i;
+            const BodyDesc *d = s->bodies + i;
+            double omega[] = {v->angular[0], v->angular[1], v->angular[2]};
+            double drop = d->pose.position[1] - b->center[1];
+            gain += d->mass * s->fixture.gravity * drop;
+            for (int k = 0; k < 3; k++) {
+                double inertia = d->mass * (sq(b->half[(k + 1) % 3]) + sq(b->half[(k + 2) % 3])) / 3;
+                gain += .5 * (d->mass * sq(v->linear[k]) + inertia * sq(dot(omega, b->axis[k])));
+            }
+            available -= s->fixture.gravity * d->mass * (d->pose.position[0] - s->bodies[root].pose.position[0]
+                                                         - s->joints[root / 11 * 10].anchor_a[0]);
+            if (i == root + 10)
+                o->travel[root] = fmax(o->travel[root], drop);
+        }
+        swinging += o->travel[root] > 1;
+        q->energy_gain = fmax(q->energy_gain, gain);
+        if (gain > .05 * available)
+            q->failure = "passive chain gained > 5% of available gravitational energy";
+    }
+    q->moving = swinging / 100.;
+    if (last && swinging != 100)
+        q->failure = "chain tip failed to swing down by 1 m";
+}
 void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_t tick, int tail, int last) {
     const Fixture *f = &s->fixture;
     unsigned n = f->body_count;
     unsigned displaced = 0;
     q->awake = 0;
+    q->momentum_y = 0;
     for (unsigned i = 0; i < n; i++) {
         const State *v = states + i;
         const BodyDesc *d = s->bodies + i;
@@ -325,6 +449,26 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
         if (d->body_type != Dynamic)
             continue;
         q->awake += !!v->awake;
+        if (s->work == WakeStorm)
+            q->momentum_y += (double)d->mass * v->linear[1];
+        if (s->work == BroadphaseChurn) {
+            for (int k = 0; k < 3; k++) {
+                double expected = d->pose.position[k] + (double)tick * DT * d->linear[k];
+                q->error_mm = fmax(q->error_mm, 1000 * fabs(p[k] - expected));
+                if (q->error_mm > 1 || fabs((double)v->linear[k] - d->linear[k]) > .001)
+                    q->failure = "free flight error > 1 mm or 1 mm/s";
+            }
+        }
+        if (s->work == SmallScene || s->work == ConvexPolyPile) {
+            if (p[1] < 0 || p[1] > 20 || fabs(p[0]) > (s->work == SmallScene ? 35 : 64)) {
+                q->escapes++;
+                q->failure = "2D container escape";
+            }
+            if (!v->awake)
+                q->failure = "unexpected sleep";
+            if (s->work == ConvexPolyPile && tick == 1 && p[1] >= d->pose.position[1])
+                q->failure = "polygon did not fall";
+        }
         if (s->work == Sleeping && !!v->awake == !!d->start_asleep)
             q->failure = "wrong sleeping partition";
         if (s->work == HullPile || s->work == CompoundPile || s->work == Ragdolls) {
@@ -369,6 +513,25 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
                 i < s->commands[1].first + s->commands[1].count && p[1] >= 20)
                 q->failure = "spawn did not advance";
         }
+        if (s->work == IrregularTerrain) {
+            if (p[0] < 0 || p[0] >= 128 || p[2] < 0 || p[2] >= 128 || p[1] > 3) {
+                q->escapes++;
+                q->failure = "irregular terrain escape";
+            } else {
+                int tunnel;
+                double mm = 1000 * irregular_depth(s, d->shapes, v, o->ob[i].axis, &tunnel);
+                q->peak_mm = fmax(q->peak_mm, mm);
+                if (tail)
+                    q->tail_mm = fmax(q->tail_mm, mm);
+                if (tunnel) {
+                    q->tunnels++;
+                    q->failure = "center passed below terrain";
+                } else if (mm > 50 || (tail && mm > 20))
+                    q->failure = "terrain penetration > 50 mm peak or 20 mm tail";
+                if ((tick == 1 && p[1] >= d->pose.position[1]) || (last && mm < -50))
+                    q->failure = "terrain payload did not land";
+            }
+        }
         if (s->work == Mixed || s->work == DropMesh) {
             if (tick == 1 && p[1] >= d->pose.position[1])
                 q->failure = "mesh payload did not fall";
@@ -410,6 +573,26 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
             q->drop = fmax(q->drop, (double)d->pose.position[1] - p[1]);
         }
     }
+    if (s->work == WakeStorm) {
+        if (!tick && (q->awake || q->momentum_y != 0))
+            q->failure = "wake storm did not start asleep at rest";
+        if (tick == 2 && q->awake != n)
+            q->failure = "not all bodies awake by tick two";
+        if (tick && fabs(q->momentum_y - 2000) > 20)
+            q->failure = "Y momentum outside 1% of 2000 kg m/s";
+    }
+    if (s->work == JointChain || s->work == ArticulationChain)
+        check_chains(o, s, states, q, last);
+    if (s->work == SmallScene || s->work == ConvexPolyPile) {
+        double mm = polygon_peak(s, o->ob, o->polygons);
+        q->peak_mm = fmax(q->peak_mm, mm);
+        if (tail)
+            q->tail_mm = fmax(q->tail_mm, mm);
+        if (s->work == SmallScene && q->peak_mm > 10)
+            q->failure = "small scene penetration > 10 mm";
+        if (s->work == ConvexPolyPile && (q->peak_mm > 100 || q->tail_mm > 50))
+            q->failure = "polygon penetration > 100 mm peak or 50 mm tail";
+    }
     if (s->work == Stacks && tick == 60)
         o->settled = 1;
     if (s->work == DynamicWall) {
@@ -418,7 +601,8 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
         if (last && q->impacts < 20)
             q->failure = "fewer than 20 bricks displaced over 0.1 m";
     }
-    if (f->joint_count && (tail || s->work == Ragdolls))
+    if (f->joint_count && (tail || s->work == Ragdolls || s->work == JointChain ||
+                           s->work == ArticulationChain))
         joints(s, o->ob, q);
     if (s->work == Tumbler)
         container(o, s, q, tick, last);

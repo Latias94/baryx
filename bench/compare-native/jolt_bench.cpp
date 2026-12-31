@@ -159,6 +159,10 @@ struct World {
     }
 };
 void *create(const Fixture *f, uint32_t threads, char *reason) {
+    if (f->joint_model != JointModelRigidConstraints) {
+        snprintf(reason, REASON_SIZE, "missing: reduced-coordinate articulation adapter");
+        return NULL;
+    }
     auto w = std::make_unique<World>();
     if (threads == 1)
         w->jobs = std::make_unique<JobSystemSingleThreaded>(cMaxPhysicsJobs);
@@ -224,13 +228,24 @@ int command(void *p, const TickCommand *c) {
         b.MoveKinematic(w.ids[c->first], RVec3(vec(c->target.position)), rot(c->target.rotation), 1.f / 60);
         return 1;
     }
-    for (unsigned i = 0; i < c->count; i++) {
-        unsigned slot = c->first + i;
-        if (c->kind == DestroyBatch) {
-            b.RemoveBody(w.ids[slot]);
-            b.DestroyBody(w.ids[slot]);
-        } else if (!w.add(slot, c->bodies[i]))
-            return 0;
+    switch (c->kind) {
+    case DestroyBatch:
+        for (unsigned i = 0; i < c->count; i++) {
+            b.RemoveBody(w.ids[c->first + i]);
+            b.DestroyBody(w.ids[c->first + i]);
+        }
+        break;
+    case CreateBatch:
+        for (unsigned i = 0; i < c->count; i++)
+            if (!w.add(c->first + i, c->bodies[i]))
+                return 0;
+        break;
+    case ApplyImpulseBatch:
+        for (unsigned i = 0; i < c->count; i++)
+            b.AddImpulse(w.ids[c->first + i], vec(c->impulse));
+        break;
+    default:
+        return 0;
     }
     return 1;
 }

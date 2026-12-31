@@ -118,11 +118,20 @@ macro_rules! adapter {
                     .map(|d| add(&mut world, d))
                     .collect::<p::Result<Vec<_>>>()?;
                 for j in f.joints() {
-                    world.insert_impulse_joint(
-                        ids[j.a as usize],
-                        ids[j.b as usize],
-                        super::$joint(j),
-                    );
+                    let (a, b) = (ids[j.a as usize], ids[j.b as usize]);
+                    let joint = super::$joint(j);
+                    match f.joint_model {
+                        p::RIGID => {
+                            world.impulse_joints.insert(a, b, joint, f.sleeping == 0);
+                        }
+                        p::REDUCED => {
+                            world
+                                .multibody_joints
+                                .insert(a, b, joint, true)
+                                .ok_or("multibody joint rejected")?;
+                        }
+                        _ => return Err("missing: unknown joint model".into()),
+                    }
                 }
                 #[cfg(feature = "parallel")]
                 let pool = rayon::ThreadPoolBuilder::new()
@@ -190,11 +199,17 @@ macro_rules! adapter {
                                 self.world.remove_body(id).ok_or("destroy failed")?;
                             }
                         }
-                        _ => {
+                        p::APPLY_IMPULSE => {
+                            for &id in &self.ids[first..first + c.count as usize] {
+                                self.world.bodies[id].apply_impulse(vector(c.impulse), true);
+                            }
+                        }
+                        p::CREATE => {
                             for (i, d) in c.bodies().iter().enumerate() {
                                 self.ids[first + i] = add(&mut self.world, d)?;
                             }
                         }
+                        _ => return Err("unknown tick command".into()),
                     }
                     Ok(())
                 }

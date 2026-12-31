@@ -35,6 +35,12 @@ int compare_layout(const size_t *sizes, size_t count) {
                                Kinematic,
                                KinematicTarget,
                                DestroyBatch,
+                               CreateBatch,
+                               ApplyImpulseBatch,
+                               offsetof(TickCommand, impulse),
+                               offsetof(Fixture, joint_model),
+                               JointModelRigidConstraints,
+                               JointModelReducedCoordinate,
                                Raycast,
                                CapsuleSweep};
     CHECK(count == sizeof expected / sizeof *expected);
@@ -64,7 +70,7 @@ static unsigned islands(const Scene *s) {
     return n;
 }
 int compare_fixtures(void) {
-    CHECK(CORE_COUNT == 26 && scenario_count == CORE_COUNT + 7);
+    CHECK(CORE_COUNT == 26 && scenario_count == CORE_COUNT + 14);
     unsigned queries = 0;
     for (size_t k = 0; k < scenario_count; k++) {
         const Scenario *r = scenarios + k;
@@ -83,6 +89,67 @@ int compare_fixtures(void) {
             }
         }
         CHECK(asleep == s.fixture.sleeping);
+        CHECK(s.fixture.joint_model == (unsigned)(r->work == ArticulationChain));
+        if (r->work == BroadphaseChurn) {
+            CHECK(dynamic == 10000 && !s.fixture.gravity);
+            for (unsigned i = 0; i < dynamic; i++) {
+                const BodyDesc *d = s.bodies + i;
+                CHECK(d->kind == Sphere && d->shapes->half[0] == .25f && fabs(d->linear[0]) == 22.5);
+                CHECK(d->linear[1] == .3f * d->pose.position[1] && d->linear[2] == .3f * d->pose.position[2]);
+            }
+        }
+        if (r->work == WakeStorm) {
+            CHECK(dynamic == 20000 && asleep == dynamic && !s.fixture.gravity && s.fixture.joint_count == 19000);
+            CHECK(commands(&s, 1) == 1 && !commands(&s, 2));
+            CHECK(s.commands->kind == ApplyImpulseBatch && !s.commands->first && s.commands->count == 1000);
+            CHECK(s.commands->impulse[1] == 2 && !s.commands->impulse[0] && !s.commands->impulse[2]);
+            for (unsigned i = 0; i < dynamic; i++) {
+                CHECK(!s.bodies[i].collision_mask && s.bodies[i].kind == Sphere);
+                if (i < 19000)
+                    CHECK(s.joints[i].a == i && s.joints[i].b == i + 1000 && s.joints[i].kind == Spherical);
+            }
+        }
+        if (r->work == JointChain || r->work == ArticulationChain) {
+            CHECK(dynamic == 1000 && r->count == 1100 && s.fixture.joint_count == 1000);
+            for (unsigned i = 0; i < 1000; i++) {
+                const JointDesc *j = s.joints + i;
+                CHECK(j->kind == Revolute && j->axis[2] == 1 && j->a == i + i / 10 && j->b == j->a + 1);
+                CHECK(!s.bodies[j->a].collision_mask && !s.bodies[j->b].collision_mask);
+                CHECK((s.bodies[j->a].body_type == Static) == (i % 10 == 0));
+            }
+        }
+        if (r->work == IrregularTerrain) {
+            CHECK(dynamic == 2048 && s.shapes->triangle_count == 32768 && s.shapes->vertex_count == 129 * 129);
+            CHECK(s.vertices[1][0] == .25f && s.vertices[129][2] == 1.25f);
+            unsigned counts[4] = {0};
+            for (unsigned i = 1; i <= dynamic; i++) {
+                const ShapeDesc *g = s.shapes + i;
+                CHECK(s.bodies[i].collision_mask == 1 && g->kind <= ConvexHull);
+                counts[g->kind]++;
+                if (g->kind == ConvexHull)
+                    CHECK(g->vertex_count >= 6 && g->vertex_count <= 12);
+            }
+            CHECK(counts[Sphere] == 768 && counts[Capsule] == 768 && counts[ConvexHull] == 512);
+        }
+        if (r->work == SmallScene) {
+            CHECK(dynamic == 100 && !asleep && r->threads == 1);
+            for (unsigned i = 0; i < 100; i++)
+                CHECK(s.bodies[i + 1].kind == (i % 10 < 6 ? Box : i % 10 < 9 ? Sphere : Capsule));
+        }
+        if (r->work == ConvexPolyPile) {
+            CHECK(dynamic == 2000 && r->count == 2003);
+            for (unsigned i = 3; i < r->count; i++) {
+                const ShapeDesc *g = s.shapes + i;
+                CHECK(g->kind == ConvexHull && g->vertex_count == 4 + 2 * (i % 3));
+                CHECK(s.bodies[i].pose.rotation[1] != 0);
+                double area = 0;
+                for (unsigned j = 0; j < g->vertex_count; j++) {
+                    const float *a = g->vertices[j], *b = g->vertices[(j + 1) % g->vertex_count];
+                    area += .5 * ((double)a[0] * b[1] - (double)a[1] * b[0]);
+                }
+                CHECK(fabs(area * s.bodies[i].density - 1) < 1e-6);
+            }
+        }
         if (r->work == Grid)
             CHECK(s.fixture.joint_count == 19701 && dynamic == 9900);
         if (r->work == Many || r->work == One)
@@ -310,6 +377,68 @@ int compare_quality(void) {
             check_churn(o, &s, &hit, &q);
             CHECK(!q.failure);
             states[5].id = 0;
+        } else if (r->work == BroadphaseChurn) {
+            for (unsigned i = 0; i < r->count; i++)
+                for (int k = 0; k < 3; k++) {
+                    states[i].linear[k] = s.bodies[i].linear[k];
+                    states[i].pose.position[k] += states[i].linear[k] * DT * 2;
+                }
+            observe(o, &s, states, &q, 2, 1, 1);
+            CHECK(!q.failure);
+            states[0].linear[0] = 0;
+        } else if (r->work == WakeStorm) {
+            observe(o, &s, states, &q, 0, 0, 0);
+            CHECK(!q.failure);
+            states[0].awake = 1;
+            observe(o, &s, states, &q, 0, 0, 0);
+            CHECK(q.failure);
+            q = (Quality){0};
+            for (unsigned i = 0; i < r->count; i++) {
+                states[i].awake = 1;
+                states[i].linear[1] = .1f;
+            }
+            observe(o, &s, states, &q, 2, 1, 1);
+            CHECK(!q.failure && fabs(q.momentum_y - 2000) < .01);
+            states[0].awake = 0;
+            observe(o, &s, states, &q, 2, 1, 1);
+            CHECK(q.failure);
+            q = (Quality){0};
+            states[0].awake = 1;
+            states[0].linear[1] = 21;
+        } else if (r->work == JointChain || r->work == ArticulationChain) {
+            observe(o, &s, states, &q, 1, 0, 0);
+            CHECK(!q.failure && q.anchor_mm == 0);
+            states[1].angular[2] = 100;
+            observe(o, &s, states, &q, 1, 0, 0);
+            CHECK(q.failure && q.energy_gain > 100);
+            states[1].angular[2] = 0;
+            q = (Quality){0}; /* Frozen tips must also fail. */
+        } else if (r->work == IrregularTerrain) {
+            states[1].pose.position[1] = -.5f;
+            observe(o, &s, states, &q, 2, 1, 0);
+            CHECK(q.failure && q.tunnels == 1);
+            /* A flat patch inside a nonuniform grid cell gives known signed distances.
+               This also exercises hull edges against the diagonal and neighboring cells. */
+            for (unsigned i = 0; i < s.shapes->vertex_count; i++)
+                s.vertices[i][1] = 0;
+            const double identity[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+            const double horizontal[3][3] = {{1, 0, 0}, {0, 0, 1}, {0, -1, 0}};
+            unsigned slots[] = {1, 769, 1537, 1538, 1539, 1540, 1541, 1542, 1543};
+            for (unsigned i = 0; i < sizeof slots / sizeof *slots; i++) {
+                const ShapeDesc *g = s.shapes + slots[i];
+                const double (*axes)[3] = g->kind == Capsule ? horizontal : identity;
+                for (int sign = -1; sign <= 1; sign += 2) {
+                    State probe = {.pose = {{67.5f, g->half[0] + sign * .01f, 66.5f}}};
+                    int tunnel = 0;
+                    double depth = irregular_depth(&s, g, &probe, axes, &tunnel);
+                    CHECK(!tunnel && fabs(depth + sign * .01) < 1e-6);
+                }
+            }
+        } else if (r->work == SmallScene || r->work == ConvexPolyPile) {
+            observe(o, &s, states, &q, 2, 1, 1);
+            CHECK(!q.failure && q.peak_mm < .001);
+            states[4].pose.position[0] = states[3].pose.position[0];
+            states[4].pose.position[1] = states[3].pose.position[1];
         } else if (s.fixture.joint_count) {
             observe(o, &s, states, &q, 1, 1, 1);
             CHECK(!q.failure && (r->work == Ragdolls ? q.rms_mm < .001 : q.rms_mm == 0));

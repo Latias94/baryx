@@ -32,7 +32,14 @@ const Scenario scenarios[] = {{"3D-Pyramid-5k", Pyramid, 3, 5001, 8},
                               {"3D-HighSpeed-DynamicWall", DynamicWall, 3, 566, 8},
                               {"3D-RayDiagonal-50k", Diagonal, 3, 50000, 1},
                               {"3D-RayMeshDiag-128k", MeshDiagonal, 3, 1, 1},
-                              {"3D-QueryChurn-2k", QueryChurn, 3, 2053, 8}};
+                              {"3D-QueryChurn-2k", QueryChurn, 3, 2053, 8},
+                              {"3D-BroadphaseChurn-10k", BroadphaseChurn, 3, 10000, 8},
+                              {"3D-WakeStorm-20k", WakeStorm, 3, 20000, 8},
+                              {"3D-IrregularTerrain-2k", IrregularTerrain, 3, 2049, 8},
+                              {"3D-JointChain-100", JointChain, 3, 1100, 8},
+                              {"3D-ArticulationChain-100", ArticulationChain, 3, 1100, 8},
+                              {"2D-SmallScene-100", SmallScene, 2, 101, 1},
+                              {"2D-ConvexPolyPile-2k", ConvexPolyPile, 2, 2003, 8}};
 const size_t scenario_count = sizeof scenarios / sizeof *scenarios;
 static const float octahedron[][3] = {{.4f, 0, 0},  {-.4f, 0, 0}, {0, .4f, 0},
                                       {0, -.4f, 0}, {0, 0, .4f},  {0, 0, -.4f}};
@@ -43,7 +50,7 @@ static BodyDesc *body(Scene *s, uint32_t i, BodyType type, float x, float y, flo
     ShapeDesc *g = s->shapes + i;
     int three = s->fixture.dimension == 3;
     *g = (ShapeDesc){.kind = k, .half = {a, b, c}};
-    *d = (BodyDesc){.pose = {{x, y, z}, {!three, 0, 0, three}},
+    *d = (BodyDesc){.pose = {{x, y, z}, {(float)!three, 0, 0, (float)three}},
                     .body_type = type,
                     .kind = k,
                     .id = i + 1,
@@ -114,7 +121,7 @@ static void islands(Scene *s) {
 static int terrain(Scene *s, unsigned n) {
     unsigned stride = n + 1;
     unsigned lips = s->work == Mixed ? 2 : 0;
-    s->vertices = calloc(stride * (stride + lips), sizeof *s->vertices);
+    s->vertices = calloc(stride * (stride + lips) + (s->work == IrregularTerrain ? 512 * 12 : 0), sizeof *s->vertices);
     s->indices = calloc(2 * n * (n + lips), sizeof *s->indices);
     if (!s->vertices || !s->indices)
         return 0;
@@ -304,6 +311,132 @@ static void ragdolls(Scene *s) {
         }
     }
 }
+static void broadphase_churn(Scene *s) {
+    s->fixture.gravity = 0;
+    for (unsigned i = 0; i < 10000; i++) {
+        unsigned y = i / 20 % 20, z = i / 400;
+        BodyDesc *d = body(s, i, Dynamic, (i % 20 - 9.5f) * .75f, (y - 9.5f) * .75f,
+                           (z - 12.f) * .75f, Sphere, .25f, 0, 0);
+        /* Adjacent lanes pass through each other's X ordering, never each other's spheres. */
+        d->linear[0] = (y + z) % 2 ? -22.5f : 22.5f;
+        d->linear[1] = .3f * d->pose.position[1];
+        d->linear[2] = .3f * d->pose.position[2];
+    }
+}
+static void wake_storm(Scene *s) {
+    s->fixture.gravity = 0;
+    s->fixture.sleeping = 20000;
+    /* Depth-major slots make the roots a single contiguous command. */
+    for (unsigned i = 0; i < 20000; i++) {
+        BodyDesc *d = body(s, i, Dynamic, .5f * (i / 1000), (float)(i % 40), (float)(i / 40 % 25),
+                           Sphere, .25f, 0, 0);
+        d->start_asleep = 1;
+        d->collision_mask = 0;
+        if (i >= 1000)
+            joint(s, i - 1000, i);
+    }
+}
+static void chains(Scene *s) {
+    s->fixture.joint_model = s->work == ArticulationChain ? JointModelReducedCoordinate
+                                                          : JointModelRigidConstraints;
+    for (unsigned i = 0; i < 1100; i++) {
+        unsigned link = i % 11, chain = i / 11;
+        body(s, i, link ? Dynamic : Static, .5f * link, (float)(chain / 10) * 12,
+             (float)(chain % 10), Box, .25f, .125f, .125f)->collision_mask = 0;
+        if (link) {
+            joint(s, i - 1, i);
+            JointDesc *j = s->joints + s->fixture.joint_count - 1;
+            j->kind = Revolute;
+            j->axis[2] = 1;
+        }
+    }
+}
+static void small_scene(Scene *s) {
+    body(s, 0, Static, 0, -.5f, 0, Box, 35, .5f, 0);
+    for (unsigned i = 0; i < 100; i++) {
+        unsigned k = i % 10;
+        float x = (i / 10 - 4.5f) * 6;
+        if (k < 6)
+            body(s, i + 1, Dynamic, x - 1.8f + .65f * (k % 3), .25f + .5f * (k / 3), 0, Box, .25f, .25f, 0);
+        else if (k < 9)
+            body(s, i + 1, Dynamic, x + .15f + .55f * (k - 6), .25f, 0, Sphere, .25f, 0, 0);
+        else
+            body(s, i + 1, Dynamic, x + 2, .5f, 0, Capsule, .2f, .3f, 0);
+    }
+}
+static void polygon_body(Scene *s, unsigned slot, float x, float y, unsigned n, double angle) {
+    BodyDesc *d = body(s, slot, Dynamic, x, y, 0, ConvexHull, .3f, 0, 0);
+    float (*v)[3] = s->vertices + (slot - 3) * 8;
+    for (unsigned i = 0; i < n; i++) {
+        double a = i * 6.283185307179586 / n;
+        v[i][0] = (float)(.30 * cos(a));
+        v[i][1] = (float)(.26 * sin(a));
+    }
+    double twice_area = 0;
+    for (unsigned i = 0, j = n - 1; i < n; j = i++)
+        twice_area += (double)v[j][0] * v[i][1] - (double)v[j][1] * v[i][0];
+    d->density = (float)(2 / twice_area);
+    d->pose.rotation[0] = (float)cos(angle);
+    d->pose.rotation[1] = (float)sin(angle);
+    s->shapes[slot].vertices = (const float (*)[3])v;
+    s->shapes[slot].vertex_count = n;
+}
+static int polygons(Scene *s) {
+    s->vertices = calloc(2000 * 8, sizeof *s->vertices);
+    if (!s->vertices)
+        return 0;
+    body(s, 0, Static, 0, -.5f, 0, Box, 65, .5f, 0);
+    for (unsigned i = 1; i <= 2; i++)
+        body(s, i, Static, i == 1 ? -64.5f : 64.5f, 10, 0, Box, .5f, 10, 0);
+    uint32_t seed = 8861;
+    for (unsigned i = 0; i < 2000; i++)
+        polygon_body(s, i + 3, (i % 200 - 99.5f) * .63f + .1f * (i / 200 % 2), .36f + .63f * (i / 200),
+                     4 + 2 * (i % 3), .09 + 1.3 * sample(&seed));
+    return 1;
+}
+static float ridge(double x, double z) {
+    return (float)(.6 + .25 * sin(.44 * x + .19 * z) + .2 * cos(.57 * z - .13 * x));
+}
+static int irregular(Scene *s) {
+    if (!terrain(s, 128))
+        return 0;
+    const float dx[] = {.25f, .5f, 1.25f, 2}, dz[] = {1.25f, .25f, 2, .5f};
+    for (unsigned z = 0; z <= 128; z++)
+        for (unsigned x = 0; x <= 128; x++) {
+            float *v = s->vertices[z * 129 + x];
+            v[0] = x ? s->vertices[z * 129 + x - 1][0] + dx[(x - 1) % 4] : 0;
+            v[2] = z ? s->vertices[(z - 1) * 129 + x][2] + dz[(z - 1) % 4] : 0;
+            v[1] = ridge(v[0], v[2]);
+        }
+    /* Bipyramids with an equatorial ring and two poles. Store the hull points
+       beyond the mesh's counted vertex range, in the same owned allocation. */
+    for (unsigned i = 0; i < 2048; i++) {
+        float x = 16.25f + 1.5f * (i % 64), z = 17.5f + 3 * (i / 64);
+        ShapeKind kind = i < 768 ? Sphere : i < 1536 ? Capsule : ConvexHull;
+        BodyDesc *d = body(s, i + 1, Dynamic, x, ridge(x, z) + .4f, z, kind, kind == Capsule ? .2f : .3f,
+                           kind == Capsule ? .35f : 0, 0);
+        d->collision_mask = 1;
+        if (kind == Capsule) {
+            d->pose.rotation[0] = d->pose.rotation[3] = .70710678f;
+            d->linear[0] = 1;
+            d->angular[2] = -5;
+        } else if (kind == ConvexHull) {
+            unsigned n = 4 + i % 7;
+            float (*v)[3] = s->vertices + 129 * 129 + (i - 1536) * 12;
+            for (unsigned k = 0; k < n; k++) {
+                double angle = 6.283185307179586 * k / n;
+                v[k][0] = (float)(.32 * cos(angle));
+                v[k][2] = (float)(.32 * sin(angle));
+            }
+            v[n][1] = .3f;
+            v[n + 1][1] = -.3f;
+            s->shapes[i + 1].vertices = (const float (*)[3])v;
+            s->shapes[i + 1].vertex_count = n + 2;
+            d->density = (float)(3 / (.3 * n * .32 * .32 * sin(6.283185307179586 / n)));
+        }
+    }
+    return 1;
+}
 static void dynamic_wall(Scene *s) {
     body(s, 1, Static, 0, 10, 3, Box, 30, 10, 1);
     for (unsigned i = 0; i < 500; i++)
@@ -382,7 +515,7 @@ static void spatial(Scene *s, int three) {
         rng = rng * 1664525u + 1013904223u;
         int miss = i % 5 == 0, multi = i % 5 == 1;
         Query *q = s->queries + i;
-        *q = (Query){.direction = {0, -1, 0}, .length = multi ? 8 : 3, .half = {.2f, .25f, 0}};
+        *q = (Query){.direction = {0, -1, 0}, .length = multi ? 8.f : 3.f, .half = {.2f, .25f, 0}};
         if (s->work == TerrainRay) {
             q->origin[0] = miss ? -1 : (rng % 256) + .3125f;
             q->origin[1] = 4;
@@ -429,9 +562,26 @@ int generate(Scene *s, const Scenario *r) {
         spatial(s, three);
         return 1;
     }
-    body(s, 0, Static, 0, -.5f, 0, Box, three ? 256 : 2048, .5f, 256);
+    body(s, 0, Static, 0, -.5f, 0, Box, three ? 256.f : 2048.f, .5f, 256);
     unsigned next = 1;
     switch (r->work) {
+    case BroadphaseChurn:
+        broadphase_churn(s);
+        break;
+    case WakeStorm:
+        wake_storm(s);
+        break;
+    case IrregularTerrain:
+        return irregular(s);
+    case JointChain:
+    case ArticulationChain:
+        chains(s);
+        break;
+    case SmallScene:
+        small_scene(s);
+        break;
+    case ConvexPolyPile:
+        return polygons(s);
     case HullPile:
     case CompoundPile:
         body(s, 0, Static, 0, -.5f, 0, Box, 25, .5f, 25);
@@ -509,13 +659,13 @@ int generate(Scene *s, const Scenario *r) {
                  .23f, .23f);
         break;
     case Wall:
-        body(s, 0, Static, 0, 0, 0, Box, .01f, three ? 20 : 1500, 20);
+        body(s, 0, Static, 0, 0, 0, Box, .01f, three ? 20.f : 1500.f, 20);
         for (unsigned i = 0; i < 10000; i++) {
             BodyDesc *d =
                 body(s, i + 1, Dynamic, -1, three ? ((i % 100) - 49.5f) * .25f : (i - 4999.5f) * .25f,
                      three ? ((i / 100) - 49.5f) * .25f : 0, Sphere, .05f, 0, 0);
             d->is_bullet = 1;
-            d->linear[0] = i % 2 ? 240 : 120;
+            d->linear[0] = i % 2 ? 240.f : 120.f;
             d->collision_mask = 1;
         }
         break;
@@ -526,6 +676,10 @@ int generate(Scene *s, const Scenario *r) {
 }
 int commands(Scene *s, uint32_t tick) {
     TickCommand *c = s->commands;
+    if (s->work == WakeStorm && tick == 1) {
+        *c = (TickCommand){.kind = ApplyImpulseBatch, .count = 1000, .impulse = {0, 2, 0}};
+        return 1;
+    }
     if (s->work == Tumbler) {
         int three = s->fixture.dimension == 3;
         double angle = tick * 3.141592653589793 / 360;

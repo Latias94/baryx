@@ -26,7 +26,7 @@ physx = ["dep:physx", "dep:physx-sys"]
 
 [dependencies]
 simba = { version = "0.10.2", default-features = false, features = ["std", "wide"] }
-baryx = { path = "../..", default-features = false, features = ["2d", "3d", "std"] }
+baryx = { path = "../..", default-features = false, features = ["2d", "3d", "std", "articulation"] }
 verim = { path = "../../crates/verim", features = ["std"] }
 glam = "0.34.4"
 nalgebra = "0.35.0"

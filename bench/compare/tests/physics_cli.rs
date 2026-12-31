@@ -33,6 +33,23 @@ fn selection_and_presets() {
     }
     let (ok, json) = run(&["--scenario", "2D-Raycast-10k"]);
     assert!(ok && json.contains(r#""preset":"default""#));
+    for scenario in [
+        "3D-BroadphaseChurn-10k",
+        "3D-WakeStorm-20k",
+        "3D-IrregularTerrain-2k",
+        "3D-JointChain-100",
+        "3D-ArticulationChain-100",
+        "2D-SmallScene-100",
+        "2D-ConvexPolyPile-2k",
+    ] {
+        for suite in ["core", "queries"] {
+            assert!(!run(&["--suite", suite, "--scenario", scenario]).0);
+        }
+    }
+    let (ok, json) = run(&["--suite", "extended", "--scenario", "2D-SmallScene-100"]);
+    assert!(ok && json.contains(r#""status":"passed""#), "{json}");
+    assert_eq!(json.matches(r#""workload":"simulation""#).count(), 1);
+    assert!(json.contains(r#""samples":1800,"tick_hz":60,"first_step_ms":"#));
     assert!(!run(&["--preset", "unknown"]).0);
     assert!(!run(&["--suite", "core", "--scenario", "3D-RayDiagonal-50k"]).0);
     assert!(!run(&["--suite", "extended", "--scenario", "3D-Raycast-50k"]).0);
