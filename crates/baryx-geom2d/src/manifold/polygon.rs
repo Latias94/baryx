@@ -1,6 +1,6 @@
 //! Convex polygon SAT, Sutherland-Hodgman clipping, and polygon-vs-primitive manifolds.
 
-use baryx_foundation::math::{Transform2, Vec2, clamp_f32, max_f32, min_f32, sqrt_f32};
+use baryx_foundation::math::{Rot2, Transform2, Vec2, clamp_f32, max_f32, min_f32, sqrt_f32};
 
 use crate::shape::{Capsule2d, Circle2d, ConvexPolygon2d, Segment2d};
 
@@ -100,29 +100,70 @@ pub(super) fn collide_polygon_circle(
 
 /// Translation-free so a fixture can appear on either side of any rebased pair.
 #[doc(hidden)]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PreparedPolygon2d {
+    poly: ConvexPolygon2d,
+    q: Rot2,
     vertices: [Vec2; crate::MAX_POLYGON_VERTICES_2D],
     normals: [Vec2; crate::MAX_POLYGON_VERTICES_2D],
 }
 impl PreparedPolygon2d {
-    fn new(poly: &ConvexPolygon2d, tf: Transform2) -> Self {
-        let mut result = Self::default();
+    fn new(poly: &ConvexPolygon2d, q: Rot2) -> Self {
+        let mut result = Self {
+            poly: *poly,
+            q,
+            vertices: [Vec2::ZERO; crate::MAX_POLYGON_VERTICES_2D],
+            normals: [Vec2::ZERO; crate::MAX_POLYGON_VERTICES_2D],
+        };
         for (i, (&v, &n)) in poly.vertices().iter().zip(poly.normals()).enumerate() {
-            result.vertices[i] = tf.q.rotate(v);
-            result.normals[i] = tf.q.rotate(n);
+            result.vertices[i] = q.rotate(v);
+            result.normals[i] = q.rotate(n);
         }
         result
+    }
+    fn place(&self, p: Vec2) -> Placed<'_> {
+        Placed {
+            poly: &self.poly,
+            tf: Transform2 { p, q: self.q },
+            rotated: self,
+        }
     }
 }
 /// Prepare the rotated core of a validated fixture for this narrowphase pass.
 #[doc(hidden)]
-pub fn prepare_polygon_2d(shape: &crate::Shape2d, tf: Transform2) -> Option<PreparedPolygon2d> {
+pub fn prepare_polygon_2d(shape: &crate::ValidatedShape2d, q: Rot2) -> Option<PreparedPolygon2d> {
+    if !crate::valid_tf(Transform2 { p: Vec2::ZERO, q }) {
+        return None;
+    }
     match shape.primitive() {
-        crate::Shape2d::Box(b) => Some(PreparedPolygon2d::new(&b.to_polygon(), tf)),
-        crate::Shape2d::Polygon(p) => Some(PreparedPolygon2d::new(p, tf)),
+        crate::Shape2d::Box(b) => Some(PreparedPolygon2d::new(&b.to_polygon(), q)),
+        crate::Shape2d::Polygon(p) => Some(PreparedPolygon2d::new(p, q)),
         _ => None,
     }
+}
+
+/// Both rotations and cores are bound at preparation.
+#[doc(hidden)]
+pub fn collide_prepared_shapes_2d(
+    a: &PreparedPolygon2d,
+    pa: Vec2,
+    b: &PreparedPolygon2d,
+    pb: Vec2,
+    margin: f32,
+) -> Manifold2d {
+    let (x, y) = if pa == Vec2::ZERO {
+        (pa, pb)
+    } else {
+        (Vec2::ZERO, pb - pa)
+    };
+    if !pa.is_finite() || !y.is_finite() || !margin.is_finite() || margin < 0. {
+        return Manifold2d::default();
+    }
+    let mut m = collide_placed(a.place(x), b.place(y), margin);
+    for pt in m.points_mut() {
+        pt.point = (pt.point + pa).flush_subnormal();
+    }
+    m
 }
 
 struct Placed<'a> {
@@ -226,31 +267,15 @@ pub(super) fn collide_polygons(
     poly_b: &ConvexPolygon2d,
     tf_b: Transform2,
     speculative: f32,
-    prepared: [Option<&PreparedPolygon2d>; 2],
 ) -> Manifold2d {
-    let (ra, rb);
-    let a = Placed {
-        poly: poly_a,
-        tf: tf_a,
-        rotated: match prepared[0] {
-            Some(r) => r,
-            None => {
-                ra = PreparedPolygon2d::new(poly_a, tf_a);
-                &ra
-            }
-        },
-    };
-    let b = Placed {
-        poly: poly_b,
-        tf: tf_b,
-        rotated: match prepared[1] {
-            Some(r) => r,
-            None => {
-                rb = PreparedPolygon2d::new(poly_b, tf_b);
-                &rb
-            }
-        },
-    };
+    collide_placed(
+        PreparedPolygon2d::new(poly_a, tf_a.q).place(tf_a.p),
+        PreparedPolygon2d::new(poly_b, tf_b.q).place(tf_b.p),
+        speculative,
+    )
+}
+fn collide_placed(a: Placed<'_>, b: Placed<'_>, speculative: f32) -> Manifold2d {
+    let (poly_a, poly_b, tf_a, tf_b) = (a.poly, b.poly, a.tf, b.tf);
     let total_radius = poly_a.radius + poly_b.radius;
     let max_sep = total_radius + speculative;
 

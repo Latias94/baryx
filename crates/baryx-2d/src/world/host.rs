@@ -239,7 +239,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         let s = self.shapes.get(id.index as usize)?;
         Some(ShapeDesc2d {
-            shape: s.shape.clone(),
+            shape: s.shape.shape().clone(),
             material_id: s.material,
             local_transform: s.local_transform,
             density: s.density,
@@ -258,10 +258,20 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
     pub(super) fn apply_impulse_with_arm(&mut self, id: BodyId, impulse: Vec2, r: Vec2) -> Res {
         let b = self.bodies[id.index as usize];
-        let w = b.ang_vel + (r.x * impulse.y - r.y * impulse.x) * b.inv_inertia;
+        if !r.is_finite() || !impulse.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let w = if b.inv_inertia == 0. {
+            b.ang_vel
+        } else {
+            b.ang_vel + r.perp_dot(impulse) * b.inv_inertia
+        };
         let v = b.lin_vel + b.linear_locks.mask(impulse) * b.inv_mass;
         if !v.is_finite() || !w.is_finite() {
             return Err(PhysicsError::NonFinite);
+        }
+        if (v.flush_subnormal(), flush_subnormal_f32(w)) == (b.lin_vel, b.ang_vel) {
+            return Ok(());
         }
         self.set_body_velocity(id, v, w)
     }
@@ -278,8 +288,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !next.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
+        let next = flush_subnormal_f32(next);
+        if next == self.bodies[i].torque {
+            return Ok(());
+        }
         self.wake_body_internal(i);
-        self.bodies[i].torque = flush_subnormal_f32(next);
+        self.bodies[i].torque = next;
         Ok(())
     }
     /// Apply an instantaneous angular impulse (N*m*s).
@@ -296,8 +310,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !next.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
+        let next = flush_subnormal_f32(next);
+        if next == self.bodies[i].ang_vel {
+            return Ok(());
+        }
         self.wake_body_internal(i);
-        self.bodies[i].ang_vel = flush_subnormal_f32(next);
+        self.bodies[i].ang_vel = next;
         Ok(())
     }
     /// Wake a live body (and its sleeping island, if any).
@@ -1099,21 +1117,30 @@ impl ContactRecord2d {
     }
 }
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    fn apply_force_with_arm(&mut self, i: usize, force: Vec2, arm: Vec2) -> Res {
-        let b = &mut self.bodies[i];
-        let next = b.force + force;
-        let torque = if b.inv_inertia == 0.0 {
+    pub(super) fn apply_force_with_arm(&mut self, i: usize, force: Vec2, arm: Vec2) -> Res {
+        if !arm.is_finite() || !force.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let b = &self.bodies[i];
+        let next = if b.inv_mass == 0. {
+            b.force
+        } else {
+            b.force + b.linear_locks.mask(force)
+        };
+        // The full applied force contributes torque even on a locked linear axis.
+        let torque = if b.inv_inertia == 0. {
             b.torque
         } else {
             b.torque + arm.perp_dot(force)
         };
-        if !arm.is_finite() || !next.is_finite() || !torque.is_finite() {
+        if !next.is_finite() || !torque.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        if b.inv_mass != 0.0 {
-            b.force = next.flush_subnormal();
-            b.torque = flush_subnormal_f32(torque);
+        let next = (next.flush_subnormal(), flush_subnormal_f32(torque));
+        if next != (b.force, b.torque) {
             self.wake_body_internal(i);
+            let b = &mut self.bodies[i];
+            (b.force, b.torque) = next;
         }
         Ok(())
     }

@@ -107,7 +107,7 @@ fn shape_read(
         }
         _ => return Err(PhysicsError::BinaryMalformed),
     };
-    s.validate()?;
+
     Ok(s)
 }
 fn record_write(w: &mut BinaryWriter<'_>, s: &ShapeRecord2d) -> Result<(), PhysicsError> {
@@ -146,7 +146,7 @@ fn record_read(
     let alive = read_bool(r)?;
     let body_id = body_handle(r.u64()?);
     let next_body_shape = r.u32()?;
-    let shape = shape_read(r, budget, true)?;
+    let shape = ValidatedShape2d::try_new(shape_read(r, budget, true)?)?;
     let material = r.u16()?;
     let one_way = if read_bool(r)? {
         Some(OneWaySurface2d {
@@ -255,7 +255,8 @@ pub(super) fn decode(
 fn shape_flags_retain_legacy_hit_bytes_and_reject_reserved_bits() {
     for flags in 0..=3 {
         let shape = ShapeRecord2d {
-            shape: Shape2d::Circle(Circle2d::try_new(0.5).unwrap()),
+            shape: ValidatedShape2d::try_new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()))
+                .unwrap(),
             enable_hit_events: flags & 1 != 0,
             enable_contact_hooks: flags & 2 != 0,
             ..Default::default()

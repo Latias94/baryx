@@ -73,7 +73,7 @@ pub(super) fn initial_overlap_budget(
 // support envelope in the original contact normal throughout the sweep.
 #[derive(Clone, Copy)]
 pub(super) struct Support<'a> {
-    pub(super) shape: &'a Shape2d,
+    pub(super) shape: &'a ValidatedShape2d,
     pub(super) offset: Vec2,
     pub(super) rotation: Rot2,
     pub(super) angle: f32,
@@ -127,11 +127,7 @@ impl Support<'_> {
                 }
                 best
             }
-            Shape2d::Scaled(s) => Self {
-                shape: s.shape(),
-                ..*self
-            }
-            .local_support(d),
+            Shape2d::Scaled(_) => Vec2::ZERO, // primitive() unwraps baked assets.
         }
     }
     fn height(&self, n: Vec2, t: f32) -> f32 {

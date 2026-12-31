@@ -290,7 +290,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .get(id.index as usize)
             .filter(|s| s.alive)
             .ok_or(PhysicsError::InvalidHandle)?;
-        if s.body_id != body || !matches!(s.shape, Shape2d::ChainSegment(_)) {
+        if s.body_id != body || !matches!(s.shape.shape(), Shape2d::ChainSegment(_)) {
             return Err(PhysicsError::InvalidHandle);
         }
         Ok(())

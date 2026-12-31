@@ -37,14 +37,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         body: &BodyData2d,
         body_tf: precision::FixtureFrame,
     ) -> Result<ShapeRecord2d, PhysicsError> {
-        let (local_tf, aabb) = Self::validate_fixture(&desc, body_type, body_tf)?;
-
+        let (shape, local_tf, aabb) = Self::validate_fixture(&desc, body_type, body_tf)?;
         let shape = ShapeRecord2d {
             attached_at: 0,
             one_way: None,
             alive: true,
             body_id,
-            shape: desc.shape,
+            shape,
             material: desc.material_id,
             local_transform: local_tf,
             density: desc.density,
@@ -172,9 +171,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     .length();
                 if ext.is_finite() {
                     max_ext = max_f32(max_ext, ext);
-                    if !matches!(s.shape.primitive(), Shape2d::Circle(c) if s.local_transform.p+s.local_transform.q.rotate(c.center)==b.local_center)
-                    {
-                        sweep_extent = max_f32(sweep_extent, ext);
+                    let orbit = ccd::circle_orbit(s, b);
+                    if orbit != Some(0.) {
+                        sweep_extent = max_f32(sweep_extent, max_f32(ext, orbit.unwrap_or(0.)));
                     }
                 }
                 if !s.is_sensor {
@@ -323,10 +322,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn validate_fixture(
         desc: &ShapeDesc2d,
+
         body_type: BodyType,
         body_tf: precision::FixtureFrame,
-    ) -> Result<(Transform2, Aabb2), PhysicsError> {
-        desc.shape.validate()?;
+    ) -> Result<(ValidatedShape2d, Transform2, Aabb2), PhysicsError> {
+        let shape = ValidatedShape2d::try_new(desc.shape.clone())?;
         if !desc.local_transform.p.is_finite()
             || !desc.local_transform.q.is_finite()
             || !desc.density.is_finite()
@@ -346,7 +346,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         if body_type == BodyType::Dynamic
             && matches!(
-                desc.shape.primitive(),
+                shape.primitive(),
                 Shape2d::Segment(_) | Shape2d::ChainSegment(_)
             )
         {
@@ -358,11 +358,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             q: bodies::validate_rot2(desc.local_transform.q)?,
         };
         let world_tf = body_tf.compose(local_tf);
-        let aabb = baryx_geom2d::compute_validated_aabb_2d(&desc.shape, world_tf);
+        let aabb = baryx_geom2d::compute_validated_aabb_2d(&shape, world_tf);
 
         if !aabb.min.is_finite() || !aabb.max.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        Ok((local_tf, aabb))
+        Ok((shape, local_tf, aabb))
     }
 }

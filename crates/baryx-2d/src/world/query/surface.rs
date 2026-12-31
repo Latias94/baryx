@@ -81,7 +81,7 @@ pub(super) fn clearance(
 // Reuse the solid cast's sample and motion metadata. Only an initial containment
 // needs a different time of impact. Linear containment is an interval in time.
 pub(super) fn adjust_sweep(
-    (a, ta): (&Shape2d, Transform2),
+    (a, ta): (&ValidatedShape2d, Transform2),
     (b, tb): (&Shape2d, Transform2),
     d: Vec2,
     angle: f32,

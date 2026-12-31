@@ -399,6 +399,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         let next =
             self.bodies[idx].constrained_velocity(slot.body_type(), slot.flags(), linear, angular);
+        // Explicit velocity assignment (including zero or a detached body)
+        // wakes by contract. Ignore requests wholly blocked by locked axes.
+        let locks = self.bodies[idx].linear_locks;
+        if (linear != Vec2::ZERO || angular != 0.)
+            && locks.mask(linear) == Vec2::ZERO
+            && (angular == 0. || slot.flags() & body_flags::FIXED_ROTATION != 0)
+            && next == (self.bodies[idx].lin_vel, self.bodies[idx].ang_vel)
+        {
+            return Ok(());
+        }
         self.wake_body_internal(idx);
         let b = &mut self.bodies[idx];
         (b.lin_vel, b.ang_vel) = next;
@@ -408,43 +418,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Applies a continuous force (Newtons) to `body_id`'s center of mass for the next step.
     pub fn apply_force(&mut self, body_id: BodyId, force: Vec2) -> Result<(), PhysicsError> {
         let idx = self.dynamic_index(body_id)?;
-        if !force.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        {
-            if self.bodies[idx].inv_mass == 0.0 {
-                return Ok(());
-            }
-            let next = self.bodies[idx].force + force;
-            if !next.is_finite() {
-                return Err(PhysicsError::NonFinite);
-            }
-            self.wake_body_internal(idx);
-            self.bodies[idx].force = next.flush_subnormal();
-        }
-        Ok(())
+        self.apply_force_with_arm(idx, force, Vec2::ZERO)
     }
 
     /// Applies an instantaneous linear impulse (N*s) at `body_id`'s center of mass.
     pub fn apply_impulse(&mut self, body_id: BodyId, impulse: Vec2) -> Result<(), PhysicsError> {
-        let idx = self.dynamic_index(body_id)?;
-        if !impulse.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        {
-            let inv_m = self.bodies[idx].inv_mass;
-            if inv_m == 0.0 {
-                return Ok(());
-            }
-            let next =
-                self.bodies[idx].lin_vel + self.bodies[idx].linear_locks.mask(impulse) * inv_m;
-            if !next.is_finite() {
-                return Err(PhysicsError::NonFinite);
-            }
-            self.wake_body_internal(idx);
-            self.bodies[idx].lin_vel = next.flush_subnormal();
-        }
-        Ok(())
+        self.dynamic_index(body_id)?;
+        self.apply_impulse_with_arm(body_id, impulse, Vec2::ZERO)
     }
 
     // Validate local publications before changing poses.

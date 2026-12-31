@@ -411,7 +411,7 @@ pub(crate) struct ShapeRecord2d {
     /// Owning rigid body handle.
     pub body_id: BodyId,
     /// Validated collision geometry.
-    pub shape: Shape2d,
+    pub shape: baryx_geom2d::ValidatedShape2d,
     /// Stable host material for surface selection and seam welding.
     pub material: u16,
     /// Shape offset in body-local coordinates.
@@ -453,10 +453,13 @@ impl Default for ShapeRecord2d {
             attached_at: 0,
             one_way: None,
             body_id: BodyId::NULL,
-            shape: Shape2d::Circle(baryx_geom2d::Circle2d {
-                center: Vec2::ZERO,
-                radius: 0.5,
-            }),
+            shape: baryx_geom2d::ValidatedShape2d::try_new(Shape2d::Circle(
+                baryx_geom2d::Circle2d {
+                    center: Vec2::ZERO,
+                    radius: 0.5,
+                },
+            ))
+            .expect("valid placeholder circle"),
             local_transform: Transform2::default(),
             material: 0,
             density: 1.0,

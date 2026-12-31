@@ -243,13 +243,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         false
     }
 
-    fn ensure_sweep_bvh(&mut self, built: &mut bool) {
+    fn ensure_sweep_bvh(&mut self, built: &mut bool, include_hooks: bool) {
         if *built {
             return;
         }
         *built = true;
         self.sweep_leaves.clear();
-        let include_kinematics = self.sensor_count > 0;
+        let include_kinematics = self.sensor_count > 0 || include_hooks;
         for leaf in self.awake_bvh.committed().leaves() {
             let s = &self.shapes[leaf.leaf_id as usize];
             let i = s.body_id.index as usize;
@@ -282,8 +282,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let state = &mut self.solver_scratch.awake_states[slot];
         let shape = &self.shapes[hit.trigger.index as usize];
         let body = &self.bodies[i];
-        let centered = matches!(shape.shape.primitive(), Shape2d::Circle(c) if c.center == Vec2::ZERO)
-            && shape.local_transform.p == body.local_center;
+        let centered = circle_orbit(shape, body) == Some(0.);
         if let Some((impulse, friction, approach)) = hit.apply_static(
             body,
             state,
@@ -330,28 +329,22 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let fine_static = hooks.is_some() && self.hooked_shape_count > 0;
         let scratch = &self.solver_scratch;
         let bullets = scratch.need_sweep && scratch.awake_allow_fast_rot.contains(&true);
-        if !scratch.need_sweep && scratch.readonly_states.len() == 1 {
-            let fine = fine_static || self.sensor_count > 0;
-            // Hooks, sensors and merged solve groups can require a finer threshold.
-            let fast = if !fine && let Some(value) = scratch.fast_static {
-                value
-            } else {
+        // A transient overlap can be much shorter than the solid CCD slop.
+        // Only solid-only worlds may use the solver's cached threshold gate.
+        let sensor_pass = self.sensor_count != 0 || hooks.is_some();
+        if !sensor_pass && !scratch.need_sweep && scratch.readonly_states.len() == 1 {
+            let fast = scratch.fast_static.unwrap_or_else(|| {
                 scratch.dynamic_awake_bodies.iter().any(|&id| {
                     let i = id as usize;
                     let (st, angle) = self.motion(i);
                     let body = &self.bodies[i];
-                    let limit = if fine {
-                        min_f32(body.sweep_threshold, fine_thresh)
-                    } else {
-                        body.sweep_threshold
-                    };
                     st.delta_pos.is_finite()
                         && max_f32(
                             st.delta_pos.length() + min_f32(2., angle) * body.sweep_extent,
                             (body.lin_vel * dt).length(),
-                        ) > limit
+                        ) > body.sweep_threshold
                 })
-            };
+            });
             if !fast {
                 return Ok(());
             }
@@ -453,8 +446,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let mut sweep_bvh_built = false;
         let dynamic_pairs = bullets && self.bullets_can_hit_awake();
         let query_awake = dynamic_pairs && self.config.enable_dynamic_ccd;
-        if query_awake || self.sensor_count > 0 {
-            self.ensure_sweep_bvh(&mut sweep_bvh_built);
+        if query_awake || sensor_pass {
+            self.ensure_sweep_bvh(&mut sweep_bvh_built, hooks.is_some());
         }
         // Dynamic targets can park between sweeps. Reset only slots written by
         // the previous sweep, including those no longer in the active list.
@@ -686,7 +679,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             // wake targets or apply impulses for a future slide prediction.
             let slide_count = self.slides.len();
             if first_slide < slide_count {
-                self.ensure_sweep_bvh(&mut sweep_bvh_built);
+                self.ensure_sweep_bvh(&mut sweep_bvh_built, hooks.is_some());
             }
             for slide_idx in first_slide..slide_count {
                 let slide_body = self.slides[slide_idx].body;
@@ -709,7 +702,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     || !recasts.woken.is_empty()
                     || (dynamic_pairs && self.is_bullet(j)))
             {
-                self.ensure_sweep_bvh(&mut sweep_bvh_built);
+                self.ensure_sweep_bvh(&mut sweep_bvh_built, hooks.is_some());
                 let opt = SweepOptions {
                     filter,
                     hooks,
@@ -778,7 +771,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.limit_carried_pairs(region, kin_pad, filter, hooks)?;
         }
         let mut sensor_hits = core::mem::take(&mut self.sweep_sensor_hits);
-        self.collect_committed_sensors(filter, &mut sensor_hits, region.is_some());
+        self.collect_committed_sensors(filter, &mut sensor_hits, region.is_some(), hooks);
         if !sensor_hits.is_empty() {
             sensor_hits.sort_unstable_by(|a, b| {
                 a.sensor_shape
@@ -804,6 +797,34 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let existing = self.contacts.binary_search_by_key(&key, |c| c.key).ok();
                 if existing.is_some_and(|idx| self.contacts[idx].touching) {
                     continue;
+                }
+                // A slow or non-bullet pair may never have entered the solid
+                // queue. Resolve only confirmed crossings, once per pair, in
+                // TOI order. Reuse all discrete and queued decisions.
+                if let (Some(h), Some(normal)) = (hooks, sh.hook_normal) {
+                    let material = match self.hook_cache.binary_search_by_key(&key, |e| e.0) {
+                        Ok(i) => self.hook_cache[i].1,
+                        Err(_) => {
+                            let mut out = self.mix_contact_material(
+                                &self.shapes[sh.sensor_idx as usize],
+                                &self.shapes[sh.visitor_idx as usize],
+                            );
+                            let pair = ContactContext2d {
+                                a: (sh.sensor_shape, sh.sensor_body),
+                                b: (sh.visitor_shape, sh.visitor_body),
+                                normal,
+                                continuous: true,
+                            };
+                            if let Err(err) = self.run_impact_hooks(h, pair, &mut out) {
+                                self.sweep_sensor_hits = sensor_hits;
+                                return Err(err);
+                            }
+                            out
+                        }
+                    };
+                    if material.mode != ContactResponseMode::Sensor {
+                        continue;
+                    }
                 }
                 let ss = &self.shapes[sh.sensor_idx as usize];
                 let sv = &self.shapes[sh.visitor_idx as usize];

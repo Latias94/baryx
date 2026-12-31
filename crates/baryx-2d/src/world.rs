@@ -133,7 +133,8 @@ use baryx_foundation::simd::{Provenance, runtime_provenance};
 #[cfg(test)]
 use baryx_geom2d::collide_shapes_2d;
 use baryx_geom2d::{
-    Shape2d, collide_validated_shapes_2d, point_in_shape_2d, query::RayDirection2d,
+    Shape2d, ValidatedShape2d, collide_validated_shapes_2d, point_in_shape_2d,
+    query::RayDirection2d,
 };
 
 use contacts::ShapeProxy;

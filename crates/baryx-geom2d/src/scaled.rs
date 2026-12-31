@@ -48,7 +48,7 @@ pub fn make_scale_valid(rotation: Rot2, scale: Vec2) -> Vec2 {
 /// rebuild polygon normals from the transformed CCW boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaledShape2d {
-    shape: Shape2d,
+    shape: crate::ValidatedShape2d,
     scale: Vec2,
 }
 // Compare relative magnitudes in f64 so large finite scales cannot overflow the square.
@@ -79,8 +79,8 @@ impl ScaledShape2d {
             let combined =
                 Vec2::new(inner.scale.x * scale.x, inner.scale.y * scale.y).flush_subnormal();
             checked_magnitudes(combined)?;
-            let baked = Self::try_new(inner.shape.clone(), scale)?;
-            return Self::from_baked(baked.shape, combined);
+            let baked = Self::try_new(inner.shape().clone(), scale)?;
+            return Self::from_baked(baked.shape().clone(), combined);
         }
         shape.validate()?;
         let mul = |v: Vec2| Vec2::new(v.x * scale.x, v.y * scale.y).flush_subnormal();
@@ -120,10 +120,12 @@ impl ScaledShape2d {
                     poly.vertices[1..count].reverse()
                 }
                 for i in 0..count {
-                    let e = poly.vertices[(i + 1) % count] - poly.vertices[i];
-                    poly.normals[i] = Vec2::new(e.y, -e.x).normalize_or_zero().flush_subnormal();
+                    poly.normals[i] = crate::shape::baked_edge_normal(
+                        poly.vertices[i],
+                        poly.vertices[(i + 1) % count],
+                    );
                 }
-                poly.validate()?;
+
                 Shape2d::Polygon(poly)
             }
             Shape2d::Segment(c) => {
@@ -140,14 +142,14 @@ impl ScaledShape2d {
             }
             _ => return Err(InvalidParameter),
         };
-        Self::finish_baked(shape, scale)
+        Self::finish_baked(crate::ValidatedShape2d::try_new(shape)?, scale)
     }
     /// Constructs a scaled shape directly from already-baked local geometry and
     /// signed scale without unscaling and re-cooking.
     pub fn from_baked(shape: Shape2d, scale: Vec2) -> Result<Self, PhysicsError> {
         let s = checked_magnitudes(scale)?;
-        shape.validate()?;
-        match &shape {
+        let shape = crate::ValidatedShape2d::try_new(shape)?;
+        match shape.shape() {
             Shape2d::Circle(_) | Shape2d::Capsule(_) if near_equal_scale(s.x, s.y) => {}
             Shape2d::Box(_) => {}
             Shape2d::Polygon(p) if p.radius == 0. || near_equal_scale(s.x, s.y) => {}
@@ -165,15 +167,15 @@ impl ScaledShape2d {
         }
         Self::finish_baked(shape, scale)
     }
-    fn finish_baked(shape: Shape2d, scale: Vec2) -> Result<Self, PhysicsError> {
-        let b = shape.compute_aabb(Transform2::default());
+    fn finish_baked(shape: crate::ValidatedShape2d, scale: Vec2) -> Result<Self, PhysicsError> {
+        let b = crate::compute_validated_aabb_2d(&shape, Transform2::default());
         if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
         {
             return Err(NonFinite);
         }
         // Solid mass and both tensors must be representable at unit density.
-        if !matches!(shape, Shape2d::Segment(_) | Shape2d::ChainSegment(_)) {
-            let m = shape.compute_mass_properties(1.);
+        if !shape.is_surface() {
+            let m = shape.mass_for_density(1.);
             if !m.center.is_finite()
                 || ![m.mass, m.inv_mass, m.inertia, m.inv_inertia]
                     .iter()
@@ -203,15 +205,11 @@ impl ScaledShape2d {
     }
     /// World bounds.
     pub fn world_aabb(&self, tf: Transform2) -> Aabb2 {
-        if crate::valid_tf(tf) {
-            self.shape.compute_aabb(tf)
-        } else {
-            Aabb2::EMPTY
-        }
+        crate::compute_validated_aabb_2d(&self.shape, tf)
     }
     /// Scaled uniform-density mass properties.
     pub fn mass_properties(&self, density: f32) -> MassProperties2d {
-        self.shape.compute_mass_properties(density)
+        self.shape.mass_for_density(density)
     }
     /// Checked solid mass and inverse inertia.
     pub fn try_mass_properties(&self, density: f32) -> Result<MassProperties2d, PhysicsError> {

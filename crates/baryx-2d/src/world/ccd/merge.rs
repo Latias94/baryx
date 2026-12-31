@@ -102,6 +102,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn hook_sensor_hit(&self, a: ShapeId, b: ShapeId, toi: f32) -> SensorSweepHit {
         SensorSweepHit {
             verify_transit: false,
+            hook_normal: None,
             toi,
             sensor_shape: a,
             visitor_shape: b,

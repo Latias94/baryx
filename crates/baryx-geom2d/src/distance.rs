@@ -526,7 +526,7 @@ impl PlacedCore {
 }
 /// World fixtures have passed shape validation at insertion. Poses can still overflow.
 #[doc(hidden)]
-pub fn compute_validated_aabb_2d(shape: &Shape2d, t: Transform2) -> Aabb2 {
+pub fn compute_validated_aabb_2d(shape: &crate::ValidatedShape2d, t: Transform2) -> Aabb2 {
     use baryx_foundation::math::{max_f64, min_f64};
     if !valid_tf(t) {
         return Aabb2::EMPTY;

@@ -679,8 +679,8 @@ pub fn cast_relative_2d(
     end: f32,
     iterations: u32,
 ) -> Option<ShapeCastHit2d> {
-    a.validate().ok()?;
-    b.validate().ok()?;
+    let a = &crate::ValidatedShape2d::try_new(a.clone()).ok()?;
+    let b = &crate::ValidatedShape2d::try_new(b.clone()).ok()?;
     cast_validated_relative_2d(
         a,
         start,
@@ -701,12 +701,12 @@ pub fn cast_relative_2d(
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn cast_validated_relative_2d(
-    a: &Shape2d,
+    validated_a: &crate::ValidatedShape2d,
     start: Transform2,
     arm: Vec2,
     d: Vec2,
     angle: f32,
-    b: &Shape2d,
+    validated_b: &crate::ValidatedShape2d,
     offset: DVec2,
     target_q: Rot2,
     target_arm: Vec2,
@@ -725,7 +725,7 @@ pub fn cast_validated_relative_2d(
     {
         return None;
     }
-    let (a, b) = (a.primitive(), b.primitive());
+    let (a, b) = (validated_a.primitive(), validated_b.primitive());
     if !valid_tf(start)
         || !valid_tf(target)
         || !d.is_finite()
@@ -733,9 +733,6 @@ pub fn cast_validated_relative_2d(
         || !(0.0..=1.).contains(&end)
         || matches!(a, Shape2d::Segment(_) | Shape2d::ChainSegment(_))
     {
-        return None;
-    }
-    if !crate::valid_core_count(a) || !crate::valid_core_count(b) {
         return None;
     }
     if iterations >= 2
@@ -809,7 +806,7 @@ pub fn cast_validated_relative_2d(
             rejected = false;
         }
         if gap <= EPS && !rejected {
-            let m = crate::collide_validated_shapes_2d(a, ta, b, tb, EPS * 2.);
+            let m = crate::collide_validated_shapes_2d(validated_a, ta, validated_b, tb, EPS * 2.);
             let relative_speed =
                 |x: Vec2| d + perp(x) * angle - perp(x - narrow(relative)) * target_angle;
             let speed = |anchor| (-m.normal).dot(relative_speed(world(ta, anchor)));

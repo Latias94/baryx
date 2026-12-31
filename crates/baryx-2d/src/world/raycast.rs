@@ -577,7 +577,12 @@ impl<P: WorldPos2> World2dCore<P> {
 
 // Reverse a ray from outside the convex bounds. Its first entry is the
 // original ray's exit, including for rounded polygons and capsules.
-fn convex_exit(shape: &Shape2d, tf: Transform2, origin: Vec2, dir: Vec2) -> Option<(f64, Vec2)> {
+fn convex_exit(
+    shape: &ValidatedShape2d,
+    tf: Transform2,
+    origin: Vec2,
+    dir: Vec2,
+) -> Option<(f64, Vec2)> {
     let origin = origin - tf.p;
     let tf = Transform2 {
         p: Vec2::ZERO,
@@ -601,7 +606,8 @@ fn convex_exit(shape: &Shape2d, tf: Transform2, origin: Vec2, dir: Vec2) -> Opti
     if span <= 0. {
         return Some((
             0.,
-            baryx_geom2d::project_point_2d(shape, tf, origin, crate::SimdMode::Scalar4).normal,
+            baryx_geom2d::project_point_2d(shape.shape(), tf, origin, crate::SimdMode::Scalar4)
+                .normal,
         ));
     }
     let span = span * 2.;

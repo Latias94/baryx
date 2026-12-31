@@ -14,6 +14,14 @@ pub(super) struct RemovalIndex {
     pub(super) retired: bool,
 }
 impl RemovalIndex {
+    pub(super) fn reserve(&mut self, bodies: usize, edges: usize) -> Result<(), PhysicsError> {
+        self.heads
+            .try_reserve(bodies.saturating_sub(self.heads.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        self.next
+            .try_reserve(edges.saturating_sub(self.next.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)
+    }
     pub(super) fn invalidate(&mut self) {
         self.heads.clear();
     }
