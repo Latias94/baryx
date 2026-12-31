@@ -53,4 +53,9 @@ impl Tree {
     }
 }
 
+#[cfg(test)]
+fn vector_bits(v: Vector) -> [u32; 2] {
+    [v.x.to_bits(), v.y.to_bits()]
+}
+
 include!("dynamic.rs");

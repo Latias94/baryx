@@ -77,6 +77,11 @@ impl Tree {
     }
 }
 
+#[cfg(test)]
+fn vector_bits(v: Vector) -> [u32; 3] {
+    [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+}
+
 include!("dynamic.rs");
 
 impl Manager {
