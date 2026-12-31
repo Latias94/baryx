@@ -10,6 +10,7 @@ mod contact_regressions;
 mod driving;
 mod fuzz;
 mod island;
+mod probe_polish;
 mod probe_regressions;
 mod replay;
 mod specialized;

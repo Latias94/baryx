@@ -947,7 +947,7 @@ fn articulated_bridge_supports_all_wheel_probes_and_replays_exactly() {
 #[test]
 fn prepared_link_witness_survives_f64_binary_import() {
     let origin = DVec3::new(50_000.111, -50_000.225, 50_000.321);
-    for mode in MODES {
+    for mode in MODES.into_iter().chain([WheelProbeMode::MultiRayPatch]) {
         let mut w = World3dF64::new();
         w.set_gravity(Vec3::ZERO).unwrap();
         let tree = ArticulationTree::new(

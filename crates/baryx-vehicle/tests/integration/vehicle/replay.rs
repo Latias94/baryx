@@ -110,7 +110,7 @@ fn ggpo_mid_turn_replay_restores_every_stamp_and_telemetry_bit() {
 #[cfg(feature = "std")]
 #[test]
 fn probe_and_vehicle_digests_agree_across_backends_and_workers() {
-    let run = |mode, workers| {
+    let run = |mode, workers, mixed| {
         let cfg = SolverConfig {
             simd_mode: mode,
             ..Default::default()
@@ -119,11 +119,18 @@ fn probe_and_vehicle_digests_agree_across_backends_and_workers() {
         terrain(&mut w, Vec3::new(-7.0, 0.0, -10.0), 42, |row| {
             if row == 16 { 0.04 } else { 0.0 }
         });
-        let mut car = car(
-            &mut w,
-            BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
-            settings(WheelProbeMode::SphereCast),
-        );
+        let mut desc = settings(WheelProbeMode::SphereCast);
+        if mixed {
+            for (i, wheel) in desc.wheels.iter_mut().enumerate() {
+                if i % 2 == 0 {
+                    wheel.probe = WheelProbeMode::CylinderCast;
+                    wheel.shoulder_radius = 0.04;
+                } else {
+                    wheel.probe = WheelProbeMode::MultiRayPatch;
+                }
+            }
+        }
+        let mut car = car(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * RIDE), desc);
         let scheduler = ScopedThreadScheduler::new(workers);
         (0..125)
             .map(|tick| {
@@ -133,11 +140,13 @@ fn probe_and_vehicle_digests_agree_across_backends_and_workers() {
             })
             .collect::<Vec<_>>()
     };
-    let scalar = run(SimdMode::Scalar4, 1);
-    for workers in 1..=16 {
-        assert_eq!(run(SimdMode::Wide4, workers), scalar);
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!(run(SimdMode::Avx2, workers), scalar);
+    for mixed in [false, true] {
+        let scalar = run(SimdMode::Scalar4, 1, mixed);
+        for workers in 1..=16 {
+            assert_eq!(run(SimdMode::Wide4, workers, mixed), scalar);
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(run(SimdMode::Avx2, workers, mixed), scalar);
+        }
     }
 }
 
@@ -145,7 +154,7 @@ fn probe_and_vehicle_digests_agree_across_backends_and_workers() {
 #[test]
 fn f64_vehicle_preserves_local_travel_and_replays_at_fifty_kilometres() {
     let origin = DVec3::new(50_000.123_456, 50_000.234_567, -50_000.345_678);
-    for mode in MODES {
+    for mode in MODES.into_iter().chain([WheelProbeMode::MultiRayPatch]) {
         let mut w = World3dF64::try_with_config(-Vec3::Y * G, SolverConfig::default()).unwrap();
         let floor = box_body(
             &mut w,

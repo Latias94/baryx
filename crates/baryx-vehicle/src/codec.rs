@@ -264,7 +264,7 @@ macro_rules! tagged {
         }
     };
 }
-tagged!(WheelProbeMode { 0 => Raycast, 1 => SphereCast, 2 => CylinderCast });
+tagged!(WheelProbeMode { 0 => Raycast, 1 => SphereCast, 2 => CylinderCast, 3 => MultiRayPatch });
 tagged!(BackFaceMode { 0 => IgnoreBackFaces, 1 => CollideWithBackFaces });
 tagged!(TransmissionMode { 0 => Automatic, 1 => Manual });
 tagged!(SpringSettings {

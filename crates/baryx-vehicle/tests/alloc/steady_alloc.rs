@@ -85,10 +85,12 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
     warmed_motorcycle_and_tracks(16);
     warmed_dynamic_support();
     warmed_v04_features_do_not_allocate();
-    for mode in [
-        WheelProbeMode::Raycast,
-        WheelProbeMode::SphereCast,
-        WheelProbeMode::CylinderCast,
+    for (mode, shoulder) in [
+        (WheelProbeMode::Raycast, 0.),
+        (WheelProbeMode::SphereCast, 0.),
+        (WheelProbeMode::CylinderCast, 0.),
+        (WheelProbeMode::CylinderCast, 0.04),
+        (WheelProbeMode::MultiRayPatch, 0.),
     ] {
         let mut world = World3d::new();
         world.reserve_rollback_capacity(16, 8, 16, 12).unwrap();
@@ -114,6 +116,7 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
         let wheels = [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)].map(|(x, z)| {
             let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
             wheel.probe = mode;
+            wheel.shoulder_radius = shoulder;
             wheel.steer = z > 0.0;
             wheel
         });

@@ -13,7 +13,8 @@ use baryx_foundation::math::{
 };
 
 use crate::{
-    FrictionCombiner, Result, SteeringSettings, WheelDesc3d, WheelState3d, WheelSurfaceContact,
+    FrictionCombiner, Result, SteeringSettings, WheelDesc3d, WheelProbeMode, WheelState3d,
+    WheelSurfaceContact,
     drivetrain::WheelSpin,
     finite,
     mobility::Mobility,
@@ -57,11 +58,21 @@ pub(crate) struct Hit<P> {
     normal: Vec3,
     pub body: BodyId,
     length: f32,
+    // The primary contact has unit weight. Only multi-ray probes add contributors.
+    contributors: [Option<Contributor>; 4],
+}
+
+#[derive(Clone, Copy)]
+struct Contributor {
+    shape: ShapeId,
+    subshape: u32,
+    weight: f32,
 }
 
 #[derive(Clone, Copy)]
 struct ProbeRay<P> {
     t: f64,
+    target: QueryTarget3d,
     body_id: BodyId,
     shape_id: ShapeId,
     subshape_id: u32,
@@ -94,6 +105,7 @@ fn probe_ray<P: WorldPos3>(
 ) -> Result<Option<ProbeRay<P>>> {
     let convert = |h: &baryx_3d::WorldRayHit3d<P>| ProbeRay {
         t: h.t,
+        target: QueryTarget3d::RigidBody(h.body_id),
         body_id: h.body_id,
         shape_id: h.shape_id,
         subshape_id: h.subshape_id,
@@ -106,7 +118,8 @@ fn probe_ray<P: WorldPos3>(
         .map(convert);
     // The nearest unfiltered hit can be a rejected curb above a valid link. Keep the
     // same predicate and retain the triangle ID for every candidate on the segment.
-    let mut owner = best.map(|h| QueryTarget3d::RigidBody(h.body_id));
+    // Keep the world origin in P. Both the link transform and the ray passed
+    // to geometry are local to this origin, including in double-precision worlds.
     let local_origin = P::from_dvec3(origin);
     let ray = baryx_3d::Ray3d {
         origin: origin.sub_to_f32(local_origin.to_dvec3()),
@@ -138,8 +151,8 @@ fn probe_ray<P: WorldPos3>(
             };
             let target = QueryTarget3d::ArticulationLink(link);
             let t = f64::from(h.t);
-            if let (Some(old), Some(old_owner)) = (best, owner)
-                && (old.t, old_owner, old.shape_id, old.subshape_id)
+            if let Some(old) = best
+                && (old.t, old.target, old.shape_id, old.subshape_id)
                     <= (t, target, sid, h.subshape_id)
             {
                 return;
@@ -149,6 +162,7 @@ fn probe_ray<P: WorldPos3>(
             };
             let sample = ProbeRay {
                 t,
+                target,
                 body_id,
                 shape_id: sid,
                 subshape_id: h.subshape_id,
@@ -157,11 +171,77 @@ fn probe_ray<P: WorldPos3>(
             };
             if accept(&sample) {
                 best = Some(sample);
-                owner = Some(target);
             }
         },
     )?;
     Ok(best)
+}
+
+#[derive(Clone, Copy)]
+struct ProbeHit<P> {
+    ray: ProbeRay<P>,
+    travel: f64,
+    index: u8,
+}
+
+impl<P> ProbeHit<P> {
+    fn contact(self) -> Hit<P> {
+        Hit {
+            shape_id: self.ray.shape_id,
+            subshape_id: self.ray.subshape_id,
+            point: self.ray.point,
+            normal: self.ray.normal,
+            body: self.ray.body_id,
+            length: self.travel as f32,
+            contributors: [None; 4],
+        }
+    }
+}
+
+fn merge_patch<P: WorldPos3>(
+    mut hits: [Option<ProbeHit<P>>; 5],
+    wheel: WheelDesc3d,
+) -> Option<Hit<P>> {
+    hits.sort_unstable_by(|a, b| match (a, b) {
+        (Some(a), Some(b)) => a.travel.total_cmp(&b.travel).then_with(|| {
+            let key = |h: &ProbeHit<P>| (h.ray.target, h.ray.shape_id, h.ray.subshape_id, h.index);
+            key(a).cmp(&key(b))
+        }),
+        _ => b.is_some().cmp(&a.is_some()),
+    });
+    let first = hits[0]?;
+    let mut contact = first.contact();
+    let mut offset = Vec3::ZERO;
+    let mut sum = 1.;
+    // Fade out over 10% of the tire radius. Compare every sample to the
+    // first support so a chain of small steps cannot bridge a large drop.
+    let depth = f64::from(wheel.radius) * 0.1;
+    for (slot, sample) in contact
+        .contributors
+        .iter_mut()
+        .zip(hits[1..].iter().flatten())
+    {
+        let ray = sample.ray;
+        let gap = sample.travel - first.travel;
+        if ray.target != first.ray.target
+            || ray.normal.dot(first.ray.normal) < 0.95
+            || gap >= depth
+            || sample.travel > f64::from(wheel.suspension.max_length)
+        {
+            continue;
+        }
+        let weight = (1. - gap / depth) as f32;
+        offset += ray.point.sub_to_f32(first.ray.point) * weight;
+        contact.normal += ray.normal * weight;
+        sum += weight;
+        *slot = Some(Contributor {
+            shape: ray.shape_id,
+            subshape: ray.subshape_id,
+            weight,
+        });
+    }
+    contact.point = first.ray.point.add_f32(offset * (1. / sum));
+    Some(contact)
 }
 
 struct ProbeCast<P> {
@@ -198,7 +278,7 @@ impl Probe {
     fn support_offset(&self, wheel: WheelDesc3d, up: Vec3, axle: Vec3, n: Vec3) -> Vec3 {
         match &self.shape {
             Some(Shape3d::Sphere(s)) => up * (wheel.radius - s.radius) + n * s.radius,
-            Some(Shape3d::Cylinder(c)) => {
+            _ if wheel.probe == WheelProbeMode::CylinderCast => {
                 let bevel = wheel.shoulder_radius;
                 let dot = axle.dot(n);
                 let radial = (n - axle * dot).normalize_or_zero();
@@ -207,11 +287,11 @@ impl Probe {
                     return n * cylinder_support(wheel, axle, n);
                 }
                 let cap = if dot > 0. {
-                    c.half_height - bevel
+                    0.5 * wheel.width - bevel
                 } else {
-                    bevel - c.half_height
+                    bevel - 0.5 * wheel.width
                 };
-                radial * (c.radius - bevel) + axle * cap + n * bevel
+                radial * (wheel.radius - bevel) + axle * cap + n * bevel
             }
             _ => up * wheel.radius,
         }
@@ -313,7 +393,7 @@ impl Probe {
             let Some(hit) = best else {
                 // A parallel barrel can make the convex cast degenerate.
                 // Confirm the projected median on the same supporting fixture.
-                let Shape3d::Cylinder(cylinder) = shape else {
+                if wheel.probe != WheelProbeMode::CylinderCast {
                     return Ok(None);
                 };
                 let axle = mount.q.rotate(Vec3::X);
@@ -321,7 +401,7 @@ impl Probe {
                     query,
                     mount.p.to_dvec3(),
                     -up,
-                    f64::from(droop + cylinder.radius * 2.),
+                    f64::from(droop + wheel.radius * 2.),
                     filter,
                     |r| r.t > 0. && support_normal(r.normal) && abs_f32(axle.dot(r.normal)) <= 1e-4,
                 )?
@@ -329,7 +409,12 @@ impl Probe {
                     return Ok(None);
                 };
                 let n = ray.normal;
-                let length = ray.t as f32 - cylinder.radius / up.dot(n);
+                let reach = if wheel.shoulder_radius == 0. {
+                    wheel.radius
+                } else {
+                    cylinder_support(wheel, axle, n)
+                };
+                let length = ray.t as f32 - reach / up.dot(n);
                 if length > droop {
                     return Ok(None);
                 }
@@ -338,19 +423,19 @@ impl Probe {
                     query,
                     center,
                     -n,
-                    f64::from(cylinder.radius + TREAD_PLANE_TOLERANCE),
+                    f64::from(reach + TREAD_PLANE_TOLERANCE),
                     filter,
                     |h| {
                         h.shape_id == ray.shape_id
                             && h.normal.dot(n) >= 0.99999
-                            && abs_f64(h.t - f64::from(cylinder.radius))
-                                <= f64::from(TREAD_PLANE_TOLERANCE)
+                            && abs_f64(h.t - f64::from(reach)) <= f64::from(TREAD_PLANE_TOLERANCE)
                     },
                 )?
                 else {
                     return Ok(None);
                 };
                 return Ok(Some(Hit {
+                    contributors: [None; 4],
                     point: surface.point,
                     normal: n,
                     body: surface.body_id,
@@ -367,7 +452,9 @@ impl Probe {
             let center_from_surface = mount.p.sub_to_f32(hit.witness_target);
             let support = match shape {
                 Shape3d::Sphere(sphere) => sphere.radius,
-                Shape3d::Cylinder(_) => cylinder_support(wheel, mount.q.rotate(Vec3::X), normal),
+                _ if wheel.probe == WheelProbeMode::CylinderCast => {
+                    cylinder_support(wheel, mount.q.rotate(Vec3::X), normal)
+                }
                 _ => 0.0,
             };
             let length = (center_from_surface.dot(normal) - support) / alignment;
@@ -378,7 +465,7 @@ impl Probe {
             // A convex cylinder witness flips between cap edges at
             // zero camber. Treating that discontinuity as a point
             // force instead of a distributed patch excites body roll.
-            let (point, subshape_id) = if matches!(shape, Shape3d::Cylinder(_))
+            let (point, subshape_id) = if wheel.probe == WheelProbeMode::CylinderCast
                 && normal.dot(hit.surface_normal) >= 0.99999
                 && abs_f32(mount.q.rotate(Vec3::X).dot(normal)) * wheel.width
                     <= TREAD_PLANE_TOLERANCE
@@ -388,13 +475,20 @@ impl Probe {
                 let center = mount.p.add_f32(center_offset - normal * distance);
                 // The median plane point is a valid witness only if the
                 // same support actually passes through that part of the tread.
-                let tolerance = baryx_foundation::math::min_f32(
-                    max_f32(
-                        TREAD_PLANE_TOLERANCE,
-                        center.sub_to_f32(P::default()).length() * f32::EPSILON * 2.,
-                    ),
-                    0.02,
-                );
+                // Local support math is f32 in either world. Only single-precision
+                // positions need the wider allowance for rounding a distant point.
+                let tolerance = if P::IS_F64 {
+                    let scale = max_f32(wheel.radius, max_f32(wheel.width, droop));
+                    clamp_f32(32.0 * f32::EPSILON * scale, 1.0e-5, 5.0e-4)
+                } else {
+                    baryx_foundation::math::min_f32(
+                        max_f32(
+                            TREAD_PLANE_TOLERANCE,
+                            center.sub_to_f32(P::default()).length() * f32::EPSILON * 2.,
+                        ),
+                        0.02,
+                    )
+                };
                 let origin = center.to_dvec3().offset(normal * tolerance);
                 probe_ray(
                     query,
@@ -415,6 +509,7 @@ impl Probe {
                 (hit.witness_target, hit.subshape)
             };
             Ok(Some(Hit {
+                contributors: [None; 4],
                 point,
                 normal,
                 body: query
@@ -425,36 +520,46 @@ impl Probe {
                 length: length - offset,
             }))
         } else {
+            let origin = mount.p.to_dvec3().offset(up * wheel.probe_clearance);
             let max_t = droop + wheel.radius + wheel.probe_clearance;
-            let hit = probe_ray(
-                query,
-                mount.p.to_dvec3().offset(up * wheel.probe_clearance),
-                -up,
-                f64::from(max_t),
-                filter,
-                |hit| {
-                    support_normal(interior_boundary(query, hit).map_or(hit.normal, |p| p.normal))
-                },
-            )?;
-            hit.map(|hit| {
-                let (point, normal, t) =
-                    interior_boundary(query, &hit).map_or((hit.point, hit.normal, hit.t), |p| {
-                        (
-                            hit.point.add_f32(p.point),
-                            p.normal,
-                            -f64::from(p.distance) / f64::from(p.normal.dot(up)),
+            let cast = |start, reach: f64, index| -> Result<Option<ProbeHit<P>>> {
+                let Some(mut ray) =
+                    probe_ray(query, start, -up, f64::from(max_t), filter, |hit| {
+                        support_normal(
+                            interior_boundary(query, hit).map_or(hit.normal, |p| p.normal),
                         )
-                    });
-                Ok(Hit {
-                    shape_id: hit.shape_id,
-                    subshape_id: hit.subshape_id,
-                    point,
-                    normal,
-                    body: hit.body_id,
-                    length: (t - f64::from(wheel.radius) - f64::from(wheel.probe_clearance)) as f32,
-                })
-            })
-            .transpose()
+                    })?
+                else {
+                    return Ok(None);
+                };
+                if let Some(p) = interior_boundary(query, &ray) {
+                    ray.point = ray.point.add_f32(p.point);
+                    ray.normal = p.normal;
+                    ray.t = -f64::from(p.distance) / f64::from(p.normal.dot(up));
+                }
+                let travel = ray.t - reach - f64::from(wheel.probe_clearance);
+                Ok(Some(ProbeHit { ray, travel, index }))
+            };
+            let radius = f64::from(wheel.radius);
+            let center = cast(origin, radius, 0)?;
+            if wheel.probe == WheelProbeMode::Raycast {
+                return Ok(center.map(ProbeHit::contact));
+            }
+            let side = mount.q.rotate(Vec3::X) * (0.4 * max_zero_f32(wheel.width));
+            let dx = 0.35 * wheel.radius;
+            let fore = mount.q.rotate(Vec3::Z) * dx;
+            // Subtract the arc height from the effective reach. Only the first
+            // touch sets travel, so the shorter end rays cannot preload a flat road.
+            let reach =
+                baryx_foundation::math::sqrt_f64(radius * radius - f64::from(dx) * f64::from(dx));
+            let hits: [Option<ProbeHit<P>>; 5] = [
+                center,
+                cast(origin.offset(-side), radius, 1)?,
+                cast(origin.offset(side), radius, 2)?,
+                cast(origin.offset(fore), reach, 3)?,
+                cast(origin.offset(-fore), reach, 4)?,
+            ];
+            Ok(merge_patch(hits, wheel))
         }
     }
 
@@ -471,13 +576,14 @@ impl Probe {
         let suspension = desc.suspension;
         let up = pose.q.rotate(-desc.suspension_direction);
         // A centerline ray has no axle-dependent geometry.
-        let steered = if self.shape.is_some() {
+        let steered = if desc.probe != WheelProbeMode::Raycast {
             steering_orientation(pose.q, desc, wheel.steer_angle)
         } else {
             pose.q
         };
         let mount = BodyPose3d::new(pose.p.add_f32(pose.q.rotate(desc.mount)), steered);
         let predicted = if context.predict
+            && desc.probe != WheelProbeMode::MultiRayPatch
             && let (Some(body), Some(shape_id)) = (old.contact_body, old.shape_id)
             && world.shape_owner(shape_id) == Some(body)
             && world.body_type(body) == Some(BodyType::Static)
@@ -495,6 +601,7 @@ impl Probe {
             (length <= suspension.max_length
                 && point.sub_to_f32(old.contact_point).length() < desc.width * 0.5)
                 .then_some(Hit {
+                    contributors: [None; 4],
                     point,
                     normal: n,
                     length,
@@ -541,13 +648,6 @@ impl Probe {
         let target = world
             .resolve_query_target(hit.shape_id)
             .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
-        let shape = match target {
-            ResolvedQueryTarget3d::Rigid { shape, .. } => world.shape(shape),
-            ResolvedQueryTarget3d::ArticulationLink { shape, .. } => {
-                world.articulation_shape(shape).map(|(_, desc)| desc)
-            }
-        }
-        .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
         let material = world
             .shape_sub_material_id(hit.shape_id, hit.subshape_id)
             .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
@@ -570,55 +670,33 @@ impl Probe {
         )?;
         wheel.compression = max_zero_f32(c.compression);
         history.travel = length;
-        let load = c.load;
-        let road_friction = world
-            .material(material)
-            .map_or(shape.friction, |m| m.friction);
-        let (wheel_friction, grip) = if let Some(combiner) = context.friction_combiner {
-            let contact = WheelSurfaceContact {
-                wheel_index: context.wheel_index,
-                tire_longitudinal_friction: desc.tire.friction * desc.tire.longitudinal.peak,
-                tire_lateral_friction: desc.tire.friction * desc.tire.lateral.peak,
-                ground_friction: road_friction,
-                ground_body: hit.body,
-                ground_shape: hit.shape_id,
-                ground_material_id: u16::try_from(id).unwrap_or(u16::MAX),
-                subshape_id: hit.subshape_id,
-            };
-            let (comb_long, comb_lat) = combiner.combine(&contact);
-            finite(comb_long.is_finite() && comb_lat.is_finite())?;
-            require(comb_long >= 0.0 && comb_lat >= 0.0)?;
-            let avg =
-                flush_subnormal_f32((0.5 * (f64::from(comb_long) + f64::from(comb_lat))) as f32);
-            let g = [
-                flush_subnormal_f32(comb_long * context.grip[0]),
-                flush_subnormal_f32(comb_lat * context.grip[1]),
-            ];
-            let max_mu = max_f32(max_f32(comb_long, comb_lat), max_f32(g[0], g[1]));
-            let nominal_load = f64::from(max_zero_f32(suspension.preload))
-                + f64::from(c.stiffness) * f64::from(suspension.max_length);
-            let load_scale = max_f64(f64::from(max_zero_f32(load)), min_f64(nominal_load, 1.0e6));
-            finite(
-                avg.is_finite()
-                    && g.iter().all(|v| v.is_finite())
-                    && ((f64::from(max_mu) * load_scale) as f32).is_finite()
-                    && ((f64::from(max_mu) * (load_scale * f64::from(context.dt))) as f32)
-                        .is_finite(),
-            )?;
-            (avg, g)
-        } else {
-            let combined = baryx_foundation::math::sqrt_f32(road_friction)
-                * baryx_foundation::math::sqrt_f32(desc.tire.friction);
-            let g = [
-                combined * desc.tire.longitudinal.peak * context.grip[0],
-                combined * desc.tire.lateral.peak * context.grip[1],
-            ];
-            finite(
-                (desc.tire.friction * (max_zero_f32(load) * context.dt)).is_finite()
-                    && g.iter().all(|v| v.is_finite()),
-            )?;
-            (combined, g)
+        let primary = Contributor {
+            shape: hit.shape_id,
+            subshape: hit.subshape_id,
+            weight: 1.,
         };
+        let mut response = friction(context, desc, hit.body, primary, material, surface, &c)?;
+        if desc.probe == WheelProbeMode::MultiRayPatch {
+            let mut totals = response.map(f64::from);
+            let mut weight = 1.;
+            for sample in hit.contributors.into_iter().flatten() {
+                let material = world
+                    .shape_sub_material_id(sample.shape, sample.subshape)
+                    .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
+                let surface = context
+                    .surfaces
+                    .map(|s| s.lookup(u32::from(material)))
+                    .unwrap_or_default();
+                let values = friction(context, desc, hit.body, sample, material, surface, &c)?;
+                let w = f64::from(sample.weight);
+                for (sum, value) in totals.iter_mut().zip(values) {
+                    *sum += f64::from(value) * w;
+                }
+                weight += w;
+            }
+            response = totals.map(|v| (v / weight) as f32);
+        }
+        let [wheel_friction, longitudinal, lateral] = response;
         wheel.grounded = true;
         wheel.contact_body = Some(hit.body);
 
@@ -627,10 +705,7 @@ impl Probe {
         wheel.friction = wheel_friction;
         wheel.material_id = id;
         wheel.effect_id = surface.effect_id;
-        wheel.grip = [
-            grip[0] * surface.longitudinal_grip,
-            grip[1] * surface.lateral_grip,
-        ];
+        wheel.grip = [longitudinal, lateral];
         finite(wheel.grip.iter().all(|g| g.is_finite()))?;
         wheel.suspension_length = clamp_f32(length, suspension.min_length, suspension.max_length);
         let mut ext = CornerExt::default();
@@ -665,6 +740,79 @@ impl Probe {
         }
         Ok((c, ext, patch_velocity))
     }
+}
+
+// Combine each surface before averaging. A nonlinear friction combiner or
+// anisotropic material cannot be applied to an averaged road coefficient.
+fn friction<P: WorldPos3>(
+    context: &ProbeContext<'_, P>,
+    desc: WheelDesc3d,
+    body: BodyId,
+    sample: Contributor,
+    material: u16,
+    surface: crate::VehicleSurface3d,
+    c: &Corner,
+) -> Result<[f32; 3]> {
+    let world = context.world;
+    let suspension = desc.suspension;
+    let load = c.load;
+    let road_friction = if let Some(m) = world.material(material) {
+        m.friction
+    } else {
+        world
+            .shape(sample.shape)
+            .or_else(|| world.articulation_shape(sample.shape).map(|(_, desc)| desc))
+            .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
+            .friction
+    };
+    let (wheel_friction, grip) = if let Some(combiner) = context.friction_combiner {
+        let contact = WheelSurfaceContact {
+            wheel_index: context.wheel_index,
+            tire_longitudinal_friction: desc.tire.friction * desc.tire.longitudinal.peak,
+            tire_lateral_friction: desc.tire.friction * desc.tire.lateral.peak,
+            ground_friction: road_friction,
+            ground_body: body,
+            ground_shape: sample.shape,
+            ground_material_id: material,
+            subshape_id: sample.subshape,
+        };
+        let (comb_long, comb_lat) = combiner.combine(&contact);
+        finite(comb_long.is_finite() && comb_lat.is_finite())?;
+        require(comb_long >= 0.0 && comb_lat >= 0.0)?;
+        let avg = flush_subnormal_f32((0.5 * (f64::from(comb_long) + f64::from(comb_lat))) as f32);
+        let g = [
+            flush_subnormal_f32(comb_long * context.grip[0]),
+            flush_subnormal_f32(comb_lat * context.grip[1]),
+        ];
+        let max_mu = max_f32(max_f32(comb_long, comb_lat), max_f32(g[0], g[1]));
+        let nominal_load = f64::from(max_zero_f32(suspension.preload))
+            + f64::from(c.stiffness) * f64::from(suspension.max_length);
+        let load_scale = max_f64(f64::from(max_zero_f32(load)), min_f64(nominal_load, 1.0e6));
+        finite(
+            avg.is_finite()
+                && g.iter().all(|v| v.is_finite())
+                && ((f64::from(max_mu) * load_scale) as f32).is_finite()
+                && ((f64::from(max_mu) * (load_scale * f64::from(context.dt))) as f32).is_finite(),
+        )?;
+        (avg, g)
+    } else {
+        let combined = baryx_foundation::math::sqrt_f32(road_friction)
+            * baryx_foundation::math::sqrt_f32(desc.tire.friction);
+        let g = [
+            combined * desc.tire.longitudinal.peak * context.grip[0],
+            combined * desc.tire.lateral.peak * context.grip[1],
+        ];
+        finite(
+            (desc.tire.friction * (max_zero_f32(load) * context.dt)).is_finite()
+                && g.iter().all(|v| v.is_finite()),
+        )?;
+        (combined, g)
+    };
+    Ok([
+        wheel_friction,
+        grip[0] * surface.longitudinal_grip,
+        grip[1] * surface.lateral_grip,
+    ])
 }
 
 pub(crate) fn contact_corner<P: WorldPos3>(
