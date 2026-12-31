@@ -431,9 +431,10 @@ impl<P: WorldPos3> Context<'_, P> {
                                 step as f32 / steps as f32,
                             )?;
                         }
+                        // Contact and native loop owners must both remain global.
                         // A local group already owns its entire tick. Verify
                         // the envelope invariant before any global scatter.
-                        debug_assert!(trees.contact_bodies().all(|id| {
+                        debug_assert!(trees.coupled_bodies().all(|id| {
                             rigid.slot(id).is_ok_and(|slot| {
                                 slot.set_index != SET_AWAKE || !local(slot.local_index as usize)
                             })
@@ -441,6 +442,7 @@ impl<P: WorldPos3> Context<'_, P> {
                         trees.prepare_trees(
                             step, self.graph, custom, &rigid, states, budgets, gravity, events,
                         )?;
+                        trees.prepare_loop_responses(states, events)?;
                         tree_bounce = trees.has_bounce();
                         Ok(())
                     })?;
@@ -567,7 +569,10 @@ impl<P: WorldPos3> Context<'_, P> {
                 }
                 #[cfg(feature = "articulation")]
                 if TREES {
-                    gang.serial(|| trees.integrate_poses(step, states, events, &rigid))?;
+                    gang.serial(|| {
+                        trees.integrate_poses(step, states, events, &rigid)?;
+                        trees.prepare_loop_responses(states, events)
+                    })?;
                 }
                 for i in 0..iters {
                     dispatch_pass!(Relax, step, i);

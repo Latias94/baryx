@@ -98,3 +98,36 @@ fn changing_dt_repartitions_whole_joint_component_only_on_scope_change() {
         assert_eq!(w.step_profile().reused_solver_plan, reused, "dt={dt}");
     }
 }
+
+#[test]
+fn native_loop_owns_only_the_attached_distant_island() {
+    let (mut w, link) = scene();
+    let body = projectile(&mut w, 100., 1., 3, false);
+    w.create_articulation_loop(ArticulationLoopDesc3d {
+        endpoints: [
+            ArticulationLoopEndpoint3d::Link(link),
+            ArticulationLoopEndpoint3d::Body(body),
+        ],
+        frames: [
+            Transform3 {
+                p: Vec3::X * 100.,
+                q: Quat::IDENTITY,
+            },
+            Transform3::IDENTITY,
+        ],
+        kind: ArticulationLoopKind3d::Spherical,
+        linear_stiffness: 5000.,
+        linear_damping: 200.,
+        max_force: 1000.,
+        angular_stiffness: 0.,
+        angular_damping: 0.,
+        max_torque: 0.,
+    })
+    .unwrap();
+    w.step(0.01).unwrap();
+    let plan = &w.solver.w4.islands;
+    assert_eq!((plan.count, plan.global_count), (1, 1));
+    assert_eq!(plan.groups[0].global.len(), 2);
+    assert_eq!(w.s.trees.steps, 5);
+    assert!(w.articulation_link_velocity(link).unwrap().linear.x > 0.);
+}

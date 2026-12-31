@@ -3,13 +3,16 @@ use super::*;
 use crate::body::MAX_LINEAR_SPEED_3D;
 
 impl<P: WorldPos3> Trees<P> {
-    pub(in crate::world) fn contact_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
-        self.rows.iter().flat_map(|row| {
-            row.ends.iter().filter_map(|end| match *end {
-                End::Body { id, .. } => Some(id),
-                _ => None,
+    pub(in crate::world) fn coupled_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
+        self.rows
+            .iter()
+            .flat_map(|row| {
+                row.ends.iter().filter_map(|end| match *end {
+                    End::Body { id, .. } => Some(id),
+                    _ => None,
+                })
             })
-        })
+            .chain(self.loops.bodies())
     }
 
     pub(in crate::world) fn solver_envelopes(

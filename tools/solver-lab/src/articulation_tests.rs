@@ -748,3 +748,76 @@ fn slider_stop_requires_fresh_active_set() {
         assert_eq!(w[0], expected);
     }
 }
+
+#[test]
+fn two_hands_against_ground_and_motors() {
+    // Independent prismatic hands close on a unit-mass bar. With the
+    // floor active, v_bar = 0 gives two independent analytical solutions.
+    let mut x = [-0.0001_f64, -0.00015];
+    let mut v = [0_f64; 2];
+    let mut lambda = [0_f64; 2];
+    let mut last_h = 0.;
+    for tick in 0..120 {
+        let h = if tick % 2 == 0 { 1. / 240. } else { 1. / 120. };
+        let (k, c) = (40000., 400.);
+        let gamma = 1. / (h * (c + h * k));
+        let bias = x.map(|d| d * k / (c + h * k));
+        let inv = [0.5, 1. / 3.];
+        let mut bar = -9.81 * h;
+        let mut normal = 0_f64;
+        let mut exact = [0.; 2];
+        let target = [-0.1, -0.15];
+        let motor_gamma = 1. / (30. * h);
+        let mut motor = [0.; 2];
+        for i in 0..2 {
+            // Eliminate the velocity motor analytically using
+            // motor = (target - v_final) / motor_gamma.
+            let a = inv[i] / motor_gamma;
+            exact[i] = -(v[i] + a * target[i] + (1. + a) * bias[i]) / (inv[i] + (1. + a) * gamma);
+            lambda[i] *= if last_h > 0. { h / last_h } else { 0. };
+            if tick >= 80 {
+                assert!((lambda[i] - exact[i]).abs() < 1e-9);
+            }
+            v[i] += inv[i] * lambda[i];
+            bar -= lambda[i];
+        }
+        for _ in 0..160 {
+            let next = if normal > bar { normal - bar } else { 0. };
+            bar += next - normal;
+            normal = next;
+            for i in 0..2 {
+                let dm = (target[i] - v[i] - motor_gamma * motor[i]) / (inv[i] + motor_gamma);
+                v[i] += inv[i] * dm;
+                motor[i] += dm;
+                let dl = -(v[i] - bar + bias[i] + gamma * lambda[i]) / (inv[i] + 1. + gamma);
+                lambda[i] += dl;
+                v[i] += inv[i] * dl;
+                bar -= dl;
+            }
+        }
+        assert!(normal > 0. && bar.abs() < 1e-10);
+        for i in 0..2 {
+            assert!((lambda[i] - exact[i]).abs() < 1e-10);
+            x[i] += h * (v[i] - bar);
+        }
+        last_h = h;
+    }
+    for (d, force) in x.into_iter().zip([3., 4.5]) {
+        assert!((40000. * d + force).abs() < 1e-8);
+    }
+
+    // Paired impulses at separated anchors transfer a pure couple to the base.
+    let b = [body(2., Vec3::ZERO), body(1., Vec3::ZERO)];
+    let mut tree = ArticulationTree::new(Base::Floating(b[0]), at(Vec3::ZERO)).unwrap();
+    tree.add_link(0, at(Vec3::X), b[1], hinge(), angle(0.))
+        .unwrap();
+    tree.project_loads(&[
+        (0, -Vec3::X, Vec3::Y, Vec3::ZERO),
+        (1, Vec3::X, -Vec3::Y, Vec3::ZERO),
+    ])
+    .unwrap();
+    tree.integrate(1., false).unwrap();
+    core::mem::swap(&mut tree.states, &mut tree.next);
+    let (p, l, _) = totals(&tree, 0, &b, Vec3::ZERO, 0.);
+    assert!(p.length() < 1e-6 && (l + Vec3::Z * 2.).length() < 1e-6);
+}

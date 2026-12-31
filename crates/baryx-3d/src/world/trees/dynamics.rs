@@ -1,5 +1,15 @@
 //! Read-only generalized dynamics and pose queries.
 use super::*;
+impl<P: WorldPos3> Trees<P> {
+    pub(in crate::world) fn rebase(&mut self, delta: DVec3, pad: f32) -> Res {
+        for entry in &mut self.entries {
+            entry.origin = P::from_dvec3(host::subtract(entry.origin.to_dvec3(), delta));
+            finite(valid_pos(entry.origin))?;
+            entry.refresh_aabb(pad)?;
+        }
+        self.rebuild_links()
+    }
+}
 
 impl<P: WorldPos3> World3dCore<P> {
     fn live_tree(&self, id: ArticulationId) -> Res<&ArticulationTree> {

@@ -66,8 +66,7 @@ impl CouplingTransaction {
         &mut self,
         trees: usize,
         bodies: usize,
-        rows: &[Row],
-        order: &[(usize, usize)],
+        rows: impl Iterator<Item = [End; 2]>,
         custom: &Custom,
         step: u32,
     ) {
@@ -76,8 +75,8 @@ impl CouplingTransaction {
         self.parent.extend(0..trees + bodies);
         self.failed.resize(trees, false);
         self.rigid.resize(bodies, None);
-        for &(_, row) in order {
-            let ids = rows[row].ends.map(|end| match end {
+        for ends in rows {
+            let ids = ends.map(|end| match end {
                 End::Link { tree, .. } => Some(tree),
                 End::Body { index: Some(i), .. } if end.is_movable() => Some(trees + i),
                 _ => None,

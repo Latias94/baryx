@@ -745,6 +745,51 @@ impl ClosedLoopJoint3d {
         })
     }
 
+    /// Registers this attachment for automatic solving in every world substep.
+    /// At least one endpoint must be an articulation link. Do not also call
+    /// [`Self::solve`] for the same attachment while it is registered.
+    #[cfg(feature = "articulation")]
+    pub fn attach_native<P: WorldPos3>(
+        &self,
+        world: &mut World3dCore<P>,
+    ) -> Res<baryx_3d::ArticulationLoopId> {
+        use baryx_3d::{
+            ArticulationLoopDesc3d, ArticulationLoopEndpoint3d as End,
+            ArticulationLoopKind3d as Kind, Transform3,
+        };
+        let endpoint = |e| match e {
+            ClosedLoopEndpoint3d::ArticulationLink {
+                link,
+                local_anchor: p,
+                local_rot: q,
+            } => (End::Link(link), Transform3 { p, q }),
+            ClosedLoopEndpoint3d::RigidBody {
+                body,
+                local_anchor: p,
+                local_rot: q,
+            } => (End::Body(body), Transform3 { p, q }),
+        };
+        let (a, x) = endpoint(self.end_a);
+        let (b, y) = endpoint(self.end_b);
+        world.create_articulation_loop(ArticulationLoopDesc3d {
+            endpoints: [a, b],
+            frames: [x, y],
+            kind: if self.max_torque > 0.
+                && (self.angular_stiffness > 0. || self.angular_damping > 0.)
+            {
+                Kind::Weld
+            } else {
+                Kind::Spherical
+            },
+            linear_stiffness: self.linear_stiffness,
+            linear_damping: self.linear_damping,
+            max_force: self.max_force,
+            angular_stiffness: self.angular_stiffness,
+            angular_damping: self.angular_damping,
+            max_torque: self.max_torque,
+        })
+    }
+
     /// Computes and applies unconditionally stable ERP/CFM loop-closure impulses for one
     /// timestep `dt`. Returns the current anchor separation in metres.
     pub fn solve<P: WorldPos3>(&self, world: &mut World3dCore<P>, dt: f32) -> Res<f32> {

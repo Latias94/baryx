@@ -190,7 +190,7 @@ impl SolveComponents {
                 &mut scope.bounds,
             )?;
             // Include even rows deferred until a common clock boundary.
-            for id in s.trees.contact_bodies() {
+            for id in s.trees.coupled_bodies() {
                 let slot = s.slot(id)?;
                 if slot.set_index == SET_AWAKE {
                     let root = self.nodes[slot.local_index as usize].parent;

@@ -1002,7 +1002,11 @@ impl<P: WorldPos3> World3dCore<P> {
 
     // A contact or tree may wake another block after the initial support query.
     pub(super) fn close_support_wakes(&mut self) -> Res {
-        if self.s.custom.is_empty() {
+        #[cfg(feature = "articulation")]
+        let loops = self.articulation_loop_count() != 0;
+        #[cfg(not(feature = "articulation"))]
+        let loops = false;
+        if self.s.custom.is_empty() && !loops {
             return Ok(());
         }
         loop {
@@ -1048,6 +1052,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     }));
                 }
             }
+            #[cfg(feature = "articulation")]
+            self.collect_active_loops()?;
             let empty = self.broad.wakes.bodies.is_empty();
             #[cfg(feature = "articulation")]
             let empty = empty && self.broad.wakes.trees.is_empty();

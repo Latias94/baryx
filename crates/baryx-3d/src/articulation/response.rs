@@ -77,6 +77,34 @@ impl ArticulationTree {
         angular: bool,
         columns: &mut Vec<Six>,
     ) -> Checked<PreparedResponse> {
+        self.prepare_axes(first, second, angular, columns, None)
+    }
+    // Stash both triplets in the same Gram basis so weld forces and torques
+    // retain the off-diagonal point/angular mobility terms.
+    pub(crate) fn prepare_loop_response(
+        &mut self,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
+        weld: bool,
+        columns: &mut Vec<Six>,
+        matrix: &mut [Six; 6],
+    ) -> Checked<[Option<PreparedResponse>; 2]> {
+        let linear = self.prepare_axes(first, second, false, columns, Some(matrix))?;
+        let angular = if weld {
+            Some(self.prepare_axes(first, second, true, columns, Some(matrix))?)
+        } else {
+            None
+        };
+        Ok([Some(linear), angular])
+    }
+    fn prepare_axes(
+        &mut self,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
+        angular: bool,
+        columns: &mut Vec<Six>,
+        mut matrix: Option<&mut [Six; 6]>,
+    ) -> Checked<PreparedResponse> {
         debug_assert!(!self.at_unilateral_stop());
         self.ensure_ab_cache()?;
         let mut response = PreparedResponse {
@@ -96,11 +124,19 @@ impl ArticulationTree {
             for (w, cache) in self.work.iter_mut().zip(&self.ab_cache) {
                 columns.push(w.qdd);
                 // Same triangular Gram product and accumulation order as spatial_at_arms.
-                w.ia.0[col] = w.u;
+                let base = if angular && matrix.is_some() { 3 } else { 0 };
+                w.ia.0[base + col] = w.u;
                 let x = cache.inv.mul(w.u);
-                for row in 0..=col {
-                    response.k[col][row] += dot(w.ia.0[row], x);
-                    response.k[row][col] = response.k[col][row];
+                for row in 0..=base + col {
+                    let k = dot(w.ia.0[row], x);
+                    if let Some(m) = matrix.as_deref_mut() {
+                        m[base + col][row] += k;
+                        m[row][base + col] = m[base + col][row];
+                    }
+                    if row >= base {
+                        response.k[col][row - base] += k;
+                        response.k[row - base][col] = response.k[col][row - base];
+                    }
                 }
             }
         }

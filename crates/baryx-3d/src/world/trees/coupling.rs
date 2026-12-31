@@ -80,7 +80,7 @@ impl<P: WorldPos3> Trees<P> {
 
 #[path = "response.rs"]
 pub(super) mod response;
-use response::Velocities;
+pub(super) use response::Velocities;
 fn capped(v: Vec3, limit: f32) -> Vec3 {
     if v.length_squared() > limit * limit {
         v.normalize_or_zero() * limit
@@ -523,9 +523,9 @@ impl<P: WorldPos3> Trees<P> {
             t.keep_awake[tree] |= prevent;
         }
         t.any_bounced = false;
-        reserve(&mut t.order, t.rows.len())?;
+        reserve(&mut t.order, t.rows.len() + t.loops.joints_len())?;
         reserve(&mut t.cache, t.rows.len())?;
-        if !t.rows.is_empty() {
+        if !t.rows.is_empty() || t.loops.joints_len() != 0 {
             graph.copy_into(&mut t.graph);
         }
         t.late
@@ -647,20 +647,26 @@ impl<P: WorldPos3> Trees<P> {
                 r.cache.angular = old.angular * scale;
             }
         }
-        t.transaction.begin(
-            t.entries.len(),
-            count + t.late.len(),
-            &t.rows,
-            &t.order,
-            custom,
-            step,
-        );
         t.transaction.response.begin(
             &t.rows,
             &t.entries,
             budgets,
             1 + rigid.config.extra_solver_iterations,
         )?;
+        t.prepare_loops(step, rigid, awake_states, budgets)?;
+        t.transaction.begin(
+            t.entries.len(),
+            count + t.late.len(),
+            t.order.iter().map(|&(_, i)| {
+                if i < t.rows.len() {
+                    t.rows[i].ends
+                } else {
+                    t.loops.ends(i - t.rows.len())
+                }
+            }),
+            custom,
+            step,
+        );
         t.order.sort_unstable();
         for (e, target) in t.entries.iter_mut().zip(&mut t.targets) {
             if !e.quarantined
@@ -689,6 +695,9 @@ impl<P: WorldPos3> Trees<P> {
         events: &mut StepEvents,
     ) -> Res {
         for &(_, i) in &self.order {
+            if i >= self.rows.len() {
+                continue;
+            }
             let row = &mut self.rows[i];
             if row.bounce > 0. {
                 row.force_delta =
@@ -716,7 +725,7 @@ impl<P: WorldPos3> Trees<P> {
                 .map(|s| s.local_index as usize)
         };
         loop {
-            let mut changed = false;
+            let mut changed = self.sync_loops(cfg, budgets, slots);
             for row in &self.rows {
                 let (mut steps, _) = row.step_budget(&self.entries);
                 for end in row.ends {
@@ -767,13 +776,19 @@ impl<P: WorldPos3> Trees<P> {
         while let Some(&(s, i)) = self.order.get(*cursor)
             && s < stage
         {
-            let row = &mut self.rows[i];
             *cursor += 1;
             if matches!(pass, solver::Pass::Push | solver::Pass::Relax)
                 && iter >= self.transaction.response.rows[i].iters
             {
                 continue;
             }
+            if i >= self.rows.len() {
+                if !matches!(pass, solver::Pass::Propagate | solver::Pass::Finish) {
+                    self.visit_loop(i, states, events, Some((pass, cfg.enable_warm_starting)))?;
+                }
+                continue;
+            }
+            let row = &mut self.rows[i];
             if row
                 .ends
                 .iter()
@@ -884,8 +899,12 @@ impl<P: WorldPos3> Trees<P> {
         }
         self.integrate_late(step);
         self.transaction.response.invalidate();
+        self.refresh_loops(rigid, states)?;
         let awake_len = states.len();
         for &(_, i) in &self.order {
+            if i >= self.rows.len() {
+                continue;
+            }
             let r = &mut self.rows[i];
             let mut dp = [Vec3::ZERO; 2];
             for (side, end) in r.ends.iter_mut().enumerate() {
@@ -955,6 +974,7 @@ impl<P: WorldPos3> Trees<P> {
         steps: u32,
         events: &mut StepEvents,
     ) -> Res {
+        self.store_loops();
         self.cache.clear();
         for r in &self.rows {
             if !self.can_publish(r) {

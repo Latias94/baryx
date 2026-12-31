@@ -6,6 +6,7 @@ use crate::articulation::{PreparedResponse, ResponseMode};
 pub(in crate::world::trees) struct ResponseScratch {
     pub(super) rows: Vec<RowResponse>,
     columns: Vec<[f64; 6]>,
+    column_count: usize,
     modes: Vec<ResponseMode>,
     loads: Vec<Load>,
     staged: Vec<(usize, TreeStep)>,
@@ -15,6 +16,12 @@ pub(super) struct RowResponse {
     pub(super) iters: u32,
     // Side, then linear / angular. A paired self contact uses only side zero.
     prepared: [[Option<PreparedResponse>; 2]; 2],
+}
+#[derive(Clone, Copy)]
+struct PairResponse {
+    row: usize,
+    paired: bool,
+    coincident: bool,
 }
 #[derive(Clone, Copy)]
 struct Load {
@@ -76,6 +83,7 @@ impl ResponseScratch {
                 ..Default::default()
             });
         }
+        self.column_count = size;
         reserve(&mut self.columns, size)?;
         self.reserve_loads(2)
     }
@@ -91,7 +99,7 @@ impl ResponseScratch {
         &mut self,
         entries: &mut [Entry<P>],
         targets: &mut [TreeStep],
-        contact: Option<(usize, bool)>,
+        pair: Option<PairResponse>,
         failed: &mut Option<usize>,
     ) -> Res {
         self.staged.clear();
@@ -101,7 +109,7 @@ impl ResponseScratch {
             let model = &mut entries[tree].tree;
             let mut target = targets[tree];
             let result = (|| {
-                if let Some((row, paired)) = contact
+                if let Some(PairResponse { row, paired, .. }) = pair
                     && self.modes[tree] == ResponseMode::Linear
                 {
                     let second = paired.then(|| (group[1].link, group[1].arm));
@@ -120,8 +128,9 @@ impl ResponseScratch {
                 } else {
                     model.stage_contact_loads(group.iter().map(|l| (l.link, l.arm, l.p, l.t)))?;
                 }
-                // Equal and opposite self-contact loads are internal.
-                if !matches!(contact, Some((_, true))) {
+                // Only a coincident self-contact cancels exactly. Separated
+                // anchors leave (r_a - r_b) cross p on a floating base.
+                if !pair.is_some_and(|p| p.paired && p.coincident) {
                     let root = model.link_world_pose(0)?.p;
                     for load in group {
                         target.add_load(
@@ -199,17 +208,17 @@ impl<P: WorldPos3> Trees<P> {
         scratch.scatter(&mut self.entries, &mut self.targets, None, &mut None)
     }
 }
-pub(super) struct Velocities<'a, P> {
-    pub(super) entries: &'a mut [Entry<P>],
-    pub(super) targets: &'a mut [TreeStep],
-    pub(super) awake: &'a mut [BodyState3d],
-    pub(super) late: &'a mut [(BodyId, BodyState3d, u32)],
-    pub(super) failed_tree: Option<usize>,
-    pub(super) scratch: &'a mut ResponseScratch,
-    pub(super) row: usize,
+pub(in crate::world::trees) struct Velocities<'a, P> {
+    pub(in crate::world::trees) entries: &'a mut [Entry<P>],
+    pub(in crate::world::trees) targets: &'a mut [TreeStep],
+    pub(in crate::world::trees) awake: &'a mut [BodyState3d],
+    pub(in crate::world::trees) late: &'a mut [(BodyId, BodyState3d, u32)],
+    pub(in crate::world::trees) failed_tree: Option<usize>,
+    pub(in crate::world::trees) scratch: &'a mut ResponseScratch,
+    pub(in crate::world::trees) row: usize,
 }
 impl<P: WorldPos3> Velocities<'_, P> {
-    fn check_tree<T>(&mut self, tree: usize, result: Res<T>) -> Res<T> {
+    pub(in crate::world::trees) fn check_tree<T>(&mut self, tree: usize, result: Res<T>) -> Res<T> {
         if matches!(&result, Err(e) if numerical_tree_error(*e)) {
             self.failed_tree = Some(tree);
         }
@@ -222,7 +231,7 @@ impl<P: WorldPos3> Velocities<'_, P> {
             &mut self.late[i - self.awake.len()].1
         }
     }
-    fn velocity(&mut self, end: End, angular: bool) -> Res<Vec3> {
+    pub(in crate::world::trees) fn velocity(&mut self, end: End, angular: bool) -> Res<Vec3> {
         match end {
             End::Link {
                 tree, link, arm, ..
@@ -325,20 +334,35 @@ impl Row {
         Ok(sum)
     }
     pub(super) fn apply<P: WorldPos3>(&self, v: &mut Velocities<'_, P>, p: Vec3, t: Vec3) -> Res {
+        v.apply_loads(self.ends, p, t, Some(self))
+    }
+}
+impl<P: WorldPos3> Velocities<'_, P> {
+    pub(in crate::world::trees) fn apply_loads(
+        &mut self,
+        ends: [End; 2],
+        p: Vec3,
+        t: Vec3,
+        contact: Option<&Row>,
+    ) -> Res {
+        let v = self;
         if p == Vec3::ZERO && t == Vec3::ZERO {
             return Ok(());
         }
-        let paired = self.paired();
+        let paired =
+            matches!(ends, [End::Link { tree: a, .. }, End::Link { tree: b, .. }] if a == b);
         v.scratch.loads.clear();
         let mut rigid = None;
-        for (side, end) in self.ends.into_iter().enumerate() {
+        for (side, end) in ends.into_iter().enumerate() {
             let sign = if side == 0 { 1. } else { -1. };
             let scale = |angular| {
-                sign * if paired {
-                    self.paired_scale(angular)
-                } else {
-                    self.link_scale(side, angular)
-                }
+                sign * contact.map_or(1., |row| {
+                    if paired {
+                        row.paired_scale(angular)
+                    } else {
+                        row.link_scale(side, angular)
+                    }
+                })
             };
             let (p, t) = (p * scale(false), t * scale(true));
             if p == Vec3::ZERO && t == Vec3::ZERO {
@@ -377,12 +401,126 @@ impl Row {
         v.scratch.scatter(
             v.entries,
             v.targets,
-            Some((v.row, paired)),
+            Some(PairResponse {
+                row: v.row,
+                paired,
+                coincident: contact.is_some(),
+            }),
             &mut v.failed_tree,
         )?;
         if let Some((i, state)) = rigid {
             *v.state(i) = state;
         }
         Ok(())
+    }
+}
+
+impl ResponseScratch {
+    pub(in crate::world::trees) fn add_loop<P>(
+        &mut self,
+        ends: [End; 2],
+        entries: &[Entry<P>],
+        iters: u32,
+        weld: bool,
+    ) -> Res {
+        let mut previous = None;
+        for end in ends {
+            if let End::Link { tree, .. } = end
+                && Some(tree) != previous
+                && self.modes[tree] == ResponseMode::Linear
+            {
+                previous = Some(tree);
+                let count =
+                    entries[tree]
+                        .tree
+                        .link_count()
+                        .saturating_mul(if weld { 6 } else { 3 });
+                self.column_count = self.column_count.saturating_add(count);
+            }
+        }
+        reserve(&mut self.columns, self.column_count)?;
+        self.rows
+            .try_reserve(1)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        self.rows.push(RowResponse {
+            iters,
+            ..Default::default()
+        });
+        Ok(())
+    }
+}
+impl<P: WorldPos3> Velocities<'_, P> {
+    pub(in crate::world::trees) fn loop_matrix(
+        &mut self,
+        ends: [End; 2],
+        weld: bool,
+    ) -> Res<[[f64; 6]; 6]> {
+        let mut matrix = [[0.; 6]; 6];
+        for (side, end) in ends.into_iter().enumerate() {
+            match end {
+                End::Link {
+                    tree, link, arm, ..
+                } => {
+                    let second = match ends[1] {
+                        End::Link {
+                            tree: b, link, arm, ..
+                        } if side == 0 && tree == b => Some((link, arm)),
+                        _ => None,
+                    };
+                    let model = &mut self.entries[tree].tree;
+                    if self.scratch.modes[tree] == ResponseMode::Linear {
+                        let prepared = model.prepare_loop_response(
+                            (link, arm),
+                            second,
+                            weld,
+                            &mut self.scratch.columns,
+                            &mut matrix,
+                        );
+                        self.scratch.rows[self.row].prepared[side] =
+                            self.check_tree(tree, prepared)?;
+                    } else {
+                        // Unconstrained mobility bounds the projected mobility. Re-solve
+                        // the active set on every scatter, never reuse linear columns.
+                        let result = model.spatial_at_arms(
+                            (link, arm.into()),
+                            second.map(|(i, r)| (i, r.into())),
+                        );
+                        let k = self.check_tree(tree, result)?;
+                        for (dst, row) in matrix.iter_mut().zip(k) {
+                            for (x, y) in dst.iter_mut().zip(row) {
+                                *x += y;
+                            }
+                        }
+                    }
+                    if second.is_some() {
+                        break;
+                    }
+                }
+                End::Body {
+                    arm, mass, inertia, ..
+                } => {
+                    for col in 0..if weld { 6 } else { 3 } {
+                        let n = [Vec3::X, Vec3::Y, Vec3::Z][col % 3];
+                        let (p, t) = if col < 3 {
+                            (n, arm.cross(n))
+                        } else {
+                            (Vec3::ZERO, n)
+                        };
+                        let w = inertia.mul_vec3(t);
+                        let v = product(mass, p) + w.cross(arm);
+                        for (r, x) in [v.x, v.y, v.z, w.x, w.y, w.z]
+                            .into_iter()
+                            .enumerate()
+                            .take(col + 1)
+                        {
+                            matrix[r][col] += x as f64;
+                            matrix[col][r] = matrix[r][col];
+                        }
+                    }
+                }
+            }
+        }
+        finite(matrix.iter().flatten().all(|v| v.is_finite()))?;
+        Ok(matrix)
     }
 }
