@@ -232,7 +232,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.layers.awake.reserve(shapes)?;
         self.layers.sleeping.reserve(shapes)?;
         self.layers.static_tree.reserve(shapes)?;
-        b.reserve_finalize(bodies)?;
+        b.reserve_finalize(bodies, shapes)?;
         // A self-query can visit each pair from both endpoints.
         reserve(&mut b.found, pairs.saturating_mul(2))?;
         if shapes >= 128 {

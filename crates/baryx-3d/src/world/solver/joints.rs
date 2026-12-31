@@ -423,6 +423,22 @@ impl<const W: usize> Anchors<W> {
     }
     pub(super) fn set(&mut self, i: usize, j: &Joint) {
         self.set_row(i, j.ra, j.rb, j.base, j.linear, j.soft, j.is_soft());
+        if matches!(
+            j.kind,
+            JointKind3d::Fixed | JointKind3d::Revolute(None, None)
+        ) {
+            self.set_inverse(i, j.mass);
+            self.k_epoch = 0;
+        }
+    }
+    fn set_inverse(&mut self, i: usize, m: SymMat3) {
+        for (col, x) in self
+            .inv_k
+            .iter_mut()
+            .zip([m.xx, m.xy, m.xz, m.yy, m.yz, m.zz])
+        {
+            col.0[i] = x;
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn set_row(
@@ -668,18 +684,6 @@ impl<const W: usize> Joints<W> {
                 (cols.rate.read(s), cols.scale.read(s), cols.decay.read(s))
             }
         };
-        if matches!(self.kind, Kind::Hinge | Kind::Fixed) {
-            spherical_kernel::<S, FullMass<S>, DynSideA<S, FullMass<S>>, W>(
-                s,
-                &mut self.anchors,
-                a,
-                b,
-                pass,
-                step,
-                active,
-                all_active,
-            );
-        }
         let mut ra = a.0.rotate(self.anchors.ra.read(s));
         let rb = b.rotate(self.anchors.rb.read(s));
         let gap = self.anchors.base.read(s) + (b.p - a.0.p) + (rb - ra);
@@ -724,28 +728,98 @@ impl<const W: usize> Joints<W> {
                 dp
             };
             a.impulse_torque(b, p);
-            if self.kind == Kind::Fixed {
-                return;
+        } else if self.kind == Kind::Hinge {
+            // Match solve_angular_pair_2x2, including the off-diagonal term
+            // for anisotropic bodies and a single combined warm impulse.
+            let n0 = V::load::<W>(s, |i| hinge_axes[i][0]);
+            let n1 = V::load::<W>(s, |i| hinge_axes[i][1]);
+            let old0 = X::load::<W>(s, |i| self.joint[i].rows[4]);
+            let old1 = X::load::<W>(s, |i| self.joint[i].rows[5]);
+            let (dp0, dp1) = if warm {
+                (old0, old1)
+            } else {
+                let k = M(
+                    a.0.m.inertia.0 + b.m.inertia.0,
+                    a.0.m.inertia.1 + b.m.inertia.1,
+                    a.0.m.inertia.2 + b.m.inertia.2,
+                );
+                let k0 = k.mul(n0);
+                let xx = n0.dot(k0).lanes::<W>();
+                let xy = n1.dot(k0).lanes::<W>();
+                let yy = n1.dot(k.mul(n1)).lanes::<W>();
+                let mass = from_fn::<_, W, _>(|i| {
+                    crate::mass::solve_spd2(SymMat2 {
+                        xx: xx[i],
+                        xy: xy[i],
+                        yy: yy[i],
+                    })
+                });
+                let xx = X::load::<W>(s, |i| mass[i].xx);
+                let xy = X::load::<W>(s, |i| mass[i].xy);
+                let yy = X::load::<W>(s, |i| mass[i].yy);
+                let w = b.w - a.0.w;
+                let rhs0 = n0.dot(w) + X::load::<W>(s, |i| hinge_errs[i][0]) * rate;
+                let rhs1 = n1.dot(w) + X::load::<W>(s, |i| hinge_errs[i][1]) * rate;
+                let dp0 = (xx * rhs0 + xy * rhs1) * scale - old0 * decay;
+                let dp1 = (xy * rhs0 + yy * rhs1) * scale - old1 * decay;
+                let next0 = (old0 + dp0).flush().lanes::<W>();
+                let next1 = (old1 + dp1).flush().lanes::<W>();
+                for i in 0..W {
+                    if active[i] {
+                        self.joint[i].rows[4] = next0[i];
+                        self.joint[i].rows[5] = next1[i];
+                    }
+                }
+                (dp0, dp1)
+            };
+            a.impulse_torque(b, n0 * dp0 + n1 * dp1);
+        }
+        if matches!(self.kind, Kind::Fixed | Kind::Hinge) {
+            // Use the same inverse as Joint::solve. The generic spherical
+            // kernel otherwise uses an f32 cofactor inverse for regular lanes.
+            let pose = step + u32::from(pass == Pass::Relax);
+            let j = &mut self.anchors;
+            if j.pose_epoch != pose {
+                j.cur_ra.store(s, ra);
+                j.cur_rb.store(s, rb);
+                j.cur_gap.store(s, gap);
+                j.pose_epoch = pose;
+                let ma = a.0.m.mass.lanes::<W>();
+                let mb = b.m.mass.lanes::<W>();
+                let ia = a.0.m.tensors::<W>();
+                let ib = b.m.tensors::<W>();
+                let ra = ra.lanes::<W>();
+                let rb = rb.lanes::<W>();
+                for i in 0..W {
+                    if active[i] {
+                        let a = Rigid {
+                            inv_mass: ma[i],
+                            inv_i: ia[i],
+                            ..Default::default()
+                        };
+                        let b = Rigid {
+                            inv_mass: mb[i],
+                            inv_i: ib[i],
+                            ..Default::default()
+                        };
+                        j.set_inverse(i, anchor_mass(&a, &b, ra[i], rb[i]));
+                    }
+                }
+                j.k_epoch = pose;
             }
+            return spherical_kernel::<S, FullMass<S>, DynSideA<S, FullMass<S>>, W>(
+                s, j, a, b, pass, step, active, all_active,
+            );
+        }
+        let distance = self.kind == Kind::Distance;
+        if !distance {
             // The rail normal co-rotates with A, contributing omega_a x gap.
             ra = ra + gap;
         }
-        let angular = self.kind == Kind::Hinge;
-        let distance = self.kind == Kind::Distance;
         for axis in 0..if distance { 1 } else { 2 } {
-            let index = if distance {
-                0
-            } else if angular {
-                4 + axis
-            } else {
-                1 + axis
-            };
+            let index = if distance { 0 } else { 1 + axis };
             let old = X::load::<W>(s, |i| self.joint[i].rows[index]);
-            let relative = if angular {
-                b.w - a.0.w
-            } else {
-                b.vel(rb) - a.0.vel(ra)
-            };
+            let relative = b.vel(rb) - a.0.vel(ra);
             let mut lo = X::splat(s, -f32::MAX);
             let mut hi = X::splat(s, f32::MAX);
             let mut target = z;
@@ -815,9 +889,6 @@ impl<const W: usize> Joints<W> {
                 hi = hi.when(s.mask_or(fixed, lower_side), z);
                 target = ((-dl).when(inside_lower, -du) / h).when(inside, z);
                 (n, z.when(inside, dl.when(s.mask_or(fixed, below), du)))
-            } else if angular {
-                let n = V::load::<W>(s, |i| hinge_axes[i][axis]);
-                (n, X::load::<W>(s, |i| hinge_errs[i][axis]))
             } else {
                 let e = [Vec3::Y, Vec3::Z][axis];
                 let normals = from_fn::<_, W, _>(|i| qa[i].rotate(e));
@@ -829,18 +900,9 @@ impl<const W: usize> Joints<W> {
                 let p = clamp(old).when(enabled, z);
                 (p, p)
             } else {
-                let k = if angular {
-                    M(
-                        a.0.m.inertia.0 + b.m.inertia.0,
-                        a.0.m.inertia.1 + b.m.inertia.1,
-                        a.0.m.inertia.2 + b.m.inertia.2,
-                    )
-                    .mul(n)
-                } else {
-                    n.had(a.0.m.mass + b.m.mass)
-                        + a.0.m.inertia.mul(ra.cross(n)).cross(ra)
-                        + b.m.inertia.mul(rb.cross(n)).cross(rb)
-                };
+                let k = n.had(a.0.m.mass + b.m.mass)
+                    + a.0.m.inertia.mul(ra.cross(n)).cross(ra)
+                    + b.m.inertia.mul(rb.cross(n)).cross(rb);
                 let den = n.dot(k);
                 let valid = s.mask_and(enabled, den.gt(z));
                 let dp = (-one).when(speculative, scale)
@@ -860,12 +922,7 @@ impl<const W: usize> Joints<W> {
                     self.joint[i].rows[index] = cache[i];
                 }
             }
-            let p = n * p;
-            if angular {
-                a.impulse_torque(b, p);
-            } else {
-                a.impulse_pair(b, ra, rb, p);
-            }
+            a.impulse_pair(b, ra, rb, n * p);
         }
     }
 }
@@ -901,3 +958,6 @@ impl<const W: usize> Rows<W> for Joints<W> {
         View::Joint(self)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -609,11 +609,7 @@ mod sparse {
     use super::*;
     use crate::SimdMode;
     use ::core::cell::Cell;
-    use baryx_core::disjoint::CountingSystem;
     use baryx_core::scheduler::ResidentThreadPool;
-
-    #[global_allocator]
-    static COUNTER: CountingSystem = CountingSystem::new();
 
     struct Policy {
         mode: ContactResponseMode,

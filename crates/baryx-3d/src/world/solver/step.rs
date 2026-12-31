@@ -1,21 +1,29 @@
 use super::*;
 
-// A centered rod can sweep a large distance even with a stationary COM.
-// Use the integrated angular budget, never the endpoint quaternion.
-fn sample_rotation(sh: &ShapeSlot3d, center: Vec3, angle: f32, threshold: f32) -> bool {
-    let d = sh.data();
-    if sh.next.is_some() || d.local_transform.p != center {
-        return true;
-    }
-    if angle == 0. || d.is_sensor || d.shape.is_empty() {
+// Bound each child's arc about the COM, including offset fixtures that
+// orbit even when the body has no linear motion.
+fn sample_rotation<P: WorldPos3>(
+    b: &BodySim3d<P>,
+    d: &ShapeDesc3d,
+    angle: f32,
+    threshold: f32,
+) -> bool {
+    if angle == 0. {
         return false;
     }
-    if let Shape3d::Box(cube) = d.shape.baked() {
-        let h = cube.half_extents;
-        let radius = max_f32(h.x, max_f32(h.y, h.z));
-        return radius > 2. * min_f32(h.x, min_f32(h.y, h.z)) && angle * radius >= threshold;
+    if d.local_transform.p == b.center {
+        match d.shape.baked() {
+            Shape3d::Sphere(s) if s.center == Vec3::ZERO => return false,
+            Shape3d::Box(cube) => {
+                let h = cube.half_extents;
+                let radius = max_f32(h.x, max_f32(h.y, h.z));
+                return radius > 2. * min_f32(h.x, min_f32(h.y, h.z))
+                    && angle * radius >= threshold;
+            }
+            _ => {}
+        }
     }
-    false
+    angle * extent(b, d) >= threshold
 }
 
 pub(super) fn quarantine_pair<P: WorldPos3>(s: &mut State<P>, bodies: [BodyId; 2]) -> Res {
@@ -378,39 +386,30 @@ impl<P: WorldPos3> World3dCore<P> {
                     // already exact constant-twist arcs with an empty path.
                     angle >= ::core::f32::consts::FRAC_PI_2
                 } else {
-                    angle >= ::core::f32::consts::FRAC_PI_2
-                        || b.head.is_some_and(|id| {
+                    // Acceleration and damping bend the translation away from its chord.
+                    let linear_accel =
+                        budget_out.linear.length() + v.lin_vel.length() * b.linear_damping;
+                    let arc = linear_accel * (0.25 * dt * dt);
+                    let mut sample = angle >= ::core::f32::consts::FRAC_PI_2;
+                    if !sample && (angle != 0. || arc != 0.) {
+                        let mut cursor = b.head;
+                        while let Some(id) = cursor {
                             let sh = shapes.get(id.index as usize).expect("live proxy");
-                            let threshold = ccd::sweep_threshold(&sh.data().shape, cfg);
-                            if bits & 56 != 56 && sample_rotation(sh, b.center, angle, threshold) {
-                                return true;
+                            cursor = sh.next;
+                            let d = sh.data();
+                            if d.is_sensor || d.shape.is_empty() {
+                                continue;
                             }
-                            // Bound nonlinear linear-motion chord sagitta across substeps:
-                            // both external acceleration and exponential linear damping
-                            // (`|v0| * linear_damping`) bend `x(t)` away from its chord.
-                            let linear_accel =
-                                budget_out.linear.length() + v.lin_vel.length() * b.linear_damping;
-                            let arc = linear_accel * (0.25 * dt * dt);
-                            if arc == 0. {
-                                return false;
+                            let threshold = ccd::sweep_threshold(&d.shape, cfg);
+                            if (arc != 0. && arc >= threshold)
+                                || sample_rotation(b, d, angle, threshold)
+                            {
+                                sample = true;
+                                break;
                             }
-                            let mut min_threshold = if sh.data().shape.is_empty() {
-                                f32::INFINITY
-                            } else {
-                                threshold
-                            };
-                            let mut next = sh.next;
-                            while let Some(nid) = next {
-                                let nsh = shapes.get(nid.index as usize).expect("live proxy");
-                                let d = nsh.data();
-                                if !d.shape.is_empty() {
-                                    min_threshold =
-                                        min_f32(min_threshold, ccd::sweep_threshold(&d.shape, cfg));
-                                }
-                                next = nsh.next;
-                            }
-                            arc >= min_threshold
-                        })
+                        }
+                    }
+                    sample
                 };
                 *sample |= budget_out.sample;
             }
