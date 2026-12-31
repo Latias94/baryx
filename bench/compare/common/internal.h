@@ -22,6 +22,13 @@ typedef enum {
     Ragdolls,
     DynamicWall,
     QueryChurn,
+    BroadphaseChurn,
+    WakeStorm,
+    IrregularTerrain,
+    JointChain,
+    ArticulationChain,
+    SmallScene,
+    ConvexPolyPile,
     Rays,
     Diagonal,
     MeshDiagonal,
@@ -63,11 +70,12 @@ typedef struct {
 double ray_box(const double origin[3], const double dir[3], const double half[3], double length);
 void query_oracle(const Scene *, Expected *);
 int check_hit(const Expected *, Hit *, QueryKind, double *max_error);
+double irregular_depth(const Scene *, const ShapeDesc *, const State *, const double axes[3][3], int *);
 double terrain_depth(const Scene *, const State *, const ShapeDesc *);
 
 typedef struct {
     double peak_mm, tail_mm, drift, rms_mm, anchor_mm, moving, speed, error_mm, drop;
-    double final_height, final_speed;
+    double final_height, final_speed, momentum_y, energy_gain;
     uint32_t awake, escapes, mismatches, stale, tunnels, impacts;
     const char *failure;
 } Quality;
@@ -76,4 +84,5 @@ Oracle *oracle_create(const Scene *);
 void check_churn(const Oracle *, const Scene *, Hit *, Quality *);
 void oracle_free(Oracle *);
 void observe(Oracle *, const Scene *, const State *, Quality *, uint32_t tick, int tail, int last);
+int audit_flow(const Scene *, const Adapter *, void *, Quality *, unsigned tick);
 int audit(const Scene *, const Adapter *, void *, Quality *);

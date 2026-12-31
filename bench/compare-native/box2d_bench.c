@@ -26,6 +26,16 @@ static b2ShapeId primitive(b2BodyId id, const b2ShapeDef *def, const ShapeDesc *
         b2Polygon p = b2MakeOffsetBox(h[0], h[1], center, (b2Rot){1, 0});
         return b2CreatePolygonShape(id, def, &p);
     }
+    if (g->kind == ConvexHull && g->vertex_count >= 3 && g->vertex_count <= B2_MAX_POLYGON_VERTICES) {
+        Vector points[B2_MAX_POLYGON_VERTICES];
+        for (unsigned i = 0; i < g->vertex_count; i++)
+            points[i] = b2Add(center, vec(g->vertices[i]));
+        b2Hull hull = b2ComputeHull(points, (int)g->vertex_count);
+        if (hull.count != (int)g->vertex_count)
+            return b2_nullShapeId;
+        b2Polygon polygon = b2MakePolygon(&hull, 0);
+        return b2CreatePolygonShape(id, def, &polygon);
+    }
     if (g->kind == Sphere) {
         b2Circle c = {center, h[0]};
         return b2CreateCircleShape(id, def, &c);

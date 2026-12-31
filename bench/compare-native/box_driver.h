@@ -56,6 +56,10 @@ static int add(World *w, unsigned slot, const BodyDesc *d) {
     return 1;
 }
 static void *create(const Fixture *f, uint32_t threads, char *reason) {
+    if (f->joint_model != JointModelRigidConstraints) {
+        snprintf(reason, REASON_SIZE, "missing: reduced-coordinate articulation adapter");
+        return NULL;
+    }
     World *w = malloc(sizeof *w + f->body_count * sizeof *w->ids);
     if (!w)
         return NULL;
@@ -136,11 +140,22 @@ static int command(void *p, const TickCommand *c) {
         API(Body_SetTargetTransform)(w->ids[c->first], target, 1.f / 60, true);
         return 1;
     }
-    for (unsigned i = 0; i < c->count; i++) {
-        if (c->kind == DestroyBatch)
+    switch (c->kind) {
+    case DestroyBatch:
+        for (unsigned i = 0; i < c->count; i++)
             API(DestroyBody)(w->ids[c->first + i]);
-        else if (!add(w, c->first + i, c->bodies + i))
-            return 0;
+        break;
+    case CreateBatch:
+        for (unsigned i = 0; i < c->count; i++)
+            if (!add(w, c->first + i, c->bodies + i))
+                return 0;
+        break;
+    case ApplyImpulseBatch:
+        for (unsigned i = 0; i < c->count; i++)
+            API(Body_ApplyLinearImpulseToCenter)(w->ids[c->first + i], vec(c->impulse), true);
+        break;
+    default:
+        return 0;
     }
     return 1;
 }

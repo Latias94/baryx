@@ -11,9 +11,12 @@
 #endif
 static double now_ms(void) {
 #ifdef _WIN32
-    LARGE_INTEGER now, frequency;
+    /* Only the serial driver samples this clock. */
+    static LARGE_INTEGER frequency;
+    if (!frequency.QuadPart && !QueryPerformanceFrequency(&frequency))
+        abort();
+    LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&frequency);
     return (double)now.QuadPart * 1000.0 / (double)frequency.QuadPart;
 #else
     struct timespec now;
@@ -25,7 +28,7 @@ static double now_ms(void) {
 
 typedef struct {
     Quality quality;
-    double p50, p99, mean, mutation, ns;
+    double p50, p99, mean, mutation, ns, first_ms;
     unsigned samples;
     const char *status;
     char reason[REASON_SIZE];
@@ -75,7 +78,12 @@ done:
     free(expected);
     return ok;
 }
+/* Both chain formulations use the same integration interval and step count. */
+static unsigned tick_rate(Work work) {
+    return work == JointChain || work == ArticulationChain ? 240 : 60;
+}
 static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, int soak) {
+    const float dt = 1.f / tick_rate(s->work);
     unsigned warm = soak ? 300 : quick ? 2 : 60;
     unsigned n = soak ? 1800 : quick ? 12 : 120;
     unsigned tail = soak ? 600 : quick ? 6 : 60;
@@ -89,6 +97,26 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
         warm = 0;
         n = tail = 1;
     }
+    if (s->work == BroadphaseChurn || s->work == WakeStorm) {
+        warm = 0;
+        n = s->work == BroadphaseChurn || quick ? 20 : 60;
+        tail = n / 2;
+    }
+    if (s->work == JointChain || s->work == ArticulationChain) {
+        warm = 0;
+        n = 600;
+        tail = 60;
+    }
+    if (s->work == SmallScene) {
+        warm = 120;
+        n = 1800;
+        tail = 600;
+    }
+    if (s->work == IrregularTerrain || s->work == ConvexPolyPile) {
+        warm = 0;
+        n = quick ? 90 : soak ? 1800 : 300;
+        tail = quick ? 15 : 60;
+    }
     const Fixture *f = &s->fixture;
     Oracle *o = oracle_create(s);
     Hit *hits = f->queries.count ? calloc(f->queries.count, sizeof *hits) : NULL;
@@ -101,6 +129,15 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
         q->moving = 1;
     if (!o || !states || (f->queries.count && !hits))
         goto done;
+    if (s->work == WakeStorm) {
+        if (!a->read(world, states, f->body_count)) {
+            q->failure = "pre-event readback failed";
+            goto failed;
+        }
+        observe(o, s, states, q, 0, 0, 0);
+        if (q->failure)
+            goto failed;
+    }
     for (unsigned t = 1; t <= warm + n; t++) {
         for (unsigned i = 0; i < f->queries.count; i++)
             hits[i].distance = NAN;
@@ -115,7 +152,7 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
             r->mutation += (now_ms() - start) * 1000;
             changes++;
         }
-        if (!a->step(world, DT)) {
+        if (!a->step(world, dt)) {
             q->failure = "step rejected, quarantine or update error";
             goto failed;
         }
@@ -125,6 +162,8 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
         }
         if (t > warm)
             times[t - warm - 1] = now_ms() - start;
+        if (t == warm + 1)
+            r->first_ms = times[0];
         memset(states, 0, sizeof *states * f->body_count);
         if (!a->read(world, states, f->body_count)) {
             q->failure = "body readback or live count mismatch";
@@ -133,6 +172,14 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
         observe(o, s, states, q, t, t > warm + n - tail, t == warm + n);
         if (hits)
             check_churn(o, s, hits, q);
+        if (s->work == BroadphaseChurn && (t == 1 || t % 5 == 0)) {
+            if (!audit_flow(s, a, world, q, t)) {
+                q->failure = "local overlap audit rejected";
+                goto failed;
+            }
+            if (q->stale)
+                q->failure = "stale or missing moving proxy";
+        }
         if (s->work == Rain) {
             if (!audit(s, a, world, q)) {
                 q->failure = "proxy enumeration failed";
@@ -207,12 +254,15 @@ static void output(const Row *r, const Scenario *s, const Adapter *a, unsigned t
     printf("\"engine\":\"%s\",\"dimension\":%u,\"scenario\":\"%s\",\"threads\":%u,\"preset\":\"%s\","
            "\"profile\":\"%s\",\"status\":\"%s\",\"samples\":%u,",
            a->name, s->dimension, s->name, threads, preset, profile, r->status, r->samples);
+    if (s->work < Rays)
+        printf("\"tick_hz\":%u,\"first_step_ms\":%.9g,", tick_rate(s->work), r->first_ms);
     printf("\"p50_ms\":%.9g,\"p99_ms\":%.9g,\"mean_ms\":%.9g,\"mutation_us\":%.9g,\"ns_per_query\":%.9g,",
            r->p50, r->p99, r->mean, r->mutation, r->ns);
     printf(
         "\"quality\":{\"peak_pen_mm\":%.9g,\"tail_pen_mm\":%.9g,\"drift_m\":%.9g,\"top_drop_m\":%.9g,"
         "\"awake\":%u,\"anchor_rms_mm\":%.9g,\"max_anchor_mm\":%.9g,\"escapes\":%u,\"moving_fraction\":%.9g,",
         q->peak_mm, q->tail_mm, q->drift, q->drop, q->awake, q->rms_mm, q->anchor_mm, q->escapes, q->moving);
+    printf("\"momentum_y_kg_mps\":%.9g,\"max_energy_gain_j\":%.9g,", q->momentum_y, q->energy_gain);
     printf("\"final_max_height_m\":%.9g,\"final_max_speed_mps\":%.9g,", q->final_height, q->final_speed);
     printf("\"tunnels\":%u,\"impacts\":%u,\"normal_speed\":%.9g,\"stale_proxies\":%u,\"mismatches\":%u,\"max_"
            "error_mm\":%.9g},\"gate_reason\":",

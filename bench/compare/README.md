@@ -1,7 +1,7 @@
 # Cross-Engine Physics Benchmark
 
 This isolated workspace compares seven engine columns using six adapters. The C17 driver owns
-26 core and seven extended workloads, commands, timing, independent double-precision checks and output.
+26 core and fourteen extended workloads, commands, timing, independent double-precision checks and output.
 Rust and CMake compile the same [source list](common/sources.txt). The Rust lockfile is local to
 this workspace. No root workspace features or dependencies are changed.
 
@@ -50,8 +50,8 @@ prints the core suite in Markdown. A completed invocation returns zero even when
 a row. Inspect every status. Invalid options and empty selections return a nonzero exit code.
 
 The default `core` suite keeps the original 26 scenarios. `quick` selects the same 26 with the short
-profile. `extended` selects just the seven additional 3D scenarios and `all` selects all 33.
-`queries` and `sim` select all nine standalone query and 24 simulation scenarios respectively.
+profile. `extended` selects the 14 additional scenarios and `all` selects all 40.
+`queries` and `sim` select all nine standalone query and 31 simulation scenarios respectively.
 A scenario name alone searches both suites. An explicit suite also filters a named scenario.
 
 ## Solver presets
@@ -78,7 +78,7 @@ to stderr. Keep these builds in separate reports.
 ## Timing contract
 
 All adapters receive the [same descriptors](common/protocol.h) in metres, kilograms and seconds.
-Simulation uses f32 at 60 Hz, gravity along negative Y at 9.81 m/s², friction 0.6, zero restitution
+Simulation uses f32 at 60 Hz (240 Hz for both cantilever chains), gravity along negative Y at 9.81 m/s², friction 0.6, zero restitution
 and zero damping. The original CCD-Wall uses zero gravity. Sleep and bullet flags are scenario-specific. Shape
 vertices and triangle indices are borrowed during setup. A compound uses one body with multiple
 local shapes. C issues commands against stable slots and assigns each new generation a unique ID.
@@ -148,7 +148,7 @@ A MeshDrop body resting more than 30 mm above support for 60 tail ticks fails.
 ## Extended scenarios
 
 Run `physics-compare --engine rapier --suite extended --preset matched --quick --json` for a short
-run. All five simulations run at 1T and 8T. Each standalone query runs at 1T. Every simulated
+run. Simulations run at 1T and 8T except SmallScene (1T). Each standalone query runs at 1T. Every simulated
 body undergoes the same per-tick identity, finite state and rotation checks as the core suite.
 
 | Scenario | Workload and acceptance |
@@ -161,7 +161,19 @@ body undergoes the same per-tick identity, finite state and rotation checks as t
 | 3D-RayMeshDiag-128k | 10,000 oblique and grazing rays over the original 256 × 256 terrain. Double-precision XZ grid DDA and Möller–Trumbore intersections against both indexed triangles. |
 | 3D-QueryChurn-2k | 2,048 moving boxes in a walled arena. Each timed sample includes one step and 1,000 diagonal rays. Readback and double-precision ray tests against post-step oriented boxes, walls and floor run outside timing, including during warm-up. Reported in ms per tick. |
 
-The three piles require all centres within ±25 m horizontally and 0–12 m vertically at every tick.
+BroadphaseChurn times 20 free-flight ticks and audits moving proxies outside timing. WakeStorm
+includes the first impulse and wake step in the timing and checks the awake count by tick two.
+IrregularTerrain and ConvexPolyPile run 90 quick ticks, 300 normal ticks or 1,800 soak ticks.
+Their peak and tail penetration limits are 50/20 mm and 100/50 mm respectively. SmallScene
+runs at 1T with 120 warm-up and 1,800 measured ticks and a 10 mm peak penetration limit.
+
+JointChain and ArticulationChain use identical ten-link cantilevers for 600 ticks at 240 Hz.
+Each chain must swing down over 1 m at the tip and gain at most 5% of the potential energy
+available from falling to vertical. Anchor RMS and maximum limits are 10 and 50 mm every tick.
+Only Baryx and Rapier implement the reduced-coordinate row. JSON includes the simulation
+frequency in tick_hz and the first timed sample in first_step_ms.
+
+The hull, compound and ragdoll piles require all centres within ±25 m horizontally and 0–12 m vertically at every tick.
 Quick runs can end during the fall. All three ray workloads require exact hit/miss parity and
 absolute closest-distance error ≤1 mm on every ray.
 

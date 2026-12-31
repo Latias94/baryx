@@ -187,6 +187,27 @@ int check_hit(const Expected *e, Hit *h, QueryKind kind, double *max_error) {
     *max_error = fmax(*max_error, error);
     return error <= (kind == CapsuleSweep ? 10 : 1);
 }
+/* Probe both the current center and the gap to its next neighbor. The 0.75 m
+   lane spacing leaves at least 0.125 m between the gap center and any sphere. */
+int audit_flow(const Scene *s, const Adapter *a, void *world, Quality *q, unsigned tick) {
+    for (unsigned i = 0; i < 128; i++) {
+        const BodyDesc *d = s->bodies + (i * 7919 + 337 * tick) % s->fixture.body_count;
+        Query box = {.half = {.05f, .05f, .05f}};
+        for (int k = 0; k < 3; k++)
+            box.origin[k] = (float)(d->pose.position[k] + (double)tick * DT * d->linear[k]);
+        QueryBatch batch = {BoxOverlapExact, 1, &box};
+        for (unsigned gap = 0; gap < 2; gap++) {
+            uint32_t id = 0;
+            Hit h = {.count = UINT32_MAX, .capacity = 1, .ids = &id};
+            if (!a->query(world, &batch, &h))
+                return 0;
+            if (h.count != 1 - gap || (!gap && id != d->id))
+                q->stale++;
+            box.origin[0] += .375f;
+        }
+    }
+    return 1;
+}
 int audit(const Scene *s, const Adapter *a, void *world, Quality *q) {
     /* Rain has one proxy per body. Enumerate the entire arena and check the
        post-command generation set, not just the live handle table. */
