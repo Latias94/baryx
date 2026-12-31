@@ -190,6 +190,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 
     pub(super) fn wake_shape_footprint(&mut self, shape_id: u32) {
+        self.wake_shape_footprint_filtered(shape_id, CollisionFilter::ALL);
+    }
+
+    pub(super) fn wake_shape_footprint_filtered(&mut self, shape_id: u32, filter: CollisionFilter) {
         let shape = &self.shapes[shape_id as usize];
         let body = &self.bodies[shape.body_id.index as usize];
         if body.disabled || shape.is_sensor {
@@ -201,27 +205,26 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.config.speculative_distance,
             self.config.linear_slop,
         ));
-        self.wake_sleepers_in_aabb(Aabb2::new(bounds.min - pad, bounds.max + pad));
+        self.wake_sleepers_in_aabb_filtered(Aabb2::new(bounds.min - pad, bounds.max + pad), filter);
     }
 
     pub(super) fn wake_sleepers_in_aabb(&mut self, area: Aabb2) {
+        self.wake_sleepers_in_aabb_filtered(area, CollisionFilter::ALL);
+    }
+
+    fn wake_sleepers_in_aabb_filtered(&mut self, area: Aabb2, filter: CollisionFilter) {
         if !area.min.is_finite() || !area.max.is_finite() || self.sleeping_bvh.active_count() == 0 {
             return;
         }
         let mut wakes = core::mem::take(&mut self.wake_queue);
-        self.visit_aabb_layers(
-            contacts::LAYER_SLEEPING,
-            area,
-            CollisionFilter::ALL,
-            |other| {
-                let other = &self.shapes[other as usize];
-                if !other.is_sensor
-                    && contacts::padded_bounds(other.aabb, &self.config).intersects(area)
-                {
-                    wakes.push(other.body_id.index as usize);
-                }
-            },
-        );
+        self.visit_aabb_layers(contacts::LAYER_SLEEPING, area, filter, |other| {
+            let other = &self.shapes[other as usize];
+            if !other.is_sensor
+                && contacts::padded_bounds(other.aabb, &self.config).intersects(area)
+            {
+                wakes.push(other.body_id.index as usize);
+            }
+        });
         self.wake_queue = wakes;
         self.flush_wakes();
     }

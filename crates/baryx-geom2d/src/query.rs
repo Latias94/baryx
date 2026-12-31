@@ -2,8 +2,8 @@
 
 use baryx_foundation::bvh::Ray2d;
 use baryx_foundation::math::{
-    Transform2, Vec2, abs_f32, canonicalize_zero_f32, clamp_f32, clamp_f64, flush_subnormal_f32,
-    max_f32, min_f32, min_f64, sqrt_f32,
+    DVec2, Rot2, Transform2, Vec2, abs_f32, canonicalize_zero_f32, clamp_f32, clamp_f64,
+    flush_subnormal_f32, max_f32, min_f32, min_f64, sqrt_f32, sqrt_f64,
 };
 
 use crate::precision::{narrow, wide};
@@ -73,6 +73,66 @@ impl RayDirection2d {
         max_t: f32,
     ) -> Option<ShapeRayHit2d> {
         self.candidate(shape, tf, origin, max_t)?.finish()
+    }
+
+    /// Intersect in fixture-relative coordinates without rounding either the ray
+    /// origin or the caller's parameter to f32. Returns (t, normal, started_inside).
+    #[doc(hidden)]
+    pub fn cast_relative_f64(
+        &self,
+        shape: &Shape2d,
+        q: Rot2,
+        origin: DVec2,
+        solid: bool,
+    ) -> Option<(f64, Vec2, bool)> {
+        if !origin.is_finite()
+            || self.length == 0.
+            || !self.dir.is_finite()
+            || !crate::valid_tf(Transform2 { p: Vec2::ZERO, q })
+            || shape.validate().is_err()
+        {
+            return None;
+        }
+        let inv = |v: DVec2| {
+            let (c, s) = (f64::from(q.cos), f64::from(q.sin));
+            DVec2::new(c * v.x + s * v.y, c * v.y - s * v.x)
+        };
+        let ray = LocalLine {
+            o: inv(origin),
+            d: inv(wide(self.dir)),
+        };
+        if !ray.o.is_finite() {
+            return None;
+        }
+        let shape = shape.primitive();
+        let span = match shape {
+            Shape2d::Circle(c) => ray.disk(c.center, c.radius),
+            Shape2d::Box(b) => ray.polygon(&b.to_polygon()),
+            Shape2d::Polygon(p) => ray.polygon(p),
+            Shape2d::Capsule(c) => ray.capsule(c.a, c.b, c.radius),
+            Shape2d::Segment(s) => ray.segment(s.a, s.b, false),
+            Shape2d::ChainSegment(s) => ray.segment(s.a, s.b, true),
+            Shape2d::Scaled(_) => None,
+        }?;
+        if span.last.0 < 0. {
+            return None;
+        }
+        let inside = span.first.0 <= 0.;
+        let (t, normal) =
+            if inside && !matches!(shape, Shape2d::Segment(_) | Shape2d::ChainSegment(_)) {
+                if solid {
+                    return Some((0., -self.unit, true));
+                }
+                span.last
+            } else {
+                span.first
+            };
+        let normal = q.rotate(normal).normalize_or_zero().flush_subnormal();
+        (t.is_finite() && normal.is_finite()).then_some((
+            if t == 0. { 0. } else { t },
+            normal,
+            inside,
+        ))
     }
 
     /// Intersect a validated fixture, deferring world-space reconstruction.
@@ -234,6 +294,138 @@ fn point_in_polygon_local(poly: &ConvexPolygon2d, p: Vec2) -> bool {
         min_dist_sq = min_f32(min_dist_sq, (p - closest).length_squared());
     }
     min_dist_sq <= poly.radius * poly.radius
+}
+
+// Keep the line parameter in the original direction, including for exit hits.
+// The intersection with a convex solid is a single closed interval. Rounded
+// solids are unions of their core, edge strips and disks, so only the two
+// extreme intersections are needed.
+struct LineSpan {
+    first: (f64, Vec2),
+    last: (f64, Vec2),
+}
+impl LineSpan {
+    fn include(span: &mut Option<Self>, other: Option<Self>) {
+        let Some(other) = other else { return };
+        if let Some(s) = span {
+            if other.first.0 < s.first.0 {
+                s.first = other.first;
+            }
+            if other.last.0 > s.last.0 {
+                s.last = other.last;
+            }
+        } else {
+            *span = Some(other);
+        }
+    }
+}
+struct LocalLine {
+    o: DVec2,
+    d: DVec2,
+}
+impl LocalLine {
+    fn disk(&self, center: Vec2, radius: f32) -> Option<LineSpan> {
+        let s = self.o - wide(center);
+        let len2 = self.d.dot(self.d);
+        let proj = -s.dot(self.d);
+        let cross = self.d.perp_dot(s);
+        let r = f64::from(radius);
+        let disc = r * r * len2 - cross * cross;
+        if !disc.is_finite() || disc < 0. {
+            return None;
+        }
+        let root = sqrt_f64(disc);
+        // Form the normal from perpendicular and longitudinal components to
+        // avoid subtracting two distant points at the surface.
+        let hit = |along| {
+            let n = (DVec2::new(-self.d.y, self.d.x) * cross + self.d * along) / len2;
+            ((proj + along) / len2, narrow(n / r))
+        };
+        Some(LineSpan {
+            first: hit(-root),
+            last: hit(root),
+        })
+    }
+
+    fn planes(&self, planes: impl IntoIterator<Item = (DVec2, DVec2)>) -> Option<LineSpan> {
+        let mut first = (f64::NEG_INFINITY, Vec2::ZERO);
+        let mut last = (f64::INFINITY, Vec2::ZERO);
+        for (point, n) in planes {
+            let num = n.dot(point - self.o);
+            let den = n.dot(self.d);
+            if den == 0. {
+                if num < 0. {
+                    return None;
+                }
+                continue;
+            }
+            let t = num / den;
+            if den < 0. && t > first.0 {
+                first = (t, narrow(n));
+            }
+            if den > 0. && t < last.0 {
+                last = (t, narrow(n));
+            }
+            if first.0 > last.0 {
+                return None;
+            }
+        }
+        Some(LineSpan { first, last })
+    }
+
+    fn polygon(&self, p: &ConvexPolygon2d) -> Option<LineSpan> {
+        let v = p.vertices();
+        let mut span = self.planes(v.iter().zip(p.normals()).map(|(&a, &n)| (wide(a), wide(n))));
+        if p.radius > 0. {
+            for i in 0..v.len() {
+                LineSpan::include(&mut span, self.disk(v[i], p.radius));
+                LineSpan::include(&mut span, self.strip(v[i], v[(i + 1) % v.len()], p.radius));
+            }
+        }
+        span
+    }
+
+    fn capsule(&self, a: Vec2, b: Vec2, radius: f32) -> Option<LineSpan> {
+        let mut span = self.disk(a, radius);
+        LineSpan::include(&mut span, self.disk(b, radius));
+        LineSpan::include(&mut span, self.strip(a, b, radius));
+        span
+    }
+
+    fn strip(&self, a: Vec2, b: Vec2, radius: f32) -> Option<LineSpan> {
+        let e = wide(b) - wide(a);
+        if e == DVec2::ZERO {
+            return None;
+        }
+        let u = e / sqrt_f64(e.dot(e));
+        let n = DVec2::new(-u.y, u.x);
+        let r = n * f64::from(radius);
+        self.planes([
+            (wide(a), -u),
+            (wide(b), u),
+            (wide(a) + r, n),
+            (wide(a) - r, -n),
+        ])
+    }
+
+    fn segment(&self, a: Vec2, b: Vec2, one_sided: bool) -> Option<LineSpan> {
+        let e = wide(b) - wide(a);
+        let den = e.perp_dot(self.d);
+        if den == 0. || (one_sided && den > 0.) {
+            return None;
+        }
+        let delta = wide(a) - self.o;
+        let u = self.d.perp_dot(delta) / den;
+        if !(0.0..=1.0).contains(&u) {
+            return None;
+        }
+        let n = narrow(DVec2::new(-e.y, e.x) / sqrt_f64(e.dot(e)));
+        let hit = (e.perp_dot(delta) / den, if den < 0. { n } else { -n });
+        Some(LineSpan {
+            first: hit,
+            last: hit,
+        })
+    }
 }
 
 struct LocalRayHit {
@@ -524,6 +716,32 @@ mod tests {
     use super::*;
     use crate::shape::{Box2d, Circle2d};
     use baryx_foundation::math::Rot2;
+
+    #[test]
+    fn relative_ray_preserves_entry_and_exit_for_curved_and_flat_surfaces() {
+        let ray = RayDirection2d::new(Vec2::X * 3.);
+        let square = Box2d::try_new(Vec2::splat(0.5)).unwrap().to_polygon();
+        for shape in [
+            Shape2d::Circle(Circle2d::try_new(1.).unwrap()),
+            Shape2d::Capsule(Capsule2d::try_vertical(1., 1.).unwrap()),
+            Shape2d::Polygon(ConvexPolygon2d::try_from_points(square.vertices(), 0.5).unwrap()),
+            Shape2d::Box(Box2d::try_new(Vec2::ONE).unwrap()),
+        ] {
+            let cast = |o| {
+                ray.cast_relative_f64(&shape, Rot2::IDENTITY, o, false)
+                    .unwrap()
+            };
+            assert_eq!(cast(-DVec2::X * 2.), (1. / 3., -Vec2::X, false));
+            assert_eq!(cast(DVec2::ZERO), (1. / 3., Vec2::X, true));
+            let x = 2.000_000_001;
+            let (t, _, _) = cast(-DVec2::X * x);
+            assert!((t - (x - 1.) / 3.).abs() <= f64::EPSILON);
+        }
+        let seg = Shape2d::Segment(Segment2d::try_new(-Vec2::Y, Vec2::Y).unwrap());
+        let cast = |o| ray.cast_relative_f64(&seg, Rot2::IDENTITY, o, true);
+        assert_eq!(cast(-DVec2::X), Some((1. / 3., -Vec2::X, false)));
+        assert!(cast(DVec2::new(-1., 1.1)).is_none());
+    }
 
     #[test]
     fn interior_normals_oppose_the_world_ray_for_all_solids() {

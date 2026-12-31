@@ -143,9 +143,28 @@ fn sort_dedup_pairs(pairs: &mut Vec<(u32, u32)>, base: usize) {
 }
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    pub(super) fn swept_pose(&self, s: &ShapeRecord2d) -> Transform2 {
-        let st = self.motion(s.body_id.index as usize).0;
-        self.sweep_pose(s, st.delta_rot, st.delta_pos).0
+    fn near_kinematic(
+        &self,
+        sa: &ShapeRecord2d,
+        leaf: &KinematicLeaf,
+        cached_bounds: Option<Aabb2>,
+        pad: Vec2,
+    ) -> bool {
+        let (a, b, tb) = if Pos::DOUBLE {
+            let sb = &self.shapes[leaf.shape_id as usize];
+            let (_, ta, tb) = self.swept_fixture_pair(sa, sb);
+            (sa.shape.compute_aabb(ta), sb.shape.compute_aabb(tb), tb)
+        } else {
+            (
+                cached_bounds.unwrap_or_else(|| self.swept_bounds(sa)),
+                leaf.end_aabb,
+                leaf.end_pose,
+            )
+        };
+        Aabb2::new(b.min - pad, b.max + pad).intersects(a)
+            && !leaf
+                .box_half_extents
+                .is_some_and(|half| aabb_disjoint_from_obb(a, tb, half, pad.x))
     }
 
     fn run_carried_hooks(
@@ -178,8 +197,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             let sa = &self.shapes[a as usize];
             let sb = &self.shapes[b as usize];
-            let ta = self.swept_pose(sa);
-            let tb = self.swept_pose(sb);
+            let (_, ta, tb) = self.swept_fixture_pair(sa, sb);
             let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
             if patch.point_count == 0 {
                 continue;
@@ -250,8 +268,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     continue;
                 }
             }
-            let ta = self.swept_pose(sa);
-            let tb = self.swept_pose(sb);
+            let (_, ta, tb) = self.swept_fixture_pair(sa, sb);
             let enc_a = self.solver_scratch.body_to_encoded[bi_a];
             let enc_b = self.solver_scratch.body_to_encoded[bi_b];
             let mut ma = self.bodies[bi_a].mobility();
@@ -336,7 +353,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         out: &mut Vec<(u32, u32)>,
     ) {
         let dyn_pad_vec = Vec2::splat(dyn_pad);
-        let spec_scalar = spec_pad.x;
         let has_statics = self.static_bvh.committed().leaf_count() > 0;
         let kin_leaves = &self.recasts.extra.kinematic_leaves;
         for &bi_a in frontier {
@@ -344,8 +360,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             while let Some(sa) = self.shapes.get(a as usize) {
                 let next_shape = sa.next_body_shape;
                 if sa.alive && !sa.is_sensor && sa.one_way.is_none() {
-                    let ta = self.swept_pose(sa);
-                    let aabb_a = sa.shape.compute_aabb(ta);
+                    let aabb_a = self.swept_bounds(sa);
                     let aabb_a_pad = Aabb2::new(aabb_a.min - spec_pad, aabb_a.max + spec_pad);
                     let search_a =
                         Aabb2::new(aabb_a_pad.min - dyn_pad_vec, aabb_a_pad.max + dyn_pad_vec);
@@ -377,11 +392,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 sb.aabb.min + st_b.delta_pos - rot_pad_b,
                                 sb.aabb.max + st_b.delta_pos + rot_pad_b,
                             );
-                            if !aabb_a_pad.intersects(shifted_b) {
+                            if !Pos::DOUBLE && !aabb_a_pad.intersects(shifted_b) {
                                 return;
                             }
-                            let tb = self.swept_pose(sb);
-                            if !aabb_a_pad.intersects(sb.shape.compute_aabb(tb)) {
+                            let (area, tb) = if Pos::DOUBLE {
+                                let (_, ta, tb) = self.swept_fixture_pair(sa, sb);
+                                let bounds = sa.shape.compute_aabb(ta);
+                                (Aabb2::new(bounds.min - spec_pad, bounds.max + spec_pad), tb)
+                            } else {
+                                (aabb_a_pad, self.swept_pose(sb))
+                            };
+                            if !area.intersects(sb.shape.compute_aabb(tb)) {
                                 return;
                             }
                             let key = ContactKey2d::new(a, b);
@@ -426,16 +447,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             if !sa.filter.matches(leaf.filter) {
                                 return;
                             }
-                            let end_pad = Aabb2::new(
-                                leaf.end_aabb.min - spec_pad,
-                                leaf.end_aabb.max + spec_pad,
-                            );
-                            if !end_pad.intersects(aabb_a) {
-                                return;
-                            }
-                            if let Some(half) = leaf.box_half_extents
-                                && aabb_disjoint_from_obb(aabb_a, leaf.end_pose, half, spec_scalar)
-                            {
+                            if !self.near_kinematic(sa, leaf, Some(aabb_a), spec_pad) {
                                 return;
                             }
                             let sk = &self.shapes[leaf.shape_id as usize];
@@ -605,19 +617,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 sa.aabb.min + st_a.delta_pos,
                                 sa.aabb.max + st_a.delta_pos,
                             );
-                            if aabb_disjoint_from_obb(
-                                shifted,
-                                leaf.end_pose,
-                                half,
-                                spec_scalar + rot_pad,
-                            ) {
+                            if !Pos::DOUBLE
+                                && aabb_disjoint_from_obb(
+                                    shifted,
+                                    leaf.end_pose,
+                                    half,
+                                    spec_scalar + rot_pad,
+                                )
+                            {
                                 return;
                             }
-                            let ta = self.swept_pose(sa);
-                            let aabb_a = sa.shape.compute_aabb(ta);
-                            if !end_pad.intersects(aabb_a)
-                                || aabb_disjoint_from_obb(aabb_a, leaf.end_pose, half, spec_scalar)
-                            {
+                            if !self.near_kinematic(sa, &leaf, None, spec_pad) {
                                 return;
                             }
                             let key = ContactKey2d::new(a, leaf.shape_id);
@@ -671,9 +681,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 return;
                             }
                             state.mark_frontier(bi_a);
-                            let ta = self.swept_pose(sa);
-                            let aabb_a = sa.shape.compute_aabb(ta);
-                            if !end_pad.intersects(aabb_a) {
+                            if !self.near_kinematic(sa, &leaf, None, spec_pad) {
                                 return;
                             }
                             state.wall_pairs.push((key.shape_a, key.shape_b));

@@ -471,6 +471,26 @@ pub(super) struct FixtureFrame {
     pub(super) precise: Option<(WidePosition2d, DVec2)>,
 }
 impl FixtureFrame {
+    // Both frames may come from different instants, e.g. a pre-correction pose
+    // paired with an unchanged support. Cancel translation before narrowing.
+    pub(super) fn relative_pair(
+        self,
+        sa: &ShapeRecord2d,
+        b: Self,
+        sb: &ShapeRecord2d,
+    ) -> (WidePosition2d, Transform2, Transform2) {
+        let anchor = self.wide_position(sa.local_transform.p);
+        let delta = b.wide_position(sb.local_transform.p).relative(anchor);
+        let ta = Transform2 {
+            p: Vec2::ZERO,
+            q: self.body.q * sa.local_transform.q,
+        };
+        let tb = Transform2 {
+            p: delta.sub_to_f32(DVec2::ZERO),
+            q: b.body.q * sb.local_transform.q,
+        };
+        (anchor, ta, tb)
+    }
     pub(super) fn position(self, offset: Vec2) -> DVec2 {
         let q = self.body.q;
         let Some((wide, anchor)) = self.precise else {
@@ -791,19 +811,19 @@ impl World2dF64 {
             return Err(PhysicsError::NonFinite);
         }
         for idx in 0..self.bodies.len() {
-            if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
-                && !self.bodies[idx].quarantined
-            {
+            if self.body_slots.get(idx).is_some_and(|s| s.is_alive()) {
                 let wp = self.bodies.history(idx).current.shifted(shift);
                 let local_p = wp.local(new_origin);
                 let b = &self.bodies[idx];
-                self.validate_pose_bounds(
-                    idx,
-                    local_p,
-                    b.transform.q,
-                    Some((wp, new_origin)),
-                    shift != DVec2::ZERO,
-                )?;
+                if !b.quarantined {
+                    self.validate_pose_bounds(
+                        idx,
+                        local_p,
+                        b.transform.q,
+                        Some((wp, new_origin)),
+                        shift != DVec2::ZERO,
+                    )?;
+                }
                 let previous = self.bodies.history(idx).previous.shifted(shift);
                 if !previous.hi.is_finite()
                     || !local_p.is_finite()
@@ -868,9 +888,7 @@ impl World2dF64 {
             .local(new_origin);
         }
         for idx in 0..self.bodies.len() {
-            if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
-                && !self.bodies[idx].quarantined
-            {
+            if self.body_slots.get(idx).is_some_and(|s| s.is_alive()) {
                 let h = self.bodies.history_mut(idx);
                 h.current = h.current.shifted(shift);
                 h.previous = h.previous.shifted(shift);

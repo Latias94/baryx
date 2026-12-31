@@ -102,8 +102,8 @@ impl SolverContact2d {
     }
 
     pub(super) fn validate(&mut self) -> Result<(), PhysicsError> {
-        self.validate_material()?;
         self.mass_scale = self.mass_scale.validate_and_normalize(Self::EDIT_LIMIT)?;
+        self.validate_material()?;
         self.friction =
             baryx_core::hooks::validate_nonnegative_hook_scalar(self.friction, Self::EDIT_LIMIT)?;
         self.restitution = baryx_core::hooks::validate_unit_hook_scalar(self.restitution)?;
@@ -120,9 +120,12 @@ impl SolverContact2d {
         pair: ContactContext2d,
         bodies: &BodyStore<impl WorldPos2>,
     ) -> Result<(), PhysicsError> {
-        let mut latch = self.latch_state;
+        let before = self.latch_state;
+        let mut latch = before;
         hooks.ordered_pre_solve(pair, self, &mut latch);
-        self.latch_state = latch;
+        if latch != before {
+            self.latch_state = latch;
+        }
         self.mode = self.mode.normalize(self.enabled);
         self.validate()?;
         if !self.mass_scale.is_identity() {

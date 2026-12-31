@@ -146,15 +146,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let wake = !policy.preserve_sleep
             || (v - b.lin_vel).length() > policy.wake_velocity_threshold
             || abs_f32(w - b.ang_vel) > policy.wake_velocity_threshold;
-        let (v, w) = if !b.awake && !wake {
-            (b.lin_vel, b.ang_vel)
-        } else {
-            (v, w)
-        };
         if !moved
-            && v == b.lin_vel
-            && w == b.ang_vel
-            && (b.awake || !wake)
+            && ((b.awake && v == b.lin_vel && w == b.ang_vel) || (!b.awake && !wake))
             && self.target(id).is_none()
         {
             return Ok(ReconcileOutcome::Skipped);
@@ -177,10 +170,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.awake_bvh_dirty = true;
             }
         }
-        if b.awake {
-            b.lin_vel = v;
-            b.ang_vel = w;
-        }
         if moved && !b.awake {
             if b.non_colliding_joint_count > 0 {
                 self.refresh_joints();
@@ -191,6 +180,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if needs_wake {
                 self.wake_body_internal(i);
             }
+        }
+        // Geometry may have woken a sleeper even below the velocity threshold.
+        if self.bodies[i].awake {
+            let b = &mut self.bodies[i];
+            b.lin_vel = v;
+            b.ang_vel = w;
         }
         if moved {
             self.stage_body(i);
@@ -218,8 +213,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if !sa.alive || !sb.alive {
                 continue;
             }
-            let tf_a = self.fixture_transform(sa);
-            let tf_b = self.fixture_transform(sb);
+            let (tf_a, tf_b) =
+                self.bodies
+                    .pair_fixture_transforms(sa, sb, self.local_origin(), false);
             let m = collide_shapes_2d(
                 &sa.shape,
                 tf_a,
@@ -242,15 +238,24 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     return true;
                 }
                 if new_min_sep < -slop {
-                    let prior = |s: &ShapeRecord2d, current| {
+                    let prior = |s: &ShapeRecord2d| {
                         if s.body_id == id {
-                            old_transform.compose(s.local_transform)
+                            old_transform
                         } else {
-                            current
+                            self.bodies.fixture_frame(
+                                s.body_id.index as usize,
+                                self.local_origin(),
+                                false,
+                            )
                         }
                     };
-                    let old_tf_a = prior(sa, tf_a);
-                    let old_tf_b = prior(sb, tf_b);
+                    let (a, b) = (prior(sa), prior(sb));
+                    let (old_tf_a, old_tf_b) = if Pos::DOUBLE {
+                        let (_, ta, tb) = a.relative_pair(sa, b, sb);
+                        (ta, tb)
+                    } else {
+                        (a.compose(sa.local_transform), b.compose(sb.local_transform))
+                    };
                     let old_m = collide_shapes_2d(&sa.shape, old_tf_a, &sb.shape, old_tf_b, slop);
                     let old_min_sep = old_m
                         .points()
@@ -278,9 +283,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 s_id = s.next_body_shape;
                 continue;
             }
-            let tf_s = self.fixture_transform(s);
-            let aabb_s = s.shape.compute_aabb(tf_s);
-            let query_aabb = Aabb2::new(aabb_s.min - pad, aabb_s.max + pad);
+            let query_aabb = if Pos::DOUBLE {
+                let q = body.transform.q * s.local_transform.q;
+                let bounds = s.shape.compute_aabb(Transform2 { p: Vec2::ZERO, q });
+                Aabb2::from_f64_offset(
+                    Aabb2::new(bounds.min - pad, bounds.max + pad),
+                    self.fixture_offset(s, self.local_origin()),
+                )
+            } else {
+                let bounds = s.shape.compute_aabb(self.fixture_transform(s));
+                Aabb2::new(bounds.min - pad, bounds.max + pad)
+            };
             let test_other = |other: u32| -> bool {
                 let o = &self.shapes[other as usize];
                 let oj = o.body_id.index as usize;
@@ -311,10 +324,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if has_existing(key) {
                     return false;
                 }
-                let tf_o = self.fixture_transform(o);
-                if !o.shape.compute_aabb(tf_o).intersects(query_aabb) {
-                    return false;
-                }
+                let (tf_s, tf_o) =
+                    self.bodies
+                        .pair_fixture_transforms(s, o, self.local_origin(), false);
                 let is_sensor = s.is_sensor || o.is_sensor;
                 let m = collide_shapes_2d(
                     &s.shape,

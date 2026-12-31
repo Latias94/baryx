@@ -330,9 +330,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 has_moving_kinematic = true;
                                 region = Some(region.map_or(area, |r| r.union(area)));
                             }
-                            let end_pose = self.sweep_pose(s, st.delta_rot, st.delta_pos).0;
+                            let (end_pose, end_position) = self.swept_fixture(s);
                             let end_aabb = if pad > 0. {
-                                s.shape.compute_aabb(end_pose)
+                                swept::fixture_bounds::<Pos>(
+                                    s,
+                                    end_pose,
+                                    end_position,
+                                    self.local_origin(),
+                                )
                             } else {
                                 start_aabb
                             };
@@ -702,16 +707,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
                 let ss = &self.shapes[sh.sensor_idx as usize];
                 let sv = &self.shapes[sh.visitor_idx as usize];
-                let end_pose = |s: &ShapeRecord2d| {
-                    let st = self.motion(s.body_id.index as usize).0;
-                    self.sweep_pose(s, st.delta_rot, st.delta_pos)
-                };
-                let (mut ts, sensor) = end_pose(ss);
-                let (mut tv, visitor) = end_pose(sv);
-                if Pos::DOUBLE {
-                    ts.p = Vec2::ZERO;
-                    tv.p = visitor.relative(sensor).sub_to_f32(DVec2::ZERO);
-                }
+                let (sensor, ts, tv) = self.swept_fixture_pair(ss, sv);
                 let mut end_m = collide_shapes_2d(&ss.shape, ts, &sv.shape, tv, 0.0);
                 let end_touching =
                     end_m.point_count > 0 && end_m.points().iter().any(|p| p.separation <= 0.0);

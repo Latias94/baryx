@@ -434,66 +434,51 @@ impl<P: WorldPos2> World2dCore<P> {
             if !predicate(shape_id, s.body_id) {
                 return None;
             }
-            let (tf, origin, base, local_max_t) = if let Some(r) = single {
+            let (tf, t, normal, inside, single_point) = if let Some(r) = single {
                 let tf = if s.local_transform == Transform2::IDENTITY {
                     b.transform
                 } else {
                     self.fixture_transform(s)
                 };
-                (tf, r.origin, 0., r.max_t)
+                let hit = direction.cast(&s.shape, tf, r.origin, r.max_t)?;
+                let inside = hit.t == 0. && point_in_shape_2d(&s.shape, tf, r.origin);
+                (tf, f64::from(hit.t), hit.normal, inside, Some(hit.point))
             } else {
                 let tf = Transform2 {
                     p: Vec2::ZERO,
                     q: b.transform.q * s.local_transform.q,
                 };
-                let pos = self.fixture_offset(s, world_origin);
-                let (x, y) = (-pos.x, -pos.y);
-                let bounds = s.shape.compute_aabb(tf);
-                let mut base = 0_f64;
-                for (o, d, lo, hi) in [
-                    (x, dx, bounds.min.x, bounds.max.x),
-                    (y, dy, bounds.min.y, bounds.max.y),
-                ] {
-                    if d != 0. {
-                        let near = if d > 0. { lo } else { hi };
-                        let t = (f64::from(near) - o) / d - 1. / d.abs();
-                        if t > base {
-                            base = t
-                        }
-                    }
-                }
-                if base > cur_limit {
-                    return None;
-                }
-                let origin = Vec2::new((x + dx * base) as f32, (y + dy * base) as f32);
-                // Another fixture's rounded hit must never truncate the normalized cast.
-                let local_max_t = baryx_foundation::math::narrow_up_f32(
-                    baryx_foundation::math::min_f64(max_t - base, f64::from(f32::MAX)),
-                );
-                (tf, origin, base, local_max_t)
+                let origin = -self.fixture_offset(s, world_origin);
+                let (t, normal, inside) = direction.cast_relative_f64(
+                    &s.shape,
+                    tf.q,
+                    origin,
+                    filter.treat_convex_as_solid,
+                )?;
+                (tf, t, normal, inside, None)
             };
-            let hit = direction.cast(&s.shape, tf, origin, local_max_t)?;
-            let inside = base == 0. && hit.t == 0. && point_in_shape_2d(&s.shape, tf, origin);
             let exit = inside
                 && !filter.treat_convex_as_solid
                 && !matches!(
                     s.shape.primitive(),
                     Shape2d::Segment(_) | Shape2d::ChainSegment(_)
                 );
-            let back_face = exit || baryx_geom2d::target_surface_2d(&s.shape, tf, hit.normal).1;
+            let back_face = exit || baryx_geom2d::target_surface_2d(&s.shape, tf, normal).1;
             if back_face && filter.back_face_mode == BackFaceMode::IgnoreBackFaces {
                 return None;
             }
-            let (t, normal) = if exit {
-                convex_exit(&s.shape, tf, origin, dir)?
+            let (t, normal) = if exit && let Some(r) = single {
+                convex_exit(&s.shape, tf, r.origin, dir)?
             } else {
-                (base + f64::from(hit.t), hit.normal)
+                (t, normal)
             };
             if t > cutoff || t > cur_limit {
                 return None;
             }
-            let point = if single.is_some() && !exit {
-                P::from_dvec2(hit.point.into())
+            let point = if let Some(p) = single_point
+                && !exit
+            {
+                P::from_dvec2(p.into())
             } else {
                 P::from_dvec2(DVec2::new(world_origin.x + dx * t, world_origin.y + dy * t))
             };
@@ -504,7 +489,7 @@ impl<P: WorldPos2> World2dCore<P> {
                 t,
                 point,
                 normal,
-                started_inside: inside && !exit,
+                started_inside: inside,
                 back_face,
                 shape_id,
                 body_id: s.body_id,
@@ -680,6 +665,37 @@ mod tests {
 
     #[test]
     #[cfg(feature = "f64-world")]
+    fn hybrid_ray_endpoint_is_closed_at_one_third() {
+        let mut w =
+            World2dF64::try_with_origin(DVec2::ZERO, Vec2::ZERO, Default::default()).unwrap();
+        let id = w
+            .create_body(BodyDesc2d::static_at(DVec2::new(50_002., 0.)))
+            .unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc2d::new(Shape2d::Box(
+                baryx_geom2d::Box2d::try_new(Vec2::ONE).unwrap(),
+            )),
+        )
+        .unwrap();
+        for synced in [false, true] {
+            if synced {
+                w.sync_queries().unwrap();
+            }
+            for dir in [Vec2::X * 3., Vec2::new(3., 1.)] {
+                let cast = |t| {
+                    w.cast_ray_f64(DVec2::new(50_000., 0.), dir, t, QueryFilter2d::ALL)
+                        .unwrap()
+                };
+                let t = 1.0_f64 / 3.0;
+                assert_eq!(cast(t).unwrap().t, t);
+                assert!(cast(t.next_down()).is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "f64-world")]
     fn hybrid_ray_ties_preserve_smaller_handle_across_trees() {
         let mut w =
             World2dF64::try_with_origin(DVec2::ZERO, Vec2::ZERO, Default::default()).unwrap();
@@ -790,6 +806,7 @@ mod filter_tests {
         };
         let hollow = QueryFilter2d {
             treat_convex_as_solid: false,
+            back_face_mode: BackFaceMode::CollideWithBackFaces,
             ..QueryFilter2d::ALL
         };
         for synced in [false, true] {
@@ -801,12 +818,24 @@ mod filter_tests {
                 (h.shape_id, h.t, h.point, h.normal, h.material),
                 (near, 0.5, Vec2::X, Vec2::X, 7)
             );
-            assert!(h.back_face && !h.started_inside);
+            assert!(h.back_face && h.started_inside);
             let front = QueryFilter2d {
                 back_face_mode: BackFaceMode::IgnoreBackFaces,
                 ..hollow
             };
             assert_eq!(w.cast_ray(r, front).unwrap().unwrap().shape_id, far);
+            let short = Ray2d { max_t: 0.5, ..r };
+            assert!(w.cast_ray(short, front).unwrap().is_none());
+            let exit = w
+                .cast_ray_f64(DVec2::ZERO, r.dir, 0.5, hollow)
+                .unwrap()
+                .unwrap();
+            assert!(exit.started_inside && exit.back_face);
+            assert!(
+                w.cast_ray_f64(DVec2::ZERO, r.dir, 0.5, front)
+                    .unwrap()
+                    .is_none()
+            );
             let accepted = w
                 .cast_ray_with_collector(r, hollow, |h| h.material == 11)
                 .unwrap()
