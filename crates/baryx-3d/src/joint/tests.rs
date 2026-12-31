@@ -95,3 +95,33 @@ fn generic_warm_start_applies_one_physical_torque_even_at_the_pole() {
         }
     }
 }
+
+#[test]
+fn limited_revolute_closes_offset_anchor_after_high_speed_stop() {
+    let h = 1. / 240.;
+    let mut a = Rigid::default();
+    let mut b = Rigid {
+        inv_mass: Vec3::splat(1.),
+        inv_i: SymMat3::from_diagonal(Vec3::splat(4.)),
+        ..Default::default()
+    };
+    let arm = Vec3::Y * 0.5;
+    // Initially rotating about the pivot. The upper stop must remove spin
+    // and correct the resulting velocity at the pivot in the same pass.
+    b.state.ang_vel = Vec3::X * 96.;
+    b.state.lin_vel = -b.state.ang_vel.cross(arm);
+    let mut joint = Joint::new(
+        JointFrame3d {
+            local_anchor_b: arm,
+            ..Default::default()
+        },
+        JointKind3d::Revolute(Some((-1., 0.)), None),
+    );
+    joint.prepare(-arm, &a, &b, h);
+    joint.solve(&mut a, &mut b, h, Phase::Push, &PathRegistry::default());
+    assert!(joint.rows[3] < -10.);
+    let drift = b.velocity_at(arm).length() * h;
+    assert!(drift < 0.025, "anchor drift {drift} m");
+    joint.solve(&mut a, &mut b, h, Phase::Relax, &PathRegistry::default());
+    assert!(b.velocity_at(arm).length() < 1e-5);
+}

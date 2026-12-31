@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn extent<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> f32 {
+pub(in crate::world) fn extent<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> f32 {
     if d.is_sensor || matches!(d.shape.baked(), Shape3d::HalfSpace(_)) || d.shape.is_empty() {
         return 0.;
     }
@@ -105,11 +105,76 @@ const FIN_SERIAL: u8 = 1 << 0;
 const FIN_TIGHT_ONLY: u8 = 1 << 1;
 const FIN_ESCAPED: u8 = 1 << 2;
 const FIN_QUARANTINED: u8 = 1 << 3;
+const FIN_MULTI_PROXY: u8 = 1 << 4;
+
+fn children<'a, P>(
+    shapes: &'a PagedCowVec<ShapeSlot3d, 256>,
+    sim: &BodySim3d<P>,
+) -> impl Iterator<Item = Res<&'a ShapeSlot3d>> + use<'a, P> {
+    let mut cursor = sim.head;
+    let owner = sim.id;
+    ::core::iter::from_fn(move || {
+        let id = cursor.take()?;
+        let child = shapes
+            .get(id.index as usize)
+            .filter(|sh| sh.id == id && sh.owner == owner && sh.desc.is_some())
+            .ok_or(BAD);
+        if let Ok(sh) = child {
+            cursor = sh.next;
+        }
+        Some(child)
+    })
+}
+
+fn valid_bounds(bounds: Aabb3) -> bool {
+    bounds.min.is_finite() && bounds.max.is_finite() && bounds.intersects(bounds)
+}
+
+fn proxy_flags(tree: &DynamicBvh4_3d, proxy: DynamicProxyId, bounds: Aabb3) -> u8 {
+    if tree.proxy(proxy).is_some_and(|p| p.tight_aabb == bounds) {
+        0
+    } else if tree.proxy_contains(proxy, bounds) {
+        FIN_TIGHT_ONLY
+    } else {
+        FIN_ESCAPED
+    }
+}
+
+fn commit_proxy(
+    tree: &mut DynamicBvh4_3d,
+    proxy: DynamicProxyId,
+    bounds: Aabb3,
+    movement: Vec3,
+    flags: u8,
+) -> Res<bool> {
+    if flags & (FIN_TIGHT_ONLY | FIN_ESCAPED) == 0
+        || (flags & FIN_TIGHT_ONLY != 0 && tree.try_update_proxy_tight_contained(proxy, bounds))
+    {
+        return Ok(false);
+    }
+    tree.try_update_proxy(proxy, bounds, movement)
+}
 
 impl<P: WorldPos3> World3dCore<P> {
+    pub(in crate::world) fn body_needs_sweep(
+        sim: &BodySim3d<P>,
+        v: &BodyState3d,
+        slot: BodySlot,
+        shapes: &PagedCowVec<ShapeSlot3d, 256>,
+        solver: &solver::Scratch,
+        c: SolverConfig,
+        dt: f32,
+    ) -> bool {
+        children(shapes, sim).any(|child| {
+            let Ok(sh) = child else { return true };
+            let d = sh.data();
+            !d.is_sensor && !d.shape.is_empty() && Self::needs_sweep(sim, v, slot, d, solver, c, dt)
+        })
+    }
+
     // An endpoint test alone cannot bound a sampled arc, including a full turn
-    // back to the original pose. Compound bodies use the full search instead.
-    pub(in crate::world) fn needs_sweep(
+    // back to the original pose.
+    fn needs_sweep(
         sim: &BodySim3d<P>,
         v: &BodyState3d,
         slot: BodySlot,
@@ -118,7 +183,7 @@ impl<P: WorldPos3> World3dCore<P> {
         c: SolverConfig,
         dt: f32,
     ) -> bool {
-        if slot.body_type() != BodyType::Dynamic || d.is_sensor {
+        if slot.body_type() != BodyType::Dynamic {
             return false;
         }
         let path = solver.path(slot.local_index as usize);
@@ -191,14 +256,9 @@ impl<P: WorldPos3> World3dCore<P> {
             c,
             dt,
             if sleeping && Self::sleep_eligible(slot) {
-                let mut e = 0.;
-                let mut cursor = b.head;
-                while let Some(id) = cursor {
-                    let sh = self.s.shape(id)?;
-                    cursor = sh.next;
-                    e = max_f32(e, extent(&b, sh.data()));
-                }
-                e
+                children(&self.s.shapes, &b).try_fold(0., |e, sh| -> Res<f32> {
+                    Ok(max_f32(e, extent(&b, sh?.data())))
+                })?
             } else {
                 0.
             },
@@ -258,23 +318,18 @@ impl<P: WorldPos3> World3dCore<P> {
         let awake = &self.s.sets.awake_set;
         let needs_static = |i: usize| {
             let sim = &awake.sims[i];
-            let Some(head) = sim.head else { return false };
             let Ok(slot) = self.s.slot(sim.id) else {
                 return true;
             };
-            let v = &awake.states[i];
-            if v.delta_pos == Vec3::ZERO
-                && v.delta_rot == Quat::IDENTITY
-                && self.solver.path(i).is_empty()
-            {
-                return false;
-            }
-            let Ok(sh) = self.s.shape(head) else {
-                return true;
-            };
-            // Compounds require the full search. For single shapes use the exact
-            // predicate from sweep_static, including rotation and sampled paths.
-            sh.next.is_some() || Self::needs_sweep(sim, v, slot, sh.data(), &self.solver, c, dt)
+            Self::body_needs_sweep(
+                sim,
+                &awake.states[i],
+                slot,
+                &self.s.shapes,
+                &self.solver,
+                c,
+                dt,
+            )
         };
         let mut sweep = false;
         if ::core::mem::take(&mut self.broad.deferred_stage_moves) {
@@ -336,9 +391,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad
                 .finalize_proxy
                 .resize(len, FinalizeProxy::default());
-            let any_serial = ::core::sync::atomic::AtomicBool::new(false);
-            let any_proxy_work = ::core::sync::atomic::AtomicBool::new(false);
-            let any_quarantined = ::core::sync::atomic::AtomicBool::new(false);
+            let pending = ::core::sync::atomic::AtomicU8::new(0);
             {
                 let awake = &mut self.s.sets.awake_set;
                 let slots = &self.s.slots;
@@ -346,6 +399,72 @@ impl<P: WorldPos3> World3dCore<P> {
                 let proxies = &self.proxies_by_shape;
                 let awake_tree = &self.layers.awake;
                 let solver = &self.solver;
+                // Returning None leaves the initial pose and velocities intact
+                // for ordered CCD or quarantine in the serial fallback.
+                let finalize_one = |i: usize,
+                                    sim: &mut BodySim3d<P>,
+                                    v: &mut BodyState3d,
+                                    dst: &mut FinalizeProxy| {
+                    let slot = *slots.get(sim.id.index as usize)?;
+                    if !staged && Self::body_needs_sweep(sim, v, slot, shapes, solver, c, dt) {
+                        return None;
+                    }
+                    let mut chain = children(shapes, sim);
+                    let sh = chain.next()?.ok()?;
+                    let mut body_ext = 0.;
+                    if sleeping && Self::sleep_eligible(slot) {
+                        body_ext = extent(sim, sh.data());
+                        for child in chain {
+                            body_ext = max_f32(body_ext, extent(sim, child.ok()?.data()));
+                        }
+                    }
+                    let (mut next, state, movement, quarantined) =
+                        finish_body(*sim, *v, slot, c, dt, body_ext);
+                    if !movement.is_finite() || !valid_pos(next.com()) {
+                        return None;
+                    }
+                    let mut flags = if sh.next.is_some() {
+                        // Validate the entire compound before publishing any part of it.
+                        for child in children(shapes, sim) {
+                            let child = child.ok()?;
+                            let d = child.data();
+                            if d.shape.is_empty() {
+                                continue;
+                            }
+                            let proxy = (*proxies.get(child.id.index as usize)?)?;
+                            if awake_tree.proxy(proxy)?.leaf_id != child.id.index
+                                || !valid_bounds(proxy_bounds(&next, d, c.speculative_distance))
+                            {
+                                return None;
+                            }
+                        }
+                        FIN_MULTI_PROXY
+                    } else {
+                        let proxy = (*proxies.get(sh.id.index as usize)?)?;
+                        let bounds = proxy_bounds(&next, sh.data(), c.speculative_distance);
+                        if !valid_bounds(bounds) {
+                            return None;
+                        }
+                        let flags = proxy_flags(awake_tree, proxy, bounds);
+                        if flags != 0 {
+                            dst.proxy = proxy;
+                            dst.bounds = bounds;
+                        }
+                        flags
+                    };
+                    if next.sleep > 0. && solver.prevents_sleep(i, state.lin_vel, state.ang_vel) {
+                        next.reset_sleep();
+                    }
+                    *sim = next;
+                    *v = state;
+                    if quarantined {
+                        flags |= FIN_QUARANTINED;
+                    }
+                    if flags != 0 {
+                        dst.movement = movement;
+                    }
+                    Some(flags)
+                };
                 for_each_dense_indexed(
                     &mut awake.sims,
                     &mut awake.states,
@@ -353,107 +472,20 @@ impl<P: WorldPos3> World3dCore<P> {
                     TaskKind::FinalizeBodies,
                     scheduler,
                     |base, sims, states, out| {
-                        let mut local_serial = false;
-                        let mut local_proxy_work = false;
-                        let mut local_quarantined = false;
-                        for (k, ((sim, v), dst)) in
-                            sims.iter_mut().zip(states).zip(out.iter_mut()).enumerate()
+                        let mut flags = 0;
+                        for (k, ((sim, v), dst)) in sims.iter_mut().zip(states).zip(out).enumerate()
                         {
-                            let Some(slot) = slots.get(sim.id.index as usize).copied() else {
-                                dst.flags = FIN_SERIAL;
-                                local_serial = true;
-                                continue;
-                            };
-                            let Some(sh) = sim.head.and_then(|id| shapes.get(id.index as usize))
-                            else {
-                                dst.flags = FIN_SERIAL;
-                                local_serial = true;
-                                continue;
-                            };
-                            let Some(proxy) = proxies[sh.id.index as usize] else {
-                                dst.flags = FIN_SERIAL;
-                                local_serial = true;
-                                continue;
-                            };
-                            if sh.next.is_some() {
-                                dst.flags = FIN_SERIAL;
-                                local_serial = true;
-                                continue;
-                            }
-                            let d = sh.data();
-                            if !staged && Self::needs_sweep(sim, v, slot, d, solver, c, dt) {
-                                dst.flags = FIN_SERIAL;
-                                local_serial = true;
-                                continue;
-                            }
-                            let body_ext = if sleeping && Self::sleep_eligible(slot) {
-                                extent(sim, d)
-                            } else {
-                                0.
-                            };
-                            let (mut next, state, movement, quarantined) =
-                                finish_body(*sim, *v, slot, c, dt, body_ext);
-                            let bounds = proxy_bounds(&next, d, c.speculative_distance);
-                            if !(bounds.min.is_finite()
-                                && bounds.max.is_finite()
-                                && bounds.intersects(bounds)
-                                && movement.is_finite()
-                                && valid_pos(next.com()))
-                            {
-                                dst.flags = FIN_SERIAL;
-                                local_serial = true;
-                                continue;
-                            }
-                            if next.sleep > 0.
-                                && solver.prevents_sleep(base + k, state.lin_vel, state.ang_vel)
-                            {
-                                next.reset_sleep();
-                            }
-                            *sim = next;
-                            *v = state;
-                            let mut flags = 0u8;
-                            if let Some(p) = awake_tree.proxy(proxy) {
-                                if p.tight_aabb != bounds {
-                                    if awake_tree.proxy_contains(proxy, bounds) {
-                                        flags |= FIN_TIGHT_ONLY;
-                                    } else {
-                                        flags |= FIN_ESCAPED;
-                                    }
-                                    local_proxy_work = true;
-                                }
-                            } else {
-                                flags |= FIN_ESCAPED;
-                                local_proxy_work = true;
-                            }
-                            if quarantined {
-                                flags |= FIN_QUARANTINED;
-                                local_quarantined = true;
-                            }
-                            if flags == 0 {
-                                dst.flags = 0;
-                            } else {
-                                *dst = FinalizeProxy {
-                                    proxy,
-                                    bounds,
-                                    movement,
-                                    flags,
-                                };
-                            }
+                            dst.flags = finalize_one(base + k, sim, v, dst).unwrap_or(FIN_SERIAL);
+                            flags |= dst.flags;
                         }
-                        if local_serial {
-                            any_serial.store(true, ::core::sync::atomic::Ordering::Relaxed);
-                        }
-                        if local_proxy_work {
-                            any_proxy_work.store(true, ::core::sync::atomic::Ordering::Relaxed);
-                        }
-                        if local_quarantined {
-                            any_quarantined.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                        if flags != 0 {
+                            pending.fetch_or(flags, ::core::sync::atomic::Ordering::Relaxed);
                         }
                     },
                 )?;
             }
-            let has_serial = any_serial.load(::core::sync::atomic::Ordering::Relaxed);
-            if has_serial {
+            let pending = pending.into_inner();
+            if pending & FIN_SERIAL != 0 {
                 let prev_contacts = self.s.contacts.pairs.len();
                 for i in 0..len {
                     if self.broad.finalize_proxy[i].flags & FIN_SERIAL == 0 {
@@ -462,40 +494,18 @@ impl<P: WorldPos3> World3dCore<P> {
                     let b = self.s.sets.awake_set.sims[i];
                     let mut v = self.s.sets.awake_set.states[i];
                     let slot = self.s.slot(b.id)?;
-                    if !staged && slot.body_type() == BodyType::Dynamic {
+                    if !staged
+                        && Self::body_needs_sweep(&b, &v, slot, &self.s.shapes, &self.solver, c, dt)
+                    {
                         self.time_ccd(|world| world.sweep(&b, &mut v, filter, hooks))?;
                     }
-                    let (mut sim, mut state, mut movement, mut quarantined) = finish_body(
-                        b,
-                        v,
-                        slot,
-                        c,
-                        dt,
-                        if sleeping && Self::sleep_eligible(slot) {
-                            let mut e = 0.;
-                            let mut cursor = b.head;
-                            while let Some(id) = cursor {
-                                let sh = self.s.shape(id)?;
-                                cursor = sh.next;
-                                e = max_f32(e, extent(&b, sh.data()));
-                            }
-                            e
-                        } else {
-                            0.
-                        },
-                    );
-                    if !movement.is_finite()
-                        || self
-                            .validate_pose(&sim, sim.position, sim.rotation)
-                            .is_err()
-                    {
-                        sim = b;
-                        sim.target = None;
-                        sim.clear_forces();
-                        state = BodyState3d::default();
-                        movement = Vec3::ZERO;
-                        quarantined = true;
-                    }
+                    let Finalized {
+                        mut sim,
+                        state,
+                        movement,
+                        quarantined,
+                        ..
+                    } = self.finalize_compound(b, v, slot, dt, sleeping)?;
                     if sim.sleep > 0. && self.solver.prevents_sleep(i, state.lin_vel, state.ang_vel)
                     {
                         sim.reset_sleep();
@@ -512,9 +522,11 @@ impl<P: WorldPos3> World3dCore<P> {
             if sleeping {
                 let _ = self.refresh_islands()?;
             }
-            let has_proxy_work = any_proxy_work.load(::core::sync::atomic::Ordering::Relaxed);
-            let has_quarantined = any_quarantined.load(::core::sync::atomic::Ordering::Relaxed);
-            if has_proxy_work || has_serial || has_quarantined {
+            if pending & FIN_MULTI_PROXY != 0 {
+                self.stage_finalize_children(scheduler)?;
+            }
+            if pending != 0 {
+                let mut child_index = 0;
                 let mut dirty = self.dirty;
                 self.dirty = true;
                 for i in 0..len {
@@ -537,22 +549,28 @@ impl<P: WorldPos3> World3dCore<P> {
                                 f.movement,
                             )?;
                         }
-                    } else if f.flags & FIN_TIGHT_ONLY != 0 {
-                        if !self
-                            .layers
-                            .awake
-                            .try_update_proxy_tight_contained(f.proxy, f.bounds)
-                        {
-                            dirty |= self
-                                .layers
-                                .awake
-                                .try_update_proxy(f.proxy, f.bounds, f.movement)?;
+                    } else if f.flags & FIN_MULTI_PROXY != 0 {
+                        while let Some(child) = self.broad.finalize_children.get(child_index) {
+                            if child.body != i {
+                                break;
+                            }
+                            dirty |= commit_proxy(
+                                &mut self.layers.awake,
+                                child.proxy,
+                                child.bounds,
+                                f.movement,
+                                child.flags,
+                            )?;
+                            child_index += 1;
                         }
-                    } else if f.flags & FIN_ESCAPED != 0 {
-                        dirty |= self
-                            .layers
-                            .awake
-                            .try_update_proxy(f.proxy, f.bounds, f.movement)?;
+                    } else {
+                        dirty |= commit_proxy(
+                            &mut self.layers.awake,
+                            f.proxy,
+                            f.bounds,
+                            f.movement,
+                            f.flags,
+                        )?;
                     }
                     if f.flags & FIN_QUARANTINED != 0 {
                         self.events.quarantined.push(QuarantineEvent {
@@ -604,7 +622,9 @@ impl<P: WorldPos3> World3dCore<P> {
                             continue;
                         }
                         let d = sh.data();
-                        if !staged && Self::needs_sweep(sim, v, slot, d, &self.solver, c, dt) {
+                        if !staged
+                            && Self::body_needs_sweep(sim, v, slot, shapes, &self.solver, c, dt)
+                        {
                             continue;
                         }
                         let (next, state, movement, quarantined) = finish_body(
@@ -655,7 +675,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 let b = self.s.sets.awake_set.sims[i];
                 let mut v = self.s.sets.awake_set.states[i];
                 let slot = self.s.slot(b.id)?;
-                if !staged && slot.body_type() == BodyType::Dynamic {
+                if !staged
+                    && Self::body_needs_sweep(&b, &v, slot, &self.s.shapes, &self.solver, c, dt)
+                {
                     self.time_ccd(|world| world.sweep(&b, &mut v, filter, hooks))?;
                 }
                 self.finalized[i] = Some(self.finalize_compound(b, v, slot, dt, sleeping)?);
@@ -788,6 +810,44 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
+    fn stage_finalize_children(&mut self, scheduler: &dyn TaskScheduler) -> Res {
+        let sims = &self.s.sets.awake_set.sims;
+        let out = &mut self.broad.finalize_children;
+        out.clear();
+        // Flatten in publication order. Workers only classify against the
+        // original tree, leaving all BVH mutations to the ordered commit.
+        for (body, f) in self.broad.finalize_proxy.iter().enumerate() {
+            if f.flags & FIN_MULTI_PROXY == 0 {
+                continue;
+            }
+            for child in children(&self.s.shapes, &sims[body]) {
+                let sh = child?;
+                if sh.data().shape.is_empty() {
+                    continue;
+                }
+                out.push(FinalizeChild {
+                    body,
+                    shape: sh.id.index,
+                    proxy: self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
+                    bounds: Aabb3::EMPTY,
+                    flags: 0,
+                });
+            }
+        }
+        let tree = &self.layers.awake;
+        let state = &self.s;
+        for_each_dense_chunk(out, 256, TaskKind::FinalizeBodies, scheduler, |_, chunk| {
+            for child in chunk {
+                let d = state.by_index(child.shape).data();
+                // The body pass validated these same immutable poses and shapes.
+                child.bounds =
+                    proxy_bounds(&sims[child.body], d, state.config.speculative_distance);
+                debug_assert!(valid_bounds(child.bounds));
+                child.flags = proxy_flags(tree, child.proxy, child.bounds);
+            }
+        })
+    }
+
     fn finish_sleep(&mut self, c: SolverConfig) -> Res {
         for k in 0..self.s.links.len() {
             let d = self.s.links[k].desc;
@@ -1002,6 +1062,104 @@ mod h1_tests {
     use super::*;
 
     #[test]
+    fn compound_finalize_reuses_children_and_updates_contained_proxies_without_allocating() {
+        extern crate std;
+        let isolated = std::env::args().any(|arg| arg == "--exact");
+        let mut world = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let pool = ResidentThreadPool::new(8);
+        for i in 0..320 {
+            let id = world
+                .create_body(BodyDesc3d {
+                    linear_velocity: Vec3::Y * 0.001,
+                    ..BodyDesc3d::dynamic_at(Vec3::X * (i as f32 * 2.))
+                })
+                .unwrap();
+            for offset in [Vec3::ZERO, Vec3::X, Vec3::Z] {
+                let mut d =
+                    ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap()));
+                d.local_transform.p = offset * 0.5;
+                world.attach_shape(id, d).unwrap();
+            }
+        }
+        for _ in 0..8 {
+            world.step_with_scheduler(1. / 60., &pool).unwrap();
+        }
+        let before = COUNTER.counts();
+        for _ in 0..4 {
+            world.step_with_scheduler(1. / 60., &pool).unwrap();
+        }
+        if isolated {
+            assert_eq!(COUNTER.counts(), before);
+        }
+        assert!(
+            world
+                .broad
+                .finalize_proxy
+                .iter()
+                .all(|f| f.flags == FIN_MULTI_PROXY)
+        );
+        assert_eq!(world.broad.finalize_children.len(), 960);
+        for child in &world.broad.finalize_children {
+            assert_eq!(child.flags, FIN_TIGHT_ONLY);
+            assert_eq!(
+                world.layers.awake.proxy(child.proxy).unwrap().tight_aabb,
+                child.bounds
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_proxy_updates_follow_body_and_child_order_after_restore() {
+        let mut world = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let mut expected = Vec::new();
+        for i in 0..270 {
+            let (speed, flags) = [(0., 0), (0.1, FIN_TIGHT_ONLY), (12., FIN_ESCAPED)][i % 3];
+            let id = world
+                .create_body(BodyDesc3d {
+                    linear_velocity: Vec3::Y * speed,
+                    ..BodyDesc3d::dynamic_at(Vec3::X * (i as f32 * 3.))
+                })
+                .unwrap();
+            let count = if i % 2 == 0 { 3 } else { 1 };
+            for k in 0..count {
+                let mut d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.2).unwrap()));
+                d.local_transform.p = Vec3::Z * (k as f32 * 0.5);
+                world.attach_shape(id, d).unwrap();
+            }
+            if count > 1 {
+                let mut cursor = world.s.sets.awake_set.sims[i].head;
+                while let Some(id) = cursor {
+                    expected.push((i, id.index, flags));
+                    cursor = world.s.shape(id).unwrap().next;
+                }
+            }
+        }
+        let mut snapshot = World3dSnapshot::default();
+        world.capture_snapshot(&mut snapshot);
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            if workers != 1 {
+                world.restore_snapshot(&snapshot).unwrap();
+            }
+            world
+                .step_with_scheduler(1. / 60., &ResidentThreadPool::new(workers))
+                .unwrap();
+            let children = &world.broad.finalize_children;
+            assert_eq!(children.len(), expected.len());
+            for (child, &entry) in children.iter().zip(&expected) {
+                assert_eq!((child.body, child.shape, child.flags), entry);
+                assert_eq!(
+                    world.layers.awake.proxy(child.proxy).unwrap().tight_aabb,
+                    child.bounds
+                );
+            }
+            world.validate_invariants().unwrap();
+            let digest = world.state_digest(DigestMode::ExactInternal).unwrap();
+            assert_eq!(*reference.get_or_insert(digest), digest);
+        }
+    }
+
+    #[test]
     fn parallel_merge_finalize_and_static_ccd_match_serial_bit_for_bit() {
         let run = |workers: usize| -> ([u8; 32], usize, usize) {
             let mut w = World3d::try_with_config(
@@ -1077,14 +1235,16 @@ mod h1_tests {
 #[test]
 fn reserves_finalize_and_pair_buffers() {
     let mut w = World3d::new();
-    w.reserve_rollback_capacity(128, 128, 256, 2).unwrap();
+    w.reserve_rollback_capacity(128, 384, 256, 2).unwrap();
     assert!(w.broad.finalize_proxy.capacity() >= 128);
+    assert!(w.broad.finalize_children.capacity() >= 384);
     assert!(w.broad.found.capacity() >= 512);
 }
 
 impl Broad {
-    pub(in crate::world) fn reserve_finalize(&mut self, bodies: usize) -> Res {
-        rollback::reserve(&mut self.finalize_proxy, bodies)
+    pub(in crate::world) fn reserve_finalize(&mut self, bodies: usize, shapes: usize) -> Res {
+        rollback::reserve(&mut self.finalize_proxy, bodies)?;
+        rollback::reserve(&mut self.finalize_children, shapes)
     }
 }
 

@@ -144,18 +144,15 @@ impl Joint {
             };
             apply(a, b, ra, rb, p);
         };
-        if matches!(self.kind, JointKind3d::SwingTwist(_)) {
-            // Solve angular motor & swing/twist limits BEFORE the 3D point-to-point anchor
-            // (matching Jolt SwingTwistConstraint::SolveVelocityConstraint) so angular impulses
-            // applied at offset bone pivots never tear open the anchor on the final iteration.
-            self.solve_remaining(a, b, ra, rb, h, phase);
-            solve_linear_anchor(self, a, b);
-            return;
-        }
-        if matches!(self.kind, JointKind3d::Fixed | JointKind3d::Revolute(..)) {
-            solve_linear_anchor(self, a, b);
-        }
+        // An angular impulse changes the velocity at an offset pivot. Close
+        // the point constraint last, before integrating the substep.
         self.solve_remaining(a, b, ra, rb, h, phase);
+        if matches!(
+            self.kind,
+            JointKind3d::SwingTwist(_) | JointKind3d::Fixed | JointKind3d::Revolute(..)
+        ) {
+            solve_linear_anchor(self, a, b);
+        }
     }
     #[inline(always)]
     fn cached_anchor_mass(&mut self, a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3) -> SymMat3 {

@@ -1167,3 +1167,118 @@ fn bullet_grazing_clamped_dynamic_carries_while_slam_stops_at_toi_3d() {
         "3D ballistic slam into clamped dynamic target must stop at TOI: y={by}"
     );
 }
+
+#[cfg(feature = "std")]
+fn three_box_pile(mode: SimdMode) -> World3d {
+    let mut world = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            simd_mode: mode,
+            min_parallel_color_constraints: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.25))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(20., 0.25, 20.)).unwrap(),
+            )),
+        )
+        .unwrap();
+    for i in 0..96 {
+        let p = Vec3::new(
+            (i % 8) as f32 * 1.5,
+            0.25 + (i / 32) as f32 * 0.5,
+            ((i / 8) % 4) as f32 * 1.5,
+        );
+        let id = world
+            .create_body(BodyDesc3d {
+                linear_velocity: Vec3::X * 0.001,
+                ..BodyDesc3d::dynamic_at(p)
+            })
+            .unwrap();
+        for offset in [Vec3::ZERO, Vec3::X, Vec3::Z] {
+            let mut d = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap()));
+            d.local_transform.p = offset * 0.5;
+            world.attach_shape(id, d).unwrap();
+        }
+    }
+    world
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn slow_three_box_pile_skips_static_sweeps_and_replays_across_widths_and_workers() {
+    let mut reference = None;
+    for workers in [1, 4, 8, 16] {
+        let pool = ResidentThreadPool::new(workers);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            let mut world = three_box_pile(mode);
+            let mut replay = Vec::new();
+            for tick in 0..4 {
+                if tick == 2 {
+                    world.set_gravity(-Vec3::Y * 9.81).unwrap();
+                }
+                world.step_with_scheduler(1. / 60., &pool).unwrap();
+                assert!(!world.s.contacts.pairs.is_empty());
+                assert!(world.events().quarantined.is_empty());
+                assert!((0..96).all(|i| world.solver.path(i).is_empty()));
+                // This buffer is only populated by stage_static_sweeps.
+                assert!(world.broad.ccd.static_impacts.is_empty());
+                world.validate_invariants().unwrap();
+                replay.push(world.state_digest(DigestMode::ExactInternal).unwrap());
+            }
+            assert_eq!(
+                reference.get_or_insert_with(|| replay.clone()),
+                &replay,
+                "{mode:?} {workers}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fast_compound_translation_and_spin_stop_at_thin_static_wall() {
+    for spin in [false, true] {
+        let mut world = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let wall = world
+            .create_body(BodyDesc3d::static_at(Vec3::Y * 0.6))
+            .unwrap();
+        world
+            .attach_shape(
+                wall,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(2., 0.005, 1.)).unwrap(),
+                )),
+            )
+            .unwrap();
+        let body = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+            .unwrap();
+        for p in [Vec3::X, -Vec3::X, Vec3::ZERO] {
+            let mut d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap()));
+            d.local_transform.p = p;
+            world.attach_shape(body, d).unwrap();
+        }
+        if spin {
+            world
+                .set_body_angular_velocity(body, Vec3::Z * 80.)
+                .unwrap();
+        } else {
+            world
+                .set_body_linear_velocity(body, Vec3::Y * 120.)
+                .unwrap();
+        }
+        world.step(1. / 60.).unwrap();
+        assert_eq!(!world.solver.path(0).is_empty(), spin);
+        assert!(world.broad.ccd.solid_time[0] < 1.);
+        let pose = world.body_transform(body).unwrap();
+        let tip = pose.p + pose.q.rotate(Vec3::X);
+        assert!((0.53..0.55).contains(&tip.y), "{spin} {tip:?}");
+    }
+}

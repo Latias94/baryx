@@ -5,6 +5,7 @@ mod detect;
 mod lifecycle;
 mod narrow;
 mod sleep;
+pub(super) use sleep::extent;
 #[cfg(test)]
 mod tests;
 
@@ -526,6 +527,14 @@ impl Default for FinalizeProxy {
     }
 }
 
+struct FinalizeChild {
+    body: usize,
+    shape: u32,
+    proxy: DynamicProxyId,
+    bounds: Aabb3,
+    flags: u8,
+}
+
 pub(super) struct LinkOrder {
     pub suppressed_dirty: bool,
     pub links_order_dirty: bool,
@@ -572,6 +581,7 @@ pub(super) struct Broad {
     pub(super) merge_pair_offsets: Vec<usize>,
     end_flags: Vec<u8>,
     finalize_proxy: Vec<FinalizeProxy>,
+    finalize_children: Vec<FinalizeChild>,
     pub deferred_stage_moves: bool,
     pub next: Contacts,
     transitions: Vec<bool>,
@@ -627,6 +637,7 @@ impl Default for Broad {
             merge_pair_offsets: Vec::new(),
             end_flags: Vec::new(),
             finalize_proxy: Vec::new(),
+            finalize_children: Vec::new(),
             deferred_stage_moves: false,
             next: Default::default(),
             transitions: Vec::new(),

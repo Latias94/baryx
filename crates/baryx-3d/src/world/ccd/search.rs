@@ -13,14 +13,15 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         if v.flags != 0 || slot.body_type() != BodyType::Dynamic {
             return Ok(impacts);
         }
-        let Some(head) = b.head else {
-            return Ok(impacts);
-        };
-        let sh = self.s.shape(head)?;
-        if !self.solver.tracks.bullets
-            && sh.next.is_none()
-            && !World3dCore::needs_sweep(b, v, slot, sh.data(), self.solver, self.s.config, dt)
-        {
+        if !World3dCore::body_needs_sweep(
+            b,
+            v,
+            slot,
+            &self.s.shapes,
+            self.solver,
+            self.s.config,
+            dt,
+        ) {
             return Ok(impacts);
         }
         let Some(hit) = self.search(b, v, slot, None, None)? else {

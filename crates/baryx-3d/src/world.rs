@@ -46,6 +46,11 @@ pub use custom::*;
 mod diff;
 pub use diff::*;
 mod hooks;
+
+#[cfg(all(test, feature = "std"))]
+#[global_allocator]
+static COUNTER: baryx_core::disjoint::CountingSystem = baryx_core::disjoint::CountingSystem::new();
+
 pub use hooks::*;
 mod materials;
 pub use materials::*;
