@@ -479,8 +479,8 @@ fn recover<V: Vector, P: Position<V>, S: Scene<V, P>>(
         if scratch.constraints.planes.is_empty() {
             break;
         }
-        scratch.crushed |= scratch.constraints.pinched();
         let correction = scratch.constraints.solve(V::ZERO);
+        scratch.crushed |= scratch.constraints.pinched(correction);
         let distance = correction.length();
         if distance == 0. || !distance.is_finite() {
             break;

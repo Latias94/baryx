@@ -180,16 +180,16 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
         // steep-slope overrides survive the first projection.
         let mut listener_override: Option<V> = None;
         if !scratch.constraints.planes.is_empty() {
-            scratch.crushed |= scratch.constraints.pinched();
             let pre_solve = wish;
             let mut solved_touching = solve_slide(
-                &mut scratch.constraints,
+                &scratch.constraints,
                 &mut scratch.uphill,
                 &scratch.steep_constraints,
                 wish,
                 cfg.constraints,
             );
 
+            scratch.crushed |= scratch.constraints.pinched(solved_touching);
             let mut overridden = false;
             for &hit in &scratch.reduced {
                 if !hit.confirmed()
@@ -225,7 +225,7 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 ov
             } else {
                 let mut v = solve_slide(
-                    &mut scratch.constraints,
+                    &scratch.constraints,
                     &mut scratch.uphill,
                     &scratch.steep_constraints,
                     wish,
@@ -252,7 +252,11 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                             on_slope(rel, cfg.up, sup.surface_normal)
                         } + sup_carry)
                             .clean();
-                        v = scratch.constraints.solve(grounded_vel);
+                        v = if scratch.steep_constraints.is_empty() {
+                            scratch.constraints.solve(grounded_vel)
+                        } else {
+                            scratch.uphill.solve(grounded_vel)
+                        };
                     }
                 }
                 v
@@ -396,15 +400,15 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 cfg.constraints,
                 Some(velocity),
             );
-            scratch.crushed |= scratch.constraints.pinched();
             let solved_next = solve_slide(
-                &mut scratch.constraints,
+                &scratch.constraints,
                 &mut scratch.uphill,
                 &scratch.steep_constraints,
                 wish,
                 cfg.constraints,
             );
 
+            scratch.crushed |= scratch.constraints.pinched(solved_next);
             let mut adjusted = solved_next;
             listener.on_contact_solve(&hit.contact, velocity, &mut adjusted);
             finite(adjusted.finite())?;

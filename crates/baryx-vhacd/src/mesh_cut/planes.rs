@@ -3,24 +3,100 @@ use super::{
     mesh::{IndexedMesh, aabb_dist_sq_dvec3, merge_two_indexed},
 };
 use crate::{bvh::TriBvh, hull::compare_dvec3, pca};
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use baryx_foundation::math::{DVec3, abs_f64, max_f64, min_f64};
 use core::f64::consts::FRAC_1_SQRT_2;
 
 // --- MeshPart & Candidate Split Planes ---
 
-#[derive(Clone)]
-pub(super) struct MeshPart {
+// Hull budgets change the score and support set, never the source surface.
+pub(super) struct Surface {
+    pub(super) id: usize,
     pub(super) mesh: IndexedMesh,
-    pub(super) bvh: Arc<TriBvh>,
+    pub(super) bvh: TriBvh,
     pub(super) aabb: (DVec3, DVec3),
+}
+
+impl Surface {
+    fn new(mesh: IndexedMesh, id: usize) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            aabb: mesh.aabb(),
+            bvh: TriBvh::from_triangles(mesh.triangles().collect()),
+            mesh,
+        })
+    }
+}
+
+pub(super) struct PartGeometry {
+    pub(super) surface: Arc<Surface>,
     pub(super) hull_verts: Vec<DVec3>,
     pub(super) hull_volume: f64,
     pub(super) concavity: f64,
+}
+
+impl core::ops::Deref for PartGeometry {
+    type Target = Surface;
+    fn deref(&self) -> &Surface {
+        &self.surface
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct MeshPart {
+    pub(super) geometry: Arc<PartGeometry>,
     pub(super) depth: u32,
 }
 
-#[derive(Clone, Copy)]
+impl core::ops::Deref for MeshPart {
+    type Target = PartGeometry;
+    fn deref(&self) -> &PartGeometry {
+        &self.geometry
+    }
+}
+
+// IDs are local to a single root search. Sliver absorption may differ by
+// hull budget, so reuse a union only for the same ordered source surfaces.
+#[derive(Default)]
+pub(super) struct Surfaces {
+    next_id: usize,
+    // The initial component pass has only one tier and needs no union cache.
+    unions: Option<BTreeMap<(usize, usize), Arc<Surface>>>,
+}
+
+impl Surfaces {
+    pub(super) fn for_root(root: &MeshPart) -> Self {
+        Self {
+            next_id: root.id + 1,
+            unions: Some(BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn prepare(&mut self, meshes: Vec<IndexedMesh>) -> Vec<Arc<Surface>> {
+        meshes
+            .into_iter()
+            .map(|mesh| {
+                let id = self.next_id;
+                self.next_id += 1;
+                Surface::new(mesh, id)
+            })
+            .collect()
+    }
+
+    fn union(&mut self, a: &Surface, b: &Surface) -> Arc<Surface> {
+        let mut build = || {
+            let id = self.next_id;
+            self.next_id += 1;
+            Surface::new(merge_two_indexed(&a.mesh, &b.mesh), id)
+        };
+        match &mut self.unions {
+            Some(cache) => cache.entry((a.id, b.id)).or_insert_with(build).clone(),
+            None => build(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PartEvaluation {
     pub(super) sample_budget: usize,
     pub(super) hull_vert_cap: usize,
@@ -41,33 +117,50 @@ impl MeshPart {
         evaluation: PartEvaluation,
         allow_aabb_fallback: bool,
         scratch: &mut ConcavityScratch,
-    ) -> Result<Self, IndexedMesh> {
+    ) -> Option<Self> {
+        Self::evaluate(
+            Surface::new(mesh, 0),
+            depth,
+            global_diag,
+            evaluation,
+            allow_aabb_fallback,
+            scratch,
+        )
+    }
+
+    fn evaluate(
+        surface: Arc<Surface>,
+        depth: u32,
+        global_diag: f64,
+        evaluation: PartEvaluation,
+        allow_aabb_fallback: bool,
+        scratch: &mut ConcavityScratch,
+    ) -> Option<Self> {
+        let mesh = &surface.mesh;
         if mesh.tris.is_empty() || mesh.verts.len() < 4 {
-            return Err(mesh);
+            return None;
         }
-        let aabb = mesh.aabb();
         let mut hull = F64Hull::from_unique_sorted(&mesh.verts, evaluation.hull_vert_cap);
         if hull.is_none() && allow_aabb_fallback {
-            hull = F64Hull::from_aabb_fallback(aabb.0, aabb.1);
+            hull = F64Hull::from_aabb_fallback(surface.aabb.0, surface.aabb.1);
         }
-        let Some(hull) = hull else { return Err(mesh) };
-        let bvh = Arc::new(TriBvh::from_triangles(mesh.triangles().collect()));
+        let hull = hull?;
         let concavity = compute_part_concavity(
-            &mesh,
-            &bvh,
+            mesh,
+            &surface.bvh,
             &hull,
             global_diag,
             evaluation.sample_budget,
             evaluation.compute_rv,
             scratch,
         );
-        Ok(Self {
-            mesh,
-            bvh,
-            aabb,
-            hull_verts: hull.verts,
-            hull_volume: hull.volume,
-            concavity,
+        Some(Self {
+            geometry: Arc::new(PartGeometry {
+                surface,
+                hull_verts: hull.verts,
+                hull_volume: hull.volume,
+                concavity,
+            }),
             depth,
         })
     }
@@ -84,7 +177,8 @@ impl MeshPart {
 /// unbuildable components are combined together if none builds alone). Returns `None` if any
 /// geometry still cannot be enclosed in a 3D hull.
 pub(super) fn build_parts_retaining_all(
-    comps: Vec<IndexedMesh>,
+    comps: &[Arc<Surface>],
+    surfaces: &mut Surfaces,
     depth_at: impl Fn(usize) -> u32,
     global_diag: f64,
     evaluation: PartEvaluation,
@@ -92,28 +186,34 @@ pub(super) fn build_parts_retaining_all(
     allow_aabb_fallback: bool,
 ) -> Option<Vec<MeshPart>> {
     let mut buildable: Vec<MeshPart> = Vec::with_capacity(comps.len());
-    let mut unbuildable: Vec<IndexedMesh> = Vec::new();
+    let mut unbuildable: Vec<&Arc<Surface>> = Vec::new();
 
-    for (i, comp) in comps.into_iter().enumerate() {
-        if comp.tris.is_empty() {
+    for (i, comp) in comps.iter().enumerate() {
+        if comp.mesh.tris.is_empty() {
             continue;
         }
-        match MeshPart::build(comp, depth_at(i), global_diag, evaluation, false, scratch) {
-            Ok(part) => buildable.push(part),
-            Err(mesh) => unbuildable.push(mesh),
+        match MeshPart::evaluate(
+            comp.clone(),
+            depth_at(i),
+            global_diag,
+            evaluation,
+            false,
+            scratch,
+        ) {
+            Some(part) => buildable.push(part),
+            None => unbuildable.push(comp),
         }
     }
 
-    let mut rebuild = |mesh: IndexedMesh, depth: u32| {
-        MeshPart::build(
-            mesh,
+    let mut rebuild = |surface, depth: u32| {
+        MeshPart::evaluate(
+            surface,
             depth,
             global_diag,
             evaluation,
             allow_aabb_fallback,
             scratch,
         )
-        .ok()
     };
 
     if buildable.is_empty() {
@@ -121,15 +221,15 @@ pub(super) fn build_parts_retaining_all(
             return None;
         }
         let mut iter = unbuildable.into_iter();
-        let mut combined = iter.next()?;
+        let mut combined = iter.next()?.clone();
         for extra in iter {
-            combined = merge_two_indexed(&combined, &extra);
+            combined = surfaces.union(&combined, extra);
         }
         return Some(vec![rebuild(combined, depth_at(0))?]);
     }
 
     for extra in unbuildable {
-        let extra_aabb = extra.aabb();
+        let extra_aabb = extra.aabb;
         let mut order: Vec<(u64, usize)> = buildable
             .iter()
             .enumerate()
@@ -139,7 +239,7 @@ pub(super) fn build_parts_retaining_all(
 
         let mut absorbed = false;
         for (_, idx) in order {
-            let combined = merge_two_indexed(&buildable[idx].mesh, &extra);
+            let combined = surfaces.union(&buildable[idx], extra);
             if let Some(rebuilt) = rebuild(combined, buildable[idx].depth) {
                 buildable[idx] = rebuilt;
                 absorbed = true;
@@ -159,6 +259,41 @@ pub(super) struct CutPlane {
     pub(super) normal: DVec3,
     pub(super) offset: f64,
     pub(super) priority: u8, // 0 = exact interior face plane, 1 = midplane, 2 = quantile
+}
+
+// Order finite IEEE-754 offsets numerically, with both zeros at one key.
+fn offset_key(d: f64) -> u64 {
+    let bits = d.to_bits();
+    if d < 0. { !bits } else { bits | (1 << 63) }
+}
+
+#[derive(Default)]
+pub(super) struct FaceBuckets {
+    pub(super) buckets: Vec<(f64, f64)>,
+    index: BTreeMap<u64, usize>,
+}
+
+impl FaceBuckets {
+    pub(super) fn add(&mut self, d: f64, area: f64, tol: f64) {
+        // Representatives are more than tol apart. Only the immediate
+        // neighbors can match. Use the original subtraction at rounded
+        // endpoints and choose by creation order, never by distance.
+        let key = offset_key(d);
+        let left = self.index.range(..key).next_back();
+        let right = self.index.range(key..).next();
+        let first = left
+            .into_iter()
+            .chain(right)
+            .map(|(_, &i)| i)
+            .filter(|&i| abs_f64(self.buckets[i].0 - d) <= tol)
+            .min();
+        if let Some(i) = first {
+            self.buckets[i].1 += area;
+        } else {
+            self.index.insert(key, self.buckets.len());
+            self.buckets.push((d, area));
+        }
+    }
 }
 
 pub(super) fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<CutPlane> {
@@ -248,7 +383,7 @@ pub(super) fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<
 
         let margin = 0.02 * span;
         let plane_tol = 1.0e-4 * span;
-        let mut face_buckets: Vec<(f64, f64)> = Vec::new();
+        let mut faces = FaceBuckets::default();
         for [a, b, c] in mesh.triangles() {
             let cross = (b - a).cross(c - a);
             let len = cross.length();
@@ -263,16 +398,9 @@ pub(super) fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<
             if d <= lo + margin || d >= hi - margin {
                 continue;
             }
-            let area = 0.5 * len;
-            if let Some(bkt) = face_buckets
-                .iter_mut()
-                .find(|(bd, _)| abs_f64(*bd - d) <= plane_tol)
-            {
-                bkt.1 += area;
-            } else {
-                face_buckets.push((d, area));
-            }
+            faces.add(d, 0.5 * len, plane_tol);
         }
+        let mut face_buckets = faces.buckets;
         face_buckets.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.total_cmp(&b.0)));
 
         let mut offsets: Vec<(f64, u8)> = Vec::with_capacity(6);

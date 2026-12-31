@@ -368,12 +368,8 @@ fn finding12_pair_concavity_reuses_scratch_buffers() {
         hull_vert_cap: 64,
         compute_rv: false,
     };
-    let pa = MeshPart::build(cube_a, 0, 4.0, evaluation, false, &mut scratch)
-        .ok()
-        .expect("part a");
-    let pb = MeshPart::build(cube_b, 0, 4.0, evaluation, false, &mut scratch)
-        .ok()
-        .expect("part b");
+    let pa = MeshPart::build(cube_a, 0, 4.0, evaluation, false, &mut scratch).expect("part a");
+    let pb = MeshPart::build(cube_b, 0, 4.0, evaluation, false, &mut scratch).expect("part b");
     scratch.combined_pts.extend_from_slice(&pa.hull_verts);
     scratch.combined_pts.extend_from_slice(&pb.hull_verts);
     scratch.combined_pts.sort_unstable_by(compare_dvec3);
@@ -391,4 +387,119 @@ fn finding12_pair_concavity_reuses_scratch_buffers() {
     assert_eq!(scratch.areas.capacity(), cap_areas);
     assert_eq!(scratch.samples.capacity(), cap_samples);
     assert_eq!(scratch.bvh_stack.capacity(), cap_stack);
+}
+
+#[test]
+fn split_tiers_share_surfaces_and_memoize_scores() {
+    use alloc::sync::Arc;
+    let mut scratch = ConcavityScratch::default();
+    let ctx = CutContext {
+        global_diag: 2.,
+        extent: 1.,
+        cap_boundaries: true,
+    };
+    let root = MeshPart::build(
+        unit_cube_indexed(),
+        0,
+        ctx.global_diag,
+        PartEvaluation::EXACT,
+        false,
+        &mut scratch,
+    )
+    .unwrap();
+    let plane = planes::CutPlane {
+        normal: DVec3::X,
+        offset: 0.5,
+        priority: 1,
+    };
+    let mut cache = search::SplitCache::new(&root, ctx);
+    let expansion = PartEvaluation {
+        sample_budget: 24,
+        hull_vert_cap: 48,
+        compute_rv: false,
+    };
+    let first = cache
+        .evaluate(&root, plane, expansion, &mut scratch)
+        .unwrap()
+        .to_vec();
+    assert_eq!(first.len(), 2);
+    for tier in [
+        PartEvaluation {
+            hull_vert_cap: 36,
+            ..expansion
+        },
+        PartEvaluation::EXACT,
+        expansion,
+    ] {
+        let same_plane = planes::CutPlane {
+            normal: DVec3::new(1., -0., 0.),
+            priority: 0,
+            ..plane
+        };
+        let next = cache
+            .evaluate(&root, same_plane, tier, &mut scratch)
+            .unwrap()
+            .to_vec();
+        let again = cache.evaluate(&root, plane, tier, &mut scratch).unwrap();
+        for i in 0..2 {
+            assert!(Arc::ptr_eq(&first[i].surface, &next[i].surface));
+            assert_eq!(
+                Arc::ptr_eq(&first[i].geometry, &next[i].geometry),
+                tier == expansion
+            );
+            assert!(Arc::ptr_eq(&next[i].geometry, &again[i].geometry));
+        }
+    }
+}
+
+#[test]
+fn overlapping_offset_intervals_match_the_first_linear_hit() {
+    let mut index = planes::FaceBuckets::default();
+    let mut reference: Vec<(f64, f64)> = Vec::new();
+    let offsets = [1.5, 0., 0.5, 0.75, -1.5, -0.75, -0., 2.5, -2.5];
+    for (i, d) in offsets
+        .into_iter()
+        .chain((0..4096).map(|i| ((i * 7919) % 4096) as f64 * 0.1 - 200.))
+        .enumerate()
+    {
+        let area = 1. / (i + 1) as f64;
+        index.add(d, area, 1.);
+        if let Some(bucket) = reference.iter_mut().find(|(x, _)| abs_f64(*x - d) <= 1.) {
+            bucket.1 += area;
+        } else {
+            reference.push((d, area));
+        }
+    }
+    assert_eq!(index.buckets, reference);
+}
+
+#[test]
+fn dense_parallel_stairs_keep_the_earliest_equal_area_planes() {
+    // 8,193 distinct levels, two triangles each, all within one PCA direction.
+    let mut mesh = IndexedMesh {
+        verts: Vec::new(),
+        tris: Vec::new(),
+        is_cap: Vec::new(),
+    };
+    for i in 0..=8192 {
+        let base = mesh.verts.len() as u32;
+        let z = i as f64 / 8192.;
+        mesh.verts.extend([
+            DVec3::new(0., 0., z),
+            DVec3::new(1., 0., z),
+            DVec3::new(1., 1., z),
+            DVec3::new(0., 1., z),
+        ]);
+        mesh.tris
+            .extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+        mesh.is_cap.extend([false; 2]);
+    }
+    let planes = planes::candidate_planes_for_part(&mesh, 1.);
+    let offsets: Vec<_> = planes
+        .iter()
+        .filter(|p| p.normal == DVec3::Z && p.priority == 0)
+        .map(|p| p.offset)
+        .collect();
+    // The second face is inside the 1e-3 candidate deduplication radius.
+    assert_eq!(offsets, [164. / 8192.]);
 }

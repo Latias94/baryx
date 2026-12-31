@@ -16,7 +16,7 @@ use mesh::{
     extract_indexed_components, merge_two_indexed, precluster_mesh_morton, sort_tri_ids,
 };
 use planes::{MeshPart, PartEvaluation, build_parts_retaining_all};
-use search::{eval_split_parts, mcts_select_cut, merge_mesh_parts};
+use search::{mcts_split, merge_mesh_parts};
 
 use crate::{
     VhacdOutput, VhacdParams, VhacdStage,
@@ -280,8 +280,10 @@ pub(crate) fn decompose(
         }
     };
     let mut scratch = ConcavityScratch::default();
+    let mut surfaces = planes::Surfaces::default();
     let mut parts = build_parts_retaining_all(
-        comps,
+        &surfaces.prepare(comps),
+        &mut surfaces,
         depth_at,
         global_diag,
         PartEvaluation::EXACT,
@@ -330,16 +332,13 @@ pub(crate) fn decompose(
                 break;
             };
 
-            let cut = mcts_select_cut(&parts[i], ctx, params, split_step, tracker, &mut scratch);
+            let cut = mcts_split(&parts[i], ctx, params, split_step, tracker, &mut scratch);
             if tracker.is_cancelled() {
                 return Ok(None);
             }
             split_step += 1;
 
-            if let Some(plane) = cut
-                && let Some(children) =
-                    eval_split_parts(&parts[i], plane, ctx, PartEvaluation::EXACT, &mut scratch)
-            {
+            if let Some(children) = cut {
                 let mut iter = children.into_iter();
                 if let Some(first) = iter.next() {
                     parts[i] = first;
@@ -392,7 +391,9 @@ pub(crate) fn decompose(
             return Err(DegenerateShape);
         }
         let mut iter = failed.into_iter();
-        let mut combined_mesh = iter.next().ok_or(DegenerateShape)?.mesh;
+        let first = iter.next().ok_or(DegenerateShape)?;
+        let second = iter.next().ok_or(DegenerateShape)?;
+        let mut combined_mesh = merge_two_indexed(&first.mesh, &second.mesh);
         for f in iter {
             combined_mesh = merge_two_indexed(&combined_mesh, &f.mesh);
         }
@@ -404,7 +405,7 @@ pub(crate) fn decompose(
             true,
             &mut scratch,
         )
-        .map_err(|_| DegenerateShape)?;
+        .ok_or(DegenerateShape)?;
         let hull = cook_mesh_part(&combined, restore, params)?;
         survived.push((combined, hull));
     } else if !failed.is_empty() {
@@ -427,9 +428,7 @@ pub(crate) fn decompose(
                     PartEvaluation::EXACT,
                     true,
                     &mut scratch,
-                )
-                .ok()
-                    && let Ok(hull) = cook_mesh_part(&merged, restore, params)
+                ) && let Ok(hull) = cook_mesh_part(&merged, restore, params)
                 {
                     survived[idx] = (merged, hull);
                     absorbed = true;
@@ -442,13 +441,12 @@ pub(crate) fn decompose(
         }
         if !unabsorbed.is_empty() {
             // Last-resort whole-mesh union so no uncookable sliver is ever silently dropped.
-            let mut all_meshes = survived.into_iter().map(|(p, _)| p.mesh);
-            let mut combined_mesh = all_meshes.next().ok_or(DegenerateShape)?;
-            for m in all_meshes {
-                combined_mesh = merge_two_indexed(&combined_mesh, &m);
-            }
-            for sliver in unabsorbed {
-                combined_mesh = merge_two_indexed(&combined_mesh, &sliver.mesh);
+            let mut all_parts = survived.into_iter().map(|(p, _)| p).chain(unabsorbed);
+            let first = all_parts.next().ok_or(DegenerateShape)?;
+            let second = all_parts.next().ok_or(DegenerateShape)?;
+            let mut combined_mesh = merge_two_indexed(&first.mesh, &second.mesh);
+            for m in all_parts {
+                combined_mesh = merge_two_indexed(&combined_mesh, &m.mesh);
             }
             let combined = MeshPart::build(
                 combined_mesh,
@@ -458,7 +456,7 @@ pub(crate) fn decompose(
                 true,
                 &mut scratch,
             )
-            .map_err(|_| DegenerateShape)?;
+            .ok_or(DegenerateShape)?;
             let hull = cook_mesh_part(&combined, restore, params)?;
             survived = vec![(combined, hull)];
         }

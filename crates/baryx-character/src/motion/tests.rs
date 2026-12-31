@@ -358,7 +358,7 @@ fn closing_18_3_degree_wedge_and_third_plane_do_not_eject_or_jitter() {
         let n = Rot2::from_radians(sign * 9.15_f32.to_radians()).rotate(Vec2::Y * sign);
         constraints.add(n, 1., 1, 8, None);
     }
-    assert!(!constraints.pinched());
+    assert!(!constraints.pinched(constraints.solve(Vec2::ZERO)));
     assert_eq!(constraints.solve(Vec2::ZERO), Vec2::ZERO);
     constraints.add(Vec2::X, 0., 2, 8, None);
     let mut v = Vec2::X;
@@ -366,4 +366,32 @@ fn closing_18_3_degree_wedge_and_third_plane_do_not_eject_or_jitter() {
         v = constraints.solve(v);
         assert!(v.length() < 1e-5, "{v:?}");
     }
+}
+
+#[test]
+fn closing_speed_uses_positive_weights_and_excludes_open_wedges() {
+    // x + y + sqrt(2) * diagonal = 0. The unweighted sum is positive
+    // in both cases, but only one set of offsets actually closes.
+    let diagonal = Vec2::new(-1., -1.).normalize_or_zero();
+    for (last, crushed) in [(-1.5, false), (-1.25, true)] {
+        let planes = [(Vec2::X, 1.), (Vec2::Y, 1.), (diagonal, last)];
+        for order in [[0, 1, 2], [2, 0, 1], [1, 0, 2]] {
+            let mut constraints = Constraints::default();
+            for i in order {
+                let (n, b) = planes[i];
+                constraints.add(n, b, 1, 16, None);
+            }
+            assert_eq!(constraints.pinched(constraints.solve(Vec2::ZERO)), crushed);
+        }
+    }
+    // Both side planes pass the old near-opposition dot threshold, but
+    // moving up escapes and the floor cannot close the opening.
+    let mut wedge = Constraints::default();
+    for x in [-1., 1.] {
+        wedge.add(Vec2::new(x, 0.001).normalize_or_zero(), 1., 1, 16, None);
+    }
+    wedge.add(Vec2::Y, 0., 1, 16, None);
+    let escape = wedge.solve(Vec2::Y);
+    assert!(escape.y > 0.);
+    assert!(!wedge.pinched(escape));
 }
