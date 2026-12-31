@@ -20,21 +20,11 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
             self.static_b,
             #[inline(always)]
             |batch, sa, sb| {
-                let UnpackedStates8 {
-                    vx: mut vax,
-                    vy: mut vay,
-                    w: mut wa,
-                    ..
-                } = gather(sa.as_ref(), false, false);
-                let UnpackedStates8 {
-                    vx: mut vbx,
-                    vy: mut vby,
-                    w: mut wb,
-                    ..
-                } = gather(sb.as_ref(), false, false);
+                let [mut vax, mut vay, mut wa] = gather_velocity(sa.as_ref(), batch.lane_count);
+                let [mut vbx, mut vby, mut wb] = gather_velocity(sb.as_ref(), batch.lane_count);
 
                 let mut off = 0usize;
-                while off < WIDE {
+                while off < batch.lane_count as usize {
                     let mut v_ax = s.load_f32s(&vax[off..]);
                     let mut v_ay = s.load_f32s(&vay[off..]);
                     let mut w_a = s.load_f32s(&wa[off..]);
@@ -91,12 +81,16 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
                         w_a = s.sub(w_a, s.mul(i_a, roll));
                         w_b = s.add(w_b, s.mul(i_b, roll));
                     }
-                    s.store_f32s(v_ax, &mut vax[off..]);
-                    s.store_f32s(v_ay, &mut vay[off..]);
-                    s.store_f32s(w_a, &mut wa[off..]);
-                    s.store_f32s(v_bx, &mut vbx[off..]);
-                    s.store_f32s(v_by, &mut vby[off..]);
-                    s.store_f32s(w_b, &mut wb[off..]);
+                    if sa.is_some() {
+                        s.store_f32s(v_ax, &mut vax[off..]);
+                        s.store_f32s(v_ay, &mut vay[off..]);
+                        s.store_f32s(w_a, &mut wa[off..]);
+                    }
+                    if sb.is_some() {
+                        s.store_f32s(v_bx, &mut vbx[off..]);
+                        s.store_f32s(v_by, &mut vby[off..]);
+                        s.store_f32s(w_b, &mut wb[off..]);
+                    }
                     off += S::LANES;
                 }
                 scatter(sa, &vax, &vay, &wa);
@@ -226,21 +220,11 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
             self.static_b,
             #[inline(always)]
             |batch, sa, sb| {
-                let UnpackedStates8 {
-                    vx: mut vax,
-                    vy: mut vay,
-                    w: mut wa,
-                    ..
-                } = gather(sa.as_ref(), false, false);
-                let UnpackedStates8 {
-                    vx: mut vbx,
-                    vy: mut vby,
-                    w: mut wb,
-                    ..
-                } = gather(sb.as_ref(), false, false);
+                let [mut vax, mut vay, mut wa] = gather_velocity(sa.as_ref(), batch.lane_count);
+                let [mut vbx, mut vby, mut wb] = gather_velocity(sb.as_ref(), batch.lane_count);
 
                 let mut off = 0usize;
-                while off < WIDE {
+                while off < batch.lane_count as usize {
                     let mut v_ax = s.load_f32s(&vax[off..]);
                     let mut v_ay = s.load_f32s(&vay[off..]);
                     let mut w_a = s.load_f32s(&wa[off..]);
@@ -396,12 +380,16 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     v_by = s.add(v_by, s.mul(m_by, py));
                     w_b = s.add(w_b, s.mul(i_b, ang_b));
 
-                    s.store_f32s(v_ax, &mut vax[off..]);
-                    s.store_f32s(v_ay, &mut vay[off..]);
-                    s.store_f32s(w_a, &mut wa[off..]);
-                    s.store_f32s(v_bx, &mut vbx[off..]);
-                    s.store_f32s(v_by, &mut vby[off..]);
-                    s.store_f32s(w_b, &mut wb[off..]);
+                    if sa.is_some() {
+                        s.store_f32s(v_ax, &mut vax[off..]);
+                        s.store_f32s(v_ay, &mut vay[off..]);
+                        s.store_f32s(w_a, &mut wa[off..]);
+                    }
+                    if sb.is_some() {
+                        s.store_f32s(v_bx, &mut vbx[off..]);
+                        s.store_f32s(v_by, &mut vby[off..]);
+                        s.store_f32s(w_b, &mut wb[off..]);
+                    }
                     off += S::LANES;
                 }
                 scatter(sa, &vax, &vay, &wa);
@@ -453,7 +441,7 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                 } = gather(sb.as_ref(), true, true);
 
                 let mut off = 0usize;
-                while off < WIDE {
+                while off < batch.lane_count as usize {
                     let mut v_ax = s.load_f32s(&vax[off..]);
                     let mut v_ay = s.load_f32s(&vay[off..]);
                     let mut w_a = s.load_f32s(&wa[off..]);
@@ -676,12 +664,16 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                         w_b = s.add(w_b, s.mul(i_b, s.mul(d_t, rt_b)));
                     }
 
-                    s.store_f32s(v_ax, &mut vax[off..]);
-                    s.store_f32s(v_ay, &mut vay[off..]);
-                    s.store_f32s(w_a, &mut wa[off..]);
-                    s.store_f32s(v_bx, &mut vbx[off..]);
-                    s.store_f32s(v_by, &mut vby[off..]);
-                    s.store_f32s(w_b, &mut wb[off..]);
+                    if sa.is_some() {
+                        s.store_f32s(v_ax, &mut vax[off..]);
+                        s.store_f32s(v_ay, &mut vay[off..]);
+                        s.store_f32s(w_a, &mut wa[off..]);
+                    }
+                    if sb.is_some() {
+                        s.store_f32s(v_bx, &mut vbx[off..]);
+                        s.store_f32s(v_by, &mut vby[off..]);
+                        s.store_f32s(w_b, &mut wb[off..]);
+                    }
                     off += S::LANES;
                 }
                 scatter(sa, &vax, &vay, &wa);

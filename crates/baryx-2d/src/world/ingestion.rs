@@ -16,15 +16,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .iter()
             .try_fold(0usize, |n, x| n.checked_add(x.shapes.len()).ok_or(capacity))?;
         self.check_shape_capacity(count)?;
-        if self
-            .limits
-            .is_some_and(|l| items.len() > l.0.saturating_sub(self.body_count()))
-        {
-            return Err(capacity);
-        }
-        if items.len() > baryx_core::MAX_DENSE_SLOTS.saturating_sub(self.body_count()) {
-            return Err(capacity);
-        }
+        baryx_core::capacity::check_dense_growth(
+            self.body_count(),
+            items.len(),
+            self.limits.map(|l| l.0),
+            self.body_ids.next_slot(),
+        )?;
         let base = self.shapes.len();
         if base
             .checked_add(count)

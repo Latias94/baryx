@@ -116,7 +116,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     failed.store(true, Ordering::Relaxed);
                     continue;
                 }
-                let mut ready = false;
                 b.lin_vel = next_v;
                 b.ang_vel = next_w;
                 b.force = Vec2::ZERO;
@@ -129,7 +128,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         .body_slots
                         .get(idx)
                         .is_some_and(|slot| slot.flags() & body_flags::ENABLE_SLEEP != 0);
-                if allow_sleep
+                let eligible = allow_sleep
                     && resting(b, delta_pos, delta_rot)
                     && b.within_sleep_window(delta_pos, &self.config, dt)
                     && {
@@ -140,16 +139,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 || b.linear_locks.mask(self.gravity) == Vec2::ZERO
                                 || b.gravity_scale == 0.
                                 || b.inv_mass == 0.)
-                    }
-                {
-                    b.sleep_time = min_f32(b.sleep_time + dt, f32::MAX);
-                    if b.sleep_time >= self.config.sleep_time_threshold {
-                        ready = true;
-                        any = true;
-                    }
-                } else {
-                    b.reset_sleep();
+                    };
+                b.sleep_time = baryx_core::sleep::advance_sleep_time(b.sleep_time, dt, eligible);
+                if !eligible {
+                    b.sleep_drift = [Vec2::ZERO; 2];
                 }
+                let ready =
+                    baryx_core::sleep::sleep_ready(b.sleep_time, self.config.sleep_time_threshold);
+                any |= ready;
                 if let Some(generation) = self.body_ids.generation_of(body_idx) {
                     *movement = BodyMoveRecord2d {
                         body_id: BodyId::from_raw(body_idx, generation),
@@ -411,7 +408,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 b.awake = false;
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.;
-                b.reset_sleep();
+                b.sleep_drift = [Vec2::ZERO; 2];
                 m.linear_velocity = Vec2::ZERO;
                 m.angular_velocity = 0.;
                 let root = b.island_root as usize;

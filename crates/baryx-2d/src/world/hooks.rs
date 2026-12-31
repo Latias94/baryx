@@ -81,8 +81,6 @@ impl Default for SolverContact2d {
     }
 }
 impl SolverContact2d {
-    const EDIT_LIMIT: f32 = 1.0e6;
-
     pub(super) fn solves(self) -> bool {
         self.mode.solves(self.enabled)
     }
@@ -102,15 +100,17 @@ impl SolverContact2d {
     }
 
     pub(super) fn validate(&mut self) -> Result<(), PhysicsError> {
-        self.mass_scale = self.mass_scale.validate_and_normalize(Self::EDIT_LIMIT)?;
-        self.validate_material()?;
-        self.friction =
-            baryx_core::hooks::validate_nonnegative_hook_scalar(self.friction, Self::EDIT_LIMIT)?;
-        self.restitution = baryx_core::hooks::validate_unit_hook_scalar(self.restitution)?;
-        self.tangent_velocity = baryx_core::hooks::validate_signed_hook_scalar(
-            self.tangent_velocity,
-            Self::EDIT_LIMIT,
-        )?;
+        let edited = baryx_core::hooks::ContactEditScalars {
+            friction: self.friction,
+            restitution: self.restitution,
+            tangent_velocity: self.tangent_velocity,
+            mass_scale: self.mass_scale,
+        }
+        .validate_and_normalize()?;
+        self.friction = edited.friction;
+        self.restitution = edited.restitution;
+        self.tangent_velocity = edited.tangent_velocity;
+        self.mass_scale = edited.mass_scale;
         Ok(())
     }
 

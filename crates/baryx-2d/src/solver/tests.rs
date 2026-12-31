@@ -183,6 +183,7 @@ fn position_and_sweep_match_scalar_bits() {
                     states: &mut states,
                     travel: &mut path,
                     fast: &fast,
+                    sweep: None,
                     h,
                     normal: 500.,
                     bullet: 1000.,

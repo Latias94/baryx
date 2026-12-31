@@ -273,7 +273,8 @@ pub(super) fn batch(
     let wide = pairs.len() == 8;
     // Keep the cold algorithm on a miss, even in mixed batches. No cached
     // lane can switch a neighbor from the wide kernel to the scalar oracle.
-    let mut stationary = !cache.is_empty();
+    let mut hits = 0u8;
+    let mut refresh = 0u8;
     let mut a = [Input::default(); 8];
     let mut b = a;
     for (i, &(left, right)) in pairs.iter().enumerate() {
@@ -281,7 +282,16 @@ pub(super) fn batch(
         else {
             return;
         };
-        stationary &= left.repeated && right.repeated;
+        if left.repeated
+            && right.repeated
+            && let Some(entry) = cache.get(i)
+        {
+            if entry.matches(left, right, margin, wide) {
+                hits |= 1 << i;
+                continue;
+            }
+            refresh |= 1 << i;
+        }
         a[i] = Input {
             tf: left.tf,
             half: left.half,
@@ -291,23 +301,21 @@ pub(super) fn batch(
             half: right.half,
         };
     }
-    let matches = |(&(l, r), entry): (&(u32, u32), &CachedPatch)| match (
-        &fixtures[l as usize],
-        &fixtures[r as usize],
-    ) {
-        (Some(a), Some(b)) => entry.matches(a, b, margin, wide),
-        _ => false,
-    };
-    if stationary && pairs.iter().zip(cache.iter()).all(matches) {
-        for (dst, entry) in out.iter_mut().zip(cache.iter()).take(pairs.len()) {
-            *dst = entry.patch;
+    // Publish only after checking eligibility of the complete group. A non-box
+    // forces the same scalar fallback as a cold batch.
+    for (i, entry) in cache.iter().take(pairs.len()).enumerate() {
+        if hits & (1 << i) != 0 {
+            out[i] = entry.patch;
         }
+    }
+    if hits.count_ones() as usize == pairs.len() {
         return;
     }
     if wide {
         dispatch_simd(
             level,
             BoxKernel {
+                hits,
                 a: &a,
                 b: &b,
                 margin,
@@ -315,9 +323,12 @@ pub(super) fn batch(
             },
         );
     }
-    if stationary {
+    if refresh != 0 {
         let shape = |half_extents| Shape2d::Box(baryx_geom2d::Box2d { half_extents });
         for (i, (&(l, r), entry)) in pairs.iter().zip(cache).enumerate() {
+            if refresh & (1 << i) == 0 {
+                continue;
+            }
             if let (Some(left), Some(right)) = (&fixtures[l as usize], &fixtures[r as usize]) {
                 let patch = *out[i].get_or_insert_with(|| {
                     collide(
@@ -344,6 +355,7 @@ struct Input {
     half: Vec2,
 }
 struct BoxKernel<'a> {
+    hits: u8,
     a: &'a [Input; 8],
     b: &'a [Input; 8],
     margin: f32,
@@ -468,6 +480,10 @@ impl SimdDispatch for BoxKernel<'_> {
         let zero = s.splat_f32(0.);
         let one = s.splat_f32(1.);
         for off in (0..8).step_by(S::LANES) {
+            let active = (!self.hits >> off) as u32 & ((1 << S::LANES) - 1);
+            if active == 0 {
+                continue;
+            }
             let origin = [load!(self.a, off, s, tf.p.x), load!(self.a, off, s, tf.p.y)];
             let rebased =
                 s.mask_not(s.mask_and(s.cmp_eq(origin[0], zero), s.cmp_eq(origin[1], zero)));
@@ -592,6 +608,9 @@ impl SimdDispatch for BoxKernel<'_> {
             let gaps = store(s.max(da, db));
             let valid = s.bitmask(ok);
             for lane in 0..S::LANES {
+                if active & (1 << lane) == 0 {
+                    continue;
+                }
                 let gap = gaps[lane];
                 if gap.is_finite() && gap > self.margin {
                     self.out[off + lane] = Some(Manifold2d::default());
@@ -673,6 +692,7 @@ fn wide_sat_clip_matches_scalar_bits() {
             dispatch_simd(
                 SimdLevel::resolve(mode),
                 BoxKernel {
+                    hits: 0,
                     a: &a,
                     b: &b,
                     margin: 0.02,
@@ -727,6 +747,34 @@ fn cached_box_geometry_checks_every_input_and_zero_sign() {
     };
     run(a, b, &mut patches, &mut cache);
     let expected = patches[0].unwrap();
+    let mut lanes: [CachedPatch; 8] = core::array::from_fn(|_| CachedPatch::default());
+    let mut moving = b;
+    moving.repeated = false;
+    let mut pairs = [(0, 1); 8];
+    pairs[3] = (0, 2);
+    batch(
+        &[Some(a), Some(b), Some(moving)],
+        &pairs,
+        &mut lanes,
+        0.02,
+        SimdLevel::Scalar4,
+        &mut patches,
+    );
+    for (i, entry) in lanes.iter().enumerate() {
+        assert_eq!(entry.matches(&a, &b, 0.02, true), i != 3);
+    }
+    moving.tf.p.y = 2.;
+    batch(
+        &[Some(a), Some(b), Some(moving)],
+        &pairs,
+        &mut lanes,
+        0.02,
+        SimdLevel::Scalar4,
+        &mut patches,
+    );
+    for (i, p) in patches.iter().enumerate() {
+        assert_eq!(p.unwrap().point_count, if i == 3 { 0 } else { 2 });
+    }
     assert_eq!(expected.point_count, 2);
     assert!(cache[0].matches(&a, &b, 0.02, false));
     assert!(!cache[0].matches(&a, &b, 0.01, false));

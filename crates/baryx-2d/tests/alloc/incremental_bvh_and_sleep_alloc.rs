@@ -345,3 +345,68 @@ fn publication_sleep_and_sensor_contracts() {
     drift_and_settling();
     static_churn();
 }
+
+#[test]
+fn passive_hinge_replay_and_allocation_contract() {
+    crate::measure();
+    let mut w = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            enable_sleeping: false,
+            min_parallel_color_constraints: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    for i in 0..32 {
+        let p = Vec2::X * (i as f32);
+        let b = w.create_body(BodyDesc2d::dynamic_at(p)).unwrap();
+        w.attach_shape(b, disk(false)).unwrap();
+        w.set_body_angular_velocity(b, 12.).unwrap();
+        w.create_joint(JointDesc2d::revolute(a, b, p, Vec2::ZERO).with_max_friction_torque(0.001))
+            .unwrap();
+    }
+    for _ in 0..4 {
+        w.step(DT).unwrap();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..8 {
+        w.step(DT).unwrap();
+    }
+    assert_eq!(crate::ALLOC.counts(), before);
+    let [mut snap, mut decoded] = forks(&w);
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    let mut again = Vec::new();
+    decoded.encode_binary_state(&mut again).unwrap();
+    assert_eq!(bytes, again);
+    snap.step(DT).unwrap();
+    decoded.step(DT).unwrap();
+    assert_eq!(digest(&snap), digest(&decoded));
+    let mut baseline = None;
+    for n in 1..=16 {
+        let pool = ResidentThreadPool::new(n);
+        for simd_mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            decoded.decode_binary_state(&bytes).unwrap();
+            decoded
+                .set_config(SolverConfig {
+                    simd_mode,
+                    enable_sleeping: false,
+                    min_parallel_color_constraints: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            for _ in 0..3 {
+                decoded.step_with_scheduler(DT, &pool).unwrap();
+            }
+            let result = digest(&decoded);
+            assert_eq!(*baseline.get_or_insert(result), result, "{n} {simd_mode:?}");
+        }
+    }
+}

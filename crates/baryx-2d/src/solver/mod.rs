@@ -289,6 +289,9 @@ pub(crate) struct ScratchSolver2d {
     pub target_angles: Vec<(usize, f32)>,
     pub body_to_encoded: Vec<u32>,
     pub need_sweep: bool,
+    // Set by the final integration pass. None means the group layout changed.
+    pub fast_static: Option<bool>,
+    pub single_fixture_sources: bool,
     pub plan_ready: bool,
     pub reuse_joint_graph: bool,
     pub batches: Vec<SimdContactBatch2d>,
@@ -327,6 +330,8 @@ impl Default for ScratchSolver2d {
             target_angles: Vec::new(),
             body_to_encoded: Vec::new(),
             need_sweep: false,
+            fast_static: None,
+            single_fixture_sources: false,
             plan_ready: false,
             reuse_joint_graph: false,
             batches: Vec::new(),
@@ -364,6 +369,28 @@ fn visit_wide<B>(
         );
     }
 }
+// Velocity-only passes never need the four pose columns. Avoid reading dummy
+// lanes on short colors and keep the full-width loop statically unrollable.
+#[inline(always)]
+fn gather_velocity(states: Option<&StateIo<'_>>, count: u8) -> [[f32; WIDE]; 3] {
+    let mut columns = [[0.; WIDE]; 3];
+    if let Some(states) = states {
+        let mut write = |i: usize, st: &BodyState2d| {
+            columns[0][i] = st.lin_vel.x;
+            columns[1][i] = st.lin_vel.y;
+            columns[2][i] = st.ang_vel;
+        };
+        if count as usize == WIDE {
+            states.visit(write);
+        } else {
+            for i in 0..count as usize {
+                write(i, &states.get(i));
+            }
+        }
+    }
+    columns
+}
+
 #[inline(always)]
 fn gather(states: Option<&StateIo<'_>>, position: bool, rotation: bool) -> UnpackedStates8 {
     let mut out = UnpackedStates8 {

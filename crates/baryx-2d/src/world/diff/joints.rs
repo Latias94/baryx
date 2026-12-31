@@ -52,6 +52,7 @@ pub(super) fn diff_joint_record_2d<Pos>(
                 enable_motor: em1,
                 motor_speed: ms1,
                 max_motor_torque: mt1,
+                max_friction_torque: ft1,
             },
             JointKind2d::Revolute {
                 local_anchor_a: la2,
@@ -63,6 +64,7 @@ pub(super) fn diff_joint_record_2d<Pos>(
                 enable_motor: em2,
                 motor_speed: ms2,
                 max_motor_torque: mt2,
+                max_friction_torque: ft2,
             },
         ) => {
             if let Some(d) = first_diff!(check_bits_joint, id;
@@ -77,6 +79,7 @@ pub(super) fn diff_joint_record_2d<Pos>(
                 "enable_motor" => u64::from(em1), u64::from(em2),
                 "motor_speed" => f32_bits(ms1), f32_bits(ms2),
                 "max_motor_torque" => f32_bits(mt1), f32_bits(mt2),
+                "max_friction_torque" => f32_bits(ft1), f32_bits(ft2),
             ) {
                 return Some(d);
             }

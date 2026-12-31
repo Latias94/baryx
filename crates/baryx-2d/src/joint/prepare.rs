@@ -105,6 +105,15 @@ impl PreparedJoint2d {
         } else {
             warm_start_scale
         };
+        let mut motor_impulse = record.motor_impulse * warm_start_scale;
+        if matches!(kind, JointKind2d::Revolute { .. }) {
+            let cap = kind.revolute_drive().1 * h;
+            motor_impulse = if cap > 0. {
+                clamp_f32(motor_impulse, -cap, cap)
+            } else {
+                0.
+            };
+        }
         let spring_impulse = match spring {
             Some(sp) if sp.hertz > 0.0 => {
                 let scaled = record.spring_impulse * warm_start_scale;
@@ -143,7 +152,7 @@ impl PreparedJoint2d {
             wheel_spring_softness,
             linear_impulse: record.linear_impulse * warm_start_scale,
             angular_impulse: record.angular_impulse * warm_start_scale,
-            motor_impulse: record.motor_impulse * warm_start_scale,
+            motor_impulse,
             limit_impulse: record.limit_impulse * warm_start_scale,
             spring_impulse,
         }

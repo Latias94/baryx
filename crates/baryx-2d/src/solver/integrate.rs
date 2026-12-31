@@ -97,6 +97,8 @@ pub(super) struct VelocityStep {
     dw: f32,
     locks: crate::body::LockedAxes2d,
     pub limits: (f32, f32),
+    pub sweep_threshold: f32,
+    pub max_extent: f32,
 }
 impl VelocityStep {
     #[inline]
@@ -124,6 +126,8 @@ impl VelocityStep {
             dw,
             locks: b.linear_locks,
             limits: b.velocity_limits,
+            sweep_threshold: b.sweep_threshold,
+            max_extent: b.max_extent,
         }
     }
     #[inline(always)]
@@ -183,14 +187,16 @@ pub(super) struct PositionKernel<'a> {
     pub states: &'a mut [BodyState2d],
     pub travel: &'a mut [f32],
     pub fast: &'a [bool],
+    pub sweep: Option<&'a [VelocityStep]>,
     pub h: f32,
     pub normal: f32,
     pub bullet: f32,
 }
 impl SimdDispatch for PositionKernel<'_> {
-    type Output = ();
+    type Output = bool;
     #[inline(always)]
-    fn call<S: Simd>(self, s: S) {
+    fn call<S: Simd>(self, s: S) -> bool {
+        let mut fast_static = false;
         let h = s.splat_f32(self.h);
         let one = s.splat_f32(1.);
         for (k, states) in self.states.chunks_mut(S::LANES).enumerate() {
@@ -202,6 +208,13 @@ impl SimdDispatch for PositionKernel<'_> {
                 } else {
                     self.normal
                 }
+            };
+            let check = |i: usize, st: &BodyState2d, angle: f32| {
+                self.sweep.is_some_and(|steps| {
+                    let step = &steps[start + i];
+                    st.delta_pos.length() + min_f32(2., angle) * step.max_extent
+                        > step.sweep_threshold
+                })
             };
             // Preserve the scalar scaling, clamp and quarantine paths. The
             // ordinary branch never changes either velocity.
@@ -249,16 +262,21 @@ impl SimdDispatch for PositionKernel<'_> {
                         s.add(gather!(delta_pos.x), s.mul(gather!(lin_vel.x), h)),
                         delta_pos.x
                     );
-                    scatter!(
-                        s.add(gather!(delta_pos.y), s.mul(gather!(lin_vel.y), h)),
-                        delta_pos.y
-                    );
+                    let y = s.add(gather!(delta_pos.y), s.mul(gather!(lin_vel.y), h));
+                    let mut ys = [0.; WIDE];
+                    s.store_f32s(y, &mut ys);
+                    for i in 0..S::LANES {
+                        states[i].delta_pos.y = ys[i];
+                        fast_static = fast_static || check(i, &states[i], travel[i]);
+                    }
                     continue;
                 }
             }
             for (i, st) in states.iter_mut().enumerate() {
                 integrate_dynamic_position_2d(st, &mut travel[i], self.h, limit(i));
+                fast_static = fast_static || check(i, st, travel[i]);
             }
         }
+        fast_static
     }
 }

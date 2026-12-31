@@ -95,12 +95,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Creates a rigid body, validating all finite transform and velocity fields.
     pub(super) fn local_create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
         let rot = Self::validate_body_desc(&desc)?;
-        if self.limits.is_some_and(|l| self.body_count() >= l.0) {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        if self.body_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        baryx_core::capacity::check_dense_growth(
+            self.body_count(),
+            1,
+            self.limits.map(|l| l.0),
+            self.body_ids.next_slot(),
+        )?;
         let len = self.body_ids.next_slot() + 1;
         self.body_slots.try_resize_default(len)?;
         self.body_user_data.try_resize_default(len)?;

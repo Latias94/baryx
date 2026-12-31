@@ -28,6 +28,7 @@ fn limits() -> [JointKind2d; 3] {
             enable_motor: false,
             motor_speed: 0.0,
             max_motor_torque: 0.0,
+            max_friction_torque: 0.0,
         },
         JointKind2d::Prismatic {
             local_anchor_a: Vec2::ZERO,
@@ -196,4 +197,46 @@ fn long_pin_preserves_radial_stiffness_and_dissipates_energy() {
     let rank_one = anchor_mass(Vec2::ZERO, 1., 0., arm, Vec2::ZERO);
     let tangent = Vec2::new(-0.8, 0.6);
     assert!((rank_one.mul_vec2(tangent) * arm.length_squared() - tangent).length() < 1e-5);
+}
+
+#[test]
+fn passive_hinge_obeys_angular_impulse_budget_and_stops_without_reversal() {
+    let mut record = JointRecord2d::default();
+    record.desc.kind = limits()[1];
+    let JointKind2d::Revolute { enable_limit, .. } = &mut record.desc.kind else {
+        unreachable!()
+    };
+    *enable_limit = false;
+    assert!(rigid_pin(&record));
+    record.desc = record.desc.with_max_friction_torque(2.);
+    assert!(!rigid_pin(&record));
+    let body = BodyData2d {
+        inv_inertia: 1.,
+        inv_mass: 1.,
+        ..Default::default()
+    };
+    let h = 0.125;
+    // Two equal inertias give I_eff = 1/2 and a maximum relative change of 0.5.
+    for speed in [-3., -0.5, -0.125, 0., 0.125, 0.5, 3.] {
+        let mut joint = PreparedJoint2d::prepare(0, &record, &body, &body, 0, 1, h, 1.);
+        let mut a = BodyState2d::default();
+        let mut b = BodyState2d {
+            ang_vel: speed,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            joint.solve(&mut a, &mut b, h, true);
+        }
+        let residual = b.ang_vel - a.ang_vel;
+        assert_eq!(
+            residual,
+            speed - baryx_foundation::math::clamp_f32(speed, -0.5, 0.5)
+        );
+        assert!(residual * speed >= 0. && (speed - residual).abs() * 0.5 <= 2. * h);
+        assert_eq!(joint.motor_impulse, (residual - speed) * 0.5);
+    }
+    record.motor_impulse = -0.25;
+    record.last_h = h;
+    let joint = PreparedJoint2d::prepare(0, &record, &body, &body, 0, 1, h * 0.25, 1.);
+    assert_eq!(joint.motor_impulse, -0.0625);
 }

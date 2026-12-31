@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::TransactionError;
+use baryx_core::capacity::{CapacityUsage, RollbackCapacity};
 
 /// Two-Tier CoW zero-allocation rollback snapshot of [`World2d`] (ADR-0008).
 #[derive(Clone, Debug, Default)]
@@ -323,6 +324,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(seen.len())
     }
 
+    fn capacity_usage(&self) -> CapacityUsage {
+        CapacityUsage {
+            bodies: self.body_count(),
+            shapes: self.shape_ids.live_count(),
+            pairs: self.candidate_pairs.len(),
+        }
+    }
+
     /// Validates that live bodies, shapes, dense-slot ceilings, spare pages, and next-step awake
     /// broadphase candidate pairs all fit within the requested rollback capacity budget.
     pub fn validate_rollback_capacity(
@@ -332,18 +341,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         pairs: usize,
         pages: usize,
     ) -> Result<(), PhysicsError> {
-        if bodies < self.body_count()
-            || shapes < self.shape_ids.live_count()
-            || [bodies, shapes, pairs]
-                .into_iter()
-                .any(|n| n > baryx_core::MAX_DENSE_SLOTS)
-            || pages > 8192
-        {
-            return Err(PhysicsError::InvalidParameter);
+        RollbackCapacity {
+            bodies,
+            shapes,
+            pairs,
+            pages,
         }
-        if pairs < self.candidate_pairs.len() {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        .validate_request(self.capacity_usage())?;
         self.count_awake_candidate_pairs_up_to(pairs)?;
         Ok(())
     }
@@ -648,16 +652,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         pairs: usize,
         pages: usize,
     ) -> Result<(), PhysicsError> {
-        if bodies < self.body_count()
-            || shapes < self.shape_ids.live_count()
-            || pairs < self.candidate_pairs.len()
-            || [bodies, shapes, pairs]
-                .into_iter()
-                .any(|n| n > baryx_core::MAX_DENSE_SLOTS)
-            || pages > 8192
-        {
-            return Err(PhysicsError::InvalidParameter);
+        RollbackCapacity {
+            bodies,
+            shapes,
+            pairs,
+            pages,
         }
+        .validate_reservation(self.capacity_usage())?;
         let limit_bodies = bodies;
         let limit_shapes = shapes;
         let bodies = bodies.max(self.bodies.len());
@@ -699,6 +700,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.sleeping_contacts.reserve_spares()?;
         self.rank_cache.0.try_reserve(shapes)?;
         reserve(&mut self.shapes, shapes)?;
+        self.awake_bvh.reserve(shapes)?;
+        self.sleeping_bvh.reserve(shapes)?;
+        self.static_bvh.reserve(shapes)?;
         reserve(&mut self.static_leaves, shapes)?;
         reserve(&mut self.shape_proxies, shapes)?;
         reserve(&mut self.changed_shapes, shapes)?;

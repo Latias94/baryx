@@ -300,6 +300,7 @@ fn m2_13_revolute_pi_validation_and_branch_cut_straddling() {
                 enable_motor: false,
                 motor_speed: 0.0,
                 max_motor_torque: 0.0,
+                max_friction_torque: 0.0,
             },
             ..JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO)
         };
@@ -324,6 +325,7 @@ fn m2_13_revolute_pi_validation_and_branch_cut_straddling() {
             enable_motor: false,
             motor_speed: 0.0,
             max_motor_torque: 0.0,
+            max_friction_torque: 0.0,
         },
         ..JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO)
     };
