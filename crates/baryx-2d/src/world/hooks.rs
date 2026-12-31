@@ -530,3 +530,18 @@ fn mass_scale_validates_before_flushing_at_the_shared_threshold() {
         [0, 1e-20f32.to_bits()]
     );
 }
+
+impl<Pos: WorldPos2> storage::World2d<Pos> {
+    pub(super) fn count_hooked_shapes(&self) -> u32 {
+        self.shapes
+            .iter()
+            .filter(|s| s.alive && s.enable_contact_hooks)
+            .count() as u32
+    }
+    pub(super) fn effective_hooks<'a>(
+        &self,
+        hooks: Option<&'a dyn PhysicsHooks2d>,
+    ) -> Option<&'a dyn PhysicsHooks2d> {
+        hooks.filter(|h| self.hooked_shape_count != 0 || h.hook_scope() == ContactHookScope::All)
+    }
+}

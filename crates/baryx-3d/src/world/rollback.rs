@@ -78,8 +78,17 @@ impl<P: WorldPos3> State<P> {
             + self.pending.bytes()
     }
     fn copy_to(&self, d: &mut Self, pools: &mut Pools<P>) {
-        ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.cow.body);
+        self.copy_step_pages(d, pools);
+        self.copy_user_pages(d, pools);
+        self.copy_active_to(d);
+    }
+    fn copy_user_pages(&self, d: &mut Self, pools: &mut Pools<P>) {
         ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.cow.user);
+    }
+    // Sleep/wake migration and quarantine write proxy ownership in the shape
+    // directory as well as body slots. Both must participate in CoW rollback.
+    fn copy_step_pages(&self, d: &mut Self, pools: &mut Pools<P>) {
+        ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.cow.body);
         ::core::mem::replace(&mut d.shapes, self.shapes.clone()).recycle_into(&mut pools.cow.shape);
         if !Arc::ptr_eq(&d.cold.disabled_set, &self.cold.disabled_set) {
             let old =
@@ -88,32 +97,43 @@ impl<P: WorldPos3> State<P> {
         }
         self.sets
             .copy_sleeping_into_pooled(&mut d.sets, &mut pools.roots, &mut pools.sleep);
-        self.copy_active_to(d);
     }
     fn copy_active_to(&self, d: &mut Self) {
-        d.pending_moves.clone_from(&self.pending_moves);
-        d.sensors.rank_cache.epoch = None;
+        self.copy_step_values(d);
+        self.copy_step_inputs(d);
+        d.ids.clone_from(&self.ids);
+    }
+    // Immutable until the next host edit or streaming commit. On step failure
+    // these can still be supplied by the live world to the full restore path.
+    fn copy_step_inputs(&self, d: &mut Self) {
         d.sensors.attached_at.clone_from(&self.sensors.attached_at);
         d.sensors.ids.clone_from(&self.sensors.ids);
-        d.sensors.decoded_output_tick = self.sensors.decoded_output_tick;
-        d.sensors.prev.clone_from(&self.sensors.prev);
         d.ignored.clone_from(&self.ignored);
-        d.tick = self.tick;
-        d.continuous.clone_from(&self.continuous);
+        d.hooked_shape_count = self.hooked_shape_count;
         d.queue.clone_from(&self.queue);
-        d.watermark = self.watermark;
         d.gravity = self.gravity;
         d.config = self.config;
-        d.ids.clone_from(&self.ids);
-        d.cold.clone_from(&self.cold);
-
+        d.cold.static_set.clone_from(&self.cold.static_set);
+        d.chunks.clone_from(&self.chunks);
+        d.paths.clone_from(&self.paths);
+        d.materials.clone_from(&self.materials);
+    }
+    fn copy_step_values(&self, d: &mut Self) {
+        d.cold
+            .disabled_publisher
+            .clone_from(&self.cold.disabled_publisher);
+        d.cold.disabled_set.clone_from(&self.cold.disabled_set);
+        d.pending_moves.clone_from(&self.pending_moves);
+        d.sensors.rank_cache.epoch = None;
+        d.sensors.decoded_output_tick = self.sensors.decoded_output_tick;
+        d.sensors.prev.clone_from(&self.sensors.prev);
+        d.tick = self.tick;
+        d.continuous.clone_from(&self.continuous);
+        d.watermark = self.watermark;
         #[cfg(feature = "articulation")]
         self.trees.copy_to(&mut d.trees);
         self.custom.copy_to(&mut d.custom);
         self.passage.copy_to(&mut d.passage);
-        d.chunks.clone_from(&self.chunks);
-        d.paths.clone_from(&self.paths);
-        d.materials.clone_from(&self.materials);
         let a = &self.sets.awake_set;
         let b = &mut d.sets.awake_set;
         b.sims.clone_from(&a.sims);
@@ -1030,10 +1050,27 @@ impl<P: WorldPos3> State<P> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Transaction {
+    Host,
+    Edit,
+    Step,
+}
+
+#[derive(Default, Clone, Copy)]
+enum Capture {
+    #[default]
+    Full,
+    Physics {
+        saved_ids: bool,
+    },
+}
+
 /// Reusable core-only undo buffer. After each transaction the checkpoint releases
 /// shared page directories and cold roots while retaining hot buffer capacity.
 #[derive(Default)]
 pub struct CoreCheckpoint3d<P: WorldPos3> {
+    capture: Capture,
     pub(super) before: Snapshot<P>,
     pub(super) empty: EmptyRoots3d<P>,
     pub(super) events: StepEvents,
@@ -1068,7 +1105,7 @@ impl<P: WorldPos3> CoreCheckpoint3d<P> {
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
         let mut j = self.journal.take().unwrap_or_default();
-        let result = self.run_transaction(&mut j, run, false);
+        let result = self.run_transaction(&mut j, run, Transaction::Edit);
         self.journal = Some(j);
         result
     }
@@ -1083,7 +1120,7 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch: &mut CoreCheckpoint3d<P>,
         f: impl FnOnce(&mut Self) -> Res<T>,
     ) -> Res<T> {
-        let result = self.run_transaction(scratch, f, true);
+        let result = self.run_transaction(scratch, f, Transaction::Host);
         // A host can repeatedly republish a moved pair without ever stepping.
         // Retire duplicate keys here instead of accumulating them until detection.
         if self.broad.keys.len() > self.broad.table.len() {
@@ -1092,14 +1129,64 @@ impl<P: WorldPos3> World3dCore<P> {
         result
     }
 
-    pub(super) fn capture_step_checkpoint(&mut self, j: &mut CoreCheckpoint3d<P>) {
-        self.prepare_query_write();
+    pub(super) fn step_transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
+        let mut j = self.journal.take().unwrap_or_default();
+        let result = self.run_transaction(&mut j, run, Transaction::Step);
+        self.journal = Some(j);
+        result
+    }
+
+    fn capture_transaction(&mut self, j: &mut CoreCheckpoint3d<P>, transaction: Transaction) {
         let snap = &mut j.before;
-        self.s.copy_to(snap.state_mut(), &mut self.pools);
         snap.limits = self.limits;
         snap.pages = self.pages;
-        j.moves.clone_from(&self.moves);
-        j.candidates.clone_from(&self.broad.candidates);
+        let d = snap.state_mut();
+        if transaction == Transaction::Step && !self.has_due_operations() {
+            self.s.copy_step_pages(d, &mut self.pools);
+            self.s.copy_step_values(d);
+            // Joint breakage can free handles, including joints woken this tick.
+            let saved_ids = self.s.ids.joint.live_count() != 0;
+            if saved_ids {
+                d.ids.clone_from(&self.s.ids);
+            }
+            j.capture = Capture::Physics { saved_ids };
+        } else {
+            self.s.copy_to(d, &mut self.pools);
+            j.capture = Capture::Full;
+        }
+        if transaction == Transaction::Step {
+            // Detection overwrites candidates. Published moves remain untouched
+            // until finish_moves, after the last fallible commit operation.
+            ::core::mem::swap(&mut j.candidates, &mut self.broad.candidates);
+            self.broad.candidates.clear();
+        } else {
+            j.moves.clone_from(&self.moves);
+            j.candidates.clone_from(&self.broad.candidates);
+        }
+    }
+
+    pub(super) fn restore_checkpoint(
+        &mut self,
+        j: &mut CoreCheckpoint3d<P>,
+        next: Option<CowPools>,
+    ) -> Res {
+        if let Capture::Physics { saved_ids } = j.capture {
+            let d = j.before.state_mut();
+            self.s.copy_user_pages(d, &mut self.pools);
+            self.s.copy_step_inputs(d);
+            if !saved_ids {
+                d.ids.clone_from(&self.s.ids);
+            }
+            j.capture = Capture::Full;
+        }
+        self.restore_core(&j.before, next)?;
+        self.broad.candidates.clone_from(&j.candidates);
+        Ok(())
+    }
+
+    pub(super) fn capture_step_checkpoint(&mut self, j: &mut CoreCheckpoint3d<P>) {
+        self.prepare_query_write();
+        self.capture_transaction(j, Transaction::Step);
         ::core::mem::swap(&mut j.events, &mut self.events);
         ::core::mem::swap(&mut j.log, &mut self.log);
     }
@@ -1107,19 +1194,24 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn release_checkpoint(&mut self, j: &mut CoreCheckpoint3d<P>) {
         let d = j.before.state_mut();
         let empty = &j.empty;
-        d.queue.clear();
         #[cfg(feature = "articulation")]
         d.trees.release_checkpoint_roots(&empty.topology);
-        d.release_cold_roots(empty);
-        recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
-        d.cold.static_set.clone_from(&empty.cold.static_set);
+        if matches!(j.capture, Capture::Full) {
+            d.queue.clear();
+            d.release_cold_roots(empty);
+            d.cold.static_set.clone_from(&empty.cold.static_set);
+            ::core::mem::replace(&mut d.users, empty.users.clone())
+                .recycle_into(&mut self.pools.cow.user);
+        }
+        if !matches!(j.capture, Capture::Physics { saved_ids: false }) {
+            recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
+        }
         let old_disabled =
             ::core::mem::replace(&mut d.cold.disabled_set, empty.cold.disabled_set.clone());
         self.pools.recycle_disabled(old_disabled);
         ::core::mem::replace(&mut d.slots, empty.slots.clone())
             .recycle_into(&mut self.pools.cow.body);
-        ::core::mem::replace(&mut d.users, empty.users.clone())
-            .recycle_into(&mut self.pools.cow.user);
+
         ::core::mem::replace(&mut d.shapes, empty.shapes.clone())
             .recycle_into(&mut self.pools.cow.shape);
         empty.sets.copy_sleeping_into_pooled(
@@ -1134,7 +1226,7 @@ impl<P: WorldPos3> World3dCore<P> {
         run: impl FnOnce(&mut Self) -> Res<T>,
     ) -> Res<T> {
         let mut j = self.journal.take().unwrap_or_default();
-        let result = self.run_transaction(&mut j, run, true);
+        let result = self.run_transaction(&mut j, run, Transaction::Host);
         self.journal = Some(j);
         result
     }
@@ -1142,20 +1234,16 @@ impl<P: WorldPos3> World3dCore<P> {
         &mut self,
         j: &mut CoreCheckpoint3d<P>,
         run: impl FnOnce(&mut Self) -> Res<T>,
-        preserve_reads: bool,
+        transaction: Transaction,
     ) -> Res<T> {
-        let snap = &mut j.before;
-        self.s.copy_to(snap.state_mut(), &mut self.pools);
-        snap.limits = self.limits;
-        snap.pages = self.pages;
+        let preserve_reads = transaction == Transaction::Host;
+        self.capture_transaction(j, transaction);
         let (epoch, kind, dirty, profile) = (
             self.epoch,
             self.epoch_kind,
             self.dirty,
             self.profile.clone(),
         );
-        j.moves.clone_from(&self.moves);
-        j.candidates.clone_from(&self.broad.candidates);
         if preserve_reads {
             // Public closures can inspect the previous publication. Internal steps
             // only need spare output buffers and can avoid copying it.
@@ -1182,15 +1270,16 @@ impl<P: WorldPos3> World3dCore<P> {
         if result.is_err() {
             self.combiners = combiners;
             self.profile = profile;
-            let rollback = self.restore_core(snap, undo.original);
+            let rollback = self.restore_checkpoint(j, undo.original);
             match rollback {
                 Ok(()) => {
                     self.epoch = epoch;
                     self.epoch_kind = kind;
                     self.dirty = dirty;
                     restored = true;
-                    self.moves.clone_from(&j.moves);
-                    self.broad.candidates.clone_from(&j.candidates);
+                    if transaction != Transaction::Step {
+                        self.moves.clone_from(&j.moves);
+                    }
                 }
                 Err(error) => {
                     self.dirty = true;
@@ -1203,7 +1292,7 @@ impl<P: WorldPos3> World3dCore<P> {
             parent.original = undo.original;
         }
         self.pools.cow_undo = outer;
-        if restored || (result.is_ok() && !preserve_reads && self.s.tick == snap.step_index()) {
+        if restored || (result.is_ok() && !preserve_reads && self.s.tick == j.before.step_index()) {
             ::core::mem::swap(&mut j.events, &mut self.events);
             ::core::mem::swap(&mut j.log, &mut self.log);
         }

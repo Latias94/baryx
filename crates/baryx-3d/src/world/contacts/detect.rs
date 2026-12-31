@@ -64,6 +64,8 @@ impl Broad {
                 mesh.try_reserve_exact(8)
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
                 let mut hits = Vec::new();
+                let mut hooked_hits = Vec::new();
+                reserve(&mut hooked_hits, BLOCK)?;
                 hits.try_reserve_exact(BLOCK)
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
                 let mut seams = Vec::new();
@@ -85,6 +87,7 @@ impl Broad {
                     mesh,
                     predictions,
                     hits,
+                    hooked_hits,
                     seams,
                     boxes,
                     triangle_cache,
@@ -507,31 +510,35 @@ impl<P: WorldPos3> World3dCore<P> {
                 if n > b.override_indices.len() {
                     b.override_indices.resize_with(n, Vec::new);
                 }
+                let mut topology_changed = false;
                 for (block, indices) in b.blocks[..n].iter_mut().zip(&mut b.override_indices) {
-                    b.modified_contacts |= hooks::modify(
+                    let before = block.manifolds.len();
+                    hooks::modify(
                         s,
                         &mut b.hook_cache,
-                        &mut block.hits,
-                        &mut block.manifolds,
+                        block,
                         (indices, &mut b.override_pool),
                         hooks,
                         self.combiners,
                     )?;
+                    topology_changed |= before != block.manifolds.len();
                 }
                 if let Some(h) = hooks {
                     for (block, indices) in b.blocks[..n].iter_mut().zip(&mut b.override_indices) {
+                        let before = block.manifolds.len();
                         hooks::order_and_pack(
                             s,
                             &mut b.hook_cache,
-                            &mut block.hits,
-                            &mut block.manifolds,
+                            block,
                             indices,
                             &mut b.override_pool,
                             h,
                         )?;
+                        topology_changed |= before != block.manifolds.len();
                     }
                 }
-                persistent &= !b.modified_contacts;
+                b.modified_contacts = !b.override_pool.is_empty();
+                persistent &= !topology_changed;
             }
             if multi_seam_targets
                 && weld(
@@ -603,6 +610,9 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             s.sensors.passes.clear();
             if persistent {
+                if b.hook_cache.reports_solved() {
+                    b.merge_pair_offsets.clone_from(&b.offsets);
+                }
                 let pairs = &mut s.contacts.pairs;
                 b.transitions.resize(pairs.len(), false);
                 let chunk = if pairs.len() < s.config.min_parallel_color_constraints
@@ -673,6 +683,25 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                         let k = index * BLOCK + j;
                         let start = s.contacts.pairs[k].start - index * BLOCK_STRIDE;
+                        // The parallel slab proof predates ordered geometry edits.
+                        // Re-match edited slabs against the original warm rows.
+                        if b.modified_contacts
+                            && b.override_indices[index]
+                                .get(start)
+                                .is_some_and(|&i| i != u32::MAX)
+                        {
+                            let rows = s.contacts.warm_mut(k);
+                            let mut old = [Warm::default(); 8];
+                            old[..count].copy_from_slice(rows);
+                            self.profile.warm_transfers += migrate_warm(
+                                &old[..count],
+                                &block.manifolds[start..start + count],
+                                rows,
+                                |i| block.prediction(start + i),
+                            );
+                            self.profile.refreshed_slabs += 1;
+                            continue;
+                        }
                         for (w, m) in s
                             .contacts
                             .warm_mut(k)
@@ -961,6 +990,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             } else if !persistent {
                 let mut prev = 0;
+                let reporting = b.hook_cache.reports_solved();
+                b.merge_pair_offsets.clear();
+                b.merge_pair_offsets.push(0);
                 for (index, block) in b.blocks[..n].iter().enumerate() {
                     let mut cursor = 0;
                     for &(key, count) in &block.hits {
@@ -1020,6 +1052,9 @@ impl<P: WorldPos3> World3dCore<P> {
                             migrate_warm(previous, ms, b.next.allocate(p), |i| {
                                 block.prediction(cursor - count + i)
                             });
+                    }
+                    if reporting {
+                        b.merge_pair_offsets.push(b.next.pairs.len());
                     }
                 }
             }

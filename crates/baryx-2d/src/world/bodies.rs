@@ -253,6 +253,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let next = self.shapes[s_idx].next_body_shape;
             if self.shapes[s_idx].alive {
                 self.sensor_count -= usize::from(self.shapes[s_idx].is_sensor);
+                self.hooked_shape_count -= u32::from(self.shapes[s_idx].enable_contact_hooks);
                 self.one_way_count -= usize::from(self.shapes[s_idx].one_way.is_some());
                 self.shapes[s_idx] = ShapeRecord2d::default();
                 self.stage_shape(s_cursor);

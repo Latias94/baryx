@@ -386,6 +386,13 @@ fn validate_tree_stored_links(
     Ok(())
 }
 impl<P: WorldPos3> Trees<P> {
+    pub(in crate::world) fn count_hooked_shapes(&self) -> u32 {
+        self.entries
+            .iter()
+            .flat_map(|e| e.shapes.iter())
+            .filter(|c| c.desc.enable_contact_hooks)
+            .count() as u32
+    }
     pub(in crate::world) fn persisted(&self) -> bool {
         self.ids.epoch() != 0 || !self.entries.is_empty()
     }

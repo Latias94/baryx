@@ -6,7 +6,7 @@ use super::*;
 pub(super) const BLOCK: usize = 32;
 pub(super) const BLOCK_STRIDE: usize = BLOCK * 8;
 #[derive(Default)]
-pub(super) struct NarrowBlock {
+pub(in crate::world) struct NarrowBlock {
     pub(super) persistent: bool,
     pub(super) recycled_boxes: usize,
     pub(super) boxes: Vec<Option<BoxMemo>>,
@@ -17,13 +17,15 @@ pub(super) struct NarrowBlock {
     pub(super) seam_target: Option<ShapeId>,
     pub(super) multi_seam_targets: bool,
     pub(super) seams: Vec<(PairKey, ShapeId, ShapeId, bool)>,
-    pub(super) manifolds: Vec<Manifold3d>,
+    pub(in crate::world) manifolds: Vec<Manifold3d>,
     pub(super) mesh: Vec<Manifold3d>,
     pub(super) predictions: Vec<[Vec3; 2]>,
     pub(super) mesh_scratch: geom::manifold::MeshContactScratch3d,
     // Slots follow the canonical block keys, regardless of worker assignment.
     pub(super) triangle_cache: Vec<Option<([ShapeId; 2], geom::trimesh::MeshCandidateCache3d)>>,
-    pub(super) hits: Vec<(PairKey, usize)>,
+    pub(in crate::world) hits: Vec<(PairKey, usize)>,
+    // Canonical (hit, first patch) within this block. Both fit in a byte.
+    pub(in crate::world) hooked_hits: Vec<(u8, u8)>,
     pub(super) tight: usize,
     pub(super) box_nanos: u64,
     pub(super) box_pairs: usize,
@@ -164,6 +166,7 @@ impl NarrowBlock {
         dt: f32,
     ) -> Res {
         self.hits.clear();
+        self.hooked_hits.clear();
         self.has_mesh = false;
         self.seams.clear();
         self.has_sensor = false;
@@ -579,6 +582,10 @@ impl NarrowBlock {
                 if sensor.is_some() {
                     self.has_sensor = true;
                 } else {
+                    if da.enable_contact_hooks || dc.enable_contact_hooks {
+                        const { assert!(BLOCK_STRIDE <= 256) };
+                        self.hooked_hits.push((self.hits.len() as u8, start as u8));
+                    }
                     if sa.set_index >= FIRST_SLEEPING_SET || sc.set_index >= FIRST_SLEEPING_SET {
                         self.has_sleep = true;
                     }

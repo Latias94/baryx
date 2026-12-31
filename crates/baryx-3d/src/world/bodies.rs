@@ -515,7 +515,7 @@ impl<P: WorldPos3> World3dCore<P> {
             ids.shape.free(sh.index, sh.generation);
             self.s.sensors.register(sh, false);
             self.s.passage.detach(sh, id);
-            *self.shape_mut(sh)? = Default::default();
+            self.retire_shape_slot(sh)?;
         }
         let mut write = 0;
         let orig_links = self.s.links.len();

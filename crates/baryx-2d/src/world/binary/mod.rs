@@ -470,6 +470,7 @@ fn restore_topology(
         .iter()
         .filter(|s| s.alive && s.is_sensor)
         .count();
+    world.hooked_shape_count = world.count_hooked_shapes();
     world.one_way_count = world
         .shapes
         .iter()

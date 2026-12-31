@@ -94,6 +94,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     w.s.sensors.attach(shape, ids.shape.epoch());
                     w.s.sensors.register(shape, d.is_sensor);
+                    w.s.hooked_shape_count += u32::from(d.enable_contact_hooks);
                     *pooled(shapes, j, &mut w.pools.cow.shape, w.limits.is_some())? = ShapeSlot3d {
                         sqrt_friction: sqrt_f32(d.friction),
                         desc: Some(d),

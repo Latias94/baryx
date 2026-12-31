@@ -8,6 +8,7 @@ mod sleep;
 #[cfg(test)]
 mod tests;
 
+pub(super) use narrow::NarrowBlock;
 use narrow::*;
 
 pub(super) fn override_at<'a>(
@@ -568,7 +569,7 @@ pub(super) struct Broad {
     mesh_cache_keys: Vec<PairKey>,
     mesh_cache_scratch: Vec<(PairKey, [ShapeId; 2], geom::trimesh::MeshCandidateCache3d)>,
     offsets: Vec<usize>,
-    merge_pair_offsets: Vec<usize>,
+    pub(super) merge_pair_offsets: Vec<usize>,
     end_flags: Vec<u8>,
     finalize_proxy: Vec<FinalizeProxy>,
     pub deferred_stage_moves: bool,

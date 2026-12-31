@@ -58,6 +58,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let mut awake_count = 0usize;
         let mut inactive_sensors = 0usize;
         let mut sensor_count = 0usize;
+        let mut hooked_shape_count = 0u32;
         let mut one_way_count = 0usize;
 
         let span = self.shapes.len().max(self.shape_proxies.len());
@@ -65,6 +66,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let proxy = self.shape_proxies.get(i).copied().flatten();
             let expected = if let Some(s) = self.shapes.get(i).filter(|s| s.alive) {
                 sensor_count += usize::from(s.is_sensor);
+                hooked_shape_count += u32::from(s.enable_contact_hooks);
                 one_way_count += usize::from(s.one_way.is_some());
                 let bi = s.body_id.index as usize;
                 let b = &self.bodies[bi];
@@ -125,6 +127,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             || awake_count != self.awake_bvh.active_count()
             || inactive_sensors != self.inactive_sensors.len()
             || sensor_count != self.sensor_count
+            || hooked_shape_count != self.hooked_shape_count
             || one_way_count != self.one_way_count
         {
             return Err(BinaryMalformed);
