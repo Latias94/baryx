@@ -832,6 +832,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if hooks::passing(&self.passages, moving.body_id, id) {
                 return None;
             }
+            let (ts, tm) = if Pos::DOUBLE {
+                self.bodies
+                    .pair_fixture_transforms(surface, moving, self.local_origin(), false)
+            } else {
+                (ts, tm)
+            };
             if let Some(policy) = surface.one_way
                 && hooks::behind(
                     surface,
@@ -1218,14 +1224,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 }
 
 impl<Pos: WorldPos2> BodyStore<Pos> {
-    pub(super) fn relative_fixture_pair(
+    pub(super) fn relative_fixture_pair_at(
         &self,
         sa: &ShapeRecord2d,
         sb: &ShapeRecord2d,
         origin: DVec2,
+        previous: bool,
     ) -> (precision::WidePosition2d, Transform2, Transform2) {
-        let a = self.fixture_frame(sa.body_id.index as usize, origin, false);
-        let b = self.fixture_frame(sb.body_id.index as usize, origin, false);
+        let a = self.fixture_frame(sa.body_id.index as usize, origin, previous);
+        let b = self.fixture_frame(sb.body_id.index as usize, origin, previous);
         let anchor = a.wide_position(sa.local_transform.p);
         let delta = b.wide_position(sb.local_transform.p).relative(anchor);
         let ta = Transform2 {
@@ -1237,6 +1244,35 @@ impl<Pos: WorldPos2> BodyStore<Pos> {
             q: b.body.q * sb.local_transform.q,
         };
         (anchor, ta, tb)
+    }
+
+    pub(super) fn relative_fixture_pair(
+        &self,
+        sa: &ShapeRecord2d,
+        sb: &ShapeRecord2d,
+        origin: DVec2,
+    ) -> (precision::WidePosition2d, Transform2, Transform2) {
+        self.relative_fixture_pair_at(sa, sb, origin, false)
+    }
+
+    pub(super) fn pair_fixture_transforms(
+        &self,
+        sa: &ShapeRecord2d,
+        sb: &ShapeRecord2d,
+        origin: DVec2,
+        previous: bool,
+    ) -> (Transform2, Transform2) {
+        if Pos::DOUBLE {
+            let (_, ta, tb) = self.relative_fixture_pair_at(sa, sb, origin, previous);
+            (ta, tb)
+        } else {
+            (
+                self.fixture_frame(sa.body_id.index as usize, origin, previous)
+                    .compose(sa.local_transform),
+                self.fixture_frame(sb.body_id.index as usize, origin, previous)
+                    .compose(sb.local_transform),
+            )
+        }
     }
 
     pub(super) fn contact_manifold(

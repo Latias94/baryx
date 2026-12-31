@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use baryx_foundation::{
     binary::{
         BinaryBudget, BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section,
-        capability, check_limit, decode_frame_with_budget, encode_frame,
+        capability, decode_frame_with_budget, encode_frame,
     },
     error::{BinaryLimitKind, PhysicsError},
     math::{DVec2, Rot2, Transform2, Vec2},
@@ -366,21 +366,7 @@ fn decode_into<Pos: WorldPos2>(
         let s = usize::try_from(r.u64()?).unwrap_or(usize::MAX);
         let p = usize::try_from(r.u64()?).unwrap_or(usize::MAX);
         // A tiny META can request large pools independently of the live topology.
-        check_limit(BinaryLimitKind::Bodies, b, limits.max_bodies)?;
-        check_limit(BinaryLimitKind::Shapes, s, limits.max_shapes)?;
-        let max_pairs =
-            (limits.max_total_bytes / 2048).min(limits.max_shapes.max(64).saturating_mul(64));
-        let pair_bytes = p.saturating_mul(2048);
-        check_limit(BinaryLimitKind::TotalBytes, pair_bytes, max_pairs * 2048)?;
-        let reserved = b
-            .saturating_mul(1024)
-            .saturating_add(s.saturating_mul(512))
-            .saturating_add(pair_bytes);
-        check_limit(
-            BinaryLimitKind::TotalBytes,
-            reserved,
-            limits.max_total_bytes,
-        )?;
+        baryx_core::binary::validate_rollback_binary_limits(b, s, p, 0, 2048, None, limits)?;
         if b < body_count
             || s < shape_count
             || [b, s, p]

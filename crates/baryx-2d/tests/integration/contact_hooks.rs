@@ -916,6 +916,53 @@ fn far_overlapping_circles_keep_their_latch() {
     }
 }
 
+#[cfg(feature = "f64-world")]
+#[test]
+fn far_one_way_passage_survives_until_clearance_in_f64() {
+    let mut w = World2dF64::try_with_origin(DVec2::ZERO, Vec2::ZERO, Default::default()).unwrap();
+    let plat_body = w
+        .create_body_f64(
+            DVec2::new(0., 50_000.001_8),
+            BodyDesc2d::static_at(Vec2::ZERO),
+        )
+        .unwrap();
+    let plat = w
+        .attach_shape(
+            plat_body,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.2502).unwrap())),
+        )
+        .unwrap();
+    w.set_one_way_surface(
+        plat,
+        Some(OneWaySurface2d {
+            normal: Vec2::Y,
+            tolerance: 0.01,
+        }),
+    )
+    .unwrap();
+    let mover = w
+        .create_body_f64(
+            DVec2::new(0., 50_000.501_99),
+            BodyDesc2d {
+                linear_velocity: Vec2::new(0., -0.25),
+                ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+            },
+        )
+        .unwrap();
+    w.attach_shape(
+        mover,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.2502).unwrap())),
+    )
+    .unwrap();
+    w.request_drop_through(mover, plat).unwrap();
+    for _ in 0..6 {
+        w.step(DT).unwrap();
+        assert!(w.events().contacts.is_empty());
+        assert!(w.body_velocity(mover).unwrap().0.y <= -0.24);
+    }
+    assert!(w.body_transform_f64(mover).unwrap().p.y < 50_000.48);
+}
+
 #[test]
 fn zero_mobility_ccd_stops_both_awake_circles_at_impact() {
     let mut w = world();

@@ -84,7 +84,7 @@ impl SolverContact2d {
     const EDIT_LIMIT: f32 = 1.0e6;
 
     pub(super) fn solves(self) -> bool {
-        self.enabled && self.mode == ContactResponseMode::Solve
+        self.mode.solves(self.enabled)
     }
 
     // Unedited material combiners allow the entire finite coefficient range.
@@ -104,16 +104,13 @@ impl SolverContact2d {
     pub(super) fn validate(&mut self) -> Result<(), PhysicsError> {
         self.validate_material()?;
         self.mass_scale = self.mass_scale.validate_and_normalize(Self::EDIT_LIMIT)?;
-        for value in [
-            &mut self.friction,
-            &mut self.restitution,
-            &mut self.tangent_velocity,
-        ] {
-            if abs_f32(*value) > Self::EDIT_LIMIT {
-                return Err(PhysicsError::InvalidParameter);
-            }
-            *value = flush_subnormal_f32(*value);
-        }
+        self.friction =
+            baryx_core::hooks::validate_nonnegative_hook_scalar(self.friction, Self::EDIT_LIMIT)?;
+        self.restitution = baryx_core::hooks::validate_unit_hook_scalar(self.restitution)?;
+        self.tangent_velocity = baryx_core::hooks::validate_signed_hook_scalar(
+            self.tangent_velocity,
+            Self::EDIT_LIMIT,
+        )?;
         Ok(())
     }
 
@@ -126,9 +123,7 @@ impl SolverContact2d {
         let mut latch = self.latch_state;
         hooks.ordered_pre_solve(pair, self, &mut latch);
         self.latch_state = latch;
-        if !self.enabled && self.mode == ContactResponseMode::Solve {
-            self.mode = ContactResponseMode::Ignore;
-        }
+        self.mode = self.mode.normalize(self.enabled);
         self.validate()?;
         if !self.mass_scale.is_identity() {
             for (i, id) in [pair.a.1, pair.b.1].into_iter().enumerate() {
@@ -217,12 +212,7 @@ pub(super) fn behind(
     // Never extend the front-side tolerance through an entire small object.
     let slop = min_f32(policy.tolerance, height * 0.25);
     let was_above = !m.teleported && !s.teleported && {
-        let prev_s = bodies
-            .fixture_frame(surface.body_id.index as usize, origin, true)
-            .compose(surface.local_transform);
-        let prev_m = bodies
-            .fixture_frame(moving.body_id.index as usize, origin, true)
-            .compose(moving.local_transform);
+        let (prev_s, prev_m) = bodies.pair_fixture_transforms(surface, moving, origin, true);
         planes(prev_s, prev_m).1 >= -slop
     };
     !was_above
@@ -349,9 +339,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 return true;
             }
             let surface = &self.shapes[p.surface.index as usize];
-            let ts = self
-                .bodies
-                .relocated_fixture_transform(surface, self.origin.to_dvec2());
+            let origin = self.origin.to_dvec2();
             let body = &self.bodies[p.body.index as usize];
             let mut cursor = body.first_shape;
             let mut near = false;
@@ -360,9 +348,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if s.is_sensor || !s.filter.matches(surface.filter) {
                     continue;
                 }
-                let tm = self
+                let (tm, ts) = self
                     .bodies
-                    .relocated_fixture_transform(s, self.origin.to_dvec2());
+                    .pair_fixture_transforms(s, surface, origin, false);
                 let m = collide_shapes_2d(
                     &s.shape,
                     tm,
@@ -387,16 +375,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.latches.retain(|l| {
             let a = &self.shapes[l.a.index as usize];
             let b = &self.shapes[l.b.index as usize];
-            let origin = self.origin.to_dvec2();
-            let (ta, tb) = if Pos::DOUBLE {
-                let (_, ta, tb) = self.bodies.relative_fixture_pair(a, b, origin);
-                (ta, tb)
-            } else {
-                (
-                    self.bodies.relocated_fixture_transform(a, origin),
-                    self.bodies.relocated_fixture_transform(b, origin),
-                )
-            };
+            let (ta, tb) = self
+                .bodies
+                .pair_fixture_transforms(a, b, self.origin.to_dvec2(), false);
             collide_shapes_2d(&two_sided(&a.shape), ta, &two_sided(&b.shape), tb, 0.).point_count
                 > 0
         });
@@ -505,12 +486,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             // Quarantine can withdraw a pair during finalization.
             if let Some(c) = self.pair_contact(pair.a.0, pair.b.0) {
                 let impulse = impact.unwrap_or_else(|| c.impulse());
-                if pair.continuous
-                    || c.touching
-                    || impulse.load != 0.
-                    || impulse.friction != 0.
-                    || impulse.rolling != 0.
-                {
+                if baryx_core::hooks::should_publish_solved_contact(
+                    pair.continuous,
+                    c.touching,
+                    impulse.load != 0. || impulse.friction != 0. || impulse.rolling != 0.,
+                ) {
                     hooks.on_contact_solved(pair, impulse);
                 }
             }

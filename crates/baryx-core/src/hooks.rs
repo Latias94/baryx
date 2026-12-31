@@ -29,6 +29,83 @@ pub enum ContactResponseMode {
     Ignore,
 }
 
+impl ContactResponseMode {
+    /// Applies the `enabled = false` toggle without suppressing explicit [`Self::Sensor`] mode.
+    #[inline]
+    pub const fn normalize(self, enabled: bool) -> Self {
+        if !enabled && matches!(self, Self::Solve) {
+            Self::Ignore
+        } else {
+            self
+        }
+    }
+
+    /// Returns `true` when solver impulses should be generated for this contact.
+    #[inline]
+    pub const fn solves(self, enabled: bool) -> bool {
+        matches!(self.normalize(enabled), Self::Solve)
+    }
+}
+
+/// Validates a finite nonnegative hook scalar `<= max_value` before canonicalizing `-0.0`
+/// and flushing subnormals, ensuring tiny negative values (e.g. `-1e-25`) are rejected
+/// identically across 2D and 3D instead of silently flushing to `+0.0`.
+#[inline]
+pub fn validate_nonnegative_hook_scalar(value: f32, max_value: f32) -> Result<f32, PhysicsError> {
+    if !max_value.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if max_value < 0.0 {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    if !value.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if value < 0.0 || value > max_value {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    Ok(flush_subnormal_f32(value))
+}
+
+/// Validates a finite hook scalar in `[0.0, 1.0]` before canonicalizing `-0.0` and flushing
+/// subnormals.
+#[inline]
+pub fn validate_unit_hook_scalar(value: f32) -> Result<f32, PhysicsError> {
+    validate_nonnegative_hook_scalar(value, 1.0)
+}
+
+/// Validates a finite signed hook scalar with `|value| <= max_abs` before canonicalizing
+/// `-0.0` and flushing subnormals.
+#[inline]
+pub fn validate_signed_hook_scalar(value: f32, max_abs: f32) -> Result<f32, PhysicsError> {
+    if !max_abs.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if max_abs < 0.0 {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    if !value.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if value < -max_abs || value > max_abs {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    Ok(flush_subnormal_f32(value))
+}
+
+/// Returns `true` when an opted-in solved contact should publish `on_contact_solved`.
+///
+/// Non-touching speculative manifolds with zero impulse stay silent, while continuous
+/// impacts and touching contacts always publish.
+#[inline]
+pub const fn should_publish_solved_contact(
+    continuous: bool,
+    touching: bool,
+    has_nonzero_impulse: bool,
+) -> bool {
+    continuous || touching || has_nonzero_impulse
+}
+
 /// Per-side inverse mass and inertia multipliers for one contact.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
@@ -102,26 +179,14 @@ impl ContactMassScale {
     /// identically across 2D and 3D instead of silently flushing to `+0.0`.
     #[inline]
     pub fn validate_and_normalize(self, max_scale: f32) -> Result<Self, PhysicsError> {
-        if !max_scale.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        if max_scale < 0.0 {
-            return Err(PhysicsError::InvalidParameter);
-        }
-        let check_one = |v: f32| -> Result<f32, PhysicsError> {
-            if !v.is_finite() {
-                return Err(PhysicsError::NonFinite);
-            }
-            if v < 0.0 || v > max_scale {
-                return Err(PhysicsError::InvalidParameter);
-            }
-            Ok(flush_subnormal_f32(v))
-        };
         Ok(Self {
-            inv_mass: [check_one(self.inv_mass[0])?, check_one(self.inv_mass[1])?],
+            inv_mass: [
+                validate_nonnegative_hook_scalar(self.inv_mass[0], max_scale)?,
+                validate_nonnegative_hook_scalar(self.inv_mass[1], max_scale)?,
+            ],
             inv_inertia: [
-                check_one(self.inv_inertia[0])?,
-                check_one(self.inv_inertia[1])?,
+                validate_nonnegative_hook_scalar(self.inv_inertia[0], max_scale)?,
+                validate_nonnegative_hook_scalar(self.inv_inertia[1], max_scale)?,
             ],
         })
     }
@@ -181,5 +246,66 @@ mod tests {
         assert_eq!(norm.inv_mass[1].to_bits(), 0.0_f32.to_bits());
         assert_eq!(norm.inv_inertia[0], 1.0e-20);
         assert_eq!(norm.inv_inertia[1], 1.0);
+    }
+
+    #[test]
+    fn hook_policy_and_scalar_helpers_enforce_ssot_contracts() {
+        assert_eq!(
+            ContactResponseMode::Solve.normalize(false),
+            ContactResponseMode::Ignore
+        );
+        assert_eq!(
+            ContactResponseMode::Sensor.normalize(false),
+            ContactResponseMode::Sensor
+        );
+        assert_eq!(
+            ContactResponseMode::Ignore.normalize(true),
+            ContactResponseMode::Ignore
+        );
+        assert!(ContactResponseMode::Solve.solves(true));
+        assert!(!ContactResponseMode::Solve.solves(false));
+        assert!(!ContactResponseMode::Sensor.solves(true));
+
+        assert_eq!(
+            validate_nonnegative_hook_scalar(-1.0e-25, 1.0e6),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(
+            validate_nonnegative_hook_scalar(-0.0, 1.0e6)
+                .unwrap()
+                .to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            validate_unit_hook_scalar(-1.0e-25),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(
+            validate_unit_hook_scalar(1.0 + 1.0e-6),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(
+            validate_signed_hook_scalar(-1.0e-25, 1.0e6)
+                .unwrap()
+                .to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            validate_signed_hook_scalar(-1.0e6 - 1.0, 1.0e6),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(
+            validate_signed_hook_scalar(f32::NAN, 1.0e6),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(
+            validate_signed_hook_scalar(0.0, -1.0),
+            Err(PhysicsError::InvalidParameter)
+        );
+
+        assert!(!should_publish_solved_contact(false, false, false));
+        assert!(should_publish_solved_contact(true, false, false));
+        assert!(should_publish_solved_contact(false, true, false));
+        assert!(should_publish_solved_contact(false, false, true));
     }
 }

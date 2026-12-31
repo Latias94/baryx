@@ -786,15 +786,24 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let target_arm = other_sweep.offset;
         let tf = other_sweep.start;
         let rear = target.one_way.is_some_and(|p| {
-            hooks::behind(
-                target,
-                tf,
-                moving,
-                start,
-                p,
-                &self.bodies,
-                self.local_origin(),
-            )
+            let (ts, tm) = if Pos::DOUBLE {
+                (
+                    Transform2 {
+                        p: Vec2::ZERO,
+                        q: tf.q,
+                    },
+                    Transform2 {
+                        p: sweep
+                            .fixture_position
+                            .relative(other_sweep.fixture_position)
+                            .sub_to_f32(DVec2::ZERO),
+                        q: start.q,
+                    },
+                )
+            } else {
+                (tf, start)
+            };
+            hooks::behind(target, ts, moving, tm, p, &self.bodies, self.local_origin())
         });
         let rel = delta - motion.delta;
         // Rotation of a centered disk changes surface velocity but cannot
