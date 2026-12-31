@@ -1,22 +1,39 @@
 // Every non-root internal node appears exactly once in a parent lane.
 // A point (or a line in 3D) has zero cost at every level.
-fn tree_cost(tree: &Tree) -> f64 {
+// Returns `(q1, raw, q3)`:
+// - `q1 = sum(S_i / S_root)` catches global in-place scrambling while staying
+//   invariant to uniform expansion.
+// - `raw = sum(S_i)` paired with `q3 = sum((S_i / S_root)^3)` catches subset/outlier
+//   scrambling that stretches internal ancestors to `~S_root` (both `raw` and `q3`
+//   spike), while remaining completely invariant to uniform radial expansion
+//   (where `q1` and `q3` stay unchanged) and avoiding false triggers on moderate
+//   in-place churn (where `raw` stays below 4x).
+fn tree_metrics(tree: &Tree) -> (f64, f64, f64) {
     if tree.node_count() < 2 {
-        return 0.0;
+        return (0.0, 0.0, 0.0);
     }
     let root = surface_cost(tree.root_bounds());
     if root <= 0.0 {
-        return 0.0;
+        return (0.0, 0.0, 0.0);
     }
-    let mut cost = 0.0;
+    let mut sum = 0.0;
+    let mut cube = 0.0;
     for node in tree.nodes() {
         for (slot, &child) in node.child_id.iter().enumerate() {
             if child & IS_LEAF_BIT == 0 {
-                cost += surface_cost(bounds(node, slot));
+                let s = surface_cost(bounds(node, slot));
+                sum += s;
+                let r = s / root;
+                cube += r * r * r;
             }
         }
     }
-    cost / root
+    (sum / root, sum, cube)
+}
+
+#[cfg(test)]
+fn tree_cost(tree: &Tree) -> f64 {
+    tree_metrics(tree).0
 }
 
 impl Manager {
@@ -30,12 +47,15 @@ impl Manager {
             return false;
         }
         self.dirty_paths = 0;
-        let baseline = if self.quality_leaves < 32 {
-            0.0
-        } else {
-            self.quality_cost * (count as f64 / self.quality_leaves as f64)
-        };
-        tree_cost(&self.front) > baseline * 4.0
+        let (q1, raw, q3) = tree_metrics(&self.front);
+        if self.quality_leaves < 32 {
+            return q1 > 0.0;
+        }
+        let scale = count as f64 / self.quality_leaves as f64;
+        let baseline = self.quality_cost * scale;
+        let raw_baseline = self.quality_raw * scale;
+        let peak_baseline = crate::math::max_f64(self.quality_peak, 1.0);
+        q1 > baseline * 4.0 || (raw > raw_baseline * 4.0 && q3 > peak_baseline * 2.0)
     }
 }
 

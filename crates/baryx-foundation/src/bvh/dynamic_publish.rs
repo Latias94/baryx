@@ -77,7 +77,10 @@ impl Manager {
             reserve_growth(&mut other.leaves, cap);
             self.changes.replay(t, other);
         }
-        self.quality_cost = tree_cost(&self.front);
+        let (q1, raw, q3) = tree_metrics(&self.front);
+        self.quality_cost = q1;
+        self.quality_raw = raw;
+        self.quality_peak = q3;
         self.quality_leaves = self.active.len();
         self.dirty_paths = 0;
     }

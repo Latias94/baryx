@@ -410,6 +410,35 @@ mod incremental_tests {
         manager.validate_invariants().unwrap();
     }
 
+    #[test]
+    fn watchdog_rebuilds_when_outlier_subset_bloats_internal_subtrees() {
+        let mut manager = Manager::default();
+        let mut ids = Vec::with_capacity(128);
+        for i in 0..128 {
+            ids.push(
+                manager
+                    .insert_proxy(point(i as f32 * 3.), Vector::ZERO, CollisionFilter::ALL, i, i.into())
+                    .unwrap(),
+            );
+        }
+        manager.commit_updates(1.);
+        let initial_rebuilds = manager.rebuild_count();
+        // Drive 12 leaves in opposite directions across a wide span while leaving 116 clustered.
+        for step in 1..=12 {
+            let span = step as f32 * 400.;
+            for (i, &id) in ids.iter().enumerate().take(12) {
+                let x = if i % 2 == 0 { span } else { -span };
+                manager.update_leaf(id, point(x)).unwrap();
+            }
+            manager.commit_updates(1.);
+        }
+        assert!(
+            manager.rebuild_count() > initial_rebuilds,
+            "outlier subset bloating internal subtrees must trigger SAH rebalance"
+        );
+        manager.validate_invariants().unwrap();
+    }
+
     fn assert_same_layout(a: &Tree, b: &Tree) {
         let bits = |area: Area| (vector_bits(area.min), vector_bits(area.max));
         assert_eq!(bits(a.root_bounds()), bits(b.root_bounds()));

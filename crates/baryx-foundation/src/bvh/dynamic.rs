@@ -43,6 +43,8 @@ pub struct Manager {
     changes: Changes,
     rebuilds: u64,
     quality_cost: f64,
+    quality_raw: f64,
+    quality_peak: f64,
     quality_leaves: usize,
     dirty_paths: usize,
     links: Topology,
@@ -487,6 +489,8 @@ impl Manager {
         dst.rebuilds = self.rebuilds;
         dst.margin = self.margin;
         dst.quality_cost = self.quality_cost;
+        dst.quality_raw = self.quality_raw;
+        dst.quality_peak = self.quality_peak;
         dst.quality_leaves = self.quality_leaves;
         dst.dirty_paths = self.dirty_paths;
         dst.topology_dirty = self.topology_dirty;
