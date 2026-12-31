@@ -525,11 +525,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::NonFinite);
         }
         for idx in 0..self.bodies.len() {
-            if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
-                && !self.bodies[idx].quarantined
-            {
+            if self.body_slots.get(idx).is_some_and(|s| s.is_alive()) {
                 let b = &self.bodies[idx];
-                self.validate_body_pose(idx, b.transform.p - delta, b.transform.q)?;
+                if !b.quarantined {
+                    self.validate_body_pose(idx, b.transform.p - delta, b.transform.q)?;
+                }
                 if !(b.transform.p - delta).is_finite()
                     || !(b.prev_transform.p - delta).is_finite()
                     || !(b.world_center - delta).is_finite()
@@ -544,9 +544,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             |_, _, _, m| (m.prev_pose.p - delta, m.pose.p - delta),
         )?;
         for idx in 0..self.bodies.len() {
-            if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
-                && !self.bodies[idx].quarantined
-            {
+            if self.body_slots.get(idx).is_some_and(|s| s.is_alive()) {
                 let b = &mut self.bodies[idx];
                 b.transform.p -= delta;
                 b.prev_transform.p -= delta;

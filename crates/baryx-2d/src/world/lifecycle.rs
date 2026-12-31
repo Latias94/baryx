@@ -402,7 +402,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             shape.enable_contact_hooks = enabled;
             self.wake_body_internal(owner);
             self.wake_shape_contact_neighbors(id);
-            self.wake_shape_footprint(id.index);
+            self.wake_shape_footprint_filtered(id.index, self.shapes[id.index as usize].filter);
             self.resume_contacts();
         }
         Ok(())

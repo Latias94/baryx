@@ -1,5 +1,23 @@
 //! Support envelopes and penetration limits for constant-twist motion.
 use super::*;
+
+// Broadphase still uses the solver frame. Enclose the wide endpoint outwards.
+pub(super) fn fixture_bounds<P: WorldPos2>(
+    s: &ShapeRecord2d,
+    tf: Transform2,
+    p: WidePosition2d,
+    origin: DVec2,
+) -> Aabb2 {
+    if !P::DOUBLE {
+        return s.shape.compute_aabb(tf);
+    }
+    let local = s.shape.compute_aabb(Transform2 {
+        p: Vec2::ZERO,
+        q: tf.q,
+    });
+    Aabb2::from_f64_offset(local, p.relative(origin.into()))
+}
+
 pub(super) fn width(s: &Shape2d) -> f32 {
     match s.primitive() {
         Shape2d::Circle(c) => 2. * c.radius,

@@ -1440,3 +1440,4 @@ fn quarantine_rebuild_commits_zero_duration_sleep_in_slot_order() {
 }
 
 mod fixture_edits;
+mod symmetry;

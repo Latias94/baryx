@@ -290,6 +290,10 @@ fn core_topology<Pos: WorldPos2>(w: &World2dCore<Pos>, mode: Mode<'_>) -> Result
             }
         }
         live_joints += usize::from(j.alive);
+        d.validate_limits()?;
+        if !d.hertz.is_finite() || !d.damping_ratio.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
         if d.hertz < 0.
             || d.damping_ratio < 0.
             || (matches!(d.kind, JointKind2d::Filter) && d.collide_connected)
@@ -321,6 +325,9 @@ fn core_topology<Pos: WorldPos2>(w: &World2dCore<Pos>, mode: Mode<'_>) -> Result
         }
         if slot.is_alive() {
             live_bodies += 1;
+            if b.extra_substeps > 64 || b.extra_solver_iterations > 64 {
+                return Err(InvalidParameter);
+            }
             if !b.transform.p.is_finite()
                 || !b.transform.q.is_finite()
                 || !b.lin_vel.is_finite()

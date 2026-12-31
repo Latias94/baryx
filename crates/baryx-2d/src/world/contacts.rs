@@ -1233,17 +1233,7 @@ impl<Pos: WorldPos2> BodyStore<Pos> {
     ) -> (precision::WidePosition2d, Transform2, Transform2) {
         let a = self.fixture_frame(sa.body_id.index as usize, origin, previous);
         let b = self.fixture_frame(sb.body_id.index as usize, origin, previous);
-        let anchor = a.wide_position(sa.local_transform.p);
-        let delta = b.wide_position(sb.local_transform.p).relative(anchor);
-        let ta = Transform2 {
-            p: Vec2::ZERO,
-            q: a.body.q * sa.local_transform.q,
-        };
-        let tb = Transform2 {
-            p: delta.sub_to_f32(DVec2::ZERO),
-            q: b.body.q * sb.local_transform.q,
-        };
-        (anchor, ta, tb)
+        a.relative_pair(sa, b, sb)
     }
 
     pub(super) fn relative_fixture_pair(

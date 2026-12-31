@@ -386,6 +386,35 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         )
     }
 
+    fn swept_fixture(&self, s: &ShapeRecord2d) -> (Transform2, WidePosition2d) {
+        let st = self.motion(s.body_id.index as usize).0;
+        self.sweep_pose(s, st.delta_rot, st.delta_pos)
+    }
+
+    fn swept_pose(&self, s: &ShapeRecord2d) -> Transform2 {
+        self.swept_fixture(s).0
+    }
+
+    // Re-read motion after each projection. The next pair must see the correction.
+    fn swept_fixture_pair(
+        &self,
+        sa: &ShapeRecord2d,
+        sb: &ShapeRecord2d,
+    ) -> (WidePosition2d, Transform2, Transform2) {
+        let (mut ta, a) = self.swept_fixture(sa);
+        let (mut tb, b) = self.swept_fixture(sb);
+        if Pos::DOUBLE {
+            ta.p = Vec2::ZERO;
+            tb.p = b.relative(a).sub_to_f32(DVec2::ZERO);
+        }
+        (a, ta, tb)
+    }
+
+    fn swept_bounds(&self, s: &ShapeRecord2d) -> Aabb2 {
+        let (tf, p) = self.swept_fixture(s);
+        swept::fixture_bounds::<Pos>(s, tf, p, self.local_origin())
+    }
+
     // Solver displacement is the full prediction in free flight, then the
     // committed prefix at a slide's start or at the final parked pose.
     fn remaining_motion(&self, i: usize, elapsed: f32) -> Motion {
@@ -422,7 +451,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let mut id = self.bodies[body_idx].first_shape;
         while let Some(s) = self.shapes.get(id as usize) {
             if s.alive {
-                let a = s.shape.compute_aabb(self.swept_pose(s));
+                let a = self.swept_bounds(s);
                 out = Aabb2::new(out.min.min(a.min), out.max.max(a.max));
             }
             id = s.next_body_shape;

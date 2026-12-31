@@ -182,7 +182,6 @@ fn fill_world_2d<P: baryx_2d::WorldPos2>(
     use baryx_2d::Shape2d;
     use baryx_core::solver_sets::BodyType;
     use baryx_foundation::math::max_f32;
-    let local_origin = world.local_origin();
     let hybrid = P::DOUBLE;
     let stats = world.stats();
     let prof = world.step_profile();
@@ -312,10 +311,10 @@ fn fill_world_2d<P: baryx_2d::WorldPos2>(
     debug_assert!(out.bodies.windows(2).all(|pair| pair[0].id < pair[1].id));
     out.contacts.clear();
     out.contacts.reserve(stats.contact_point_count);
-    world.visit_contact_manifolds(|_, _, m| {
+    world.visit_relative_contacts(origin, |_, _, m| {
         for p in m.points() {
             out.contacts.push(LiveInspectorContact {
-                point: xy(local_origin.offset(p.point).sub_to_f32(origin)),
+                point: xy(p.point),
                 normal: xy(m.normal),
                 normal_impulse: p.normal_impulse,
             });
@@ -646,6 +645,35 @@ mod tests {
             capture_live_frame_2d(&world, "zero", 0.01).unwrap(),
             capture_live_frame_2d_relative(&world, DVec2::ZERO, "zero", 0.01).unwrap()
         );
+    }
+
+    #[cfg(all(feature = "2d", feature = "f64-world"))]
+    #[test]
+    fn contact_and_circle_centers_share_the_display_origin() {
+        use baryx_2d::{BodyDesc2d, Circle2d, Shape2d, ShapeDesc2d, World2dF64};
+        use baryx_foundation::math::{DVec2, Vec2};
+
+        let origin = DVec2::new(50_000., 0.);
+        let mut w =
+            World2dF64::try_with_origin(DVec2::ZERO, Vec2::ZERO, Default::default()).unwrap();
+        for (y, desc) in [
+            (0., BodyDesc2d::static_at(Vec2::ZERO)),
+            (1., BodyDesc2d::dynamic_at(Vec2::ZERO)),
+        ] {
+            let id = w.create_body_f64(DVec2::new(50_000.001, y), desc).unwrap();
+            w.attach_shape(
+                id,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        w.step(0.01).unwrap();
+        let frame = capture_live_frame_2d_f64(&w, origin, "contacts", 0.01).unwrap();
+        assert_eq!(frame.contacts.len(), 1);
+        assert_eq!(frame.contacts[0].point[0], 0.001);
+        for body in &frame.bodies {
+            assert_eq!(frame.contacts[0].point[0], body.center()[0]);
+        }
     }
 
     #[cfg(all(feature = "2d", feature = "f64-world"))]

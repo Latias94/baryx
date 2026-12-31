@@ -334,13 +334,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<(), PhysicsError> {
         if bodies < self.body_count()
             || shapes < self.shape_ids.live_count()
-            || pairs < self.candidate_pairs.len()
             || [bodies, shapes, pairs]
                 .into_iter()
                 .any(|n| n > baryx_core::MAX_DENSE_SLOTS)
             || pages > 8192
         {
             return Err(PhysicsError::InvalidParameter);
+        }
+        if pairs < self.candidate_pairs.len() {
+            return Err(PhysicsError::CapacityExceeded);
         }
         self.count_awake_candidate_pairs_up_to(pairs)?;
         Ok(())
