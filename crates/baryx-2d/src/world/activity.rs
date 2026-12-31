@@ -276,7 +276,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if self.pair_table.is_empty() {
             self.candidate_pairs.clear();
             self.islands.raw_pairs.clear();
-            return Ok(());
+            return self.include_sleeping_hook_overlaps();
         }
         // The tree's extra margin is historical. Only exact padded overlaps may
         // enter the canonical pair stream, including immediately after rollback.
@@ -359,6 +359,33 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         } else {
             self.candidate_pairs.extend_from_slice(raw);
         }
+        self.include_sleeping_hook_overlaps()
+    }
+
+    // Solid fixtures have no inactive sensor proxy. Keep an existing hook overlap
+    // in the live stream even if both owners have since gone to sleep.
+    fn include_sleeping_hook_overlaps(&mut self) -> Result<(), PhysicsError> {
+        if self.bodies.sleeping_count() == 0 {
+            return Ok(());
+        }
+        let original = self.candidate_pairs.len();
+        let limit = self.limits.map_or(usize::MAX, |l| l.2);
+        for c in &self.contacts {
+            if !c.has_manifold
+                && c.is_sensor
+                && !c.retired
+                && !self.bodies[c.body_a.index as usize].awake
+                && !self.bodies[c.body_b.index as usize].awake
+            {
+                if self.candidate_pairs.len() >= limit {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
+                self.candidate_pairs.push((c.key.shape_a, c.key.shape_b));
+            }
+        }
+        if original > 0 && self.candidate_pairs.len() != original {
+            self.candidate_pairs.sort_unstable();
+        }
         Ok(())
     }
 
@@ -366,13 +393,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let mut current = 0;
         for i in 0..self.next_contacts.len() {
             let old = &self.next_contacts[i];
-            if old.is_sensor || !old.touching {
+            if (old.is_sensor && old.has_manifold) || !old.touching {
                 continue;
             }
             while current < self.contacts.len() && self.contacts[current].key < old.key {
                 current += 1
             }
-            if self.contacts.get(current).is_none_or(|c| c.key != old.key) {
+            let solid = self
+                .contacts
+                .get(current)
+                .is_some_and(|c| c.key == old.key && !c.is_sensor);
+            let was_solid = !old.is_sensor;
+            if solid != was_solid {
                 let (a, b) = (old.body_a, old.body_b);
                 self.wake_body_internal(a.index as usize);
                 self.wake_body_internal(b.index as usize);

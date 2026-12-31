@@ -231,6 +231,8 @@ pub struct ShapeDesc2d {
     pub is_sensor: bool,
     /// If `true`, emits `ContactEventKind::Hit` on impacts.
     pub enable_hit_events: bool,
+    /// Opt this shape into contact edits and ordered pre-solve callbacks.
+    pub enable_contact_hooks: bool,
     /// Opaque 64-bit caller metadata.
     pub user_data: u64,
 }
@@ -253,6 +255,7 @@ impl ShapeDesc2d {
             filter: CollisionFilter::ALL,
             is_sensor: false,
             enable_hit_events: false,
+            enable_contact_hooks: false,
             user_data: 0,
         }
     }
@@ -426,6 +429,8 @@ pub(crate) struct ShapeRecord2d {
     pub is_sensor: bool,
     /// Emit impact hit events.
     pub enable_hit_events: bool,
+    /// Opt this shape into contact edits and ordered pre-solve callbacks.
+    pub enable_contact_hooks: bool,
     /// Caller metadata.
     pub user_data: u64,
     /// Cached world-space AABB.
@@ -457,6 +462,7 @@ impl Default for ShapeRecord2d {
             filter: CollisionFilter::ALL,
             is_sensor: false,
             enable_hit_events: false,
+            enable_contact_hooks: false,
             user_data: 0,
             aabb: Aabb2::EMPTY,
             next_body_shape: u32::MAX,

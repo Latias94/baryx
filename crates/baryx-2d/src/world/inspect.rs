@@ -156,7 +156,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Visit cached narrowphase manifolds, including sleeping contacts.
     pub fn visit_contact_manifolds(&self, mut f: impl FnMut(ShapeId, ShapeId, &Manifold2d)) {
         for c in self.contacts.iter().chain(&self.sleeping_contacts) {
-            if !c.retired {
+            if !c.retired && c.has_manifold {
                 f(c.shape_a, c.shape_b, &c.manifold);
             }
         }
@@ -416,7 +416,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         if flags.contacts || flags.contact_impulses {
             for (ci, c) in self.contacts.iter().enumerate() {
-                if c.retired {
+                if c.retired || !c.has_manifold {
                     continue;
                 }
                 let color = if flags.graph_colors {
@@ -427,7 +427,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.draw_contact_2d(c, clip, flags, color, &body_pos, sink);
             }
             for c in &self.sleeping_contacts {
-                if c.retired {
+                if c.retired || !c.has_manifold {
                     continue;
                 }
                 let color = if flags.graph_colors {
@@ -554,7 +554,7 @@ impl<P: WorldPos2> World2dCore<P> {
             .contacts
             .iter()
             .chain(&self.sleeping_contacts)
-            .filter(|c| !c.retired)
+            .filter(|c| !c.retired && c.has_manifold)
         {
             let witness = |id: BodyId, anchor: Vec2| {
                 self.body_offset(id, anchor, origin).sub_to_f32(DVec2::ZERO)

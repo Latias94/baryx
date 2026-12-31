@@ -220,6 +220,9 @@ fn f64_restore_clears_branch_previous_positions() {
 const DT: f32 = 1. / 60.;
 struct Hooks;
 impl PhysicsHooks2d for Hooks {
+    fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+        baryx_2d::ContactHookScope::All
+    }
     fn ordered_pre_solve(&self, _: ContactContext2d, _: &mut SolverContact2d, latch: &mut u64) {
         *latch += 1;
     }

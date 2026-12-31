@@ -87,6 +87,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.targets.clear();
         self.record_stage_digest(self.step_index, DeterminismStage::PostSleepAndEvents);
         Pos::publish(self);
+        self.publish_solved(hooks);
         Ok(())
     }
 
@@ -232,7 +233,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         loop {
             if let Some(hooks) = hooks {
                 self.modify_contacts(hooks)?;
-                self.islands.all_matched = false;
+                self.islands.all_matched &= self.hook_cache.is_empty();
             }
             // A one-to-one merge already proves no support vanished before hooks.
             if !self.islands.all_matched {

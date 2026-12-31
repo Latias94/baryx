@@ -383,6 +383,30 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> Result<(), PhysicsError> {
         self.edit_fixture(id, false, |d| d.filter = f)
     }
+    /// Opt a live fixture into contact hooks and wake affected sleeping supports.
+    pub fn set_shape_contact_hooks(
+        &mut self,
+        id: ShapeId,
+        enabled: bool,
+    ) -> Result<(), PhysicsError> {
+        if !self.shape_ids.is_valid(id.index, id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let shape = &mut self.shapes[id.index as usize];
+        let owner = shape.body_id.index as usize;
+        if self.bodies[owner].quarantined {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if shape.enable_contact_hooks != enabled {
+            Arc::make_mut(&mut self.shape_revision);
+            shape.enable_contact_hooks = enabled;
+            self.wake_body_internal(owner);
+            self.wake_shape_contact_neighbors(id);
+            self.wake_shape_footprint(id.index);
+            self.resume_contacts();
+        }
+        Ok(())
+    }
     /// Change sensor participation. Clear one-way behavior before enabling a sensor.
     pub fn set_shape_sensor(&mut self, id: ShapeId, sensor: bool) -> Result<(), PhysicsError> {
         if self.shape_ids.is_valid(id.index, id.generation)

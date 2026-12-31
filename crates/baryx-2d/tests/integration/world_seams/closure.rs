@@ -300,6 +300,9 @@ struct Edit {
     disable: bool,
 }
 impl PhysicsHooks2d for Edit {
+    fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+        baryx_2d::ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, c: ContactContext2d, out: &mut SolverContact2d) {
         if c.continuous == self.continuous {
             out.enabled = !self.disable;
@@ -387,6 +390,9 @@ fn disabled_support_wakes_sleeping_box() {
 fn disabled_pair_latch_survives_until_separation() {
     struct Latch(u64);
     impl PhysicsHooks2d for Latch {
+        fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+            baryx_2d::ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
             assert_eq!(out.latch_state, self.0);
             out.latch_state += 1;

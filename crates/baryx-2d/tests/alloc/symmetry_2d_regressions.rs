@@ -476,6 +476,9 @@ fn fixture_edits() {
 }
 struct Hooks;
 impl PhysicsHooks2d for Hooks {
+    fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+        baryx_2d::ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, _pair: ContactContext2d, contact: &mut SolverContact2d) {
         contact.friction = 0.25;
     }

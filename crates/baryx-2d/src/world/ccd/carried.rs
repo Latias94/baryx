@@ -154,14 +154,25 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hooks: &dyn PhysicsHooks2d,
     ) -> Result<(), PhysicsError> {
         let cached = self.hook_cache.len();
-        let mut disabled_changed = false;
+        let disabled = self.disabled_pairs.len();
+        let scope = hooks.hook_scope();
         for &(a, b) in slice {
             let key = ContactKey2d::new(a, b);
+            if !hooks::dispatch(scope, &self.shapes, key) {
+                continue;
+            }
             if let Ok(i) = self.hook_cache[..cached].binary_search_by_key(&key, |e| e.0) {
-                if !self.hook_cache[i].1.enabled && self.disabled_pairs.binary_search(&key).is_err()
-                {
+                let out = self.hook_cache[i].1;
+                if !out.solves() && self.disabled_pairs[..disabled].binary_search(&key).is_err() {
+                    if out.mode == ContactResponseMode::Sensor {
+                        let sid_a =
+                            ShapeId::from_raw(a, self.shape_ids.generation_of(a).unwrap_or(0));
+                        let sid_b =
+                            ShapeId::from_raw(b, self.shape_ids.generation_of(b).unwrap_or(0));
+                        self.sweep_sensor_hits
+                            .push(self.hook_sensor_hit(sid_a, sid_b, 1.));
+                    }
                     self.disabled_pairs.push(key);
-                    disabled_changed = true;
                 }
                 continue;
             }
@@ -182,18 +193,21 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 continuous: false,
             };
             let mut out = self.mix_contact_material(sa, sb);
-            out.validate()?;
+            out.validate_material()?;
             self.run_impact_hooks(hooks, pair, &mut out)?;
+            if out.mode == ContactResponseMode::Sensor {
+                self.sweep_sensor_hits
+                    .push(self.hook_sensor_hit(sid_a, sid_b, 1.));
+            }
             self.hook_cache.push((key, out));
-            if !out.enabled && self.disabled_pairs.binary_search(&key).is_err() {
+            if !out.solves() {
                 self.disabled_pairs.push(key);
-                disabled_changed = true;
             }
         }
         if self.hook_cache.len() > cached {
             self.hook_cache.sort_unstable_by_key(|e| e.0);
         }
-        if disabled_changed {
+        if disabled != self.disabled_pairs.len() {
             self.disabled_pairs.sort_unstable();
             self.disabled_pairs.dedup();
         }
@@ -204,7 +218,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn project_carried_pairs(
         &mut self,
         slice: &[(u32, u32)],
-        has_hooks: bool,
+        scope: Option<ContactHookScope>,
         static_pass: Option<bool>,
         next_mask: &mut [bool],
         next_list: &mut Vec<usize>,
@@ -212,7 +226,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     ) -> f32 {
         let mut worst = 0.0_f32;
         for &(a, b) in slice {
-            if has_hooks
+            if scope.is_some()
                 && self
                     .disabled_pairs
                     .binary_search(&ContactKey2d::new(a, b))
@@ -240,8 +254,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let tb = self.swept_pose(sb);
             let enc_a = self.solver_scratch.body_to_encoded[bi_a];
             let enc_b = self.solver_scratch.body_to_encoded[bi_b];
-            let ma = self.bodies[bi_a].mobility();
-            let mb = self.bodies[bi_b].mobility();
+            let mut ma = self.bodies[bi_a].mobility();
+            let mut mb = self.bodies[bi_b].mobility();
             if ma + mb == Vec2::ZERO
                 || !sa
                     .shape
@@ -258,9 +272,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 .fold(0., max_f32);
             let excess = depth - penetration_budget(&sa.shape, &sb.shape, self.config.linear_slop);
             if excess > 0. {
-                if has_hooks {
-                    let key = ContactKey2d::new(a, b);
-                    if self.hook_cache.binary_search_by_key(&key, |e| e.0).is_err() {
+                let key = ContactKey2d::new(a, b);
+                if scope.is_some_and(|s| hooks::dispatch(s, &self.shapes, key)) {
+                    if let Ok(index) = self.hook_cache.binary_search_by_key(&key, |e| e.0) {
+                        let scale = self.hook_cache[index].1.mass_scale;
+                        ma = ma * scale.inv_mass[0];
+                        mb = mb * scale.inv_mass[1];
+                    } else {
                         // Pair became overlapping mid-iteration after an earlier projection;
                         // defer shifting until the next pass runs hooks in canonical order.
                         worst = max_f32(worst, excess);
@@ -733,7 +751,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 worst,
                 self.project_carried_pairs(
                     &state.wall_pairs,
-                    hooks.is_some(),
+                    hooks.map(PhysicsHooks2d::hook_scope),
                     None,
                     &mut state.next_mask,
                     &mut state.next_list,
@@ -768,7 +786,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         worst,
                         self.project_carried_pairs(
                             &pairs[base..],
-                            hooks.is_some(),
+                            hooks.map(PhysicsHooks2d::hook_scope),
                             Some(static_pass),
                             &mut state.next_mask,
                             &mut state.next_list,
@@ -810,7 +828,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         iter_worst,
                         self.project_carried_pairs(
                             &pairs[base..],
-                            hooks.is_some(),
+                            hooks.map(PhysicsHooks2d::hook_scope),
                             Some(static_pass),
                             &mut state.next_mask,
                             &mut state.next_list,

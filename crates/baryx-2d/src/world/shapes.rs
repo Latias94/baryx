@@ -57,6 +57,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             filter: desc.filter,
             is_sensor: desc.is_sensor,
             enable_hit_events: desc.enable_hit_events,
+            enable_contact_hooks: desc.enable_contact_hooks,
             user_data: desc.user_data,
             aabb,
             next_body_shape: body.first_shape,

@@ -90,12 +90,24 @@ fn contacts(w: &World2dCore<impl WorldPos2>, mode: Mode<'_>) -> Result<(), Physi
             {
                 return Err(InvalidHandle);
             }
-            if !c.has_manifold
+            // Hook overlaps retain geometric witnesses for lifecycle and rollback only.
+            let hook_sensor = !c.has_manifold && c.is_sensor && !a.is_sensor && !b.is_sensor;
+            if (!c.has_manifold && !hook_sensor)
+                || (hook_sensor
+                    && (c.last_h != 0.
+                        || c.total_normal_impulse != 0.
+                        || c.max_approach_speed != 0.
+                        || c.manifold.rolling_impulse != 0.
+                        || !c.manifold.points().iter().any(|p| p.separation <= 0.)
+                        || c.manifold
+                            .points()
+                            .iter()
+                            .any(|p| p.normal_impulse != 0. || p.tangent_impulse != 0.)))
                 || c.manifold.point_count == 0
                 || c.friction < 0.
                 || c.rolling_resistance < 0.
                 || !(0.0..=1.).contains(&c.restitution)
-                || c.is_sensor != (a.is_sensor || b.is_sensor)
+                || c.is_sensor != (a.is_sensor || b.is_sensor || hook_sensor)
                 || c.sensor_is_b != w.sensor_is_b(c.key)
                 || (c.is_sensor && !c.touching)
                 || c.enable_hit_events != (a.enable_hit_events || b.enable_hit_events)

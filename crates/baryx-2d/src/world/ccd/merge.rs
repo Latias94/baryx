@@ -13,12 +13,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         out.latch_state = hooks::latch_value(&self.latches, a, b);
         hooks.modify_solver_contacts(pair, out);
         out.validate()?;
-        if out.enabled {
-            let mut latch = out.latch_state;
-            hooks.ordered_pre_solve(pair, out, &mut latch);
-            out.latch_state = latch;
-            out.validate()?;
-        }
+        out.finish(hooks, pair, &self.bodies)?;
         hooks::set_latch(&mut self.latches, a, b, out.latch_state);
         Ok(())
     }
@@ -54,7 +49,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         mut impact: Impact,
         hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<Option<Impact>, PhysicsError> {
-        impact.material.validate()?;
+        impact.material.validate_material()?;
         let s = impact.surface;
         let owner = self.shapes[impact.trigger.index as usize].body_id;
         if hooks::passing(&self.passages, owner, s) {
@@ -64,9 +59,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.latch(owner, s, Some(impact.trigger));
             return Ok(None);
         }
-        if let Some(h) = hooks {
-            let (a, b) = (impact.a, impact.b);
-            let key = ContactKey2d::new(a.index, b.index);
+        let (a, b) = (impact.a, impact.b);
+        let key = ContactKey2d::new(a.index, b.index);
+        if let Some(h) = hooks
+            && hooks::dispatch(h.hook_scope(), &self.shapes, key)
+        {
             match self.cached_material(key) {
                 Some(material) => impact.material = material,
                 None => {
@@ -80,15 +77,54 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     self.stage_material(key, impact.material);
                 }
             }
-            if !impact.material.enabled {
+            if impact.material.mode == ContactResponseMode::Sensor {
+                self.sweep_sensor_hits
+                    .push(self.hook_sensor_hit(a, b, impact.hit.fraction));
+            }
+            if !impact.material.solves() {
                 return Ok(None);
             }
         }
         Ok(Some(impact))
     }
 
-    pub(super) fn record_ccd_contact(&mut self, impact: Impact, impulse: f32, approach: f32) {
+    pub(super) fn hook_sensor_hit(&self, a: ShapeId, b: ShapeId, toi: f32) -> SensorSweepHit {
+        SensorSweepHit {
+            toi,
+            sensor_shape: a,
+            visitor_shape: b,
+            sensor_idx: a.index,
+            visitor_idx: b.index,
+            sensor_body: self.shapes[a.index as usize].body_id,
+            visitor_body: self.shapes[b.index as usize].body_id,
+        }
+    }
+    pub(super) fn record_ccd_contact(
+        &mut self,
+        impact: Impact,
+        impulse: f32,
+        friction: f32,
+        approach: f32,
+    ) {
         let key = ContactKey2d::new(impact.a.index, impact.b.index);
+        if impact.material.report_solved {
+            let pair = ContactContext2d {
+                a: (impact.a, self.shapes[impact.a.index as usize].body_id),
+                b: (impact.b, self.shapes[impact.b.index as usize].body_id),
+                normal: impact.normal(),
+                continuous: true,
+            };
+            self.recasts.extra.solved.push((
+                pair,
+                Some(ContactImpulse2d {
+                    normal: pair.normal,
+                    load: impulse,
+                    point_loads: [impulse, 0.],
+                    friction,
+                    rolling: 0.,
+                }),
+            ));
+        }
         match self.contacts.binary_search_by_key(&key, |c| c.key) {
             Ok(idx) => {
                 let c = &mut self.contacts[idx];
@@ -105,8 +141,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     .next_contacts
                     .binary_search_by_key(&key, |c| c.key)
                     .ok()
-                    .is_some_and(|prev| self.next_contacts[prev].touching);
+                    .is_some_and(|prev| {
+                        self.next_contacts[prev].touching && !self.next_contacts[prev].is_sensor
+                    });
+                let mut manifold = impact.manifold();
+                // These impulses describe the impact only. A zero duration excludes
+                // them from the next discrete warm start.
+                manifold.points[0].normal_impulse = impulse;
+                manifold.points[0].tangent_impulse = friction;
                 self.ccd_contacts.push(ContactRecord2d {
+                    mass_scale: Default::default(),
                     last_h: 0.0,
                     retired: false,
                     key,
@@ -114,7 +158,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     shape_b: impact.b,
                     body_a: sa.body_id,
                     body_b: sb.body_id,
-                    manifold: impact.manifold(),
+                    manifold,
                     #[cfg(feature = "f64-world")]
                     point_error: Default::default(),
                     friction: impact.material.friction,
@@ -150,7 +194,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             let impulse = pending[next.1].total_normal_impulse;
             let speed = pending[next.1].max_approach_speed;
+            let tangent = pending[next.1].manifold.points[0].tangent_impulse;
             let first = &mut pending[first.1];
+            first.manifold.points[0].normal_impulse += impulse;
+            first.manifold.points[0].tangent_impulse += tangent;
             first.total_normal_impulse += impulse;
             first.max_approach_speed = max_f32(first.max_approach_speed, speed);
             true
@@ -201,6 +248,15 @@ impl Impact {
         }
     }
 
+    // CCD solves in moving/target order, which may reverse the hook's A/B order.
+    pub(super) fn moving_scale(&self) -> ContactMassScale2d {
+        if self.trigger == self.a {
+            self.material.mass_scale
+        } else {
+            self.material.mass_scale.reversed()
+        }
+    }
+
     pub(super) fn apply(
         self,
         a: &BodyData2d,
@@ -208,7 +264,12 @@ impl Impact {
         b: &BodyData2d,
         sb: &mut BodyState2d,
         threshold: f32,
-    ) -> Option<(f32, f32)> {
+    ) -> Option<(f32, f32, f32)> {
+        let scale = self.moving_scale();
+        let ma = a.inv_mass * scale.inv_mass[0];
+        let mb = b.inv_mass * scale.inv_mass[1];
+        let ia = a.inv_inertia * scale.inv_inertia[0];
+        let ib = b.inv_inertia * scale.inv_inertia[1];
         let n = self.hit.contact_normal;
         let (r, rt) = (self.arm, self.target_arm);
         let speed = |sa: &BodyState2d, sb: &BodyState2d| {
@@ -216,16 +277,16 @@ impl Impact {
         };
         let mass = |v: Vec2| {
             let (x, y) = (r.perp_dot(v), rt.perp_dot(v));
-            a.inverse_mass_along(v)
-                + b.inverse_mass_along(v)
-                + a.inv_inertia * x * x
-                + b.inv_inertia * y * y
+            crate::body::projected_mass(a.linear_locks.mask(Vec2::splat(ma)), v)
+                + crate::body::projected_mass(b.linear_locks.mask(Vec2::splat(mb)), v)
+                + ia * x * x
+                + ib * y * y
         };
         let apply = |sa: &mut BodyState2d, sb: &mut BodyState2d, axis: Vec2, impulse: f32| {
-            sa.lin_vel += a.linear_locks.mask(axis) * (a.inv_mass * impulse);
-            sa.ang_vel += r.perp_dot(axis) * a.inv_inertia * impulse;
-            sb.lin_vel -= b.linear_locks.mask(axis) * (b.inv_mass * impulse);
-            sb.ang_vel -= rt.perp_dot(axis) * b.inv_inertia * impulse;
+            sa.lin_vel += a.linear_locks.mask(axis) * (ma * impulse);
+            sa.ang_vel += r.perp_dot(axis) * ia * impulse;
+            sb.lin_vel -= b.linear_locks.mask(axis) * (mb * impulse);
+            sb.ang_vel -= rt.perp_dot(axis) * ib * impulse;
         };
         let vn = speed(sa, sb).dot(n);
         if vn < 0. && mass(n) > 0. {
@@ -239,7 +300,7 @@ impl Impact {
             let tangent = Vec2::new(n.y, -n.x);
             let limit = self.material.friction * impulse;
             if mass(tangent) == 0. {
-                return Some((impulse, -vn));
+                return Some((impulse, 0., -vn));
             }
             let jt = clamp_f32(
                 (self.material.tangent_velocity - speed(sa, sb).dot(tangent)) / mass(tangent),
@@ -247,7 +308,7 @@ impl Impact {
                 limit,
             );
             apply(sa, sb, tangent, jt);
-            return Some((impulse, -vn));
+            return Some((impulse, jt, -vn));
         }
         None
     }
@@ -291,6 +352,7 @@ fn repeated_toi_finds_cached_decisions_across_sorted_runs() {
             tangent_velocity: 0.,
             enabled: i % 2 == 0,
             latch_state: i.into(),
+            ..Default::default()
         };
         world.stage_material(key(i), material);
         for j in i..=35 {

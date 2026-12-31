@@ -54,6 +54,8 @@ pub(crate) struct ContactRecord2d {
     /// Low part of each published point after a double-precision frame change.
     #[cfg(feature = "f64-world")]
     pub point_error: [baryx_foundation::math::DVec2; 2],
+    /// Transient response for this tick. Never encoded or used for warm starting.
+    pub mass_scale: crate::ContactMassScale2d,
     /// Combined geometric-mean friction.
     pub friction: f32,
     /// Combined maximum restitution.
@@ -68,7 +70,7 @@ pub(crate) struct ContactRecord2d {
     pub touching: bool,
     /// Touched on the previous step (for Begin/End transitions).
     pub was_touching: bool,
-    /// `true` if either shape is a sensor.
+    /// `true` for a fixture sensor or a hook-generated overlap.
     pub is_sensor: bool,
     /// `true` when `is_sensor` and `shape_b` (rather than `shape_a`) is the sensor shape.
     pub sensor_is_b: bool,

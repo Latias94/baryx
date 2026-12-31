@@ -317,6 +317,7 @@ fn contact_read(r: &mut BinaryReader<'_>) -> Result<ContactRecord2d, PhysicsErro
     let sensor_is_b = read_bool(r)?;
     let enable_hit_events = read_bool(r)?;
     Ok(ContactRecord2d {
+        mass_scale: Default::default(),
         last_h: read_duration(r)?,
         retired,
         key,

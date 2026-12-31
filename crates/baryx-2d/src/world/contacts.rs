@@ -775,8 +775,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 -f32::MAX,
                 f32::MAX,
             ),
-            enabled: true,
-            latch_state: 0,
+            ..Default::default()
         }
     }
 
@@ -913,6 +912,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
         if let Some(prev) = prev_rec
+            && !prev.is_sensor
+            && prev.last_h > 0.
             && !teleported
         {
             manifold.match_warm_start(&prev.manifold);
@@ -924,11 +925,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             } else {
                 self.config.linear_slop
             };
-        let was_touching = prev_rec.is_some_and(|p| p.touching);
+        let was_touching = prev_rec.is_some_and(|p| p.touching && p.is_sensor == is_sensor);
 
         if !is_sensor || touching {
             let mixed = self.mix_contact_material(sa, sb);
             return Some(ContactRecord2d {
+                mass_scale: Default::default(),
                 last_h: prev_rec.map_or(0.0, |c| c.last_h),
                 retired: false,
                 key,
@@ -1082,7 +1084,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     filter,
                     &mut passage,
                 ) {
-                    all_matched &= index != usize::MAX;
+                    all_matched &= index != usize::MAX && self.contacts[index].has_manifold;
                     self.next_contacts.push(c);
                 }
                 if let Some((body, surface, trigger)) = passage {
@@ -1134,7 +1136,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             filter,
                             &mut None,
                         ) {
-                            new |= index == usize::MAX;
+                            new |= index == usize::MAX || !self.contacts[index].has_manifold;
                             *slot = c;
                         } else {
                             missing = true;
@@ -1193,7 +1195,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         filter,
                         &mut passage,
                     ) {
-                        all_matched &= index != usize::MAX;
+                        all_matched &= index != usize::MAX && self.contacts[index].has_manifold;
                         self.next_contacts[i] = c;
                     } else {
                         rejected = true;
