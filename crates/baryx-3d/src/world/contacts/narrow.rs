@@ -55,7 +55,12 @@ impl NarrowBlock {
     // Validate *all* slots before mutating any warm state. For a slab the
     // canonical transfer greedily consumes the best aligned unused normal,
     // preferring the LAST tied slot. Prove that this permutation is identity.
-    pub(super) fn persistent_pairs(&self, previous: &[Pair], contacts: &Contacts) -> bool {
+    pub(super) fn persistent_pairs(
+        &self,
+        previous: &[Pair],
+        contacts: &Contacts,
+        anchor_tol_sq: f32,
+    ) -> bool {
         if self.hits.len() != previous.len() || self.has_sensor || self.has_sleep {
             return false;
         }
@@ -79,9 +84,9 @@ impl NarrowBlock {
                                 || w.subshape_a[j] != p.subshape_a
                                 || w.subshape_b[j] != p.subshape_b
                                 || (w.anchors[j][0] - p.local_anchor_a).length_squared()
-                                    > 0.005 * 0.005
+                                    > anchor_tol_sq
                                 || (w.anchors[j][1] - p.local_anchor_b).length_squared()
-                                    > 0.005 * 0.005
+                                    > anchor_tol_sq
                         })
                     {
                         return false;
@@ -98,6 +103,7 @@ impl NarrowBlock {
         pairs: &mut [Pair],
         transitions: &mut [bool],
         transfers: &mut usize,
+        anchor_tol_sq: f32,
     ) -> bool {
         let mut any_changed = false;
         let mut cursor = 0;
@@ -119,6 +125,7 @@ impl NarrowBlock {
                     ::core::slice::from_ref(&old),
                     ms,
                     ::core::slice::from_mut(w),
+                    anchor_tol_sq,
                     |_| self.prediction(ordinal),
                 );
             }
@@ -989,6 +996,7 @@ pub(super) fn migrate_warm(
     old: &[Warm],
     manifolds: &[Manifold3d],
     out: &mut [Warm],
+    anchor_tol_sq: f32,
     prediction: impl Fn(usize) -> [Vec3; 2],
 ) -> usize {
     if let ([previous], [m], [next]) = (old, manifolds, &mut *out)
@@ -1014,7 +1022,7 @@ pub(super) fn migrate_warm(
             next.roll = previous.roll;
             next.spin = previous.spin;
             next.last_h = previous.last_h;
-            transfer_loads(previous, m, next, prediction(ordinal));
+            transfer_loads(previous, m, next, prediction(ordinal), anchor_tol_sq);
             if transferred_seam(previous, m, next)
                 || old.len() != manifolds.len() && next.lambda.iter().any(|&l| l > 0.)
             {
@@ -1039,7 +1047,13 @@ pub(super) fn transferred_seam(old: &Warm, m: &Manifold3d, new: &Warm) -> bool {
                 .any(|j| [old.subshape_a[j], old.subshape_b[j]] == [p.subshape_a, p.subshape_b])
     })
 }
-pub(super) fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm, shift: [Vec3; 2]) {
+pub(super) fn transfer_loads(
+    old: &Warm,
+    m: &Manifold3d,
+    new: &mut Warm,
+    shift: [Vec3; 2],
+    anchor_tol_sq: f32,
+) {
     if same_quad(old, m) {
         new.lambda = old.lambda;
         return;
@@ -1062,7 +1076,7 @@ pub(super) fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm, shift: 
         if matched & (1 << i) != 0 {
             continue;
         }
-        let mut best = 0.005 * 0.005;
+        let mut best = anchor_tol_sq;
         let mut index = None;
         for (j, [x, y]) in old.anchors[..old.count].iter().enumerate() {
             let dist = max_f32(

@@ -73,6 +73,7 @@ fn read_body(r: &mut BinaryReader<'_>) -> Result<BodyData2d, PhysicsError> {
         first_shape: r.u32()?,
         non_colliding_joint_count: r.u32()?,
         max_extent: 0.0,
+        sweep_threshold: f32::INFINITY,
     })
 }
 

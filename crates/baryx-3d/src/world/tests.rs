@@ -273,3 +273,25 @@ fn dynamic_tree_rejected_before_mount() {
     );
     assert_eq!(w.body_count(), 0);
 }
+
+#[test]
+fn awake_bvh_margin_syncs_across_config_and_rollback() {
+    let mut w = World3d::new();
+    assert_eq!(w.layers.awake.margin(), 0.04);
+    let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap())),
+    )
+    .unwrap();
+    let mut before = Snapshot::default();
+    w.capture_snapshot(&mut before);
+    w.set_config(SolverConfig {
+        speculative_distance: 0.1,
+        ..*w.config()
+    })
+    .unwrap();
+    assert_eq!(w.layers.awake.margin(), 0.2);
+    w.restore_snapshot(&before).unwrap();
+    assert_eq!(w.layers.awake.margin(), 0.04);
+}

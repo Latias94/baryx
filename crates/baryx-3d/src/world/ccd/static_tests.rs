@@ -235,3 +235,164 @@ fn diagonal_static_box_rejects_disjoint_swept_bounds_before_filter() {
         assert_eq!(filter.0.load(Ordering::Relaxed), usize::from(expected));
     }
 }
+
+#[test]
+fn flat_landing_patch_lever_avoids_single_corner_whip_while_tilted_box_spins() {
+    let make_floor = |w: &mut World3d| {
+        let g = w
+            .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
+            .unwrap();
+        w.attach_shape(
+            g,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(10., 0.5, 10.)).unwrap(),
+            )),
+        )
+        .unwrap();
+    };
+    // Flat horizontal capsule and flat box with tiny numerical tilt must not receive
+    // violent single-corner roll when landing squarely onto a flat floor via static CCD.
+    for (shape, y0) in [
+        (
+            Shape3d::Capsule(
+                Capsule3d::try_from_segment(
+                    Vec3::new(-0.102, 0., 0.),
+                    Vec3::new(0.102, 0., 0.),
+                    0.121,
+                )
+                .unwrap(),
+            ),
+            0.20,
+        ),
+        (
+            Shape3d::Box(Box3d::try_new(Vec3::new(0.25, 0.12, 0.25)).unwrap()),
+            0.20,
+        ),
+    ] {
+        let mut w = World3d::new();
+        make_floor(&mut w);
+        let id = w
+            .create_body(BodyDesc3d {
+                rotation: Quat::from_axis_angle(Vec3::Z, 1e-4),
+                linear_velocity: -Vec3::Y * 5.0,
+                ..BodyDesc3d::dynamic_at(Vec3::Y * y0)
+            })
+            .unwrap();
+        w.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+        w.step(1. / 30.).unwrap();
+        assert!(
+            w.broad.ccd.solid_time[0] < 1.,
+            "expected static CCD landing"
+        );
+        let (v, ang) = w.body_velocity(id).unwrap();
+        assert!(
+            ang.length() < 0.05 && v.x.abs() < 0.05 && v.z.abs() < 0.05,
+            "flat landing injected artificial whip: v={v:?} w={ang:?}"
+        );
+    }
+    // A genuinely tilted box (30 deg) must keep realistic eccentric spin on impact.
+    let mut w = World3d::new();
+    make_floor(&mut w);
+    let tilted = w
+        .create_body(BodyDesc3d {
+            rotation: Quat::from_axis_angle(Vec3::Z, 0.52),
+            linear_velocity: -Vec3::Y * 5.0,
+            ..BodyDesc3d::dynamic_at(Vec3::Y * 0.30)
+        })
+        .unwrap();
+    w.attach_shape(
+        tilted,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.25, 0.12, 0.25)).unwrap(),
+        )),
+    )
+    .unwrap();
+    w.step(1. / 30.).unwrap();
+    assert!(w.broad.ccd.solid_time[0] < 1.);
+    let (_, ang) = w.body_velocity(tilted).unwrap();
+    assert!(
+        ang.z.abs() > 1.0,
+        "tilted box lost eccentric impact spin: w={ang:?}"
+    );
+}
+
+#[test]
+fn jointed_chain_discards_phantom_later_static_impact_with_hook_parity() {
+    struct NoopHook;
+    impl PhysicsHooks3d for NoopHook {}
+    let run = |use_hook: bool| {
+        let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let g = w
+            .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
+            .unwrap();
+        let mut floor = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(10., 0.5, 10.)).unwrap(),
+        ));
+        floor.enable_contact_hooks = true;
+        w.attach_shape(g, floor).unwrap();
+        // `lower` hits the floor at t ~ 0.35; `upper` (tilted capsule joined rigidly
+        // to `lower`) would independently hit later at t ~ 0.65 if not trimmed first.
+        let lower = w
+            .create_body(BodyDesc3d {
+                linear_velocity: -Vec3::Y * 6.0,
+                ..BodyDesc3d::dynamic_at(Vec3::new(0., 0.17, 0.))
+            })
+            .unwrap();
+        w.attach_shape(
+            lower,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.10).unwrap())),
+        )
+        .unwrap();
+        let upper_q = Quat::from_axis_angle(Vec3::Z, 0.35);
+        let upper_p = Vec3::new(0.30, 0.24, 0.);
+        let upper = w
+            .create_body(BodyDesc3d {
+                rotation: upper_q,
+                linear_velocity: -Vec3::Y * 6.0,
+                ..BodyDesc3d::dynamic_at(upper_p)
+            })
+            .unwrap();
+        w.attach_shape(
+            upper,
+            ShapeDesc3d::new(Shape3d::Capsule(
+                Capsule3d::try_from_segment(
+                    Vec3::new(-0.10, 0., 0.),
+                    Vec3::new(0.10, 0., 0.),
+                    0.065,
+                )
+                .unwrap(),
+            )),
+        )
+        .unwrap();
+        let pivot = Vec3::new(0.15, 0.205, 0.);
+        w.create_joint(JointDesc3d::spherical(
+            lower,
+            upper,
+            JointFrame3d {
+                local_anchor_a: pivot - Vec3::new(0., 0.17, 0.),
+                local_anchor_b: upper_q.inv_rotate(pivot - upper_p),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        if use_hook {
+            w.step_with_hooks(1. / 30., &InlineScheduler, &NoopHook)
+                .unwrap();
+        } else {
+            w.step(1. / 30.).unwrap();
+        }
+        let t0 = w.broad.ccd.solid_time[0];
+        let t1 = w.broad.ccd.solid_time[1];
+        assert!(
+            t0 < 0.5 && (t1 - t0).abs() < 1e-6,
+            "expected synchronized trim: t0={t0} t1={t1}"
+        );
+        let (_, wu) = w.body_velocity(upper).unwrap();
+        assert!(
+            wu.length() < 1e-4,
+            "trimmed neighbor received phantom late impact impulse: w={wu:?}"
+        );
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    };
+    assert_eq!(run(false), run(true));
+}

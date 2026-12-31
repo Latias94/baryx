@@ -458,7 +458,11 @@ impl<P: WorldPos3> World3dCore<P> {
                             .err();
                         block.persistent = reuse
                             && block.error.is_none()
-                            && block.persistent_pairs(&s.contacts.pairs[lo..hi], &s.contacts);
+                            && block.persistent_pairs(
+                                &s.contacts.pairs[lo..hi],
+                                &s.contacts,
+                                s.config.warm_start_anchor_tol_sq(),
+                            );
                     }
                 },
             )?;
@@ -624,6 +628,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 };
                 let transfers = ::core::sync::atomic::AtomicUsize::new(0);
                 let any_transition = ::core::sync::atomic::AtomicBool::new(false);
+                let anchor_tol_sq = s.config.warm_start_anchor_tol_sq();
                 for_each_dense_pair(
                     pairs,
                     &mut b.transitions,
@@ -645,6 +650,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 pairs,
                                 flags,
                                 &mut moved,
+                                anchor_tol_sq,
                             );
                         }
                         if moved > 0 {
@@ -697,6 +703,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 &old[..count],
                                 &block.manifolds[start..start + count],
                                 rows,
+                                anchor_tol_sq,
                                 |i| block.prediction(start + i),
                             );
                             self.profile.refreshed_slabs += 1;
@@ -793,6 +800,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let old_contacts = &s.contacts;
                 let old_pairs = &s.contacts.pairs;
                 let enable_warm = s.config.enable_warm_starting;
+                let anchor_tol_sq = s.config.warm_start_anchor_tol_sq();
                 let state_ref = &*s;
                 for_each_dense_pair(
                     &mut b.next.pairs,
@@ -911,6 +919,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                     previous,
                                     ms,
                                     ::core::slice::from_mut(&mut warm),
+                                    anchor_tol_sq,
                                     |i| blocks[block_idx].prediction(cursor - count + i),
                                 );
                                 p.storage = Storage::Inline1(warm);
@@ -980,7 +989,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                     .filter(|_| s.config.enable_warm_starting)
                                     .map_or(&[][..], |p| s.contacts.warm(p));
                                 self.profile.warm_transfers +=
-                                    migrate_warm(previous, ms, warm, |i| {
+                                    migrate_warm(previous, ms, warm, anchor_tol_sq, |i| {
                                         block.prediction(cursor - count + i)
                                     });
                             }
@@ -1048,8 +1057,9 @@ impl<P: WorldPos3> World3dCore<P> {
                         let previous = old
                             .filter(|_| s.config.enable_warm_starting)
                             .map_or(&[][..], |p| s.contacts.warm(p));
+                        let anchor_tol_sq = s.config.warm_start_anchor_tol_sq();
                         self.profile.warm_transfers +=
-                            migrate_warm(previous, ms, b.next.allocate(p), |i| {
+                            migrate_warm(previous, ms, b.next.allocate(p), anchor_tol_sq, |i| {
                                 block.prediction(cursor - count + i)
                             });
                     }

@@ -578,7 +578,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             final_solid_time: Vec::new(),
             static_leaves: Vec::new(),
             static_bvh: Box::default(),
-            awake_bvh: Box::new(DynamicBvh4_2d::new(config.speculative_distance)),
+            awake_bvh: Box::new(DynamicBvh4_2d::new(config.awake_bvh_margin())),
             static_bvh_dirty: true,
             awake_bvh_dirty: true,
             has_unplaced_awake_proxies: false,
@@ -628,6 +628,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         config.validate()?;
         let previous = self.config;
         self.config = config;
+        self.awake_bvh.set_margin(config.awake_bvh_margin());
         if previous.speculative_distance != config.speculative_distance
             || previous.linear_slop != config.linear_slop
         {

@@ -96,6 +96,36 @@ impl Manager {
             ..Self::default()
         }
     }
+    /// Current fat-AABB hysteresis margin.
+    #[inline]
+    pub fn margin(&self) -> f32 {
+        self.margin
+    }
+    /// Updates the fat-AABB hysteresis margin and refattens active proxies if changed.
+    pub fn set_margin(&mut self, margin: f32) {
+        let next = if margin.is_finite() && margin > 0.0 {
+            margin
+        } else {
+            0.0
+        };
+        if self.margin == next {
+            return;
+        }
+        self.margin = next;
+        for &id in &self.active {
+            if let Some(p) = &mut self.proxies[id.0 as usize] {
+                let fat = fatten(p.tight_aabb, Vector::ZERO, self.margin);
+                if p.fat_aabb != fat {
+                    p.fat_aabb = fat;
+                    if !p.moved {
+                        p.moved = true;
+                        p.pending_slot = self.pending.len() as u32;
+                        self.pending.push(id);
+                    }
+                }
+            }
+        }
+    }
     /// Borrow the last publication without retaining an independent snapshot.
     pub fn committed(&self) -> &Tree {
         &self.front
@@ -1420,5 +1450,35 @@ mod incremental_tests {
             streamed_cost <= optimal_cost * 1.5,
             "streamed tree cost {streamed_cost:.2} degraded vs bulk SAH {optimal_cost:.2}"
         );
+    }
+
+    #[test]
+    fn set_margin_refattens_active_proxies_on_change_only() {
+        let mut tree = Manager::new(0.04);
+        assert_eq!(tree.margin(), 0.04);
+        let tight = Area::new(Vector::ZERO, Vector::ONE);
+        let id = tree
+            .insert_proxy(tight, Vector::ZERO, CollisionFilter::ALL, 0, 0)
+            .unwrap();
+        tree.commit_updates(1.0);
+        assert!(!tree.has_pending());
+
+        // Same value is a no-op.
+        tree.set_margin(0.04);
+        assert!(!tree.has_pending());
+
+        // Growing margin refattens and queues update.
+        tree.set_margin(0.2);
+        assert_eq!(tree.margin(), 0.2);
+        assert!(tree.has_pending());
+        assert_eq!(tree.proxy(id).unwrap().fat_aabb, fatten(tight, Vector::ZERO, 0.2));
+        tree.commit_updates(1.0);
+
+        // Shrinking or invalid margin sanitizes and refattens cleanly.
+        tree.set_margin(-1.0);
+        assert_eq!(tree.margin(), 0.0);
+        assert_eq!(tree.proxy(id).unwrap().fat_aabb, tight);
+        tree.commit_updates(1.0);
+        validate(&tree);
     }
 }

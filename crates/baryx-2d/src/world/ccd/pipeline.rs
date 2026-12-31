@@ -274,7 +274,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     pub(in crate::world) fn resolve_sweeps(
         &mut self,
-        _dt: f32,
+        dt: f32,
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks2d>,
@@ -290,8 +290,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         {
             return Ok(());
         }
-        let fast_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
+        let fine_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
+        let fine_static = hooks.is_some() && self.hooked_shape_count > 0;
+        let check_sensors = self.sensor_count > 0;
         let mut has_fast = false;
+        let mut has_sensor_fast = false;
         let mut bullets = 0usize;
         for &body_idx in &self.solver_scratch.dynamic_awake_bodies {
             let i = body_idx as usize;
@@ -301,16 +304,28 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             let bullet = self.is_bullet(i);
             bullets += usize::from(bullet);
-            if !bullet && !has_fast {
-                let tip_travel = st.delta_pos.length()
-                    + min_f32(2.0, angular_travel) * self.bodies[i].max_extent;
-                if tip_travel > fast_thresh {
+            if !bullet && (!has_fast || (check_sensors && !has_sensor_fast)) {
+                let body = &self.bodies[i];
+                let tip_travel = max_f32(
+                    st.delta_pos.length() + min_f32(2.0, angular_travel) * body.max_extent,
+                    (body.lin_vel * dt).length(),
+                );
+                let solid_thresh = if fine_static {
+                    min_f32(body.sweep_threshold, fine_thresh)
+                } else {
+                    body.sweep_threshold
+                };
+                if tip_travel > solid_thresh {
                     has_fast = true;
+                }
+                if check_sensors && tip_travel > min_f32(body.sweep_threshold, fine_thresh) {
+                    has_sensor_fast = true;
                 }
             }
         }
         if !self.solver_scratch.need_sweep
             && !has_fast
+            && !has_sensor_fast
             && bullets == 0
             && self.solver_scratch.readonly_states.len() == 1
         {
@@ -439,9 +454,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if !st.delta_pos.is_finite() {
                     return;
                 }
-                let tip_travel = st.delta_pos.length()
-                    + min_f32(2.0, angular_travel) * world.bodies[i].max_extent;
-                let fast_static = !bullet && tip_travel > fast_thresh;
+                let body = &world.bodies[i];
+                let tip_travel = max_f32(
+                    st.delta_pos.length() + min_f32(2.0, angular_travel) * body.max_extent,
+                    (body.lin_vel * dt).length(),
+                );
+                let solid_thresh = if fine_static {
+                    min_f32(body.sweep_threshold, fine_thresh)
+                } else {
+                    body.sweep_threshold
+                };
+                let fast_static = !bullet && tip_travel > solid_thresh;
                 if !bullet && !fast_static && world.one_way_count == 0 && !has_moving_kinematic {
                     return;
                 }

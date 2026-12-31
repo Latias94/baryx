@@ -437,8 +437,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         } else {
             1. / inertia
         };
-        let b_copy = *b;
-        self.bodies[i].max_extent = self.compute_body_max_extent(&b_copy);
+        let mut b_copy = *b;
+        self.refresh_body_extents(&mut b_copy);
+        self.bodies[i].max_extent = b_copy.max_extent;
+        self.bodies[i].sweep_threshold = b_copy.sweep_threshold;
         Ok(())
     }
     fn update_membership(&mut self, id: BodyId, ty: BodyType, enabled: bool) -> Res {
@@ -496,7 +498,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     }
                 }
             }
-            b.max_extent = self.compute_body_max_extent(&b);
+            self.refresh_body_extents(&mut b);
         }
         self.wake_body_footprint_sleepers(i);
         self.wake_body_internal(i);

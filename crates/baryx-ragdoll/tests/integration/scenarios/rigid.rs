@@ -37,7 +37,11 @@ fn humanoid_falls_and_settles_on_floor_and_heightfield() {
         let body_ids = pool.instance(0).unwrap().body_ids().to_vec();
         let mut output = vec![Transform3::IDENTITY; body_ids.len()];
         let mut touched_ground = false;
-        for _ in 0..660 {
+        let mut settled_streak = 0u32;
+        // Side-lying passive ragdolls have a suspended head with zero joint friction
+        // (body damping only); require a full 0.5 s streak (> half pendulum period)
+        // below the velocity cap so zero-crossings cannot pass spuriously.
+        for step in 0..1200 {
             pool.step(&mut world, DT).unwrap();
             pool.instance(0)
                 .unwrap()
@@ -53,12 +57,24 @@ fn humanoid_falls_and_settles_on_floor_and_heightfield() {
                 touched_ground |=
                     body_ids.contains(&event.body_a) != body_ids.contains(&event.body_b);
             }
+            let calm = body_ids.iter().all(|&body| {
+                let (linear, angular) = world.body_velocity(body).unwrap();
+                linear.length() < 0.2 && angular.length() < 1.0
+            });
+            settled_streak = if calm { settled_streak + 1 } else { 0 };
+            if step >= 659 && settled_streak >= 60 {
+                break;
+            }
         }
         assert!(touched_ground, "terrain: {terrain}");
         assert!(
             (0.07..0.65).contains(&output[0].p.y),
             "terrain: {terrain}, root {:?}",
             output[0]
+        );
+        assert!(
+            settled_streak >= 60,
+            "terrain: {terrain}, failed to hold settled velocities for 0.5 s (streak {settled_streak})"
         );
         for body in body_ids {
             let (linear, angular) = world.body_velocity(body).unwrap();

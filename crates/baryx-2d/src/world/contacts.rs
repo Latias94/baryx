@@ -264,6 +264,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
     pub(super) fn refresh_all_proxies(&mut self) {
+        self.awake_bvh.set_margin(self.config.awake_bvh_margin());
         self.has_unplaced_awake_proxies = false;
         for i in 0..self.shape_proxies.len().max(self.shapes.len()) {
             self.stage_shape(i as u32);
@@ -902,7 +903,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             && prev.last_h > 0.
             && !teleported
         {
-            manifold.match_warm_start(&prev.manifold);
+            manifold
+                .match_warm_start_with_anchor_tol(&prev.manifold, 4.0 * self.config.linear_slop);
         }
 
         let touching = min_sep

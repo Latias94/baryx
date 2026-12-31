@@ -148,7 +148,7 @@ pub(super) struct SpatialLayers3d {
 impl Default for SpatialLayers3d {
     fn default() -> Self {
         Self {
-            awake: DynamicBvh4_3d::new(0.04),
+            awake: DynamicBvh4_3d::new(SolverConfig::default().awake_bvh_margin()),
             sleeping: DynamicBvh4_3d::new(0.),
             static_tree: DynamicBvh4_3d::new(0.),
         }

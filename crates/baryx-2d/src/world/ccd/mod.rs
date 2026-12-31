@@ -25,6 +25,40 @@ pub(super) fn empty_aabb() -> Aabb2 {
     Aabb2::new(Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY))
 }
 
+/// Static solid CCD threshold matching Box2D v3 (`0.5 * minExtent = 0.25 * width`)
+/// and 3D `ccd::sweep_threshold`.
+pub(in crate::world) fn sweep_threshold_2d(shape: &Shape2d) -> f32 {
+    shape_width_2d(shape) * 0.25
+}
+
+fn shape_width_2d(shape: &Shape2d) -> f32 {
+    match shape.baked() {
+        Shape2d::Circle(c) => 2.0 * c.radius,
+        Shape2d::Box(b) => 2.0 * min_f32(b.half_extents.x, b.half_extents.y),
+        Shape2d::Capsule(c) => 2.0 * c.radius,
+        Shape2d::Polygon(p) => {
+            let verts = p.vertices();
+            if verts.len() < 3 {
+                return 0.0;
+            }
+            let mut min_w = f32::INFINITY;
+            for i in 0..verts.len() {
+                let n = p.normals[i];
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for &v in verts {
+                    let d = v.dot(n);
+                    lo = min_f32(lo, d);
+                    hi = max_f32(hi, d);
+                }
+                min_w = min_f32(min_w, (hi - lo) + 2.0 * p.radius);
+            }
+            min_w
+        }
+        Shape2d::Segment(_) | Shape2d::ChainSegment(_) | Shape2d::Scaled(_) => f32::INFINITY,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct KinematicLeaf {
     pub shape_id: u32,

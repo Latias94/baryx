@@ -96,7 +96,13 @@ impl Manifold2d {
     /// Rejects stale caches when the contact normal rotated past `~25°` (`dot < 0.9`), and
     /// enforces a `20 mm` local-anchor proximity guard for non-topological constant feature IDs.
     pub fn match_warm_start(&mut self, prev: &Self) {
-        const CONSTANT_MAX_ANCHOR_DIST_SQ: f32 = 0.02 * 0.02;
+        self.match_warm_start_with_anchor_tol(prev, 0.02);
+    }
+
+    /// Transfers cached warm-start impulses from `prev` onto matching [`FeatureId`] points,
+    /// guarding non-topological constant feature IDs by `max_anchor_dist` (meters).
+    pub fn match_warm_start_with_anchor_tol(&mut self, prev: &Self, max_anchor_dist: f32) {
+        let max_anchor_dist_sq = max_anchor_dist * max_anchor_dist;
         if self.point_count == 0 || prev.point_count == 0 || self.normal.dot(prev.normal) < 0.9 {
             self.rolling_impulse = 0.0;
             for pt in self.points_mut() {
@@ -114,9 +120,9 @@ impl Manifold2d {
                 if pt.feature_id == old.feature_id {
                     if constant
                         && ((pt.local_anchor_a - old.local_anchor_a).length_squared()
-                            > CONSTANT_MAX_ANCHOR_DIST_SQ
+                            > max_anchor_dist_sq
                             || (pt.local_anchor_b - old.local_anchor_b).length_squared()
-                                > CONSTANT_MAX_ANCHOR_DIST_SQ)
+                                > max_anchor_dist_sq)
                     {
                         continue;
                     }

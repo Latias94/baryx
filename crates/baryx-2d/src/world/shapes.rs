@@ -106,8 +106,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
     pub(super) fn finish_attach(&mut self, body_id: BodyId, body_type: BodyType, count: u32) {
         let b_idx = body_id.index as usize;
-        let body = self.bodies[b_idx];
-        self.bodies[b_idx].max_extent = self.compute_body_max_extent(&body);
+        let mut body = self.bodies[b_idx];
+        self.refresh_body_extents(&mut body);
+        self.bodies[b_idx].max_extent = body.max_extent;
+        self.bodies[b_idx].sweep_threshold = body.sweep_threshold;
 
         if let Some(slot) = self.body_slots.get_mut_pooled(b_idx, &mut self.slot_pool) {
             slot.shape_count += count;
@@ -161,8 +163,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
 
-    pub(super) fn compute_body_max_extent(&self, b: &BodyData2d) -> f32 {
+    pub(super) fn refresh_body_extents(&self, b: &mut BodyData2d) {
         let mut max_ext = 0.0f32;
+        let mut min_sweep = f32::INFINITY;
         let mut cursor = b.first_shape;
         while let Some(s) = self.shapes.get(cursor as usize) {
             if s.alive {
@@ -174,17 +177,23 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if ext.is_finite() {
                     max_ext = max_f32(max_ext, ext);
                 }
+                if !s.is_sensor {
+                    min_sweep = min_f32(min_sweep, super::ccd::sweep_threshold_2d(&s.shape));
+                }
             }
             cursor = s.next_body_shape;
         }
-        max_ext
+        b.max_extent = max_ext;
+        b.sweep_threshold = min_sweep;
     }
 
     pub(super) fn recompute_all_max_extents(&mut self) {
         for i in 0..self.bodies.len() {
             if self.body_slots.get(i).is_some_and(|s| s.is_alive()) {
-                let b_copy = self.bodies[i];
-                self.bodies[i].max_extent = self.compute_body_max_extent(&b_copy);
+                let mut b_copy = self.bodies[i];
+                self.refresh_body_extents(&mut b_copy);
+                self.bodies[i].max_extent = b_copy.max_extent;
+                self.bodies[i].sweep_threshold = b_copy.sweep_threshold;
             }
         }
     }

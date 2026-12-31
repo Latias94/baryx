@@ -566,6 +566,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let awake = &self.s.sets.awake_set;
         let len = awake.sims.len();
         self.broad.ccd.states.resize(len, BodyState3d::default());
+        self.broad.ccd.hits.resize(len, Ok(None));
         if hooks.is_some() {
             self.broad.ccd.order_sources(&awake.sims);
         }
@@ -576,8 +577,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 rank
             };
             let b = self.s.sets.awake_set.sims[i];
-            let mut v = self.s.sets.awake_set.states[i];
-            if v.flags == 0
+            let v = self.s.sets.awake_set.states[i];
+            self.broad.ccd.states[i] = v;
+            let hit = if v.flags == 0
                 && Self::body_needs_sweep(
                     &b,
                     &v,
@@ -585,13 +587,42 @@ impl<P: WorldPos3> World3dCore<P> {
                     &self.s.shapes,
                     &self.solver,
                     dt,
-                )
-            {
-                self.sweep(&b, &mut v, filter, hooks)?;
+                ) {
+                self.search_ordered(&b, &v, filter, hooks, None)?
+            } else {
+                None
+            };
+            self.broad.ccd.solid_time[i] = hit.map_or(1., |h| h.time);
+            self.broad.ccd.hits[i] = Ok(hit);
+        }
+        trim_joint_paths(
+            &self.s,
+            &self.solver,
+            &mut self.broad.ccd.states,
+            &mut self.broad.ccd.solid_time,
+            &mut self.broad.ccd.hits,
+        )?;
+        for rank in 0..len {
+            let i = if hooks.is_some() {
+                self.broad.ccd.ordered_sources[rank]
+            } else {
+                rank
+            };
+            let Some(hit) = self.broad.ccd.hits[i]? else {
+                continue;
+            };
+            let b = self.s.sets.awake_set.sims[i];
+            let mut v = self.broad.ccd.states[i];
+            self.commit_hit(hit, &b, &mut v)?;
+            if hit.carry != Vec3::ZERO && hit.time < 1. {
+                if let Some(stop) = self.search_ordered(&b, &v, filter, hooks, Some(&hit))? {
+                    self.commit_hit(stop, &b, &mut v)?;
+                } else {
+                    v.delta_pos += hit.carry;
+                }
             }
             self.broad.ccd.states[i] = v;
         }
-        trim_joint_paths(&self.s, &self.solver, &mut self.broad.ccd)?;
         ::core::mem::swap(
             &mut self.s.sets.awake_set.states,
             &mut self.broad.ccd.states,
@@ -631,24 +662,70 @@ impl<P: WorldPos3> World3dCore<P> {
         let len = awake.sims.len();
         scratch.states.resize(len, BodyState3d::default());
         scratch.static_impacts.resize(len, Ok([None; 2]));
-        for_each_dense_indexed(
-            &mut scratch.states,
-            &mut scratch.solid_time,
-            &mut scratch.static_impacts,
-            TaskKind::FinalizeBodies,
-            scheduler,
-            |base, states, times, results| {
-                for (k, ((v, time), result)) in
-                    states.iter_mut().zip(times).zip(results).enumerate()
-                {
-                    let i = base + k;
-                    *v = awake.states[i];
-                    *result = scene.sweep_static(&awake.sims[i], v, time, dt);
-                }
-            },
-        )?;
-        if !self.solver.tracks.bullets {
-            trim_joint_paths(&self.s, &self.solver, scratch)?;
+        let trim_joints = !self.s.links.is_empty() && !self.solver.tracks.bullets;
+        if trim_joints {
+            scratch.hits.resize(len, Ok(None));
+            for_each_dense_indexed(
+                &mut scratch.states,
+                &mut scratch.solid_time,
+                &mut scratch.hits,
+                TaskKind::FinalizeBodies,
+                scheduler,
+                |base, states, times, hits| {
+                    for (k, ((v, time), slot)) in states.iter_mut().zip(times).zip(hits).enumerate()
+                    {
+                        let i = base + k;
+                        *v = awake.states[i];
+                        *slot = scene.search_static(&awake.sims[i], v, dt);
+                        *time = slot.ok().flatten().map_or(1., |h| h.time);
+                    }
+                },
+            )?;
+            for hit in &scratch.hits {
+                (*hit)?;
+            }
+            trim_joint_paths(
+                &self.s,
+                &self.solver,
+                &mut scratch.states,
+                &mut scratch.solid_time,
+                &mut scratch.hits,
+            )?;
+            let hits = &scratch.hits;
+            for_each_dense_indexed(
+                &mut scratch.states,
+                &mut scratch.solid_time,
+                &mut scratch.static_impacts,
+                TaskKind::FinalizeBodies,
+                scheduler,
+                |base, states, _, results| {
+                    for (k, (v, result)) in states.iter_mut().zip(results).enumerate() {
+                        let i = base + k;
+                        *result = match hits[i] {
+                            Ok(Some(hit)) => scene.resolve_static(&awake.sims[i], v, hit),
+                            Ok(None) => Ok([None; 2]),
+                            Err(e) => Err(e),
+                        };
+                    }
+                },
+            )?;
+        } else {
+            for_each_dense_indexed(
+                &mut scratch.states,
+                &mut scratch.solid_time,
+                &mut scratch.static_impacts,
+                TaskKind::FinalizeBodies,
+                scheduler,
+                |base, states, times, results| {
+                    for (k, ((v, time), result)) in
+                        states.iter_mut().zip(times).zip(results).enumerate()
+                    {
+                        let i = base + k;
+                        *v = awake.states[i];
+                        *result = scene.sweep_static(&awake.sims[i], v, time, dt);
+                    }
+                },
+            )?;
         }
         // Publish the first and optional sliding impact together in awake order.
         let prev_contacts = self.s.contacts.pairs.len();
@@ -1322,15 +1399,22 @@ pub(super) fn sample_path(
 }
 
 // An isolated static TOI can stop one end of a rigid joint while its
-// neighbor advances a full tick. Trim only unimpeded trajectories, never
-// move an impact witness or extrapolate beyond a certified interval.
-fn trim_joint_paths<P: WorldPos3>(s: &State<P>, solver: &Scratch, scratch: &mut CcdScratch) -> Res {
-    if s.links.is_empty() || !scratch.solid_time.iter().any(|&t| t < 1.) {
+// neighbor continues past it (either unimpeded or to a later phantom hit).
+// Propagate the earlier stop along rigid joints before resolving impulses,
+// discarding later hits that the trimmed path never reaches.
+fn trim_joint_paths<P: WorldPos3>(
+    s: &State<P>,
+    solver: &Scratch,
+    states: &mut [BodyState3d],
+    solid_time: &mut [f32],
+    hits: &mut [Res<Option<SweepHit>>],
+) -> Res {
+    if s.links.is_empty() || !solid_time.iter().any(|&t| t < 1.) {
         return Ok(());
     }
     let awake = &s.sets.awake_set;
     // One pass in each direction propagates stops along ordered chains with
-    // bounded work even for loops. Each free endpoint can be trimmed once.
+    // bounded work even for loops.
     for link in s.links.iter().rev().chain(&s.links) {
         let d = &link.desc;
         if d.hertz != 0.
@@ -1355,38 +1439,50 @@ fn trim_joint_paths<P: WorldPos3>(s: &State<P>, solver: &Scratch, scratch: &mut 
         let mut j = b.local_index as usize;
         let mut ra = d.frame.local_anchor_a;
         let mut rb = d.frame.local_anchor_b;
-        if scratch.solid_time[j] < scratch.solid_time[i] {
+        if solid_time[j] < solid_time[i] {
             ::core::mem::swap(&mut i, &mut j);
             ::core::mem::swap(&mut ra, &mut rb);
         }
-        let t = scratch.solid_time[i];
-        if t >= 1. || scratch.solid_time[j] < 1. {
+        let t = solid_time[i];
+        if t >= 1. || solid_time[j] <= t {
             continue;
         }
         let (a, b) = (&awake.sims[i], &awake.sims[j]);
-        let va = scratch.states[i];
-        let vb = scratch.states[j];
+        let va = states[i];
+        let vb = states[j];
         if va.flags != 0 || vb.flags != 0 {
             continue;
         }
-        let fixed = va.delta_pos + va.delta_rot.rotate(a.rotation.rotate(ra - a.center));
+        let pose_of = |idx: usize| -> Pose {
+            if let Ok(Some(hit)) = hits[idx] {
+                hit.motion
+            } else {
+                let st = states[idx];
+                (st.delta_pos, st.delta_rot)
+            }
+        };
+        let (va_pos, va_rot) = pose_of(i);
+        let (vb_pos, vb_rot) = pose_of(j);
+        let fixed = va_pos + va_rot.rotate(a.rotation.rotate(ra - a.center));
         let arm = b.rotation.rotate(rb - b.center);
         let base = b.com_delta(a) - fixed;
         let gap = |p: Vec3, q: Quat| (base + p + q.rotate(arm)).length_squared();
-        let current = gap(vb.delta_pos, vb.delta_rot);
+        let current = gap(vb_pos, vb_rot);
         if current <= s.config.linear_slop * s.config.linear_slop {
             continue;
         }
+        let orig_vb = awake.states[j];
         let path = solver.path(j);
         let mut k = 1;
         while k < path.len() && k as f32 / (path.len() as f32) < t {
             k += 1;
         }
-        let (p, q) = sample_path(path, k, t, vb.delta_pos, vb.delta_rot);
+        let (p, q) = sample_path(path, k, t, orig_vb.delta_pos, orig_vb.delta_rot);
         if gap(p, q) < current {
-            scratch.states[j].delta_pos = p;
-            scratch.states[j].delta_rot = q;
-            scratch.solid_time[j] = t;
+            hits[j] = Ok(None);
+            states[j].delta_pos = p;
+            states[j].delta_rot = q;
+            solid_time[j] = t;
         }
     }
     Ok(())

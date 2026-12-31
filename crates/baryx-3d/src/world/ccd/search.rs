@@ -1,36 +1,6 @@
 use super::*;
 
 impl<P: WorldPos3> SweepScene<'_, P> {
-    pub(super) fn sweep_static(
-        &self,
-        b: &BodySim3d<P>,
-        v: &mut BodyState3d,
-        cutoff: &mut f32,
-        dt: f32,
-    ) -> Res<[Option<CcdImpact>; 2]> {
-        let mut impacts = [None; 2];
-        let slot = self.s.slot(b.id)?;
-        if v.flags != 0 || slot.body_type() != BodyType::Dynamic {
-            return Ok(impacts);
-        }
-        if !World3dCore::body_needs_sweep(b, v, slot, &self.s.shapes, self.solver, dt) {
-            return Ok(impacts);
-        }
-        let Some(hit) = self.search(b, v, slot, None, None)? else {
-            return Ok(impacts);
-        };
-        *cutoff = hit.time;
-        impacts[0] = hit.resolve(self.s, b, v, None)?;
-        if hit.carry != Vec3::ZERO && hit.time < 1. {
-            if let Some(stop) = self.search(b, v, slot, None, Some(&hit))? {
-                impacts[1] = stop.resolve(self.s, b, v, None)?;
-            } else {
-                v.delta_pos += hit.carry;
-            }
-        }
-        Ok(impacts)
-    }
-
     // A grazing sweep may never emit the resting support as a TOI. Probe only
     // its seam neighborhood at the candidate pose, independent of BVH visit order.
     #[allow(clippy::too_many_arguments)]
@@ -1354,7 +1324,7 @@ impl SweepHit {
     }
 
     pub(super) fn resolve<P: WorldPos3>(
-        self,
+        mut self,
         s: &State<P>,
         b: &BodySim3d<P>,
         v: &mut BodyState3d,
@@ -1382,6 +1352,7 @@ impl SweepHit {
             }
         });
         let n = self.normal;
+        refine_patch_lever(s, b, a, bsh, target_slot, &mut self);
         let speed = n.dot(
             v.lin_vel + v.ang_vel.cross(self.lever)
                 - (t.lin_vel + t.ang_vel.cross(self.target_lever)),

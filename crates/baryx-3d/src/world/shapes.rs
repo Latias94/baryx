@@ -134,6 +134,9 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(super) fn refresh_all(&mut self) -> Res {
+        self.layers
+            .awake
+            .set_margin(self.s.config.awake_bvh_margin());
         if self.limits.is_some() {
             for i in 0..self.s.shapes.len() {
                 let sh = self.s.by_index(i as u32);

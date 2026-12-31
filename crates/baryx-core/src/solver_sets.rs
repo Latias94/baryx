@@ -626,6 +626,22 @@ pub struct SolverConfig {
 }
 
 impl SolverConfig {
+    /// Fat-AABB hysteresis margin for the awake dynamic broadphase tree, shared
+    /// across 2D and 3D worlds. Always covers at least `2x` [`Self::speculative_distance`]
+    /// (floored at `0.04 m`) so raising `speculative_distance` never starves tree hysteresis.
+    #[inline]
+    pub fn awake_bvh_margin(&self) -> f32 {
+        let scaled = self.speculative_distance * 2.0;
+        if scaled > 0.04 { scaled } else { 0.04 }
+    }
+
+    /// Squared local-anchor proximity threshold for warm-start fallback matching
+    /// when topological feature IDs change under an unchanged contact normal.
+    #[inline]
+    pub fn warm_start_anchor_tol_sq(&self) -> f32 {
+        self.linear_slop * self.linear_slop
+    }
+
     /// Check the shared solver parameter ranges before changing a world.
     pub fn validate(&self) -> Result<(), PhysicsError> {
         let a = [
@@ -914,5 +930,26 @@ mod tests {
         assert!(snap.sleeping_sets[0].is_some());
         assert_eq!(sets.alloc_sleeping_set(slab), id);
         assert_eq!(snap.alloc_sleeping_set(DenseBodySet::default()), id + 1);
+    }
+
+    #[test]
+    fn derived_broadphase_margin_and_warm_anchor_tolerance_scale_with_config() {
+        let def = SolverConfig::default();
+        assert_eq!(def.awake_bvh_margin(), 0.04);
+        assert_eq!(def.warm_start_anchor_tol_sq(), 0.005 * 0.005);
+
+        let zero = SolverConfig {
+            speculative_distance: 0.0,
+            linear_slop: 0.02,
+            ..def
+        };
+        assert_eq!(zero.awake_bvh_margin(), 0.04);
+        assert_eq!(zero.warm_start_anchor_tol_sq(), 0.02 * 0.02);
+
+        let large = SolverConfig {
+            speculative_distance: 0.12,
+            ..def
+        };
+        assert_eq!(large.awake_bvh_margin(), 0.24);
     }
 }

@@ -197,3 +197,92 @@ fn circle_face_cast_handles_both_axes_and_rejects_corner_extrapolation() {
         );
     }
 }
+
+#[test]
+fn static_sweep_threshold_scales_with_shape_width_and_preserves_thin_wall_and_bvh_margin_sync() {
+    let rect = Shape2d::Box(baryx_geom2d::Box2d::try_new(Vec2::new(0.5, 0.3)).unwrap());
+    assert_eq!(super::sweep_threshold_2d(&rect), 0.15);
+    let disk = Shape2d::Circle(baryx_geom2d::Circle2d::try_new(0.25).unwrap());
+    assert_eq!(super::sweep_threshold_2d(&disk), 0.125);
+    let cap = Shape2d::Capsule(
+        baryx_geom2d::Capsule2d::try_from_segment(Vec2::new(0., -0.2), Vec2::new(0., 0.2), 0.1)
+            .unwrap(),
+    );
+    assert_eq!(super::sweep_threshold_2d(&cap), 0.05);
+    let poly = Shape2d::Polygon(
+        baryx_geom2d::Box2d::try_new(Vec2::new(0.4, 0.2))
+            .unwrap()
+            .to_polygon(),
+    );
+    assert!((super::sweep_threshold_2d(&poly) - 0.1).abs() < 1e-6);
+
+    // Small, threshold-speed, bullet, and moving-wall cases all catch a 10 mm thin wall.
+    for (radius, travel, bullet, moving) in [
+        (0.25, 0.13, false, false),
+        (0.015, 0.0625, false, false),
+        (0.25, 0.0625, true, false),
+        (0.25, 0.0625, false, true),
+    ] {
+        let mut w = World2d::try_with_config(
+            Vec2::ZERO,
+            SolverConfig {
+                speculative_distance: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(w.awake_bvh.margin(), 0.04);
+        let id = w
+            .create_body(BodyDesc2d {
+                is_bullet: bullet,
+                linear_velocity: if moving {
+                    Vec2::ZERO
+                } else {
+                    Vec2::X * (travel * 64.0)
+                },
+                ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+            })
+            .unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc2d::new(Shape2d::Circle(
+                baryx_geom2d::Circle2d::try_new(radius).unwrap(),
+            )),
+        )
+        .unwrap();
+        let wall_x = radius + 0.03;
+        let wall = w
+            .create_body(if moving {
+                BodyDesc2d {
+                    linear_velocity: -Vec2::X * (travel * 64.0),
+                    ..BodyDesc2d::kinematic_at(Vec2::X * wall_x)
+                }
+            } else {
+                BodyDesc2d::static_at(Vec2::X * wall_x)
+            })
+            .unwrap();
+        w.attach_shape(
+            wall,
+            ShapeDesc2d::new(Shape2d::Box(
+                baryx_geom2d::Box2d::try_new(Vec2::new(0.005, 1.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+        w.step(1.0 / 64.0).unwrap();
+        let gap = w.body_transform(wall).unwrap().p.x - w.body_transform(id).unwrap().p.x - radius;
+        assert!(gap >= -0.001, "{radius} {bullet} {moving}: {gap}");
+    }
+
+    // Awake BVH margin tracks speculative_distance across set_config and rollback.
+    let mut w = World2d::new();
+    let mut before = World2dSnapshot::default();
+    w.capture_snapshot(&mut before);
+    w.set_config(SolverConfig {
+        speculative_distance: 0.1,
+        ..*w.config()
+    })
+    .unwrap();
+    assert_eq!(w.awake_bvh.margin(), 0.2);
+    w.restore_snapshot(&before).unwrap();
+    assert_eq!(w.awake_bvh.margin(), 0.04);
+}

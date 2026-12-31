@@ -68,7 +68,8 @@ fn matching_feature_ids_preserve_warm_loads_while_sliding() {
         p.local_anchor_a += Vec3::X * 0.025;
     }
     let mut new = Warm::default();
-    transfer_loads(&old, &patch, &mut new, [Vec3::ZERO; 2]);
+    let tol = SolverConfig::default().warm_start_anchor_tol_sq();
+    transfer_loads(&old, &patch, &mut new, [Vec3::ZERO; 2], tol);
     assert_eq!(new.lambda, [2., 3., 4., 5.]);
 }
 #[test]
@@ -100,19 +101,20 @@ fn box_warm_round_trip_and_unique_fallback() {
         );
         tilted.points.sort_unstable_by_key(|p| p.feature_id);
         assert_eq!(tilted.point_count, 4);
+        let tol = SolverConfig::default().warm_start_anchor_tol_sq();
         for (a, b) in [(&flat, &tilted), (&tilted, &flat)] {
             let mut old = cache(a);
             let mut warm = Warm::default();
-            transfer_loads(&old, b, &mut warm, [Vec3::ZERO; 2]);
+            transfer_loads(&old, b, &mut warm, [Vec3::ZERO; 2], tol);
             assert_eq!(warm.lambda, old.lambda);
             old.ids.fill(0);
             warm.lambda.fill(0.);
-            transfer_loads(&old, b, &mut warm, [Vec3::ZERO; 2]);
+            transfer_loads(&old, b, &mut warm, [Vec3::ZERO; 2], tol);
             assert_eq!(warm.lambda, old.lambda);
             let mut duplicate = *b;
             duplicate.points[1] = duplicate.points[0];
             warm.lambda.fill(0.);
-            transfer_loads(&old, &duplicate, &mut warm, [Vec3::ZERO; 2]);
+            transfer_loads(&old, &duplicate, &mut warm, [Vec3::ZERO; 2], tol);
             assert_eq!(warm.lambda[1], 0.);
         }
     }
@@ -166,11 +168,26 @@ fn changed_feature_needs_a_predicted_anchor_match() {
     m.points[0].subshape_b = 8;
     m.points[0].feature_id = FeatureId3d(123);
     m.points[0].local_anchor_b = travel;
+    let tol = SolverConfig::default().warm_start_anchor_tol_sq();
     for (prediction, expected) in [(Vec3::ZERO, 0.), (-travel, 0.), (travel, 3.)] {
         let mut new = Warm::default();
-        transfer_loads(&old, &m, &mut new, [Vec3::ZERO, prediction]);
+        transfer_loads(&old, &m, &mut new, [Vec3::ZERO, prediction], tol);
         assert_eq!(new.lambda[0], expected);
     }
+    // Scaling linear_slop scales the fallback local-anchor proximity threshold.
+    let mut scaled = Warm::default();
+    transfer_loads(
+        &old,
+        &m,
+        &mut scaled,
+        [Vec3::ZERO; 2],
+        SolverConfig {
+            linear_slop: 0.05,
+            ..Default::default()
+        }
+        .warm_start_anchor_tol_sq(),
+    );
+    assert_eq!(scaled.lambda[0], 3.);
 }
 
 #[test]
@@ -204,7 +221,13 @@ fn contained_box_corners_keep_all_warm_impulses_across_fast_paths_and_yaw() {
                 assert_eq!(fast.points.map(|p| p.feature_id.0), old.ids);
             }
             let mut warm = Warm::default();
-            transfer_loads(&old, &sat, &mut warm, [Vec3::ZERO; 2]);
+            transfer_loads(
+                &old,
+                &sat,
+                &mut warm,
+                [Vec3::ZERO; 2],
+                SolverConfig::default().warm_start_anchor_tol_sq(),
+            );
             assert_eq!(warm.lambda, old.lambda);
         }
     }

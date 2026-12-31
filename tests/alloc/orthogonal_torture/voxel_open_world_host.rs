@@ -413,7 +413,7 @@ impl Host {
         assert_eq!(instance.body_ids().len(), 14);
         assert_eq!(instance.joint_ids().len(), 13);
         for &id in instance.body_ids() {
-            assert_eq!(self.world.is_body_awake(id), Some(expected), "bone {id:?}");
+            assert_eq!(self.world.is_body_awake(id), Some(expected), "{id:?}");
         }
     }
 
@@ -619,9 +619,9 @@ fn roundtrip(mut host: Host) {
     host.world
         .encode_binary_state_with_registry(&mut wire, &registry)
         .unwrap();
-    // BARYXWLD v1 including the solver options section (humanoid settles to sleep
-    // after both cuts, so the optional awake sleep-drift section is omitted).
-    assert_eq!(wire.len(), 81_305);
+    // BARYXWLD v1 including the solver options section (humanoid settles cleanly
+    // to sleep after both cuts, so the optional awake sleep-drift section is omitted).
+    assert_eq!(wire.len(), 81_075);
     let mut budget = BinaryBudget::new(BinaryLimits::default());
     decode_frame_with_budget(&wire, WorldKind::World3dF64, &mut budget).unwrap();
     assert_eq!(budget.used(BinaryLimitKind::Sections), 5);

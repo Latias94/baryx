@@ -573,6 +573,9 @@ impl<P: WorldPos3> World3dCore<P> {
         self.proxies_by_shape.resize(self.s.shapes.len(), None);
         self.limits = snap.limits;
         self.set_rollback_slots(snap.pages);
+        self.layers
+            .awake
+            .set_margin(self.s.config.awake_bvh_margin());
         self.events.clear_preserving_capacity();
         self.log.clear();
         for k in 0..self.broad.moved.len() {

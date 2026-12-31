@@ -22,6 +22,57 @@ pub(super) struct SweepScene<'a, P> {
     pub(super) combiners: hooks::MaterialCombiners,
 }
 
+impl<P: WorldPos3> SweepScene<'_, P> {
+    pub(super) fn search_static(
+        &self,
+        b: &BodySim3d<P>,
+        v: &BodyState3d,
+        dt: f32,
+    ) -> Res<Option<SweepHit>> {
+        let slot = self.s.slot(b.id)?;
+        if v.flags != 0
+            || slot.body_type() != BodyType::Dynamic
+            || !World3dCore::body_needs_sweep(b, v, slot, &self.s.shapes, self.solver, dt)
+        {
+            return Ok(None);
+        }
+        self.search(b, v, slot, None, None)
+    }
+
+    pub(super) fn resolve_static(
+        &self,
+        b: &BodySim3d<P>,
+        v: &mut BodyState3d,
+        hit: SweepHit,
+    ) -> Res<[Option<CcdImpact>; 2]> {
+        let mut impacts = [None; 2];
+        let slot = self.s.slot(b.id)?;
+        impacts[0] = hit.resolve(self.s, b, v, None)?;
+        if hit.carry != Vec3::ZERO && hit.time < 1. {
+            if let Some(stop) = self.search(b, v, slot, None, Some(&hit))? {
+                impacts[1] = stop.resolve(self.s, b, v, None)?;
+            } else {
+                v.delta_pos += hit.carry;
+            }
+        }
+        Ok(impacts)
+    }
+
+    pub(super) fn sweep_static(
+        &self,
+        b: &BodySim3d<P>,
+        v: &mut BodyState3d,
+        cutoff: &mut f32,
+        dt: f32,
+    ) -> Res<[Option<CcdImpact>; 2]> {
+        let Some(hit) = self.search_static(b, v, dt)? else {
+            return Ok([None; 2]);
+        };
+        *cutoff = hit.time;
+        self.resolve_static(b, v, hit)
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct SweepOrder {
     // Nonnegative finite fractions have the same order as their bit patterns.
@@ -130,6 +181,73 @@ pub(super) fn box_wall_disjoint(
 // of the distance used to generate speculative contacts.
 pub(in crate::world) fn sweep_threshold(shape: &Shape3d) -> f32 {
     width(shape) * 0.25
+}
+
+// A flat face or capsule landing squarely on a surface can produce a single-corner
+// GJK TOI witness from sub-millimeter floating-point tilt, injecting severe artificial
+// roll on a symmetric drop. When multiple coplanar points touch within the contact skin
+// at TOI, resolve the impulse through the seam-invariant midpoint of their support footprint.
+pub(super) fn refine_patch_lever<P: WorldPos3>(
+    s: &State<P>,
+    b: &BodySim3d<P>,
+    a: &ShapeSlot3d,
+    bsh: &ShapeSlot3d,
+    target_slot: BodySlot,
+    hit: &mut SweepHit,
+) {
+    let (da, dc) = (a.data(), bsh.data());
+    if matches!(da.shape.baked(), Shape3d::Sphere(_))
+        || da.shape.is_concave()
+        || da.shape.is_empty()
+        || dc.shape.is_empty()
+    {
+        return;
+    }
+    let patch_limit = min_f32(0.1 * s.config.linear_slop, 0.005 * width(&da.shape));
+    if !patch_limit.is_finite() || patch_limit <= 0.0 {
+        return;
+    }
+    let qa = hit.motion.1 * b.rotation;
+    let ta = Transform3 {
+        p: qa.rotate(da.local_transform.p - b.center),
+        q: qa * da.local_transform.q,
+    };
+    let tb_sim = s.sim(target_slot);
+    let com_b_rel = tb_sim.com_delta(b) + (hit.target_motion.0 - hit.motion.0);
+    let qb = hit.target_motion.1 * tb_sim.rotation;
+    let tb = Transform3 {
+        p: com_b_rel + qb.rotate(dc.local_transform.p - tb_sim.center),
+        q: qb * dc.local_transform.q,
+    };
+    let mut min_pt = Vec3::splat(f32::INFINITY);
+    let mut max_pt = Vec3::splat(f32::NEG_INFINITY);
+    let mut found = false;
+    geom::manifold::visit_oriented_patches_3d(
+        &da.shape,
+        ta,
+        &dc.shape,
+        tb,
+        patch_limit,
+        s.config.simd_mode,
+        |_, m, _, _| {
+            if m.normal.dot(hit.normal) > 0.99 {
+                for p in m.points() {
+                    if p.separation <= patch_limit && p.point.is_finite() {
+                        min_pt = min_pt.min(p.point);
+                        max_pt = max_pt.max(p.point);
+                        found = true;
+                    }
+                }
+            }
+        },
+    );
+    if found && (max_pt - min_pt).length_squared() > 1e-8 {
+        let center = (min_pt + max_pt) * 0.5;
+        if center.is_finite() {
+            hit.lever = center;
+            hit.target_lever = center - com_b_rel;
+        }
+    }
 }
 
 // Keep finer resolution for trajectory sampling and sensor crossings:

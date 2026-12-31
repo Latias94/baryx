@@ -353,6 +353,9 @@ pub(crate) struct BodyData2d {
     /// Derived maximum local radius of attached shapes around `local_center` (meters).
     /// Used for extent-scaled sleep and rotational fast-static CCD checks; recomputed on shape/mass edits.
     pub max_extent: f32,
+    /// Minimum static solid CCD threshold (`0.25 * min_width`, Box2D v3 `0.5 * minExtent`)
+    /// across alive non-sensor shapes attached to this body (`f32::INFINITY` if none).
+    pub sweep_threshold: f32,
 }
 
 impl Default for BodyData2d {
@@ -389,6 +392,7 @@ impl Default for BodyData2d {
             first_shape: u32::MAX,
             non_colliding_joint_count: 0,
             max_extent: 0.0,
+            sweep_threshold: f32::INFINITY,
         }
     }
 }

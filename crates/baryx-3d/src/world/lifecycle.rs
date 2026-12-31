@@ -33,6 +33,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let changed = self.s.config.speculative_distance != c.speculative_distance;
         self.s.config = c;
+        self.layers.awake.set_margin(c.awake_bvh_margin());
         if changed {
             self.refresh_all()?;
         }
