@@ -775,3 +775,24 @@ pub(super) fn linear_sphere_triangle_time(
     }
     (best <= end).then(|| max_f64(0.0, best.next_down()))
 }
+
+// For each point pair the gap above a fixed support plane is bounded below
+// by its chord minus curvature * t * (end - t) / 2. Thus an endpoint rise
+// greater than curvature * end^2 / 2 proves the whole prefix opens, even
+// across support changes. Use the normalized right limit for rotating poses.
+fn opening_prefix(end: f64, curvature: f64, gap: impl Fn(f64) -> f64) -> Option<f64> {
+    let initial = gap(f64::MIN_POSITIVE);
+    let tolerance = 8. * f64::from(f32::EPSILON);
+    if initial < -tolerance {
+        return None;
+    }
+    let mut t = end;
+    for _ in 0..24 {
+        let lower = gap(t);
+        if lower > initial + 0.5 * curvature * t * t + tolerance && lower > 8.0e-6 {
+            return Some(t);
+        }
+        t *= 0.5;
+    }
+    None
+}

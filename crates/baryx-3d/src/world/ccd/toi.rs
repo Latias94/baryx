@@ -316,7 +316,7 @@ pub(super) fn initial_overlap_budget(
     max_f32(slop_budget, core_cap - max_f32(0.0, existing_penetration))
 }
 
-pub(super) fn turn(a: Quat, b: Quat) -> Vec3 {
+pub(in crate::world) fn turn(a: Quat, b: Quat) -> Vec3 {
     if a == b {
         Vec3::ZERO
     } else {
@@ -335,6 +335,19 @@ pub(super) fn rotate_by(q: Quat, spin: Vec3, t: f32) -> Quat {
 pub(super) type Pose = (Vec3, Quat);
 pub(super) type Sample = (f32, Pose, Pose);
 
+pub(in crate::world) fn rotation_radius<P: WorldPos3>(
+    sim: &BodySim3d<P>,
+    d: &ShapeDesc3d,
+    axis: Vec3,
+) -> f32 {
+    Support {
+        shape: &d.shape,
+        arm: d.local_transform.p - sim.center,
+        base: d.local_transform.q,
+    }
+    .rotation_radius(sim.rotation.inv_rotate(axis), || extent(sim, d))
+}
+
 // Support is the maximum over all material points. The same upper chord
 // bound applies to that maximum, including at a switch between features.
 #[derive(Clone, Copy)]
@@ -344,6 +357,56 @@ pub(super) struct Support<'a> {
     pub(super) base: Quat,
 }
 impl Support<'_> {
+    // Measure only the rotating core. Spherical Minkowski margins are
+    // invariant. An unknown axis (e.g. applied torque) uses the full radius.
+    pub(super) fn rotation_radius(self, axis: Vec3, fallback: impl FnOnce() -> f32) -> f32 {
+        let axis = axis.normalize_or_zero();
+        let squared = |v| {
+            let r = self.arm + self.base.rotate(v);
+            if axis == Vec3::ZERO {
+                r.length_squared()
+            } else {
+                axis.cross(r).length_squared()
+            }
+        };
+        let r2 = match self.shape.baked() {
+            Shape3d::Sphere(s) => squared(s.center),
+            Shape3d::Capsule(c) => max_f32(squared(c.a), squared(c.b)),
+            Shape3d::ConvexHull(h) if h.vertices().len() <= 32 => {
+                h.vertices().iter().fold(0., |r, &v| max_f32(r, squared(v)))
+            }
+            Shape3d::Box(b) if self.arm == Vec3::ZERO => {
+                // Opposite corners give the same squared radius. In box
+                // coordinates one inverse rotation suffices for all four pairs.
+                let h = b.half_extents;
+                if axis == Vec3::ZERO {
+                    return h.length();
+                }
+                let local = self.base.inv_rotate(axis);
+                let mut r = 0.;
+                for y in [-h.y, h.y] {
+                    for z in [-h.z, h.z] {
+                        r = max_f32(r, local.cross(Vec3::new(h.x, y, z)).length_squared());
+                    }
+                }
+                r
+            }
+            Shape3d::Box(b) => {
+                let h = b.half_extents;
+                let mut r = 0.;
+                for x in [-h.x, h.x] {
+                    for y in [-h.y, h.y] {
+                        for z in [-h.z, h.z] {
+                            r = max_f32(r, squared(Vec3::new(x, y, z)));
+                        }
+                    }
+                }
+                r
+            }
+            _ => return fallback(),
+        };
+        sqrt_f32(r2)
+    }
     pub(super) fn height(&self, q: Quat, n: Vec3) -> f32 {
         use geom::ConvexSupport3d;
         let axis = q.inv_rotate(n);
@@ -375,6 +438,76 @@ impl Support<'_> {
         }
     }
 }
+// The old witness lifts while a different feature crosses the face. Search
+// the support envelope, then rebuild the finite patch in the cast frame.
+// A point over empty space beyond a ledge cannot supply a response lever.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn switched_corner(
+    query: Support<'_>,
+    start: Transform3,
+    relative: Vec3,
+    spin: Vec3,
+    target: &Shape3d,
+    other: Transform3,
+    normal: Vec3,
+    separation: f32,
+    limit: f32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    let initial = query.height(Quat::IDENTITY, -normal);
+    let depth = |u| {
+        query.height(rotate_by(Quat::IDENTITY, spin, u), -normal)
+            - initial
+            - relative.dot(normal) * u
+            - separation
+    };
+    let curvature = normal.cross(spin).length() * spin.length() * query.radius();
+    // Find a clear sample on the opening branch. The chord bound certifies
+    // that no point can have plunged and returned before this sample.
+    let mut lo = limit;
+    for _ in 0..24 {
+        if depth(lo) + 0.5 * curvature * lo * lo < -separation {
+            break;
+        }
+        lo *= 0.5;
+    }
+    // If the initial overlap never clears, transfer when the new corner
+    // takes over the original depth, without spending another skin budget.
+    let level = max_f32(0., depth(lo));
+    let error = 0.125 * curvature * (limit - lo) * (limit - lo);
+    let u = first_crossing(
+        &depth,
+        level,
+        (lo, depth(lo)),
+        (limit, depth(limit)),
+        error,
+        20,
+    )?;
+    let dq = rotate_by(Quat::IDENTITY, spin, u);
+    let pose = Transform3 {
+        p: start.p + relative * u + (dq.rotate(query.arm) - query.arm),
+        q: dq * start.q,
+    };
+    let patch = geom::manifold::collide_shapes_3d(query.shape, pose, target, other, 1.0e-5, mode);
+    if patch.normal.dot(normal) > -0.9999 {
+        return None;
+    }
+    let (i, _) = patch
+        .points()
+        .iter()
+        .enumerate()
+        .filter(|(_, point)| {
+            let lever = dq.rotate(query.arm) + pose.q.rotate(point.local_anchor_a);
+            normal.dot(relative + spin.cross(lever)) < 0.
+        })
+        .min_by(|(_, a), (_, b)| a.separation.total_cmp(&b.separation))?;
+    let mut hit = ShapeCastHit3d::from_manifold(&patch, i, pose, other, 0)?;
+    hit.fraction = u;
+    hit.precise_fraction = f64::from(u);
+    hit.status = ShapeCastStatus::Hit;
+    Some(hit)
+}
+
 pub(super) fn fraction_plus_slop(
     mut start: Sample,
     rest: impl Iterator<Item = Sample>,

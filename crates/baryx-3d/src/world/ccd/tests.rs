@@ -1282,3 +1282,140 @@ fn fast_compound_translation_and_spin_stop_at_thin_static_wall() {
         assert!((0.53..0.55).contains(&tip.y), "{spin} {tip:?}");
     }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn dynamic_wall_soak_worker_parity() {
+    let mut reference = None;
+    for workers in [1, 8] {
+        let pool = ResidentThreadPool::new(workers);
+        let mut world = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut bodies = Vec::new();
+        for i in 0..566 {
+            let (p, h) = match i {
+                0 => (Vec3::new(0., -0.5, 0.), Vec3::new(256., 0.5, 256.)),
+                1 => (Vec3::new(0., 10., 3.), Vec3::new(30., 10., 1.)),
+                2..=501 => {
+                    let k = i - 2;
+                    (
+                        Vec3::new(
+                            ((k % 25) as f32 - 12.) * 0.8 + 0.4 * ((k / 25) % 2) as f32,
+                            0.2 + 0.4 * (k / 25) as f32,
+                            0.,
+                        ),
+                        Vec3::new(0.399, 0.2, 0.22),
+                    )
+                }
+                _ => {
+                    let k = i - 502;
+                    (
+                        Vec3::new(
+                            ((k % 8) as f32 - 3.5) * 2.4,
+                            0.6 + 0.9 * (k / 8) as f32,
+                            -3.,
+                        ),
+                        Vec3::splat(0.14),
+                    )
+                }
+            };
+            let mut b = if i < 2 {
+                BodyDesc3d::static_at(p)
+            } else {
+                BodyDesc3d::dynamic_at(p)
+            };
+            b.enable_sleep = false;
+            b.is_bullet = i >= 502;
+            if b.is_bullet {
+                b.linear_velocity = Vec3::Z * 120.;
+            }
+            let id = world.create_body(b).unwrap();
+            let sphere = i >= 502 && i % 2 == 1;
+            let mut d = ShapeDesc3d::new(if sphere {
+                Shape3d::Sphere(Sphere3d::try_new(h.x).unwrap())
+            } else {
+                Shape3d::Box(Box3d::try_new(h).unwrap())
+            });
+            d.filter = CollisionFilter::new(if i < 2 { 1 } else { 2 }, 3);
+            d.friction = 0.6;
+            if i >= 2 {
+                let [x, y, z] = [h.x, h.y, h.z].map(f64::from);
+                let volume = if sphere {
+                    ::core::f64::consts::PI * x * x * (4. * x / 3.)
+                } else {
+                    8. * x * y * z
+                };
+                d.density = (1. / volume) as f32;
+                bodies.push((id, p));
+            }
+            world.attach_shape(id, d).unwrap();
+        }
+        let mut peak = 0;
+        let mut replay = Vec::new();
+        for tick in 1..=120 {
+            world.step_with_scheduler(1. / 60., &pool).unwrap();
+            assert!(world.events().quarantined.is_empty());
+            let mut moved = 0;
+            for (i, &(id, start)) in bodies.iter().enumerate() {
+                let p = world.body_transform(id).unwrap().p;
+                assert!(
+                    p.y >= 0. && p.z <= 4.,
+                    "tick {tick}, body {} at {p:?}",
+                    i + 3
+                );
+                let delta = p - start;
+                if i < 500 && delta.x * delta.x + delta.z * delta.z > 0.01 {
+                    moved += 1;
+                }
+            }
+            peak = peak.max(moved);
+            replay.push(world.state_digest(DigestMode::ExactInternal).unwrap());
+        }
+        assert!(peak >= 20, "{peak}");
+        assert_eq!(reference.get_or_insert_with(|| replay.clone()), &replay);
+    }
+}
+
+#[test]
+fn fast_ordinary_brick_strikes_slow_bullet() {
+    for speed in [0., 2.] {
+        let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let bullet = w
+            .create_body(BodyDesc3d {
+                is_bullet: true,
+                linear_velocity: Vec3::X * speed,
+                ..BodyDesc3d::dynamic_at(Vec3::ZERO)
+            })
+            .unwrap();
+        w.attach_shape(
+            bullet,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.14).unwrap())),
+        )
+        .unwrap();
+        let brick = w
+            .create_body(BodyDesc3d {
+                linear_velocity: Vec3::X * 120.,
+                ..BodyDesc3d::dynamic_at(-Vec3::X)
+            })
+            .unwrap();
+        w.attach_shape(
+            brick,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(0.22, 0.2, 0.399)).unwrap(),
+            )),
+        )
+        .unwrap();
+        w.step(1. / 60.).unwrap();
+        assert!(
+            w.body_transform(bullet).unwrap().p.x - w.body_transform(brick).unwrap().p.x > 0.35
+        );
+        assert!(w.body_velocity(bullet).unwrap().0.x > speed);
+        assert!(w.events().quarantined.is_empty());
+    }
+}

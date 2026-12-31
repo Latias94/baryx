@@ -202,14 +202,13 @@ impl<P: WorldPos3> World3dCore<P> {
         if fast {
             return true;
         }
-        if v.delta_rot == Quat::IDENTITY
-            || matches!(d.shape.baked(), Shape3d::Sphere(s) if s.center == Vec3::ZERO && d.local_transform.p == sim.center)
-        {
+        if v.delta_rot == Quat::IDENTITY {
             return false;
         }
-        let sin_half = Vec3::new(v.delta_rot.x, v.delta_rot.y, v.delta_rot.z).length();
-        let angle = max_f32(::core::f32::consts::PI * sin_half, v.ang_vel.length() * dt);
-        angle >= 0.25 || v.delta_pos.length() + angle * extent(sim, d) >= threshold
+        let spin = ccd::turn(Quat::IDENTITY, v.delta_rot);
+        let radius = ccd::rotation_radius(sim, d, spin);
+        let angle = max_f32(spin.length(), v.ang_vel.length() * dt);
+        radius > 0. && (angle >= 0.25 || v.delta_pos.length() + angle * radius >= threshold)
     }
 
     pub(in crate::world) fn sleep_eligible(slot: BodySlot) -> bool {

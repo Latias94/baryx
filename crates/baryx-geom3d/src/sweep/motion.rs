@@ -782,11 +782,8 @@ impl<'a> Motion<'a> {
             && wide(self.angular).cross(motion) == DVec3::ZERO
             && wide(self.target_angular).cross(motion) == DVec3::ZERO;
         let mut endpoint = None;
-        let mut passing_back = false;
-        let mut cache = CastCache::default();
-        for iteration in 0..self.iterations {
+        let pose_at = |time| {
             let (q, arm) = self.rotation_at(angle, time);
-            let qa = Transform3 { p: Vec3::ZERO, q };
             let shift = motion * time + (wide(arm) - wide(self.arm));
             let mut relative = offset - shift;
             let mut target_q = self.target.q;
@@ -798,6 +795,14 @@ impl<'a> Motion<'a> {
                 relative += wide(dq.rotate(self.target_arm)) - wide(self.target_arm);
                 target_q = (dq * target_q).normalize();
             }
+            (q, arm, shift, relative, target_q)
+        };
+        let mut separating = None;
+        let mut passing_back = false;
+        let mut cache = CastCache::default();
+        for iteration in 0..self.iterations {
+            let (q, arm, shift, relative, target_q) = pose_at(time);
+            let qa = Transform3 { p: Vec3::ZERO, q };
             let origin = start + shift;
             let tb = Transform3 {
                 p: narrow(relative),
@@ -1055,6 +1060,11 @@ impl<'a> Motion<'a> {
                 let r = tb.q.rotate(f.normal);
                 if back { -r } else { r }
             });
+            let lifting = time == 0.
+                && n.dot(
+                    self.d + self.angular.cross(arm + x)
+                        - self.target_angular.cross(y - tb.p + self.target_arm),
+                ) > 0.;
             let status = if unresolved
                 || gap > EPS * 4.
                 || (!linear_toi
@@ -1069,12 +1079,7 @@ impl<'a> Motion<'a> {
                 ShapeCastStatus::InitialOverlap
             } else if angle == 0. && target_angle == 0. && self.d == Vec3::ZERO {
                 ShapeCastStatus::ZeroMotion
-            } else if time == 0.
-                && n.dot(
-                    self.d + self.angular.cross(arm + x)
-                        - self.target_angular.cross(y - tb.p + self.target_arm),
-                ) > 0.
-            {
+            } else if lifting {
                 ShapeCastStatus::Separating
             } else {
                 ShapeCastStatus::Hit
@@ -1101,6 +1106,32 @@ impl<'a> Motion<'a> {
                 || !n.is_finite()
             {
                 return None;
+            }
+            if lifting
+                && end > 0.
+                && (angle > 0. || target_angle > 0.)
+                && (status == ShapeCastStatus::Separating
+                    || (status == ShapeCastStatus::InitialOverlap && gap >= -f32::EPSILON))
+            {
+                // A lifting witness says nothing about the next support feature.
+                // Certify an opening prefix, then resume the finite-shape cast.
+                separating = Some(hit);
+                last = Some(ShapeCastHit3d {
+                    status: ShapeCastStatus::IterationCap,
+                    ..hit
+                });
+                let curvature = spin_a * f64::from(angle) + spin_b * f64::from(target_angle);
+                let Some(t) = super::opening_prefix(end, curvature, |t| {
+                    let (q, _, _, rel, tq) = pose_at(t);
+                    support_plane(n, q, tq, rel).0
+                }) else {
+                    break;
+                };
+                if t == end {
+                    return separating;
+                }
+                time = t;
+                continue;
             }
             if status != ShapeCastStatus::IterationCap {
                 return Some(hit);
@@ -1154,18 +1185,7 @@ impl<'a> Motion<'a> {
                 // Fix n for the whole interval. Both endpoint support minima
                 // bound every point, even if the minimizing support switches.
                 let (q_end, target_q_end, relative_end) = *endpoint.get_or_insert_with(|| {
-                    let (q, arm) = self.rotation_at(angle, end);
-                    let shift = motion * end + (wide(arm) - wide(self.arm));
-                    let mut rel = offset - shift;
-                    let mut tq = self.target.q;
-                    if target_angle > 0. && end > 0. {
-                        let dq = Quat::from_axis_angle(
-                            self.target_angular.normalize_or_zero(),
-                            (target_angle as f64 * end) as f32,
-                        );
-                        rel += wide(dq.rotate(self.target_arm)) - wide(self.target_arm);
-                        tq = (dq * tq).normalize();
-                    }
+                    let (q, _, _, rel, tq) = pose_at(end);
                     (q, tq, rel)
                 });
                 let lower_end = support_plane(n, q_end, target_q_end, relative_end).0;
@@ -1190,7 +1210,7 @@ impl<'a> Motion<'a> {
                 };
                 let sagitta = sag_a + sag_b;
                 if min_f64(lower, lower_end) - sagitta > f64::from(EPS) {
-                    return None;
+                    return separating;
                 }
                 if box_face.is_some() {
                     // At normalized time u the support gap is at least
@@ -1216,7 +1236,7 @@ impl<'a> Motion<'a> {
             }
             let speed = projected - motion.dot(axis);
             if speed <= 0. || time >= end || lower > (end - time) * speed + EPS as f64 {
-                return None;
+                return separating;
             }
             let next = min_f64((time + max_f64(lower / speed, chord_step)).next_down(), end);
             if next <= time {

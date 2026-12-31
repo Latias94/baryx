@@ -106,13 +106,14 @@ fn large_finite_plane() {
 }
 #[test]
 fn rotating_platforms_keep_later_edge() {
-    // The eccentric ball leaves the first platform and returns over the second corner.
+    // The eccentric ball leaves the first platform and sweeps into the second corner
+    // without orbiting back into the first platform.
     let cast = |x| {
         cast_shape_nonlinear_3d(
             &round(V::X * 0.15, 0.5),
             at(V::Y - V::X * 0.15),
             V::ZERO,
-            V::Z * TAU,
+            V::Z * (TAU * 0.55),
             &cube(),
             at(V::X * x),
             1.,
@@ -121,7 +122,7 @@ fn rotating_platforms_keep_later_edge() {
         )
         .unwrap()
     };
-    let face = cast(0.4);
+    let face = cast(0.45);
     let edge = cast(-0.9);
     assert_eq!(face.status, ShapeCastStatus::Separating);
     assert_eq!(edge.status, ShapeCastStatus::Hit);

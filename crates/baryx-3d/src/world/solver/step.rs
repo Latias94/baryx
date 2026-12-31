@@ -5,25 +5,11 @@ use super::*;
 fn sample_rotation<P: WorldPos3>(
     b: &BodySim3d<P>,
     d: &ShapeDesc3d,
+    axis: Vec3,
     angle: f32,
     threshold: f32,
 ) -> bool {
-    if angle == 0. {
-        return false;
-    }
-    if d.local_transform.p == b.center {
-        match d.shape.baked() {
-            Shape3d::Sphere(s) if s.center == Vec3::ZERO => return false,
-            Shape3d::Box(cube) => {
-                let h = cube.half_extents;
-                let radius = max_f32(h.x, max_f32(h.y, h.z));
-                return radius > 2. * min_f32(h.x, min_f32(h.y, h.z))
-                    && angle * radius >= threshold;
-            }
-            _ => {}
-        }
-    }
-    angle * extent(b, d) >= threshold
+    angle > 0. && angle * ccd::rotation_radius(b, d, axis) >= threshold
 }
 
 pub(super) fn quarantine_pair<P: WorldPos3>(s: &mut State<P>, bodies: [BodyId; 2]) -> Res {
@@ -429,7 +415,17 @@ impl<P: WorldPos3> World3dCore<P> {
                                 ccd::sweep_threshold(&d.shape)
                             };
                             if (arc != 0. && arc >= threshold)
-                                || sample_rotation(b, d, angle, threshold)
+                                || sample_rotation(
+                                    b,
+                                    d,
+                                    if angular == Vec3::ZERO {
+                                        v.ang_vel
+                                    } else {
+                                        Vec3::ZERO
+                                    },
+                                    angle,
+                                    threshold,
+                                )
                             {
                                 sample = true;
                                 break;
