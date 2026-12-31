@@ -617,9 +617,13 @@ impl JointDesc2d {
                             return true;
                         }
                     } else {
+                        let ang_tol = baryx_foundation::math::max_f32(
+                            tol,
+                            baryx_core::solver_sets::ANGULAR_SLEEP_TOLERANCE,
+                        );
                         let angle = relative_angle_error(qa, qb, reference_angle);
                         let (lo, hi) = angular_limit_gaps(angle, lower_angle, upper_angle);
-                        if lo < -tol || hi < -tol {
+                        if lo < -ang_tol || hi < -ang_tol {
                             return true;
                         }
                     }

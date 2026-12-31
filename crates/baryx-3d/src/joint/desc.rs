@@ -460,6 +460,7 @@ impl JointDesc3d {
             2.0 * atan2(q_swing.z, q_swing.w),
         ];
         let drive = |d: JointDrive3d| d.max_effort > 0. && d.speed != 0.;
+        let ang_tol = max_f32(tol, baryx_core::solver_sets::ANGULAR_SLEEP_TOLERANCE);
         let outside = |v, l, u, angular| {
             if angular {
                 match normalize_angular_limits(l, u) {
@@ -467,7 +468,7 @@ impl JointDesc3d {
                     AngularLimitRange3d::Locked(target) => abs_f32(wrap(v - target)) > tol,
                     AngularLimitRange3d::Limited(lo, hi) => {
                         let (dl, du) = limit_gaps(v, lo, hi, true);
-                        self.limit_spring.is_none() && (dl < -tol || du > tol)
+                        self.limit_spring.is_none() && (dl < -ang_tol || du > ang_tol)
                     }
                 }
             } else {
@@ -538,15 +539,15 @@ impl JointDesc3d {
                     c0 * c0 + c1 * c1 > tol * tol
                 } else if ay <= 1e-4 {
                     abs_f32(st_angles[1]) > tol
-                        || (az < PI - 1e-5 && abs_f32(st_angles[2]) > az + tol)
+                        || (az < PI - 1e-5 && abs_f32(st_angles[2]) > az + ang_tol)
                 } else if az <= 1e-4 {
                     abs_f32(st_angles[2]) > tol
-                        || (ay < PI - 1e-5 && abs_f32(st_angles[1]) > ay + tol)
+                        || (ay < PI - 1e-5 && abs_f32(st_angles[1]) > ay + ang_tol)
                 } else if ay >= PI - 1e-5 && az >= PI - 1e-5 {
                     false
                 } else {
-                    let a_el = sin(min_f32(ay + tol, PI) * 0.5);
-                    let b_el = sin(min_f32(az + tol, PI) * 0.5);
+                    let a_el = sin(min_f32(ay + ang_tol, PI) * 0.5);
+                    let b_el = sin(min_f32(az + ang_tol, PI) * 0.5);
                     let nx = q_swing.y / a_el;
                     let ny = q_swing.z / b_el;
                     nx * nx + ny * ny > 1.0

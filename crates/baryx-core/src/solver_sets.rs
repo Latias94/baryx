@@ -21,6 +21,11 @@ pub const SET_DISABLED: u32 = 2;
 /// First solver set index available for per-island sleeping body sets (`>= 3`).
 pub const FIRST_SLEEPING_SET: u32 = 3;
 
+/// Angular slop tolerance (2 degrees, matching Box2D's `angularSlop`) used for unilateral
+/// passive angular joint-limit sleep checks instead of comparing radians directly against
+/// meter-scale `linear_slop`.
+pub const ANGULAR_SLEEP_TOLERANCE: f32 = core::f32::consts::PI / 90.0;
+
 /// Rigid-body mobility classification.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]

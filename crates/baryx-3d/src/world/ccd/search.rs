@@ -723,12 +723,17 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     let n = tb.q.inv_rotate(hit.normal).abs();
                                     max_f32(n.x, max_f32(n.y, n.z)) > 1. - 4. * f32::EPSILON
                                 };
-                            let carry = if s.body_type() != BodyType::Dynamic
+                            let target_end = stopped
+                                .map_or((target.delta_pos, target.delta_rot), |(_, f)| {
+                                    (f.delta_pos, f.delta_rot)
+                                });
+                            let prescribed = s.body_type() != BodyType::Dynamic || version != 0;
+                            let carry = if prescribed
                                 && (!hit.capped || planar_cap)
                                 && push.is_none()
                             {
-                                let remaining = target.delta_pos - target_motion.0
-                                    + (target.delta_rot * target_motion.1.conjugate())
+                                let remaining = target_end.0 - target_motion.0
+                                    + (target_end.1 * target_motion.1.conjugate())
                                         .rotate(support_arm)
                                     - support_arm;
                                 let free = d - motion.0;
