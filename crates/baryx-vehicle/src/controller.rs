@@ -633,14 +633,16 @@ impl<P: WorldPos3 + 'static, D: DriveTrainModel> Controller<P, D> {
                     return Ok(ReconcileOutcome::ExceededThreshold);
                 }
             }
-            if VehicleConstraint::<P>::frame_prevents_sleep(&frame, &self.core.desc) {
+            if next_prevents_sleep {
                 return Err(PhysicsError::InvalidParameter);
             }
-            // Update both chassis and vehicle wheel frame before `set_body_sleeping(true)` so
-            // `VehicleConstraint::prevents_sleep()` observes the authoritative wheel speeds, and
-            // roll back both atomically if sleep is still prevented (e.g. spinning wheels).
+        }
+        // Either changing sleep state or waking for spinning wheels can fail
+        // after the chassis correction has already been applied.
+        let force_sleep = authoritative_sleeping == Some(true);
+        if force_sleep || next_prevents_sleep {
             world.try_core_transaction(&mut self.core.checkpoint, |world| {
-                apply_commit(world, frame, true)
+                apply_commit(world, frame, force_sleep)
             })
         } else {
             apply_commit(world, frame, false)

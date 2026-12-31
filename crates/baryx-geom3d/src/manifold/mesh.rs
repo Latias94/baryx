@@ -350,7 +350,8 @@ pub fn visit_cached_trimesh_3d_with_scratch(
     let key = box_mesh_key(cube.half_extents, limit, ta, tb);
     let mut emit = emit;
     if let Some(slot) = cache.patch_slot
-        && let Some(Some(saved)) = scratch.patches.get(usize::from(slot))
+        && !scratch.patches.is_empty()
+        && let Some(saved) = &scratch.patches[usize::from(slot) % scratch.patches.len()]
         && saved.matches(mesh, key)
     {
         emit(saved.patch);

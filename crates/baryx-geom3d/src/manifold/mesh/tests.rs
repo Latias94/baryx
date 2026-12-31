@@ -501,3 +501,43 @@ fn dense_cluster_extrema_survive_reversed_and_interleaved_visits() {
         assert_eq!(collect(step), expected);
     }
 }
+
+#[test]
+fn oversized_patch_slot_hits_the_same_scratch_entry_it_populated() {
+    let mesh = TriMesh3d::try_new(
+        alloc::vec![Vec3::ZERO, Vec3::Z, Vec3::X],
+        alloc::vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let shape = Shape3d::Box(crate::Box3d::try_new(Vec3::splat(0.1)).unwrap());
+    let mut scratch = MeshContactScratch3d::default();
+    let mut run = |cache: &mut MeshCandidateCache3d| {
+        cache.bind_patch_slot(255);
+        let mut out = Vec::new();
+        visit_cached_trimesh_3d_with_scratch(
+            &shape,
+            Transform3 {
+                p: Vec3::new(0.25, 0.09, 0.25),
+                ..Transform3::IDENTITY
+            },
+            &mesh,
+            Transform3::IDENTITY,
+            0.02,
+            SimdMode::Scalar4,
+            cache,
+            &mut scratch,
+            |m| out.push(m),
+        );
+        assert_eq!(out.len(), 1);
+        out[0]
+    };
+    let mut first = MeshCandidateCache3d::default();
+    let expected = run(&mut first);
+    assert!(first.is_bound_to(&mesh));
+    let mut fresh = MeshCandidateCache3d::default();
+    assert_patch_bits(&run(&mut fresh), &expected);
+    assert!(
+        !fresh.is_bound_to(&mesh),
+        "a patch hit must bypass packet traversal"
+    );
+}

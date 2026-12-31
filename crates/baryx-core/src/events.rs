@@ -137,6 +137,12 @@ fn merge_tail<T: Copy, K: Ord>(events: &mut Vec<T>, key: impl Fn(&T) -> K) {
             continue;
         }
         let start = mid - half;
+        // After donating a two-generation buffer, the replacement may only
+        // fit one generation. Sort the joined run in place in that case.
+        if events.capacity() - n < half {
+            events[start..].sort_unstable_by_key(&key);
+            continue;
+        }
         events.extend_from_within(start..mid);
         let (mut left, mut right) = (n, mid);
         for dst in start..n {
@@ -241,11 +247,9 @@ impl PendingEndEvents {
     /// Pre-allocates capacity for up to `pairs` contact ends and sensor exits.
     #[inline]
     pub fn try_reserve(&mut self, pairs: usize) -> Result<(), PhysicsError> {
-        let pairs = if self.sorted_runs {
-            pairs.saturating_add(pairs / 2)
-        } else {
-            pairs
-        };
+        // A world may reserve only one generation in the output vectors.
+        // Donate the larger queue buffer on the first mixed step.
+        let pairs = pairs.checked_mul(2).ok_or(PhysicsError::CapacityExceeded)?;
         self.contacts
             .try_reserve(pairs.saturating_sub(self.contacts.len()))
             .map_err(|_| PhysicsError::CapacityExceeded)?;
@@ -292,7 +296,29 @@ pub struct StepEvents {
     pub broken_joints: Vec<JointBrokenEvent>,
 }
 
+// Canonical sorting follows the merge, so either buffer can hold the result.
+fn merge_closing<T: Copy>(current: &mut Vec<T>, pending: &mut Vec<T>, kept: usize) {
+    pending.truncate(kept);
+    let total = current.len() + kept;
+    if total > current.capacity() && total <= pending.capacity() {
+        core::mem::swap(current, pending);
+    }
+    current.append(pending);
+}
+
 impl StepEvents {
+    /// Reserves simultaneous openings and closings for two generations of up to
+    /// `pairs` contact and sensor pairs each.
+    pub fn reserve_capacity(&mut self, pairs: usize) -> Result<(), PhysicsError> {
+        let peak = pairs.checked_mul(2).ok_or(PhysicsError::CapacityExceeded)?;
+        self.contacts
+            .try_reserve(peak.saturating_sub(self.contacts.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        self.sensors
+            .try_reserve(peak.saturating_sub(self.sensors.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)
+    }
+
     /// Clears all event vectors while preserving allocated capacities.
     #[inline]
     pub fn clear_preserving_capacity(&mut self) {
@@ -412,8 +438,7 @@ impl StepEvents {
             }
             self.contacts.truncate(c_write);
             if p_write > 0 {
-                self.contacts
-                    .extend_from_slice(&pending.contacts[..p_write]);
+                merge_closing(&mut self.contacts, &mut pending.contacts, p_write);
                 need_resort = true;
             }
             pending.contacts.clear();
@@ -515,7 +540,7 @@ impl StepEvents {
             }
             self.sensors.truncate(s_write);
             if p_write > 0 {
-                self.sensors.extend_from_slice(&pending.sensors[..p_write]);
+                merge_closing(&mut self.sensors, &mut pending.sensors, p_write);
                 need_resort = true;
             }
             pending.sensors.clear();
@@ -602,6 +627,64 @@ impl PureParallelContactFilter for AllowAllContactFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_generations_reuse_reserved_event_buffers() {
+        const N: usize = 32;
+        for (reserve_output, mut pending) in [
+            (false, PendingEndEvents::default()),
+            (false, PendingEndEvents::with_sorted_runs()),
+            (true, PendingEndEvents::with_sorted_runs()),
+        ] {
+            let mut events = StepEvents::default();
+            pending.try_reserve(N).unwrap();
+            if reserve_output {
+                events.reserve_capacity(N).unwrap();
+                assert!(events.contacts.capacity() >= 2 * N);
+                assert!(events.sensors.capacity() >= 2 * N);
+            } else {
+                events.contacts.reserve(N);
+                events.sensors.reserve(N);
+            }
+            let capacities = |e: &StepEvents, p: &PendingEndEvents| {
+                (
+                    e.contacts.capacity() + p.contacts.capacity(),
+                    e.sensors.capacity() + p.sensors.capacity(),
+                )
+            };
+            let before = capacities(&events, &pending);
+            for generation in 1..=3 {
+                events.clear_preserving_capacity();
+                for i in (1..=N as u32).rev() {
+                    let a = ShapeId::from_raw(0, 1);
+                    let b = ShapeId::from_raw(i, generation);
+                    let next = ShapeId::from_raw(i, generation + 1);
+                    let body_a = BodyId::from_raw(0, 1);
+                    let body_b = BodyId::from_raw(i, 1);
+                    pending.push_contact_end(a, b, body_a, body_b);
+                    pending.push_sensor_exit(a, b, body_a, body_b);
+                    events.contacts.push(ContactEvent {
+                        shape_a: a,
+                        shape_b: next,
+                        body_a,
+                        body_b,
+                        kind: ContactEventKind::Begin,
+                    });
+                    events.sensors.push(SensorEvent {
+                        sensor_shape: a,
+                        visitor_shape: next,
+                        sensor_body: body_a,
+                        visitor_body: body_b,
+                        entered: true,
+                    });
+                }
+                events.finalize_with_pending(&mut pending);
+                assert_eq!(events.contacts.len(), 2 * N);
+                assert_eq!(events.sensors.len(), 2 * N);
+                assert_eq!(capacities(&events, &pending), before);
+            }
+        }
+    }
 
     #[test]
     fn finalize_with_pending_cancels_same_gen_and_preserves_hits_and_cross_gen() {

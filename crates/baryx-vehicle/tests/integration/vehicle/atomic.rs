@@ -161,3 +161,53 @@ fn world_failure_after_load_submission_restores_telemetry_and_allows_retry() {
     vehicle.step(&mut w, DT, input).unwrap();
     assert!(vehicle.wheel_state(&w, 0).unwrap().suspension_force > 0.);
 }
+
+#[test]
+fn sleeping_fixtureless_chassis_rolls_back_when_wheel_wake_runs_out_of_pages() {
+    let mut w = world();
+    let chassis = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    w.set_body_mass_properties(
+        chassis,
+        MASS,
+        Vec3::ZERO,
+        SymMat3::from_diagonal(Vec3::splat(MASS)),
+    )
+    .unwrap();
+    let mut vehicle =
+        VehicleController3d::register(&mut w, 42, chassis, settings(WheelProbeMode::Raycast))
+            .unwrap();
+    w.set_body_sleeping(chassis, true).unwrap();
+    w.reserve_rollback_capacity(4, 4, 16, 0).unwrap();
+    let mut snapshot = World3dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+    let pose = w.body_transform(chassis).unwrap();
+    let velocity = w.body_velocity(chassis);
+    let mut target = pose;
+    target.p += Vec3::X * 0.01;
+    let wheels = [WheelCorrection3d {
+        angular_velocity: 1.,
+        ..Default::default()
+    }; 4];
+    assert_eq!(
+        vehicle.reconcile_state_with_sleep(
+            &mut w,
+            target,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &wheels,
+            ReconcilePolicy {
+                preserve_sleep: true,
+                ..Default::default()
+            },
+            None,
+            WheelReconcileTolerance::ZERO,
+        ),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(w.body_transform(chassis), Some(pose));
+    assert_eq!(w.body_velocity(chassis), velocity);
+    assert_eq!(w.is_body_awake(chassis), Some(false));
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), digest);
+    drop(snapshot);
+}

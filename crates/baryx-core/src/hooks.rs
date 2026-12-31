@@ -102,6 +102,12 @@ impl ContactMassScale {
     /// identically across 2D and 3D instead of silently flushing to `+0.0`.
     #[inline]
     pub fn validate_and_normalize(self, max_scale: f32) -> Result<Self, PhysicsError> {
+        if !max_scale.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if max_scale < 0.0 {
+            return Err(PhysicsError::InvalidParameter);
+        }
         let check_one = |v: f32| -> Result<f32, PhysicsError> {
             if !v.is_finite() {
                 return Err(PhysicsError::NonFinite);
@@ -124,6 +130,21 @@ impl ContactMassScale {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mass_scale_checks_limit_before_elements() {
+        let large = ContactMassScale::new(f32::MAX, 1., 1., 1.);
+        for limit in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                large.validate_and_normalize(limit),
+                Err(PhysicsError::NonFinite)
+            );
+        }
+        assert_eq!(
+            ContactMassScale::new(f32::NAN, 0., 0., 0.).validate_and_normalize(-1.),
+            Err(PhysicsError::InvalidParameter)
+        );
+    }
 
     #[test]
     fn contact_hook_defaults_and_mass_scale_invariants() {

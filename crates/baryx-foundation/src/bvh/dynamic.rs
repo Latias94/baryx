@@ -325,6 +325,15 @@ impl Manager {
                 return Err(PhysicsError::BinaryMalformed);
             }
         }
+        // Movers refer to the last publication, even across an uncommitted removal.
+        if self.moved.len() != self.moved_leaves.len()
+            || self.moved.iter().zip(&self.moved_leaves).any(|(id, &slot)| {
+                links.leaf_proxy.get(slot) != Some(id)
+            })
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        let mut leaf_ids = Vec::with_capacity(self.active.len());
         let mut seen_active = alloc::vec![false; self.proxies.len()];
         let mut seen_free = alloc::vec![false; self.proxies.len()];
         let mut seen_pending = alloc::vec![false; self.proxies.len()];
@@ -345,6 +354,7 @@ impl Manager {
             {
                 return Err(PhysicsError::BinaryMalformed);
             }
+            leaf_ids.push(p.leaf_id);
             if p.leaf != usize::MAX {
                 if p.leaf >= t.leaf_count()
                     || removed_leaves[p.leaf]
@@ -354,14 +364,19 @@ impl Manager {
                 }
                 let leaf = t.leaves()[p.leaf];
                 if leaf.leaf_id != p.leaf_id
+                    || leaf.tie_key != p.tie_key
                     || leaf.filter != p.filter
                     || (!p.moved && leaf.bounds != p.fat_aabb)
                 {
                     return Err(PhysicsError::BinaryMalformed);
                 }
-            } else if !self.has_pending() {
+            } else if !self.topology_dirty || !p.moved {
                 return Err(PhysicsError::BinaryMalformed);
             }
+        }
+        leaf_ids.sort_unstable();
+        if leaf_ids.windows(2).any(|ids| ids[0] == ids[1]) {
+            return Err(PhysicsError::BinaryMalformed);
         }
         for &id in &self.free {
             let slot = id.0 as usize;
@@ -422,7 +437,9 @@ impl Manager {
                         if j >= t.node_count() {
                             return Err(PhysicsError::BinaryMalformed);
                         }
-                        room = room.min(1 + links.room[j]);
+                        room = room.min(
+                            links.room[j].checked_add(1).ok_or(PhysicsError::BinaryMalformed)?,
+                        );
                         stack.push(j);
                         links.node_parent[j]
                     } else {
@@ -1151,6 +1168,7 @@ impl Tree {
 
 #[cfg(test)]
 mod incremental_tests {
+    include!("dynamic_invariant_tests.rs");
     use super::*;
 
     #[test]

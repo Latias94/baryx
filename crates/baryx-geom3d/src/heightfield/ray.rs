@@ -75,7 +75,7 @@ pub(crate) fn raycast_grid_3d(
         return None;
     }
     let max_t = min_f32(ray.max_t, max_t);
-    let limit = max_t as f64 + (max_t as f64 - max_t.next_down() as f64) * 0.5;
+    let limit = f64::from(max_t);
     let mut best: Option<(f64, u32, Vec3, bool)> = None;
     visit_ray(
         RaySurface::Grid(grid),
@@ -263,6 +263,40 @@ fn visit_ray(
 mod tests {
     use super::*;
     use crate::picking::{RayTree, walk_ray};
+    #[test]
+    fn grid_ray_limits_reject_hits_that_round_back_to_the_endpoint() {
+        let heights = HeightField3d::try_new(2, 2, Vec3::ONE, vec![0.; 4], None, None).unwrap();
+        let voxels = crate::VoxelGrid3d::try_new([1; 3], Vec3::ONE, vec![1], None).unwrap();
+        for (y, limit, offset) in [(f32::from_bits(1), 0_f32, 0.), (2e-8, 1., -1.)] {
+            // At zero use the voxel bottom directly to preserve the subnormal.
+            let hf_tf = Transform3 {
+                p: Vec3::Y * offset,
+                ..Transform3::IDENTITY
+            };
+            let voxel_tf = Transform3 {
+                p: Vec3::Y * (2. * offset),
+                ..Transform3::IDENTITY
+            };
+            let ray = Ray3d {
+                origin: Vec3::new(0.25, y, 0.375),
+                dir: -Vec3::Y,
+                max_t: 2.,
+            };
+            for (bound, max_t) in [(limit, 2.), (2., limit), (limit.next_up(), 2.)] {
+                let r = Ray3d { max_t, ..ray };
+                let hit = min_f32(bound, max_t) > limit;
+                assert_eq!(
+                    raycast_heightfield_3d(&heights, hf_tf, r, bound).is_some(),
+                    hit
+                );
+                assert_eq!(
+                    raycast_voxels_3d(&voxels, voxel_tf, r, bound).is_some(),
+                    hit
+                );
+            }
+        }
+    }
+
     #[test]
     fn near_block_clips_distant_siblings_in_every_mode() {
         let grid =
