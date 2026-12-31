@@ -229,7 +229,7 @@ pub struct SoftBodyAsset3d {
     pub(crate) max_split_vertices: usize,
 }
 
-/// Packed topology rows in permanent constraint order. Only built during asset construction.
+/// Packed topology rows ordered by constraint ID or, for split seams, neighbor ID.
 #[derive(Clone, Debug)]
 pub(crate) struct Csr {
     offsets: Vec<u32>,
@@ -237,6 +237,54 @@ pub(crate) struct Csr {
 }
 
 impl Csr {
+    pub(crate) fn for_seams(vertices: usize, extra_edges: usize) -> Result<Self> {
+        let mut offsets = Vec::new();
+        let mut indices = Vec::new();
+        if extra_edges != 0 {
+            offsets
+                .try_reserve_exact(vertices + 1)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            // extra_edge_capacity_for bounds twice the edge count within u32.
+            indices
+                .try_reserve_exact(2 * extra_edges)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+        }
+        Ok(Self { offsets, indices })
+    }
+
+    pub(crate) fn rebuild_seams(&mut self, n: usize, edges: &[[u32; 2]], torn: &[u32]) {
+        let live = edges
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &pair)| (!is_bit_set(torn, id)).then_some(pair));
+        self.offsets.clear();
+        self.offsets.resize(n + 1, 0);
+        for [a, b] in live.clone() {
+            self.offsets[a as usize] += 1;
+            self.offsets[b as usize] += 1;
+        }
+        // Inclusive ends double as write cursors. Backfill to leave row starts
+        // without a second offsets buffer.
+        let mut end = 0;
+        for count in &mut self.offsets {
+            end += *count;
+            *count = end;
+        }
+        self.indices.resize(end as usize, 0);
+        for [a, b] in live {
+            for (v, other) in [(a, b), (b, a)] {
+                let cursor = &mut self.offsets[v as usize];
+                *cursor -= 1;
+                self.indices[*cursor as usize] = other;
+            }
+        }
+        for range in self.offsets.windows(2) {
+            if range[1] - range[0] > 1 {
+                self.indices[range[0] as usize..range[1] as usize].sort_unstable();
+            }
+        }
+    }
+
     pub fn row(&self, i: usize) -> &[u32] {
         &self.indices[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
@@ -610,6 +658,13 @@ impl SoftBodyAsset3d {
         }
         self.lra = lra;
         Ok(self)
+    }
+
+    /// Replaces long-range attachments with tethers to the nearest asset pins,
+    /// allowing 2% slack along shortest rest-mesh paths. Unanchored components
+    /// stay free. Use [`Self::with_generated_lra`] to customize the limit.
+    pub fn with_default_geodesic_lra(self) -> Result<Self> {
+        self.with_generated_lra(LraDistanceMode::Geodesic, 1.02)
     }
 
     /// Generates [`LraConstraint3d`] rows from all asset-pinned vertices (`weights[i] == 0.0`)

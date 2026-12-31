@@ -233,6 +233,23 @@ impl SpatialHashGrid {
     }
 
     #[inline(always)]
+    pub fn visit_neighbors(&self, pi: Vec3, inv_cell: f32, visit: impl FnMut(usize)) {
+        let cx = floor_cell_clamped(pi.x * inv_cell);
+        let cy = floor_cell_clamped(pi.y * inv_cell);
+        let cz = floor_cell_clamped(pi.z * inv_cell);
+        let x_lo = (cx - 1).max(self.min_cx);
+        let x_hi = (cx + 1).min(self.max_cx);
+        let y_lo = (cy - 1).max(self.min_cy);
+        let y_hi = (cy + 1).min(self.max_cy);
+        let z_lo = (cz - 1).max(self.min_cz);
+        let z_hi = (cz + 1).min(self.max_cz);
+        if x_lo > x_hi || y_lo > y_hi || z_lo > z_hi {
+            return;
+        }
+        self.visit_box([x_lo, y_lo, z_lo], [x_hi, y_hi, z_hi], visit);
+    }
+
+    #[inline(always)]
     pub fn visit_box(&self, lo: [i64; 3], hi: [i64; 3], mut f: impl FnMut(usize)) {
         if self.dense {
             let x0 = (lo[0] - self.min_cx) as usize;

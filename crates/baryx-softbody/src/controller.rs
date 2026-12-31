@@ -266,6 +266,7 @@ impl<P: WorldPos3> RollbackParticipant<P> for SoftBodyController3d<P> {
     fn restore_state(&mut self, bytes: &[u8]) -> Result {
         self.stage_snapshot(bytes)?;
         core::mem::swap(&mut self.frame, self.staging.get_mut());
+        self.solver.topology_dirty = true;
         self.solver.tear_events.clear();
         self.solver.manifold.clear();
         Ok(())
@@ -453,6 +454,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             }
         };
         if changed {
+            self.solver.topology_dirty = true;
             self.frame.wake();
         }
         Ok(changed)
@@ -513,6 +515,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             }
         }
         if count > 0 {
+            self.solver.topology_dirty = true;
             self.frame.wake();
         }
         Ok(count)
@@ -727,6 +730,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         };
         if result.is_err() {
             core::mem::swap(&mut self.frame, self.staging.get_mut());
+            self.solver.topology_dirty = true;
             self.solver.tear_events.clear();
             self.solver.manifold.clear();
         } else {

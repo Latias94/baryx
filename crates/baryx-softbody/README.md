@@ -95,7 +95,9 @@ world, then restore each participant in order. Clear and reuse the payload buffe
 - **Isotropic & anisotropic cloth**: `cloth_grid` and `cloth_grid_with_options` count
   **particles** (row zero pinned, columns along `+X`, rows along `-Y`, index `y * nx + x`).
   `SoftBodyAsset3d::cloth_anisotropic` assigns independent warp, weft, shear, and
-  directional dihedral bending compliances. Attach per-vertex mass/gravity/damping/drag/lift
+  directional dihedral bending compliances. Chain `.with_default_geodesic_lra()?` on
+  either grid to cap anchor distance at 102% of the shortest rest-mesh path.
+  Components without asset pins stay free. Attach per-vertex mass/gravity/damping/drag/lift
   and backstop attributes with `VertexWeightMap3d` (`with_vertex_weight_map`), and deform
   high-resolution render meshes from low-resolution proxy cloth with `ClothProxySkinning3d`
   and `evaluate_render_positions`.
@@ -171,8 +173,12 @@ include angular response and commit in deterministic body and particle order.
 
 Optional self-collision (`enable_self_collision`) uses a deterministic, preallocated
 `SpatialHashGrid` for sphere separation while excluding 1-ring topological neighbors
-(rather than quadratic all-pairs scans). Multilayer cloth assets—or any asset with
-`enable_surface_self_collision` enabled—additionally run vertex-vs-triangle surface
+including live split seams. Particle-only solves below 1,024 active vertices project
+contacts directly. Larger solves greedily color active pairs in grid order and
+scatter each color in a fixed order across all worker counts. If the preallocated
+budget of four pairs per reserved vertex or 64 colors is exceeded, the complete
+pass runs serially. Multilayer cloth and assets with `enable_surface_self_collision`
+use a separate surface pass with vertex-vs-triangle
 self-collision separation. Oversized triangles traverse a preallocated BVH4 in
 ascending vertex order without a candidate budget. Solid local spheres, capsules
 and tapered capsules use swept support planes when relative endpoint travel

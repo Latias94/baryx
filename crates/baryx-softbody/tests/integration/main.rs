@@ -7,6 +7,7 @@ mod anime_hair_and_cloth_regressions;
 mod anti_goodhart_invariants;
 mod coupling;
 mod determinism;
+mod large_cloth;
 mod oracles;
 mod rollback;
 mod tearing_coupling_and_determinism_regressions;
