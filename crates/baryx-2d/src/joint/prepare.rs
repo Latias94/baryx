@@ -203,15 +203,21 @@ impl PreparedJoint2d {
                     self.spring_impulse = 0.0;
                 }
                 let p = self.linear_impulse;
+                let passive = self.kind.is_passive_revolute();
                 let ang = if has_spring {
-                    self.motor_impulse + self.limit_impulse + self.spring_impulse
+                    (if passive { 0.0 } else { self.motor_impulse })
+                        + self.limit_impulse
+                        + self.spring_impulse
                 } else {
-                    self.motor_impulse + self.limit_impulse
+                    (if passive { 0.0 } else { self.motor_impulse }) + self.limit_impulse
                 };
                 sa.lin_vel -= response(p, self.inv_mass_a);
                 sa.ang_vel -= self.inv_i_a * (r_a.perp_dot(p) + ang);
                 sb.lin_vel += response(p, self.inv_mass_b);
                 sb.ang_vel += self.inv_i_b * (r_b.perp_dot(p) + ang);
+                if passive && self.motor_impulse != 0.0 {
+                    self.apply_passive_revolute_impulse(sa, sb, r_a, r_b, self.motor_impulse);
+                }
             }
             JointKind2d::Distance {
                 min_length,

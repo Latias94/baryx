@@ -130,10 +130,144 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
 
 // Gyroscopic solves and exceptional speeds retain the scalar guarded path.
 struct IndependentStaticState<S: Simd, C: ContactMass<S>> {
-    body: ContactBody<S, C>,
+    body: DynSideA<S, C>,
     dv: V<S>,
     damping: X<S>,
     basis: StaticBasis<S>,
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize>(
+    batch: &mut Batch<W, Patches<W>>,
+    state: &mut IndependentStaticState<S, C>,
+    fixed: &mut ContactBody<S, C>,
+    zero: V<S>,
+    mut invoke: impl FnMut(&mut Patch<W>, &mut DynSideA<S, C>, &mut ContactBody<S, C>, bool),
+) {
+    if batch.data.extra_len == 0 {
+        let c = &mut batch.data.first;
+        if !batch.static_a {
+            fixed.v = zero;
+            fixed.w = zero;
+        }
+        invoke(c, &mut state.body, fixed, batch.static_a);
+    } else {
+        for c in ::core::iter::once(&mut batch.data.first)
+            .chain(&mut batch.data.extra[..batch.data.extra_len])
+        {
+            if !batch.static_a {
+                fixed.v = zero;
+                fixed.w = zero;
+            }
+            invoke(c, &mut state.body, fixed, batch.static_a);
+        }
+    }
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+fn integrate_and_refresh_step<S: Simd, C: ContactMass<S>, const W: usize>(
+    s: S,
+    step: u32,
+    h: X<S>,
+    cap: X<S>,
+    gyro: bool,
+    wide: bool,
+    all: bool,
+    active: &[bool; W],
+    live: &[usize],
+    indices: &[usize; W],
+    initial: Option<(V<S>, X<S>, M<S>)>,
+    current: &mut M<S>,
+    batch: &mut Batch<W, Patches<W>>,
+    state: &mut IndependentStaticState<S, C>,
+    lanes: &mut [BodyState3d; W],
+    budgets: &mut [Budget],
+) {
+    let z = X::splat(s, 0.);
+    let mass = if batch.static_a { &batch.b } else { &batch.a };
+    let body = &mut state.body.0;
+    let mut changed = [false; W];
+    // This bound lies strictly inside every default linear and rigid
+    // speed cap. Exceptional lanes use the original guarded integrator.
+    let regular = s.mask_and(
+        X::splat(s, MAX_LINEAR_SPEED_3D * MAX_LINEAR_SPEED_3D * 0.25).gt(body.v.dot(body.v)),
+        X::splat(s, 1.0e28).gt(body.w.dot(body.w)),
+    );
+    let speed_sq = body.w.dot(body.w);
+    let tiny = s.mask_and(
+        X::splat(s, f32::MIN_POSITIVE).gt(speed_sq),
+        s.mask_not(s.mask_and(body.w.0.eq(z), s.mask_and(body.w.1.eq(z), body.w.2.eq(z)))),
+    );
+    let integrated = !s.any_true(s.mask_or(s.mask_not(regular), tiny)) && below_cap(s, body.w, cap);
+    let rotated = if integrated {
+        body.p = body.p + body.v * h;
+        let rotated = integrate_wide(s, body, speed_sq, h);
+        if gyro || !wide {
+            store_rotations(body, lanes);
+        }
+        rotated
+    } else {
+        body.scatter(lanes, active, all);
+        store_rotations(body, lanes);
+        let positions = body.p.lanes::<W>();
+        for (k, &i) in live.iter().enumerate() {
+            lanes[k].delta_pos = positions[k];
+            changed[k] = budgets[i].integrate_position(&mut lanes[k]);
+        }
+        let previous = body.m;
+        *body = ContactBody::gather(s, mass, lanes, true);
+        body.m = previous;
+        X::load::<W>(s, |k| u8::from(changed[k]) as f32).gt(z)
+    };
+    let rotated = s.mask_and(rotated, s.active_lanes_mask(batch.len));
+    if s.any_true(rotated) {
+        let bits = s.bitmask(rotated);
+        if let Some((base, w, local)) = initial {
+            let (xyz, w) = compose(body.q, body.qw, base, w);
+            let next = rotate_tensor(s, xyz, w, local);
+            let same =
+                |a: V<S>, b: V<S>| s.mask_and(a.0.eq(b.0), s.mask_and(a.1.eq(b.1), a.2.eq(b.2)));
+            let equal = s.mask_and(
+                same(next.0, current.0),
+                s.mask_and(same(next.1, current.1), same(next.2, current.2)),
+            );
+            let update = s.mask_and(rotated, s.mask_not(equal));
+            let updates = s.bitmask(update);
+            changed = from_fn(|k| updates & (1 << k) != 0);
+            *current = M(
+                next.0.when(update, current.0),
+                next.1.when(update, current.1),
+                next.2.when(update, current.2),
+            );
+        } else {
+            for (k, &i) in live.iter().enumerate() {
+                let r = &mut budgets[i];
+                changed[k] =
+                    bits & (1 << k) != 0 && r.rotating && r.refresh_inertia(&lanes[k], step + 1);
+            }
+            if changed.contains(&true) {
+                *current = tensor(s, indices, budgets, |r| r.inv_i);
+            }
+        }
+    }
+    if changed.contains(&true) {
+        let inertia = *current;
+        body.m.set_inertia(inertia);
+        let response = FullMass {
+            mass: body.m.linear_vec(),
+            inertia,
+        };
+        let mask = X::load::<W>(s, |i| u8::from(changed[i]) as f32).gt(z);
+        batch
+            .data
+            .first
+            .refresh_static(s, response, mask, &changed, &state.basis);
+        for extra in &mut batch.data.extra[..batch.data.extra_len] {
+            let extra_basis = extra.static_basis(s, batch.static_a);
+            extra.refresh_static(s, response, mask, &changed, &extra_basis);
+        }
+    }
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -153,7 +287,7 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
     let one = X::splat(s, 1.);
     let mass = if batch.static_a { &batch.b } else { &batch.a };
     let mut state = IndependentStaticState {
-        body: ContactBody::<S, C>::gather(s, mass, lanes, true),
+        body: DynSideA(ContactBody::<S, C>::gather(s, mass, lanes, true)),
         dv: V::load::<W>(s, |i| budgets[indices[i]].linear) * h,
         damping: one / (one + h * X::load::<W>(s, |i| budgets[indices[i]].linear_damping)),
         basis: batch.data.first.static_basis(s, batch.static_a),
@@ -193,7 +327,7 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
     });
     let mut current = mass.read_inertia(s);
     for step in 0..steps {
-        let body = &mut state.body;
+        let body = &mut state.body.0;
         body.v = ((body.v + state.dv) * state.damping).flush();
         let damped = body.w * angular_damping;
         if !gyro && no_torque && below_cap(s, damped, cap) {
@@ -214,157 +348,138 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
         }
         // Move the vector value through the existing side policy. The static
         // endpoint has zero inverse mass and an identity rotation throughout.
-        macro_rules! pass {
-            ($kernel:ident, $($arg:expr),*) => {{
-                if batch.data.extra_len == 0 {
-                    let c = &mut batch.data.first;
-                    if batch.static_a {
-                        $kernel(s, c, &mut StaticSideA, &mut state.body, $($arg),*);
-                    } else {
-                        fixed.v = zero;
-                        fixed.w = zero;
-                        let mut a = DynSideA(state.body);
-                        $kernel(s, c, &mut a, &mut fixed, $($arg),*);
-                        state.body = a.0;
-                    }
+        run_contact_pass(
+            batch,
+            &mut state,
+            &mut fixed,
+            zero,
+            |c, body, fixed, static_a| {
+                if static_a {
+                    patch_warm(
+                        s,
+                        c,
+                        &mut StaticSideA,
+                        &mut body.0,
+                        step,
+                        h,
+                        &active,
+                        step != 0,
+                    );
                 } else {
-                    for c in ::core::iter::once(&mut batch.data.first)
-                        .chain(&mut batch.data.extra[..batch.data.extra_len])
-                    {
-                        if batch.static_a {
-                            $kernel(s, c, &mut StaticSideA, &mut state.body, $($arg),*);
-                        } else {
-                            fixed.v = zero;
-                            fixed.w = zero;
-                            let mut a = DynSideA(state.body);
-                            $kernel(s, c, &mut a, &mut fixed, $($arg),*);
-                            state.body = a.0;
-                        }
-                    }
+                    patch_warm(s, c, body, fixed, step, h, &active, step != 0);
                 }
-            }};
-        }
-        pass!(patch_warm, step, h, &active, step != 0);
+            },
+        );
         // Preserve the same exceptional-lane quarantine as the shared path.
         let finite = |v: V<S>| {
             let d = v * z;
             s.mask_and(d.0.eq(z), s.mask_and(d.1.eq(z), d.2.eq(z)))
         };
         if step == 0
-            && s.any_true(s.mask_not(s.mask_and(finite(state.body.v), finite(state.body.w))))
+            && s.any_true(s.mask_not(s.mask_and(finite(state.body.0.v), finite(state.body.0.w))))
         {
-            state.body.scatter(lanes, &active, all);
+            state.body.0.scatter(lanes, &active, all);
             sanitize(&mut lanes[..batch.len]);
-            state.body = ContactBody::gather(s, mass, lanes, true);
+            let mass = if batch.static_a { &batch.b } else { &batch.a };
+            state.body.0 = ContactBody::gather(s, mass, lanes, true);
         }
         for _ in 0..iters {
-            pass!(patch_push, h, cfg, &active, all, step != 0);
+            run_contact_pass(
+                batch,
+                &mut state,
+                &mut fixed,
+                zero,
+                |c, body, fixed, static_a| {
+                    if static_a {
+                        patch_push(
+                            s,
+                            c,
+                            &mut StaticSideA,
+                            &mut body.0,
+                            h,
+                            cfg,
+                            &active,
+                            all,
+                            step != 0,
+                        );
+                    } else {
+                        patch_push(s, c, body, fixed, h, cfg, &active, all, step != 0);
+                    }
+                },
+            );
         }
-        let body = &mut state.body;
-        let mut changed = [false; W];
-        // This bound lies strictly inside every default linear and rigid
-        // speed cap. Exceptional lanes use the original guarded integrator.
-        let regular = s.mask_and(
-            X::splat(s, MAX_LINEAR_SPEED_3D * MAX_LINEAR_SPEED_3D * 0.25).gt(body.v.dot(body.v)),
-            X::splat(s, 1.0e28).gt(body.w.dot(body.w)),
+        integrate_and_refresh_step(
+            s,
+            step,
+            h,
+            cap,
+            gyro,
+            wide,
+            all,
+            &active,
+            live,
+            indices,
+            initial,
+            &mut current,
+            batch,
+            &mut state,
+            lanes,
+            budgets,
         );
-        let speed_sq = body.w.dot(body.w);
-        let tiny = s.mask_and(
-            X::splat(s, f32::MIN_POSITIVE).gt(speed_sq),
-            s.mask_not(s.mask_and(body.w.0.eq(z), s.mask_and(body.w.1.eq(z), body.w.2.eq(z)))),
-        );
-        let integrated =
-            !s.any_true(s.mask_or(s.mask_not(regular), tiny)) && below_cap(s, body.w, cap);
-        let rotated = if integrated {
-            body.p = body.p + body.v * h;
-            let rotated = integrate_wide(s, body, speed_sq, h);
-            if gyro || !wide {
-                store_rotations(body, lanes);
-            }
-            rotated
-        } else {
-            body.scatter(lanes, &active, all);
-            store_rotations(body, lanes);
-            let positions = body.p.lanes::<W>();
-            for (k, &i) in live.iter().enumerate() {
-                lanes[k].delta_pos = positions[k];
-                changed[k] = budgets[i].integrate_position(&mut lanes[k]);
-            }
-            let previous = body.m;
-            *body = ContactBody::gather(s, mass, lanes, true);
-            body.m = previous;
-            X::load::<W>(s, |k| u8::from(changed[k]) as f32).gt(z)
-        };
-        let rotated = s.mask_and(rotated, s.active_lanes_mask(batch.len));
-        if s.any_true(rotated) {
-            let bits = s.bitmask(rotated);
-            if let Some((base, w, local)) = initial {
-                let (xyz, w) = compose(body.q, body.qw, base, w);
-                let next = rotate_tensor(s, xyz, w, local);
-                let same = |a: V<S>, b: V<S>| {
-                    s.mask_and(a.0.eq(b.0), s.mask_and(a.1.eq(b.1), a.2.eq(b.2)))
-                };
-                let equal = s.mask_and(
-                    same(next.0, current.0),
-                    s.mask_and(same(next.1, current.1), same(next.2, current.2)),
-                );
-                let update = s.mask_and(rotated, s.mask_not(equal));
-                let updates = s.bitmask(update);
-                changed = from_fn(|k| updates & (1 << k) != 0);
-                current = M(
-                    next.0.when(update, current.0),
-                    next.1.when(update, current.1),
-                    next.2.when(update, current.2),
-                );
-            } else {
-                for (k, &i) in live.iter().enumerate() {
-                    let r = &mut budgets[i];
-                    changed[k] = bits & (1 << k) != 0
-                        && r.rotating
-                        && r.refresh_inertia(&lanes[k], step + 1);
-                }
-                if changed.contains(&true) {
-                    current = tensor(s, indices, budgets, |r| r.inv_i);
-                }
-            }
-        }
-        if changed.contains(&true) {
-            let inertia = current;
-            body.m.set_inertia(inertia);
-            let response = FullMass {
-                mass: body.m.linear_vec(),
-                inertia,
-            };
-            let mask = X::load::<W>(s, |i| u8::from(changed[i]) as f32).gt(z);
-            batch
-                .data
-                .first
-                .refresh_static(s, response, mask, &changed, &state.basis);
-            for extra in &mut batch.data.extra[..batch.data.extra_len] {
-                let extra_basis = extra.static_basis(s, batch.static_a);
-                extra.refresh_static(s, response, mask, &changed, &extra_basis);
-            }
-        }
         for _ in 0..iters {
-            pass!(patch_relax, h, cfg, &active, all, true);
+            run_contact_pass(
+                batch,
+                &mut state,
+                &mut fixed,
+                zero,
+                |c, body, fixed, static_a| {
+                    if static_a {
+                        patch_relax(
+                            s,
+                            c,
+                            &mut StaticSideA,
+                            &mut body.0,
+                            h,
+                            cfg,
+                            &active,
+                            all,
+                            true,
+                        );
+                    } else {
+                        patch_relax(s, c, body, fixed, h, cfg, &active, all, true);
+                    }
+                },
+            );
         }
-        pass!(patch_finish, 1, cfg, &active, true);
+        run_contact_pass(
+            batch,
+            &mut state,
+            &mut fixed,
+            zero,
+            |c, body, fixed, static_a| {
+                if static_a {
+                    patch_finish(s, c, &mut StaticSideA, &mut body.0, 1, cfg, &active, true);
+                } else {
+                    patch_finish(s, c, body, fixed, 1, cfg, &active, true);
+                }
+            },
+        );
     }
-    state.body.scatter(lanes, &active, all);
-    store_rotations(&state.body, lanes);
-    for (v, p) in lanes.iter_mut().zip(state.body.p.lanes::<W>()) {
+    state.body.0.scatter(lanes, &active, all);
+    store_rotations(&state.body.0, lanes);
+    for (v, p) in lanes.iter_mut().zip(state.body.0.p.lanes::<W>()) {
         v.delta_pos = p;
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn below_cap<S: Simd>(s: S, v: V<S>, cap: X<S>) -> bool {
     // Strictly inside clamp_vec3_speed's component-wise early return.
     let limit = cap * X::splat(s, 0.5);
     !s.any_true(s.mask_not((limit * limit).gt(v.dot(v))))
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn store_rotations<S: Simd, C: ContactMass<S>, const W: usize>(
     body: &ContactBody<S, C>,
     lanes: &mut [BodyState3d; W],
@@ -377,7 +492,7 @@ fn store_rotations<S: Simd, C: ContactMass<S>, const W: usize>(
 }
 
 // Preserve the exact addition order of verim's Hamilton product.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn compose<S: Simd>(V(x, y, z): V<S>, w: X<S>, V(a, b, c): V<S>, d: X<S>) -> (V<S>, X<S>) {
     (
         V(
@@ -389,7 +504,7 @@ fn compose<S: Simd>(V(x, y, z): V<S>, w: X<S>, V(a, b, c): V<S>, d: X<S>) -> (V<
     )
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn integrate_wide<S: Simd, C: ContactMass<S>>(
     s: S,
     body: &mut ContactBody<S, C>,
@@ -418,7 +533,7 @@ fn integrate_wide<S: Simd, C: ContactMass<S>>(
     s.mask_and(moving, s.mask_not(same))
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn tensor<S: Simd, const W: usize>(
     s: S,
     indices: &[usize; W],
@@ -436,7 +551,7 @@ fn tensor<S: Simd, const W: usize>(
 }
 
 // Rows of Mat3::from_quat followed by the six independent products in rotate_sym.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn rotate_tensor<S: Simd>(s: S, V(x, y, z): V<S>, w: X<S>, local: M<S>) -> M<S> {
     let one = X::splat(s, 1.);
     let (x2, y2, z2) = (x + x, y + y, z + z);

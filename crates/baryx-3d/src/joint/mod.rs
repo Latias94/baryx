@@ -10,6 +10,7 @@ use core::f32::consts::{PI, TAU};
 
 mod desc;
 mod math;
+mod passive;
 mod path_solver;
 mod solver;
 mod swing_twist;

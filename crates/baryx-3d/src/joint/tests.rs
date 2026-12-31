@@ -240,3 +240,119 @@ fn passive_friction_swing_disk_locks_and_motor_override() {
         );
     }
 }
+
+#[test]
+fn eccentric_revolute_and_off_diagonal_swing_twist_friction_stay_energy_passive() {
+    use crate::{BodyDesc3d, JointDesc3d, SolverConfig, World3d};
+
+    // 1. Eccentric 3D Revolute (1 substep, 0 extra iters, warm-starting on).
+    let cfg = SolverConfig {
+        substeps: 1,
+        extra_solver_iterations: 0,
+        enable_sleeping: false,
+        enable_warm_starting: true,
+        ..Default::default()
+    };
+    let mut w = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    let pivot = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, -1.0, 0.0));
+    desc.linear_damping = 0.0;
+    desc.angular_damping = 0.0;
+    desc.apply_gyroscopic_force = false;
+    let arm = w.create_body(desc).unwrap();
+    w.set_body_mass_properties(arm, 1.0, Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+        .unwrap();
+    let frame = JointFrame3d {
+        local_anchor_a: Vec3::ZERO,
+        local_anchor_b: Vec3::new(0.0, 1.0, 0.0),
+        local_rot_a: Quat::IDENTITY,
+        local_rot_b: Quat::IDENTITY,
+    };
+    w.create_joint(
+        JointDesc3d::revolute(pivot, arm, frame, None, None).with_max_friction_torque(120.0),
+    )
+    .unwrap();
+    // omega = +X, r_b = +Y => omega x r_b = +Z, so v = -Z gives zero pivot velocity.
+    w.set_body_velocity(arm, Vec3::new(0.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 0.0))
+        .unwrap();
+    let rev_energy = |w: &World3d| -> f64 {
+        let (v, omega) = w.body_velocity(arm).unwrap();
+        0.5 * (v.dot(v) as f64 + omega.dot(omega) as f64)
+    };
+    let mut prev = rev_energy(&w);
+    for step in 0..10 {
+        w.step(1.0 / 60.0).unwrap();
+        let (_, omega) = w.body_velocity(arm).unwrap();
+        let cur = rev_energy(&w);
+        assert!(
+            omega.x >= -1e-5,
+            "step {step}: eccentric 3D revolute reversed omega.x = {}",
+            omega.x
+        );
+        assert!(
+            cur <= prev + 1e-6,
+            "step {step}: eccentric 3D revolute injected energy ({prev} -> {cur})"
+        );
+        prev = cur;
+    }
+    assert!(prev < 1e-6, "eccentric 3D revolute should stop: {prev}");
+
+    // 2. Off-diagonal inertia 3D SwingTwist (exact Audit A counterexample).
+    let inv_i = SymMat3 {
+        xx: 1.0,
+        xy: 0.8,
+        xz: 0.0,
+        yy: 1.0,
+        yz: 0.0,
+        zz: 0.2,
+    };
+    // Exact inverse of `inv_i`: det(upper 2x2) = 1 - 0.64 = 0.36.
+    let inertia = SymMat3 {
+        xx: 1.0 / 0.36,
+        xy: -0.8 / 0.36,
+        xz: 0.0,
+        yy: 1.0 / 0.36,
+        yz: 0.0,
+        zz: 5.0,
+    };
+    let mut a = Rigid::default();
+    let mut b = Rigid {
+        inv_mass: Vec3::ONE,
+        inv_i,
+        rotation: Quat::IDENTITY,
+        state: BodyState3d {
+            ang_vel: Vec3::new(0.0, 1.0, 0.0),
+            ..Default::default()
+        },
+    };
+    let mut j = Joint::new(
+        JointFrame3d::default(),
+        JointKind3d::SwingTwist(SwingTwistJoint3d::default().with_max_friction_torque(120.0)),
+    );
+    let h = 1.0 / 60.0;
+    let paths = PathRegistry::default();
+    let ke = |omega: Vec3| -> f64 {
+        let i_w = inertia.mul_vec3(omega);
+        0.5 * (omega.x as f64 * i_w.x as f64
+            + omega.y as f64 * i_w.y as f64
+            + omega.z as f64 * i_w.z as f64)
+    };
+    let mut prev_ke = ke(b.state.ang_vel);
+    for step in 0..10 {
+        j.prepare(Vec3::ZERO, &a, &b, h);
+        j.solve(&mut a, &mut b, h, Phase::Warm, &paths);
+        j.solve(&mut a, &mut b, h, Phase::Push, &paths);
+        j.solve(&mut a, &mut b, h, Phase::Relax, &paths);
+        let cur_ke = ke(b.state.ang_vel);
+        assert!(
+            cur_ke <= prev_ke + 1e-5,
+            "step {step}: off-diagonal SwingTwist friction injected energy ({prev_ke} -> {cur_ke}), w={:?}",
+            b.state.ang_vel
+        );
+        prev_ke = cur_ke;
+    }
+    assert!(
+        prev_ke < 1e-6,
+        "off-diagonal SwingTwist should brake cleanly to rest: {prev_ke}"
+    );
+}

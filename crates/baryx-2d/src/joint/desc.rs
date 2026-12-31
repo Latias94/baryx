@@ -792,6 +792,24 @@ impl JointKind2d {
         }
     }
 
+    /// True when a revolute joint uses its axial channel for passive dry friction
+    /// rather than an active speed motor.
+    #[inline]
+    pub(super) fn is_passive_revolute(&self) -> bool {
+        match *self {
+            Self::Revolute {
+                enable_motor: true,
+                max_motor_torque,
+                ..
+            } if max_motor_torque > 0. => false,
+            Self::Revolute {
+                max_friction_torque,
+                ..
+            } => max_friction_torque > 0.,
+            _ => false,
+        }
+    }
+
     pub(crate) fn clear_disabled_motors(
         self,
         linear: &mut Vec2,

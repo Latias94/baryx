@@ -240,3 +240,55 @@ fn passive_hinge_obeys_angular_impulse_budget_and_stops_without_reversal() {
     let joint = PreparedJoint2d::prepare(0, &record, &body, &body, 0, 1, h * 0.25, 1.);
     assert_eq!(joint.motor_impulse, -0.0625);
 }
+
+#[test]
+fn eccentric_passive_revolute_stays_energy_passive_with_warm_start() {
+    use crate::{BodyDesc2d, JointDesc2d, SolverConfig, World2d};
+
+    let cfg = SolverConfig {
+        substeps: 1,
+        extra_solver_iterations: 0,
+        enable_sleeping: false,
+        enable_warm_starting: true,
+        ..Default::default()
+    };
+    let mut w = World2d::try_with_config(Vec2::ZERO, cfg).unwrap();
+    let pivot = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let mut desc = BodyDesc2d::dynamic_at(Vec2::new(-1.0, 0.0));
+    desc.linear_damping = 0.0;
+    desc.angular_damping = 0.0;
+    let arm = w.create_body(desc).unwrap();
+    w.set_body_mass_properties(arm, 1.0, Vec2::ZERO, 1.0)
+        .unwrap();
+    w.create_joint(
+        JointDesc2d::revolute(pivot, arm, Vec2::ZERO, Vec2::new(1.0, 0.0))
+            .with_max_friction_torque(120.0),
+    )
+    .unwrap();
+    // Initial motion is pure rotation around the coincident pivot: v + omega x r = 0.
+    w.set_body_velocity(arm, Vec2::new(0.0, -1.0), 1.0).unwrap();
+
+    let energy = |w: &World2d| -> f64 {
+        let (v, omega) = w.body_velocity(arm).unwrap();
+        0.5 * ((v.x as f64).powi(2) + (v.y as f64).powi(2) + (omega as f64).powi(2))
+    };
+    let mut prev = energy(&w);
+    for step in 0..10 {
+        w.step(1.0 / 60.0).unwrap();
+        let (_, omega) = w.body_velocity(arm).unwrap();
+        let cur = energy(&w);
+        assert!(
+            omega >= -1e-5,
+            "step {step}: eccentric revolute friction reversed angular velocity to {omega}"
+        );
+        assert!(
+            cur <= prev + 1e-6,
+            "step {step}: eccentric revolute friction injected energy ({prev} -> {cur})"
+        );
+        prev = cur;
+    }
+    assert!(
+        prev < 1e-6,
+        "eccentric revolute should brake to rest: {prev}"
+    );
+}

@@ -2830,7 +2830,7 @@ fn parity_2d_3d_passive_revolute_friction_hold_setter_and_binary_roundtrip() {
             }
             let (_, omega) = w.body_velocity(arm).unwrap();
             assert!(
-                omega >= -1e-5 && omega < 2.0,
+                (-1e-5..2.0).contains(&omega),
                 "2D friction slowed arm without reversal: {omega}"
             );
             w.set_joint_max_friction_torque(j, 2.5).unwrap();
@@ -2883,7 +2883,7 @@ fn parity_2d_3d_passive_revolute_friction_hold_setter_and_binary_roundtrip() {
             }
             let (_, omega) = w.body_velocity(arm).unwrap();
             assert!(
-                omega.x >= -1e-5 && omega.x < 2.0,
+                (-1e-5..2.0).contains(&omega.x),
                 "3D friction slowed arm without reversal: {omega:?}"
             );
             w.set_joint_max_friction_torque(j, 2.5).unwrap();

@@ -64,24 +64,15 @@ impl Joint {
                     torque(a, b, axis_x * (next - old));
                 }
             }
-        } else if passive > 0. && !matches!(twist_range, AngularLimitRange3d::Locked(_)) {
-            passive_axis(
-                a,
-                b,
-                angular_k,
-                axis_x,
-                &mut self.angular.x,
-                passive * h,
-                warm,
-            );
-        } else {
+        } else if passive <= 0. || matches!(twist_range, AngularLimitRange3d::Locked(_)) {
             self.angular.x = 0.0;
         }
 
         // Coupled 2x2 swing motor channel (about axis_y & axis_z, stored in self.angular.y/z).
+        // Passive swing friction is solved after the linear anchor as a coupled SPD block.
         let driven = m.swing.max_torque > 0.0;
-        if driven || (passive > 0. && !y_locked && !z_locked) {
-            let cap = if driven { m.swing.max_torque } else { passive } * h;
+        if driven {
+            let cap = m.swing.max_torque * h;
             if warm {
                 let (py, pz) = clamp_disk_2d(self.angular.y, self.angular.z, cap);
                 self.angular.y = py;
@@ -90,9 +81,7 @@ impl Joint {
             } else {
                 let ky = angular_k.mul_vec3(axis_y);
                 let kz = angular_k.mul_vec3(axis_z);
-                let (sm, cfm) = if !driven {
-                    (Softness::RIGID, 0.)
-                } else if cache_ok {
+                let (sm, cfm) = if cache_ok {
                     (self.st_cache.swing_soft, self.st_cache.swing_cfm)
                 } else {
                     m.swing.coefficients(h)
@@ -104,8 +93,7 @@ impl Joint {
                 });
                 let old_y = self.angular.y;
                 let old_z = self.angular.z;
-                let w_err = (b.state.ang_vel - a.state.ang_vel)
-                    - if driven { w_target } else { Vec3::ZERO };
+                let w_err = (b.state.ang_vel - a.state.ang_vel) - w_target;
                 let rhs_y = axis_y.dot(w_err + e_world * sm.bias_rate) + cfm * old_y;
                 let rhs_z = axis_z.dot(w_err + e_world * sm.bias_rate) + cfm * old_z;
                 let dy =
@@ -118,16 +106,11 @@ impl Joint {
                 torque(a, b, axis_y * (ny - old_y) + axis_z * (nz - old_z));
             }
         } else {
-            // Restrict the disk to the free coordinate before inverting the mass.
-            for (axis, locked, impulse) in [
-                (axis_y, y_locked, &mut self.angular.y),
-                (axis_z, z_locked, &mut self.angular.z),
-            ] {
-                if !locked && passive > 0. {
-                    passive_axis(a, b, angular_k, axis, impulse, passive * h, warm);
-                } else {
-                    *impulse = 0.;
-                }
+            if y_locked || passive <= 0. {
+                self.angular.y = 0.;
+            }
+            if z_locked || passive <= 0. {
+                self.angular.z = 0.;
             }
         }
 
@@ -317,28 +300,4 @@ impl Joint {
             }
         }
     }
-}
-
-/// Rigid zero-speed row shared by twist and the one-dimensional swing disk.
-fn passive_axis(
-    a: &mut Rigid,
-    b: &mut Rigid,
-    k: SymMat3,
-    axis: Vec3,
-    impulse: &mut f32,
-    cap: f32,
-    warm: bool,
-) {
-    let old = *impulse;
-    let candidate = if warm {
-        old
-    } else {
-        let den = axis.dot(k.mul_vec3(axis));
-        if den <= 1e-20 || !den.is_finite() {
-            return;
-        }
-        old - axis.dot(b.state.ang_vel - a.state.ang_vel) / den
-    };
-    *impulse = flush_subnormal_f32(clamp_f32(candidate, -cap, cap));
-    torque(a, b, axis * if warm { *impulse } else { *impulse - old });
 }

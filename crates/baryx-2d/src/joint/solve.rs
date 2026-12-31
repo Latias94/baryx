@@ -7,11 +7,78 @@ use baryx_foundation::math::{Vec2, clamp_f32};
 use crate::body::BodyState2d;
 
 use super::{
-    JointKind2d, PreparedJoint2d, anchor_impulse_f64, anchor_mass, angular_limit_gaps,
-    fast_anchor_mass, relative_angle_error, solve_limit, solve_upper_limit,
+    JointKind2d, PreparedJoint2d, anchor_coefficients, anchor_impulse_f64, anchor_mass,
+    angular_limit_gaps, fast_anchor_mass, relative_angle_error, solve_limit, solve_upper_limit,
 };
+use baryx_foundation::math::flush_subnormal_f32;
 
 impl PreparedJoint2d {
+    /// Schur-complement effective angular compliance `k_eff` and coupled anchor
+    /// reaction `p_unit` per unit torque keeping the eccentric pivot velocity unchanged.
+    pub(super) fn passive_revolute_coupling(&self, ra: Vec2, rb: Vec2) -> (f64, [f64; 2]) {
+        let ia = self.inv_i_a as f64;
+        let ib = self.inv_i_b as f64;
+        let gx = -(ib * rb.y as f64 + ia * ra.y as f64);
+        let gy = ib * rb.x as f64 + ia * ra.x as f64;
+        let [mxx, mxy, myy] = anchor_coefficients(
+            self.inv_mass_a + self.inv_mass_b,
+            self.inv_i_a,
+            self.inv_i_b,
+            ra,
+            rb,
+        );
+        let px = -(mxx * gx + mxy * gy);
+        let py = -(mxy * gx + myy * gy);
+        let k_eff = (ia + ib) + (gx * px + gy * py);
+        (k_eff, [px, py])
+    }
+
+    pub(super) fn apply_passive_revolute_impulse(
+        &self,
+        sa: &mut BodyState2d,
+        sb: &mut BodyState2d,
+        ra: Vec2,
+        rb: Vec2,
+        d_tau: f32,
+    ) {
+        let (_, [px, py]) = self.passive_revolute_coupling(ra, rb);
+        let dp = Vec2::new((px * d_tau as f64) as f32, (py * d_tau as f64) as f32);
+        sa.lin_vel -= response(dp, self.inv_mass_a);
+        sa.ang_vel -= self.inv_i_a * (ra.perp_dot(dp) + d_tau);
+        sb.lin_vel += response(dp, self.inv_mass_b);
+        sb.ang_vel += self.inv_i_b * (rb.perp_dot(dp) + d_tau);
+    }
+
+    fn solve_passive_revolute_friction(
+        &mut self,
+        sa: &mut BodyState2d,
+        sb: &mut BodyState2d,
+        ra: Vec2,
+        rb: Vec2,
+        max_imp: f32,
+    ) {
+        let (k_eff, [px, py]) = self.passive_revolute_coupling(ra, rb);
+        if k_eff <= 1.0e-20 || !k_eff.is_finite() {
+            return;
+        }
+        let cdot = (sb.ang_vel - sa.ang_vel) as f64;
+        let old = self.motor_impulse;
+        let next = flush_subnormal_f32(clamp_f32(
+            (old as f64 - cdot / k_eff) as f32,
+            -max_imp,
+            max_imp,
+        ));
+        let d_tau = next - old;
+        self.motor_impulse = next;
+        if d_tau == 0.0 {
+            return;
+        }
+        let dp = Vec2::new((px * d_tau as f64) as f32, (py * d_tau as f64) as f32);
+        sa.lin_vel -= response(dp, self.inv_mass_a);
+        sa.ang_vel -= self.inv_i_a * (ra.perp_dot(dp) + d_tau);
+        sb.lin_vel += response(dp, self.inv_mass_b);
+        sb.ang_vel += self.inv_i_b * (rb.perp_dot(dp) + d_tau);
+    }
     fn solve_anchor(
         &mut self,
         sa: &mut BodyState2d,
@@ -103,8 +170,9 @@ impl PreparedJoint2d {
                     sb.ang_vel += i_b * d_imp;
                 }
 
+                let passive_friction = self.kind.is_passive_revolute();
                 let (motor_speed, max_motor_torque) = self.kind.revolute_drive();
-                if max_motor_torque > 0. && axial_mass > 0.0 {
+                if !passive_friction && max_motor_torque > 0. && axial_mass > 0.0 {
                     let cdot = (sb.ang_vel - sa.ang_vel) - motor_speed;
                     let mut impulse = -axial_mass * cdot;
                     let old = self.motor_impulse;
@@ -143,6 +211,13 @@ impl PreparedJoint2d {
 
                 // Point-to-point 2×2 coupled constraint.
                 self.solve_anchor(sa, sb, r_a, r_b, dc, use_bias);
+
+                // Passive dry friction acts in the anchor-constrained tangent manifold
+                // so eccentric pivots brake with exact parallel-axis inertia I + m r²
+                // without polluting `linear_impulse` or injecting warm-start energy.
+                if passive_friction && max_motor_torque > 0.0 {
+                    self.solve_passive_revolute_friction(sa, sb, r_a, r_b, max_motor_torque * h);
+                }
             }
             JointKind2d::Distance {
                 length,

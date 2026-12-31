@@ -985,7 +985,12 @@ fn mesh_drop_steady_contacts_use_independent_static_batches() {
             assert_eq!(plan.count, (nx as usize * nz as usize / 4).div_ceil(128));
             assert!(w.solver.tracks.samples.is_empty());
             assert!(
-                plan.groups[..plan.count].iter().all(|g| g.fused),
+                plan.groups[..plan.count].iter().all(|g| {
+                    g.fused
+                        && g.contacts.items[..g.contacts.len]
+                            .iter()
+                            .all(|b| independent_static::selected(b, g.fused_states))
+                }),
                 "tick {tick}"
             );
         }
@@ -1079,8 +1084,10 @@ fn independent_static_fuses_multi_manifold_ridge_contacts_with_bit_exact_parity(
                     for g in &plan.groups[..plan.count] {
                         if g.fused {
                             for b in &g.contacts.items[..g.contacts.len] {
-                                m |= b.data.extra_len > 0;
-                                s |= b.data.extra_len == 0;
+                                if independent_static::selected(b, g.fused_states) {
+                                    m |= b.data.extra_len > 0;
+                                    s |= b.data.extra_len == 0;
+                                }
                             }
                         }
                     }
@@ -1092,8 +1099,10 @@ fn independent_static_fuses_multi_manifold_ridge_contacts_with_bit_exact_parity(
                     for g in &plan.groups[..plan.count] {
                         if g.fused {
                             for b in &g.contacts.items[..g.contacts.len] {
-                                m |= b.data.extra_len > 0;
-                                s |= b.data.extra_len == 0;
+                                if independent_static::selected(b, g.fused_states) {
+                                    m |= b.data.extra_len > 0;
+                                    s |= b.data.extra_len == 0;
+                                }
                             }
                         }
                     }

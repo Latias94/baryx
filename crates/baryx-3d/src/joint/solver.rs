@@ -150,17 +150,24 @@ impl Joint {
             apply(a, b, ra, rb, p);
         };
         // An angular impulse changes the velocity at an offset pivot. Close
-        // the point constraint last, before integrating the substep.
+        // the point constraint before applying anchor-constrained passive friction.
         self.solve_remaining(a, b, ra, rb, h, phase);
         if matches!(
             self.kind,
             JointKind3d::SwingTwist(_) | JointKind3d::Fixed | JointKind3d::Revolute(..)
         ) {
             solve_linear_anchor(self, a, b);
+            self.solve_passive_friction(a, b, ra, rb, h, phase);
         }
     }
     #[inline(always)]
-    fn cached_anchor_mass(&mut self, a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3) -> SymMat3 {
+    pub(super) fn cached_anchor_mass(
+        &mut self,
+        a: &Rigid,
+        b: &Rigid,
+        ra: Vec3,
+        rb: Vec3,
+    ) -> SymMat3 {
         let lin = a.inv_mass + b.inv_mass;
         if self.cached_mass_valid
             && self.cached_arms[0] == ra
@@ -665,14 +672,9 @@ impl Joint {
                 if let Some((l, u)) = bounds {
                     axes[3] = JointAxis3d::Limited(l, u);
                 }
-                let effective_drive = r.drive.filter(|d| d.max_effort > 0.0).or_else(|| {
-                    (r.max_friction_torque > 0.0).then_some(JointDrive3d {
-                        speed: 0.0,
-                        max_effort: r.max_friction_torque,
-                    })
-                });
-                drive = effective_drive.map(|d| (true, d));
-                if drive.is_none() {
+                let active_drive = r.drive.filter(|d| d.max_effort > 0.0);
+                drive = active_drive.map(|d| (true, d));
+                if drive.is_none() && r.max_friction_torque <= 0.0 {
                     self.rows[6] = 0.0;
                 }
             }
