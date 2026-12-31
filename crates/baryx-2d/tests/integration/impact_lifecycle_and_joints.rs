@@ -166,6 +166,9 @@ fn excluded_overlapping_fixtures_do_not_spend_recast_budget() {
 fn compound_recast_after_hook_rollback_matches_clean_step() {
     struct Disable(BodyId, std::cell::Cell<usize>);
     impl PhysicsHooks2d for Disable {
+        fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+            baryx_2d::ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, ctx: ContactContext2d, out: &mut SolverContact2d) {
             if ctx.a.1 == self.0 || ctx.b.1 == self.0 {
                 self.1.set(self.1.get() + 1);

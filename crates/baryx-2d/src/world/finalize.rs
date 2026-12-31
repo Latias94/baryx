@@ -520,7 +520,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     emit_transition(&mut self.events, dropped, false);
                 }
             }
-            let _ = previous.next_if(|old| old.key == c.key);
+            if let Some(old) = previous.next_if(|old| old.key == c.key)
+                && old.is_sensor != c.is_sensor
+                && old.touching
+            {
+                emit_transition(&mut self.events, old, false);
+            }
             if c.touching != c.was_touching {
                 emit_transition(&mut self.events, c, c.touching);
             }

@@ -136,7 +136,7 @@ fn record_write(w: &mut BinaryWriter<'_>, s: &ShapeRecord2d) -> Result<(), Physi
     w.u32(s.filter.memberships)?;
     w.u32(s.filter.filters)?;
     w.u8(s.is_sensor as u8)?;
-    w.u8(s.enable_hit_events as u8)?;
+    w.u8((s.enable_hit_events as u8) | ((s.enable_contact_hooks as u8) << 1))?;
     w.u64(s.user_data)
 }
 fn record_read(
@@ -171,7 +171,12 @@ fn record_read(
         filters: r.u32()?,
     };
     let is_sensor = read_bool(r)?;
-    let enable_hit_events = read_bool(r)?;
+    let flags = r.u8()?;
+    if flags & !0x03 != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let enable_hit_events = flags & 1 != 0;
+    let enable_contact_hooks = flags & 2 != 0;
     let user_data = r.u64()?;
     Ok(ShapeRecord2d {
         attached_at: 0,
@@ -191,6 +196,7 @@ fn record_read(
         filter,
         is_sensor,
         enable_hit_events,
+        enable_contact_hooks,
         user_data,
         aabb: Aabb2::EMPTY,
         next_body_shape,
@@ -243,4 +249,31 @@ pub(super) fn decode(
         }
     }
     finish(&r)
+}
+
+#[test]
+fn shape_flags_retain_legacy_hit_bytes_and_reject_reserved_bits() {
+    for flags in 0..=3 {
+        let shape = ShapeRecord2d {
+            shape: Shape2d::Circle(Circle2d::try_new(0.5).unwrap()),
+            enable_hit_events: flags & 1 != 0,
+            enable_contact_hooks: flags & 2 != 0,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        record_write(&mut BinaryWriter::new(&mut bytes), &shape).unwrap();
+        let offset = bytes.len() - 9;
+        assert_eq!(bytes[offset], flags);
+        let read = |bytes: &[u8]| {
+            record_read(
+                &mut BinaryReader::new(bytes),
+                &mut BinaryBudget::new(BinaryLimits::default()),
+            )
+        };
+        let restored = read(&bytes).unwrap();
+        assert_eq!(restored.enable_hit_events, shape.enable_hit_events);
+        assert_eq!(restored.enable_contact_hooks, shape.enable_contact_hooks);
+        bytes[offset] |= 4;
+        assert!(matches!(read(&bytes), Err(PhysicsError::BinaryMalformed)));
+    }
 }

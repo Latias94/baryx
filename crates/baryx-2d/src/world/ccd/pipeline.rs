@@ -63,14 +63,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.stop_at(j, t, true);
         }
         let mut target = self.motion(j).0;
-        if let Some((impulse, approach)) = hit.apply(
+        if let Some((impulse, friction, approach)) = hit.apply(
             &self.bodies[i],
             &mut st,
             &self.bodies[j],
             &mut target,
             self.config.restitution_threshold,
         ) {
-            self.record_ccd_contact(hit, impulse, approach);
+            self.record_ccd_contact(hit, impulse, friction, approach);
         }
         if dynamic {
             if matches!(hit.segments[0], Segment::Slide(_)) {
@@ -90,9 +90,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if n.dot(st.delta_pos - target.delta_pos).abs() <= budget
                     && hit.hit.status != ShapeCastStatus2d::IterationCap
                 {
-                    let (ma, mb) = (self.bodies[i].mobility(), self.bodies[j].mobility());
+                    let scale = hit.moving_scale();
+                    let ma = self.bodies[i].mobility() * scale.inv_mass[0];
+                    let mb = self.bodies[j].mobility() * scale.inv_mass[1];
                     let mass =
-                        self.bodies[i].inverse_mass_along(n) + self.bodies[j].inverse_mass_along(n);
+                        crate::body::projected_mass(ma, n) + crate::body::projected_mass(mb, n);
                     let shift = if mass > 0. {
                         n * (max_f32(0., n.dot(other - free)) * (1. - t) / mass)
                     } else {
@@ -384,8 +386,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .resize(self.bodies.len(), empty_aabb());
         let mut hits = core::mem::take(&mut self.recasts.extra.impacts);
         hits.clear();
-        let mut sensor_hits = core::mem::take(&mut self.sweep_sensor_hits);
-        sensor_hits.clear();
+        self.sweep_sensor_hits.clear();
         let dyn_count = self.solver_scratch.dynamic_awake_bodies.len();
         let run_body =
             |world: &Self, id: u32, out: &mut Vec<Impact>, hooks: Option<&dyn PhysicsHooks2d>| {
@@ -450,7 +451,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if let Err(err) = par_res {
                 self.recasts.extra.sweep_chunks = chunks;
                 self.recasts.extra.impacts = hits;
-                self.sweep_sensor_hits = sensor_hits;
                 return Err(err);
             }
             for chunk in &mut chunks[..chunk_count] {
@@ -606,7 +606,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.sweep_hits = hits.order.into_vec();
             self.recasts.extra.impacts = hits.arena;
             self.recasts.restore_active(recasts);
-            self.sweep_sensor_hits = sensor_hits;
             return Err(err);
         }
         // Only the last popped time has been verified when the queue jams.
@@ -640,11 +639,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.recasts.restore_active(recasts);
         if self.config.enable_kinematic_containment
             && let Some(region) = region
-            && let Err(err) = self.limit_carried_pairs(region, kin_pad, filter, hooks)
         {
-            self.sweep_sensor_hits = sensor_hits;
-            return Err(err);
+            self.limit_carried_pairs(region, kin_pad, filter, hooks)?;
         }
+        let mut sensor_hits = core::mem::take(&mut self.sweep_sensor_hits);
         if self.sensor_count > 0 {
             self.collect_committed_sensors(filter, &mut sensor_hits, region.is_some());
         }
@@ -689,10 +687,39 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     ts.p = Vec2::ZERO;
                     tv.p = visitor.relative(sensor).sub_to_f32(DVec2::ZERO);
                 }
-                let end_m = collide_shapes_2d(&ss.shape, ts, &sv.shape, tv, 0.0);
+                let mut end_m = collide_shapes_2d(&ss.shape, ts, &sv.shape, tv, 0.0);
                 let end_touching =
                     end_m.point_count > 0 && end_m.points().iter().any(|p| p.separation <= 0.0);
-                if !end_touching {
+                if end_touching && !ss.is_sensor && !sv.is_sensor {
+                    // A swept hook overlap that persists at the endpoint belongs
+                    // in the same durable stream as a discrete sensor.
+                    let was_touching = self
+                        .next_contacts
+                        .binary_search_by_key(&key, |c| c.key)
+                        .is_ok_and(|i| self.next_contacts[i].is_sensor);
+                    for p in end_m.points_mut() {
+                        p.local_anchor_a =
+                            ss.local_transform.p + ss.local_transform.q.rotate(p.local_anchor_a);
+                        p.local_anchor_b =
+                            sv.local_transform.p + sv.local_transform.q.rotate(p.local_anchor_b);
+                        if Pos::DOUBLE {
+                            p.point += sensor.local(self.local_origin());
+                        }
+                    }
+                    self.ccd_contacts.push(ContactRecord2d {
+                        key,
+                        shape_a: sh.sensor_shape,
+                        shape_b: sh.visitor_shape,
+                        body_a: sh.sensor_body,
+                        body_b: sh.visitor_body,
+                        manifold: end_m,
+                        touching: true,
+                        was_touching,
+                        is_sensor: true,
+                        enable_hit_events: ss.enable_hit_events || sv.enable_hit_events,
+                        ..Default::default()
+                    });
+                } else if !end_touching && (ss.is_sensor || sv.is_sensor || sh.toi < 1.) {
                     if emitted_passes >= pair_limit {
                         self.sweep_sensor_hits = sensor_hits;
                         return Err(PhysicsError::CapacityExceeded);
@@ -716,6 +743,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
         self.sweep_sensor_hits = sensor_hits;
+        self.merge_ccd_contacts();
         Ok(())
     }
 

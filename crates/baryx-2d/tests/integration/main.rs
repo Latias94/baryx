@@ -6,6 +6,7 @@ mod anti_goodhart_invariants;
 mod audit;
 mod binary_state;
 mod broadphase_and_contact_regressions_2d;
+mod contact_hooks;
 mod host_ccd_and_joint_regressions;
 mod host_motion;
 mod impact_lifecycle_and_joints;

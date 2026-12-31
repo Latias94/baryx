@@ -105,6 +105,7 @@ pub mod joint;
 mod solver;
 pub mod world;
 
+pub use baryx_core::{ContactHookScope, ContactResponseMode};
 pub use baryx_geom2d::{
     CompoundChild2d, CompoundChildId, ConstraintPlane2d, FluidLine2d,
     InternalEdgeRemovingCollector2d, MutableCompoundShape2d, ScaledShape2d, ShapeCastHit2d,

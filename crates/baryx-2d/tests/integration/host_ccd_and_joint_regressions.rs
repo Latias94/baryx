@@ -80,6 +80,9 @@ struct ImpactHooks {
     suppress: bool,
 }
 impl PhysicsHooks2d for ImpactHooks {
+    fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+        baryx_2d::ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, pair: ContactContext2d, out: &mut SolverContact2d) {
         assert!(pair.continuous);
         assert!(pair.normal.x < -0.99);
@@ -122,6 +125,9 @@ fn ordered_hook_controls_impact_and_never_runs_for_a_blocked_later_hit() {
 fn carried_pairs_use_swept_poses_and_reuse_the_discrete_result() {
     struct Count(Cell<u32>, Cell<u32>, bool);
     impl PhysicsHooks2d for Count {
+        fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+            baryx_2d::ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, pair: ContactContext2d, out: &mut SolverContact2d) {
             assert!(!pair.continuous);
             self.0.set(self.0.get() + 1);
@@ -385,6 +391,9 @@ fn signed_zero_is_canonical_for_origin_and_authoritative_positions() {
 fn kinematic_sweep_and_carry_share_a_single_hook_decision() {
     struct Count(Cell<u32>);
     impl PhysicsHooks2d for Count {
+        fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+            baryx_2d::ContactHookScope::All
+        }
         fn ordered_pre_solve(&self, _: ContactContext2d, _: &mut SolverContact2d, latch: &mut u64) {
             self.0.set(self.0.get() + 1);
             *latch += 1;

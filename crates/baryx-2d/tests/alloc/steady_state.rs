@@ -609,3 +609,51 @@ fn warmed_bullet_queues_and_replay_do_not_allocate() {
         }
     }
 }
+
+#[test]
+fn warmed_opt_in_contacts_and_swept_reports_do_not_allocate() {
+    crate::measure();
+    struct Report(std::cell::Cell<usize>);
+    impl PhysicsHooks2d for Report {
+        fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
+            out.mass_scale = ContactMassScale2d::new(0.5, 2., 1., 0.);
+            out.report_solved = true;
+        }
+        fn on_contact_solved(&self, _: ContactContext2d, _: ContactImpulse2d) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    let mut w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();
+    for (y, x) in [(0., -1.), (2., -0.2)] {
+        for desc in [
+            BodyDesc2d::static_at(Vec2::Y * y),
+            BodyDesc2d {
+                is_bullet: y == 0.,
+                linear_velocity: Vec2::X * if y == 0. { 120. } else { 1. },
+                ..BodyDesc2d::dynamic_at(Vec2::new(x, y))
+            },
+        ] {
+            let b = w.create_body(desc).unwrap();
+            let mut d = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap()));
+            d.enable_contact_hooks = true;
+            w.attach_shape(b, d).unwrap();
+        }
+    }
+    let hooks = Report(Default::default());
+    let mut snapshot = World2dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    let mut tick = || {
+        w.restore_snapshot(&snapshot).unwrap();
+        w.step_with_hooks(1. / 60., &InlineScheduler, &hooks)
+            .unwrap();
+        assert_eq!(hooks.0.take(), 2);
+    };
+    for _ in 0..6 {
+        tick();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..32 {
+        tick();
+    }
+    assert_eq!(before, crate::ALLOC.counts());
+}

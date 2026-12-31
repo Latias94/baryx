@@ -251,6 +251,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             filter: s.filter,
             is_sensor: s.is_sensor,
             enable_hit_events: s.enable_hit_events,
+            enable_contact_hooks: s.enable_contact_hooks,
             user_data: s.user_data,
         })
     }
@@ -922,7 +923,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let sa = &self.shapes[c.shape_a.index as usize];
                 let sb = &self.shapes[c.shape_b.index as usize];
                 let mixed = self.mix_contact_material(sa, sb);
-                if mixed.validate().is_err() {
+                if mixed.validate_material().is_err() {
                     continue;
                 }
                 let roll =
@@ -940,7 +941,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let sa = &self.shapes[c.shape_a.index as usize];
                 let sb = &self.shapes[c.shape_b.index as usize];
                 let mixed = self.mix_contact_material(sa, sb);
-                if mixed.validate().is_err() {
+                if mixed.validate_material().is_err() {
                     continue;
                 }
                 let roll =

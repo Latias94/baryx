@@ -282,7 +282,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             h.push_u32(s.filter.memberships);
             h.push_u32(s.filter.filters);
             h.push_u32(u32::from(s.is_sensor));
-            h.push_u32(u32::from(s.enable_hit_events));
+            h.push_u32(u32::from(s.enable_hit_events) | (u32::from(s.enable_contact_hooks) << 1));
             h.push_u64(s.user_data);
             if s.friction_combine_rule != baryx_core::CoefficientCombineRule::DEFAULT_FRICTION
                 || s.restitution_combine_rule

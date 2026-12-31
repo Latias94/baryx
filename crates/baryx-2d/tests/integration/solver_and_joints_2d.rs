@@ -549,6 +549,9 @@ fn carried_projection_resolves_slow_closing_pair_and_respects_mid_iteration_hook
     // 2. Mid-iteration newly emerging B-C overlap vetoed by PhysicsHooks2d must not move C.
     struct VetoPair(BodyId, BodyId);
     impl PhysicsHooks2d for VetoPair {
+        fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+            baryx_2d::ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, ctx: ContactContext2d, out: &mut SolverContact2d) {
             let pair = (ctx.a.1, ctx.b.1);
             if pair == (self.0, self.1) || pair == (self.1, self.0) {

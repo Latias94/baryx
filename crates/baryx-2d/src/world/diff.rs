@@ -261,6 +261,7 @@ impl<Pos: WorldPos2> WorldStateDiff2d<Pos> {
             | "one_way"
             | "is_sensor"
             | "enable_hit_events"
+            | "enable_contact_hooks"
             | "collide_connected"
             | "enable_motor"
             | "enable_limit"
@@ -1001,6 +1002,7 @@ fn diff_shape_record_2d<Pos>(
         "filter.filters" => u64::from(a.filter.filters), u64::from(b.filter.filters),
         "is_sensor" => u64::from(a.is_sensor), u64::from(b.is_sensor),
         "enable_hit_events" => u64::from(a.enable_hit_events), u64::from(b.enable_hit_events),
+        "enable_contact_hooks" => u64::from(a.enable_contact_hooks), u64::from(b.enable_contact_hooks),
         "material" => u64::from(a.material), u64::from(b.material),
         "friction_combine_rule" => a.friction_combine_rule as u64, b.friction_combine_rule as u64,
         "restitution_combine_rule" => a.restitution_combine_rule as u64, b.restitution_combine_rule as u64,

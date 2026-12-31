@@ -261,6 +261,9 @@ fn first_ccd_crossing_survives_reversal_and_rollback() {
 }
 struct Belt;
 impl PhysicsHooks2d for Belt {
+    fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+        baryx_2d::ContactHookScope::All
+    }
     fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
         out.friction = 1.;
         out.tangent_velocity = 2.;
@@ -524,6 +527,9 @@ fn hybrid_platform_extension_and_constraint_replay() {
 fn query_ties_and_hook_disable_are_stable() {
     struct Disable;
     impl PhysicsHooks2d for Disable {
+        fn hook_scope(&self) -> baryx_2d::ContactHookScope {
+            baryx_2d::ContactHookScope::All
+        }
         fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
             out.enabled = false;
         }

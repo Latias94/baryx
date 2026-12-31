@@ -66,6 +66,7 @@ pub(super) struct CcdExtraScratch {
     pub kinematic_bvh_leaves: Vec<Bvh4Leaf2d>,
     pub kinematic_bvh: Bvh4Tree2d,
     pub sweep_chunks: Vec<Vec<Impact>>,
+    pub(super) solved: Vec<(ContactContext2d, Option<ContactImpulse2d>)>,
     impacts: Vec<Impact>,
     contact_order: Vec<(ContactKey2d, usize)>,
     pub blocked_bounds: Vec<Aabb2>,
@@ -122,6 +123,7 @@ impl RecastScratch {
         reserve_vec(&mut self.extra.kinematic_leaves, shapes)?;
         reserve_vec(&mut self.extra.kinematic_bvh_leaves, shapes)?;
         reserve_vec(&mut self.extra.impacts, pairs)?;
+        reserve_vec(&mut self.extra.solved, pairs)?;
         reserve_vec(&mut self.extra.contact_order, pairs)?;
         reserve_vec(&mut self.extra.blocked_bounds, bodies)?;
         reserve_vec(&mut self.extra.sweep_chunks, bodies.div_ceil(CCD_BLOCK))?;

@@ -403,6 +403,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
     fn restore_core(&mut self, snapshot: &World2dCoreSnapshot<Pos>) {
         self.disabled_pairs.clear();
+        self.hook_cache.clear();
+        self.recasts.extra.solved.clear();
         let same_origin = self.origin.to_dvec2() == snapshot.origin.to_dvec2();
         self.origin = snapshot.origin;
         snapshot.custom.copy_to(&mut self.custom);

@@ -246,6 +246,10 @@ pub(crate) fn prepare_2d_step(
                                   mut soft: Softness,
                                   two_points: bool| {
                 let contact = &contacts[cold.indices[lane] as usize];
+                // Full batches, short lanes and graph spills all enter here.
+                let scale = contact.mass_scale;
+                let ba = ba.scaled(scale.inv_mass[0], scale.inv_inertia[0]);
+                let bb = bb.scaled(scale.inv_mass[1], scale.inv_inertia[1]);
                 let warm_scale = impulse_scale(h, contact.last_h, warm_scale);
                 let n = contact.manifold.normal;
                 batch.normal_x[lane] = n.x;
@@ -522,6 +526,11 @@ impl BodyInfo {
             mobility: b.mobility(),
             inv_inertia: b.inv_inertia,
         }
+    }
+    fn scaled(mut self, mass: f32, inertia: f32) -> Self {
+        self.mobility = self.mobility * mass;
+        self.inv_inertia *= inertia;
+        self
     }
     fn inverse_mass_along(self, n: Vec2) -> f32 {
         crate::body::projected_mass(self.mobility, n)

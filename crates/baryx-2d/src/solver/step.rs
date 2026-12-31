@@ -511,6 +511,7 @@ pub(crate) fn finish_2d_step_in(
             let batch = &scratch.batches[address / WIDE];
             let impact = &scratch.impacts[address / WIDE];
             let lane = address % WIDE;
+            contact.mass_scale = Default::default();
             contact.last_h = prep.h;
             contact.manifold.rolling_impulse = flush_subnormal_f32(batch.rolling_impulse[lane]);
             let mut total_n = 0.0f32;

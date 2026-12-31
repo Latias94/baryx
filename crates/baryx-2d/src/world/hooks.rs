@@ -1,5 +1,30 @@
 //! Pair policy and one-way passage state live outside the solver contact cache.
 use super::*;
+pub use baryx_core::{ContactHookScope, ContactResponseMode};
+
+/// Linear and angular inverse-mass multipliers in canonical shape order.
+pub type ContactMassScale2d = baryx_core::ContactMassScale;
+
+pub(super) fn dispatch(
+    scope: ContactHookScope,
+    shapes: &[ShapeRecord2d],
+    key: ContactKey2d,
+) -> bool {
+    scope == ContactHookScope::All
+        || shapes[key.shape_a as usize].enable_contact_hooks
+        || shapes[key.shape_b as usize].enable_contact_hooks
+}
+
+impl ContactContext2d {
+    fn discrete(c: &ContactRecord2d) -> Self {
+        Self {
+            a: (c.shape_a, c.body_a),
+            b: (c.shape_b, c.body_b),
+            normal: c.manifold.normal,
+            continuous: false,
+        }
+    }
+}
 
 /// Shape-local blocking direction and allowed penetration from above (meters).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,19 +49,44 @@ pub struct ContactContext2d {
 /// Editable solver parameters for this pair only.
 #[derive(Clone, Copy, Debug)]
 pub struct SolverContact2d {
-    /// Nonnegative Coulomb coefficient.
+    /// Coulomb coefficient in the range 0 to 1e6.
     pub friction: f32,
     /// Restitution in the closed unit interval.
     pub restitution: f32,
-    /// Signed conveyor velocity along the contact tangent.
+    /// Signed conveyor velocity along the contact tangent, bounded by 1e6 in magnitude.
     pub tangent_velocity: f32,
-    /// Set to false to suppress response.
+    /// Setting this to false turns Solve into Ignore. Explicit Sensor mode is retained.
     pub enabled: bool,
+    /// Response multipliers from 0 to 1e6 for this contact only. Defaults to identity.
+    pub mass_scale: ContactMassScale2d,
+    /// Solve, report an overlap, or ignore the pair for this tick.
+    pub mode: ContactResponseMode,
+    /// Request a post-commit impulse callback for this pair. Defaults to false.
+    pub report_solved: bool,
     /// Exclusive per-pair state shared with the ordered callback until separation.
     pub latch_state: u64,
 }
+impl Default for SolverContact2d {
+    fn default() -> Self {
+        Self {
+            friction: 0.,
+            restitution: 0.,
+            tangent_velocity: 0.,
+            enabled: true,
+            mass_scale: Default::default(),
+            mode: ContactResponseMode::Solve,
+            report_solved: false,
+            latch_state: 0,
+        }
+    }
+}
 impl SolverContact2d {
-    pub(super) fn validate(self) -> Result<(), PhysicsError> {
+    pub(super) fn solves(self) -> bool {
+        self.enabled && self.mode == ContactResponseMode::Solve
+    }
+
+    // Unedited material combiners allow the entire finite coefficient range.
+    pub(super) fn validate_material(self) -> Result<(), PhysicsError> {
         if !self.friction.is_finite()
             || !self.tangent_velocity.is_finite()
             || !self.restitution.is_finite()
@@ -48,6 +98,66 @@ impl SolverContact2d {
         }
         Ok(())
     }
+
+    pub(super) fn validate(&mut self) -> Result<(), PhysicsError> {
+        self.validate_material()?;
+        if !self.mass_scale.is_valid() {
+            return Err(
+                if self
+                    .mass_scale
+                    .inv_mass
+                    .into_iter()
+                    .chain(self.mass_scale.inv_inertia)
+                    .all(f32::is_finite)
+                {
+                    PhysicsError::InvalidParameter
+                } else {
+                    PhysicsError::NonFinite
+                },
+            );
+        }
+        for value in [
+            &mut self.friction,
+            &mut self.restitution,
+            &mut self.tangent_velocity,
+        ]
+        .into_iter()
+        .chain(&mut self.mass_scale.inv_mass)
+        .chain(&mut self.mass_scale.inv_inertia)
+        {
+            if abs_f32(*value) > 1e6 {
+                return Err(PhysicsError::InvalidParameter);
+            }
+            *value = flush_subnormal_f32(*value);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        hooks: &dyn PhysicsHooks2d,
+        pair: ContactContext2d,
+        bodies: &BodyStore<impl WorldPos2>,
+    ) -> Result<(), PhysicsError> {
+        let mut latch = self.latch_state;
+        hooks.ordered_pre_solve(pair, self, &mut latch);
+        self.latch_state = latch;
+        if !self.enabled && self.mode == ContactResponseMode::Solve {
+            self.mode = ContactResponseMode::Ignore;
+        }
+        self.validate()?;
+        if !self.mass_scale.is_identity() {
+            for (i, id) in [pair.a.1, pair.b.1].into_iter().enumerate() {
+                let body = &bodies[id.index as usize];
+                if !(body.inv_mass * self.mass_scale.inv_mass[i]).is_finite()
+                    || !(body.inv_inertia * self.mass_scale.inv_inertia[i]).is_finite()
+                {
+                    return Err(PhysicsError::NonFinite);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 /// Deterministic callbacks. Keep pair tests and per-contact modifications pure.
 pub trait PhysicsHooks2d {
@@ -55,7 +165,13 @@ pub trait PhysicsHooks2d {
     fn pair_filter(&self) -> &dyn PureParallelContactFilter {
         &AllowAllContactFilter
     }
-    /// Tier 2, invoked for each solid candidate, including bullet impacts.
+    /// Select the solid pairs that receive Tier 2 and 3 callbacks.
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::OptInShapes
+    }
+    /// Called in canonical order after a successful commit for requested solver impulses.
+    fn on_contact_solved(&self, _pair: ContactContext2d, _impulse: ContactImpulse2d) {}
+    /// Tier 2, invoked for selected solid candidates, including bullet impacts.
     fn modify_solver_contacts(&self, _pair: ContactContext2d, _out: &mut SolverContact2d) {}
     /// Tier 3, ordered by shape pair after all discrete contact modifications.
     fn ordered_pre_solve(
@@ -300,87 +416,108 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &mut self,
         hooks: &dyn PhysicsHooks2d,
     ) -> Result<(), PhysicsError> {
+        let scope = hooks.hook_scope();
         let cached_len = self.hook_cache.len();
-        // Pass 1: Tier-2 `modify_solver_contacts` on uncached solid pairs; replay cached pairs.
-        for c in &mut self.contacts {
-            if c.is_sensor || !c.has_manifold {
+        self.disabled_pairs.clear();
+        self.recasts.extra.solved.clear();
+        // Append new decisions in canonical order. Wake retries reuse the sorted prefix.
+        for c in &self.contacts {
+            if c.is_sensor || !c.has_manifold || !dispatch(scope, &self.shapes, c.key) {
                 continue;
             }
-            if let Ok(ci) = self.hook_cache[..cached_len].binary_search_by_key(&c.key, |e| e.0) {
-                let out = self.hook_cache[ci].1;
-                c.friction = out.friction;
-                c.restitution = out.restitution;
-                c.tangent_speed = out.tangent_velocity;
-                if !out.enabled {
-                    c.has_manifold = false;
-                    self.disabled_pairs.push(c.key);
-                }
+            if self.hook_cache[..cached_len]
+                .binary_search_by_key(&c.key, |e| e.0)
+                .is_ok()
+            {
                 continue;
             }
-            let pair = ContactContext2d {
-                a: (c.shape_a, c.body_a),
-                b: (c.shape_b, c.body_b),
-                normal: c.manifold.normal,
-                continuous: false,
-            };
             let mut out = SolverContact2d {
                 friction: c.friction,
                 restitution: c.restitution,
                 tangent_velocity: c.tangent_speed,
-                enabled: true,
                 latch_state: latch_value(&self.latches, c.shape_a, c.shape_b),
+                ..Default::default()
             };
-            hooks.modify_solver_contacts(pair, &mut out);
+            hooks.modify_solver_contacts(ContactContext2d::discrete(c), &mut out);
             out.validate()?;
-            set_latch(&mut self.latches, c.shape_a, c.shape_b, out.latch_state);
+            self.hook_cache.push((c.key, out));
+        }
+        if self.hook_cache.is_empty() {
+            return Ok(());
+        }
+        // Run ordered edits only after every new Tier 2 callback has finished.
+        let mut cursor = cached_len;
+        for c in &mut self.contacts {
+            if c.is_sensor || !c.has_manifold || !dispatch(scope, &self.shapes, c.key) {
+                continue;
+            }
+            let pair = ContactContext2d::discrete(c);
+            let out = if self.hook_cache.get(cursor).is_some_and(|e| e.0 == c.key) {
+                let out = &mut self.hook_cache[cursor].1;
+                cursor += 1;
+                out.finish(hooks, pair, &self.bodies)?;
+                set_latch(&mut self.latches, c.shape_a, c.shape_b, out.latch_state);
+                *out
+            } else if let Ok(i) =
+                self.hook_cache[..cached_len].binary_search_by_key(&c.key, |e| e.0)
+            {
+                self.hook_cache[i].1
+            } else {
+                continue;
+            };
             c.friction = out.friction;
             c.restitution = out.restitution;
             c.tangent_speed = out.tangent_velocity;
-            if !out.enabled {
+            if out.solves() {
+                c.mass_scale = out.mass_scale;
+                if out.report_solved {
+                    self.recasts.extra.solved.push((pair, None));
+                }
+            } else {
                 c.has_manifold = false;
+                if out.mode == ContactResponseMode::Sensor {
+                    // A speculative gap is still eligible for a later swept crossing.
+                    if !c.manifold.points().iter().any(|p| p.separation <= 0.) {
+                        continue;
+                    }
+                    c.is_sensor = true;
+                    c.was_touching = self
+                        .next_contacts
+                        .binary_search_by_key(&c.key, |old| old.key)
+                        .is_ok_and(|i| self.next_contacts[i].is_sensor);
+                    c.touching = true;
+                    c.last_h = 0.;
+                    c.manifold.rolling_impulse = 0.;
+                    for p in c.manifold.points_mut() {
+                        p.normal_impulse = 0.;
+                        p.tangent_impulse = 0.;
+                    }
+                }
                 self.disabled_pairs.push(c.key);
             }
-            self.hook_cache.push((c.key, out));
         }
-        // Pass 2: Tier-3 `ordered_pre_solve` only for pairs newly evaluated in Pass 1.
-        if self.hook_cache.len() > cached_len {
-            let mut cursor = cached_len;
-            for c in &mut self.contacts {
-                while cursor < self.hook_cache.len() && self.hook_cache[cursor].0 < c.key {
-                    cursor += 1;
-                }
-                if cursor >= self.hook_cache.len() || self.hook_cache[cursor].0 != c.key {
-                    continue;
-                }
-                if !c.is_sensor && c.has_manifold {
-                    let pair = ContactContext2d {
-                        a: (c.shape_a, c.body_a),
-                        b: (c.shape_b, c.body_b),
-                        normal: c.manifold.normal,
-                        continuous: false,
-                    };
-                    let mut out = self.hook_cache[cursor].1;
-                    let mut latch = out.latch_state;
-                    hooks.ordered_pre_solve(pair, &mut out, &mut latch);
-                    out.latch_state = latch;
-                    out.validate()?;
-                    set_latch(&mut self.latches, c.shape_a, c.shape_b, out.latch_state);
-                    c.friction = out.friction;
-                    c.restitution = out.restitution;
-                    c.tangent_speed = out.tangent_velocity;
-                    if !out.enabled {
-                        c.has_manifold = false;
-                        self.disabled_pairs.push(c.key);
-                    }
-                    self.hook_cache[cursor].1 = out;
-                }
-                cursor += 1;
-            }
+        if cached_len != 0 && self.hook_cache.len() > cached_len {
             self.hook_cache.sort_unstable_by_key(|e| e.0);
         }
-        self.disabled_pairs.sort_unstable();
         self.contacts.retain(|c| c.is_sensor || c.has_manifold);
         Ok(())
+    }
+
+    pub(super) fn publish_solved(&mut self, hooks: Option<&dyn PhysicsHooks2d>) {
+        let Some(hooks) = hooks else {
+            return;
+        };
+        let solved = &mut self.recasts.extra.solved;
+        if solved.is_empty() {
+            return;
+        }
+        solved.sort_unstable_by_key(|(p, _)| (p.a.0, p.b.0, p.continuous));
+        for &(pair, impact) in &self.recasts.extra.solved {
+            // Quarantine can withdraw a pair during finalization.
+            if let Some(impulse) = self.contact_impulse(pair.a.0, pair.b.0, 0) {
+                hooks.on_contact_solved(pair, impact.unwrap_or(impulse));
+            }
+        }
     }
 }
 impl<Pos: WorldPos2> storage::World2d<Pos> {

@@ -507,11 +507,10 @@ impl<'a, Pos: WorldPos2> WorldStep2d<'a, Pos> {
             Ok(())
         })();
         let result = match drain {
-            Ok(()) => self
-                .exec
-                .core
-                .finish_commit(self.exec.world)
-                .map(|()| Pos::publish(self.exec.world)),
+            Ok(()) => self.exec.core.finish_commit(self.exec.world).map(|()| {
+                Pos::publish(self.exec.world);
+                self.exec.world.publish_solved(self.exec.core.hooks);
+            }),
             Err(err) => self
                 .exec
                 .core

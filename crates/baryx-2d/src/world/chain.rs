@@ -240,6 +240,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 filter: desc.filter,
                 is_sensor: desc.is_sensor,
                 enable_hit_events: desc.enable_hit_events,
+                enable_contact_hooks: false,
                 user_data: mat.user_data,
             };
             let (rec, _) = self.prepare_shape(body_id, sdesc)?;

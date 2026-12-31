@@ -127,7 +127,9 @@ pub(super) fn prepare_impact_wave(
         let c = &contacts[index as usize];
         let a = &bodies[c.body_a.index as usize];
         let b = &bodies[c.body_b.index as usize];
-        (a.inv_mass > 0. && b.inv_mass > 0. && c.manifold.point_count == 1)
+        (a.inv_mass * c.mass_scale.inv_mass[0] > 0.
+            && b.inv_mass * c.mass_scale.inv_mass[1] > 0.
+            && c.manifold.point_count == 1)
             .then_some([a.island_root as usize, b.island_root as usize])
     };
     let mut arm = |index, e: f32, v: f32, compression: f32| {
@@ -168,8 +170,8 @@ pub(super) fn prepare_impact_wave(
             .filter(|c| !c.retired && !c.is_sensor && c.has_manifold)
         {
             if c.manifold.point_count != 1
-                || bodies[c.body_a.index as usize].inv_mass == 0.
-                || bodies[c.body_b.index as usize].inv_mass == 0.
+                || bodies[c.body_a.index as usize].inv_mass * c.mass_scale.inv_mass[0] == 0.
+                || bodies[c.body_b.index as usize].inv_mass * c.mass_scale.inv_mass[1] == 0.
             {
                 constrain(c.body_a);
                 constrain(c.body_b);
