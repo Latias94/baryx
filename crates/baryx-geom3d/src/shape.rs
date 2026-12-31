@@ -454,10 +454,7 @@ impl Shape3d {
                 let r = c.radius as f64;
                 disk(-h, r, 0.).union(disk(h, r, 0.))
             }
-            Self::ConvexHull(h) => h
-                .vertices()
-                .iter()
-                .fold(Aabb3::EMPTY, |b, &v| b.union(ball(v, h.radius()))),
+            Self::ConvexHull(h) => h.compute_aabb(tf),
             Self::HeightField(h) => h.world_aabb(tf),
             Self::Voxels(v) => v.world_aabb(tf),
             Self::Scaled(s) => s.world_aabb(tf),
@@ -572,6 +569,43 @@ fn axial_mass(
         },
     )
 }
+impl ConvexHull3d {
+    fn compute_aabb(&self, tf: Transform3) -> Aabb3 {
+        let local = self.aabb;
+        let r = f64::from(self.radius());
+        let p = wide(tf.p);
+        let q = tf.q;
+        // Translation can round a center outwards before the collision
+        // radius is added. Enclose both evaluation orders at the extrema.
+        let finish = |lo: DVec3, hi: DVec3| {
+            let lo = p + lo;
+            let hi = p + hi;
+            let rounded = |v: DVec3| wide(v.sub_to_f32(DVec3::ZERO));
+            outward(
+                lo.min(rounded(lo)) - DVec3::splat(r),
+                hi.max(rounded(hi)) + DVec3::splat(r),
+            )
+        };
+        if q.x == 0. && q.y == 0. && q.z == 0. {
+            return finish(wide(local.min), wide(local.max));
+        }
+        let [rx, ry, rz] = [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| rotate(q, axis));
+        let mut lo = DVec3::splat(f64::INFINITY);
+        let mut hi = -lo;
+        for &v in self.vertices() {
+            let w = rx * f64::from(v.x) + ry * f64::from(v.y) + rz * f64::from(v.z);
+            lo = lo.min(w);
+            hi = hi.max(w);
+        }
+        // Bound both the basis scan and f32 quaternion evaluation before
+        // translation. Local magnitudes still bound error under cancellation.
+        let s = wide(local.min.abs().max(local.max.abs()));
+        let pad = 16. * f64::from(f32::EPSILON) * (s.x + s.y + s.z + r);
+        let extent = DVec3::splat(pad);
+        finish(lo - extent, hi + extent)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

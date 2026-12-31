@@ -253,15 +253,15 @@ struct EdgeQuery<'a, const CAP: usize> {
     b: Poly<'a>,
     threshold: f32,
 }
-struct Directions<const CAP: usize>([[f32; CAP]; 3]);
+pub(super) struct Directions<const CAP: usize>(pub(super) [[f32; CAP]; 3]);
 impl<const CAP: usize> Directions<CAP> {
-    fn set(&mut self, i: usize, d: Vec3) {
+    pub(super) fn set(&mut self, i: usize, d: Vec3) {
         self.0[0][i] = d.x;
         self.0[1][i] = d.y;
         self.0[2][i] = d.z
     }
     #[inline(always)]
-    fn dot<S: Simd>(&self, s: S, i: usize, d: Vec3) -> S::F32s {
+    pub(super) fn dot<S: Simd>(&self, s: S, i: usize, d: Vec3) -> S::F32s {
         let x = s.mul(s.load_f32s(&self.0[0][i..]), s.splat_f32(d.x));
         let y = s.mul(s.load_f32s(&self.0[1][i..]), s.splat_f32(d.y));
         let z = s.mul(s.load_f32s(&self.0[2][i..]), s.splat_f32(d.z));
@@ -810,8 +810,10 @@ pub(super) fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
         } else {
             poly_sat::<16>(a, b, limit, edges)
         }
-    } else {
+    } else if matches!(a.core, Core::Triangle(..)) {
         poly_sat::<16>(a, b, limit, edge_query_dispatch)
+    } else {
+        super::hull_sat::collide(a, b, limit)
     }
 }
 pub(super) fn poly_sat<'a, const N: usize>(
@@ -827,6 +829,62 @@ pub(super) fn poly_sat<'a, const N: usize>(
     let Some(fb) = face_axis(b, a, max_gap) else {
         return Manifold3d::default();
     };
+    if let Some(patch) = finish_sat::<N>(
+        a,
+        b,
+        limit,
+        fa,
+        fb,
+        |threshold| edge_axis(a, b, threshold),
+        || {
+            separated_on_edges(a, b, max_gap, a.edges().map(|e| e.line), || {
+                b.edges().map(|e| e.line)
+            })
+        },
+    ) {
+        return patch;
+    }
+    let b_edges = b.undirected_edge_count();
+    if b_edges <= 16 {
+        speculative_edges::<16>(a, b, fa, fb, limit, max_gap)
+    } else if b_edges <= 32 {
+        speculative_edges_32(a, b, fa, fb, limit, max_gap)
+    } else {
+        speculative_edges_128(a, b, fa, fb, limit, max_gap)
+    }
+}
+
+pub(super) fn separated_on_edges<B: Iterator<Item = [Vec3; 2]>>(
+    a: Poly<'_>,
+    b: Poly<'_>,
+    max_gap: f32,
+    lines_a: impl Iterator<Item = [Vec3; 2]>,
+    lines_b: impl Fn() -> B,
+) -> bool {
+    for [x, y] in lines_a {
+        let u = wide(y) - wide(x);
+        for [p, q] in lines_b() {
+            let axis = u.cross(wide(q) - wide(p));
+            let bound = f64::from(max_gap) * sqrt(axis.length_squared());
+            if a.gap(b, axis) > bound || a.gap(b, -axis) > bound {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// None requests the segment search for disjoint planar projections.
+pub(super) fn finish_sat<const N: usize>(
+    a: Poly<'_>,
+    b: Poly<'_>,
+    limit: f32,
+    fa: FaceAxis,
+    fb: FaceAxis,
+    edge_axis: impl FnOnce(f32) -> Option<EdgeAxis>,
+    separated: impl FnOnce() -> bool,
+) -> Option<Manifold3d> {
+    let max_gap = limit + a.margin() + b.margin();
     let one_sided_tri = match b.core {
         Core::Triangle(_, _, true) => Some(b.normal(0)),
         _ => None,
@@ -840,11 +898,11 @@ pub(super) fn poly_sat<'a, const N: usize>(
     };
     let edge_bias = edge_axis_bias(a.ball().1, b.ball().1);
     let strong_edge_threshold = min_f32(gap + edge_bias, max_gap);
-    let edge_cand = edge_axis(a, b, min_f32(gap + 1.0e-5, max_gap));
+    let edge_cand = edge_axis(min_f32(gap + 1.0e-5, max_gap));
     if let Some(edge) = edge_cand
         && edge.gap > max_gap
     {
-        return Manifold3d::default();
+        return Some(Manifold3d::default());
     }
     let emit_edge = |edge: EdgeAxis| -> Manifold3d {
         let (x, y) = closest_segments(edge.a.line, edge.b.line);
@@ -864,7 +922,7 @@ pub(super) fn poly_sat<'a, const N: usize>(
         && edge.gap > strong_edge_threshold
         && !one_sided_tri.is_some_and(|tri_n| edge.n.dot(tri_n) > 0.25)
     {
-        return emit_edge(edge);
+        return Some(emit_edge(edge));
     }
     let mut patch = if use_fb {
         clip_faces::<N>(b, a, fb, limit).flip()
@@ -877,21 +935,14 @@ pub(super) fn poly_sat<'a, const N: usize>(
     {
         let m = emit_edge(edge);
         if m.point_count != 0 {
-            return m;
+            return Some(m);
         }
     }
     if patch.point_count == 0 && gap <= 0.0 {
         // Arc straddles can round to zero. A failed clip needs an independent
         // separating-axis check before projecting a witness onto a face.
-        for ea in a.edges() {
-            let u = wide(ea.line[1]) - wide(ea.line[0]);
-            for eb in b.edges() {
-                let axis = u.cross(wide(eb.line[1]) - wide(eb.line[0]));
-                let bound = f64::from(max_gap) * sqrt(axis.length_squared());
-                if a.gap(b, axis) > bound || a.gap(b, -axis) > bound {
-                    return Manifold3d::default();
-                }
-            }
+        if separated() {
+            return Some(Manifold3d::default());
         }
         let (ref_p, inc_p, ref_axis, flip) = if use_fb {
             (b, a, fb, true)
@@ -913,18 +964,9 @@ pub(super) fn poly_sat<'a, const N: usize>(
         patch = if flip { fallback.flip() } else { fallback };
     }
     if patch.point_count != 0 || max_gap == 0.0 || gap <= 0.0 {
-        return patch;
+        return Some(patch);
     }
-    // An offset corner can touch without any overlap of the planar face projections.
-    // For separated cores the remaining candidates are pairs of boundary segments.
-    let b_edges = b.undirected_edge_count();
-    if b_edges <= 16 {
-        speculative_edges::<16>(a, b, fa, fb, limit, max_gap)
-    } else if b_edges <= 32 {
-        speculative_edges_32(a, b, fa, fb, limit, max_gap)
-    } else {
-        speculative_edges_128(a, b, fa, fb, limit, max_gap)
-    }
+    None
 }
 
 #[inline(never)]

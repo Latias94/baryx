@@ -5,6 +5,7 @@ mod clip;
 mod interface;
 pub use interface::{ConvexInterface3d, convex_interface_3d};
 mod cylinder;
+mod hull_sat;
 mod mesh;
 mod plane;
 mod poly;
