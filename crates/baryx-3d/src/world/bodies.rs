@@ -427,10 +427,7 @@ impl<P: WorldPos3> World3dCore<P> {
 
     /// Retire a body, its joints, and every attached instance.
     pub fn destroy_body(&mut self, id: BodyId) -> Res {
-        let slot = self.s.slot(id)?;
-        if slot.flags() & MOUNTED != 0 {
-            return Err(BAD);
-        }
+        let slot = self.s.unmounted(id)?;
         self.teardown_with_slot(id, slot)
     }
     // Also used by chunk unmount. Gather the complete write set before

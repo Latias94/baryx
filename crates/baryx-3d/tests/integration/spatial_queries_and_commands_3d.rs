@@ -266,6 +266,17 @@ fn m4_p1_5_raycast_back_face_and_treat_convex_as_solid() {
         assert!(!solid.back_face);
 
         let exit = w.cast_ray(ray, hollow).unwrap().unwrap();
+        let front_only = QueryFilter3d {
+            back_face_mode: BackFaceMode::IgnoreBackFaces,
+            ..hollow
+        };
+        assert!(w.cast_ray(ray, front_only).unwrap().is_none());
+        assert!(
+            w.capture_query_snapshot()
+                .cast_ray(ray, front_only)
+                .unwrap()
+                .is_none()
+        );
         assert!(exit.started_inside);
         let frozen = w
             .capture_query_snapshot()
@@ -649,21 +660,36 @@ fn hollow_exit_keeps_origin_classification_in_static_cache_and_snapshot() {
         let mut w = World3d::new();
         let id = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
         w.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
-        w.sync_queries().unwrap();
-        let frozen = w.capture_query_snapshot();
-        let f = QueryFilter3d {
-            treat_convex_as_solid: false,
-            ..QueryFilter3d::ALL
-        };
         for dir in [Vec3::X, Vec3::new(1., 0.5, 0.)] {
             let ray = Ray3d {
                 origin: Vec3::ZERO,
                 dir,
                 max_t: 3.,
             };
-            for hit in [w.cast_ray(ray, f), frozen.cast_ray(ray, f)] {
-                let hit = hit.unwrap().unwrap();
-                assert!(hit.started_inside && hit.back_face && hit.t > 0.);
+            for back_face_mode in [
+                BackFaceMode::CollideWithBackFaces,
+                BackFaceMode::IgnoreBackFaces,
+            ] {
+                let f = QueryFilter3d {
+                    back_face_mode,
+                    treat_convex_as_solid: false,
+                    ..QueryFilter3d::ALL
+                };
+                let live = w.cast_ray_with_collector(ray, f, |_| true).unwrap();
+                w.sync_queries().unwrap();
+                let frozen = w.capture_query_snapshot();
+                for hit in [
+                    live,
+                    w.cast_ray(ray, f).unwrap(),
+                    frozen.cast_ray(ray, f).unwrap(),
+                ] {
+                    if back_face_mode == BackFaceMode::IgnoreBackFaces {
+                        assert!(hit.is_none());
+                    } else {
+                        let hit = hit.unwrap();
+                        assert!(hit.started_inside && hit.back_face && hit.t > 0.);
+                    }
+                }
             }
         }
     }

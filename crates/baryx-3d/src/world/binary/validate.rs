@@ -59,10 +59,13 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
         check(
             b.id == BodyId::from_raw(i as u32, generation)
                 && b.inv_mass >= 0.
+                && b.linear_damping.is_finite()
                 && b.linear_damping >= 0.
+                && b.angular_damping.is_finite()
                 && b.angular_damping >= 0.
                 && b.steps <= 64
                 && b.iters <= 64
+                && b.sleep.is_finite()
                 && b.sleep >= 0.,
         )?;
         if slot.body_type() != BodyType::Dynamic {
@@ -573,6 +576,24 @@ impl<P: WorldPos3> World3dCore<P> {
 mod invariant_tests {
     use super::*;
     use geom::{Box3d, Sphere3d};
+
+    #[test]
+    fn infinite_damping_or_sleep_time_invalidates_body() {
+        let mut w = World3d::new();
+        w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        let saved = w.s.sets.awake_set.sims[0];
+        for field in 0..3 {
+            let b = &mut w.s.sets.awake_set.sims[0];
+            match field {
+                0 => b.linear_damping = f32::INFINITY,
+                1 => b.angular_damping = f32::INFINITY,
+                _ => b.sleep = f32::INFINITY,
+            }
+            assert!(w.validate_invariants().is_err());
+            w.s.sets.awake_set.sims[0] = saved;
+            w.validate_invariants().unwrap();
+        }
+    }
 
     #[test]
     fn live_validate_invariants_accepts_healthy_and_rejects_corrupted_state() {

@@ -24,6 +24,7 @@ use toi::*;
 #[derive(Clone, Copy)]
 pub(super) enum SensorLeg {
     Initial,
+    Wake(BodyId),
     Slide(BodyId),
     Projection,
 }

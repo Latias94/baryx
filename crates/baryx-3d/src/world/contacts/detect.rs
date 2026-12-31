@@ -341,7 +341,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             // Hook sensors have no permanent sensor proxy. Recheck parked
             // overlaps until separation or a change in hook policy.
-            if hooks.is_some() && !self.s.sets.sleeping_directory().is_empty() {
+            if !self.s.sensors.prev.is_empty() && !self.s.sets.sleeping_directory().is_empty() {
                 for e in &self.s.sensors.prev {
                     #[cfg(feature = "articulation")]
                     if e.sensor_shape.generation & 1 == 0 || e.visitor_shape.generation & 1 == 0 {
@@ -497,6 +497,12 @@ impl<P: WorldPos3> World3dCore<P> {
             s.sensors.next.clear();
             b.override_pool.clear();
             b.modified_contacts = false;
+            // An overlapping rear child can suppress a front child in any block.
+            if !s.passage.surfaces.is_empty() {
+                for block in &b.blocks[..n] {
+                    hooks::latch_passages(s, &block.hits)?;
+                }
+            }
             if hooks.is_some() || !s.passage.surfaces.is_empty() {
                 if n > b.override_indices.len() {
                     b.override_indices.resize_with(n, Vec::new);

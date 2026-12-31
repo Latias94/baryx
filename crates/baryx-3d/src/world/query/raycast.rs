@@ -258,7 +258,9 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                             axial,
                             limit_f64,
                             f.treat_convex_as_solid,
-                        ) {
+                        ) && (!back_face
+                            || f.back_face_mode == BackFaceMode::CollideWithBackFaces)
+                        {
                             StaticBest::record(
                                 &mut best,
                                 &mut limit_f64,
@@ -296,7 +298,8 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                                     user_data: leaf.user_data,
                                 },
                             );
-                        } else {
+                        } else if !inside || f.back_face_mode == BackFaceMode::CollideWithBackFaces
+                        {
                             let mid = -local.dot(d_f64) / dd;
                             let rem = radius * radius - (local + d_f64 * mid).length_squared();
                             if rem >= 0.0 {
@@ -509,7 +512,10 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     started_inside: bool,
                     limit: &mut f64,
                     stop: &mut bool| {
-            if *stop || t > *limit {
+            if *stop
+                || t > *limit
+                || (back_face && f.back_face_mode == BackFaceMode::IgnoreBackFaces)
+            {
                 return;
             }
             let hit = RaySample {
@@ -706,7 +712,10 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     started_inside: bool,
                     limit: &mut f64,
                     stop: &mut bool| {
-            if *stop || t > *limit {
+            if *stop
+                || t > *limit
+                || (back_face && f.back_face_mode == BackFaceMode::IgnoreBackFaces)
+            {
                 return;
             }
             let hit = RaySample {

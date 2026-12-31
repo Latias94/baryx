@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn joint_breakability_tracks_each_public_threshold() {
+    let joint = JointDesc3d::fixed(
+        BodyId::from_raw(0, 1),
+        BodyId::from_raw(1, 1),
+        JointFrame3d::default(),
+    );
+    assert!(!joint.breakable());
+    assert!(joint.with_break_force(1.).breakable());
+    assert!(joint.with_break_torque(1.).breakable());
+    assert!(joint.with_break_impulse(1.).breakable());
+}
+
+#[test]
 fn spherical_respects_partially_locked_translation() {
     for bits in 1..=7 {
         let mut w = world(Vec3::ZERO);

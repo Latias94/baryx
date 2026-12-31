@@ -28,6 +28,52 @@ fn parity(run: impl Fn(SimdMode, usize) -> [u8; 32]) {
     }
 }
 #[test]
+fn repeated_kinematic_sensor_crossings_reuse_storage_across_widths() {
+    crate::measure();
+    struct Sensor;
+    impl PhysicsHooks3d for Sensor {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.mode = ContactResponseMode::Sensor;
+        }
+    }
+    parity(|simd_mode, workers| {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                simd_mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pool = ResidentThreadPool::new(workers);
+        // Exercise the reverse shape order as well as alternating travel directions.
+        let mut d = BodyDesc3d::dynamic_at(Vec3::ZERO);
+        d.start_asleep = true;
+        let sleeper = add(&mut w, d, sphere(0.5));
+        let mover = w
+            .create_body(BodyDesc3d::kinematic_at(-Vec3::X * 2.))
+            .unwrap();
+        let mut shape = ShapeDesc3d::new(sphere(0.5));
+        shape.enable_contact_hooks = true;
+        w.attach_shape(mover, shape).unwrap();
+        for tick in 0..16 {
+            let x = if tick % 2 == 0 { 2. } else { -2. };
+            w.set_kinematic_target(mover, Vec3::X * x, Quat::IDENTITY)
+                .unwrap();
+            let before = crate::ALLOC.counts();
+            w.step_with_hooks(DT, &pool, &Sensor).unwrap();
+            if tick >= 8 {
+                assert_eq!(before, crate::ALLOC.counts());
+            }
+            assert_eq!(w.is_body_awake(sleeper), Some(false));
+            assert_eq!(w.events().sensors.len(), 2);
+            assert!(w.events().sensors[0].entered && !w.events().sensors[1].entered);
+        }
+        digest(&w)
+    });
+}
+
+#[test]
 fn packed_rotating_drum_contains_every_corner() {
     crate::measure();
     for speed in [FRAC_PI_6, 2.] {

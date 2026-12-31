@@ -718,6 +718,9 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         self.broad.wakes.clear();
+        if self.broad.sleeping_changed {
+            self.layers.sleeping.flush_sparse_bounds();
+        }
         let mode = self.s.config.simd_mode;
         for index in 0..self.s.continuous.len() {
             let body = self.s.continuous[index];
@@ -736,9 +739,9 @@ impl<P: WorldPos3> World3dCore<P> {
             if d == Vec3::ZERO && spin == Vec3::ZERO {
                 continue;
             }
-            if slot.body_type() == BodyType::Kinematic
-                && let Some(ids) = self.broad.supports.get(body.index as usize)
-            {
+            // Existing supports must wake even when a departing lift has no incoming TOI.
+            let kinematic = slot.body_type() == BodyType::Kinematic;
+            if kinematic && let Some(ids) = self.broad.supports.get(body.index as usize) {
                 self.broad.wakes.bodies.extend_from_slice(ids);
             }
             let mut cursor = b.head;
@@ -750,13 +753,16 @@ impl<P: WorldPos3> World3dCore<P> {
                     continue;
                 }
                 let bounds = self.s.bounds(sh);
-                // A receding lift has no incoming TOI. Parked bodies may also
-                // have no cached support edge, so include the starting footprint.
-                if slot.body_type() == BodyType::Kinematic {
-                    self.collect_aabb(bounds, a.filter);
+                // New rigid overlaps go through discrete filtering and hooks before waking.
+                #[cfg(feature = "articulation")]
+                if kinematic {
+                    self.s.trees.collect_wakes(
+                        &mut self.broad.wakes.trees,
+                        a.filter,
+                        self.s.config.speculative_distance,
+                        |other| bounds.intersects(other),
+                    );
                 }
-                let sh = self.s.shape(id)?;
-                let a = sh.data();
                 let anchor = fixture_origin(&b, a);
                 let source = LocalFrameCollider3d::new(&b, a, anchor);
                 let ta = source.pose;
@@ -818,6 +824,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         {
                             return;
                         }
+                        let mut pending_sensor = None;
                         geom::visit_pivot_hits_3d(
                             target.shape(c),
                             tb,
@@ -890,7 +897,12 @@ impl<P: WorldPos3> World3dCore<P> {
                                         self.s.passage.get(edit.shapes),
                                     ) {
                                         Ok(e) if e.solves() => {}
-                                        Ok(_) => return,
+                                        Ok(e) => {
+                                            if kinematic && let Some(event) = e.sensor_event() {
+                                                pending_sensor = Some((hit.fraction, event));
+                                            }
+                                            return;
+                                        }
                                         Err(e) => {
                                             error = Some(e);
                                             return;
@@ -900,6 +912,14 @@ impl<P: WorldPos3> World3dCore<P> {
                                 self.broad.wakes.bodies.push(other.owner);
                             },
                         );
+                        // Multiple primitives can report the same shape pair.
+                        if let Some((time, event)) = pending_sensor {
+                            self.broad.hook_cache.swept_sensors.push((
+                                time,
+                                event,
+                                ccd::SensorLeg::Wake(body),
+                            ));
+                        }
                     });
                 if let Some(e) = error {
                     return Err(e);
