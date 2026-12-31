@@ -1040,3 +1040,94 @@ fn separating_orbit_requires_a_proof_or_a_conservative_stop() {
         "{hit:?}"
     );
 }
+
+#[test]
+fn normalized_pivot_lever_reverses_the_initial_velocity_on_either_side() {
+    let sphere = Shape3d::Sphere(Sphere3d::try_new_at(Vec3::X, 0.5).unwrap());
+    let plate = Shape3d::Box(Box3d::try_new(Vec3::new(3., 0.5, 3.)).unwrap());
+    let pose = Transform3 {
+        p: Vec3::Y,
+        q: Quat::from_xyzw(0., 0.99975586, 0., 0.),
+    };
+    let arm = Vec3::X * 0.999025;
+    let spin = Vec3::Z * (3.5 * core::f32::consts::PI);
+    let mode = SimdMode::Scalar4;
+    let forward = cast_shape_about_pivot_3d(
+        &sphere,
+        pose,
+        Vec3::ZERO,
+        spin,
+        arm,
+        &plate,
+        Transform3::IDENTITY,
+        1.,
+        mode,
+    )
+    .unwrap();
+    let mut reverse = None;
+    visit_pivot_hits_3d(
+        &plate,
+        Transform3::IDENTITY,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        &sphere,
+        pose,
+        spin,
+        arm,
+        1.,
+        mode,
+        |hit| reverse = Some(hit),
+    );
+    for hit in [forward, reverse.unwrap()] {
+        assert_eq!(hit.status, ShapeCastStatus::Hit, "{hit:?}");
+        assert_eq!(hit.fraction, 0.);
+    }
+}
+
+#[test]
+fn invariant_spin_separates_from_a_half_space() {
+    let sphere = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+    let plane = Shape3d::HalfSpace(crate::HalfSpace3d::try_new(Vec3::Y, 0.).unwrap());
+    let hit = cast_shape_nonlinear_3d(
+        &sphere,
+        Transform3 {
+            p: Vec3::Y * 0.5,
+            ..Transform3::IDENTITY
+        },
+        Vec3::Y,
+        Vec3::Y,
+        &plane,
+        Transform3::IDENTITY,
+        1.,
+        128,
+        SimdMode::Scalar4,
+    )
+    .unwrap();
+    assert_eq!(hit.status, ShapeCastStatus::Separating);
+}
+
+#[test]
+fn tiny_opening_with_a_rotating_core_is_not_an_iteration_cap() {
+    // The nearer endpoint has x = 1.5 + 1e-6*t - 0.5*cos(0.1*t).
+    // Its margin therefore opens strictly, including during the slide.
+    let capsule =
+        Shape3d::Capsule(Capsule3d::try_from_segment(-Vec3::X * 0.5, Vec3::X * 0.5, 0.5).unwrap());
+    let wall = Shape3d::Box(Box3d::try_new(Vec3::new(0.5, 3., 3.)).unwrap());
+    let hit = cast_shape_nonlinear_3d(
+        &capsule,
+        Transform3 {
+            p: Vec3::X * 1.5,
+            ..Transform3::IDENTITY
+        },
+        Vec3::new(1e-6, 0., 0.4),
+        Vec3::Y * 0.1,
+        &wall,
+        Transform3::IDENTITY,
+        1.,
+        128,
+        SimdMode::Scalar4,
+    )
+    .unwrap();
+    assert_eq!(hit.status, ShapeCastStatus::Separating, "{hit:?}");
+}

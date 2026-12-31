@@ -179,7 +179,14 @@ fn planar_budget_checks_the_whole_arc_and_keeps_exposed_edges() {
             (-Vec3::Y * drop, Quat::from_axis_angle(Vec3::Z, angle)),
             (Vec3::ZERO, Quat::IDENTITY),
         ];
-        let swept = swept_shape(&shape, start, Vec3::ZERO, &path);
+        let support = Support {
+            shape: &shape,
+            arm: Vec3::ZERO,
+            base: start.q,
+        };
+        let swept = sweep_path::<true>(&shape, start, Vec3::ZERO, path.into_iter(), |axis| {
+            support.rotation_radius(axis, || support.radius())
+        });
         smooth_support_within_budget(
             &mesh,
             swept.bounds,

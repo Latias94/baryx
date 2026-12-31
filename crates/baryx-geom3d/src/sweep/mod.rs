@@ -444,14 +444,15 @@ pub fn visit_pivot_hits_3d(
         } else {
             // Exact maximum perpendicular lever radius around `target_angular`
             // (eliminates triangle-inequality inflation on offset rotating walls).
+            let q = tb.q.normalize();
             let u = target_angular.normalize_or_zero();
             let perp_sq = |c: Vec3| (c - u * c.dot(u)).length_squared();
             let r_sq = match b {
                 Shape3d::Box(cube) => {
                     let h = cube.half_extents;
-                    let ax = tb.q.rotate(Vec3::X) * h.x;
-                    let ay = tb.q.rotate(Vec3::Y) * h.y;
-                    let az = tb.q.rotate(Vec3::Z) * h.z;
+                    let ax = q.rotate(Vec3::X) * h.x;
+                    let ay = q.rotate(Vec3::Y) * h.y;
+                    let az = q.rotate(Vec3::Z) * h.z;
                     let mut best = 0.0f32;
                     for sx in [-1.0, 1.0] {
                         for sy in [-1.0, 1.0] {
@@ -466,10 +467,7 @@ pub fn visit_pivot_hits_3d(
                     best
                 }
                 _ => {
-                    let bounds = b.compute_aabb(Transform3 {
-                        p: target_arm,
-                        q: tb.q,
-                    });
+                    let bounds = b.compute_aabb(Transform3 { p: target_arm, q });
                     let mut best = 0.0f32;
                     for x in [bounds.min.x, bounds.max.x] {
                         for y in [bounds.min.y, bounds.max.y] {
@@ -776,23 +774,39 @@ pub(super) fn linear_sphere_triangle_time(
     (best <= end).then(|| max_f64(0.0, best.next_down()))
 }
 
-// For each point pair the gap above a fixed support plane is bounded below
-// by its chord minus curvature * t * (end - t) / 2. Thus an endpoint rise
-// greater than curvature * end^2 / 2 proves the whole prefix opens, even
-// across support changes. Use the normalized right limit for rotating poses.
-fn opening_prefix(end: f64, curvature: f64, gap: impl Fn(f64) -> f64) -> Option<f64> {
+// The minimum gap on a fixed axis is bounded below by its chord minus
+// C*t*(width-t)/2, including at changes of support. A sufficiently rising
+// chord certifies departure even from an initially penetrating patch. Grow
+// the certified interval until finite-shape advancement can take over.
+fn opening_prefix(end: f64, curvature: f64, raw: f32, gap: impl Fn(f64) -> f64) -> Option<f64> {
+    use baryx_foundation::math::{min_f32, min_f64};
     let initial = gap(f64::MIN_POSITIVE);
-    let tolerance = 8. * f64::from(f32::EPSILON);
-    if initial < -tolerance {
+    if initial < f64::from(min_f32(raw, 0.)) - 8. * f64::from(f32::EPSILON) {
         return None;
     }
-    let mut t = end;
-    for _ in 0..24 {
-        let lower = gap(t);
-        if lower > initial + 0.5 * curvature * t * t + tolerance && lower > 8.0e-6 {
-            return Some(t);
+    let mut left = 0.;
+    let mut lower = initial;
+    let mut width = end;
+    let mut cleared = None;
+    for _ in 0..64 {
+        let right = min_f64(left + width, end);
+        let last = gap(right);
+        let bend = curvature * (right - left) * (right - left);
+        if last > lower + 0.5 * bend || min_f64(lower, last) > 0.125 * bend {
+            if last > 0. {
+                cleared = Some(right);
+            }
+            // Prefer a restart outside the contact skin. If the opening is
+            // smaller, keep the certified exit instead of rejecting it.
+            if right == end || last > f64::from(4. * motion::EPS) {
+                return cleared;
+            }
+            left = right;
+            lower = last;
+            width *= 2.;
+        } else {
+            width *= 0.5;
         }
-        t *= 0.5;
     }
-    None
+    cleared
 }

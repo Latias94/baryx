@@ -243,8 +243,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     push.map_or((d, v.delta_rot), |h| h.motion),
                     (d, push.map_or(v.delta_rot, |h| h.motion.1)),
                 ];
-                let swept = swept_shape(
-                    &da.shape,
+                let swept = swept_points(
+                    b,
+                    da,
                     ta,
                     arm,
                     if push.is_some() {
@@ -253,7 +254,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         &end[1..]
                     } else {
                         path
-                    },
+                    }
+                    .iter()
+                    .copied(),
                 );
                 let area = Aabb3::from_f64_offset(swept.bounds, origin);
                 (swept, area)
@@ -267,14 +270,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 continue;
             }
             let mode = self.s.config.simd_mode;
-            // Keep the bullet in the moving index even when it has stopped:
-            // an ordinary fast target can still cross it in a single step.
-            let slow_bullet = is_bullet
-                && push.is_none()
-                && !ordered
-                && self.s.sensors.ids.is_empty()
-                && swept.travel < thresh
-                && !self.solver.fast_translation(body_index, d, thresh);
+            // Thickness is not a clearance certificate: even a short grazing
+            // chord can enter and leave between two disjoint endpoint poses.
             let mut test = |i, travel: Option<f32>| {
                 let sh = self.s.by_index(i);
                 if sh.owner == b.id
@@ -309,37 +306,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         .is_ok()
                 {
                     return;
-                }
-                if slow_bullet && stopped.is_none() && s.body_type() != BodyType::Kinematic {
-                    // A thin static plate can demand a tighter limit than the
-                    // bullet itself. Never prune a carry or a revised trajectory.
-                    let limit = min_f32(thresh, sweep_threshold(&dc.shape));
-                    let other = travel.unwrap_or(0.);
-                    if swept.travel + other < limit {
-                        // Split the spare distance. fast_translation checks both
-                        // the initial (pre-solve) and integrated displacements.
-                        let moving = s.body_type() == BodyType::Dynamic && s.set_index == SET_AWAKE;
-                        let share = if moving {
-                            (limit - swept.travel - other) * 0.5
-                        } else {
-                            0.
-                        };
-                        let own_limit = if moving {
-                            (swept.travel + share).next_down()
-                        } else {
-                            limit
-                        };
-                        if !self.solver.fast_translation(body_index, d, own_limit)
-                            && (!moving
-                                || !self.solver.fast_translation(
-                                    j,
-                                    target.delta_pos,
-                                    (other + share).next_down(),
-                                ))
-                        {
-                            return;
-                        }
-                    }
                 }
                 let frame = LocalFrameCollider3d::new(self.s.sim(s), dc, origin);
                 let tb = frame.pose;
@@ -480,8 +446,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 }
                 // Retain the ordered packet neighborhood across substeps.
                 let mut mesh_context = None;
-                let mut prior = None;
-                let mut prior_contact = None;
+                let mut prior: Option<Sample> = None;
                 while t0 < 1. && t0 <= fraction {
                     let Some(sample @ (t1, pose, other_pose)) = grid.next() else {
                         break;
@@ -516,7 +481,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         q: tq * tb.q,
                     };
                     let bound = min_f32(1., ((fraction - t0) / (t1 - t0)).next_up());
-                    let mut touched = None;
                     let mut accept = |mut hit: SweepContact,
                                       effects: Option<&mut SerialEffects>,
                                       mut edge: Option<ShapeCastHit3d>,
@@ -531,8 +495,36 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         }) {
                             return;
                         }
-                        let continuing = prior_contact == Some(hit.subshape);
-                        touched = Some(hit.subshape);
+                        // Test this primitive at the preceding grid pose. A
+                        // mesh has arbitrarily many simultaneous contacts and
+                        // traversal order says nothing about their continuity.
+                        let continuing = hit.initial_overlap
+                            && (hit.separation < -budget
+                                || (!bullet && s.body_type() != BodyType::Dynamic))
+                            && prior.is_some_and(|(_, a, b)| {
+                                let pose = |base: Transform3, arm: Vec3, (p, q): Pose| Transform3 {
+                                    p: base.p + p + (q.rotate(arm) - arm),
+                                    q: q * base.q,
+                                };
+                                let mut touching = false;
+                                geom::sweep::visit_cast_hits_3d(
+                                    &da.shape,
+                                    pose(ta, arm, a),
+                                    Vec3::ZERO,
+                                    Vec3::ZERO,
+                                    frame.shape(dc),
+                                    pose(tb, target_arm, b),
+                                    0.,
+                                    1,
+                                    mode,
+                                    |old| {
+                                        touching |= old.subshape == hit.subshape
+                                            && old.separation <= 0.
+                                            && old.status != ShapeCastStatus::IterationCap;
+                                    },
+                                );
+                                touching
+                            });
                         // A new deep overlap at a grid boundary means the prior
                         // arc did not return its entry. Retain its start without
                         // synthesizing an impulse at the penetrated endpoint.
@@ -575,7 +567,10 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         | Shape3d::Box(_)
                                         | Shape3d::TriMesh(_)
                                         | Shape3d::HeightField(_)
-                                ) && target_spin == Vec3::ZERO)
+                                ) && target_spin == Vec3::ZERO
+                                    && (matches!(dc.shape.baked(), Shape3d::HalfSpace(_))
+                                        || !hit.initial_overlap
+                                        || hit.normal.dot(relative + angular.cross(ra)) < 0.))
                                     .then_some(Support {
                                         shape: &da.shape,
                                         arm,
@@ -630,16 +625,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     && hit.fraction == 0.
                                     && angular != Vec3::ZERO
                                     && s.body_type() == BodyType::Static
-                                    && matches!(
-                                        dc.shape.baked(),
-                                        Shape3d::Box(_) | Shape3d::HalfSpace(_)
-                                    )
+                                    && matches!(dc.shape.baked(), Shape3d::HalfSpace(_))
                                     && hit.normal.dot(relative + angular.cross(ra)) >= 0.
                                     && let Some(mut query) = plane_query
                                 {
                                     query.arm = arm0;
                                     query.base = start.q;
-                                    let Some(entry) = switched_corner(
+                                    let Some(entry) = half_space_entry(
                                         query,
                                         start,
                                         relative,
@@ -1049,7 +1041,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         }
                     }
                     prior = Some((t0, (p, q), (tp, tq)));
-                    prior_contact = touched;
                     t0 = t1;
                 }
             };

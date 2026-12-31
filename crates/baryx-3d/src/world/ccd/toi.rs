@@ -340,12 +340,23 @@ pub(in crate::world) fn rotation_radius<P: WorldPos3>(
     d: &ShapeDesc3d,
     axis: Vec3,
 ) -> f32 {
-    Support {
+    let arm = d.local_transform.p - sim.center;
+    let radius = Support {
         shape: &d.shape,
-        arm: d.local_transform.p - sim.center,
+        arm,
         base: d.local_transform.q,
     }
-    .rotation_radius(sim.rotation.inv_rotate(axis), || extent(sim, d))
+    .rotation_radius(sim.rotation.inv_rotate(axis), || extent(sim, d));
+    // Subtract the COM before adding any vertex. When an eccentric core
+    // cancels a large arm even that subtraction can lose the entire lever.
+    // Recover its residual (TwoSum), whose norm bounds any projection.
+    let back = arm - d.local_transform.p;
+    let residual = (d.local_transform.p - (arm - back)) - (sim.center + back);
+    if residual == Vec3::ZERO {
+        radius
+    } else {
+        (radius + residual.length()).next_up()
+    }
 }
 
 // Support is the maximum over all material points. The same upper chord
@@ -438,11 +449,10 @@ impl Support<'_> {
         }
     }
 }
-// The old witness lifts while a different feature crosses the face. Search
-// the support envelope, then rebuild the finite patch in the cast frame.
-// A point over empty space beyond a ledge cannot supply a response lever.
+// Only an infinite half-space admits a support-only root. Finite targets
+// continue inside the per-primitive geometric cast after the opening prefix.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn switched_corner(
+pub(super) fn half_space_entry(
     query: Support<'_>,
     start: Transform3,
     relative: Vec3,

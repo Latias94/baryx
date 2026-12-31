@@ -384,7 +384,10 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 (v.lin_vel, v.ang_vel) = target_velocity(b, p, q, dt);
             }
-            if steps > 1 {
+            if budget_out.multipart() {
+                budget_out.sample = true;
+                *sample = true;
+            } else if steps > 1 {
                 let angle = if bits & 56 != 56 {
                     (v.ang_vel.length() + angular.length() * dt) * dt
                 } else {
@@ -418,7 +421,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 || sample_rotation(
                                     b,
                                     d,
-                                    if angular == Vec3::ZERO {
+                                    if free && !budget_out.precesses() && b.torque == Vec3::ZERO {
                                         v.ang_vel
                                     } else {
                                         Vec3::ZERO
@@ -547,6 +550,17 @@ impl<P: WorldPos3> World3dCore<P> {
                     0
                 } else if budget.kinematic {
                     rotation_parts(s.sets.awake_set.states[i].ang_vel.length() * budget.h)?
+                } else if budget.multipart() {
+                    // Unrepresentable actual turns are quarantined at integration.
+                    let cap = if free && !budget.precesses() && budget.torque == Vec3::ZERO {
+                        min_f32(
+                            budget.angular_cap(),
+                            s.sets.awake_set.states[i].ang_vel.length(),
+                        )
+                    } else {
+                        budget.angular_cap()
+                    };
+                    rotation_parts(cap * budget.h).unwrap_or(4096)
                 } else {
                     1
                 };
@@ -631,6 +645,11 @@ impl<P: WorldPos3> World3dCore<P> {
             w4,
             w8,
         } = &mut *self.solver;
+        let multipart = tracks
+            .parts
+            .iter()
+            .zip(&*budget)
+            .any(|(&parts, b)| parts > 1 && !b.kinematic);
         let ctx = Context {
             #[cfg(feature = "articulation")]
             policy,
@@ -652,14 +671,14 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let result = if level.lanes() == 8 {
-            ctx.run(level, w8)
+            run_with_tracks(ctx, level, w8, multipart)
         } else {
-            ctx.run(level, w4)
+            run_with_tracks(ctx, level, w4, multipart)
         };
         #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
         let result = {
             let _ = w8;
-            ctx.run(level, w4)
+            run_with_tracks(ctx, level, w4, multipart)
         };
         result?;
         self.commit_breakage()?;
@@ -667,6 +686,34 @@ impl<P: WorldPos3> World3dCore<P> {
         self.commit_tree_wakes()?;
         Ok(())
     }
+}
+
+// Local islands store exactly one pose per solver increment. Route ticks
+// requiring intermediate dynamic poses through the global stages, whose
+// record callback sees the actual post-constraint velocity before Relax.
+fn run_with_tracks<P: WorldPos3, const W: usize>(
+    ctx: Context<'_, P>,
+    level: SimdLevel,
+    pack: &mut Pack<W>,
+    multipart: bool,
+) -> Res
+where
+    Width<W>: LaneDispatch<W>,
+{
+    if !multipart {
+        return ctx.run(level, pack);
+    }
+    pack.islands.count = 0;
+    pack.islands.global_count = ctx.budget.len();
+    pack.islands.large = false;
+    pack.islands.built = true;
+    pack.planned = false;
+    pack.verified.invalidate();
+    let result = ctx.run(level, pack);
+    pack.islands.built = false;
+    pack.planned = false;
+    pack.verified.invalidate();
+    result
 }
 
 impl Budget {

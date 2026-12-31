@@ -632,22 +632,29 @@ fn switching_support_requires_a_finite_face() {
         q: query.base,
     };
     let check = |width| {
-        switched_corner(
-            query,
+        let hit = geom::sweep::cast_shape_about_pivot_3d(
+            query.shape,
             start,
             -Vec3::Y * 0.53,
             Vec3::Z * 0.7,
+            query.arm,
             &Shape3d::Box(Box3d::try_new(Vec3::new(width, 0.1, 2.)).unwrap()),
             Transform3 {
                 p: Vec3::new(0.9, -0.1, 0.),
                 q: Quat::IDENTITY,
             },
-            Vec3::Y,
-            gap,
             1.,
             SimdMode::Scalar4,
         )
+        .unwrap();
+        assert_ne!(hit.status, ShapeCastStatus::IterationCap);
+        (hit.status == ShapeCastStatus::Hit).then_some(hit)
     };
+    let edge = check(1.5).unwrap();
+    assert!(
+        (0.95..0.96).contains(&edge.fraction) && (edge.witness_query.x + 0.6).abs() < 0.001,
+        "{edge:?}"
+    );
     let hit = check(3.).unwrap();
     assert!(
         (0.86..0.95).contains(&hit.fraction) && hit.witness_query.x < -0.9,
