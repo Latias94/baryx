@@ -422,6 +422,9 @@ impl Row {
         let n = self.cache.n;
         let k = self.inverse(v, n, false)?;
         if k <= 0. {
+            self.cache.lambda = 0.;
+            self.cache.tangent = Vec3::ZERO;
+            self.cache.angular = Vec3::ZERO;
             return Ok(());
         }
         let old = self.cache.lambda;
@@ -840,7 +843,9 @@ impl<P: WorldPos3> Trees<P> {
                 rigid.config.contact_hertz,
             );
             if rigid.config.enable_warm_starting
+                && r.scale.is_identity()
                 && let Ok(k) = t.cache.binary_search_by_key(&r.cache.key, |c| c.key)
+                && t.cache[k].last_h > 0.
                 && t.cache[k].n.dot(r.cache.n) > 0.99
             {
                 let old = t.cache[k];
@@ -1139,14 +1144,20 @@ impl<P: WorldPos3> Trees<P> {
             if !self.can_publish(r) {
                 continue;
             }
+            // Keep the live row clock for publication, but never seed a later
+            // identity solve with an impulse computed using scaled mobility.
+            let mut warm = r.cache;
+            if !r.scale.is_identity() {
+                warm.last_h = 0.;
+            }
             if step + 1 < steps && step + 1 == r.step_budget(&self.entries).0 {
                 // Keep finished rows apart from the warm starts for the next substep.
                 self.completed
                     .try_reserve(1)
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
-                self.completed.push(r.cache);
+                self.completed.push(warm);
             } else {
-                self.cache.push(r.cache);
+                self.cache.push(warm);
             }
             let normal_impulse = r.cache.lambda + r.extra_load;
             if let Some(([body_a, body_b], approach_speed)) = r.hit

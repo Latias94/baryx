@@ -113,11 +113,12 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
     let mut total =
         s.sets.awake_set.sims.len() + s.cold.static_set.sims.len() + s.cold.disabled_set.sims.len();
     for slab in s.sets.sleeping_directory().iter().flatten() {
-        check(!slab.bodies.is_empty())?;
+        check(!slab.bodies.is_empty() && slab.bodies.windows(2).all(|p| p[0].id < p[1].id))?;
         total += slab.bodies.len();
     }
     planes.sort_unstable();
     check(total == live && shapes == s.ids.shape.live_count() && planes == s.ids.planes)?;
+    let mut sensors = s.sensors.ids.iter();
     for i in 0..s.shapes.len() {
         let sh = s.shapes.get(i).ok_or(BAD)?;
         if sh.id.is_null() {
@@ -130,8 +131,12 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
             )?;
         } else {
             check(sh.id.index as usize == i && s.ids.shape.is_valid(i as u32, sh.id.generation))?;
+            if sh.data().is_sensor {
+                check(sensors.next() == Some(&sh.id))?;
+            }
         }
     }
+    check(sensors.next().is_none())?;
     check(
         s.continuous.windows(2).all(|x| x[0] < x[1])
             && s.pending_moves
@@ -668,6 +673,56 @@ mod invariant_tests {
         w.step(1.0 / 60.0).unwrap();
         assert!(w.events().quarantined.iter().any(|q| q.body_id == cbody));
         w.validate_invariants().unwrap();
+        let mut wire = Vec::new();
+        w.encode_binary_state(&mut wire).unwrap();
+        let mut restored = World3d::new();
+        restored.decode_binary_state(&wire).unwrap();
+        restored.validate_invariants().unwrap();
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            restored.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+
+    #[test]
+    fn sensor_directory_must_match_live_shapes() {
+        let mut w = World3d::new();
+        let body = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let mut shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+        let solid = w.attach_shape(body, shape.clone()).unwrap();
+        shape.is_sensor = true;
+        let sensor = w.attach_shape(body, shape).unwrap();
+        w.validate_invariants().unwrap();
+        w.s.sensors.ids.clear();
+        assert!(w.validate_invariants().is_err());
+        w.s.sensors.ids.extend([solid, sensor]);
+        assert!(w.validate_invariants().is_err());
+    }
+
+    #[test]
+    fn sleeping_slab_requires_sorted_handles_even_with_consistent_slots() {
+        let mut w = World3d::new();
+        w.set_gravity(Vec3::ZERO).unwrap();
+        for p in [Vec3::ZERO, Vec3::Y] {
+            let id = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+            w.attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        for _ in 0..60 {
+            w.step(1. / 60.).unwrap();
+        }
+        w.validate_invariants().unwrap();
+        let dir = Arc::make_mut(w.s.sets.sleeping_directory_mut());
+        let slab = Arc::make_mut(dir.iter_mut().flatten().next().unwrap());
+        assert_eq!(slab.bodies.len(), 2);
+        slab.bodies.swap(0, 1);
+        let (a, b) = (slab.bodies[0].id, slab.bodies[1].id);
+        w.slot_mut(a.index).unwrap().local_index = 0;
+        w.slot_mut(b.index).unwrap().local_index = 1;
+        assert!(w.validate_invariants().is_err());
     }
 
     #[cfg(feature = "articulation")]

@@ -240,15 +240,19 @@ impl<P: WorldPos3> World3dCore<P> {
         b.next.reserve(pairs)?;
         self.s.contacts.reserve(pairs)?;
         self.s.pending.try_reserve(pairs)?;
-        reserve(&mut self.events.contacts, pairs)?;
+
         self.s.sensors.rank_cache.try_reserve(shapes)?;
         reserve(&mut self.s.sensors.ids, shapes)?;
         reserve(&mut self.s.sensors.prev, pairs)?;
         reserve(&mut self.s.sensors.next, pairs)?;
         reserve(&mut self.s.sensors.passes, pairs)?;
-        reserve(&mut self.events.sensors, pairs.saturating_mul(2))?;
-        reserve(&mut self.events.quarantined, bodies)?;
-        reserve(&mut self.events.broken_joints, pairs)?;
+        // Either buffer can receive exits from the previous generation and new contacts.
+        for events in [&mut self.events, &mut self.spare_events] {
+            reserve(&mut events.contacts, pairs.saturating_mul(2))?;
+            reserve(&mut events.sensors, pairs.saturating_mul(2))?;
+            reserve(&mut events.quarantined, bodies)?;
+            reserve(&mut events.broken_joints, pairs)?;
+        }
         let mut journal = self.journal.take().unwrap_or_default();
         let reserved = journal.reserve(bodies, shapes, pairs);
         self.journal = Some(journal);

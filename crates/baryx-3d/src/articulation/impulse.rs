@@ -372,6 +372,20 @@ impl ArticulationTree {
         let pivot = self.link_world_pose(link)?.p;
         self.response((link, pivot), None, axis, lever.cross(axis))
     }
+    // Project the full link twist after a trial load without committing the impulse twice.
+    pub(crate) fn lever_velocity_delta(
+        &mut self,
+        link: usize,
+        lever: Vec3,
+        impulse: Vec3,
+    ) -> Checked<Vec3> {
+        self.response_at_arms((link, lever.into()), None, impulse, Vec3::ZERO)?;
+        let [wx, wy, wz, x, y, z] = self.work[link].a;
+        let q = DQuat::from_f32(self.states[link].world.q).normalize_or_identity();
+        let dv = q.rotate_vec3(DVec3::new(x, y, z))
+            + q.rotate_vec3(DVec3::new(wx, wy, wz)).cross(lever.into());
+        vector(dv.sub_to_f32(DVec3::ZERO))
+    }
     /// Directional inverse effective mass nᵀ J M⁻¹ Jᵀ n. Mutates scratch only.
     /// This instantaneous response excludes drives and gravity and respects active joint stops.
     pub fn link_impulse_response(

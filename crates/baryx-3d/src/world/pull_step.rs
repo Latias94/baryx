@@ -347,9 +347,11 @@ impl<P: WorldPos3> World3dCore<P> {
         let non_sleeping = self.s.sets.awake_set.sims.len()
             + self.s.cold.static_set.sims.len()
             + self.s.cold.disabled_set.sims.len();
-        let cow_exhausted_on_shared = (self.pools.cow.body.available_pages() == 0
+        let cow_exhausted_on_shared = (self.pools.cow.body.available_pages()
+            < self.s.slots.page_count()
             && self.s.slots.has_shared_pages())
-            || (self.pools.cow.shape.available_pages() == 0 && self.s.shapes.has_shared_pages());
+            || (self.pools.cow.shape.available_pages() < self.s.shapes.page_count()
+                && self.s.shapes.has_shared_pages());
         cow_exhausted_on_shared
             || !self.s.sensors.ids.is_empty()
             || self.body_count() > non_sleeping

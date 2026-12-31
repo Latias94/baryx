@@ -512,6 +512,19 @@ impl<P: WorldPos3> World3dCore<P> {
                         self.combiners,
                     )?;
                 }
+                if let Some(h) = hooks {
+                    for (block, indices) in b.blocks[..n].iter_mut().zip(&mut b.override_indices) {
+                        hooks::order_and_pack(
+                            s,
+                            &mut b.hook_cache,
+                            &mut block.hits,
+                            &mut block.manifolds,
+                            indices,
+                            &mut b.override_pool,
+                            h,
+                        )?;
+                    }
+                }
                 persistent &= !b.modified_contacts;
             }
             if multi_seam_targets

@@ -243,7 +243,7 @@ impl SolverContact3d {
         Ok((velocity.flush_subnormal(), flush_subnormal_f32(spin)))
     }
     pub(super) fn sensor_event(&self) -> Option<SensorEvent> {
-        (self.enabled && self.mode == ContactResponseMode::Sensor).then_some(SensorEvent {
+        (self.mode == ContactResponseMode::Sensor).then_some(SensorEvent {
             sensor_shape: self.shapes[0],
             visitor_shape: self.shapes[1],
             sensor_body: self.bodies[0],
@@ -370,18 +370,40 @@ impl SolverContact3d {
         }
         Ok(())
     }
+    fn run_tier(&mut self, callback: impl FnOnce(&mut Self)) -> Res {
+        let original = *self;
+        callback(self);
+        #[cfg(feature = "articulation")]
+        {
+            self.articulation_links = original.articulation_links;
+        }
+        self.shapes = original.shapes;
+        self.bodies = original.bodies;
+        self.point_count = original.point_count;
+        self.subshape_materials = original.subshape_materials;
+        self.subshapes = original.subshapes;
+        self.finish_geometry(&original)?;
+        self.normal_edited |= original.normal_edited;
+        self.validate()?;
+        self.disabled_points &= (1 << self.point_count) - 1;
+        Ok(())
+    }
     pub(super) fn validate(&mut self) -> Res {
         self.mass_scale = self.mass_scale.validate_and_normalize(Self::EDIT_LIMIT)?;
-        for value in [
-            &mut self.friction,
-            &mut self.restitution,
-            &mut self.tangent_velocity,
-            &mut self.rolling_resistance,
-            &mut self.twist_resistance,
+        for (value, min, max) in [
+            (&mut self.friction, 0., Self::EDIT_LIMIT),
+            (&mut self.restitution, 0., 1.),
+            (
+                &mut self.tangent_velocity,
+                -Self::EDIT_LIMIT,
+                Self::EDIT_LIMIT,
+            ),
+            (&mut self.rolling_resistance, 0., Self::EDIT_LIMIT),
+            (&mut self.twist_resistance, 0., Self::EDIT_LIMIT),
         ] {
             finite(value.is_finite())?;
+            check((min..=max).contains(value))?;
             *value = flush_subnormal_f32(*value);
-            check(abs_f32(*value) <= Self::EDIT_LIMIT)?;
         }
         let field = &mut self.surface_motion;
         for v in [
@@ -400,13 +422,7 @@ impl SolverContact3d {
                 *x = foundation::math::flush_subnormal_f64_eps(*x, 1e-20);
             }
         }
-        check(
-            self.rolling_resistance >= 0.
-                && self.twist_resistance >= 0.
-                && self.friction >= 0.
-                && (0.0..=1.).contains(&self.restitution)
-                && self.point_count <= 4,
-        )
+        check(self.point_count <= 4)
     }
 }
 /// Tier-two callbacks run serially in canonical pair and patch order before packing.
@@ -1046,6 +1062,20 @@ impl HookCache {
             h.pre_solve(edit);
         }
     }
+    fn order(
+        &mut self,
+        h: &dyn PhysicsHooks3d,
+        key: ([ShapeId; 2], usize),
+        edit: &mut SolverContact3d,
+    ) -> Res {
+        edit.run_tier(|c| h.ordered_pre_solve(c))?;
+        if !edit.enabled && edit.mode == ContactResponseMode::Solve {
+            edit.mode = ContactResponseMode::Ignore;
+        }
+        self.report_solved_count += usize::from(edit.report_solved);
+        self.edits.push(key, *edit);
+        Ok(())
+    }
     pub fn apply(
         &mut self,
         h: &dyn PhysicsHooks3d,
@@ -1084,184 +1114,15 @@ impl HookCache {
             }
             None => {
                 edit.latch_state = value;
-                let original = edit;
-                h.modify_solver_contacts(&mut edit);
-                h.ordered_pre_solve(&mut edit);
-                if !edit.enabled && edit.mode == ContactResponseMode::Solve {
-                    edit.mode = ContactResponseMode::Ignore;
-                }
-                #[cfg(feature = "articulation")]
-                {
-                    edit.articulation_links = original.articulation_links;
-                }
-                edit.shapes = original.shapes;
-                edit.bodies = original.bodies;
-                edit.point_count = original.point_count;
-                edit.finish_geometry(&original)?;
-                edit.subshape_materials = original.subshape_materials;
-                edit.subshapes = original.subshapes;
-                edit.validate()?;
-                edit.disabled_points &= (1 << edit.point_count) - 1;
-                self.report_solved_count += usize::from(edit.report_solved);
-                self.edits.push(key, edit);
+                edit.run_tier(|c| h.modify_solver_contacts(c))?;
+                self.order(h, key, &mut edit)?;
                 Ok(edit)
             }
         }
     }
 }
-pub(super) fn modify<P: WorldPos3>(
-    s: &mut State<P>,
-    cache: &mut HookCache,
-    hits: &mut Vec<(PairKey, usize)>,
-    patches: &mut Vec<Manifold3d>,
-    (indices, pool): (&mut Vec<u32>, &mut Vec<SolverContact3d>),
-    hooks: Option<&dyn PhysicsHooks3d>,
-    combiners: MaterialCombiners,
-) -> Res<bool> {
-    indices.clear();
-    let mut read = 0;
-    let mut write = 0;
-    let mut pairs = 0;
-    for i in 0..hits.len() {
-        let (key, count) = hits[i];
-        let (x, y) = key.shapes();
-        let (a, b) = (s.by_index(x), s.by_index(y));
-        let sensor = a.data().is_sensor || b.data().is_sensor;
-        let mut latch = None;
-        if !sensor && !s.passage.surfaces.is_empty() {
-            for (surface, other) in [(a, b), (b, a)] {
-                if s.passage
-                    .surfaces
-                    .binary_search_by_key(&surface.id, |x| x.0)
-                    .is_ok()
-                    && s.passage.suppresses(s, surface, other)?
-                {
-                    latch = Some((surface.id, other.owner, other.id));
-                    break;
-                }
-            }
-        }
-        if let Some((id, body, child)) = latch {
-            if s.overlaps(id, child)? {
-                s.passage.latch(id, body, child);
-            }
-            read += count;
-            continue;
-        }
-        let Some(h) = hooks.filter(|&h| !sensor && accepts(h, a.data(), b.data())) else {
-            if write != read {
-                patches.copy_within(read..read + count, write);
-            }
-            hits[pairs] = (key, count);
-            pairs += 1;
-            write += count;
-            read += count;
-            continue;
-        };
-        let mut update = None;
-        let mut overlap = None;
-        let first = write;
-        let ba = s.sim(s.slot(a.owner)?);
-        let bb = s.sim(s.slot(b.owner)?);
-        let anchor = contact_origin(ba, a.data(), bb, b.data());
-        for m in read..read + count {
-            let mut patch = patches[m];
-            let gap = patch
-                .points()
-                .iter()
-                .fold(f32::INFINITY, |x, p| min_f32(x, p.separation));
-            let mut edit = SolverContact3d::from_slots(
-                a,
-                b,
-                patch.normal,
-                gap,
-                patch.subshape_materials,
-                &s.materials,
-                combiners,
-            )?;
-            edit.geometry(&patch, anchor);
-            edit = cache.apply(
-                h,
-                edit,
-                m - read,
-                update.unwrap_or_else(|| s.passage.get(edit.shapes)),
-            )?;
-            update = Some(edit.latch_state);
-            if edit.geometry_edited() {
-                let ta = pose(ba, anchor, a.data());
-                let tb = pose(bb, anchor, b.data());
-                patch.normal = edit.normal;
-                // A plane's local origin can be arbitrarily far from the finite COM.
-                // Bake the edited gap into the finite anchor so the solver can
-                // keep its ordinary COM-relative plane path.
-                let plane = match (a.data().shape.baked(), b.data().shape.baked()) {
-                    (Shape3d::HalfSpace(_), _) => Some((true, ba, a.data(), bb, b.data())),
-                    (_, Shape3d::HalfSpace(_)) => Some((false, bb, b.data(), ba, a.data())),
-                    _ => None,
-                };
-                if let Some((first, ground, surface, body, desc)) = plane {
-                    let origin = body.com().to_dvec3();
-                    let Some(Shape3d::HalfSpace(h)) = planes::relative(ground, surface, origin)
-                    else {
-                        return Err(BAD);
-                    };
-                    let tf = query::relative_instance(body, desc, origin);
-                    let outward = if first { edit.normal } else { -edit.normal };
-                    for (i, p) in patch.points_mut().iter_mut().enumerate() {
-                        let anchor = if first {
-                            &mut p.local_anchor_b
-                        } else {
-                            &mut p.local_anchor_a
-                        };
-                        let arm = tf.p + tf.q.rotate(*anchor);
-                        p.separation = edit.separations[i];
-                        *anchor +=
-                            tf.q.inv_rotate(outward * (p.separation + h.offset - arm.dot(outward)));
-                        finite(anchor.is_finite())?;
-                    }
-                    edit.normal_edited = false;
-                    edit.gap_edits = 0;
-                } else {
-                    // Solver kernels derive gaps from local witnesses. Rebuild them symmetrically.
-                    for (i, p) in patch.points_mut().iter_mut().enumerate() {
-                        if edit.normal_edited || edit.gap_edits & (1 << i) != 0 {
-                            p.separation = edit.separations[i];
-                            let half = edit.normal * (p.separation * 0.5);
-                            p.local_anchor_a = ta.q.inv_rotate(p.point - ta.p - half);
-                            p.local_anchor_b = tb.q.inv_rotate(p.point - tb.p + half);
-                            finite(p.local_anchor_a.is_finite() && p.local_anchor_b.is_finite())?;
-                        }
-                    }
-                }
-            }
-            if edit.solves() {
-                patches[write] = patch;
-                if pool.len() >= u32::MAX as usize {
-                    return Err(PhysicsError::CapacityExceeded);
-                }
-                indices.resize(write, u32::MAX);
-                indices.push(pool.len() as u32);
-                pool.push(edit);
-                write += 1;
-            } else if edit.separation <= 0.
-                && let Some(event) = edit.sensor_event()
-            {
-                overlap = Some(event);
-            }
-        }
-        if let Some(event) = overlap {
-            s.sensors.next.push(event);
-        }
-        if write > first {
-            hits[pairs] = (key, write - first);
-            pairs += 1;
-        }
-        read += count;
-    }
-    patches.truncate(write);
-    hits.truncate(pairs);
-    Ok(write != read || !indices.is_empty())
-}
+mod discrete;
+pub(super) use discrete::{modify, order_and_pack};
 
 #[test]
 fn cached_mask_and_subshapes_are_patch_local() {

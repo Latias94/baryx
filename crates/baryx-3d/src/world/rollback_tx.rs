@@ -31,7 +31,7 @@ impl<P: WorldPos3> Default for SyncTransactionScratch3d<P> {
 
 impl<P: WorldPos3> World3dCore<P> {
     /// Counts unique awake broadphase candidate pairs (including static/sleeping/chunk overlaps,
-    /// `HalfSpace` planes via the engine's exact plane predicate, and parked sensors) up to
+    /// planes, parked sensors, and awake articulation pairs that emit contact rows) up to
     /// `limit`, returning [`PhysicsError::CapacityExceeded`] immediately if the budget is exceeded.
     pub fn count_awake_candidate_pairs_up_to(&self, limit: usize) -> Res<usize> {
         let mut seen = alloc::collections::BTreeSet::<PairKey>::new();
@@ -45,6 +45,20 @@ impl<P: WorldPos3> World3dCore<P> {
             Ok(())
         };
         let ctx = self.query_context();
+        // Hook-converted pairs lack permanent sensor proxies but detect rechecks
+        // parked endpoints whenever hooks are present.
+        if !self.s.sets.sleeping_directory().is_empty() {
+            for e in &self.s.sensors.prev {
+                if e.sensor_shape.generation & 1 != 0
+                    && e.visitor_shape.generation & 1 != 0
+                    && self.s.slot(e.sensor_body)?.set_index != SET_AWAKE
+                    && self.s.slot(e.visitor_body)?.set_index != SET_AWAKE
+                    && !self.s.shape(e.sensor_shape)?.data().is_sensor
+                {
+                    push_pair(e.sensor_shape.index, e.visitor_shape.index)?;
+                }
+            }
+        }
         if !self.dirty {
             for &key in &self.broad.parked_sensors {
                 let (a, b) = key.shapes();
@@ -95,40 +109,49 @@ impl<P: WorldPos3> World3dCore<P> {
                     collision: da.filter,
                     ..QueryFilter3d::ALL
                 };
-                ctx.visit(
-                    bounds,
-                    filter,
-                    slot.set_index >= FIRST_SLEEPING_SET,
-                    |other, other_body| {
-                        if err.is_err() || other.id.index == sid.index || other.owner == sh.owner {
-                            return;
-                        }
-                        let Ok(oslot) = self.s.slot(other.owner) else {
-                            return;
-                        };
-                        let parked_pair = (slot.set_index >= FIRST_SLEEPING_SET
-                            && (oslot.set_index >= FIRST_SLEEPING_SET
-                                || oslot.set_index == SET_STATIC))
-                            || (slot.set_index == SET_STATIC
-                                && oslot.set_index >= FIRST_SLEEPING_SET);
-                        if !parked_pair {
-                            return;
-                        }
-                        let do_shape = other.data();
-                        if do_shape.shape.is_empty() {
-                            return;
-                        }
-                        let hit = if matches!(do_shape.shape.baked(), Shape3d::HalfSpace(_)) {
-                            planes::intersects(other_body, do_shape, bounds, 0.)
-                        } else {
-                            bounds.intersects(self.s.bounds(other))
-                        };
-                        if hit {
-                            err = push_pair(sid.index, other.id.index);
-                        }
-                    },
-                );
+                ctx.visit(bounds, filter, false, |other, other_body| {
+                    if err.is_err() || other.id.index == sid.index || other.owner == sh.owner {
+                        return;
+                    }
+                    let Ok(oslot) = self.s.slot(other.owner) else {
+                        return;
+                    };
+                    let parked_pair = (slot.set_index >= FIRST_SLEEPING_SET
+                        && (oslot.set_index >= FIRST_SLEEPING_SET
+                            || oslot.set_index == SET_STATIC))
+                        || (slot.set_index == SET_STATIC && oslot.set_index >= FIRST_SLEEPING_SET);
+                    if !parked_pair {
+                        return;
+                    }
+                    let do_shape = other.data();
+                    if do_shape.shape.is_empty() {
+                        return;
+                    }
+                    let hit = if matches!(do_shape.shape.baked(), Shape3d::HalfSpace(_)) {
+                        planes::intersects(other_body, do_shape, bounds, 0.)
+                    } else {
+                        bounds.intersects(self.s.bounds(other))
+                    };
+                    if hit {
+                        err = push_pair(sid.index, other.id.index);
+                    }
+                });
                 err?;
+                if slot.set_index >= FIRST_SLEEPING_SET {
+                    self.s
+                        .chunks
+                        .visit(chunk_search(bounds, spec), da.filter, mode, |i| {
+                            let other = self.s.by_index(i);
+                            if err.is_ok()
+                                && other.owner != sh.owner
+                                && !other.data().shape.is_empty()
+                                && bounds.intersects(self.s.bounds(other))
+                            {
+                                err = push_pair(sid.index, i);
+                            }
+                        });
+                    err?;
+                }
             }
         }
         for body in &self.s.sets.awake_set.sims {
@@ -199,6 +222,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
+        #[cfg(feature = "articulation")]
+        if self.s.trees.any_awake() {
+            return Ok(seen.len() + self.count_tree_pairs(limit - seen.len())?);
+        }
         Ok(seen.len())
     }
 
@@ -214,12 +241,14 @@ impl<P: WorldPos3> World3dCore<P> {
         check(
             bodies >= self.body_count()
                 && shapes >= self.s.ids.shape.live_count()
-                && pairs >= self.broad.candidates.len()
                 && [bodies, shapes, pairs]
                     .into_iter()
                     .all(|v| v <= baryx_core::MAX_DENSE_SLOTS)
                 && pages <= 8192,
         )?;
+        if pairs < self.broad.candidates.len() {
+            return Err(PhysicsError::CapacityExceeded);
+        }
         self.count_awake_candidate_pairs_up_to(pairs)?;
         Ok(())
     }
@@ -300,6 +329,122 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.recycle_snapshot(&mut scratch.before);
                 Err(TransactionError::Operation(cause))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sphere() -> ShapeDesc3d {
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()))
+    }
+    fn check_budget(w: &World3d, count: usize) {
+        assert_eq!(w.count_awake_candidate_pairs_up_to(count), Ok(count));
+        assert_eq!(
+            w.count_awake_candidate_pairs_up_to(count - 1),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(
+            w.validate_rollback_capacity(8, 8, count - 1, 2),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(w.validate_rollback_capacity(8, 8, count, 2), Ok(()));
+    }
+    #[test]
+    fn sleeping_hook_sensor_is_rechecked_against_the_budget() {
+        struct Sensor;
+        impl PhysicsHooks3d for Sensor {
+            fn hook_scope(&self) -> ContactHookScope {
+                ContactHookScope::All
+            }
+            fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+                c.mode = ContactResponseMode::Sensor;
+            }
+        }
+        let mut w = World3d::new();
+        w.set_gravity(Vec3::ZERO).unwrap();
+        let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(floor, sphere()).unwrap();
+        let visitor = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::Y * 0.9))
+            .unwrap();
+        w.attach_shape(visitor, sphere()).unwrap();
+        w.step_with_hooks(1. / 60., &InlineScheduler, &Sensor)
+            .unwrap();
+        w.set_body_sleeping(visitor, true).unwrap();
+        w.sync_queries().unwrap();
+        assert_eq!(w.s.sensors.prev.len(), 1);
+        assert!(w.s.sensors.ids.is_empty());
+        check_budget(&w, 1);
+    }
+
+    #[test]
+    fn parked_sensor_in_dirty_world_includes_chunk_speculative_margin() {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                speculative_distance: 0.02,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        w.mount_static_chunk(StaticChunkBvh4_3d::prepare(
+            DVec3::ZERO,
+            alloc::vec![Bvh4Leaf3d {
+                bounds: Aabb3::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+                leaf_id: 7,
+                tie_key: 0,
+                filter: CollisionFilter::ALL,
+            }],
+        ))
+        .unwrap();
+        let mut d = BodyDesc3d::dynamic_at(Vec3::X * 1.015);
+        d.start_asleep = true;
+        let visitor = w.create_body(d).unwrap();
+        let mut zone = sphere();
+        zone.is_sensor = true;
+        w.attach_shape(visitor, zone).unwrap();
+        assert!(w.dirty);
+        assert_eq!(w.is_body_awake(visitor), Some(false));
+        check_budget(&w, 1);
+        w.sync_queries().unwrap();
+        check_budget(&w, 1);
+    }
+
+    #[test]
+    fn one_spare_page_cannot_partially_commit_quarantine_across_two_pages() {
+        let mut w = World3d::new();
+        w.set_gravity(-Vec3::Y * 1e20).unwrap();
+        for i in 0..257 {
+            let id = w
+                .create_body(BodyDesc3d::dynamic_at(Vec3::X * (i as f32 * 3.)))
+                .unwrap();
+            w.attach_shape(id, sphere()).unwrap();
+            if i == 0 {
+                w.set_body_gravity_scale(id, 1e20).unwrap();
+            }
+        }
+        w.reserve_rollback_capacity(257, 257, 512, 1).unwrap();
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(w.step(1. / 60.), Err(PhysicsError::CapacityExceeded));
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    }
+
+    #[test]
+    fn both_no_journal_event_buffers_cover_cross_generation_churn() {
+        let mut w = World3d::new();
+        w.reserve_rollback_capacity(64, 64, 32, 2).unwrap();
+        assert!(!w.needs_step_journal(1. / 60., None));
+        for _ in 0..2 {
+            w.swap_outputs();
+            assert!(w.events.contacts.capacity() >= 64);
+            assert!(w.events.sensors.capacity() >= 64);
+            assert!(w.events.quarantined.capacity() >= 64);
+            assert!(w.events.broken_joints.capacity() >= 32);
         }
     }
 }

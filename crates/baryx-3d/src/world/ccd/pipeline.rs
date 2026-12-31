@@ -53,15 +53,34 @@ impl SensorPath<'_> {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
-    // The discrete table owns endpoint overlaps. Sweeps publish complete passes.
+    // Sweeps can discover both complete passes and new endpoint overlaps.
     pub(in crate::world) fn sensor_sweeps(
         &mut self,
         filter: &dyn PureParallelContactFilter,
         staged: bool,
     ) -> Res {
-        // A hook can turn either endpoint into the canonical sensor. Ignore
-        // provisional casts beyond a solid stop and leave endpoint overlaps
-        // to the discrete table. publish_passes orders and deduplicates hits.
+        let limit = self.limits.map_or(baryx_core::MAX_DENSE_SLOTS, |v| v.2);
+        // Resolve provisional casts only after the solid stops are known.
+        let mut publish = |table: &mut sensors::SensorTable, time, e, overlap| -> Res {
+            if overlap {
+                if let Err(at) = table
+                    .prev
+                    .binary_search_by_key(&sensors::key(&e), sensors::key)
+                {
+                    if table.prev.len() >= limit {
+                        return Err(PhysicsError::CapacityExceeded);
+                    }
+                    table.prev.insert(at, e);
+                    self.events.sensors.push(e);
+                }
+            } else {
+                if table.passes.len() >= limit {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
+                table.passes.push((time, e));
+            }
+            Ok(())
+        };
         for &(time, e, leg) in &self.broad.hook_cache.swept_sensors {
             if self
                 .s
@@ -101,15 +120,14 @@ impl<P: WorldPos3> World3dCore<P> {
                     let desc = self.s.shape(rigid)?.data();
                     let origin = instance(sim, desc);
                     let (target, pose) = self.s.trees.collider_at(link, origin)?;
-                    if !hooks::sensor_overlap(
+                    let overlap = hooks::sensor_overlap(
                         &desc.shape,
                         relative_instance(sim, desc, origin),
                         &target.shape,
                         pose,
                         self.s.config.simd_mode,
-                    ) {
-                        self.s.sensors.passes.push((time, e));
-                    }
+                    );
+                    publish(&mut self.s.sensors, time, e, overlap)?;
                 }
                 continue;
             }
@@ -123,21 +141,19 @@ impl<P: WorldPos3> World3dCore<P> {
             let origin = contact_origin(a, da, b, db);
             let x = LocalFrameCollider3d::new(a, da, origin);
             let y = LocalFrameCollider3d::new(b, db, origin);
-            if !hooks::sensor_overlap(
+            let overlap = hooks::sensor_overlap(
                 x.shape(da),
                 x.pose,
                 y.shape(db),
                 y.pose,
                 self.s.config.simd_mode,
-            ) {
-                self.s.sensors.passes.push((time, e));
-            }
+            );
+            publish(&mut self.s.sensors, time, e, overlap)?;
         }
         if self.s.sensors.ids.is_empty() {
             return Ok(());
         }
         let mode = self.s.config.simd_mode;
-        let limit = self.limits.map_or(baryx_core::MAX_DENSE_SLOTS, |v| v.2);
         let path_for = |i: usize| -> Res<_> {
             let b = &self.s.sets.awake_set.sims[i];
             let v = self.s.sets.awake_set.states[i];
@@ -591,10 +607,9 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.config.enable_kinematic_containment && self.solver.tracks.kinematic;
         // Without bullets, only the prescribed-motion pipeline reaches here.
         let indexed = !self.solver.tracks.bullets
-            || containment
-            || scratch
-                .moving
-                .needs_index(&self.s, self.layers.sleeping.committed())?;
+            // needs_index also builds the bullet filter for reverse queries.
+            || scratch.moving.needs_index(&self.s, self.layers.sleeping.committed())?
+            || containment;
         if !indexed && !ordered && self.s.sensors.ids.is_empty() {
             // Each source owns its response and at most one tangent blocker.
             // Neither can invalidate another source or exhaust the pop budget.
@@ -941,7 +956,9 @@ impl<P: WorldPos3> World3dCore<P> {
                         v.lin_vel -= linear * impulse;
                         v.ang_vel -= angular * impulse;
                         if hit.friction > 0. {
-                            let (tangent, slip) = hit.tangent(n, relative)?;
+                            let delta = tree.lever_velocity_delta(link.1, lever, transmitted)?;
+                            let slip = v.lin_vel + v.ang_vel.cross(hit.lever) - (velocity + delta);
+                            let (tangent, slip) = hit.tangent(n, slip)?;
                             if tangent != Vec3::ZERO {
                                 let kt = tree.lever_response(link.1, lever, tangent)?;
                                 let (linear, angular, mass) = response(tangent, kt);
