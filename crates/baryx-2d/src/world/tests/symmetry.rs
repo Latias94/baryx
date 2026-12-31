@@ -329,3 +329,85 @@ fn kinematic_containment_projects_sub_ulp_excess_at_a_distant_endpoint() {
     assert!((projected - 0.0005).abs() < 1e-7, "{projected}");
     assert_eq!(run(50_000., true), projected);
 }
+
+#[test]
+fn bullet_grazing_parked_dynamic_carries_while_slam_stops_at_toi_2d() {
+    const DT: f32 = 1. / 60.;
+    let cfg = SolverConfig {
+        substeps: 1,
+        speculative_distance: 0.,
+        ..Default::default()
+    };
+
+    // 1. Bullet grazing a dynamic box already parked against the floor (`Segment::Parked`)
+    // must carry tangentially instead of pinning at dx = 0.
+    let mut w = World2d::try_with_config(Vec2::ZERO, cfg).unwrap();
+    let floor = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(0., -0.5)))
+        .unwrap();
+    let mut floor_shape = ShapeDesc2d::new(Shape2d::Box(
+        baryx_geom2d::Box2d::try_new(Vec2::new(10., 0.5)).unwrap(),
+    ));
+    floor_shape.friction = 0.;
+    w.attach_shape(floor, floor_shape).unwrap();
+
+    let mut box_desc = BodyDesc2d::dynamic_at(Vec2::new(0., 0.5));
+    box_desc.linear_velocity = Vec2::new(0., -60.);
+    let parked_box = w.create_body(box_desc).unwrap();
+    let mut box_shape = ShapeDesc2d::new(Shape2d::Box(
+        baryx_geom2d::Box2d::try_new(Vec2::splat(0.5)).unwrap(),
+    ));
+    box_shape.friction = 0.;
+    w.attach_shape(parked_box, box_shape).unwrap();
+
+    let mut bullet_desc = BodyDesc2d::dynamic_at(Vec2::new(0., 1.249));
+    bullet_desc.is_bullet = true;
+    bullet_desc.linear_velocity = Vec2::new(120., 0.);
+    let bullet = w.create_body(bullet_desc).unwrap();
+    let mut bullet_shape = ShapeDesc2d::new(Shape2d::Circle(
+        baryx_geom2d::Circle2d::try_new(0.25).unwrap(),
+    ));
+    bullet_shape.friction = 0.;
+    w.attach_shape(bullet, bullet_shape).unwrap();
+
+    w.step(DT).unwrap();
+    let bx = w.body_transform(bullet).unwrap().p.x;
+    assert!(
+        bx > 1.5,
+        "2D bullet grazing parked dynamic box stalled at x={bx}"
+    );
+
+    // 2. High-speed normal slam into an already-parked dynamic circle stops at TOI.
+    let mut w = World2d::try_with_config(Vec2::ZERO, cfg).unwrap();
+    let wall = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.1875, 0.)))
+        .unwrap();
+    w.attach_shape(
+        wall,
+        ShapeDesc2d::new(Shape2d::Box(
+            baryx_geom2d::Box2d::try_new(Vec2::new(0.0625, 0.5)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut a_desc = BodyDesc2d::dynamic_at(Vec2::new(-1., 0.));
+    a_desc.is_bullet = true;
+    a_desc.linear_velocity = Vec2::new(2. / DT, 0.);
+    let a = w.create_body(a_desc).unwrap();
+    let ball = ShapeDesc2d::new(Shape2d::Circle(
+        baryx_geom2d::Circle2d::try_new(0.125).unwrap(),
+    ));
+    w.attach_shape(a, ball.clone()).unwrap();
+
+    let mut b_desc = BodyDesc2d::dynamic_at(Vec2::new(-0.0625, -1.625));
+    b_desc.is_bullet = true;
+    b_desc.linear_velocity = Vec2::new(0., 2. / DT);
+    let b = w.create_body(b_desc).unwrap();
+    w.attach_shape(b, ball).unwrap();
+
+    w.step(DT).unwrap();
+    let by = w.body_transform(b).unwrap().p.y;
+    assert!(
+        (by - -0.24206).abs() < 0.005,
+        "2D ballistic slam into parked dynamic target must stop at TOI: y={by}"
+    );
+}

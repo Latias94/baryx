@@ -727,7 +727,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 .map_or((target.delta_pos, target.delta_rot), |(_, f)| {
                                     (f.delta_pos, f.delta_rot)
                                 });
-                            let prescribed = s.body_type() != BodyType::Dynamic || version != 0;
+                            let prescribed = s.body_type() != BodyType::Dynamic;
                             let carry =
                                 if prescribed && (!hit.capped || planar_cap) && push.is_none() {
                                     let remaining = target_end.0 - target_motion.0
@@ -745,32 +745,43 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         free
                                     }
                                 } else if s.body_type() == BodyType::Dynamic
-                                    && version == 0
                                     && !hit.capped
                                     && push.is_none()
                                     && hit.normal.dot(motion.0 - target_motion.0).abs() <= budget
                                 {
-                                    // Two touching dynamic bodies moving together or sliding
-                                    // tangentially (excess <= budget) retain their remaining
-                                    // displacement, and BOTH bodies are conservatively re-swept
-                                    // against static/kinematic obstacles in stage_sweeps.
-                                    // High-speed normal slams (excess > budget) commit at the
-                                    // common impact TOI and transfer impulse velocity cleanly.
+                                    // Continuing/tangential dynamic contact (|n · Δp| <= budget):
+                                    // free targets (`version == 0`) split excess by inverse mass;
+                                    // already-clamped targets (`version != 0`) are immovable
+                                    // (`mb = 0`, matching `commit_hit`) at `target_end` so grazing
+                                    // carries without pinning while normal slams stop at TOI.
                                     let n = hit.normal;
                                     let ma = mask(
                                         n * (b.inv_mass * scale.inv_mass[0]),
                                         slot.locked_axes().0,
                                     );
-                                    let mb = mask(
-                                        n * (self.s.sim(s).inv_mass * scale.inv_mass[1]),
-                                        s.locked_axes().0,
-                                    );
+                                    let mb = if version == 0 {
+                                        mask(
+                                            n * (self.s.sim(s).inv_mass * scale.inv_mass[1]),
+                                            s.locked_axes().0,
+                                        )
+                                    } else {
+                                        Vec3::ZERO
+                                    };
                                     let mass = n.dot(ma + mb);
                                     let free = d - motion.0;
-                                    let other = target.delta_pos - target_motion.0;
+                                    let other = if version == 0 {
+                                        target.delta_pos - target_motion.0
+                                    } else {
+                                        target_end.0 - target_motion.0
+                                            + (target_end.1 * target_motion.1.conjugate())
+                                                .rotate(support_arm)
+                                            - support_arm
+                                    };
                                     let excess = max_f32(0., n.dot(other - free));
                                     if mass > 0. {
-                                        target_carry = other - mb * (excess / mass);
+                                        if version == 0 {
+                                            target_carry = other - mb * (excess / mass);
+                                        }
                                         free + ma * (excess / mass)
                                     } else {
                                         Vec3::ZERO

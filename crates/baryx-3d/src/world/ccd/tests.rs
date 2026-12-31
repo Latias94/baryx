@@ -1091,3 +1091,79 @@ fn isolated_bullet_does_not_disable_kinematic_containment_projection() {
         "isolated bullet must not alter carried containment projection of unrelated dynamics"
     );
 }
+
+#[test]
+fn bullet_grazing_clamped_dynamic_carries_while_slam_stops_at_toi_3d() {
+    const DT: f32 = 1. / 60.;
+    let cfg = SolverConfig {
+        substeps: 1,
+        speculative_distance: 0.,
+        ..Default::default()
+    };
+
+    // 1. Bullet grazing a dynamic box already clamped against the floor (`version != 0`)
+    // must carry tangentially instead of pinning at dx = 0.
+    let mut w = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    let floor = w
+        .create_body(BodyDesc3d::static_at(Vec3::new(0., -0.5, 0.)))
+        .unwrap();
+    let mut floor_shape = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(10., 0.5, 10.)).unwrap(),
+    ));
+    floor_shape.friction = 0.;
+    w.attach_shape(floor, floor_shape).unwrap();
+
+    let mut box_desc = BodyDesc3d::dynamic_at(Vec3::new(0., 0.5, 0.));
+    box_desc.linear_velocity = Vec3::new(0., -60., 0.);
+    let clamped_box = w.create_body(box_desc).unwrap();
+    let mut box_shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+    box_shape.friction = 0.;
+    w.attach_shape(clamped_box, box_shape).unwrap();
+
+    let mut bullet_desc = BodyDesc3d::dynamic_at(Vec3::new(0., 1.249, 0.));
+    bullet_desc.is_bullet = true;
+    bullet_desc.linear_velocity = Vec3::new(120., 0., 0.);
+    let bullet = w.create_body(bullet_desc).unwrap();
+    let mut bullet_shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap()));
+    bullet_shape.friction = 0.;
+    w.attach_shape(bullet, bullet_shape).unwrap();
+
+    w.step(DT).unwrap();
+    let bx = w.body_transform(bullet).unwrap().p.x;
+    assert!(
+        bx > 1.5,
+        "3D bullet grazing clamped dynamic box stalled at x={bx}"
+    );
+
+    // 2. High-speed normal slam into an already-clamped dynamic sphere stops at TOI.
+    let mut w = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    let wall = w
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.1875, 0., 0.)))
+        .unwrap();
+    w.attach_shape(
+        wall,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.0625, 0.5, 0.5)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut a_desc = BodyDesc3d::dynamic_at(Vec3::new(-1., 0., 0.));
+    a_desc.is_bullet = true;
+    a_desc.linear_velocity = Vec3::new(2. / DT, 0., 0.);
+    let a = w.create_body(a_desc).unwrap();
+    let ball = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.125).unwrap()));
+    w.attach_shape(a, ball.clone()).unwrap();
+
+    let mut b_desc = BodyDesc3d::dynamic_at(Vec3::new(-0.0625, -1.625, 0.));
+    b_desc.is_bullet = true;
+    b_desc.linear_velocity = Vec3::new(0., 2. / DT, 0.);
+    let b = w.create_body(b_desc).unwrap();
+    w.attach_shape(b, ball).unwrap();
+
+    w.step(DT).unwrap();
+    let by = w.body_transform(b).unwrap().p.y;
+    assert!(
+        (by - -0.24206).abs() < 0.005,
+        "3D ballistic slam into clamped dynamic target must stop at TOI: y={by}"
+    );
+}

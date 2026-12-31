@@ -92,7 +92,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let remaining = free - st.delta_pos;
                 let slide = free - n * remaining.dot(n);
                 self.follow_support(i, &st, hit, slide);
-            } else if !sleeping && hit.segments[1] == Segment::Free {
+            } else if !sleeping && matches!(hit.segments[1], Segment::Free | Segment::Parked) {
                 // At a continuing contact only the closing component is
                 // constrained. Keep the shared and tangential translation.
                 let a = &self.shapes[hit.trigger.index as usize].shape;
@@ -101,17 +101,33 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if n.dot(st.delta_pos - target.delta_pos).abs() <= budget
                     && hit.hit.status != ShapeCastStatus2d::IterationCap
                 {
-                    let shift = n * (max_f32(0., n.dot(other - free)) * (1. - t) / mass);
-                    self.follow_support(i, &st, hit, free + crate::body::response(shift, ma));
-                    let mut reverse = hit;
-                    core::mem::swap(&mut reverse.trigger, &mut reverse.surface);
-                    reverse.hit.contact_normal = -reverse.hit.contact_normal;
-                    self.follow_support(
-                        j,
-                        &target,
-                        reverse,
-                        other - crate::body::response(shift, mb),
-                    );
+                    if hit.segments[1] == Segment::Free {
+                        let shift = n * (max_f32(0., n.dot(other - free)) * (1. - t) / mass);
+                        self.follow_support(i, &st, hit, free + crate::body::response(shift, ma));
+                        let mut reverse = hit;
+                        core::mem::swap(&mut reverse.trigger, &mut reverse.surface);
+                        reverse.hit.contact_normal = -reverse.hit.contact_normal;
+                        self.follow_support(
+                            j,
+                            &target,
+                            reverse,
+                            other - crate::body::response(shift, mb),
+                        );
+                    } else {
+                        // Already-parked dynamic target is immovable for carry (`mb = 0`):
+                        // preserve tangential grazing without pinning, while normal slams
+                        // (`|n · Δp| > budget`) still stop cleanly at TOI.
+                        let mass_a = crate::body::projected_mass(ma, n);
+                        if mass_a > 0. {
+                            let shift = n * (max_f32(0., n.dot(st.delta_pos - free)) / mass_a);
+                            self.follow_support(
+                                i,
+                                &st,
+                                hit,
+                                free + crate::body::response(shift, ma),
+                            );
+                        }
+                    }
                 }
             }
             let target_slot = decode_state_index(self.solver_scratch.body_to_encoded[j]);
