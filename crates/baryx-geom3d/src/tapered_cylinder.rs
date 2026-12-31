@@ -198,18 +198,26 @@ impl CoreFrustum {
         if height <= 1.0e-12 {
             let r_max = max_f64(rt, rb);
             let yc = 0.5 * (yt + yb);
-            let qr = clamp_f64(rho, 0.0, r_max);
-            let q = DVec3::new(rx * qr, yc, rz * qr);
+            if rho <= r_max {
+                // Keep exact radial coordinates so `p - q` cannot acquire radial ULP noise.
+                let q = DVec3::new(p.x, yc, p.z);
+                let dy = p.y - yc;
+                let n = if dy >= 0.0 {
+                    DVec3::new(0.0, 1.0, 0.0)
+                } else {
+                    DVec3::new(0.0, -1.0, 0.0)
+                };
+                return (q, n, dy == 0.0);
+            }
+            let q = DVec3::new(rx * r_max, yc, rz * r_max);
             let delta = p - q;
-            let inside = delta.length_squared() == 0.0;
-            let n = if delta.length_squared() > 0.0 {
-                delta * (1.0 / sqrt(delta.length_squared()))
-            } else if p.y >= yc {
-                DVec3::new(0.0, 1.0, 0.0)
+            let d2 = delta.length_squared();
+            let n = if d2 > 0.0 {
+                delta * (1.0 / sqrt(d2))
             } else {
-                DVec3::new(0.0, -1.0, 0.0)
+                DVec3::new(rx, 0.0, rz)
             };
-            return (q, n, inside);
+            return (q, n, false);
         }
 
         let side_len = sqrt_f64(dr * dr + height * height);
@@ -1110,5 +1118,44 @@ mod tests {
         let emp = empty.compute_mass_properties(1.0);
         assert_eq!(emp.mass, 1.0);
         assert_eq!(emp.center, Vec3::new(0.1, -0.2, 0.3));
+    }
+
+    #[test]
+    fn disk_core_rounded_cylinder_projects_interior_points_to_caps() {
+        let cyl = Cylinder3d::try_new(0.4, 0.6)
+            .unwrap()
+            .rounded_support(0.4)
+            .unwrap();
+        let shape = Shape3d::from(cyl);
+        // Exact Audit B counterexample where `(p.x / rho) * rho` introduced ~3.5e-18 X residual.
+        for (pt, expected_ny) in [
+            (Vec3::new(0.03, 0.0, 0.07), 1.0_f32),
+            (Vec3::new(0.03, 1.0e-6, 0.07), 1.0_f32),
+            (Vec3::new(0.03, -1.0e-6, 0.07), -1.0_f32),
+        ] {
+            let proj = project_point_3d(&shape, Transform3::IDENTITY, pt, SimdMode::Auto);
+            assert!(proj.is_inside, "point {pt:?} must be inside");
+            assert!(
+                abs_f32(proj.point.x - pt.x) < 1.0e-6 && abs_f32(proj.point.z - pt.z) < 1.0e-6,
+                "disk-core interior projection drifted radially: {proj:?}"
+            );
+            assert!(
+                abs_f32(proj.point.y - expected_ny * 0.4) < 1.0e-5,
+                "disk-core interior projection must land on cap y=+/-0.4: {proj:?}"
+            );
+            assert!(
+                abs_f32(proj.normal.y - expected_ny) < 1.0e-5,
+                "disk-core interior normal must be axial: {proj:?}"
+            );
+        }
+        // Outside the core rim (rho > r_max = 0.2) should project radially onto the torus rim.
+        let rim = project_point_3d(
+            &shape,
+            Transform3::IDENTITY,
+            Vec3::new(0.45, 0.0, 0.0),
+            SimdMode::Auto,
+        );
+        assert!(rim.is_inside);
+        assert!(abs_f32(rim.point.x - 0.6) < 1.0e-5 && abs_f32(rim.point.y) < 1.0e-5);
     }
 }

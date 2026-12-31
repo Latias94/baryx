@@ -321,12 +321,12 @@ impl RagdollAsset3d {
             .iter_mut()
             .filter_map(|b| b.joint.as_mut())
         {
-            let weight = if peak > 0. {
-                j.drive.max_torque / peak
+            let scaled = if peak > 0. {
+                (f64::from(base) * f64::from(j.drive.max_torque) / f64::from(peak)) as f32
             } else {
-                1.
+                base
             };
-            j.max_friction_torque = flush_subnormal_f32(base * weight);
+            j.max_friction_torque = flush_subnormal_f32(scaled);
         }
         Ok(self)
     }
@@ -731,3 +731,46 @@ fn compute_constraint_priorities(bones: &[RagdollBoneDesc3d], base_priority: u32
 
 mod stabilize;
 pub use stabilize::StabilizeParams;
+
+#[cfg(test)]
+mod passive_friction_scale_tests {
+    use super::*;
+
+    #[test]
+    fn passive_friction_f64_scaling_avoids_f32_underflow() {
+        let mut bones = RagdollAsset3d::humanoid_preset().unwrap().bones().to_vec();
+        let mut seen = 0;
+        for b in &mut bones {
+            if let Some(j) = b.joint.as_mut() {
+                if seen == 0 {
+                    j.drive.max_torque = 1.0e30;
+                } else {
+                    j.drive.max_torque = 1.0e-18;
+                }
+                seen += 1;
+            }
+        }
+        assert!(seen >= 2);
+        let asset = RagdollAsset3d::new(bones, &[])
+            .unwrap()
+            .with_passive_joint_friction(1.0e30)
+            .unwrap();
+        let mut weakest = None;
+        let mut strongest = None;
+        for b in asset.bones() {
+            if let Some(j) = b.joint {
+                if j.drive.max_torque > 1.0 {
+                    strongest = Some(j.max_friction_torque);
+                } else {
+                    weakest = Some(j.max_friction_torque);
+                }
+            }
+        }
+        assert_eq!(strongest, Some(1.0e30));
+        assert_eq!(
+            weakest,
+            Some(1.0e-18),
+            "extreme torque ratio must not underflow to zero in f32 intermediate division"
+        );
+    }
+}

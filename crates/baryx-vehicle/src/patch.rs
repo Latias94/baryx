@@ -545,9 +545,24 @@ impl Probe {
             if wheel.probe == WheelProbeMode::Raycast {
                 return Ok(center.map(ProbeHit::contact));
             }
-            let side = mount.q.rotate(Vec3::X) * (0.4 * max_zero_f32(wheel.width));
+            let axle = mount.q.rotate(Vec3::X);
+            let side = axle * (0.4 * max_zero_f32(wheel.width));
             let dx = 0.35 * wheel.radius;
-            let fore = mount.q.rotate(Vec3::Z) * dx;
+            // Construct forward orthogonal to suspension `up` and wheel `axle` so axial
+            // wheel rotation in `mount.q` never tilts the front/rear patch rays.
+            let ortho = axle.cross(up);
+            let fore_axis = if ortho.length_squared() > 1e-8 {
+                ortho.normalize_or_zero()
+            } else {
+                let z = mount.q.rotate(Vec3::Z);
+                let proj = z - up * z.dot(up);
+                if proj.length_squared() > 1e-8 {
+                    proj.normalize_or_zero()
+                } else {
+                    z
+                }
+            };
+            let fore = fore_axis * dx;
             // Subtract the arc height from the effective reach. Only the first
             // touch sets travel, so the shorter end rays cannot preload a flat road.
             let reach =
@@ -1096,4 +1111,96 @@ pub(crate) fn mesh_pose<P: WorldPos3>(
         .canonical_hemisphere();
     finite(p.to_dvec3().is_finite() && q.is_finite())?;
     Ok(BodyPose3d::new(p, q))
+}
+
+#[cfg(test)]
+mod multi_ray_patch_tests {
+    use super::*;
+    use baryx_3d::{BodyDesc3d, Box3d, Shape3d, ShapeDesc3d, World3d};
+
+    #[test]
+    fn multi_ray_patch_flat_road_travel_is_invariant_to_axial_wheel_orientation() {
+        let mut world = World3d::new();
+        let floor = world
+            .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(20.0, 0.5, 20.0)).unwrap(),
+                )),
+            )
+            .unwrap();
+        let chassis = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.7, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                chassis,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(0.5, 0.2, 1.0)).unwrap(),
+                )),
+            )
+            .unwrap();
+        world.sync_queries().unwrap();
+        let pose = BodyPose3d::new(Vec3::new(0.0, 0.7, 0.0), Quat::IDENTITY);
+        let filter = QueryFilter3d {
+            excluded_bodies: &[chassis],
+            ..Default::default()
+        };
+        let ctx = ProbeContext {
+            world: &world,
+            chassis,
+            pose,
+            dt: 1.0 / 60.0,
+            filter,
+            vertical: Vec3::Y,
+            min_dot: 0.2,
+            com: Vec3::new(0.0, 0.7, 0.0),
+            predict: false,
+            has_gravity_override: false,
+            grip: [1.0, 1.0],
+            wheel_index: 0,
+            chassis_mobility: Mobility {
+                linear: Vec3::ONE,
+                angular: baryx_foundation::math::SymMat3::from_diagonal(Vec3::ONE),
+            },
+            rubble_mass_ratio_threshold: 0.0,
+            surfaces: None,
+            friction_combiner: None,
+        };
+        let wheel_state = WheelState3d::<Vec3>::default();
+        let mut scratch = ShapeCastScratch3d::default();
+        let base_desc = WheelDesc3d {
+            probe: WheelProbeMode::MultiRayPatch,
+            radius: 0.35,
+            mount: Vec3::ZERO,
+            ..WheelDesc3d::new(Vec3::ZERO)
+        };
+        let tilted_desc = WheelDesc3d {
+            orientation: Quat::from_axis_angle(Vec3::X, core::f32::consts::FRAC_PI_6),
+            ..base_desc
+        };
+        let probe = Probe { shape: None };
+        let h0 = probe
+            .locate(&ctx, base_desc, &wheel_state, &mut scratch)
+            .unwrap()
+            .expect("flat ground hit");
+        let h1 = probe
+            .locate(&ctx, tilted_desc, &wheel_state, &mut scratch)
+            .unwrap()
+            .expect("flat ground hit with 30 deg axial orientation");
+        assert!(
+            abs_f32(h0.length - 0.35) < 1e-4,
+            "expected 0.35 m travel, got {}",
+            h0.length
+        );
+        assert!(
+            abs_f32(h0.length - h1.length) < 1e-5,
+            "axial spin in orientation shifted MultiRayPatch travel: {} vs {}",
+            h0.length,
+            h1.length
+        );
+    }
 }

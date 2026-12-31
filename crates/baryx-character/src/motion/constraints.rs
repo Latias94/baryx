@@ -131,6 +131,15 @@ impl<V: Vector> Constraints<V> {
     // only triggers the search, never proves a crush on its own.
     pub(super) fn pinched(&self, solved: V) -> bool {
         let planes = &self.entries;
+        // If `solved` already satisfies every physical constraint half-space, the
+        // feasible set is non-empty and the character is not crushed (even inside
+        // a narrow wedge with near-antiparallel normals).
+        if !planes
+            .iter()
+            .any(|c| c.offset - c.normal.dot(solved) > 1e-5)
+        {
+            return false;
+        }
         if planes.iter().enumerate().any(|(i, a)| {
             planes[i + 1..].iter().any(|b| {
                 a.offset + b.offset > 1e-5 && (a.normal + b.normal).length_squared() <= 1e-11
@@ -138,11 +147,7 @@ impl<V: Vector> Constraints<V> {
         }) {
             return true;
         }
-        if planes.len() < 3
-            || !planes
-                .iter()
-                .any(|c| c.offset - c.normal.dot(solved) > 1e-5)
-        {
+        if planes.len() < 3 {
             return false;
         }
 
@@ -155,17 +160,24 @@ impl<V: Vector> Constraints<V> {
             for (j, b) in planes.iter().enumerate().skip(i + 1) {
                 let y = b.normal.normal3();
                 let xy = x.cross(y);
+                let xy_len = baryx_foundation::math::sqrt_f64(xy.dot(xy));
                 for (k, c) in planes.iter().enumerate().skip(j + 1) {
                     let z = c.normal.normal3();
                     let xyz = xy.dot(z);
                     let yz = y.cross(z);
                     let zx = z.cross(x);
-                    if xyz.abs() <= 1e-14 {
+                    // f32 unit-normal quantization can shift a rotated coplanar triple
+                    // product by ~1e-7 * ||x x y||. Bound the out-of-plane sine by 1e-5
+                    // and verify the normalized weighted normal sum cancels tightly.
+                    if xy_len > 1e-12 && xyz.abs() <= 1e-5 * xy_len {
                         // Project coplanar signed areas onto their common axis.
                         let weights = [xy.dot(yz), xy.dot(zx), xy.dot(xy)];
-                        if closing(weights, [a.offset, b.offset, c.offset]) {
+                        if closing_coplanar(weights, [x, y, z], [a.offset, b.offset, c.offset]) {
                             return true;
                         }
+                        continue;
+                    }
+                    if xyz.abs() <= 1e-14 {
                         continue;
                     }
                     for d in &planes[k + 1..] {
@@ -294,6 +306,27 @@ impl<V: Vector> Constraints<V> {
     }
 }
 
+fn closing_coplanar(
+    weights: [f64; 3],
+    normals: [baryx_foundation::math::DVec3; 3],
+    offsets: [f32; 3],
+) -> bool {
+    let sign = if weights[0] > 0. { 1. } else { -1. };
+    let mut sum = 0.;
+    let mut speed = 0.;
+    let mut residual = baryx_foundation::math::DVec3::ZERO;
+    for ((weight, normal), offset) in weights.into_iter().zip(normals).zip(offsets) {
+        let positive = weight * sign;
+        if positive <= 1e-14 {
+            return false;
+        }
+        sum += positive;
+        speed += positive * offset as f64;
+        residual += normal * positive;
+    }
+    speed > 1e-5 * sum && residual.dot(residual) <= (1e-5 * sum) * (1e-5 * sum)
+}
+
 fn closing<const N: usize>(weights: [f64; N], offsets: [f32; N]) -> bool {
     let sign = if weights[0] > 0. { 1. } else { -1. };
     let mut sum = 0.;
@@ -414,4 +447,66 @@ fn three_closing_planes_do_not_amplify_small_axial_components() {
         assert_eq!(v, Vec3::ZERO);
         assert!(!constraints.pinched(v));
     }
+}
+
+#[cfg(all(test, feature = "3d"))]
+#[test]
+fn rotated_coplanar_three_plane_crush_and_feasible_narrow_wedge() {
+    use baryx_foundation::math::Vec3;
+    // 1. Exact Audit B rotated coplanar 3-plane closure with f32 quantized normals.
+    let inv_sqrt2 = 1.0_f32 / baryx_foundation::math::sqrt_f32(2.0);
+    let normals = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.6, 0.8),
+        Vec3::new(-inv_sqrt2, -0.6 * inv_sqrt2, -0.8 * inv_sqrt2),
+    ];
+    for perm in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+        let mut c = Constraints::default();
+        for i in perm {
+            c.add(normals[i], 1.0, 1, 8, None);
+        }
+        let v = c.solve(Vec3::ZERO);
+        assert!(
+            c.pinched(v),
+            "rotated coplanar 3-plane closure must detect crush for perm {perm:?}"
+        );
+    }
+
+    // 2. Truly open tripod (even tiny 0.005 rad opening) must NOT report crush.
+    let mut open = Constraints::default();
+    for n in [
+        Vec3::new(1.0, 0.0, 0.005),
+        Vec3::new(-0.5, 0.866_025_4, 0.005),
+        Vec3::new(-0.5, -0.866_025_4, 0.005),
+    ] {
+        open.add(n.normalize_or_zero(), 1.0, 1, 8, None);
+    }
+    assert!(!open.pinched(Vec3::ZERO));
+
+    // 3. Near-antiparallel 2-plane wedge with a feasible escape velocity must NOT report crush.
+    let mut wedge = Constraints::default();
+    wedge.add(
+        Vec3::new(1.0, 1.0e-6, 0.0).normalize_or_zero(),
+        2.0e-5,
+        1,
+        8,
+        None,
+    );
+    wedge.add(
+        Vec3::new(-1.0, 1.0e-6, 0.0).normalize_or_zero(),
+        2.0e-5,
+        1,
+        8,
+        None,
+    );
+    let escape = Vec3::new(0.0, 21.0, 0.0);
+    assert!(
+        !wedge.pinched(escape),
+        "feasible escape velocity inside narrow wedge must not report crush"
+    );
+    // Truly opposing pistons remain crushed even at zero velocity.
+    let mut pistons = Constraints::default();
+    pistons.add(Vec3::X, 1.0, 1, 8, None);
+    pistons.add(-Vec3::X, 1.0, 1, 8, None);
+    assert!(pistons.pinched(Vec3::ZERO));
 }

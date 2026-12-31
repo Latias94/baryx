@@ -18,6 +18,11 @@ pub(super) struct ContactScratch {
 }
 
 impl ContactScratch {
+    #[cfg(test)]
+    pub(super) fn capacity_pairs(&self) -> usize {
+        self.max_pairs
+    }
+
     pub(super) fn try_new(n: usize) -> Result<Self> {
         if n < COLOR_CUTOFF {
             return Ok(Self::default());

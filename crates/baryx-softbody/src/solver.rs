@@ -88,7 +88,9 @@ impl<P: WorldPos3> Solver<P> {
             let needs_surface = c.enable_surface_self_collision
                 || a.weight_map.as_ref().is_some_and(|wm| wm.has_multilayer());
             if !needs_surface {
-                contacts = ContactScratch::try_new(max_n)?;
+                if a.max_radius > 0.0 {
+                    contacts = ContactScratch::try_new(max_n)?;
+                }
             } else {
                 vertex_normals = vec![Vec3::ZERO; max_n];
                 face_cache = a
@@ -1148,3 +1150,26 @@ fn descendants(
 
 mod self_collision;
 use self_collision::*;
+
+#[cfg(test)]
+mod scratch_allocation_tests {
+    use super::*;
+    use crate::asset::SoftBodyAsset3d;
+
+    #[test]
+    fn zero_radius_self_collision_skips_coloring_scratch_allocation() {
+        let mut asset = SoftBodyAsset3d::cloth_grid(34, 34, 0.1, 0.1, 0.0, 0.01).unwrap();
+        assert!(asset.particle_count() >= 1024);
+        let cfg = SoftBodyConfig3d {
+            enable_self_collision: true,
+            enable_surface_self_collision: false,
+            ..SoftBodyConfig3d::default()
+        };
+        let nonzero = Solver::<Vec3>::new(&asset, cfg).unwrap();
+        assert!(nonzero.contacts.capacity_pairs() > 0);
+        asset.radii.fill(0.0);
+        asset.max_radius = 0.0;
+        let zero = Solver::<Vec3>::new(&asset, cfg).unwrap();
+        assert_eq!(zero.contacts.capacity_pairs(), 0);
+    }
+}

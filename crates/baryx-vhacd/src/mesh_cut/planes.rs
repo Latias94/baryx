@@ -3,7 +3,12 @@ use super::{
     mesh::{IndexedMesh, aabb_dist_sq_dvec3, merge_two_indexed},
 };
 use crate::{bvh::TriBvh, hull::compare_dvec3, pca};
-use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 use baryx_foundation::math::{DVec3, abs_f64, max_f64, min_f64};
 use core::f64::consts::FRAC_1_SQRT_2;
 
@@ -56,12 +61,13 @@ impl core::ops::Deref for MeshPart {
 }
 
 // IDs are local to a single root search. Sliver absorption may differ by
-// hull budget, so reuse a union only for the same ordered source surfaces.
+// hull budget, so reuse a live union only while it is still referenced by the
+// search without pinning transient absorption prefixes in memory.
 #[derive(Default)]
 pub(super) struct Surfaces {
     next_id: usize,
     // The initial component pass has only one tier and needs no union cache.
-    unions: Option<BTreeMap<(usize, usize), Arc<Surface>>>,
+    unions: Option<BTreeMap<(usize, usize), Weak<Surface>>>,
 }
 
 impl Surfaces {
@@ -90,9 +96,30 @@ impl Surfaces {
             Surface::new(merge_two_indexed(&a.mesh, &b.mesh), id)
         };
         match &mut self.unions {
-            Some(cache) => cache.entry((a.id, b.id)).or_insert_with(build).clone(),
+            Some(cache) => {
+                if let Some(live) = cache.get(&(a.id, b.id)).and_then(Weak::upgrade) {
+                    return live;
+                }
+                let surface = build();
+                cache.insert((a.id, b.id), Arc::downgrade(&surface));
+                surface
+            }
             None => build(),
         }
+    }
+
+    fn merge_all(&mut self, items: &[&Arc<Surface>]) -> Option<Arc<Surface>> {
+        let (&first, rest) = items.split_first()?;
+        if rest.is_empty() {
+            return Some(first.clone());
+        }
+        let mut merged = merge_two_indexed(&first.mesh, &rest[0].mesh);
+        for extra in &rest[1..] {
+            merged = merge_two_indexed(&merged, &extra.mesh);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        Some(Surface::new(merged, id))
     }
 }
 
@@ -217,14 +244,7 @@ pub(super) fn build_parts_retaining_all(
     };
 
     if buildable.is_empty() {
-        if unbuildable.is_empty() {
-            return None;
-        }
-        let mut iter = unbuildable.into_iter();
-        let mut combined = iter.next()?.clone();
-        for extra in iter {
-            combined = surfaces.union(&combined, extra);
-        }
+        let combined = surfaces.merge_all(&unbuildable)?;
         return Some(vec![rebuild(combined, depth_at(0))?]);
     }
 
@@ -438,4 +458,51 @@ pub(super) fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<
     // Cap root candidates to 20 high-value planes so bounded MCTS budgets leave deep lookahead headroom.
     out.truncate(20);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliver_absorption_drops_intermediate_union_prefixes() {
+        let mut surfaces = Surfaces {
+            next_id: 1,
+            unions: Some(BTreeMap::new()),
+        };
+        let make_tri = |x: f64| IndexedMesh {
+            verts: vec![
+                DVec3::new(x, 0.0, 0.0),
+                DVec3::new(x + 0.1, 0.0, 0.0),
+                DVec3::new(x, 0.1, 0.0),
+            ],
+            tris: vec![[0, 1, 2]],
+            is_cap: vec![false],
+        };
+        let items = surfaces.prepare((0..16).map(|i| make_tri(i as f64)).collect());
+        let mut acc = items[0].clone();
+        for item in &items[1..] {
+            acc = surfaces.union(&acc, item);
+        }
+        let live_cached = surfaces
+            .unions
+            .as_ref()
+            .unwrap()
+            .values()
+            .filter(|w| w.strong_count() > 0)
+            .count();
+        assert_eq!(
+            live_cached, 1,
+            "only the final live union should remain strongly alive, not all N-1 prefixes"
+        );
+        drop(acc);
+        let live_after_drop = surfaces
+            .unions
+            .as_ref()
+            .unwrap()
+            .values()
+            .filter(|w| w.strong_count() > 0)
+            .count();
+        assert_eq!(live_after_drop, 0);
+    }
 }
