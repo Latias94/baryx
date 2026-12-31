@@ -956,3 +956,178 @@ fn wheel_sweep_meets_flat_step_and_curb_on_the_shoulder_arc() {
         }
     }
 }
+
+#[test]
+fn rotating_box_separating_witness_reenters_static_wall() {
+    let f = f32::from_bits;
+    let query = Shape3d::Box(Box3d::try_new(Vec3::new(0.399, 0.2, 0.22)).unwrap());
+    let target = Shape3d::Box(Box3d::try_new(Vec3::new(30., 10., 1.)).unwrap());
+    let start = Transform3 {
+        p: Vec3::ZERO,
+        q: Quat::from_xyzw(f(0x3cf40c48), f(0x3c60cf58), f(0x3befe468), f(0x3f7fdafc)),
+    };
+    let translation = Vec3::new(f(0x3d415f86), f(0xbb1f6129), f(0x3e09ac3b));
+    let angular = Vec3::new(f(0xbdb469c4), f(0xbeb01c4f), f(0xbd88cb90));
+    let z = f(0x3f9f01ea);
+    for z in [z, z.next_down(), z.next_up()] {
+        let wall = Transform3 {
+            p: Vec3::new(f(0x404c9ec7), f(0x411c7fa0), z),
+            q: Quat::IDENTITY,
+        };
+        let cast = |mode| {
+            cast_shape_nonlinear_3d(
+                &query,
+                start,
+                translation,
+                angular,
+                &target,
+                wall,
+                1.,
+                128,
+                mode,
+            )
+        };
+        let result = cast(SimdMode::Scalar4);
+        let hit = result.unwrap();
+        assert_eq!(hit.status, ShapeCastStatus::Hit, "{hit:?}");
+        assert!((0.08..0.09).contains(&hit.fraction), "{hit:?}");
+        assert!(hit.witness_query.x > 0.38 && hit.contact_normal.z < -0.999);
+        for &mode in BOX_MODES {
+            assert_same_cast(result, cast(mode));
+        }
+    }
+}
+
+#[test]
+fn separating_orbit_requires_a_proof_or_a_conservative_stop() {
+    let sphere = Shape3d::Sphere(Sphere3d::try_new_at(Vec3::X * 0.15, 0.5).unwrap());
+    let platform = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+    let start = Transform3 {
+        p: Vec3::Y - Vec3::X * 0.15,
+        ..Transform3::IDENTITY
+    };
+    let target = Transform3 {
+        p: Vec3::X * 0.4,
+        ..Transform3::IDENTITY
+    };
+    let angular = Vec3::Z * core::f32::consts::TAU;
+    let cast = |end, budget| {
+        cast_shape_nonlinear_3d(
+            &sphere,
+            start,
+            Vec3::ZERO,
+            angular,
+            &platform,
+            target,
+            end,
+            budget,
+            SimdMode::Scalar4,
+        )
+        .unwrap()
+    };
+    assert_eq!(cast(0.125, 128).status, ShapeCastStatus::Separating);
+    let capped = cast(1., 1);
+    assert_eq!(capped.status, ShapeCastStatus::IterationCap);
+    assert_eq!(capped.fraction, 0.);
+    // At three quarters of a turn the center is (-0.15, 0.85, 0).
+    // The nearest point on the finite box is (-0.1, 0.5, 0).
+    let center = start.p - Vec3::Y * 0.15;
+    assert!((center - Vec3::new(-0.1, 0.5, 0.)).length() < 0.5);
+    let hit = cast(1., 128);
+    assert_eq!(hit.status, ShapeCastStatus::Hit);
+    assert!(
+        (0.5..0.75).contains(&hit.fraction) && hit.contact_normal.x < 0.,
+        "{hit:?}"
+    );
+}
+
+#[test]
+fn normalized_pivot_lever_reverses_the_initial_velocity_on_either_side() {
+    let sphere = Shape3d::Sphere(Sphere3d::try_new_at(Vec3::X, 0.5).unwrap());
+    let plate = Shape3d::Box(Box3d::try_new(Vec3::new(3., 0.5, 3.)).unwrap());
+    let pose = Transform3 {
+        p: Vec3::Y,
+        q: Quat::from_xyzw(0., 0.99975586, 0., 0.),
+    };
+    let arm = Vec3::X * 0.999025;
+    let spin = Vec3::Z * (3.5 * core::f32::consts::PI);
+    let mode = SimdMode::Scalar4;
+    let forward = cast_shape_about_pivot_3d(
+        &sphere,
+        pose,
+        Vec3::ZERO,
+        spin,
+        arm,
+        &plate,
+        Transform3::IDENTITY,
+        1.,
+        mode,
+    )
+    .unwrap();
+    let mut reverse = None;
+    visit_pivot_hits_3d(
+        &plate,
+        Transform3::IDENTITY,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        &sphere,
+        pose,
+        spin,
+        arm,
+        1.,
+        mode,
+        |hit| reverse = Some(hit),
+    );
+    for hit in [forward, reverse.unwrap()] {
+        assert_eq!(hit.status, ShapeCastStatus::Hit, "{hit:?}");
+        assert_eq!(hit.fraction, 0.);
+    }
+}
+
+#[test]
+fn invariant_spin_separates_from_a_half_space() {
+    let sphere = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+    let plane = Shape3d::HalfSpace(crate::HalfSpace3d::try_new(Vec3::Y, 0.).unwrap());
+    let hit = cast_shape_nonlinear_3d(
+        &sphere,
+        Transform3 {
+            p: Vec3::Y * 0.5,
+            ..Transform3::IDENTITY
+        },
+        Vec3::Y,
+        Vec3::Y,
+        &plane,
+        Transform3::IDENTITY,
+        1.,
+        128,
+        SimdMode::Scalar4,
+    )
+    .unwrap();
+    assert_eq!(hit.status, ShapeCastStatus::Separating);
+}
+
+#[test]
+fn tiny_opening_with_a_rotating_core_is_not_an_iteration_cap() {
+    // The nearer endpoint has x = 1.5 + 1e-6*t - 0.5*cos(0.1*t).
+    // Its margin therefore opens strictly, including during the slide.
+    let capsule =
+        Shape3d::Capsule(Capsule3d::try_from_segment(-Vec3::X * 0.5, Vec3::X * 0.5, 0.5).unwrap());
+    let wall = Shape3d::Box(Box3d::try_new(Vec3::new(0.5, 3., 3.)).unwrap());
+    let hit = cast_shape_nonlinear_3d(
+        &capsule,
+        Transform3 {
+            p: Vec3::X * 1.5,
+            ..Transform3::IDENTITY
+        },
+        Vec3::new(1e-6, 0., 0.4),
+        Vec3::Y * 0.1,
+        &wall,
+        Transform3::IDENTITY,
+        1.,
+        128,
+        SimdMode::Scalar4,
+    )
+    .unwrap();
+    assert_eq!(hit.status, ShapeCastStatus::Separating, "{hit:?}");
+}

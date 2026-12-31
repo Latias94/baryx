@@ -293,7 +293,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let path = path_for(i)?;
                 let (origin, start) = sweep_frame(b, d);
                 let arm = b.rotation.rotate(d.local_transform.p - b.center);
-                let swept = swept_points(&d.shape, start, arm, path.points());
+                let swept = swept_points(b, d, start, arm, path.points());
                 let bounds = Aabb3::from_f64_offset(swept.bounds, origin);
                 if bounds.min.is_finite() && bounds.max.is_finite() {
                     moving.push(Bvh4Leaf3d {
@@ -332,7 +332,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let arm = b.rotation.rotate(da.local_transform.p - b.center);
                 let (origin, initial) = sweep_frame(b, da);
-                let swept = swept_points(&da.shape, initial, arm, path.points());
+                let swept = swept_points(b, da, initial, arm, path.points());
                 let scan_static = da.is_sensor
                     || slot.flags() & body_flags::IS_BULLET != 0
                     || swept.travel >= path_threshold(&da.shape, self.s.config);
@@ -1325,7 +1325,7 @@ pub(super) fn trim_joint_paths<P: WorldPos3>(
             ::core::mem::swap(&mut ra, &mut rb);
         }
         let t = solid_time[i];
-        if t >= 1. || solid_time[j] <= t {
+        if t >= 1. {
             continue;
         }
         let (a, b) = (&awake.sims[i], &awake.sims[j]);
@@ -1348,6 +1348,24 @@ pub(super) fn trim_joint_paths<P: WorldPos3>(
         let arm = b.rotation.rotate(rb - b.center);
         let base = b.com_delta(a) - fixed;
         let gap = |p: Vec3, q: Quat| (base + p + q.rotate(arm)).length_squared();
+        // Carry is a second, independent slide after the stop. Once both
+        // ends stop together, reject a slide that would pull their anchors
+        // farther apart. The clipped primary collision still gets its impulse.
+        let trim_slide = |hits: &mut [Res<Option<SweepHit>>], p: Vec3, q: Quat| {
+            let carry = |idx: usize| hits[idx].ok().flatten().map_or(Vec3::ZERO, |h| h.carry);
+            let after = gap(p + (carry(j) - carry(i)), q);
+            if after > s.config.linear_slop * s.config.linear_slop && after > gap(p, q) {
+                for idx in [i, j] {
+                    if let Ok(Some(h)) = &mut hits[idx] {
+                        h.carry = Vec3::ZERO;
+                    }
+                }
+            }
+        };
+        if solid_time[j] == t {
+            trim_slide(hits, vb_pos, vb_rot);
+            continue;
+        }
         let current = gap(vb_pos, vb_rot);
         if current <= s.config.linear_slop * s.config.linear_slop {
             continue;
@@ -1364,6 +1382,7 @@ pub(super) fn trim_joint_paths<P: WorldPos3>(
             states[j].delta_pos = p;
             states[j].delta_rot = q;
             solid_time[j] = t;
+            trim_slide(hits, p, q);
         }
     }
     Ok(())

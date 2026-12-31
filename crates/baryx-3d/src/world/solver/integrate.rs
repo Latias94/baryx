@@ -76,15 +76,7 @@ impl Budget {
         w = clamp_vec3_speed(w, cap);
         let w_max = max_f32(abs_f32(w.x), max_f32(abs_f32(w.y), abs_f32(w.z)));
         let m = self.inertia;
-        if self.motion.gyro
-            && w != Vec3::ZERO
-            && w_max <= QUARANTINE_VELOCITY_LIMIT
-            && (self.bits >> 3).count_ones() < 2
-            && m.xx > 0.
-            && m.yy > 0.
-            && m.zz > 0.
-            && (m.xx != m.yy || m.yy != m.zz || m.xy != 0. || m.xz != 0. || m.yz != 0.)
-        {
+        if self.precesses() && w != Vec3::ZERO && w_max <= QUARANTINE_VELOCITY_LIMIT {
             let q = rotation * self.rotation;
             if self.bits & 56 == 0 {
                 w = q.rotate(gyro(m, q.inv_rotate(w), h));
@@ -98,6 +90,25 @@ impl Budget {
             }
         }
         w.flush_subnormal()
+    }
+
+    pub(super) fn precesses(&self) -> bool {
+        let m = self.inertia;
+        self.motion.gyro
+            && (self.bits >> 3).count_ones() < 2
+            && m.xx > 0.
+            && m.yy > 0.
+            && m.zz > 0.
+            && !isotropic(m)
+    }
+
+    // Only an explicit override can exceed the default quarter turn per
+    // increment. Reserve for impulses from constraints, not just free spin.
+    pub(super) fn multipart(&self) -> bool {
+        !self.kinematic
+            && self.bits & 56 != 56
+            && self.motion.angular != f32::MAX
+            && self.motion.angular * self.h > ::core::f32::consts::FRAC_PI_2
     }
 
     #[inline]
@@ -147,6 +158,10 @@ impl Budget {
                 v.lin_vel = travel_velocity;
             }
             v.ang_vel = clamp_vec3_speed(v.ang_vel, self.angular_cap());
+            if self.multipart() && rotation_parts(v.ang_vel.length() * self.h).is_err() {
+                step::quarantine(v);
+                return false;
+            }
             v.delta_pos += travel_velocity * self.h;
         } else {
             v.delta_pos += v.lin_vel * self.h;

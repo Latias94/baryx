@@ -485,3 +485,255 @@ fn independent_face_matches_general_response_and_event_bits() {
         }
     }
 }
+
+fn brick_scene(mode: SimdMode, bullet: bool) -> (World3d, BodyId) {
+    let f = f32::from_bits;
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            simd_mode: mode,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (p, h) in [
+        (Vec3::new(0., -0.5, 0.), Vec3::new(256., 0.5, 256.)),
+        (Vec3::new(0., 10., 3.), Vec3::new(30., 10., 1.)),
+    ] {
+        let id = w.create_body(BodyDesc3d::static_at(p)).unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(h).unwrap())),
+        )
+        .unwrap();
+    }
+    let id = w
+        .create_body(BodyDesc3d {
+            rotation: Quat::from_xyzw(f(0x3cf40c48), f(0x3c60cf58), f(0x3befe468), f(0x3f7fdafc)),
+            linear_velocity: Vec3::new(f(0x3d415f86), f(0xbb1f6129), f(0x3e09ac3b)) * 60.,
+            angular_velocity: Vec3::new(f(0xbdb469c4), f(0xbeb01c4f), f(0xbd88cb90)) * 60.,
+            ..BodyDesc3d::dynamic_at(
+                Vec3::new(0., 10., 3.) - Vec3::new(f(0x404c9ec7), f(0x411c7fa0), f(0x3f9f01ea)),
+            )
+        })
+        .unwrap();
+    w.attach_shape(
+        id,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.399, 0.2, 0.22)).unwrap(),
+        )),
+    )
+    .unwrap();
+    if bullet {
+        let b = w
+            .create_body(BodyDesc3d {
+                is_bullet: true,
+                ..BodyDesc3d::dynamic_at(Vec3::splat(50.))
+            })
+            .unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.14).unwrap())),
+        )
+        .unwrap();
+    }
+    (w, id)
+}
+
+#[test]
+fn rotating_brick_cannot_enter_rear_wall_after_floor_contact() {
+    for bullet in [false, true] {
+        let (mut world, id) = brick_scene(SimdMode::Scalar4, bullet);
+        for _ in 0..8 {
+            world.step(1. / 60.).unwrap();
+            let pose = world.body_transform(id).unwrap();
+            let bounds = Shape3d::Box(Box3d::try_new(Vec3::new(0.399, 0.2, 0.22)).unwrap())
+                .compute_aabb(pose.into());
+            assert!(
+                bounds.max.z <= 2.005 && bounds.min.y >= -0.005,
+                "bullet={bullet} {bounds:?}"
+            );
+            assert!(world.events().quarantined.is_empty());
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn rotating_brick_replays_across_widths_and_workers_without_allocations() {
+    extern crate std;
+    let isolated = std::env::args().any(|arg| arg == "--exact");
+    let mut expected = None;
+    for workers in 1..=16 {
+        let pool = ResidentThreadPool::new(workers);
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            let (mut world, _) = brick_scene(mode, false);
+            let mut snap = World3dSnapshot::default();
+            world.capture_snapshot(&mut snap);
+            for step in 0..4 {
+                let before = COUNTER.counts();
+                world.restore_snapshot(&snap).unwrap();
+                world.step_with_scheduler(1. / 60., &pool).unwrap();
+                if isolated && step >= 2 {
+                    assert_eq!(before, COUNTER.counts());
+                }
+                let digest = world.state_digest(DigestMode::ExactInternal).unwrap();
+                assert_eq!(*expected.get_or_insert(digest), digest);
+            }
+        }
+    }
+}
+
+#[test]
+fn rotation_radius_tracks_only_the_perpendicular_core() {
+    let (w, id) = brick_scene(SimdMode::Scalar4, false);
+    let mut sim = *w.s.sim(w.s.slot(id).unwrap());
+    sim.rotation = Quat::IDENTITY;
+    sim.center = Vec3::X * 0.25;
+    let mut d = ShapeDesc3d::new(Shape3d::Sphere(
+        Sphere3d::try_new_at(Vec3::X * 0.125, 0.4).unwrap(),
+    ));
+    d.local_transform.p = Vec3::X * 0.125;
+    assert_eq!(rotation_radius(&sim, &d, Vec3::Z), 0.);
+    d.local_transform.p = sim.center;
+    assert_eq!(rotation_radius(&sim, &d, Vec3::Z), 0.125);
+    assert_eq!(rotation_radius(&sim, &d, Vec3::X), 0.);
+    d.shape = Shape3d::Capsule(Capsule3d::try_vertical(0.35, 0.15).unwrap());
+    assert_eq!(rotation_radius(&sim, &d, Vec3::Y), 0.);
+    assert_eq!(rotation_radius(&sim, &d, Vec3::Z), 0.35);
+    let arc = |axis| [(Vec3::ZERO, Quat::from_axis_angle(axis, 0.7))];
+    assert_eq!(sampled_travel(&sim, &d, &arc(Vec3::Y)), 0.);
+    assert!(sampled_travel(&sim, &d, &arc(Vec3::Z)) > 0.24);
+    let points = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].map(|v| v * 0.32);
+    d.shape = Shape3d::ConvexHull(ConvexHull3d::try_from_points(&points, 0.).unwrap().into());
+    assert!((rotation_radius(&sim, &d, Vec3::Y) - 0.32).abs() < 1e-6);
+    d.shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap());
+    let threshold = sweep_threshold(&d.shape);
+    let spin = |axis| sampled_travel(&sim, &d, &[(Vec3::ZERO, Quat::from_axis_angle(axis, 0.2))]);
+    assert!(spin(Vec3::Y) < threshold && spin(Vec3::Z) > threshold);
+}
+
+#[test]
+fn switching_support_requires_a_finite_face() {
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::new(1., 0.1, 0.1)).unwrap());
+    let query = Support {
+        shape: &shape,
+        arm: Vec3::ZERO,
+        base: Quat::from_axis_angle(Vec3::Z, -0.6),
+    };
+    let gap = -0.001;
+    let start = Transform3 {
+        p: Vec3::Y * (query.height(Quat::IDENTITY, -Vec3::Y) + gap),
+        q: query.base,
+    };
+    let check = |width| {
+        let hit = geom::sweep::cast_shape_about_pivot_3d(
+            query.shape,
+            start,
+            -Vec3::Y * 0.53,
+            Vec3::Z * 0.7,
+            query.arm,
+            &Shape3d::Box(Box3d::try_new(Vec3::new(width, 0.1, 2.)).unwrap()),
+            Transform3 {
+                p: Vec3::new(0.9, -0.1, 0.),
+                q: Quat::IDENTITY,
+            },
+            1.,
+            SimdMode::Scalar4,
+        )
+        .unwrap();
+        assert_ne!(hit.status, ShapeCastStatus::IterationCap);
+        (hit.status == ShapeCastStatus::Hit).then_some(hit)
+    };
+    let edge = check(1.5).unwrap();
+    assert!(
+        (0.95..0.96).contains(&edge.fraction) && (edge.witness_query.x + 0.6).abs() < 0.001,
+        "{edge:?}"
+    );
+    let hit = check(3.).unwrap();
+    assert!(
+        (0.86..0.95).contains(&hit.fraction) && hit.witness_query.x < -0.9,
+        "{hit:?}"
+    );
+    assert!(check(0.3).is_none());
+}
+
+#[test]
+fn axial_spin_skips_sweeps_but_a_clear_endpoint_does_not_hide_a_mid_arc_impact() {
+    for (shape, angle) in [
+        (
+            Shape3d::Capsule(Capsule3d::try_vertical(0.35, 0.15).unwrap()),
+            0.9,
+        ),
+        (
+            Shape3d::Box(Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap()),
+            0.2,
+        ),
+    ] {
+        let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+        let slot = w.s.slot(id).unwrap();
+        let sim = w.s.sim(slot);
+        let needs = |axis| {
+            World3dCore::body_needs_sweep(
+                sim,
+                &BodyState3d {
+                    delta_rot: Quat::from_axis_angle(axis, angle),
+                    ang_vel: axis * (angle * 60.),
+                    ..Default::default()
+                },
+                slot,
+                &w.s.shapes,
+                &w.solver,
+                1. / 60.,
+            )
+        };
+        assert!(!needs(Vec3::Y));
+        assert!(needs(Vec3::Z));
+    }
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let wall = w
+        .create_body(BodyDesc3d::static_at(Vec3::X * 0.66))
+        .unwrap();
+    w.attach_shape(
+        wall,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.005, 1., 1.)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap());
+    let rotation = Quat::from_axis_angle(Vec3::Z, 0.8);
+    let delta_rot = Quat::from_axis_angle(Vec3::Z, 1.5);
+    for q in [rotation, delta_rot * rotation] {
+        assert!(shape.compute_aabb(Transform3 { p: Vec3::ZERO, q }).max.x < 0.655);
+    }
+    let id = w
+        .create_body(BodyDesc3d {
+            rotation,
+            ..BodyDesc3d::dynamic_at(Vec3::ZERO)
+        })
+        .unwrap();
+    w.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+    w.publish_with(&InlineScheduler).unwrap();
+    let sim = *w.s.sim(w.s.slot(id).unwrap());
+    let v = BodyState3d {
+        delta_rot,
+        ..Default::default()
+    };
+    let hit = w
+        .search_ordered(&sim, &v, &AllowAllContactFilter, None, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !hit.capped && (0.1..0.3).contains(&hit.time),
+        "{}",
+        hit.time
+    );
+}

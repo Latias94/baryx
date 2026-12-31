@@ -12,6 +12,8 @@ mod carried;
 #[cfg(test)]
 mod hook_regressions;
 mod pipeline;
+#[cfg(test)]
+mod reentry_tests;
 mod response;
 mod search;
 mod static_sweep;
@@ -23,7 +25,7 @@ mod toi;
 
 use pipeline::sample_path;
 use toi::*;
-pub(super) use toi::{path_threshold, sweep_threshold};
+pub(super) use toi::{path_threshold, rotation_radius, sweep_threshold, turn};
 
 #[derive(Clone, Copy)]
 pub(super) enum SensorLeg {
@@ -89,13 +91,15 @@ pub(super) struct CcdImpact {
     pub impulse: ContactImpulse3d,
 }
 
+type StaticResult = (f32, Res<[Option<ImpactSeed>; 2]>);
+
 #[derive(Default)]
 pub(super) struct CcdScratch {
     moving: MovingShapes,
     states: Vec<BodyState3d>,
     hits: Vec<Res<Option<SweepHit>>>,
     // Same dense indices as the finalize proxies. A tangent recast can add a second impact.
-    static_impacts: Vec<Res<[Option<ImpactSeed>; 2]>>,
+    static_impacts: Vec<StaticResult>,
     order: BinaryHeap<Reverse<SweepOrder>>,
     clamped: Vec<bool>,
     solid_time: Vec<f32>,
@@ -202,21 +206,24 @@ pub(super) fn sampled_travel<P: WorldPos3>(
 ) -> f32 {
     let (_, start) = sweep_frame(body, d);
     let arm = body.rotation.rotate(d.local_transform.p - body.center);
-    sweep_path::<false>(&d.shape, start, arm, path.iter().copied()).travel
+    sweep_path::<false>(&d.shape, start, arm, path.iter().copied(), |spin| {
+        rotation_radius(body, d, spin)
+    })
+    .travel
 }
 // Each solver increment takes the short rotation arc. The rotated shape at
 // both endpoints bounds the chord of every point. For a point at radius r,
 // the sagitta is at most r * sin(half_angle)^2 for angles up to pi.
-fn swept_shape(shape: &Shape3d, start: Transform3, arm: Vec3, path: &[(Vec3, Quat)]) -> SweptShape {
-    swept_points(shape, start, arm, path.iter().copied())
-}
-fn swept_points(
-    shape: &Shape3d,
+fn swept_points<P: WorldPos3>(
+    body: &BodySim3d<P>,
+    d: &ShapeDesc3d,
     start: Transform3,
     arm: Vec3,
     path: impl Iterator<Item = Pose>,
 ) -> SweptShape {
-    sweep_path::<true>(shape, start, arm, path)
+    sweep_path::<true>(&d.shape, start, arm, path, |spin| {
+        rotation_radius(body, d, spin)
+    })
 }
 
 // Eligibility needs only the arc length. Use the same radius and accumulation
@@ -226,8 +233,13 @@ fn sweep_path<const BOUNDS: bool>(
     start: Transform3,
     arm: Vec3,
     path: impl Iterator<Item = Pose>,
+    radius: impl Fn(Vec3) -> f32,
 ) -> SweptShape {
-    let base = shape.compute_aabb(start);
+    let base = if BOUNDS {
+        shape.compute_aabb(start)
+    } else {
+        Aabb3::new(Vec3::ZERO, Vec3::ZERO)
+    };
     let mut out = SweptShape {
         bounds: base,
         travel: 0.,
@@ -235,17 +247,16 @@ fn sweep_path<const BOUNDS: bool>(
     let (mut p, mut q, mut previous) = (Vec3::ZERO, Quat::IDENTITY, base);
     let mut local = base;
     let sphere_at_pivot = sphere_at_pivot(shape, arm);
-    let mut radius = None;
+    let mut total_angle = 0.;
     for (next, rotation) in path {
         let mut pad = 0.;
         if !sphere_at_pivot && rotation != q {
-            let r = *radius.get_or_insert_with(|| {
-                let pivot = start.p - arm;
-                (base.min - pivot)
-                    .abs()
-                    .max((base.max - pivot).abs())
-                    .length()
-            });
+            let spin = turn(q, rotation);
+            let angle = spin.length();
+            let r = radius(q.inv_rotate(spin));
+            if r > 0. {
+                total_angle += angle;
+            }
             if BOUNDS {
                 let arc = rotation * q.conjugate();
                 let sin2 = Vec3::new(arc.x, arc.y, arc.z).length_squared();
@@ -256,7 +267,7 @@ fn sweep_path<const BOUNDS: bool>(
                 });
                 pad = r * (sin2 + 8. * f32::EPSILON);
             }
-            out.travel += r * turn(q, rotation).length();
+            out.travel += r * angle;
         }
         if BOUNDS {
             let endpoint = Aabb3::new(local.min + next, local.max + next);
@@ -267,6 +278,10 @@ fn sweep_path<const BOUNDS: bool>(
         }
         out.travel += (next - p).length();
         (p, q) = (next, rotation);
+    }
+    // Keep the large-arc eligibility guard in cached and uncached searches.
+    if total_angle >= 0.25 && !shape.is_concave() {
+        out.travel = max_f32(out.travel, sweep_threshold(shape));
     }
     out
 }
@@ -482,7 +497,7 @@ impl MovingShapes {
             let arm = b.rotation.rotate(d.local_transform.p - b.center);
             let single = [(v.delta_pos, v.delta_rot)];
             let points = if path.is_empty() { &single[..] } else { path };
-            let swept = swept_shape(&d.shape, start, arm, points);
+            let swept = swept_points(b, d, start, arm, points.iter().copied());
             let bounds = Aabb3::from_f64_offset(swept.bounds, origin);
             if !bounds.min.is_finite() || !bounds.max.is_finite() {
                 return None;

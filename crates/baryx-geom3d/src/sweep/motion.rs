@@ -19,17 +19,24 @@ use baryx_foundation::{
 };
 use core::cmp::Ordering;
 
-// A sphere sweeps only its center. The cross product includes the exact
-// perpendicular lever arm without dividing by a possibly tiny angular speed.
+// Only the segment of a capsule and the center of a sphere rotate.
+// Evaluate their levers at the normalized right limit, including the pivot.
 fn angular_speed(shape: &Shape3d, pose: Transform3, omega: Vec3, arm: Vec3, radius: f32) -> f64 {
-    if let Shape3d::Sphere(s) = shape.baked() {
+    if omega == Vec3::ZERO {
+        return 0.;
+    }
+    let speed = |v| {
         wide(omega)
-            .cross(wide(arm) + rotate(pose.q, wide(s.center)))
+            .cross(wide(arm) + rotate(pose.q.normalize(), wide(v)))
             .length()
-    } else {
-        wide(omega).length() * f64::from(radius)
+    };
+    match shape.baked() {
+        Shape3d::Sphere(s) => speed(s.center),
+        Shape3d::Capsule(c) => max_f64(speed(c.a), speed(c.b)),
+        _ => wide(omega).length() * f64::from(radius),
     }
 }
+
 impl Motion<'_> {
     pub(super) fn visit(&self, b: &Shape3d, mut emit: impl FnMut(ShapeCastHit3d)) {
         let mode = self.mode;
@@ -161,7 +168,7 @@ impl BoxArcPlanes {
     }
 }
 
-const EPS: f32 = 2.0e-6;
+pub(super) const EPS: f32 = 2.0e-6;
 pub(super) struct Motion<'a> {
     pub(super) mesh: Option<&'a crate::TriMesh3d>,
     shape: &'a Shape3d,
@@ -261,11 +268,14 @@ impl<'a> Motion<'a> {
     // The raw quaternion is used only at t=0. The cross-product rotation
     // formula is I + |q|^2 (R - I), so normalizing can move a point by
     // up to 2 * abs(1 - |q|^2) * radius, even with an infinitesimal spin.
-    fn initial_rotation_defect(&self) -> f64 {
-        let q = self.start.q;
+    fn rotation_defect(q: Quat, radius: f32) -> f64 {
         let [x, y, z, w] = [q.x, q.y, q.z, q.w].map(f64::from);
         let norm_sq = (x * x + y * y) + (z * z + w * w);
-        2. * (1. - norm_sq).abs() * f64::from(self.radius)
+        2. * (1. - norm_sq).abs() * f64::from(radius)
+    }
+
+    fn initial_rotation_defect(&self) -> f64 {
+        Self::rotation_defect(self.start.q, self.radius)
     }
 
     fn rotation_at(&self, angle: f32, t: f64) -> (Quat, Vec3) {
@@ -299,6 +309,7 @@ impl<'a> Motion<'a> {
         let spherical = rotating && phi >= core::f64::consts::PI;
         let sagitta = if rotating && !spherical {
             min_f64(radius, phi * phi * 0.125 * radius + f64::from(EPS))
+                + self.initial_rotation_defect()
         } else {
             0.
         };
@@ -359,16 +370,31 @@ impl<'a> Motion<'a> {
             inner: convex(self.shape, self.mode)?,
             extra: self.options.extra_convex_radius,
         };
-        let initial_n = unit_or(self.target.q.rotate(h.normal), Vec3::Y);
         let angle = self.angular.length();
         let target_angle = self.target_angular.length();
+        let raw_n = unit_or(self.target.q.rotate(h.normal), Vec3::Y);
+        let initial_n = if target_angle > 0. && self.end > 0. {
+            unit_or(self.target.q.normalize().rotate(h.normal), Vec3::Y)
+        } else {
+            raw_n
+        };
+        let start_q = if angle > 0. && self.end > 0. {
+            self.start.q.normalize()
+        } else {
+            self.start.q
+        };
+        let support =
+            |q: Quat, n: Vec3| q.rotate(shape.support(q.inv_rotate(-n))) - n * shape.radius();
         let motion = wide(self.d);
         // In the target pivot frame the arm and plane normal co-rotate, so
         // their dot product is invariant even when the plane origin moves.
         let pivot = self.target_position - wide(self.target_arm);
         let offset = f64::from(h.offset) + wide(self.target_arm).dot(wide(initial_n));
         let spin = angular_speed(self.shape, self.start, self.angular, self.arm, self.radius);
-        let speed = if target_angle == 0.0 {
+        let fixed_normal = self.target_angular.cross(initial_n) == Vec3::ZERO;
+        let fixed_height =
+            fixed_normal && (spin == 0. || self.angular.cross(initial_n) == Vec3::ZERO);
+        let speed = if fixed_normal {
             let transverse = wide(self.angular).cross(wide(initial_n)).length();
             let projected = if angle > 0.0 {
                 spin * transverse / wide(self.angular).length()
@@ -389,12 +415,12 @@ impl<'a> Motion<'a> {
         let mut t = 0.;
         let mut last = None;
         for _ in 0..self.iterations {
-            let dq = if angle == 0. {
-                Quat::IDENTITY
+            let (q, arm) = if t == 0. {
+                (start_q, self.arm)
             } else {
-                Quat::from_axis_angle(self.angular.normalize_or_zero(), (angle as f64 * t) as f32)
+                self.rotation_at(angle, t)
             };
-            let n = if target_angle > 0.0 && t > 0.0 {
+            let mut n = if target_angle > 0.0 && t > 0.0 {
                 let rot = Quat::from_axis_angle(
                     self.target_angular.normalize_or_zero(),
                     (f64::from(target_angle) * t) as f32,
@@ -403,13 +429,19 @@ impl<'a> Motion<'a> {
             } else {
                 initial_n
             };
-            let q = dq * self.start.q;
-            let arm = dq.rotate(self.arm);
-            let v = q.rotate(shape.support(q.inv_rotate(-n))) - n * shape.radius();
-            let mut x = wide(self.start.p) + motion * t + wide(arm - self.arm) + wide(v);
+            let v = support(q, n);
+            let mut x = wide(self.start.p) + motion * t + (wide(arm) - wide(self.arm)) + wide(v);
             let mut gap = (x - pivot).dot(wide(n)) - offset;
-            if target_angle == 0. && (spin == 0. || self.angular.cross(n) == Vec3::ZERO) && gap > 0.
-            {
+            // Preserve an existing overlap at the caller's raw pose. All
+            // analytic motion bounds start at the normalized right limit.
+            if t == 0. && (initial_n != raw_n || start_q != self.start.q) {
+                let raw = wide(self.start.p) + wide(support(self.start.q, raw_n));
+                let raw_gap = (raw - self.target_position).dot(wide(raw_n)) - f64::from(h.offset);
+                if raw_gap < 0. {
+                    (n, x, gap) = (raw_n, raw, raw_gap);
+                }
+            }
+            if fixed_height && gap > 0. {
                 if speed <= 0. || gap > speed * self.end as f64 {
                     return None;
                 }
@@ -422,7 +454,8 @@ impl<'a> Motion<'a> {
                         self.angular.normalize_or_zero(),
                         (angle as f64 * time) as f32,
                     );
-                    x += wide(rotation.rotate(arm + v) - (arm + v));
+                    let lever = arm + v;
+                    x += wide(rotation.rotate(lever) - lever);
                 }
                 x += motion * time;
                 gap = 0.;
@@ -437,11 +470,7 @@ impl<'a> Motion<'a> {
                 ShapeCastStatus::InitialOverlap
             } else if angle == 0. && target_angle == 0. && self.d == Vec3::ZERO {
                 ShapeCastStatus::ZeroMotion
-            // A rotating support can switch to another point on a tied face
-            // before the selected witness moves away. Keep the cast
-            // conservative whenever angular motion is present. The plane
-            // advancement above supplies the finite closing bound.
-            } else if t == 0. && angle == 0. && target_angle == 0. && n.dot(self.d) > 0. {
+            } else if t == 0. && fixed_height && n.dot(self.d) > 0. {
                 ShapeCastStatus::Separating
             } else {
                 ShapeCastStatus::Hit
@@ -782,11 +811,8 @@ impl<'a> Motion<'a> {
             && wide(self.angular).cross(motion) == DVec3::ZERO
             && wide(self.target_angular).cross(motion) == DVec3::ZERO;
         let mut endpoint = None;
-        let mut passing_back = false;
-        let mut cache = CastCache::default();
-        for iteration in 0..self.iterations {
+        let pose_at = |time| {
             let (q, arm) = self.rotation_at(angle, time);
-            let qa = Transform3 { p: Vec3::ZERO, q };
             let shift = motion * time + (wide(arm) - wide(self.arm));
             let mut relative = offset - shift;
             let mut target_q = self.target.q;
@@ -798,6 +824,15 @@ impl<'a> Motion<'a> {
                 relative += wide(dq.rotate(self.target_arm)) - wide(self.target_arm);
                 target_q = (dq * target_q).normalize();
             }
+            (q, arm, shift, relative, target_q)
+        };
+        let mut separating = None;
+        let mut right_limit = false;
+        let mut passing_back = false;
+        let mut cache = CastCache::default();
+        for iteration in 0..self.iterations {
+            let (q, arm, shift, relative, target_q) = pose_at(time);
+            let qa = Transform3 { p: Vec3::ZERO, q };
             let origin = start + shift;
             let tb = Transform3 {
                 p: narrow(relative),
@@ -919,8 +954,14 @@ impl<'a> Motion<'a> {
                         self.mode,
                     )
                 };
-                let speed =
-                    |anchor| (-m.normal).dot(self.d + self.angular.cross(arm + world(qa, anchor)));
+                let speed = |point: &crate::ManifoldPoint3d| {
+                    (-m.normal).dot(
+                        self.d + self.angular.cross(arm + world(qa, point.local_anchor_a))
+                            - self
+                                .target_angular
+                                .cross(self.target_arm + tb.q.rotate(point.local_anchor_b)),
+                    )
+                };
                 // Prefer a short lever arm among equally deep box witnesses.
                 // Breaking ties by feature alone can turn a centered impact on
                 // a shared vertex into a tipping impulse.
@@ -933,9 +974,7 @@ impl<'a> Motion<'a> {
                     let initial = if time == 0. {
                         (p.separation >= 0.)
                             .cmp(&(q.separation >= 0.))
-                            .then_with(|| {
-                                speed(p.local_anchor_a).total_cmp(&speed(q.local_anchor_a))
-                            })
+                            .then_with(|| speed(p).total_cmp(&speed(q)))
                     } else {
                         Ordering::Equal
                     };
@@ -1055,6 +1094,14 @@ impl<'a> Motion<'a> {
                 let r = tb.q.rotate(f.normal);
                 if back { -r } else { r }
             });
+            let initial = time == 0. || (right_limit && time == f64::MIN_POSITIVE);
+            let normal_speed = || {
+                n.dot(
+                    self.d + self.angular.cross(arm + x)
+                        - self.target_angular.cross(y - tb.p + self.target_arm),
+                )
+            };
+            let lifting = initial && normal_speed() > 0.;
             let status = if unresolved
                 || gap > EPS * 4.
                 || (!linear_toi
@@ -1065,16 +1112,11 @@ impl<'a> Motion<'a> {
                     && plane(n).0 > 0.)
             {
                 ShapeCastStatus::IterationCap
-            } else if time == 0. && gap < 0. {
+            } else if initial && gap < 0. {
                 ShapeCastStatus::InitialOverlap
             } else if angle == 0. && target_angle == 0. && self.d == Vec3::ZERO {
                 ShapeCastStatus::ZeroMotion
-            } else if time == 0.
-                && n.dot(
-                    self.d + self.angular.cross(arm + x)
-                        - self.target_angular.cross(y - tb.p + self.target_arm),
-                ) > 0.
-            {
+            } else if lifting {
                 ShapeCastStatus::Separating
             } else {
                 ShapeCastStatus::Hit
@@ -1102,11 +1144,71 @@ impl<'a> Motion<'a> {
             {
                 return None;
             }
-            if status != ShapeCastStatus::IterationCap {
+            // At zero the caller's raw pose is observable. On the open
+            // interval both levers, support planes and curvature must use
+            // the normalized pose. Reclassify a touching witness there
+            // before using its velocity, even on an invariant spin axis.
+            if time == 0.
+                && end > 0.
+                && gap.abs() <= 4. * EPS
+                && ((angle > 0. && self.start.q.normalize() != self.start.q)
+                    || (target_angle > 0. && self.target.q.normalize() != self.target.q))
+            {
+                last = Some(ShapeCastHit3d {
+                    status: ShapeCastStatus::IterationCap,
+                    ..hit
+                });
+                right_limit = true;
+                time = f64::MIN_POSITIVE;
+                continue;
+            }
+            if lifting
+                && end > 0.
+                && spin > 0.
+                && matches!(
+                    status,
+                    ShapeCastStatus::Separating | ShapeCastStatus::InitialOverlap
+                )
+            {
+                // A lifting witness says nothing about the next support feature.
+                // Certify an opening prefix, then resume the finite-shape cast.
+                separating = Some(hit);
+                last = Some(ShapeCastHit3d {
+                    status: ShapeCastStatus::IterationCap,
+                    ..hit
+                });
+                // A fixed normal sees no curvature from axial spin. The
+                // bound applies to every pair even when support changes.
+                let curvature = spin_a * wide(self.angular).cross(wide(n)).length()
+                    + spin_b * wide(self.target_angular).cross(wide(n)).length();
+                let Some(t) = super::opening_prefix(end, curvature, gap, |t| {
+                    let (q, _, _, rel, tq) = pose_at(t);
+                    support_plane(n, q, tq, rel).0
+                }) else {
+                    if status == ShapeCastStatus::InitialOverlap {
+                        return Some(hit);
+                    }
+                    break;
+                };
+                if t == end {
+                    return separating;
+                }
+                time = t;
+                continue;
+            }
+            // Just after departure a positive gap can be well inside the
+            // manifold tolerance. A certified support gap still permits
+            // advancement and is not a second impact.
+            let lower = plane(n).0;
+            if status != ShapeCastStatus::IterationCap
+                && !(separating.is_some() && lower > 0. && time < end && normal_speed() >= 0.)
+            {
                 return Some(hit);
             }
-            last = Some(hit);
-            let lower = plane(n).0;
+            last = Some(ShapeCastHit3d {
+                status: ShapeCastStatus::IterationCap,
+                ..hit
+            });
             if lower <= 0. {
                 break;
             }
@@ -1116,10 +1218,7 @@ impl<'a> Motion<'a> {
             // jump consumes the gap, sample the normalized right limit first.
             let lower = if time == 0. && (angle > 0. || target_angle > 0.) {
                 let target_defect = if target_angle > 0. {
-                    let tq = self.target.q;
-                    let [x, y, z, w] = [tq.x, tq.y, tq.z, tq.w].map(f64::from);
-                    let norm_sq = (x * x + y * y) + (z * z + w * w);
-                    2. * (1. - norm_sq).abs() * f64::from(self.target_full_radius)
+                    Self::rotation_defect(self.target.q, self.target_full_radius)
                 } else {
                     0.
                 };
@@ -1154,18 +1253,7 @@ impl<'a> Motion<'a> {
                 // Fix n for the whole interval. Both endpoint support minima
                 // bound every point, even if the minimizing support switches.
                 let (q_end, target_q_end, relative_end) = *endpoint.get_or_insert_with(|| {
-                    let (q, arm) = self.rotation_at(angle, end);
-                    let shift = motion * end + (wide(arm) - wide(self.arm));
-                    let mut rel = offset - shift;
-                    let mut tq = self.target.q;
-                    if target_angle > 0. && end > 0. {
-                        let dq = Quat::from_axis_angle(
-                            self.target_angular.normalize_or_zero(),
-                            (target_angle as f64 * end) as f32,
-                        );
-                        rel += wide(dq.rotate(self.target_arm)) - wide(self.target_arm);
-                        tq = (dq * tq).normalize();
-                    }
+                    let (q, _, _, rel, tq) = pose_at(end);
                     (q, tq, rel)
                 });
                 let lower_end = support_plane(n, q_end, target_q_end, relative_end).0;
@@ -1190,9 +1278,9 @@ impl<'a> Motion<'a> {
                 };
                 let sagitta = sag_a + sag_b;
                 if min_f64(lower, lower_end) - sagitta > f64::from(EPS) {
-                    return None;
+                    return separating;
                 }
-                if box_face.is_some() {
+                if box_face.is_some() || separating.is_some() {
                     // At normalized time u the support gap is at least
                     // (1-u)*lower + u*lower_end - 4*sag*u*(1-u).
                     // Use the lower tangent of this parabola, with both
@@ -1216,7 +1304,7 @@ impl<'a> Motion<'a> {
             }
             let speed = projected - motion.dot(axis);
             if speed <= 0. || time >= end || lower > (end - time) * speed + EPS as f64 {
-                return None;
+                return separating;
             }
             let next = min_f64((time + max_f64(lower / speed, chord_step)).next_down(), end);
             if next <= time {
@@ -1229,241 +1317,4 @@ impl<'a> Motion<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Box3d, Sphere3d};
-
-    #[test]
-    fn initial_norm_defect_cannot_skip_a_finite_triangle() {
-        let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.1, 1., 1.)).unwrap());
-        let mesh = crate::TriMesh3d::try_new(
-            alloc::vec![
-                Vec3::new(-1., 0., -4.),
-                Vec3::new(0., 0., 4.),
-                Vec3::new(1., 0., -4.)
-            ],
-            alloc::vec![[0, 1, 2]],
-        )
-        .unwrap();
-        let pose = Transform3 {
-            p: Vec3::Y * 0.9995,
-            q: Quat::from_xyzw(0., 0., 0.99975, 0.),
-        };
-        let mut cast = Motion::new(
-            &shape,
-            pose,
-            Vec3::X * 12.,
-            Vec3::Z * 0.02,
-            Transform3::IDENTITY,
-            1.,
-            128,
-            SimdMode::Scalar4,
-        )
-        .unwrap();
-        cast.mesh = Some(&mesh);
-        let hit = cast
-            .cast_face(mesh.surface_face(0), BackFaceMode::DoubleSided)
-            .unwrap();
-        assert_eq!(hit.fraction, 0.);
-        assert_ne!(hit.status, ShapeCastStatus::IterationCap);
-    }
-
-    #[test]
-    fn rotating_box_interior_matches_initial_gjk_witness() {
-        let half = Vec3::new(0.18, 0.65, 0.18);
-        let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
-        let mesh = crate::TriMesh3d::try_new(
-            alloc::vec![
-                Vec3::new(-2., 0., -2.),
-                Vec3::Z * 2.,
-                Vec3::new(2., 0., -2.)
-            ],
-            alloc::vec![[0, 1, 2]],
-        )
-        .unwrap();
-        let face = mesh.surface_face(0);
-        let side = BackFaceMode::DoubleSided;
-        for height in [0.64, -0.64] {
-            let pose = Transform3 {
-                p: Vec3::Y * height,
-                q: Quat::from_axis_angle(Vec3::X, 0.03),
-            };
-            let mut cast = Motion::new(
-                &shape,
-                pose,
-                -Vec3::Y * 0.02,
-                Vec3::Z * 0.04,
-                Transform3::IDENTITY,
-                1.,
-                128,
-                SimdMode::Scalar4,
-            )
-            .unwrap();
-            cast.mesh = Some(&mesh);
-            let tri = face.vertices.map(|v| wide(v) - wide(pose.p));
-            assert_eq!(
-                cast.box_arc_prefix(half, &tri, face.normal),
-                Some((0., true))
-            );
-            let oracle = cast
-                .advance(
-                    &ShapeSupport::Triangle(&face.vertices),
-                    None,
-                    Some(face),
-                    side,
-                    None,
-                )
-                .unwrap();
-            assert_eq!(oracle.status, ShapeCastStatus::InitialOverlap);
-            assert_eq!(cast.cast_face(face, side), Some(oracle));
-        }
-    }
-
-    #[test]
-    fn filtered_arc_only_suppresses_strict_initial_overlap() {
-        let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.2, 0.6, 0.15)).unwrap());
-        let mesh = crate::TriMesh3d::try_new(
-            alloc::vec![
-                Vec3::new(-2., 0., -2.),
-                Vec3::Z * 2.,
-                Vec3::new(2., 0., -2.)
-            ],
-            alloc::vec![[0, 1, 2]],
-        )
-        .unwrap();
-        let face = mesh.surface_face(0);
-        for height in [0.59, 0.6, 0.605, 0.65] {
-            let cast = Motion::new(
-                &shape,
-                Transform3 {
-                    p: Vec3::Y * height,
-                    ..Transform3::IDENTITY
-                },
-                -Vec3::Y * 0.02,
-                Vec3::Z * 0.03,
-                Transform3::IDENTITY,
-                1.,
-                128,
-                SimdMode::Scalar4,
-            )
-            .unwrap();
-            let side = BackFaceMode::DoubleSided;
-            let full = cast.cast_face(face, side);
-            let filtered = cast.cast_mesh_face(face, side, &mut BoxArcPlanes::default(), true);
-            if height < 0.6 {
-                assert_eq!(full.unwrap().status, ShapeCastStatus::InitialOverlap);
-                assert!(filtered.is_none());
-            } else {
-                assert_eq!(filtered, full);
-                assert_eq!(filtered.is_some(), height <= 0.605);
-            }
-        }
-    }
-
-    #[test]
-    fn short_arc_separation_is_certified_in_one_iteration() {
-        let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap());
-        let ground = Shape3d::Box(Box3d::try_new(Vec3::new(2., 0.1, 2.)).unwrap());
-        let cast = Motion::new(
-            &shape,
-            Transform3 {
-                p: Vec3::Y * 0.754,
-                ..Transform3::IDENTITY
-            },
-            Vec3::ZERO,
-            Vec3::Z * 0.01,
-            Transform3::IDENTITY,
-            1.,
-            1,
-            SimdMode::Scalar4,
-        )
-        .unwrap();
-        let bounds = cast.bounds();
-        assert!(bounds.min.y > 0.1 && bounds.max.x < 0.19);
-        cast.visit(&ground, |hit| panic!("separated arc returned {hit:?}"));
-    }
-
-    #[test]
-    fn eccentric_arc_keeps_interior_hits_with_clear_endpoints() {
-        let shape = Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap());
-        let arm = Quat::from_axis_angle(Vec3::Z, -0.6).rotate(-Vec3::Y);
-        let mut cast = Motion::new(
-            &shape,
-            Transform3 {
-                p: Vec3::Y * 1.04 + arm,
-                ..Transform3::IDENTITY
-            },
-            Vec3::ZERO,
-            Vec3::Z * 1.2,
-            Transform3::IDENTITY,
-            1.,
-            128,
-            SimdMode::Scalar4,
-        )
-        .unwrap();
-        cast.arm = arm;
-        cast.radius += arm.length();
-        assert!(cast.bounds().min.y <= -0.06);
-        let ground = Shape3d::Box(Box3d::try_new(Vec3::new(2., 0.01, 2.)).unwrap());
-        let mut result = None;
-        cast.visit(&ground, |hit| result = Some(hit));
-        let hit = result.unwrap();
-        assert_eq!(hit.status, ShapeCastStatus::Hit);
-        assert!(hit.fraction > 0. && hit.fraction < 0.5);
-    }
-    #[test]
-    fn rotating_box_prefix_never_skips_a_sampled_penetration() {
-        use crate::sweep::tests::{rand_quat, rf};
-        let mut state = 0x784b_055a;
-        let mut overlaps = 0;
-        for _ in 0..256 {
-            let half = Vec3::new(0.32, 0.12, 0.19);
-            let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
-            let pose = Transform3 {
-                p: Vec3::Y * rf(&mut state, 0.2, 0.7),
-                q: rand_quat(&mut state),
-            };
-            let omega = rand_quat(&mut state).rotate(Vec3::X) * rf(&mut state, 0.001, 3.);
-            let d = Vec3::new(0.1, rf(&mut state, -0.6, 0.1), 0.2);
-            let surface = Transform3 {
-                p: Vec3::ZERO,
-                q: rand_quat(&mut state),
-            };
-            let mut arc =
-                Motion::new(&shape, pose, d, omega, surface, 1., 4, SimdMode::Scalar4).unwrap();
-            arc.arm = rand_quat(&mut state).rotate(Vec3::X) * 0.13;
-            arc.radius += arc.arm.length();
-            let vertices = [
-                Vec3::new(-0.5, 0., -0.5),
-                Vec3::Z * 0.5,
-                Vec3::new(0.5, 0., -0.5),
-            ];
-            let tri = vertices.map(|v| crate::precision::rotate(surface.q, wide(v)) - wide(pose.p));
-            let prefix = arc.box_arc_prefix(half, &tri, Vec3::Y);
-            for i in 0..=32 {
-                let t = f64::from(i) / 32.;
-                let (q, arm) = arc.rotation_at(omega.length(), t);
-                let shift = wide(d) * t + (wide(arm) - wide(arc.arm));
-                // Independent static 13-axis slab test with a shrunken box to
-                // exclude cases that only touch its numerical tolerance band.
-                let sample = Motion {
-                    start: Transform3 { q, ..pose },
-                    d: Vec3::ZERO,
-                    ..arc
-                };
-                if sample
-                    .linear_box_time(half - Vec3::splat(1e-4), tri.map(|v| v - shift))
-                    .is_some()
-                {
-                    overlaps += 1;
-                    assert!(
-                        prefix.is_some_and(|(p, _)| p <= t),
-                        "prefix {prefix:?}, overlap at {t}"
-                    );
-                    break;
-                }
-            }
-        }
-        assert!(overlaps > 40);
-    }
-}
+mod tests;

@@ -2,6 +2,8 @@
 use super::*;
 use pipeline::trim_joint_paths;
 
+const STATIC_CHUNK: usize = 32;
+
 impl<P: WorldPos3> World3dCore<P> {
     // Keep the tick-start scene immutable until all searches and responses finish.
     pub(in crate::world) fn stage_static_sweeps(
@@ -34,28 +36,26 @@ impl<P: WorldPos3> World3dCore<P> {
         // Both kernels overwrite every cutoff. Only initialize newly grown slots.
         scratch.solid_time.resize(len, 1.);
         scratch.states.resize(len, BodyState3d::default());
-        scratch.static_impacts.resize(len, Ok([None; 2]));
+        scratch.static_impacts.resize(len, (1., Ok([None; 2])));
         let trim_joints = !self.s.links.is_empty() && !self.solver.tracks.bullets;
         if trim_joints {
             scratch.hits.resize(len, Ok(None));
-            for_each_dense_indexed(
+            for_each_dense_pair(
                 &mut scratch.states,
-                &mut scratch.solid_time,
                 &mut scratch.hits,
+                STATIC_CHUNK,
                 TaskKind::FinalizeBodies,
                 scheduler,
-                |base, states, times, hits| {
-                    for (k, ((v, time), slot)) in states.iter_mut().zip(times).zip(hits).enumerate()
-                    {
+                |base, states, hits| {
+                    for (k, (v, slot)) in states.iter_mut().zip(hits).enumerate() {
                         let i = base + k;
                         *v = awake.states[i];
                         *slot = scene.search_static(&awake.sims[i], v, dt);
-                        *time = slot.ok().flatten().map_or(1., |h| h.time);
                     }
                 },
             )?;
-            for hit in &scratch.hits {
-                (*hit)?;
+            for (time, hit) in scratch.solid_time.iter_mut().zip(&scratch.hits) {
+                *time = (*hit)?.map_or(1., |h| h.time);
             }
             trim_joint_paths(
                 &self.s,
@@ -65,16 +65,16 @@ impl<P: WorldPos3> World3dCore<P> {
                 &mut scratch.hits,
             )?;
             let hits = &scratch.hits;
-            for_each_dense_indexed(
+            for_each_dense_pair(
                 &mut scratch.states,
-                &mut scratch.solid_time,
                 &mut scratch.static_impacts,
+                STATIC_CHUNK,
                 TaskKind::FinalizeBodies,
                 scheduler,
-                |base, states, _, results| {
+                |base, states, results| {
                     for (k, (v, result)) in states.iter_mut().zip(results).enumerate() {
                         let i = base + k;
-                        *result = match hits[i] {
+                        result.1 = match hits[i] {
                             Ok(Some(hit)) => scene.resolve_static(&awake.sims[i], v, hit),
                             Ok(None) => Ok([None; 2]),
                             Err(e) => Err(e),
@@ -83,16 +83,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 },
             )?;
         } else {
-            for_each_dense_indexed(
+            for_each_dense_pair(
                 &mut scratch.states,
-                &mut scratch.solid_time,
                 &mut scratch.static_impacts,
+                STATIC_CHUNK,
                 TaskKind::FinalizeBodies,
                 scheduler,
-                |base, states, times, results| {
-                    for (k, ((v, time), result)) in
-                        states.iter_mut().zip(times).zip(results).enumerate()
-                    {
+                |base, states, results| {
+                    for (k, (v, (time, result))) in states.iter_mut().zip(results).enumerate() {
                         let i = base + k;
                         *v = awake.states[i];
                         *result = scene.sweep_static(&awake.sims[i], v, time, dt);
@@ -102,7 +100,10 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         // Publish the first and optional sliding impact together in awake order.
         let prev_contacts = self.s.contacts.pairs.len();
-        for result in &scratch.static_impacts {
+        for (cutoff, (time, result)) in scratch.solid_time.iter_mut().zip(&scratch.static_impacts) {
+            if !trim_joints {
+                *cutoff = *time;
+            }
             let pair = (*result)?;
             // A single hit per source against a static target gives distinct keys
             // even when every bullet shares a wall. An empty prefix proves novelty.
