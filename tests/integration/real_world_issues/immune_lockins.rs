@@ -224,11 +224,9 @@ fn box3d_175_pre_solve_reject_then_accept_contact_recycle_2d_3d() {
         let ball = w
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.25)))
             .unwrap();
-        w.attach_shape(
-            ball,
-            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.25).unwrap())),
-        )
-        .unwrap();
+        let mut ball_sd = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.25).unwrap()));
+        ball_sd.enable_contact_hooks = true;
+        w.attach_shape(ball, ball_sd).unwrap();
 
         let hook = ToggleHook2d(AtomicBool::new(true));
         w.step_with_hooks(DT, &baryx::d2::InlineScheduler, &hook)
@@ -268,11 +266,9 @@ fn box3d_175_pre_solve_reject_then_accept_contact_recycle_2d_3d() {
         let ball = w
             .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.25, 0.0)))
             .unwrap();
-        w.attach_shape(
-            ball,
-            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap())),
-        )
-        .unwrap();
+        let mut ball_sd = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap()));
+        ball_sd.enable_contact_hooks = true;
+        w.attach_shape(ball, ball_sd).unwrap();
 
         let hook = ToggleHook3d(AtomicBool::new(true));
         w.step_with_hooks(DT, &baryx::d3::InlineScheduler, &hook)

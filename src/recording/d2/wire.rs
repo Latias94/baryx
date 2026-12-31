@@ -293,7 +293,7 @@ pub(super) fn write_shape_desc_2d(
     w.finite_f32(d.tangent_speed)?;
     write_filter(w, d.filter)?;
     write_bool(w, d.is_sensor)?;
-    write_bool(w, d.enable_hit_events)?;
+    w.u8(u8::from(d.enable_hit_events) | (u8::from(d.enable_contact_hooks) << 1))?;
     w.u64(d.user_data)
 }
 
@@ -310,7 +310,12 @@ pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d
     let tangent_speed = r.finite_f32()?;
     let filter = read_filter(r)?;
     let is_sensor = read_bool(r)?;
-    let enable_hit_events = read_bool(r)?;
+    let flags = r.u8()?;
+    if flags & !0x03 != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let enable_hit_events = flags & 1 != 0;
+    let enable_contact_hooks = flags & 2 != 0;
     let user_data = r.u64()?;
     let mut d = ShapeDesc2d::new(shape);
     d.material_id = material;
@@ -327,6 +332,7 @@ pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d
     d.filter = filter;
     d.is_sensor = is_sensor;
     d.enable_hit_events = enable_hit_events;
+    d.enable_contact_hooks = enable_contact_hooks;
     d.user_data = user_data;
     Ok(d)
 }

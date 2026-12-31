@@ -385,12 +385,13 @@ pub(super) fn write_shape_desc_3d(
     w.finite_f32(d.tangent_speed)?;
     write_filter(w, d.filter)?;
     write_bool(w, d.is_sensor)?;
-    write_flags(
-        w,
-        d.enable_hit_events,
-        d.material_id != 0,
-        DESCRIPTOR_EXTENSION_BIT,
-    )?;
+    w.u8(u8::from(d.enable_hit_events)
+        | (u8::from(d.enable_contact_hooks) << 1)
+        | if d.material_id != 0 {
+            DESCRIPTOR_EXTENSION_BIT
+        } else {
+            0
+        })?;
     if d.material_id != 0 {
         w.u16(d.material_id)?;
     }
@@ -411,9 +412,13 @@ pub(super) fn read_shape_desc_3d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc3d
     d.tangent_speed = r.finite_f32()?;
     d.filter = read_filter(r)?;
     d.is_sensor = read_bool(r)?;
-    let (events, extended) = read_flags(r, DESCRIPTOR_EXTENSION_BIT)?;
-    d.enable_hit_events = events;
-    if extended {
+    let flags = r.u8()?;
+    if flags & !(0x03 | DESCRIPTOR_EXTENSION_BIT) != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    d.enable_hit_events = flags & 1 != 0;
+    d.enable_contact_hooks = flags & 2 != 0;
+    if flags & DESCRIPTOR_EXTENSION_BIT != 0 {
         d.material_id = r.u16()?;
         if d.material_id == 0 {
             return Err(PhysicsError::BinaryMalformed);

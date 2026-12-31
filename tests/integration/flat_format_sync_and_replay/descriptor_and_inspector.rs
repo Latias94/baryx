@@ -27,7 +27,12 @@ fn legacy_command_descriptors_use_defaults_and_reencode_verbatim() {
     else {
         panic!("unexpected legacy command sequence")
     };
-    assert!(desc.is_bullet && shapes[0].enable_hit_events && joint.collide_connected);
+    assert!(
+        desc.is_bullet
+            && shapes[0].enable_hit_events
+            && !shapes[0].enable_contact_hooks
+            && joint.collide_connected
+    );
     assert_eq!(desc.max_linear_velocity, f32::MAX);
     assert_eq!(desc.max_angular_velocity, f32::MAX);
     assert!(desc.apply_gyroscopic_force && !desc.enhanced_internal_edge_removal);
@@ -37,9 +42,9 @@ fn legacy_command_descriptors_use_defaults_and_reencode_verbatim() {
     let mut encoded = Vec::new();
     encode_commands_3d(&commands, &mut encoded).unwrap();
     assert_eq!(encoded, legacy);
-    for offset in [87, 178, 261] {
+    for (offset, bad) in [(87, 2u8), (178, 4u8), (261, 2u8)] {
         let mut invalid = legacy;
-        invalid[offset] = 2;
+        invalid[offset] = bad;
         assert_eq!(
             decode_commands_3d(&invalid),
             Err(PhysicsError::BinaryMalformed)
@@ -71,6 +76,7 @@ macro_rules! descriptor_replay {
             let mut shape = sphere();
             shape.material_id = 0x1234;
             shape.enable_hit_events = true;
+            shape.enable_contact_hooks = true;
             let mut joint = d3::JointDesc3d::distance(a, b, Default::default(), 0.5, 1.5);
             joint.break_impulse = Some(123.);
             joint.limit_spring = Some(d3::LimitSpring3d::new(8., 0.75));

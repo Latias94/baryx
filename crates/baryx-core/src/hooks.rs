@@ -1,5 +1,6 @@
 //! Shared deterministic contact-hook configuration and response types.
 
+use baryx_foundation::{error::PhysicsError, math::flush_subnormal_f32};
 use core::mem::{align_of, offset_of, size_of};
 
 /// Controls which solid contact pairs invoke Tier-2/3 `PhysicsHooks` callbacks.
@@ -95,6 +96,29 @@ impl ContactMassScale {
     pub fn is_identity(self) -> bool {
         self == Self::default()
     }
+
+    /// Validates finite nonnegative multipliers `<= max_scale` before canonicalizing `-0.0`
+    /// and flushing subnormals, ensuring tiny negative values (e.g. `-1e-25`) are rejected
+    /// identically across 2D and 3D instead of silently flushing to `+0.0`.
+    #[inline]
+    pub fn validate_and_normalize(self, max_scale: f32) -> Result<Self, PhysicsError> {
+        let check_one = |v: f32| -> Result<f32, PhysicsError> {
+            if !v.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            if v < 0.0 || v > max_scale {
+                return Err(PhysicsError::InvalidParameter);
+            }
+            Ok(flush_subnormal_f32(v))
+        };
+        Ok(Self {
+            inv_mass: [check_one(self.inv_mass[0])?, check_one(self.inv_mass[1])?],
+            inv_inertia: [
+                check_one(self.inv_inertia[0])?,
+                check_one(self.inv_inertia[1])?,
+            ],
+        })
+    }
 }
 
 #[cfg(test)]
@@ -115,5 +139,26 @@ mod tests {
         assert!(!ContactMassScale::new(-0.1, 1.0, 1.0, 1.0).is_valid());
         assert!(!ContactMassScale::new(f32::NAN, 1.0, 1.0, 1.0).is_valid());
         assert!(!ContactMassScale::new(f32::INFINITY, 1.0, 1.0, 1.0).is_valid());
+
+        // Validate ordering: tiny negative below flush threshold must be rejected before flush.
+        assert_eq!(
+            ContactMassScale::new(-1.0e-25, 1.0, 1.0, 1.0).validate_and_normalize(1.0e6),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(
+            ContactMassScale::new(f32::NAN, 1.0, 1.0, 1.0).validate_and_normalize(1.0e6),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(
+            ContactMassScale::new(2.0e6, 1.0, 1.0, 1.0).validate_and_normalize(1.0e6),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let norm = ContactMassScale::new(-0.0, 1.0e-25, 1.0e-20, 1.0)
+            .validate_and_normalize(1.0e6)
+            .unwrap();
+        assert_eq!(norm.inv_mass[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(norm.inv_mass[1].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(norm.inv_inertia[0], 1.0e-20);
+        assert_eq!(norm.inv_inertia[1], 1.0);
     }
 }

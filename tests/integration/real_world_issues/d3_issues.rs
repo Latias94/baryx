@@ -2012,7 +2012,9 @@ fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_3d() {
         let mut bd = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5, 0.0));
         bd.fixed_rotation = true;
         let crate_id = world.create_body(bd).unwrap();
-        world.attach_shape(crate_id, box_sd(0.5, 0.5, 0.5)).unwrap();
+        let mut crate_sd = box_sd(0.5, 0.5, 0.5);
+        crate_sd.enable_contact_hooks = true;
+        world.attach_shape(crate_id, crate_sd).unwrap();
 
         let hook = DynamicConveyor {
             friction_bits: AtomicU32::new(0.8_f32.to_bits()),

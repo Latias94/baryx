@@ -114,5 +114,6 @@ fn shape_eq(a: &ShapeDesc, b: &ShapeDesc) -> bool {
         && a.filter == b.filter
         && a.is_sensor == b.is_sensor
         && a.enable_hit_events == b.enable_hit_events
+        && a.enable_contact_hooks == b.enable_contact_hooks
         && a.user_data == b.user_data
 }

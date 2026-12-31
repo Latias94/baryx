@@ -1349,11 +1349,9 @@ fn parity_unified_break_limits_and_pull_step_hooks_2d_3d() {
     let b2 = w2
         .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.5)))
         .unwrap();
-    w2.attach_shape(
-        a2,
-        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(5.0, 0.5)).unwrap())),
-    )
-    .unwrap();
+    let mut floor2 = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(5.0, 0.5)).unwrap()));
+    floor2.enable_contact_hooks = true;
+    w2.attach_shape(a2, floor2).unwrap();
     w2.attach_shape(
         b2,
         ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
@@ -1390,13 +1388,11 @@ fn parity_unified_break_limits_and_pull_step_hooks_2d_3d() {
     let b3 = w3
         .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5, 0.0)))
         .unwrap();
-    w3.attach_shape(
-        a3,
-        ShapeDesc3d::new(Shape3d::Box(
-            Box3d::try_new(Vec3::new(5.0, 0.5, 5.0)).unwrap(),
-        )),
-    )
-    .unwrap();
+    let mut floor3 = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(5.0, 0.5, 5.0)).unwrap(),
+    ));
+    floor3.enable_contact_hooks = true;
+    w3.attach_shape(a3, floor3).unwrap();
     w3.attach_shape(
         b3,
         ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
@@ -1427,6 +1423,256 @@ fn parity_unified_break_limits_and_pull_step_hooks_2d_3d() {
     w3.step_with_hooks(DT, &InlineScheduler, &hooks3).unwrap();
     assert!(hooks3.0.load(Ordering::Relaxed) > 0);
     assert_eq!(w3.user_constraint_count(), 0);
+}
+
+#[test]
+fn parity_opt_in_contact_hooks_mass_scale_sensor_and_report_solved_2d_3d() {
+    use baryx::core::scheduler::InlineScheduler;
+    use baryx::d2::{
+        Box2d, ContactContext2d, ContactHookScope, ContactImpulse2d, ContactMassScale2d,
+        ContactResponseMode, PhysicsHooks2d, SolverContact2d,
+    };
+    use baryx::d3::{
+        Box3d, ContactContext3d, ContactImpulse3d, ContactMassScale3d, PhysicsHooks3d,
+        SolverContact3d,
+    };
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SymHooks {
+        scope: ContactHookScope,
+        mode: ContactResponseMode,
+        mass_scale: baryx::core::ContactMassScale,
+        report: bool,
+        modified: AtomicUsize,
+        solved: AtomicUsize,
+        nonzero_load: AtomicBool,
+    }
+    impl SymHooks {
+        fn new(
+            scope: ContactHookScope,
+            mode: ContactResponseMode,
+            mass_scale: baryx::core::ContactMassScale,
+            report: bool,
+        ) -> Self {
+            Self {
+                scope,
+                mode,
+                mass_scale,
+                report,
+                modified: AtomicUsize::new(0),
+                solved: AtomicUsize::new(0),
+                nonzero_load: AtomicBool::new(false),
+            }
+        }
+    }
+    impl PhysicsHooks2d for SymHooks {
+        fn hook_scope(&self) -> ContactHookScope {
+            self.scope
+        }
+        fn modify_solver_contacts(&self, _pair: ContactContext2d, out: &mut SolverContact2d) {
+            self.modified.fetch_add(1, Ordering::Relaxed);
+            out.mode = self.mode;
+            out.mass_scale = self.mass_scale;
+            out.report_solved = self.report;
+        }
+        fn on_contact_solved(&self, _pair: ContactContext2d, impulse: ContactImpulse2d) {
+            self.solved.fetch_add(1, Ordering::Relaxed);
+            if impulse.load > 0.0 {
+                self.nonzero_load.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    impl PhysicsHooks3d for SymHooks {
+        fn hook_scope(&self) -> ContactHookScope {
+            self.scope
+        }
+        fn modify_solver_contacts(&self, contact: &mut SolverContact3d) {
+            self.modified.fetch_add(1, Ordering::Relaxed);
+            contact.mode = self.mode;
+            contact.mass_scale = self.mass_scale;
+            contact.report_solved = self.report;
+        }
+        fn on_contact_solved(&self, _pair: ContactContext3d, impulse: ContactImpulse3d) {
+            self.solved.fetch_add(1, Ordering::Relaxed);
+            if impulse.load > 0.0 {
+                self.nonzero_load.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // 1. Default OptInShapes skips unflagged shapes; runtime toggle enables hooks & report_solved.
+    let mut w2 = World2d::new();
+    let f2 = w2.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let fs2 = w2
+        .attach_shape(
+            f2,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(5.0, 0.5)).unwrap())),
+        )
+        .unwrap();
+    let d2 = w2
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.95)))
+        .unwrap();
+    w2.attach_shape(
+        d2,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+
+    let mut w3 = World3d::new();
+    let f3 = w3.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let fs3 = w3
+        .attach_shape(
+            f3,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(5.0, 0.5, 5.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let d3 = w3
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.95, 0.0)))
+        .unwrap();
+    w3.attach_shape(
+        d3,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+
+    let opt_in_no_report = SymHooks::new(
+        ContactHookScope::OptInShapes,
+        ContactResponseMode::Solve,
+        ContactMassScale2d::default(),
+        false,
+    );
+    w2.step_with_hooks(DT, &InlineScheduler, &opt_in_no_report)
+        .unwrap();
+    w3.step_with_hooks(DT, &InlineScheduler, &opt_in_no_report)
+        .unwrap();
+    assert_eq!(opt_in_no_report.modified.load(Ordering::Relaxed), 0);
+    assert_eq!(opt_in_no_report.solved.load(Ordering::Relaxed), 0);
+
+    let all_no_report = SymHooks::new(
+        ContactHookScope::All,
+        ContactResponseMode::Solve,
+        ContactMassScale3d::default(),
+        false,
+    );
+    w2.step_with_hooks(DT, &InlineScheduler, &all_no_report)
+        .unwrap();
+    let m2 = all_no_report.modified.swap(0, Ordering::Relaxed);
+    w3.step_with_hooks(DT, &InlineScheduler, &all_no_report)
+        .unwrap();
+    let m3 = all_no_report.modified.load(Ordering::Relaxed);
+    assert!(m2 > 0 && m3 > 0);
+    assert_eq!(all_no_report.solved.load(Ordering::Relaxed), 0);
+
+    w2.set_shape_contact_hooks(fs2, true).unwrap();
+    w3.set_shape_contact_hooks(fs3, true).unwrap();
+    let opt_in_report = SymHooks::new(
+        ContactHookScope::OptInShapes,
+        ContactResponseMode::Solve,
+        ContactMassScale2d::default(),
+        true,
+    );
+    w2.step_with_hooks(DT, &InlineScheduler, &opt_in_report)
+        .unwrap();
+    assert!(opt_in_report.modified.swap(0, Ordering::Relaxed) > 0);
+    assert!(opt_in_report.solved.swap(0, Ordering::Relaxed) > 0);
+    assert!(opt_in_report.nonzero_load.swap(false, Ordering::Relaxed));
+    w3.step_with_hooks(DT, &InlineScheduler, &opt_in_report)
+        .unwrap();
+    assert!(opt_in_report.modified.load(Ordering::Relaxed) > 0);
+    assert!(opt_in_report.solved.load(Ordering::Relaxed) > 0);
+    assert!(opt_in_report.nonzero_load.load(Ordering::Relaxed));
+
+    // 2. ContactResponseMode::Sensor emits SensorEvent without blocking penetration in both 2D & 3D.
+    let sensor_hook = SymHooks::new(
+        ContactHookScope::OptInShapes,
+        ContactResponseMode::Sensor,
+        ContactMassScale2d::default(),
+        false,
+    );
+    let mut s2 = World2d::new();
+    let sf2 = s2.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let mut sfs2 = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(5.0, 0.5)).unwrap()));
+    sfs2.enable_contact_hooks = true;
+    s2.attach_shape(sf2, sfs2).unwrap();
+    let sb2 = s2
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.95)))
+        .unwrap();
+    s2.attach_shape(
+        sb2,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    s2.step_with_hooks(DT, &InlineScheduler, &sensor_hook)
+        .unwrap();
+    assert!(s2.events().sensors.iter().any(|e| e.entered));
+
+    let mut s3 = World3d::new();
+    let sf3 = s3.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut sfs3 = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(5.0, 0.5, 5.0)).unwrap(),
+    ));
+    sfs3.enable_contact_hooks = true;
+    s3.attach_shape(sf3, sfs3).unwrap();
+    let sb3 = s3
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.95, 0.0)))
+        .unwrap();
+    s3.attach_shape(
+        sb3,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    s3.step_with_hooks(DT, &InlineScheduler, &sensor_hook)
+        .unwrap();
+    assert!(s3.events().sensors.iter().any(|e| e.entered));
+
+    // 3. ContactMassScale [0.0, 1.0] keeps body A stationary while pushing body B in both 2D & 3D.
+    let one_sided = SymHooks::new(
+        ContactHookScope::OptInShapes,
+        ContactResponseMode::Solve,
+        ContactMassScale2d::new(0.0, 1.0, 0.0, 1.0),
+        false,
+    );
+    let mut m2w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();
+    let mut da2 = BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.0));
+    da2.linear_velocity = Vec2::new(4.0, 0.0);
+    let ma2 = m2w.create_body(da2).unwrap();
+    let mut msa2 = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap()));
+    msa2.enable_contact_hooks = true;
+    m2w.attach_shape(ma2, msa2).unwrap();
+    let mb2 = m2w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.95, 0.0)))
+        .unwrap();
+    m2w.attach_shape(
+        mb2,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    m2w.step_with_hooks(DT, &InlineScheduler, &one_sided)
+        .unwrap();
+    assert!((m2w.body_velocity(ma2).unwrap().0.x - 4.0).abs() < 1e-4);
+    assert!(m2w.body_velocity(mb2).unwrap().0.x > 3.0);
+
+    let mut m3w = World3d::try_with_config(Vec3::ZERO, Default::default()).unwrap();
+    let mut da3 = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.0, 0.0));
+    da3.linear_velocity = Vec3::new(4.0, 0.0, 0.0);
+    let ma3 = m3w.create_body(da3).unwrap();
+    let mut msa3 = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+    msa3.enable_contact_hooks = true;
+    m3w.attach_shape(ma3, msa3).unwrap();
+    let mb3 = m3w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.95, 0.0, 0.0)))
+        .unwrap();
+    m3w.attach_shape(
+        mb3,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    m3w.step_with_hooks(DT, &InlineScheduler, &one_sided)
+        .unwrap();
+    assert!((m3w.body_velocity(ma3).unwrap().0.x - 4.0).abs() < 1e-4);
+    assert!(m3w.body_velocity(mb3).unwrap().0.x > 3.0);
 }
 
 #[test]

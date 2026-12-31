@@ -276,8 +276,14 @@ mod public_reexport_tests {
         let _: crate::core::DebugColorMode = crate::core::DebugColorMode::MotionType;
         let _: crate::core::DebugShapeMode = crate::core::DebugShapeMode::Solid;
         let _: crate::core::DebugDrawFlags = crate::core::DebugDrawFlags::ALL;
+        let _: crate::core::ContactHookScope = crate::core::ContactHookScope::OptInShapes;
+        let _: crate::core::ContactResponseMode = crate::core::ContactResponseMode::Solve;
+        let _: crate::core::ContactMassScale = crate::core::ContactMassScale::default();
         #[cfg(feature = "2d")]
         {
+            let _: crate::d2::ContactHookScope = crate::d2::ContactHookScope::OptInShapes;
+            let _: crate::d2::ContactResponseMode = crate::d2::ContactResponseMode::Solve;
+            let _: crate::d2::ContactMassScale2d = crate::d2::ContactMassScale2d::default();
             let _: crate::d2::LockedAxes2d = crate::d2::LockedAxes2d::NONE;
             let _: crate::d2::DebugColorMode = crate::d2::DebugColorMode::Island;
             let _: crate::d2::DebugShapeMode = crate::d2::DebugShapeMode::SolidWithWireframe;
@@ -305,6 +311,9 @@ mod public_reexport_tests {
         }
         #[cfg(feature = "3d")]
         {
+            let _: crate::d3::ContactHookScope = crate::d3::ContactHookScope::OptInShapes;
+            let _: crate::d3::ContactResponseMode = crate::d3::ContactResponseMode::Solve;
+            let _: crate::d3::ContactMassScale3d = crate::d3::ContactMassScale3d::default();
             let _: crate::d3::DebugColorMode = crate::d3::DebugColorMode::ShapeType;
             let _: crate::d3::DebugShapeMode = crate::d3::DebugShapeMode::Solid;
             let _ = ::core::any::type_name::<crate::d3::WorldStats3d>();
