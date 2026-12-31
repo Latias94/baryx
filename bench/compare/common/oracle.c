@@ -151,7 +151,10 @@ static void joints(const Scene *s, const OrientedBox *ob, Quality *q) {
         q->anchor_mm = fmax(q->anchor_mm, 1000 * sqrt(d));
     }
     q->rms_mm = fmax(q->rms_mm, 1000 * sqrt(sum / s->fixture.joint_count));
-    if (q->rms_mm > 10 || q->anchor_mm > 50)
+    if (s->work == Ragdolls) {
+        if (q->rms_mm > 15 || q->anchor_mm > 60)
+            q->failure = "anchor RMS > 15 mm or maximum > 60 mm";
+    } else if (q->rms_mm > 10 || q->anchor_mm > 50)
         q->failure = "tail anchor RMS > 10 mm or maximum > 50 mm";
 }
 /* Terrain is a quantized ridge extruded along Z. Each column's triangles
@@ -261,9 +264,39 @@ static void container(Oracle *o, const Scene *s, Quality *q, unsigned tick, int 
     if (q->peak_mm > 25 || q->escapes)
         q->failure = "wall penetration > 25 mm or escape";
 }
+/* Cull by distance to the infinite line, then transform each finite ray into
+   the normalized post-step OBB frame. Static walls and floor participate too. */
+void check_churn(const Oracle *o, const Scene *s, Hit *hits, Quality *q) {
+    for (unsigned j = 0; j < s->fixture.queries.count; j++) {
+        const Query *ray = s->queries + j;
+        double dir[3] = {ray->direction[0], ray->direction[1], ray->direction[2]};
+        double norm = dot(dir, dir);
+        Expected e = {.distance = -1};
+        for (unsigned i = 0; i < s->fixture.body_count; i++) {
+            const OrientedBox *b = o->ob + i;
+            double p[3], origin[3], local[3];
+            for (int k = 0; k < 3; k++)
+                p[k] = ray->origin[k] - b->center[k];
+            if ((dot(p, p) - dot(b->half, b->half)) * norm > sq(dot(p, dir)) + 1e-10)
+                continue;
+            for (int k = 0; k < 3; k++) {
+                origin[k] = dot(p, b->axis[k]);
+                local[k] = dot(dir, b->axis[k]);
+            }
+            double t = ray_box(origin, local, b->half, ray->length);
+            if (t >= 0 && (e.distance < 0 || t < e.distance))
+                e.distance = t;
+        }
+        if (!check_hit(&e, hits + j, Raycast, &q->error_mm))
+            q->mismatches++;
+    }
+    if (q->mismatches)
+        q->failure = "post-step ray parity or distance mismatch";
+}
 void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_t tick, int tail, int last) {
     const Fixture *f = &s->fixture;
     unsigned n = f->body_count;
+    unsigned displaced = 0;
     q->awake = 0;
     for (unsigned i = 0; i < n; i++) {
         const State *v = states + i;
@@ -294,6 +327,32 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
         q->awake += !!v->awake;
         if (s->work == Sleeping && !!v->awake == !!d->start_asleep)
             q->failure = "wrong sleeping partition";
+        if (s->work == HullPile || s->work == CompoundPile || s->work == Ragdolls) {
+            if (p[1] < 0 || p[1] > 12 || fabs(p[0]) > 25 || fabs(p[2]) > 25) {
+                q->escapes++;
+                q->failure = "pile escape or floor fall-through";
+            }
+            if (s->work == HullPile && last) {
+                q->final_height = fmax(q->final_height, p[1]);
+                q->final_speed = fmax(q->final_speed, sqrt(speed));
+                if (tick >= 180 && (q->final_height > 5 || q->final_speed > 2) && !q->escapes)
+                    q->failure = "hull outside resting bounds (height > 5 m or speed > 2 m/s)";
+            }
+        }
+        if (s->work == DynamicWall) {
+            if (p[1] < 0) {
+                q->escapes++;
+                q->failure = "floor escape";
+            }
+            if (p[2] > s->bodies[1].pose.position[2] + s->bodies[1].shapes->half[2]) {
+                q->tunnels++;
+                q->failure = "tunnel past rear wall";
+            }
+            /* Ignore gravitational settling when counting momentum transfer. */
+            if (!d->is_bullet && sq((double)p[0] - d->pose.position[0]) +
+                                     sq((double)p[2] - d->pose.position[2]) > .01)
+                displaced++;
+        }
         if (s->work == Wall) {
             if (p[0] > -.009)
                 q->tunnels++;
@@ -353,7 +412,13 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
     }
     if (s->work == Stacks && tick == 60)
         o->settled = 1;
-    if (f->joint_count && tail)
+    if (s->work == DynamicWall) {
+        if (displaced > q->impacts)
+            q->impacts = displaced;
+        if (last && q->impacts < 20)
+            q->failure = "fewer than 20 bricks displaced over 0.1 m";
+    }
+    if (f->joint_count && (tail || s->work == Ragdolls))
         joints(s, o->ob, q);
     if (s->work == Tumbler)
         container(o, s, q, tick, last);

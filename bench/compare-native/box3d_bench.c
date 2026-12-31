@@ -5,9 +5,6 @@
 #include <string.h>
 #define DIM 3
 #define API(x) b3##x
-#define JOINT b3SphericalJointDef
-#define DEFAULT_JOINT b3DefaultSphericalJointDef
-#define CREATE_JOINT b3CreateSphericalJoint
 #define MATERIAL baseMaterial
 #define LABEL "box3d"
 typedef b3Vec3 Vector;

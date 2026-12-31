@@ -83,12 +83,15 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
         warm = 320;
     if (s->work == Tumbler && !quick && !soak)
         n = 720;
+    if (s->work == DynamicWall)
+        warm = 0; /* Include the initial impact. */
     if (s->work == Wall) {
         warm = 0;
         n = tail = 1;
     }
     const Fixture *f = &s->fixture;
     Oracle *o = oracle_create(s);
+    Hit *hits = f->queries.count ? calloc(f->queries.count, sizeof *hits) : NULL;
     State *states = calloc(f->body_count, sizeof *states);
     int ok = 0;
     unsigned changes = 0;
@@ -96,9 +99,11 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
     Quality *q = &r->quality;
     if (s->work == Tumbler)
         q->moving = 1;
-    if (!o || !states)
+    if (!o || !states || (f->queries.count && !hits))
         goto done;
     for (unsigned t = 1; t <= warm + n; t++) {
+        for (unsigned i = 0; i < f->queries.count; i++)
+            hits[i].distance = NAN;
         int count = commands(s, t);
         double start = now_ms();
         for (int i = 0; i < count; i++)
@@ -114,6 +119,10 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
             q->failure = "step rejected, quarantine or update error";
             goto failed;
         }
+        if (hits && !a->query(world, &f->queries, hits)) {
+            q->failure = "post-step ray batch rejected";
+            goto failed;
+        }
         if (t > warm)
             times[t - warm - 1] = now_ms() - start;
         memset(states, 0, sizeof *states * f->body_count);
@@ -122,6 +131,8 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
             goto failed;
         }
         observe(o, s, states, q, t, t > warm + n - tail, t == warm + n);
+        if (hits)
+            check_churn(o, s, hits, q);
         if (s->work == Rain) {
             if (!audit(s, a, world, q)) {
                 q->failure = "proxy enumeration failed";
@@ -137,11 +148,13 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
 failed:
     ok = 1;
 done:
+    free(hits);
     free(states);
     oracle_free(o);
     return ok;
 }
-static void run(Row *r, const Scenario *scenario, const Adapter *a, unsigned threads, int quick, int soak) {
+static void run(Row *r, const Scenario *scenario, const Adapter *a, unsigned threads, int quick, int soak,
+                uint32_t preset) {
     Scene s;
     r->status = "failed_setup";
     if (!generate(&s, scenario)) {
@@ -149,6 +162,7 @@ static void run(Row *r, const Scenario *scenario, const Adapter *a, unsigned thr
         dispose(&s);
         return;
     }
+    s.fixture.preset = preset;
     void *world = a->create(&s.fixture, threads, r->reason);
     if (!world) {
         if (!strncmp(r->reason, "missing:", 8))
@@ -159,8 +173,8 @@ static void run(Row *r, const Scenario *scenario, const Adapter *a, unsigned thr
             snprintf(r->reason, REASON_SIZE, "world construction failed");
     } else {
         unsigned batches = soak ? 31 : quick ? 3 : 9;
-        int ok = s.fixture.queries.count ? queries(&s, a, world, r, batches)
-                                         : simulate(&s, a, world, r, quick, soak);
+        int ok = scenario->work >= Rays ? queries(&s, a, world, r, batches)
+                                        : simulate(&s, a, world, r, quick, soak);
         if (!ok)
             snprintf(r->reason, REASON_SIZE, "measurement allocation or query execution failed");
         else if (r->quality.failure) {
@@ -182,23 +196,24 @@ static void quoted(const char *p) {
     putchar('"');
 }
 static void output(const Row *r, const Scenario *s, const Adapter *a, unsigned threads, const char *profile,
-                   int json) {
+                   int json, const char *preset) {
     const Quality *q = &r->quality;
     if (!json) {
-        printf("| %s | %s | %u | %s | %.4f | %.4f | %.2f | %s |\n", a->name, s->name, threads, r->status,
-               r->p50, r->p99, r->ns, r->reason);
+        printf("| %s | %s | %u | %s | %s | %.4f | %.4f | %.2f | %s |\n", a->name, s->name, threads, preset,
+               r->status, r->p50, r->p99, r->ns, r->reason);
         return;
     }
     printf("{\"version\":1,\"workload\":\"%s\",", s->work >= Rays ? "query" : "simulation");
-    printf("\"engine\":\"%s\",\"dimension\":%u,\"scenario\":\"%s\",\"threads\":%u,\"preset\":\"default\","
+    printf("\"engine\":\"%s\",\"dimension\":%u,\"scenario\":\"%s\",\"threads\":%u,\"preset\":\"%s\","
            "\"profile\":\"%s\",\"status\":\"%s\",\"samples\":%u,",
-           a->name, s->dimension, s->name, threads, profile, r->status, r->samples);
+           a->name, s->dimension, s->name, threads, preset, profile, r->status, r->samples);
     printf("\"p50_ms\":%.9g,\"p99_ms\":%.9g,\"mean_ms\":%.9g,\"mutation_us\":%.9g,\"ns_per_query\":%.9g,",
            r->p50, r->p99, r->mean, r->mutation, r->ns);
     printf(
         "\"quality\":{\"peak_pen_mm\":%.9g,\"tail_pen_mm\":%.9g,\"drift_m\":%.9g,\"top_drop_m\":%.9g,"
         "\"awake\":%u,\"anchor_rms_mm\":%.9g,\"max_anchor_mm\":%.9g,\"escapes\":%u,\"moving_fraction\":%.9g,",
         q->peak_mm, q->tail_mm, q->drift, q->drop, q->awake, q->rms_mm, q->anchor_mm, q->escapes, q->moving);
+    printf("\"final_max_height_m\":%.9g,\"final_max_speed_mps\":%.9g,", q->final_height, q->final_speed);
     printf("\"tunnels\":%u,\"impacts\":%u,\"normal_speed\":%.9g,\"stale_proxies\":%u,\"mismatches\":%u,\"max_"
            "error_mm\":%.9g},\"gate_reason\":",
            q->tunnels, q->impacts, q->speed, q->stale, q->mismatches, q->error_mm);
@@ -209,8 +224,8 @@ static int eq(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
 int benchmark_main(int argc, const char *const *argv, const Adapter *engines, size_t count) {
-    const char *name = NULL, *engine = "all", *suite = "core";
-    int soak = 0, json = 0, quick = 0, first = 1;
+    const char *name = NULL, *engine = "all", *suite = "core", *preset = "default";
+    int soak = 0, json = 0, quick = 0, first = 1, explicit_suite = 0;
     for (int i = 1; i < argc; i++) {
         if (eq(argv[i], "--json"))
             json = 1;
@@ -222,31 +237,39 @@ int benchmark_main(int argc, const char *const *argv, const Adapter *engines, si
             name = argv[++i];
         else if (eq(argv[i], "--engine") && i + 1 < argc)
             engine = argv[++i];
-        else if (eq(argv[i], "--suite") && i + 1 < argc)
+        else if (eq(argv[i], "--preset") && i + 1 < argc)
+            preset = argv[++i];
+        else if (eq(argv[i], "--suite") && i + 1 < argc) {
             suite = argv[++i];
-        else {
+            explicit_suite = 1;
+        } else {
             fprintf(stderr,
-                    "Usage: %s [--suite core|quick|queries|sim] [--scenario NAME] [--engine NAME] [--quick | "
+                    "Usage: %s [--suite core|quick|queries|sim|extended|all] [--preset default|matched] "
+                    "[--scenario NAME] [--engine NAME] [--quick | "
                     "--soak] [--json]\n",
                     argv[0]);
             return !eq(argv[i], "--help");
         }
     }
+    if (name && !explicit_suite)
+        suite = "all";
     quick |= eq(suite, "quick");
-    if ((quick && soak) ||
-        (!eq(suite, "quick") && !eq(suite, "core") && !eq(suite, "queries") && !eq(suite, "sim"))) {
-        fprintf(stderr, "Invalid profile or suite\n");
+    if ((quick && soak) || (!eq(preset, "default") && !eq(preset, "matched")) ||
+        (!eq(suite, "quick") && !eq(suite, "core") && !eq(suite, "queries") && !eq(suite, "sim") &&
+         !eq(suite, "extended") && !eq(suite, "all"))) {
+        fprintf(stderr, "Invalid profile, suite or preset\n");
         return 1;
     }
     if (json)
         puts("[");
     else
-        puts("| Engine | Scenario | Threads | Status | p50 ms | p99 ms | ns/query | Reason "
-             "|\n|---|---|---:|---|---:|---:|---:|---|");
+        puts("| Engine | Scenario | Threads | Preset | Status | p50 ms | p99 ms | ns/query | Reason "
+             "|\n|---|---|---:|---|---|---:|---:|---:|---|");
     for (size_t i = 0; i < scenario_count; i++) {
         const Scenario *s = scenarios + i;
-        if ((name && !eq(name, s->name)) || (eq(suite, "queries") && s->work < Rays) ||
-            (eq(suite, "sim") && s->work >= Rays))
+        if (((eq(suite, "core") || eq(suite, "quick")) && i >= CORE_COUNT) ||
+            (eq(suite, "extended") && i < CORE_COUNT) || (name && !eq(name, s->name)) ||
+            (eq(suite, "queries") && s->work < Rays) || (eq(suite, "sim") && s->work >= Rays))
             continue;
         for (size_t j = 0; j < count; j++) {
             const Adapter *a = engines + j;
@@ -255,11 +278,11 @@ int benchmark_main(int argc, const char *const *argv, const Adapter *engines, si
                 continue;
             for (unsigned threads = 1; threads <= s->threads; threads *= 8) {
                 Row r = {0};
-                run(&r, s, a, threads, quick, soak);
+                run(&r, s, a, threads, quick, soak, eq(preset, "matched") ? PresetMatched : PresetDefault);
                 if (json && !first)
                     puts(",");
                 first = 0;
-                output(&r, s, a, threads, quick ? "quick" : soak ? "soak" : "core", json);
+                output(&r, s, a, threads, quick ? "quick" : soak ? "soak" : "core", json, preset);
                 fflush(stdout);
             }
         }

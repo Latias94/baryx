@@ -63,11 +63,54 @@ def aggregate(rows):
     return groups, failures
 
 
+def quality_metric(row):
+    q = row.get("quality", {})
+    reason = row.get("gate_reason", "").lower()
+    if q.get("mismatches"):
+        return f"mis={q['mismatches']}"
+    for key in ("tunnels", "escapes", "stale_proxies"):
+        if q.get(key):
+            return f"{key}={q[key]}"
+    if "resting bounds" in reason and "final_max_speed_mps" in q:
+        return f"height={q['final_max_height_m']:g}m, speed={q['final_max_speed_mps']:g}m/s"
+    if "anchor" in reason or q.get("anchor_rms_mm") or q.get("max_anchor_mm"):
+        limit = 15 if "Ragdoll" in row["scenario"] else 10
+        if q.get("anchor_rms_mm", 0) > limit or not q.get("max_anchor_mm"):
+            return f"rms={q.get('anchor_rms_mm', 0):g}mm"
+        return f"max={q['max_anchor_mm']:g}mm"
+    if "drift" in reason and "drift_m" in q:
+        return f"drift={1000*q['drift_m']:.6g}mm"
+    if "drop" in reason and q.get("top_drop_m", 0) > .05:
+        return f"drop={1000*q['top_drop_m']:.6g}mm"
+    if "moving fraction" in reason and "moving_fraction" in q:
+        return f"moving={q['moving_fraction']:.2%}"
+    if "brick" in reason or "impact" in reason:
+        if q.get("normal_speed", 0) > .1:
+            return f"speed={q['normal_speed']:g}m/s"
+        return f"impacts={q.get('impacts', 0)}"
+    if q.get("tail_pen_mm") and "peak" not in reason:
+        return f"pen={q['tail_pen_mm']:g}mm"
+    if q.get("peak_pen_mm"):
+        return f"pen={q['peak_pen_mm']:g}mm"
+    return escape(row.get("gate_reason") or "quality gate")
+
+
+def rejection(row, query):
+    fields = ("ns_per_query",) if query else ("p50_ms", "p99_ms")
+    values = [row.get(field) for field in fields]
+    if row["status"] != "failed_quality" or not all(
+        isinstance(t, (float, int)) and math.isfinite(t) and t > 0 for t in values
+    ):
+        return STATUS[row["status"]]
+    timing = f"{values[0]:.2f}" if query else f"{values[0]:.4f} / {values[1]:.4f}"
+    return f"FAIL ({timing}; {quality_metric(row)})"
+
+
 def cell(rows, query):
     # A failed repeat disqualifies the complete entry. Never select just the passing runs.
-    rejected = [STATUS[r["status"]] for r in rows if r["status"] != "passed"]
+    rejected = [rejection(r, query) for r in rows if r["status"] != "passed"]
     if rejected:
-        return "/".join(sorted(set(rejected))), None
+        return "<br>".join(sorted(rejected)), None
     field = "ns_per_query" if query else "p50_ms"
     value = median(r[field] for r in rows)
     if query:
