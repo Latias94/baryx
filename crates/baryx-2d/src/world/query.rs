@@ -3,8 +3,8 @@ use super::*;
 use crate::SensorMode;
 use baryx_geom2d::{
     FeatureId, InternalEdgeRemovingCollector2d, LinearRoundedBoxSweep2d, ShapeCastHit2d,
-    ShapeCastStatus2d, cast_relative_2d, cmp_cast_hit_2d, collide_shape_2d, overlap_shape_2d,
-    project_point_2d, target_surface_2d,
+    ShapeCastStatus2d, cast_validated_relative_2d, cmp_cast_hit_2d, project_point_2d,
+    target_surface_2d,
 };
 type Res<T> = Result<T, PhysicsError>;
 
@@ -882,7 +882,7 @@ impl<P: WorldPos2> World2dCore<P> {
             None
         };
         let mut bounds = rounded.as_ref().map_or_else(
-            || query_shape.compute_aabb(ta),
+            || baryx_geom2d::compute_validated_aabb_2d(query_shape, ta),
             LinearRoundedBoxSweep2d::bounds,
         );
         if angle != 0. {
@@ -906,7 +906,7 @@ impl<P: WorldPos2> World2dCore<P> {
                 None
             };
             if let Some(mut h) = analytic.unwrap_or_else(|| {
-                cast_relative_2d(
+                cast_validated_relative_2d(
                     query_shape,
                     ta,
                     Vec2::ZERO,
@@ -950,7 +950,7 @@ impl<P: WorldPos2> World2dCore<P> {
                             material: s.material,
                             layer: s.filter.memberships,
                             is_face,
-                            target_aabb: s.shape.compute_aabb(tb),
+                            target_aabb: baryx_geom2d::compute_validated_aabb_2d(&s.shape, tb),
                         });
                     } else if best
                         .as_ref()
@@ -974,7 +974,7 @@ impl<P: WorldPos2> World2dCore<P> {
                         material: s.material,
                         layer: s.filter.memberships,
                         is_face: true,
-                        target_aabb: s.shape.compute_aabb(tb),
+                        target_aabb: baryx_geom2d::compute_validated_aabb_2d(&s.shape, tb),
                     });
                 }
             }
@@ -1121,7 +1121,7 @@ impl<P: WorldPos2> World2dCore<P> {
         if !margin.is_finite() || margin < 0. {
             return Err(PhysicsError::InvalidParameter);
         }
-        let b = a.compute_aabb(ta);
+        let b = baryx_geom2d::compute_validated_aabb_2d(a, ta);
         let pad = Vec2::splat(margin);
         out.clear();
         frame.visit(
@@ -1135,7 +1135,7 @@ impl<P: WorldPos2> World2dCore<P> {
                 if interior.as_ref().is_some_and(|x| x.gap > margin) {
                     return;
                 }
-                let m = collide_shape_2d(a, ta, &s.shape, tb, margin, frame.world.config.simd_mode);
+                let m = collide_validated_shapes_2d(a, ta, &s.shape, tb, margin);
                 for i in 0..m.points().len() {
                     if i > 0 && interior.is_some() {
                         break;
@@ -1203,7 +1203,7 @@ impl<P: WorldPos2> World2dCore<P> {
             Shape2d::Box(b) if ta.q == Rot2::IDENTITY => {
                 Aabb2::new(-b.half_extents, b.half_extents)
             }
-            _ => a.compute_aabb(ta),
+            _ => baryx_geom2d::compute_validated_aabb_2d(a, ta),
         };
         let w = frame.world;
         let unrestricted = filter.unrestricted();
@@ -1243,13 +1243,13 @@ impl<P: WorldPos2> World2dCore<P> {
             if filter.back_face_mode == BackFaceMode::IgnoreBackFaces
                 && matches!(s.shape.primitive(), Shape2d::Segment(_))
             {
-                let m = collide_shape_2d(a, ta, &s.shape, tb, 0., w.config.simd_mode);
+                let m = collide_validated_shapes_2d(a, ta, &s.shape, tb, 0.);
                 if target_surface_2d(&s.shape, tb, -m.normal).1 {
                     return;
                 }
             }
             if aligned_overlap(a, ta, &s.shape, tb).unwrap_or_else(|| {
-                overlap_shape_2d(a, ta, &s.shape, tb, frame.world.config.simd_mode)
+                collide_validated_shapes_2d(a, ta, &s.shape, tb, 0.).point_count != 0
             }) {
                 out.push(id)
             }

@@ -98,36 +98,65 @@ pub(super) fn collide_polygon_circle(
     m
 }
 
-/// Finds the maximum separating face on `poly_a` against `poly_b` in world space.
-fn find_max_separation_2d(
-    poly_a: &ConvexPolygon2d,
-    tf_a: Transform2,
-    poly_b: &ConvexPolygon2d,
-    tf_b: Transform2,
-) -> (usize, f32) {
-    let verts_a = poly_a.vertices();
-    let norms_a = poly_a.normals();
-    let verts_b = poly_b.vertices();
+/// Translation-free so a fixture can appear on either side of any rebased pair.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct PreparedPolygon2d {
+    vertices: [Vec2; crate::MAX_POLYGON_VERTICES_2D],
+    normals: [Vec2; crate::MAX_POLYGON_VERTICES_2D],
+}
+impl PreparedPolygon2d {
+    fn new(poly: &ConvexPolygon2d, tf: Transform2) -> Self {
+        let mut result = Self::default();
+        for (i, (&v, &n)) in poly.vertices().iter().zip(poly.normals()).enumerate() {
+            result.vertices[i] = tf.q.rotate(v);
+            result.normals[i] = tf.q.rotate(n);
+        }
+        result
+    }
+}
+/// Prepare the rotated core of a validated fixture for this narrowphase pass.
+#[doc(hidden)]
+pub fn prepare_polygon_2d(shape: &crate::Shape2d, tf: Transform2) -> Option<PreparedPolygon2d> {
+    match shape.primitive() {
+        crate::Shape2d::Box(b) => Some(PreparedPolygon2d::new(&b.to_polygon(), tf)),
+        crate::Shape2d::Polygon(p) => Some(PreparedPolygon2d::new(p, tf)),
+        _ => None,
+    }
+}
 
-    let mut best_idx = 0usize;
+struct Placed<'a> {
+    poly: &'a ConvexPolygon2d,
+    tf: Transform2,
+    rotated: &'a PreparedPolygon2d,
+}
+impl Placed<'_> {
+    #[inline]
+    fn vertex(&self, i: usize) -> Vec2 {
+        self.tf.p + self.rotated.vertices[i]
+    }
+}
+
+fn find_max_separation_2d(a: &Placed<'_>, b: &Placed<'_>, limit: f32) -> (usize, f32) {
+    let mut best_idx = 0;
     let mut best_sep = f32::NEG_INFINITY;
-
-    for i in 0..verts_a.len() {
-        let n_w = tf_a.q.rotate(norms_a[i]);
-        let v_a_w = local_to_world(tf_a, verts_a[i]);
-        // Support vertex on B in direction `-n_w`.
-        let n_in_b = tf_b.q.inv_rotate(n_w);
+    for i in 0..a.poly.vertices().len() {
+        let n = a.rotated.normals[i];
+        // Project in B's local frame to preserve first-vertex ties and rounding.
+        let axis = b.tf.q.inv_rotate(n);
         let mut min_proj = f32::INFINITY;
-        let mut best_b = verts_b[0];
-        for &vb in verts_b {
-            let proj = vb.dot(n_in_b);
+        let mut support = 0;
+        for (j, &v) in b.poly.vertices().iter().enumerate() {
+            let proj = v.dot(axis);
             if proj < min_proj {
                 min_proj = proj;
-                best_b = vb;
+                support = j;
             }
         }
-        let v_b_w = local_to_world(tf_b, best_b);
-        let sep = n_w.dot(v_b_w - v_a_w);
+        let sep = n.dot(b.vertex(support) - a.vertex(i));
+        if sep > limit {
+            return (i, sep);
+        }
         if sep > best_sep {
             best_sep = sep;
             best_idx = i;
@@ -197,39 +226,64 @@ pub(super) fn collide_polygons(
     poly_b: &ConvexPolygon2d,
     tf_b: Transform2,
     speculative: f32,
+    prepared: [Option<&PreparedPolygon2d>; 2],
 ) -> Manifold2d {
+    let (ra, rb);
+    let a = Placed {
+        poly: poly_a,
+        tf: tf_a,
+        rotated: match prepared[0] {
+            Some(r) => r,
+            None => {
+                ra = PreparedPolygon2d::new(poly_a, tf_a);
+                &ra
+            }
+        },
+    };
+    let b = Placed {
+        poly: poly_b,
+        tf: tf_b,
+        rotated: match prepared[1] {
+            Some(r) => r,
+            None => {
+                rb = PreparedPolygon2d::new(poly_b, tf_b);
+                &rb
+            }
+        },
+    };
     let total_radius = poly_a.radius + poly_b.radius;
     let max_sep = total_radius + speculative;
 
-    let (face_a, sep_a) = find_max_separation_2d(poly_a, tf_a, poly_b, tf_b);
+    let (face_a, sep_a) = find_max_separation_2d(&a, &b, max_sep);
     if sep_a > max_sep {
         return Manifold2d::default();
     }
-    let (face_b, sep_b) = find_max_separation_2d(poly_b, tf_b, poly_a, tf_a);
+    let (face_b, sep_b) = find_max_separation_2d(&b, &a, max_sep);
     if sep_b > max_sep {
         return Manifold2d::default();
     }
 
     // Hysteresis bias prevents reference-face flicker on parallel box stacks (Box2D standard).
     let flip = sep_b > (0.98 * sep_a + 0.001);
-    let (ref_poly, ref_tf, inc_poly, inc_tf, ref_face) = if flip {
-        (poly_b, tf_b, poly_a, tf_a, face_b)
+    let (reference, incident, ref_face) = if flip {
+        (&b, &a, face_b)
     } else {
-        (poly_a, tf_a, poly_b, tf_b, face_a)
+        (&a, &b, face_a)
     };
-
+    let (ref_poly, ref_tf, inc_poly, inc_tf) =
+        (reference.poly, reference.tf, incident.poly, incident.tf);
     let ref_verts = ref_poly.vertices();
-    let ref_n = ref_tf.q.rotate(ref_poly.normals()[ref_face]);
-    let v1 = local_to_world(ref_tf, ref_verts[ref_face]);
-    let v2 = local_to_world(ref_tf, ref_verts[(ref_face + 1) % ref_verts.len()]);
+    let ref_n = reference.rotated.normals[ref_face];
+    let v1 = reference.vertex(ref_face);
+    let v2 = reference.vertex((ref_face + 1) % ref_verts.len());
 
     // Find most anti-parallel incident edge on `inc_poly`.
-    let inc_norms = inc_poly.normals();
+    let inc_norms = &incident.rotated.normals[..inc_poly.vertices().len()];
     let inc_verts = inc_poly.vertices();
     let mut inc_face = 0usize;
     let mut min_dot = f32::INFINITY;
     for (i, &n_loc) in inc_norms.iter().enumerate() {
-        let d = ref_n.dot(inc_tf.q.rotate(n_loc));
+        let d = ref_n.dot(n_loc);
         if d < min_dot {
             min_dot = d;
             inc_face = i;
@@ -239,11 +293,11 @@ pub(super) fn collide_polygons(
     let i1 = (inc_face + 1) % inc_verts.len();
     let inc_seg = [
         ClipVertex2d {
-            v: local_to_world(inc_tf, inc_verts[i0]),
+            v: incident.vertex(i0),
             id: i0 as u8,
         },
         ClipVertex2d {
-            v: local_to_world(inc_tf, inc_verts[i1]),
+            v: incident.vertex(i1),
             id: i1 as u8,
         },
     ];
@@ -351,11 +405,11 @@ pub(super) fn collide_polygons(
         let mut best_ea = 0u8;
         let mut best_eb = 0u8;
         for ia in 0..verts_a.len() {
-            let ea0 = local_to_world(tf_a, verts_a[ia]);
-            let ea1 = local_to_world(tf_a, verts_a[(ia + 1) % verts_a.len()]);
+            let ea0 = a.vertex(ia);
+            let ea1 = a.vertex((ia + 1) % verts_a.len());
             for ib in 0..verts_b.len() {
-                let eb0 = local_to_world(tf_b, verts_b[ib]);
-                let eb1 = local_to_world(tf_b, verts_b[(ib + 1) % verts_b.len()]);
+                let eb0 = b.vertex(ib);
+                let eb1 = b.vertex((ib + 1) % verts_b.len());
                 let (pa, pb) = closest_points_segments_2d(ea0, ea1, eb0, eb1);
                 let dsq = (pb - pa).length_squared();
                 if dsq < best_dist_sq {

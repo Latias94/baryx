@@ -1388,10 +1388,10 @@ fn stationary_box_plan_is_transient_and_tracks_replaced_edges() {
         .unwrap();
     w.step(1. / 60.).unwrap();
     assert_eq!(w.contacts.len(), 1);
-    assert!(w.islands.boxes.iter().any(Option::is_some));
+    assert!(w.islands.fixtures.iter().any(Option::is_some));
     let mut snapshot = World2dSnapshot::default();
     w.capture_snapshot(&mut snapshot);
-    assert!(snapshot.islands.boxes.is_empty());
+    assert!(snapshot.islands.fixtures.is_empty());
     w.step(1. / 60.).unwrap();
     assert!(w.solver_scratch.reuse_joint_graph);
     let expected = w.state_digest(DigestMode::ExactInternal).unwrap();
@@ -1403,7 +1403,7 @@ fn stationary_box_plan_is_transient_and_tracks_replaced_edges() {
     assert_eq!(w.contacts.len(), 1);
     assert!(!w.solver_scratch.reuse_joint_graph);
     w.restore_snapshot(&snapshot).unwrap();
-    assert!(w.islands.boxes.is_empty());
+    assert!(w.islands.fixtures.is_empty());
     w.step(1. / 60.).unwrap();
     assert!(!w.solver_scratch.reuse_joint_graph);
     assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), expected);

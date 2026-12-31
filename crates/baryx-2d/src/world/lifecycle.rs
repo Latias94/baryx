@@ -172,7 +172,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let mut next = self.prepare_shape(owner, desc)?.0;
 
             next.local_transform = self.shapes[i].local_transform;
-            next.aabb = next.shape.compute_aabb(self.fixture_transform(&next));
+            next.aabb =
+                baryx_geom2d::compute_validated_aabb_2d(&next.shape, self.fixture_transform(&next));
             next
         } else {
             ShapeRecord2d {
@@ -188,7 +189,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let old = core::mem::replace(&mut self.shapes[i], replacement);
         let pure_sensor_edit = old.is_sensor && (!self.shapes[i].alive || self.shapes[i].is_sensor);
         let old_tf = self.fixture_transform(&old);
-        let old_aabb = old.shape.compute_aabb(old_tf);
+        let old_aabb = baryx_geom2d::compute_validated_aabb_2d(&old.shape, old_tf);
         if let Err(e) = self.finish_fixture_change(
             id,
             old_aabb,
@@ -352,13 +353,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         next.attached_at = s.attached_at;
         if desc_pose_unchanged {
             next.local_transform = s.local_transform;
-            next.aabb = s.shape.compute_aabb(self.fixture_transform(s));
+            next.aabb =
+                baryx_geom2d::compute_validated_aabb_2d(&s.shape, self.fixture_transform(s));
         }
         next.one_way = s.one_way;
         next.next_body_shape = s.next_body_shape;
         let pure_sensor_edit = s.is_sensor && next.is_sensor;
         let keep_mass = !affects_mass || pure_sensor_edit;
-        let old_bounds = s.shape.compute_aabb(self.fixture_transform(s));
+        let old_bounds =
+            baryx_geom2d::compute_validated_aabb_2d(&s.shape, self.fixture_transform(s));
         let old = core::mem::replace(&mut self.shapes[i], next);
         if let Err(error) = self.finish_fixture_change(id, old_bounds, pure_sensor_edit, keep_mass)
         {

@@ -774,7 +774,7 @@ mod flat_v1_tests {
             alloc::vec![fixed.index],
             alloc::vec![u32::MAX],
         ] {
-            w.unstepped_start_asleep = list;
+            w.unstepped_start_asleep.malformed_order(list);
             let mut bytes = Vec::new();
             bodies::encode(&w, &mut bytes, false).unwrap();
             let mut dst = World2d::new();

@@ -59,7 +59,7 @@ fn cast_pair_symmetric(
         a.primitive(),
         Shape2d::Segment(_) | Shape2d::ChainSegment(_)
     ) {
-        return cast_relative_2d(
+        return baryx_geom2d::cast_validated_relative_2d(
             a,
             start,
             arm,
@@ -78,7 +78,7 @@ fn cast_pair_symmetric(
         p: relative.offset(start.p).sub_to_f32(DVec2::ZERO),
         q,
     };
-    let mut hit = cast_relative_2d(
+    let mut hit = baryx_geom2d::cast_validated_relative_2d(
         b,
         other,
         other_arm,
@@ -183,7 +183,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let other = cursor;
             cursor = target.next_body_shape;
             let frozen = self.swept_pose(target);
-            let frozen_bounds = target.shape.compute_aabb(frozen);
+            let frozen_bounds = baryx_geom2d::compute_validated_aabb_2d(&target.shape, frozen);
             let woken = core::mem::take(&mut recasts.woken);
             let mut recast = |id| {
                 let moving = &self.shapes[id as usize];
@@ -201,7 +201,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let path = self.remaining_motion(i, t);
                 let sweep = path.fixture(id, self);
                 if !frozen_bounds.intersects(bounds(
-                    moving.shape.compute_aabb(sweep.start),
+                    baryx_geom2d::compute_validated_aabb_2d(&moving.shape, sweep.start),
                     sweep.pivot.p,
                     path.delta,
                     abs_f32(path.angle),
@@ -285,7 +285,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 continue;
             }
             let sweep = path.fixture(id, self);
-            let start_aabb = moving.shape.compute_aabb(sweep.start);
+            let start_aabb = baryx_geom2d::compute_validated_aabb_2d(&moving.shape, sweep.start);
             let swept = bounds(start_aabb, sweep.pivot.p, path.delta, opt.angular_travel);
 
             let mut query = |other| {
@@ -398,7 +398,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     while let Some(s) = self.shapes.get(other as usize) {
                         let fixture = target.fixture(other, self);
                         if swept.intersects(bounds(
-                            s.shape.compute_aabb(fixture.start),
+                            baryx_geom2d::compute_validated_aabb_2d(&s.shape, fixture.start),
                             fixture.pivot.p,
                             target.delta,
                             0.,
@@ -484,7 +484,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         let (path, end) = self.committed_motion(i, t);
                         let sweep = path.fixture(id, self);
                         area = area.union(bounds(
-                            s.shape.compute_aabb(sweep.start),
+                            baryx_geom2d::compute_validated_aabb_2d(&s.shape, sweep.start),
                             sweep.pivot.p,
                             path.delta,
                             abs_f32(path.angle),
@@ -1063,7 +1063,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 },
                 q: qb,
             };
-            let patch = collide_shapes_2d(&moving.shape, ta, shape, tb, 1.0e-5);
+            let patch = collide_validated_shapes_2d(&moving.shape, ta, shape, tb, 1.0e-5);
             if switched_corner {
                 // The infinite support plane only predicts a switch. Without a
                 // finite patch at that time there is no contact to resolve.

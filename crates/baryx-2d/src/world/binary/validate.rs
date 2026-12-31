@@ -228,7 +228,8 @@ fn fixtures<Pos: WorldPos2>(w: &World2dCore<Pos>, mode: Mode<'_>) -> Result<(), 
                     )
                 }),
             };
-            let bounds = s.shape.compute_aabb(frame.compose(s.local_transform));
+            let bounds =
+                baryx_geom2d::compute_validated_aabb_2d(&s.shape, frame.compose(s.local_transform));
             if !b.quarantined && (!bounds.min.is_finite() || !bounds.max.is_finite()) {
                 return Err(PhysicsError::NonFinite);
             }
@@ -476,7 +477,7 @@ fn live_aux<Pos: WorldPos2>(w: &World2dCore<Pos>) -> Result<(), PhysicsError> {
             return Err(InvalidHandle);
         }
     }
-    for &idx in &w.unstepped_start_asleep {
+    for idx in w.unstepped_start_asleep.iter() {
         let slot = *w.body_slots.get(idx as usize).ok_or(InvalidHandle)?;
         let b = w.bodies.get(idx as usize).ok_or(InvalidHandle)?;
         if !slot.is_alive()

@@ -93,6 +93,8 @@ mod chain;
 mod compound;
 pub mod decomp;
 mod submerged;
+#[cfg(test)]
+mod validated_tests;
 pub use baryx_foundation::BackFaceMode;
 pub use chain::build_chain_segments_2d;
 pub use compound::*;
@@ -106,6 +108,10 @@ pub mod shape;
 pub mod sweep;
 
 pub use manifold::{FeatureId, Manifold2d, ManifoldPoint2d, collide_shapes_2d};
+#[doc(hidden)]
+pub use manifold::{
+    PreparedPolygon2d, collide_prepared_shapes_2d, collide_validated_shapes_2d, prepare_polygon_2d,
+};
 pub use query::{ShapeRayHit2d, point_in_shape_2d, raycast_shape_2d};
 pub use scaled::*;
 pub use shape::{
@@ -134,4 +140,13 @@ fn valid_tf(t: Transform2) -> bool {
     t.p.is_finite()
         && t.q.is_finite()
         && abs_f32(t.q.cos * t.q.cos + t.q.sin * t.q.sin - 1.) < 0.001
+}
+
+// The validated entry points still guard indices derived from public fields.
+#[inline]
+fn valid_core_count(shape: &Shape2d) -> bool {
+    match shape {
+        Shape2d::Polygon(p) => (3..=MAX_POLYGON_VERTICES_2D).contains(&(p.count as usize)),
+        _ => true,
+    }
 }

@@ -192,18 +192,22 @@ pub(super) fn behind(
     let planes = |ts: Transform2, tm: Transform2| {
         let n = ts.q.rotate(policy.normal);
         let align = Rot2 { cos: n.y, sin: n.x };
-        let top = surface
-            .shape
-            .compute_aabb(Transform2 {
+        let top = baryx_geom2d::compute_validated_aabb_2d(
+            &surface.shape,
+            Transform2 {
                 p: Vec2::ZERO,
                 q: align * ts.q,
-            })
-            .max
-            .y;
-        let bounds = moving.shape.compute_aabb(Transform2 {
-            p: align.rotate(tm.p - ts.p),
-            q: align * tm.q,
-        });
+            },
+        )
+        .max
+        .y;
+        let bounds = baryx_geom2d::compute_validated_aabb_2d(
+            &moving.shape,
+            Transform2 {
+                p: align.rotate(tm.p - ts.p),
+                q: align * tm.q,
+            },
+        );
         (n, bounds.min.y - top, bounds.max.y - top)
     };
     let (n, support, upper) = planes(ts, tm);
@@ -354,7 +358,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let (tm, ts) = self
                     .bodies
                     .pair_fixture_transforms(s, surface, origin, false);
-                let m = collide_shapes_2d(
+                let m = collide_validated_shapes_2d(
                     &s.shape,
                     tm,
                     &two_sided(&surface.shape),
@@ -381,7 +385,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let (ta, tb) = self
                 .bodies
                 .pair_fixture_transforms(a, b, self.origin.to_dvec2(), false);
-            collide_shapes_2d(&two_sided(&a.shape), ta, &two_sided(&b.shape), tb, 0.).point_count
+            collide_validated_shapes_2d(&two_sided(&a.shape), ta, &two_sided(&b.shape), tb, 0.)
+                .point_count
                 > 0
         });
     }

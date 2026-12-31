@@ -812,3 +812,53 @@ impl<'a, T: Clone> IntoIterator for &'a mut SharedRows<T> {
         }
     }
 }
+
+#[test]
+fn pinned_sleepers_wake_before_any_row_write() {
+    for op in 0..5 {
+        let mut w = super::World2d::new();
+        let id = w
+            .create_body(BodyDesc2d {
+                start_asleep: true,
+                ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+            })
+            .unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc2d::new(Shape2d::Circle(
+                baryx_geom2d::Circle2d::try_new(0.25).unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut snap = World2dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let directory = snap.bodies.sets.sleeping_directory();
+        let slab = directory[0].as_ref().unwrap();
+        assert!(Arc::strong_count(directory) >= 2);
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        for x in [f32::NAN, f32::MAX] {
+            assert_eq!(
+                w.apply_impulse(id, Vec2::splat(x)),
+                Err(PhysicsError::NonFinite)
+            );
+            assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+            assert!(Arc::ptr_eq(directory, w.bodies.sets.sleeping_directory()));
+        }
+        let spare = w.bodies.pool.slabs.len();
+        match op {
+            0 => w.apply_impulse(id, Vec2::X),
+            1 => w.apply_force(id, Vec2::Y),
+            2 => w.apply_torque(id, 1.),
+            3 => w.apply_angular_impulse(id, 1.),
+            _ => w.set_body_velocity(id, Vec2::X, 1.),
+        }
+        .unwrap();
+        assert!(w.bodies[id.index as usize].awake);
+        assert!(!slab.sims[0].0.awake);
+        assert_eq!(Arc::strong_count(slab), 1);
+        // A write before take_sleeping_set would leave an exclusive clone in the pool.
+        assert_eq!(w.bodies.pool.slabs.len(), spare);
+        w.restore_snapshot(&snap).unwrap();
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    }
+}

@@ -153,7 +153,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let (a, b, tb) = if Pos::DOUBLE {
             let sb = &self.shapes[leaf.shape_id as usize];
             let (_, ta, tb) = self.swept_fixture_pair(sa, sb);
-            (sa.shape.compute_aabb(ta), sb.shape.compute_aabb(tb), tb)
+            (
+                baryx_geom2d::compute_validated_aabb_2d(&sa.shape, ta),
+                baryx_geom2d::compute_validated_aabb_2d(&sb.shape, tb),
+                tb,
+            )
         } else {
             (
                 cached_bounds.unwrap_or_else(|| self.swept_bounds(sa)),
@@ -198,7 +202,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let sa = &self.shapes[a as usize];
             let sb = &self.shapes[b as usize];
             let (_, ta, tb) = self.swept_fixture_pair(sa, sb);
-            let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
+            let patch = collide_validated_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
             if patch.point_count == 0 {
                 continue;
             }
@@ -274,14 +278,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let mut ma = self.bodies[bi_a].mobility();
             let mut mb = self.bodies[bi_b].mobility();
             if ma + mb == Vec2::ZERO
-                || !sa
-                    .shape
-                    .compute_aabb(ta)
-                    .intersects(sb.shape.compute_aabb(tb))
+                || !baryx_geom2d::compute_validated_aabb_2d(&sa.shape, ta)
+                    .intersects(baryx_geom2d::compute_validated_aabb_2d(&sb.shape, tb))
             {
                 continue;
             }
-            let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
+            let patch = collide_validated_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
             let depth = patch
                 .points()
                 .iter()
@@ -397,12 +399,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             }
                             let (area, tb) = if Pos::DOUBLE {
                                 let (_, ta, tb) = self.swept_fixture_pair(sa, sb);
-                                let bounds = sa.shape.compute_aabb(ta);
+                                let bounds = baryx_geom2d::compute_validated_aabb_2d(&sa.shape, ta);
                                 (Aabb2::new(bounds.min - spec_pad, bounds.max + spec_pad), tb)
                             } else {
                                 (aabb_a_pad, self.swept_pose(sb))
                             };
-                            if !area.intersects(sb.shape.compute_aabb(tb)) {
+                            if !area
+                                .intersects(baryx_geom2d::compute_validated_aabb_2d(&sb.shape, tb))
+                            {
                                 return;
                             }
                             let key = ContactKey2d::new(a, b);
@@ -908,7 +912,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             while let Some(s) = self.shapes.get(id as usize) {
                 if s.alive {
                     let pose = self.sweep_pose(s, st.delta_rot, st.delta_pos).0;
-                    let a = s.shape.compute_aabb(pose);
+                    let a = baryx_geom2d::compute_validated_aabb_2d(&s.shape, pose);
                     slide_bounds = Aabb2::new(
                         slide_bounds.min.min(a.min + lo_shift),
                         slide_bounds.max.max(a.max + hi_shift),

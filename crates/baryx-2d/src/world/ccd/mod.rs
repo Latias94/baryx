@@ -4,7 +4,9 @@ use super::*;
 use alloc::collections::BinaryHeap;
 
 use baryx_foundation::math::clamp_f32;
-use baryx_geom2d::{MIN_SHAPE_THICKNESS_2D, ShapeCastHit2d, ShapeCastStatus2d, cast_relative_2d};
+#[cfg(test)]
+use baryx_geom2d::cast_relative_2d;
+use baryx_geom2d::{MIN_SHAPE_THICKNESS_2D, ShapeCastHit2d, ShapeCastStatus2d};
 
 mod carried;
 mod merge;

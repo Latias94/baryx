@@ -9,12 +9,15 @@ pub(super) fn fixture_bounds<P: WorldPos2>(
     origin: DVec2,
 ) -> Aabb2 {
     if !P::DOUBLE {
-        return s.shape.compute_aabb(tf);
+        return baryx_geom2d::compute_validated_aabb_2d(&s.shape, tf);
     }
-    let local = s.shape.compute_aabb(Transform2 {
-        p: Vec2::ZERO,
-        q: tf.q,
-    });
+    let local = baryx_geom2d::compute_validated_aabb_2d(
+        &s.shape,
+        Transform2 {
+            p: Vec2::ZERO,
+            q: tf.q,
+        },
+    );
     Aabb2::from_f64_offset(local, p.relative(origin.into()))
 }
 
@@ -146,10 +149,13 @@ impl Support<'_> {
         if self.angle == 0. {
             return 0.;
         }
-        let bounds = self.shape.compute_aabb(Transform2 {
-            p: self.offset,
-            q: Rot2::IDENTITY,
-        });
+        let bounds = baryx_geom2d::compute_validated_aabb_2d(
+            self.shape,
+            Transform2 {
+                p: self.offset,
+                q: Rot2::IDENTITY,
+            },
+        );
         self.angle * self.angle * radius(bounds, Vec2::ZERO)
     }
 }

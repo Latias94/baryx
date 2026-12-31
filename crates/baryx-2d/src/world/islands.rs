@@ -33,7 +33,7 @@ impl From<&ContactRecord2d> for ContactEdge {
 pub(super) struct ActiveIslands {
     // Transient pair and contact ordinals, deliberately excluded by copy_into.
     pub(super) raw_pairs: Vec<(u32, u32)>,
-    pub(super) boxes: Vec<Option<boxes::Fixture>>,
+    pub(super) fixtures: Vec<Option<boxes::Fixture>>,
     pub(super) box_cache: alloc::boxed::Box<boxes::Cache>,
     pub(super) contact_edges: Vec<ContactEdge>,
     pub(super) same_edges: bool,
@@ -113,15 +113,24 @@ impl ActiveIslands {
         if !self.pending.is_sorted() {
             self.pending.sort_unstable();
         }
-        if self.pending == self.edges && self.graph.next_split().is_none() {
+        // Post-solve promotions can append out of order.
+        if !self.edges.is_sorted() {
+            self.edges.sort_unstable();
+        }
+        let changed = self.pending != self.edges;
+        if !changed && self.graph.next_split().is_none() {
             self.rebuilding = false;
             return;
         }
-        if self.pending != self.edges {
+        if changed {
             // Split only components that lost an edge. Replaying all current links once
             // avoids an edge scan per split, even if a whole pile separates at once.
+            let mut remaining = self.pending.as_slice();
             for &(a, b) in &self.edges {
-                if self.pending.binary_search(&(a, b)).is_err()
+                while remaining.first().is_some_and(|&edge| edge < (a, b)) {
+                    remaining = &remaining[1..];
+                }
+                if remaining.first() != Some(&(a, b))
                     && let Some(id) = self.graph.island_of(a)
                 {
                     self.graph.mark_edge_removed(id);
@@ -202,7 +211,7 @@ impl ActiveIslands {
     pub(super) fn copy_into(&self, dst: &mut Self) {
         dst.raw_pairs.clear();
         dst.complete_pairs = false;
-        dst.boxes.clear();
+        dst.fixtures.clear();
         dst.box_cache.reset();
         dst.contact_edges.clear();
         dst.active_slots.clear();

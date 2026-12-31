@@ -152,7 +152,7 @@ pub(super) fn adjust_sweep(
     }
     // Rotation can exit and re-enter. Advance by a conservative bound on the
     // speed of every vertex, with the same cap as the solid cast.
-    let bounds = a.compute_aabb(ta);
+    let bounds = baryx_geom2d::compute_validated_aabb_2d(a, ta);
     let speed = d.length() + angle.abs() * bounds.min.abs().max(bounds.max.abs()).length();
     let mut t = 0.;
     for _ in 0..64 {

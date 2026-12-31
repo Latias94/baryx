@@ -323,7 +323,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 + 0.5 * f64::from(surface.linear_drag) * f64::from(entry));
         if quadratic_drag > 0. {
             let bounds = self.solid_fixtures(i).fold(Aabb2::EMPTY, |a, s| {
-                a.union(s.shape.compute_aabb(s.local_transform))
+                a.union(baryx_geom2d::compute_validated_aabb_2d(
+                    &s.shape,
+                    s.local_transform,
+                ))
             });
             let size = bounds.max - bounds.min;
             let local = b.transform.q.inv_rotate(point);
