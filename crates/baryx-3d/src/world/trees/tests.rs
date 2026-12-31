@@ -78,3 +78,29 @@ fn quarantined_tree_rejects_read_only_dynamics() {
         .is_err()
     );
 }
+
+#[test]
+fn visit_articulation_shapes_includes_zero_mask_and_skips_quarantined() {
+    let mut w = World3d::new();
+    let t0 = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    let id0 = w.create_articulation(t0).unwrap();
+    let link0 = w.articulation_link(id0, 0).unwrap();
+    let mut desc = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap()));
+    desc.filter = CollisionFilter::new(1, 0);
+    desc.user_data = 42;
+    w.attach_articulation_shape(link0, desc.clone()).unwrap();
+
+    let t1 = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    let id1 = w.create_articulation(t1).unwrap();
+    let link1 = w.articulation_link(id1, 0).unwrap();
+    desc.user_data = 99;
+    w.attach_articulation_shape(link1, desc).unwrap();
+    w.s.trees.entries[1].quarantined = true;
+
+    let mut seen = Vec::new();
+    w.visit_articulation_shapes(|shape_id, link, d| {
+        assert_eq!(w.articulation_shape(shape_id).map(|(l, _)| l), Some(link));
+        seen.push((link, d.user_data));
+    });
+    assert_eq!(seen, alloc::vec![(link0, 42)]);
+}

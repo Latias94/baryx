@@ -682,3 +682,20 @@ impl<P: WorldPos3> LinkView<'_, P> {
         }
     }
 }
+
+impl<P: WorldPos3> World3dCore<P> {
+    /// Visit all live (non-quarantined) articulation link shapes regardless of collision filter.
+    pub fn visit_articulation_shapes(
+        &self,
+        mut f: impl FnMut(ShapeId, ArticulationLinkId, &ShapeDesc3d),
+    ) {
+        for e in &self.s.trees.entries {
+            if e.quarantined {
+                continue;
+            }
+            for c in e.shapes.iter() {
+                f(c.id, ArticulationLinkId(e.id, c.link), &c.desc);
+            }
+        }
+    }
+}

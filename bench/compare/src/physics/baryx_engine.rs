@@ -2,10 +2,10 @@ use super::protocol::*;
 use baryx::d2::geom::{Box2d, Capsule2d, Circle2d, ConvexPolygon2d, Shape2d};
 use baryx::d2::{BodyDesc2d, JointDesc2d, QueryFilter2d, ShapeDesc2d, World2d};
 use baryx::d3::{
-    Aabb3, ArticulationJoint, ArticulationLinkId, ArticulationTree, Base, BodyDesc3d, Box3d,
-    Capsule3d, ConvexHull3d, InlineScheduler, JointDesc3d, JointFrame3d, JointState, LinkBody,
-    QueryFilter3d, ResidentThreadPool, Shape3d, ShapeDesc3d, SolverConfig, Sphere3d, TaskScheduler,
-    TriMesh3d, World3d,
+    ArticulationJoint, ArticulationLinkId, ArticulationTree, Base, BodyDesc3d, Box3d, Capsule3d,
+    ConvexHull3d, InlineScheduler, JointDesc3d, JointFrame3d, JointState, LinkBody, QueryFilter3d,
+    ResidentThreadPool, Shape3d, ShapeDesc3d, SolverConfig, Sphere3d, TaskScheduler, TriMesh3d,
+    World3d,
 };
 use baryx::foundation::{
     bvh::{CollisionFilter, Ray2d, Ray3d},
@@ -122,14 +122,9 @@ impl Articulations {
         // Resolve the engine-owned ShapeId for every link so read() independently
         // verifies shape attachment and reads fixture IDs back from live world state.
         let mut by_link = std::collections::BTreeMap::new();
-        world.visit_articulation_shapes_in_aabb(
-            Vec3::ZERO,
-            Aabb3::new(Vec3::splat(-1.0e6), Vec3::splat(1.0e6)),
-            QueryFilter3d::ALL,
-            |link, shape_id, _, _| {
-                by_link.insert(link, shape_id);
-            },
-        )?;
+        world.visit_articulation_shapes(|shape_id, link, _| {
+            by_link.insert(link, shape_id);
+        });
         for (link, slot) in &mut links {
             *slot = by_link
                 .remove(link)
