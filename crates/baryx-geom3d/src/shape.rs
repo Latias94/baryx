@@ -277,6 +277,18 @@ impl Cylinder3d {
         c.validate()?;
         Ok(c)
     }
+    /// Rounds both rims inward while preserving the outer radius and height.
+    /// The shoulder must lie in the closed interval from zero to the smaller
+    /// of the radius and half-height. Convert the result to [Shape3d] for casts.
+    pub fn rounded_support(self, shoulder: f32) -> Result<RoundedCylinder3d, PhysicsError> {
+        self.validate()?;
+        if shoulder < 0.0 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        crate::TaperedCylinder3d::try_new(self.half_height, self.radius, self.radius, shoulder)
+            .map(RoundedCylinder3d)
+    }
+
     /// Rechecks both dimensions.
     pub fn validate(&self) -> Result<(), PhysicsError> {
         if !self.radius.is_finite() {
@@ -286,6 +298,36 @@ impl Cylinder3d {
         half_size(self.radius)
     }
 }
+/// A local Y cylinder with a spherical shoulder, created by [Cylinder3d::rounded_support].
+/// For a unit direction n, the support distance is
+/// `(R - b) * length(n.xz) + (h - b) * abs(n.y) + b`.
+/// [crate::ConvexSupport3d] returns the inset core point and margin separately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoundedCylinder3d(crate::TaperedCylinder3d);
+
+impl crate::ConvexSupport3d for RoundedCylinder3d {
+    fn support(&self, dir: Vec3) -> Vec3 {
+        if self.0.convex_radius == 0.0 {
+            return Cylinder3d {
+                half_height: self.0.half_height,
+                radius: self.0.top_radius,
+            }
+            .support(dir);
+        }
+        self.0.support(dir)
+    }
+
+    fn radius(&self) -> f32 {
+        self.0.convex_radius
+    }
+}
+
+impl From<RoundedCylinder3d> for Shape3d {
+    fn from(value: RoundedCylinder3d) -> Self {
+        value.0.simple().unwrap_or(Self::TaperedCylinder(value.0))
+    }
+}
+
 /// Zero-contact, zero-query-hit placeholder shape providing an explicit local center of mass.
 ///
 /// Useful as a virtual pivot/anchor on bodies attached to joints without participating in

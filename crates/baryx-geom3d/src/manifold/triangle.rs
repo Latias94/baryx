@@ -5,7 +5,7 @@ use super::{
     },
     cylinder::enrich_poly_cylinder_face,
     poly::{AXES, Core, HullGeometry, Poly},
-    sat::{FaceAxis, box_witness, clip_faces, clip_prepared, coords, polys},
+    sat::{FaceAxis, box_witness, clip_faces, clip_incident, clip_prepared, coords, polys},
     types::{FeatureId3d, Manifold3d, edge_axis_bias},
 };
 use crate::{
@@ -22,24 +22,50 @@ use baryx_foundation::{
     simd::SimdMode,
 };
 
-// For an unchanged ordered set of interior faces, coplanarity and the
-// shortest edge are mesh invariants. Coverage and gaps are pose-dependent.
+const COPLANAR_DOT: f32 = 0.99999;
+const CREASE_DOT: f32 = 0.996;
+
+// Bound to the exact ordered packet masks by Query. A cloned mesh can
+// replace its material array without changing the acceleration structure.
 #[derive(Default)]
 pub(crate) struct WeldPlane {
-    indices: [u32; 12],
-    len: usize,
-    min_edge_sq: f32,
-    second: u16,
+    materials: alloc::sync::Weak<alloc::vec::Vec<u16>>,
+    uniform: Option<u16>,
+    min_dot: f32,
+    max_dot: f32,
+    // Zero bits denote an interior plane, otherwise the second flank.
+    verified: Option<(u16, f32)>,
 }
 impl WeldPlane {
-    fn accepts(&self, faces: &[SurfaceTriangle], width_sq: f32) -> Option<bool> {
-        (self.second == 0
-            && self.len == faces.len()
-            && faces
-                .iter()
-                .zip(&self.indices)
-                .all(|(f, &i)| f.tri_idx == i))
-        .then_some(self.min_edge_sq > 4. * width_sq)
+    pub(super) fn classify(&mut self, mesh: &TriMesh3d, faces: &[SurfaceTriangle]) -> Option<u16> {
+        use alloc::sync::Arc;
+        let first = faces.first()?;
+        if self.materials.as_ptr() != Arc::as_ptr(&mesh.material_ids) {
+            let material = mesh.triangle_material(first.id);
+            self.uniform = Some(material);
+            self.min_dot = f32::INFINITY;
+            self.max_dot = f32::NEG_INFINITY;
+            for face in faces {
+                let dot = face.normal.dot(first.normal);
+                self.min_dot = min_f32(self.min_dot, dot);
+                self.max_dot = max_f32(self.max_dot, dot);
+                if !mesh.triangle_materials().is_empty()
+                    && mesh.triangle_material(face.id) != material
+                {
+                    self.uniform = None;
+                }
+            }
+            self.materials = Arc::downgrade(&mesh.material_ids);
+        }
+        self.uniform
+    }
+
+    pub(super) fn planar(&self) -> bool {
+        self.min_dot >= COPLANAR_DOT
+    }
+
+    pub(super) fn possible_crease(&self) -> bool {
+        self.min_dot > CREASE_DOT && self.min_dot < COPLANAR_DOT && self.max_dot >= COPLANAR_DOT
     }
 }
 
@@ -51,6 +77,12 @@ pub(super) struct MeshBox {
     // Conservative mesh-space projection of the box on each coordinate axis.
     extent: Vec3,
     corners: [Vec3; 8],
+    projection: Option<BoxProjection>,
+}
+struct BoxProjection {
+    normal: Vec3,
+    local: Vec3,
+    incident: usize,
 }
 pub(super) struct WeldFootprint {
     n: Vec3,
@@ -69,11 +101,21 @@ impl MeshBox {
             axes,
             half: h,
             extent,
+            projection: None,
             corners: core::array::from_fn(|i| t.q.rotate(box_vertex(b.half_extents, i))),
         }
     }
-    // Both welds need a nearly aligned quad narrower than half of every
-    // triangle edge. Test the first face before material scans or certificates.
+    // SAT uses the opposite normal to the weld. Keep the original inverse
+    // rotation arithmetic, which need not round like three axis dot products.
+    pub(super) fn reuse_footprint(&mut self, footprint: &WeldFootprint, ta: Transform3) {
+        let normal = -footprint.n;
+        self.projection = Some(BoxProjection {
+            normal,
+            local: ta.q.inv_rotate(normal),
+            incident: footprint.incident,
+        });
+    }
+
     pub(super) fn footprint(
         &self,
         first: &SurfaceTriangle,
@@ -132,7 +174,7 @@ impl MeshBox {
         tb: Transform3,
         limit: f32,
         one_sided: bool,
-        certificate: Option<&mut WeldPlane>,
+        certificate: &mut WeldPlane,
     ) -> Option<Manifold3d> {
         let WeldFootprint {
             n,
@@ -157,20 +199,14 @@ impl MeshBox {
         if gaps.iter().any(|&g| g > limit || g < -depth) {
             return None;
         }
-        if let Some(ok) = certificate
-            .as_deref()
-            .and_then(|c| c.accepts(faces, width2))
-        {
-            if !ok {
+        if let Some((0, shortest)) = certificate.verified {
+            if shortest <= 4. * width2 {
                 return None;
             }
         } else {
             let mut shortest = f32::INFINITY;
             let mut interior = true;
             for f in faces {
-                if f.normal.dot(normal) < 0.99999 {
-                    return None;
-                }
                 for (i, &v) in f.vertices.iter().enumerate() {
                     let w = f.vertices[(i + 1) % 3];
                     shortest = min_f32(shortest, (w - v).length_squared());
@@ -187,16 +223,8 @@ impl MeshBox {
                     }
                 }
             }
-            if interior
-                && let Some(cert) = certificate
-                && faces.len() <= cert.indices.len()
-            {
-                cert.second = 0;
-                cert.len = faces.len();
-                cert.min_edge_sq = shortest;
-                for (out, f) in cert.indices.iter_mut().zip(faces) {
-                    *out = f.tri_idx;
-                }
+            if interior {
+                certificate.verified = Some((0, shortest));
             }
         }
         let mut patch = Manifold3d::with_normal(n);
@@ -232,7 +260,7 @@ impl MeshBox {
         ta: Transform3,
         tb: Transform3,
         limit: f32,
-        certificate: Option<&mut WeldPlane>,
+        certificate: &mut WeldPlane,
     ) -> Option<Manifold3d> {
         if !(2..=12).contains(&faces.len()) {
             return None;
@@ -258,16 +286,12 @@ impl MeshBox {
         };
         // Only immutable mesh data can be reused. Recheck the current pose,
         // speculative limit, material and owner for every new query.
-        let (second, shortest) = if let Some(c) = certificate.as_deref()
-            && c.second != 0
-            && c.len == faces.len()
-            && faces.iter().zip(c.indices).all(|(f, i)| f.tri_idx == i)
-        {
-            (c.second, c.min_edge_sq)
+        let (second, shortest) = if let Some(verified) = certificate.verified {
+            verified
         } else {
-            let other = faces.iter().find(|f| f.normal.dot(n) < 0.99999)?;
+            let other = faces.iter().find(|f| f.normal.dot(n) < COPLANAR_DOT)?;
             let m = other.normal;
-            if n.dot(m) <= 0.996 {
+            if n.dot(m) <= CREASE_DOT {
                 return None;
             }
             let mut bits = 0u16;
@@ -312,14 +336,7 @@ impl MeshBox {
             if !shared {
                 return None;
             }
-            if let Some(c) = certificate {
-                c.len = faces.len();
-                c.min_edge_sq = shortest;
-                c.second = bits;
-                for (idx, f) in c.indices.iter_mut().zip(faces) {
-                    *idx = f.tri_idx;
-                }
-            }
+            certificate.verified = Some((bits, shortest));
             (bits, shortest)
         };
         if shortest <= 4. * width2 {
@@ -392,7 +409,8 @@ impl MeshBox {
         let max_gap = limit + a.margin();
         // The box is centrally symmetric. Project one cached corner for both
         // sides. A tied local axis uses the face/edge center, as in Box3d::support.
-        let d = a.tf.q.inv_rotate(n);
+        let projection = self.projection.as_ref().filter(|p| p.normal == n);
+        let d = projection.map_or_else(|| a.tf.q.inv_rotate(n), |p| p.local);
         // Test the triangle plane against the OBB, retaining the exact support
         // arithmetic for contacts and near ties (including one-sided recovery).
         let radius = d.abs().dot(self.half);
@@ -557,7 +575,20 @@ impl MeshBox {
             return emit_edge(i, j, n);
         }
         let patch = if use_fb {
-            clip_prepared::<8>(b, a, fb, limit, Some(&self.corners), defer_reduce).flip()
+            if let Some(p) = projection {
+                clip_incident::<8>(
+                    b,
+                    a,
+                    fb,
+                    limit,
+                    Some(&self.corners),
+                    defer_reduce,
+                    p.incident,
+                )
+                .flip()
+            } else {
+                clip_prepared::<8>(b, a, fb, limit, Some(&self.corners), defer_reduce).flip()
+            }
         } else {
             clip_prepared::<8>(a, b, fa, limit, Some(&self.corners), defer_reduce)
         };

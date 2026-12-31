@@ -473,6 +473,16 @@ impl TaperedCylinder3d {
                 margin: 0.0,
             };
         }
+        // Equal caps include the disk, segment and point limits of a rounded cylinder.
+        if rt == rb {
+            return CoreFrustum {
+                y_bot: -(h - r),
+                y_top: h - r,
+                r_bot: rb - r,
+                r_top: rt - r,
+                margin: r,
+            };
+        }
         let height = 2.0 * h;
         let dr = rt - rb;
         let side_len = sqrt_f64(dr * dr + height * height);

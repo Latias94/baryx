@@ -887,3 +887,72 @@ fn mesh_sweep_context_streams_overflow_in_uncached_order() {
         }
     }
 }
+
+#[test]
+fn rounded_cylinder_support_and_sharp_limit() {
+    use crate::{ConvexSupport3d, Cylinder3d};
+    let c = Cylinder3d::try_new(0.4, 0.6).unwrap();
+    for invalid in [-0.01, 0.401, f32::NAN, f32::INFINITY] {
+        assert!(c.rounded_support(invalid).is_err());
+    }
+    for c in [
+        c,
+        Cylinder3d::try_new(0.6, 0.4).unwrap(),
+        Cylinder3d::try_new(0.4, 0.4).unwrap(),
+    ] {
+        for b in [0., 0.1, 0.4] {
+            let rounded = c.rounded_support(b).unwrap();
+            assert_eq!(rounded.radius(), b);
+            for n in [
+                Vec3::X,
+                -Vec3::Y,
+                Vec3::Z,
+                Vec3::new(3., -4., 5.).normalize_or_zero(),
+            ] {
+                let h = (c.radius - b) * Vec3::Y.cross(n).length()
+                    + (c.half_height - b) * n.y.abs()
+                    + b;
+                assert!((rounded.support(n).dot(n) + rounded.radius() - h).abs() < 2e-7);
+                if b == 0. {
+                    assert_eq!(rounded.support(n), c.support(n));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wheel_sweep_meets_flat_step_and_curb_on_the_shoulder_arc() {
+    use crate::Cylinder3d;
+    let cylinder = Cylinder3d::try_new(0.4, 0.6).unwrap();
+    let sharp = Shape3d::Cylinder(cylinder);
+    let zero = Shape3d::from(cylinder.rounded_support(0.).unwrap());
+    assert!(matches!(zero, Shape3d::Cylinder(_)));
+    let rounded = Shape3d::from(cylinder.rounded_support(0.1).unwrap());
+    let start = Transform3 {
+        p: Vec3::Y * 2.,
+        q: Quat::from_axis_angle(Vec3::X, core::f32::consts::FRAC_PI_2),
+    };
+    // The axle lies along Z. At the curb the core is 0.06 from the
+    // edge laterally, leaving 0.08 vertical reach on the 0.1 shoulder.
+    for (top, edge, reach) in [(0., -1., 0.6), (0.2, 0., 0.6), (0.2, 0.36, 0.58)] {
+        let target = Shape3d::Box(Box3d::try_new(Vec3::new(1., 0.25, 1.)).unwrap());
+        let pose = Transform3 {
+            p: Vec3::new(0., top - 0.25, edge + 1.),
+            ..Transform3::IDENTITY
+        };
+        let cast = |shape, mode| {
+            cast_shape_3d(shape, start, -Vec3::Y * 2., &target, pose, 1., mode).unwrap()
+        };
+        let hit = cast(&rounded, SimdMode::Scalar4);
+        assert_eq!(hit.status, ShapeCastStatus::Hit);
+        assert!(
+            (hit.fraction - (2. - top - reach) / 2.).abs() < 1e-4,
+            "{hit:?}"
+        );
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            assert_eq!(cast(&zero, mode), cast(&sharp, mode));
+            assert_eq!(cast(&rounded, mode), hit);
+        }
+    }
+}

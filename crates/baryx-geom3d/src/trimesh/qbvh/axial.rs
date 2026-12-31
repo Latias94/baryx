@@ -82,18 +82,18 @@ fn unique_child(node: &Node, axis: usize, low: [u16; 2], high: [u16; 2]) -> Opti
     let j = (axis + 2) % 3;
     for (lane, &id) in node.child.iter().enumerate() {
         if id == EMPTY
-            || node.lo[i][lane] > high[0]
-            || node.hi[i][lane] < low[0]
-            || node.lo[j][lane] > high[1]
-            || node.hi[j][lane] < low[1]
+            || node.planes[0][i][lane] > high[0]
+            || node.planes[1][i][lane] < low[0]
+            || node.planes[0][j][lane] > high[1]
+            || node.planes[1][j][lane] < low[1]
         {
             continue;
         }
         if found.is_some()
-            || node.lo[i][lane] > low[0]
-            || node.hi[i][lane] < high[0]
-            || node.lo[j][lane] > low[1]
-            || node.hi[j][lane] < high[1]
+            || node.planes[0][i][lane] > low[0]
+            || node.planes[1][i][lane] < high[0]
+            || node.planes[0][j][lane] > low[1]
+            || node.planes[1][j][lane] < high[1]
         {
             return None;
         }
