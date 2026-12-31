@@ -497,6 +497,7 @@ impl<P: WorldPos3> Trees<P> {
         rigid: &RigidBodies<'_, P>,
         awake_states: &[BodyState3d],
         budgets: &[solver::Budget],
+        rigid_edges: impl Iterator<Item = (usize, usize)>,
         gravity: Vec3,
         events: &mut StepEvents,
     ) -> Res {
@@ -664,6 +665,7 @@ impl<P: WorldPos3> Trees<P> {
                     t.loops.ends(i - t.rows.len())
                 }
             }),
+            rigid_edges,
             custom,
             step,
         );
@@ -898,7 +900,9 @@ impl<P: WorldPos3> Trees<P> {
             self.sample_sweeps(Some(step))?;
         }
         self.integrate_late(step);
-        self.transaction.response.invalidate();
+        self.transaction
+            .response
+            .invalidate_and_refresh(&self.entries);
         self.refresh_loops(rigid, states)?;
         let awake_len = states.len();
         for &(_, i) in &self.order {
@@ -968,13 +972,26 @@ impl<P: WorldPos3> Trees<P> {
                 End::Body { .. } => true,
             })
     }
+    pub(in crate::world) fn snapshot_coupled_rigid(&mut self, states: &[BodyState3d]) {
+        self.transaction.snapshot_coupled_rigid(states);
+    }
+    pub(in crate::world) fn any_body_failed(&self) -> bool {
+        self.transaction.any_body_failed()
+    }
+    pub(in crate::world) fn body_failed(&self, i: usize) -> bool {
+        self.transaction.body_failed(i)
+    }
+    pub(in crate::world) fn restore_failed_bodies(&self, states: &mut [BodyState3d]) {
+        self.transaction.restore_failed_bodies(states);
+    }
     pub(in crate::world) fn commit_substep(
         &mut self,
         step: u32,
         steps: u32,
+        cfg: SolverConfig,
         events: &mut StepEvents,
     ) -> Res {
-        self.store_loops();
+        self.store_loops(cfg);
         self.cache.clear();
         for r in &self.rows {
             if !self.can_publish(r) {

@@ -140,10 +140,25 @@ fn cross_tree_center_and_owner_retirement() {
         assert!(w.create_articulation_loop(invalid).is_err());
         assert_eq!(live, bytes(&w));
     }
-    assert!(!before.windows(4).any(|x| x == b"ALP1"));
+    // A world that has never created a loop emits zero ALP1 bytes.
+    let fresh = scene();
+    assert!(!bytes(&fresh).windows(4).any(|x| x == b"ALP1"));
+    // Once a loop handle has been allocated, binary roundtrip persists the monotonic
+    // counter even after the last loop is destroyed so retired IDs are never reused.
     let id = w.create_articulation_loop(valid).unwrap();
     w.destroy_articulation_loop(id).unwrap();
-    assert_eq!(live, bytes(&w));
+    let retired_bytes = bytes(&w);
+    assert!(retired_bytes.windows(4).any(|x| x == b"ALP1"));
+    let mut restored = scene();
+    restored.decode_binary_state(&retired_bytes).unwrap();
+    assert_eq!(
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        restored.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+    let next_orig = w.create_articulation_loop(valid).unwrap();
+    let next_restored = restored.create_articulation_loop(valid).unwrap();
+    assert_eq!(next_orig, next_restored);
+    assert!(next_orig.0 > id.0);
 }
 #[test]
 fn saturated_weld_is_passive_and_bounded() {
@@ -363,7 +378,7 @@ fn loop_failure_restores_body_and_cached_impulses() {
         &mut w.events,
     )
     .unwrap();
-    t.store_loops();
+    t.store_loops(w.s.config);
     assert!(t.entries[0].quarantined);
     assert_eq!(states[0].lin_vel, Vec3::ZERO);
     assert_eq!(states[0].ang_vel, Vec3::ZERO);
@@ -396,4 +411,406 @@ fn loop_stop_projection_keeps_slider_inside_its_travel() {
         .unwrap();
     step(&mut w, 12);
     assert!(abs_f32(w.articulation_joint_state(l).unwrap().position + 0.5) < 0.001);
+}
+
+#[test]
+fn audit_a_destroy_tree_with_custom_support_and_loop_never_panics() {
+    use crate::world::custom::UserConstraint3d;
+    use baryx_core::extension::UserConstraint;
+    #[derive(Clone)]
+    struct SupportBlock {
+        body: BodyId,
+        support: ArticulationLinkId,
+    }
+    impl UserConstraint for SupportBlock {
+        fn bodies(&self) -> &[BodyId] {
+            ::core::slice::from_ref(&self.body)
+        }
+    }
+    impl UserConstraint3d for SupportBlock {
+        fn articulation_support_links(&self, out: &mut Vec<ArticulationLinkId>) {
+            out.push(self.support);
+        }
+        fn prevents_sleep(&self) -> bool {
+            false
+        }
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+            (Vec3::ZERO, Vec3::ZERO)
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Res {
+            h.push_u64(self.body.raw());
+            self.support.hash(h);
+            Ok(())
+        }
+    }
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            enable_sleeping: true,
+            sleep_time_threshold: 0.05,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tree_a = w
+        .create_articulation(ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap())
+        .unwrap();
+    let tree_b = w
+        .create_articulation(
+            ArticulationTree::new(
+                Base::Fixed,
+                Transform3 {
+                    p: Vec3::X * 5.0,
+                    q: Quat::IDENTITY,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let anchor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let link_a = w.articulation_link(tree_a, 0).unwrap();
+    let link_b = w.articulation_link(tree_b, 0).unwrap();
+    w.create_articulation_loop(desc(link_a, Body(anchor)))
+        .unwrap();
+    let dyn_body = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(5.0, 1.0, 0.0)))
+        .unwrap();
+    w.attach_shape(
+        dyn_body,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap())),
+    )
+    .unwrap();
+    w.register_user_constraint(SupportBlock {
+        body: dyn_body,
+        support: link_b,
+    })
+    .unwrap();
+    for _ in 0..10 {
+        w.step(1.0 / 60.0).unwrap();
+    }
+    // Destroying tail tree B while custom support held its dense index + tree A holds a loop.
+    w.destroy_articulation(tree_b).unwrap();
+    w.step(1.0 / 60.0).unwrap();
+}
+
+#[test]
+fn audit_a_prismatic_rounding_into_stop_switches_relax_to_stop_aware() {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 1,
+            extra_solver_iterations: 0,
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hi = 16.0_f32 + 211.0 * 2.0_f32.powi(-19);
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    tree.add_link(
+        0,
+        Transform3::IDENTITY,
+        mass(),
+        ArticulationJoint::Prismatic {
+            axis: Vec3::X,
+            limits: Some((0.0, hi)),
+            drive: None,
+        },
+        JointState {
+            position: 16.0,
+            velocity: Vec3::new(400.0, 0.0, 0.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(id, 1).unwrap();
+    let anchor = w
+        .create_body(BodyDesc3d::static_at(Vec3::X * 16.0))
+        .unwrap();
+    let mut d = desc(link, Body(anchor));
+    d.linear_stiffness = 0.0;
+    d.linear_damping = 1.0;
+    d.max_force = 1000.0;
+    w.create_articulation_loop(d).unwrap();
+    // Exact Audit A f32 rounding boundary: q + bound < hi before step, q' lands inside 1e-6 stop.
+    w.step(1.0e-6).unwrap();
+    let st = w.articulation_joint_state(link).unwrap();
+    assert!(st.position <= hi + 1e-6);
+}
+
+#[test]
+fn audit_a_force_capped_converging_loop_does_not_sleep_prematurely() {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 1,
+            extra_solver_iterations: 0,
+            enable_sleeping: true,
+            sleep_time_threshold: 0.5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let l = floating(&mut w, Vec3::ZERO);
+    let anchor = w.create_body(BodyDesc3d::static_at(Vec3::X)).unwrap();
+    let mut d = desc(l, Body(anchor));
+    d.linear_stiffness = 1000.0;
+    d.linear_damping = 0.0;
+    d.max_force = 6.0;
+    w.create_articulation_loop(d).unwrap();
+    for tick in 0..45 {
+        w.step(1.0 / 60.0).unwrap();
+        let pos = w.articulation_link_pose(l).unwrap().p;
+        if (pos.x - 1.0).abs() > 0.1 {
+            assert_eq!(
+                w.is_articulation_sleeping(l.articulation()),
+                Some(false),
+                "tick {tick}: force-capped converging loop slept prematurely at x={}",
+                pos.x
+            );
+        }
+    }
+}
+
+#[test]
+fn audit_a_batch_destroy_and_disable_static_anchor_wake_sleeping_tree() {
+    for batch in [false, true] {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_sleeping: true,
+                sleep_time_threshold: 0.05,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        tree.add_link(
+            0,
+            Transform3::IDENTITY,
+            mass(),
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: None,
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+        let id = w.create_articulation(tree).unwrap();
+        let link = w.articulation_link(id, 1).unwrap();
+        let anchor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        w.create_articulation_loop(desc(link, Body(anchor)))
+            .unwrap();
+        for _ in 0..10 {
+            w.step(1.0 / 60.0).unwrap();
+        }
+        assert_eq!(w.is_articulation_sleeping(id), Some(true));
+        if batch {
+            w.destroy_bodies_batch(&[anchor]).unwrap();
+        } else {
+            w.set_body_enabled(anchor, false).unwrap();
+        }
+        assert_eq!(
+            w.is_articulation_sleeping(id),
+            Some(false),
+            "batch={batch}: sleeping tree must wake when static loop anchor is retired/disabled"
+        );
+    }
+}
+
+#[test]
+fn audit_a_loop_supported_floating_tree_stays_asleep_under_gravity() {
+    let mut w = World3d::try_with_config(
+        -Vec3::Y * 9.81,
+        SolverConfig {
+            enable_sleeping: true,
+            sleep_time_threshold: 0.25,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let l = floating(&mut w, Vec3::ZERO);
+    let anchor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut d = desc(l, Body(anchor));
+    d.linear_stiffness = 20000.0;
+    d.linear_damping = 400.0;
+    d.max_force = 5000.0;
+    w.create_articulation_loop(d).unwrap();
+    for _ in 0..180 {
+        w.step(1.0 / 60.0).unwrap();
+    }
+    assert_eq!(w.is_articulation_sleeping(l.articulation()), Some(true));
+    // Must stay asleep on subsequent frames rather than oscillating awake/asleep.
+    for tick in 0..5 {
+        w.step(1.0 / 60.0).unwrap();
+        assert_eq!(
+            w.is_articulation_sleeping(l.articulation()),
+            Some(true),
+            "loop-supported floating tree spuriously woke on tick {tick}"
+        );
+    }
+}
+
+#[test]
+fn audit_a_disabled_zero_cap_loop_and_duplicate_endpoint_order_invariance() {
+    // 1. Disabled zero-cap loop must not force extra substeps or alter free motion.
+    let run = |with_zero_loop: bool| {
+        let mut w = scene();
+        let l = floating(&mut w, Vec3::ZERO);
+        let b = dynamic(&mut w);
+        w.apply_articulation_link_impulse(l, Vec3::ZERO, Vec3::X, Vec3::ZERO)
+            .unwrap();
+        if with_zero_loop {
+            let mut d = desc(l, Body(b));
+            d.max_force = 0.0;
+            w.create_articulation_loop(d).unwrap();
+        }
+        step(&mut w, 4);
+        w.articulation_link_pose(l).unwrap()
+    };
+    assert_eq!(run(false), run(true));
+
+    // 2. Two loops between identical endpoints with different anchors are registration-order invariant.
+    let run_order = |swap: bool| {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 1,
+                extra_solver_iterations: 0,
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let l = floating(&mut w, Vec3::ZERO);
+        let anchor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let mut d1 = desc(l, Body(anchor));
+        d1.frames[0].p = Vec3::X * 0.5;
+        let mut d2 = desc(l, Body(anchor));
+        d2.frames[0].p = -Vec3::X * 0.5;
+        if swap {
+            w.create_articulation_loop(d2).unwrap();
+            w.create_articulation_loop(d1).unwrap();
+        } else {
+            w.create_articulation_loop(d1).unwrap();
+            w.create_articulation_loop(d2).unwrap();
+        }
+        step(&mut w, 4);
+        w.articulation_link_pose(l).unwrap()
+    };
+    assert_eq!(run_order(false), run_order(true));
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn audit_a_far_origin_f64_loop_preserves_local_error() {
+    use crate::World3dF64;
+    let run = |origin: DVec3| {
+        let mut w = World3dF64::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 2,
+                extra_solver_iterations: 2,
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = w
+            .create_articulation_at(
+                ArticulationTree::new(Base::Floating(mass()), Transform3::IDENTITY).unwrap(),
+                origin,
+            )
+            .unwrap();
+        let l = w.articulation_link(id, 0).unwrap();
+        let anchor = w.create_body(BodyDesc3d::static_at(origin)).unwrap();
+        let mut d = desc(l, Body(anchor));
+        d.frames[0].p = Vec3::X;
+        w.create_articulation_loop(d).unwrap();
+        w.step(1.0 / 60.0).unwrap();
+        (
+            w.s.trees.entries[0].tree.link_world_pose(0).unwrap().p,
+            w.articulation_link_pose(l).unwrap().p - origin,
+        )
+    };
+    let (near_local, near_world) = run(DVec3::ZERO);
+    let (far_local, _) = run(DVec3::new((1u64 << 54) as f64, 0.0, 0.0));
+    let (mid_local, mid_world) = run(DVec3::new(1.0e12, 0.0, 0.0));
+    assert!(
+        near_local.x < -0.5,
+        "near origin loop must pull link: {near_local:?}"
+    );
+    assert_eq!(
+        near_local, far_local,
+        "far-origin (2^54) f64 loop lost local anchor error"
+    );
+    assert_eq!(near_local, mid_local);
+    assert!((mid_world - near_world).length() < 1e-3);
+}
+
+#[test]
+fn audit_a_coupled_rollback_restores_transitive_rigid_body_chain() {
+    // Floating tree T --loop--> dynamic A --spherical--> dynamic B.
+    // Force T to quarantine during integration after Push propagates impulse A -> B.
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 1,
+            extra_solver_iterations: 2,
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let l = floating(&mut w, Vec3::ZERO);
+    let a = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(1e18, 0.0, 0.0)))
+        .unwrap();
+    w.attach_shape(
+        a,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    let b = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(1e18 + 2.0, 0.0, 0.0)))
+        .unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    let frame = crate::JointFrame3d {
+        local_anchor_a: Vec3::X,
+        local_anchor_b: -Vec3::X,
+        local_rot_a: Quat::IDENTITY,
+        local_rot_b: Quat::IDENTITY,
+    };
+    w.create_joint(crate::JointDesc3d::spherical(a, b, frame))
+        .unwrap();
+    let mut d = desc(l, Body(a));
+    d.linear_stiffness = 1e20;
+    d.linear_damping = 0.0;
+    d.max_force = 1e24;
+    w.create_articulation_loop(d).unwrap();
+    w.step(1.0 / 60.0).unwrap();
+    assert!(
+        w.s.trees.entries[0].quarantined,
+        "loop overload should quarantine tree T"
+    );
+    let (va, wa) = w.body_velocity(a).unwrap();
+    let (vb, wb) = w.body_velocity(b).unwrap();
+    assert_eq!(
+        va,
+        Vec3::ZERO,
+        "direct loop rigid body A was not rolled back"
+    );
+    assert_eq!(wa, Vec3::ZERO);
+    assert_eq!(
+        vb,
+        Vec3::ZERO,
+        "transitive rigid body B leaked impulse from quarantined tree"
+    );
+    assert_eq!(wb, Vec3::ZERO);
 }

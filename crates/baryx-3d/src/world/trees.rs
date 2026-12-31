@@ -922,6 +922,7 @@ impl<P: WorldPos3> World3dCore<P> {
         t.loops
             .retire(ArticulationLoopEndpoint3d::Link(ArticulationLinkId(id, 0)));
         let entry = t.entries.remove(i);
+        self.s.custom.clear_resolved_links();
         self.s.sensors.retire(id.body(), None, &mut self.s.pending);
         for c in entry.shapes.iter() {
             t.shape_ids.free(c.id.index, !c.id.generation);

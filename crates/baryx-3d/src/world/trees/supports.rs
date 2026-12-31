@@ -29,6 +29,8 @@ pub(super) struct CouplingTransaction {
     published: Vec<usize>,
     pub(super) restored: Vec<usize>,
     failed: Vec<bool>,
+    body_failed: Vec<bool>,
+    any_body_failed: bool,
     tree_count: usize,
     pub(super) rigid: Vec<Option<BodyState3d>>,
     trees: Vec<(usize, TreeStep, usize)>,
@@ -42,6 +44,8 @@ impl CouplingTransaction {
         self.published.clear();
         self.restored.clear();
         self.failed.clear();
+        self.body_failed.clear();
+        self.any_body_failed = false;
         self.rigid.clear();
     }
     fn root(&mut self, mut i: usize) -> usize {
@@ -67,6 +71,7 @@ impl CouplingTransaction {
         trees: usize,
         bodies: usize,
         rows: impl Iterator<Item = [End; 2]>,
+        rigid_edges: impl Iterator<Item = (usize, usize)>,
         custom: &Custom,
         step: u32,
     ) {
@@ -74,6 +79,7 @@ impl CouplingTransaction {
         self.tree_count = trees;
         self.parent.extend(0..trees + bodies);
         self.failed.resize(trees, false);
+        self.body_failed.resize(bodies, false);
         self.rigid.resize(bodies, None);
         for ends in rows {
             let ids = ends.map(|end| match end {
@@ -85,11 +91,47 @@ impl CouplingTransaction {
                 self.join(a, b);
             }
         }
+        for (a, b) in rigid_edges {
+            if a < bodies && b < bodies {
+                self.join(trees + a, trees + b);
+            }
+        }
         for (tree, body) in custom.coupled_bodies(step) {
-            self.join(tree, trees + body);
+            if tree < trees && body < bodies {
+                self.join(tree, trees + body);
+            }
         }
         for i in 0..self.parent.len() {
             self.parent[i] = self.root(i);
+        }
+    }
+    pub(super) fn snapshot_coupled_rigid(&mut self, states: &[BodyState3d]) {
+        let trees = self.tree_count;
+        for (i, &state) in states.iter().enumerate() {
+            if i < self.rigid.len() && self.parent[trees + i] < trees {
+                self.rigid[i].get_or_insert(state);
+            }
+        }
+    }
+    pub(super) fn any_body_failed(&self) -> bool {
+        self.any_body_failed
+    }
+    pub(super) fn body_failed(&self, i: usize) -> bool {
+        self.body_failed.get(i).copied().unwrap_or(false)
+    }
+    pub(super) fn restore_failed_bodies(&self, states: &mut [BodyState3d]) {
+        if !self.any_body_failed {
+            return;
+        }
+        for (i, saved) in self.rigid.iter().enumerate() {
+            if self.body_failed.get(i).copied().unwrap_or(false)
+                && let Some(v) = saved
+            {
+                let index = self.published.get(i).copied().unwrap_or(i);
+                if index < states.len() {
+                    states[index] = *v;
+                }
+            }
         }
     }
     pub(super) fn blocked(&self, tree: usize) -> bool {
@@ -105,7 +147,6 @@ impl CouplingTransaction {
         if tree >= self.tree_count {
             return;
         }
-        self.response.invalidate();
         let root = self.parent[tree];
         for (i, e) in entries.iter_mut().enumerate() {
             if self.parent[i] == root {
@@ -116,10 +157,13 @@ impl CouplingTransaction {
                 }
             }
         }
+        self.response.invalidate_and_refresh(entries);
         for (i, saved) in self.rigid.iter().enumerate() {
             if self.parent[self.tree_count + i] == root
                 && let Some(v) = saved
             {
+                self.body_failed[i] = true;
+                self.any_body_failed = true;
                 let index = self.published.get(i).copied().unwrap_or(i);
                 if index < states.len() {
                     states[index] = *v;

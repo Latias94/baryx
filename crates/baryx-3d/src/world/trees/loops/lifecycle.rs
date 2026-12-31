@@ -12,19 +12,29 @@ impl Loops {
     fn contains(&self, end: Endpoint) -> bool {
         self.joints
             .iter()
-            .any(|j| j.desc.endpoints.iter().any(|e| e.same_owner(end)))
+            .any(|j| j.desc.is_active() && j.desc.endpoints.iter().any(|e| e.same_owner(end)))
     }
-    pub(in crate::world::trees) fn contains_tree(&self, id: ArticulationId) -> bool {
+    pub(in crate::world::trees) fn contains_active_tree(&self, id: ArticulationId) -> bool {
         self.contains(Link(ArticulationLinkId(id, 0)))
     }
     pub(in crate::world::trees) fn retire(&mut self, end: Endpoint) {
         self.joints
             .retain(|j| !j.desc.endpoints.iter().any(|e| e.same_owner(end)));
     }
+    pub(in crate::world::trees) fn clear_warm_for(&mut self, end: Endpoint) {
+        for j in &mut self.joints {
+            if j.desc.endpoints.iter().any(|e| e.same_owner(end)) {
+                j.warm = Warm::default();
+            }
+        }
+    }
 }
 impl<P: WorldPos3> Trees<P> {
     pub(in crate::world) fn retire_loop_body(&mut self, id: BodyId) {
         self.loops.retire(Body(id));
+    }
+    pub(in crate::world) fn clear_loop_warm_body(&mut self, id: BodyId) {
+        self.loops.clear_warm_for(Body(id));
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
@@ -72,7 +82,11 @@ impl<P: WorldPos3> World3dCore<P> {
         loop {
             let mut changed = false;
             for i in 0..self.articulation_loop_count() {
-                let ends = self.s.trees.loops.joints[i].desc.endpoints;
+                let desc = self.s.trees.loops.joints[i].desc;
+                if !desc.is_active() {
+                    continue;
+                }
+                let ends = desc.endpoints;
                 if ends.iter().any(|&e| match e {
                     Link(l) => self
                         .s
@@ -102,10 +116,31 @@ impl<P: WorldPos3> World3dCore<P> {
         let v = self.s.state(slot);
         self.s.sim(slot).target.is_some() || v.lin_vel != Vec3::ZERO || v.ang_vel != Vec3::ZERO
     }
+    // Pure persistent loop wake closure before custom support resolution.
+    pub(in crate::world) fn close_loop_wakes(&mut self) -> Res {
+        if self.articulation_loop_count() == 0 {
+            return Ok(());
+        }
+        loop {
+            self.broad.wakes.clear();
+            self.collect_active_loops()?;
+            if self.broad.wakes.bodies.is_empty() && self.broad.wakes.trees.is_empty() {
+                break;
+            }
+            self.preflight_wakes()?;
+            self.commit_wakes()?;
+            self.broad.relink = true;
+        }
+        Ok(())
+    }
     // The custom support wake pass repeats until neither graph adds an owner.
     pub(in crate::world) fn collect_active_loops(&mut self) -> Res {
         for i in 0..self.articulation_loop_count() {
-            let ends = self.s.trees.loops.joints[i].desc.endpoints;
+            let desc = self.s.trees.loops.joints[i].desc;
+            if !desc.is_active() {
+                continue;
+            }
+            let ends = desc.endpoints;
             let mut awake = false;
             let mut sleeper = None;
             for end in ends {
@@ -145,6 +180,9 @@ impl<P: WorldPos3> World3dCore<P> {
         loop {
             let mut changed = false;
             for j in &self.s.trees.loops.joints {
+                if !j.desc.is_active() {
+                    continue;
+                }
                 let mut wait = false;
                 for end in j.desc.endpoints {
                     match end {
@@ -204,7 +242,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if !e.sleeping
                 && ready(e.sleep_time)
                 && !self.broad.wakes.trees.contains(&i)
-                && t.loops.contains_tree(e.id)
+                && t.loops.contains_active_tree(e.id)
             {
                 e.sleeping = true;
                 e.tree.zero_velocities();

@@ -182,7 +182,7 @@ impl ArticulationTree {
         }
         true
     }
-    pub(super) fn at_unilateral_stop(&self) -> bool {
+    pub(crate) fn at_unilateral_stop(&self) -> bool {
         self.links
             .iter()
             .zip(&self.states)

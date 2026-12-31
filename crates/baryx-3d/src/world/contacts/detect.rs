@@ -222,7 +222,7 @@ impl<P: WorldPos3> World3dCore<P> {
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
             if self.articulation_loop_count() != 0 {
-                self.close_support_wakes()?;
+                self.close_loop_wakes()?;
             }
             self.preflight_trees(dt, true)?;
         }

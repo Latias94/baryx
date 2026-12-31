@@ -39,6 +39,12 @@ impl ResponseScratch {
             row.prepared = Default::default();
         }
     }
+    pub(in crate::world::trees) fn invalidate_and_refresh<P>(&mut self, entries: &[Entry<P>]) {
+        self.invalidate();
+        for (mode, e) in self.modes.iter_mut().zip(entries) {
+            *mode = e.tree.response_mode(e.h);
+        }
+    }
     pub(super) fn begin<P>(
         &mut self,
         rows: &[Row],
@@ -112,19 +118,25 @@ impl ResponseScratch {
                 if let Some(PairResponse { row, paired, .. }) = pair
                     && self.modes[tree] == ResponseMode::Linear
                 {
-                    let second = paired.then(|| (group[1].link, group[1].arm));
-                    let cache = &mut self.rows[row].prepared[first.side];
-                    for (angular, load) in [(false, first.p), (true, first.t)] {
-                        if load != Vec3::ZERO && cache[angular as usize].is_none() {
-                            cache[angular as usize] = Some(model.prepare_response(
-                                (first.link, first.arm),
-                                second,
-                                angular,
-                                &mut self.columns,
-                            )?);
+                    if model.at_unilateral_stop() {
+                        self.modes[tree] = ResponseMode::StopAware;
+                        model
+                            .stage_contact_loads(group.iter().map(|l| (l.link, l.arm, l.p, l.t)))?;
+                    } else {
+                        let second = paired.then(|| (group[1].link, group[1].arm));
+                        let cache = &mut self.rows[row].prepared[first.side];
+                        for (angular, load) in [(false, first.p), (true, first.t)] {
+                            if load != Vec3::ZERO && cache[angular as usize].is_none() {
+                                cache[angular as usize] = Some(model.prepare_response(
+                                    (first.link, first.arm),
+                                    second,
+                                    angular,
+                                    &mut self.columns,
+                                )?);
+                            }
                         }
+                        model.stage_prepared(*cache, &self.columns, first.p, first.t)?;
                     }
-                    model.stage_prepared(*cache, &self.columns, first.p, first.t)?;
                 } else {
                     model.stage_contact_loads(group.iter().map(|l| (l.link, l.arm, l.p, l.t)))?;
                 }
@@ -310,16 +322,26 @@ impl Row {
                         _ => None,
                     };
                     let model = &mut v.entries[tree].tree;
+                    if v.scratch.modes[tree] == ResponseMode::Linear && model.at_unilateral_stop() {
+                        v.scratch.modes[tree] = ResponseMode::StopAware;
+                    }
                     let cache = &mut v.scratch.rows[v.row].prepared[side][angular as usize];
-                    let result = if let Some(response) = cache {
-                        response.inverse(dir)
-                    } else if v.scratch.modes[tree] == ResponseMode::Linear {
-                        model
-                            .prepare_response((link, arm), second, angular, &mut v.scratch.columns)
-                            .and_then(|response| {
-                                *cache = Some(response);
-                                response.inverse(dir)
-                            })
+                    let result = if v.scratch.modes[tree] == ResponseMode::Linear {
+                        if let Some(response) = cache {
+                            response.inverse(dir)
+                        } else {
+                            model
+                                .prepare_response(
+                                    (link, arm),
+                                    second,
+                                    angular,
+                                    &mut v.scratch.columns,
+                                )
+                                .and_then(|response| {
+                                    *cache = Some(response);
+                                    response.inverse(dir)
+                                })
+                        }
                     } else {
                         model.contact_response((link, arm), second, dir, angular)
                     };
@@ -468,6 +490,11 @@ impl<P: WorldPos3> Velocities<'_, P> {
                         _ => None,
                     };
                     let model = &mut self.entries[tree].tree;
+                    if self.scratch.modes[tree] == ResponseMode::Linear
+                        && model.at_unilateral_stop()
+                    {
+                        self.scratch.modes[tree] = ResponseMode::StopAware;
+                    }
                     if self.scratch.modes[tree] == ResponseMode::Linear {
                         let prepared = model.prepare_loop_response(
                             (link, arm),

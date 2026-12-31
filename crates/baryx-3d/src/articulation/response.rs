@@ -28,6 +28,9 @@ impl PreparedResponse {
 }
 impl ArticulationTree {
     pub(crate) fn response_mode(&self, h: f32) -> ResponseMode {
+        if self.at_unilateral_stop() {
+            return ResponseMode::StopAware;
+        }
         // Bound travel even for an arbitrarily large contact impulse. These
         // are the caps used by integrate before advancing joint coordinates.
         // Bilateral locks already participate in the cached factorization.

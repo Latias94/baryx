@@ -6,7 +6,7 @@ use foundation::error::BinaryLimitKind;
 const TAG: u32 = u32::from_le_bytes(*b"ALP1");
 impl Loops {
     pub(in crate::world::trees) fn hash(&self, h: &mut CanonicalHasher, exact: bool) -> Res {
-        if self.joints.is_empty() {
+        if self.joints.is_empty() && (!exact || self.last == 0) {
             return Ok(());
         }
         h.push_u32(TAG);
@@ -65,7 +65,7 @@ impl<P: WorldPos3> Trees<P> {
         Ok(())
     }
     pub(in crate::world) fn encode_loops(&self, w: &mut BinaryWriter<'_>) -> Res {
-        if self.loops.joints.is_empty() {
+        if self.loops.joints.is_empty() && self.loops.last == 0 {
             return Ok(());
         }
         w.u32(TAG)?;
@@ -111,7 +111,8 @@ impl<P: WorldPos3> Trees<P> {
         s.trees.loops.last = r.u64()?;
         // Every record has at least one 17-byte link and a 9-byte body.
         let n = r.budget_records(budget, BinaryLimitKind::Joints, 143)?;
-        if n == 0 {
+        // Persist zero live loops only when monotonic handle allocation history (`last > 0`) exists.
+        if n == 0 && s.trees.loops.last == 0 {
             return Err(PhysicsError::BinaryMalformed);
         }
         rollback::reserve(&mut s.trees.loops.joints, n)?;

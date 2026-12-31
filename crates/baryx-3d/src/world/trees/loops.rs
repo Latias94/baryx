@@ -91,6 +91,17 @@ impl ArticulationLoopDesc3d {
         finite(self.gains().into_iter().all(f32::is_finite))?;
         check(self.gains().into_iter().all(|v| v >= 0.))
     }
+    pub(super) fn is_linear_active(self) -> bool {
+        (self.linear_stiffness > 0. || self.linear_damping > 0.) && self.max_force > 0.
+    }
+    pub(super) fn is_angular_active(self) -> bool {
+        self.kind == ArticulationLoopKind3d::Weld
+            && (self.angular_stiffness > 0. || self.angular_damping > 0.)
+            && self.max_torque > 0.
+    }
+    pub(super) fn is_active(self) -> bool {
+        self.is_linear_active() || self.is_angular_active()
+    }
     fn limits(self, h: f32) -> [f64; 2] {
         let cap = |k: f32, c: f32, m: f32| {
             if k > 0. || c > 0. {
@@ -119,15 +130,15 @@ struct Warm {
     h: f32,
 }
 #[derive(Clone, Copy)]
-struct Joint {
+pub(super) struct Joint {
     id: ArticulationLoopId,
-    desc: ArticulationLoopDesc3d,
+    pub(super) desc: ArticulationLoopDesc3d,
     warm: Warm,
 }
 #[derive(Default)]
 pub(super) struct Loops {
     last: u64,
-    joints: Vec<Joint>,
+    pub(super) joints: Vec<Joint>,
     // Solver indices, responses and candidate loads never enter snapshots.
     blocks: Vec<Block>,
 }
@@ -143,6 +154,7 @@ impl Loops {
     pub(super) fn bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
         self.joints
             .iter()
+            .filter(|j| j.desc.is_active())
             .flat_map(|j| j.desc.endpoints)
             .filter_map(|e| if let Body(id) = e { Some(id) } else { None })
     }
@@ -225,6 +237,9 @@ impl<P: WorldPos3> Trees<P> {
         let mut changed = false;
         for index in 0..self.loops.joints.len() {
             let joint = self.loops.joints[index];
+            if !joint.desc.is_active() {
+                continue;
+            }
             let mut steps = 0;
             let mut indices = [None; 2];
             let mut body = None;
@@ -273,6 +288,9 @@ impl<P: WorldPos3> Trees<P> {
         self.loops.blocks.clear();
         rollback::reserve(&mut self.loops.blocks, self.loops.joints.len())?;
         for (i, &j) in self.loops.joints.iter().enumerate() {
+            if !j.desc.is_active() {
+                continue;
+            }
             if j.desc.endpoints.iter().any(|&e| match e {
                 Link(l) => self
                     .get(l.0)
@@ -289,10 +307,24 @@ impl<P: WorldPos3> Trees<P> {
                 .blocks
                 .push(Block::new(i, j, &self.entries, rigid, states)?);
         }
-        // Coloring and iteration order are independent of hand registration order.
-        self.loops
-            .blocks
-            .sort_unstable_by_key(|b| (self.loops.joints[b.joint].desc.endpoints, b.joint));
+        // Coloring and iteration order are independent of registration order.
+        let canonical_f32 = |x: f32| if x == 0.0 { 0u32 } else { x.to_bits() };
+        self.loops.blocks.sort_unstable_by_key(|b| {
+            let d = self.loops.joints[b.joint].desc;
+            let frame_bits = d.frames.map(|f| {
+                [
+                    canonical_f32(f.p.x),
+                    canonical_f32(f.p.y),
+                    canonical_f32(f.p.z),
+                    canonical_f32(f.q.x),
+                    canonical_f32(f.q.y),
+                    canonical_f32(f.q.z),
+                    canonical_f32(f.q.w),
+                ]
+            });
+            let gain_bits = d.gains().map(canonical_f32);
+            (d.endpoints, d.kind as u8, frame_bits, gain_bits, b.joint)
+        });
         for (i, b) in self.loops.blocks.iter().enumerate() {
             let mut owners = [SolverOwner::Rigid(0); 2];
             let mut count = 0;
@@ -401,14 +433,23 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
-    pub(super) fn store_loops(&mut self) {
+    pub(super) fn store_loops(&mut self, cfg: SolverConfig) {
+        let lin_sq = cfg.sleep_linear_threshold * cfg.sleep_linear_threshold;
+        let ang_sq = cfg.sleep_angular_threshold * cfg.sleep_angular_threshold;
         for b in &self.loops.blocks {
             let failed = b.blocked(&self.entries, &self.transaction);
             self.loops.joints[b.joint].warm = if failed { b.before } else { b.warm };
-            if !failed && b.warm.lambda[0] != Vec3::ZERO {
+            if !failed {
+                let prevent_sleep = b.prevents_sleep(lin_sq, ang_sq);
+                let supported = b.warm.lambda[0] != Vec3::ZERO;
                 for end in b.ends {
                     if let End::Link { tree, .. } = end {
-                        self.entries[tree].supported = true;
+                        if supported {
+                            self.entries[tree].supported = true;
+                        }
+                        if prevent_sleep && tree < self.keep_awake.len() {
+                            self.keep_awake[tree] = true;
+                        }
                     }
                 }
             }

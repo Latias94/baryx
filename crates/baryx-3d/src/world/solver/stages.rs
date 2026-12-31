@@ -439,8 +439,19 @@ impl<P: WorldPos3> Context<'_, P> {
                                 slot.set_index != SET_AWAKE || !local(slot.local_index as usize)
                             })
                         }));
+                        let rigid_edges = dynamic_batch_edges(contacts)
+                            .chain(dynamic_batch_edges(spherical))
+                            .chain(dynamic_batch_edges(joints));
                         trees.prepare_trees(
-                            step, self.graph, custom, &rigid, states, budgets, gravity, events,
+                            step,
+                            self.graph,
+                            custom,
+                            &rigid,
+                            states,
+                            budgets,
+                            rigid_edges,
+                            gravity,
+                            events,
                         )?;
                         trees.prepare_loop_responses(states, events)?;
                         tree_bounce = trees.has_bounce();
@@ -475,6 +486,13 @@ impl<P: WorldPos3> Context<'_, P> {
                         }
                     },
                 )?;
+                #[cfg(feature = "articulation")]
+                if TREES {
+                    gang.serial(|| {
+                        trees.snapshot_coupled_rigid(states);
+                        Ok(())
+                    })?;
+                }
                 if cfg.enable_restitution_propagation
                     && any_propagation
                     && cfg.restitution_iterations > 0
@@ -505,6 +523,16 @@ impl<P: WorldPos3> Context<'_, P> {
                 }
                 for i in 0..iters {
                     dispatch_pass!(Push, step, i);
+                }
+                #[cfg(feature = "articulation")]
+                if TREES && trees.any_body_failed() {
+                    gang.serial(|| {
+                        clear_rolled_back_rigid_batches(contacts, spherical, joints, |idx| {
+                            trees.body_failed(idx)
+                        });
+                        trees.restore_failed_bodies(states);
+                        Ok(())
+                    })?;
                 }
                 let rot_epoch = step + 1;
                 gang.for_each_dense_triple(
@@ -571,6 +599,12 @@ impl<P: WorldPos3> Context<'_, P> {
                 if TREES {
                     gang.serial(|| {
                         trees.integrate_poses(step, states, events, &rigid)?;
+                        if trees.any_body_failed() {
+                            clear_rolled_back_rigid_batches(contacts, spherical, joints, |idx| {
+                                trees.body_failed(idx)
+                            });
+                            trees.restore_failed_bodies(states);
+                        }
                         trees.prepare_loop_responses(states, events)
                     })?;
                 }
@@ -585,7 +619,13 @@ impl<P: WorldPos3> Context<'_, P> {
                 #[cfg(feature = "articulation")]
                 if TREES {
                     gang.serial(|| {
-                        trees.commit_substep(step, steps, events)?;
+                        if trees.any_body_failed() {
+                            clear_rolled_back_rigid_batches(contacts, spherical, joints, |idx| {
+                                trees.body_failed(idx)
+                            });
+                            trees.restore_failed_bodies(states);
+                        }
+                        trees.commit_substep(step, steps, cfg, events)?;
                         if self.policy.hooks.is_some() {
                             trees.capture_solved();
                         }
@@ -624,5 +664,82 @@ impl<P: WorldPos3> Context<'_, P> {
         }
         self.profile.mark(6);
         Ok(())
+    }
+}
+
+#[cfg(feature = "articulation")]
+fn dynamic_batch_edges<const W: usize, D>(
+    batches: &[Batch<W, D>],
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    batches.iter().flat_map(|b| {
+        (0..b.len)
+            .filter(|&i| is_dynamic_state(b.states.0[i]) && is_dynamic_state(b.states.1[i]))
+            .map(|i| {
+                (
+                    decode_state_index(b.states.0[i]),
+                    decode_state_index(b.states.1[i]),
+                )
+            })
+    })
+}
+
+#[cfg(feature = "articulation")]
+fn clear_rolled_back_rigid_batches<const W: usize>(
+    contacts: &mut [Batch<W, Patches<W>>],
+    spherical: &mut [Batch<W, Anchors<W>>],
+    joints: &mut [Batch<W, Joints<W>>],
+    failed: impl Fn(usize) -> bool,
+) {
+    let touches = |a: u32, b: u32| {
+        (is_dynamic_state(a) && failed(decode_state_index(a)))
+            || (is_dynamic_state(b) && failed(decode_state_index(b)))
+    };
+    let clear_patch = |p: &mut Patch<W>, lane: usize| {
+        p.disabled[lane] = 1;
+        for pt in &mut p.points {
+            pt.lambda.0[lane] = 0.0;
+        }
+        p.tangent_u.0[lane] = 0.0;
+        p.tangent_v.0[lane] = 0.0;
+        p.spin.0[lane] = 0.0;
+        p.peak.0[lane] = 0.0;
+        p.substep_peak.0[lane] = 0.0;
+        if let Some(cold) = p.cold.as_deref_mut() {
+            cold.roll.set(lane, Vec3::ZERO);
+        }
+    };
+    for batch in contacts {
+        for lane in 0..batch.len {
+            if touches(batch.states.0[lane], batch.states.1[lane]) {
+                clear_patch(&mut batch.data.first, lane);
+                for extra in &mut batch.data.extra[..batch.data.extra_len] {
+                    clear_patch(extra, lane);
+                }
+            }
+        }
+    }
+    for batch in spherical {
+        for lane in 0..batch.len {
+            if touches(batch.states.0[lane], batch.states.1[lane]) {
+                batch.data.linear.set(lane, Vec3::ZERO);
+                if let Some(peaks) = batch.data.peaks.as_deref_mut() {
+                    peaks.lanes[lane] = breakage::Peak::default();
+                }
+            }
+        }
+    }
+    for batch in joints {
+        for lane in 0..batch.len {
+            if touches(batch.states.0[lane], batch.states.1[lane]) {
+                batch.data.anchors.linear.set(lane, Vec3::ZERO);
+                if let Some(peaks) = batch.data.anchors.peaks.as_deref_mut() {
+                    peaks.lanes[lane] = breakage::Peak::default();
+                }
+                let j = &mut batch.data.joint[lane];
+                j.linear = Vec3::ZERO;
+                j.angular = Vec3::ZERO;
+                j.rows = [0.0; 7];
+            }
+        }
     }
 }

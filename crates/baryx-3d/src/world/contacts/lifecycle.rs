@@ -256,6 +256,10 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(dependents) = self.broad.supports.get(id.index as usize) {
             self.broad.wakes.bodies.extend_from_slice(dependents);
         }
+        #[cfg(feature = "articulation")]
+        {
+            let _ = self.collect_loop_component(ArticulationLoopEndpoint3d::Body(id));
+        }
     }
     /// Restore every member and cached constraint in the sleeping component.
     pub fn wake_body(&mut self, id: BodyId) -> Res {

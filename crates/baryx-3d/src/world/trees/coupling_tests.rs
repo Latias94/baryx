@@ -671,7 +671,7 @@ fn hit_threshold_applies_to_peak_speed_after_summing_substep_loads() {
         row.hit.as_mut().unwrap().1 = speed;
         row.cache.lambda = load;
         row.extra_load = 0.;
-        t.commit_substep(0, 1, &mut events).unwrap();
+        t.commit_substep(0, 1, w.s.config, &mut events).unwrap();
     }
     t.dedup_hits(w.s.config, &mut events);
     assert_eq!(events.contacts.len(), 1);

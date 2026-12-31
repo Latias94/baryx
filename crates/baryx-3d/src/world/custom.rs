@@ -427,6 +427,13 @@ impl Custom {
     }
     // Collect deduplicated live dynamic transient support bodies per block before island linking.
     // Returns true if any block's active support set changed (signaling island relink).
+    #[cfg(feature = "articulation")]
+    pub(in crate::world) fn clear_resolved_links(&mut self) {
+        for b in &mut self.blocks {
+            b.links.resolved.clear();
+        }
+    }
+
     pub fn refresh_supports(
         &mut self,
         slots: &PagedCowVec<BodySlot, 256>,
@@ -1008,6 +1015,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let loops = false;
         if self.s.custom.is_empty() && !loops {
             return Ok(());
+        }
+        if !self.s.custom.is_empty() {
+            self.resolve_custom_supports();
         }
         loop {
             self.broad.wakes.clear();

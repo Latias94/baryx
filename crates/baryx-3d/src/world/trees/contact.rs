@@ -1013,6 +1013,56 @@ impl<P: WorldPos3> World3dCore<P> {
         rows.clear();
         s.trees.rows = rows;
         result?;
+        // Active linear closed loops anchored to static/kinematic bodies, fixed-base
+        // trees, or already-supported trees keep sleeping floating trees supported.
+        if !s.trees.loops.joints.is_empty() {
+            loop {
+                let mut changed = false;
+                for j in &s.trees.loops.joints {
+                    if !j.desc.is_linear_active() {
+                        continue;
+                    }
+                    let mut grounded = false;
+                    let mut trees = [None; 2];
+                    for (side, end) in j.desc.endpoints.into_iter().enumerate() {
+                        match end {
+                            ArticulationLoopEndpoint3d::Link(l) => {
+                                if let Ok(idx) = s.trees.index(l.0) {
+                                    let e = &s.trees.entries[idx];
+                                    if !e.quarantined {
+                                        trees[side] = Some(idx);
+                                        if !e.tree.is_floating() || e.supported {
+                                            grounded = true;
+                                        }
+                                    }
+                                }
+                            }
+                            ArticulationLoopEndpoint3d::Body(id) => {
+                                if let Ok(slot) = s.slot(id)
+                                    && slot.set_index != SET_DISABLED
+                                    && slot.flags() & body_flags::QUARANTINED == 0
+                                    && (slot.body_type() != BodyType::Dynamic
+                                        || slot.set_index >= FIRST_SLEEPING_SET)
+                                {
+                                    grounded = true;
+                                }
+                            }
+                        }
+                    }
+                    if grounded {
+                        for idx in trees.into_iter().flatten() {
+                            if !s.trees.entries[idx].supported {
+                                s.trees.entries[idx].supported = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
         for e in &mut s.trees.entries {
             if s.gravity != Vec3::ZERO && e.sleeping && e.tree.is_floating() && !e.supported {
                 e.wake();

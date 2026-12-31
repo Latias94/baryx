@@ -11,10 +11,18 @@ pub(super) struct Block {
     pub(super) before: Warm,
     pub(super) warm: Warm,
     error: [Vec3; 2],
+    delta_error: [Vec3; 2],
+    shrank: [bool; 2],
     matrix: Matrix,
     caps: [f64; 2],
     gamma: [f64; 2],
     rate: [f64; 2],
+}
+struct EndpointFrame {
+    end: End,
+    origin: DVec3,
+    local: DVec3,
+    rot: Quat,
 }
 fn geometry<P: WorldPos3>(
     entries: &[Entry<P>],
@@ -22,7 +30,7 @@ fn geometry<P: WorldPos3>(
     states: &[BodyState3d],
     endpoint: ArticulationLoopEndpoint3d,
     frame: Transform3,
-) -> Res<(End, DVec3, Quat)> {
+) -> Res<EndpointFrame> {
     Ok(match endpoint {
         Link(id) => {
             let tree = entries
@@ -31,18 +39,18 @@ fn geometry<P: WorldPos3>(
             let entry = &entries[tree];
             let pose = entry.tree.link_world_pose(id.1)?;
             let arm = pose.q.rotate(frame.p);
-            let point = compensated_offset2_3d(entry.origin.to_dvec3(), pose.p, arm, DVec3::ZERO);
-            (
-                End::Link {
+            EndpointFrame {
+                end: End::Link {
                     tree,
                     link: id.1,
                     arm,
                     local_arm: frame.p,
                     pivot: pose.p,
                 },
-                point,
-                pose.q * frame.q,
-            )
+                origin: entry.origin.to_dvec3(),
+                local: DVec3::from(pose.p) + DVec3::from(arm),
+                rot: pose.q * frame.q,
+            }
         }
         Body(id) => {
             let slot = rigid.slot(id)?;
@@ -53,16 +61,9 @@ fn geometry<P: WorldPos3>(
             sim.rotation = state.delta_rot * base_rot;
             let local_arm = frame.p - sim.center;
             let arm = sim.rotation.rotate(local_arm);
-            let point = compensated_offset2_3d(
-                sim.position.to_dvec3(),
-                base_rot.rotate(sim.center),
-                arm,
-                DVec3::ZERO,
-            )
-            .offset(state.delta_pos);
             let r = sim.rigid(slot.locked_axes().0);
-            (
-                End::Body {
+            EndpointFrame {
+                end: End::Body {
                     id,
                     index,
                     arm,
@@ -72,9 +73,12 @@ fn geometry<P: WorldPos3>(
                     mass: r.inv_mass,
                     inertia: r.inv_i,
                 },
-                point,
-                sim.rotation * frame.q,
-            )
+                origin: sim.position.to_dvec3(),
+                local: DVec3::from(base_rot.rotate(sim.center))
+                    + DVec3::from(arm)
+                    + DVec3::from(state.delta_pos),
+                rot: sim.rotation * frame.q,
+            }
         }
     })
 }
@@ -87,8 +91,8 @@ impl Block {
         states: &[BodyState3d],
     ) -> Res<Self> {
         let desc = j.desc;
-        let [(a, x, q), (b, y, r)] = Self::frames(desc, entries, rigid, states)?;
-        let End::Link { tree, .. } = a else {
+        let [a, b] = Self::frames(desc, entries, rigid, states)?;
+        let End::Link { tree, .. } = a.end else {
             return Err(BAD);
         };
         let h = entries[tree].h;
@@ -105,8 +109,10 @@ impl Block {
         }
         let mut block = Self {
             joint,
-            ends: [a, b],
+            ends: [a.end, b.end],
             error: [Vec3::ZERO; 2],
+            delta_error: [Vec3::ZERO; 2],
+            shrank: [false; 2],
             before: j.warm,
             warm: Warm {
                 h,
@@ -117,7 +123,7 @@ impl Block {
             gamma,
             rate,
         };
-        block.set_error(x, y, q, r);
+        block.set_error(&a, &b);
         Ok(block)
     }
     fn frames<P: WorldPos3>(
@@ -125,14 +131,17 @@ impl Block {
         entries: &[Entry<P>],
         rigid: &RigidBodies<'_, P>,
         states: &[BodyState3d],
-    ) -> Res<[(End, DVec3, Quat); 2]> {
+    ) -> Res<[EndpointFrame; 2]> {
         let frame = |i: usize| geometry(entries, rigid, states, d.endpoints[i], d.frames[i]);
         Ok([frame(0)?, frame(1)?])
     }
-    fn set_error(&mut self, x: DVec3, y: DVec3, q: Quat, r: Quat) {
-        self.error[0] = x.sub_to_f32(y);
+    fn set_error(&mut self, a: &EndpointFrame, b: &EndpointFrame) {
+        // Subtract high-precision world origins first so far-origin f64 worlds
+        // preserve full local anchor error without catastrophic cancellation.
+        let diff = (a.origin - b.origin) + (a.local - b.local);
+        self.error[0] = Vec3::new(diff.x as f32, diff.y as f32, diff.z as f32);
         if self.weld() {
-            let q = (q * r.conjugate()).canonical_hemisphere();
+            let q = (a.rot * b.rot.conjugate()).canonical_hemisphere();
             let v = Vec3::new(q.x, q.y, q.z);
             let sine = v.length();
             self.error[1] = v * if sine > 1e-8 {
@@ -149,10 +158,41 @@ impl Block {
         rigid: &RigidBodies<'_, P>,
         states: &[BodyState3d],
     ) -> Res {
-        let [(a, x, q), (b, y, r)] = Self::frames(d, entries, rigid, states)?;
-        self.ends = [a, b];
-        self.set_error(x, y, q, r);
+        let prev = self.error;
+        let [a, b] = Self::frames(d, entries, rigid, states)?;
+        self.ends = [a.end, b.end];
+        self.set_error(&a, &b);
+        for i in 0..2 {
+            self.delta_error[i] = self.error[i] - prev[i];
+            let prev_sq = prev[i].length_squared();
+            let cur_sq = self.error[i].length_squared();
+            self.shrank[i] = self.rate[i] > 0.0 && prev_sq > 1e-8 && cur_sq + 1e-10 < prev_sq;
+        }
         Ok(())
+    }
+    // Push bias can advance a force-capped loop while Relax strips the velocity
+    // back to zero. Measure actual pose convergence across the substep so the
+    // tree cannot sleep mid-correction, while static-equilibrium springs still sleep.
+    pub(super) fn prevents_sleep(&self, lin_sq: f32, ang_sq: f32) -> bool {
+        let h2 = self.warm.h * self.warm.h;
+        if h2 <= 0.0 {
+            return false;
+        }
+        let thresholds = [lin_sq, ang_sq];
+        for i in 0..2 {
+            if self.caps[i] <= 0.0 || self.rate[i] <= 0.0 {
+                continue;
+            }
+            if self.delta_error[i].length_squared() > thresholds[i] * h2 {
+                return true;
+            }
+            let lam_sq = DVec3::from(self.warm.lambda[i]).length_squared();
+            let cap_sq = self.caps[i] * self.caps[i];
+            if self.shrank[i] && lam_sq >= cap_sq * 0.98 {
+                return true;
+            }
+        }
+        false
     }
     pub(super) fn weld(&self) -> bool {
         self.caps[1] > 0.

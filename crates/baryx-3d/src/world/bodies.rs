@@ -630,6 +630,10 @@ impl<P: WorldPos3> World3dCore<P> {
         s.set_body_type(ty);
         self.put(s, b, st)?;
         let s = self.s.slot(id)?;
+        #[cfg(feature = "articulation")]
+        if !enabled {
+            self.s.trees.clear_loop_warm_body(id);
+        }
         if let Some(mass) = mass {
             self.commit_mass(s, mass);
         }

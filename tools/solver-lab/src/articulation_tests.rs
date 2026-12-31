@@ -722,31 +722,42 @@ fn prepared_columns_and_paired_superposition() {
 }
 #[test]
 fn slider_stop_requires_fresh_active_set() {
-    // Exact one-stop ABA oracle. Refactor the locked system on outward motion.
+    // Compare cached unconstrained linear response against active-set stop-aware
+    // response before contact with the stop, pushing into the stop, and releasing
+    // away from the stop.
     let mut t = sliders(Some((-1., 0.)));
-    let prepared = match t.links[1].joint {
-        Prismatic {
-            limits: Some(_), ..
-        } => None,
-        _ => Some(column(&mut t, 1)),
-    };
-    assert!(prepared.is_none());
-    for (speed, expected) in [(0., 0.), (-1., 0.5)] {
+    let free_col = column(&mut t, 1);
+    let stop_aware_col = |t: &mut ArticulationTree, speed: f32, impulse: f64| -> [f64; 2] {
         t.states[1].joint.velocity.x = speed;
-        let w = prepared.unwrap_or_else(|| {
-            let trial = column(&mut t, 1);
-            if trial[0] + speed as f64 <= 0. {
-                return trial;
-            }
+        let mut trial = column(t, 1);
+        for v in &mut trial {
+            *v *= impulse;
+        }
+        let at_upper = t.states[1].joint.position >= -1e-6;
+        if at_upper && (speed as f64 + trial[0]) > 0.0 {
             let saved = t.links[1];
             t.links[1].n = 0;
             t.links[1].st = SpatialMat6::default();
-            let locked = column(&mut t, 1);
+            let mut locked = column(t, 1);
+            for v in &mut locked {
+                *v *= impulse;
+            }
             t.links[1] = saved;
             locked
-        });
-        assert_eq!(w[0], expected);
-    }
+        } else {
+            trial
+        }
+    };
+    // 1. Interior pose (q = -0.5): unconstrained linear column matches stop-aware response.
+    t.states[1].joint.position = -0.5;
+    assert_eq!(stop_aware_col(&mut t, 0.0, 1.0)[0], free_col[0]);
+    // 2. At upper stop (q = 0.0) pushed outward (+1): reusing free_col would violate stop!
+    t.states[1].joint.position = 0.0;
+    assert!(free_col[0] > 0.4);
+    assert_eq!(stop_aware_col(&mut t, 0.0, 1.0)[0], 0.0);
+    // 3. At upper stop (q = 0.0) pulling inward (-1) or with inward velocity (-1): stop releases.
+    assert_eq!(stop_aware_col(&mut t, -1.0, 1.0)[0], 0.5);
+    assert_eq!(stop_aware_col(&mut t, 0.0, -1.0)[0], -0.5);
 }
 
 #[test]
