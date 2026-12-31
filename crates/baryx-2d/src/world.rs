@@ -64,6 +64,7 @@ mod core_tests;
 mod finalize;
 mod islands;
 mod solve_groups;
+mod start_asleep;
 pub(crate) use solve_groups::SolveGroups2d;
 mod joints;
 mod precision;
@@ -129,7 +130,11 @@ use baryx_foundation::math::{
     max_f32, min_f32,
 };
 use baryx_foundation::simd::{Provenance, runtime_provenance};
-use baryx_geom2d::{Shape2d, collide_shapes_2d, point_in_shape_2d, query::RayDirection2d};
+#[cfg(test)]
+use baryx_geom2d::collide_shapes_2d;
+use baryx_geom2d::{
+    Shape2d, collide_validated_shapes_2d, point_in_shape_2d, query::RayDirection2d,
+};
 
 use contacts::ShapeProxy;
 #[cfg(test)]
@@ -208,7 +213,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     joints: storage::SharedRows<JointRecord2d>,
     active: Vec<usize>,
     pending_sleep: Vec<BodyId>,
-    unstepped_start_asleep: Vec<u32>,
+    unstepped_start_asleep: start_asleep::Pending,
     sleeping_contacts: storage::SharedRows<ContactRecord2d>,
     sleeping_totals: (usize, usize),
     pending_contact_wake: bool,
@@ -542,7 +547,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             joints: Default::default(),
             active: Vec::new(),
             pending_sleep: Vec::new(),
-            unstepped_start_asleep: Vec::new(),
+            unstepped_start_asleep: Default::default(),
             sleeping_contacts: Default::default(),
             sleeping_totals: (0, 0),
             pending_contact_wake: false,

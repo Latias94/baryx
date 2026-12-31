@@ -184,8 +184,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
         t.active.clone_from(&self.active);
         t.pending_sleep.clone_from(&self.pending_sleep);
-        t.unstepped_start_asleep
-            .clone_from(&self.unstepped_start_asleep);
+        self.unstepped_start_asleep
+            .capture(&mut t.unstepped_start_asleep);
         t.changed_statics.clone_from(&self.changed_statics);
         t.contacts.clone_from(&self.contacts);
         t.candidate_pairs.clone_from(&self.candidate_pairs);
@@ -259,7 +259,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.active.clone_from(&t.active);
         self.pending_sleep.clone_from(&t.pending_sleep);
         self.unstepped_start_asleep
-            .clone_from(&t.unstepped_start_asleep);
+            .restore(&t.unstepped_start_asleep);
         self.changed_statics.clone_from(&t.changed_statics);
 
         self.wake_queue.clear();

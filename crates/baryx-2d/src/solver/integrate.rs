@@ -98,7 +98,7 @@ pub(super) struct VelocityStep {
     locks: crate::body::LockedAxes2d,
     pub limits: (f32, f32),
     pub sweep_threshold: f32,
-    pub max_extent: f32,
+    pub sweep_extent: f32,
 }
 impl VelocityStep {
     #[inline]
@@ -127,7 +127,7 @@ impl VelocityStep {
             locks: b.linear_locks,
             limits: b.velocity_limits,
             sweep_threshold: b.sweep_threshold,
-            max_extent: b.max_extent,
+            sweep_extent: b.sweep_extent,
         }
     }
     #[inline(always)]
@@ -212,7 +212,7 @@ impl SimdDispatch for PositionKernel<'_> {
             let check = |i: usize, st: &BodyState2d, angle: f32| {
                 self.sweep.is_some_and(|steps| {
                     let step = &steps[start + i];
-                    st.delta_pos.length() + min_f32(2., angle) * step.max_extent
+                    st.delta_pos.length() + min_f32(2., angle) * step.sweep_extent
                         > step.sweep_threshold
                 })
             };

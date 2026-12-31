@@ -200,7 +200,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return;
         }
         let tf = self.fixture_transform(shape);
-        let bounds = shape.shape.compute_aabb(tf);
+        let bounds = baryx_geom2d::compute_validated_aabb_2d(&shape.shape, tf);
         let pad = Vec2::splat(max_f32(
             self.config.speculative_distance,
             self.config.linear_slop,
@@ -254,7 +254,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             && self
                                 .allowed_pair(ContactKey2d::new(id, other), filter)
                                 .is_some()
-                            && collide_shapes_2d(
+                            && collide_validated_shapes_2d(
                                 &s.shape,
                                 self.fixture_transform(s),
                                 &o.shape,

@@ -347,7 +347,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     };
                     st.delta_pos.is_finite()
                         && max_f32(
-                            st.delta_pos.length() + min_f32(2., angle) * body.max_extent,
+                            st.delta_pos.length() + min_f32(2., angle) * body.sweep_extent,
                             (body.lin_vel * dt).length(),
                         ) > limit
                 })
@@ -374,7 +374,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     let next = s.next_body_shape;
                     if s.alive && s.filter.matches(CollisionFilter::ALL) {
                         let start_pose = self.sweep_pose(s, Rot2::IDENTITY, Vec2::ZERO).0;
-                        let start_aabb = s.shape.compute_aabb(start_pose);
+                        let start_aabb =
+                            baryx_geom2d::compute_validated_aabb_2d(&s.shape, start_pose);
                         let pad = st.delta_pos.length()
                             + min_f32(travel, 2.) * radius(start_aabb, body_com);
                         let area = bounds(start_aabb, body_com, st.delta_pos, travel);
@@ -493,7 +494,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             };
             let fast_static = !bullet
                 && max_f32(
-                    st.delta_pos.length() + min_f32(2.0, angular_travel) * body.max_extent,
+                    st.delta_pos.length() + min_f32(2.0, angular_travel) * body.sweep_extent,
                     (body.lin_vel * dt).length(),
                 ) > solid_thresh;
             if !bullet && !fast_static && world.one_way_count == 0 && !has_moving_kinematic {
@@ -807,7 +808,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let ss = &self.shapes[sh.sensor_idx as usize];
                 let sv = &self.shapes[sh.visitor_idx as usize];
                 let (sensor, ts, tv) = self.swept_fixture_pair(ss, sv);
-                let mut end_m = collide_shapes_2d(&ss.shape, ts, &sv.shape, tv, 0.0);
+                let mut end_m = collide_validated_shapes_2d(&ss.shape, ts, &sv.shape, tv, 0.0);
                 let end_touching =
                     end_m.point_count > 0 && end_m.points().iter().any(|p| p.separation <= 0.0);
                 if end_touching && !ss.is_sensor && !sv.is_sensor {
@@ -1089,4 +1090,28 @@ fn non_bullet_rain_and_tumbler_skip_sweep_bvh_build() {
         );
         assert_eq!(tumbler.sweep_bvh.leaf_count(), 0);
     }
+}
+
+#[test]
+fn pure_spin_of_a_centered_disk_skips_static_sweeps() {
+    let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let id = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    let disk = ShapeDesc2d::new(Shape2d::Circle(
+        baryx_geom2d::Circle2d::try_new(0.5).unwrap(),
+    ));
+    w.attach_shape(id, disk.clone()).unwrap();
+    w.set_body_velocity(id, Vec2::ZERO, 100.).unwrap();
+    w.step(1. / 60.).unwrap();
+    let b = &w.bodies[id.index as usize];
+    assert!(b.max_extent > 0. && b.ang_vel > 0.);
+    assert_eq!(b.sweep_extent, 0.);
+    assert!(w.sweep_segments.is_empty());
+    // Two offset disks rotate around their shared COM and must still sweep.
+    let mut second = disk;
+    second.local_transform.p = Vec2::X * 2.;
+    w.attach_shape(id, second).unwrap();
+    w.set_body_velocity(id, Vec2::ZERO, 100.).unwrap();
+    w.step(1. / 60.).unwrap();
+    assert!(w.bodies[id.index as usize].sweep_extent > 1.);
+    assert!(!w.sweep_segments.is_empty());
 }

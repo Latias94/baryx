@@ -278,8 +278,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !next.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        self.bodies[i].torque = flush_subnormal_f32(next);
         self.wake_body_internal(i);
+        self.bodies[i].torque = flush_subnormal_f32(next);
         Ok(())
     }
     /// Apply an instantaneous angular impulse (N*m*s).
@@ -296,8 +296,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !next.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        self.bodies[i].ang_vel = flush_subnormal_f32(next);
         self.wake_body_internal(i);
+        self.bodies[i].ang_vel = flush_subnormal_f32(next);
         Ok(())
     }
     /// Wake a live body (and its sleeping island, if any).
@@ -441,6 +441,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let mut b_copy = *b;
         self.refresh_body_extents(&mut b_copy);
         self.bodies[i].max_extent = b_copy.max_extent;
+        self.bodies[i].sweep_extent = b_copy.sweep_extent;
         self.bodies[i].sweep_threshold = b_copy.sweep_threshold;
         Ok(())
     }
@@ -506,7 +507,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.wake_contact_neighbors(id);
         self.wake_joint_neighbors(id);
         self.pending_sleep.retain(|&key| key != id);
-        self.unstepped_start_asleep.retain(|&idx| idx != id.index);
+        self.unstepped_start_asleep.remove(id.index);
         self.resume_contacts();
         for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
             if !c.retired && (c.body_a == id || c.body_b == id) {
@@ -753,7 +754,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 b.sleep_next = next;
                 next = k as u32;
             }
-            self.unstepped_start_asleep.retain(|&idx| idx != k as u32);
+            self.unstepped_start_asleep.remove(k as u32);
         }
         self.pending_sleep.sort_unstable_by_key(|id| id.raw());
         self.pending_sleep.dedup();

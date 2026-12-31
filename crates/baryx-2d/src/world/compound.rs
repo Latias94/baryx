@@ -220,7 +220,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .bodies
             .fixture_frame(h.body.index as usize, self.origin.to_dvec2(), false)
             .compose(tf);
-        let aabb = shape.shape.compute_aabb(world_tf);
+        let aabb = baryx_geom2d::compute_validated_aabb_2d(&shape.shape, world_tf);
         if !aabb.min.is_finite() || !aabb.max.is_finite() {
             return Err(PhysicsError::NonFinite);
         }

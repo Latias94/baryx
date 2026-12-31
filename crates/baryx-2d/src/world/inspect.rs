@@ -304,7 +304,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
                 let bi = s.body_id.index as usize;
                 let tf = self.bodies.relocated_fixture_transform(s, origin);
-                let shape_aabb = s.shape.compute_aabb(tf);
+                let shape_aabb = baryx_geom2d::compute_validated_aabb_2d(&s.shape, tf);
                 if !aabb_in_bounds(clip, shape_aabb) {
                     continue;
                 }

@@ -73,6 +73,7 @@ fn read_body(r: &mut BinaryReader<'_>) -> Result<BodyData2d, PhysicsError> {
         first_shape: r.u32()?,
         non_colliding_joint_count: r.u32()?,
         max_extent: 0.0,
+        sweep_extent: 0.,
         sweep_threshold: f32::INFINITY,
     })
 }
@@ -124,7 +125,7 @@ pub(super) fn encode(
         w.u64(u64::try_from(i).map_err(|_| PhysicsError::CapacityExceeded)?)?;
     }
     write_len(&mut w, world.unstepped_start_asleep.len())?;
-    for &index in &world.unstepped_start_asleep {
+    for index in world.unstepped_start_asleep.iter() {
         w.u32(index)?;
     }
     let capped = world
@@ -283,21 +284,14 @@ pub(super) fn decode(
         world.changed_statics.push(i);
     }
     let pending = count(&mut r, slots, 4)?;
-    let mut seen = Vec::new();
     if pending > 0 {
-        seen.try_reserve(slots)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        seen.resize(slots, false);
-        world
-            .unstepped_start_asleep
-            .try_reserve(pending)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        world.unstepped_start_asleep.reserve(slots, pending)?;
     }
     for _ in 0..pending {
         let index = r.u32()?;
         let i = index as usize;
         let b = world.bodies.get(i).ok_or(PhysicsError::BinaryMalformed)?;
-        if seen[i]
+        if world.unstepped_start_asleep.contains(index)
             || b.awake
             || b.disabled
             || b.quarantined
@@ -308,7 +302,6 @@ pub(super) fn decode(
         {
             return Err(PhysicsError::BinaryMalformed);
         }
-        seen[i] = true;
         world.unstepped_start_asleep.push(index);
     }
     let flags = r.u8()?;

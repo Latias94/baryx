@@ -541,8 +541,8 @@ impl Shape2d {
     }
     /// Validates geometry invariants (catches mutated public fields before world attachment).
     pub fn validate(&self) -> Result<(), PhysicsError> {
-        match *self {
-            Self::Scaled(ref s) => s.shape().validate(),
+        match self {
+            Self::Scaled(s) => s.shape().validate(),
             Self::Circle(c) => c.validate(),
             Self::Box(b) => b.validate(),
             Self::Capsule(c) => c.validate(),

@@ -410,3 +410,73 @@ fn passive_hinge_replay_and_allocation_contract() {
         }
     }
 }
+
+#[test]
+fn polygon_pile_is_bit_exact_and_allocation_free_after_warmup() {
+    use baryx_2d::{foundation::math::Rot2, geom::ConvexPolygon2d};
+    crate::measure();
+    let config = SolverConfig {
+        enable_sleeping: false,
+        min_parallel_color_constraints: 1,
+        ..Default::default()
+    };
+    let mut seed = World2d::try_with_config(-Vec2::Y * 9.81, config).unwrap();
+    let floor = seed
+        .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+        .unwrap();
+    seed.attach_shape(
+        floor,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(20., 0.5)).unwrap())),
+    )
+    .unwrap();
+    let ring: [Vec2; 8] = core::array::from_fn(|i| {
+        Rot2::from_radians(i as f32 * core::f32::consts::FRAC_PI_4).rotate(Vec2::X * 0.49)
+    });
+    let poly = ConvexPolygon2d::try_from_points(&ring, 0.01).unwrap();
+    // Diagonal broadphase neighbors take this above the 512-pair distribution cutoff.
+    for i in 0..180 {
+        let p = Vec2::new((i % 18) as f32 - 8.5, (i / 18) as f32 + 0.5);
+        let id = seed.create_body(BodyDesc2d::dynamic_at(p)).unwrap();
+        let mut shape = ShapeDesc2d::new(Shape2d::Polygon(poly));
+        shape.local_transform.q = Rot2::from_radians(0.007 * (i % 5) as f32);
+        shape.friction = if i % 2 == 0 { 0.25 } else { 0.6 };
+        seed.attach_shape(id, shape).unwrap();
+    }
+    let mut snap = World2dSnapshot::default();
+    seed.capture_snapshot(&mut snap);
+    let mut baseline = None;
+    for n in 1..=16 {
+        let pool = ResidentThreadPool::new(n);
+        for simd_mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            let mut w = World2d::new();
+            w.restore_snapshot(&snap).unwrap();
+            w.set_config(SolverConfig {
+                simd_mode,
+                ..config
+            })
+            .unwrap();
+            let mut trace = [[0; 32]; 4];
+            for state in &mut trace {
+                w.step_with_scheduler(DT, &pool).unwrap();
+                *state = digest(&w);
+            }
+            assert_eq!(*baseline.get_or_insert(trace), trace, "{n} {simd_mode:?}");
+            if n == 1 || n == 8 {
+                // Warm both alternating contact buffers and the graph as the stack settles.
+                for _ in 0..20 {
+                    w.step_with_scheduler(DT, &pool).unwrap();
+                }
+                let before = crate::ALLOC.counts();
+                for _ in 0..3 {
+                    w.step_with_scheduler(DT, &pool).unwrap();
+                }
+                assert_eq!(before, crate::ALLOC.counts(), "{n} {simd_mode:?}");
+            }
+        }
+    }
+}

@@ -161,16 +161,56 @@ pub fn collide_shapes_2d(
     tf_b: Transform2,
     speculative_distance: f32,
 ) -> Manifold2d {
+    if shape_a.validate().is_err() || shape_b.validate().is_err() {
+        return Manifold2d::default();
+    }
+    collide_validated_shapes_2d(shape_a, tf_a, shape_b, tf_b, speculative_distance)
+}
+
+#[doc(hidden)]
+pub use polygon::{PreparedPolygon2d, prepare_polygon_2d};
+
+/// Internal boundary for immutable, already validated world fixtures.
+#[doc(hidden)]
+pub fn collide_validated_shapes_2d(
+    shape_a: &Shape2d,
+    tf_a: Transform2,
+    shape_b: &Shape2d,
+    tf_b: Transform2,
+    speculative_distance: f32,
+) -> Manifold2d {
+    collide_prepared_shapes_2d(
+        shape_a,
+        tf_a,
+        shape_b,
+        tf_b,
+        speculative_distance,
+        [None, None],
+    )
+}
+
+/// Each supplied rotation cache must correspond to the same shape and pose.
+#[doc(hidden)]
+pub fn collide_prepared_shapes_2d(
+    shape_a: &Shape2d,
+    tf_a: Transform2,
+    shape_b: &Shape2d,
+    tf_b: Transform2,
+    speculative_distance: f32,
+    prepared: [Option<&PreparedPolygon2d>; 2],
+) -> Manifold2d {
     if !crate::valid_tf(tf_a)
         || !crate::valid_tf(tf_b)
         || !speculative_distance.is_finite()
         || speculative_distance < 0.
-        || shape_a.validate().is_err()
-        || shape_b.validate().is_err()
     {
         return Manifold2d::default();
     }
-    if let (Shape2d::Segment(a), Shape2d::Segment(b)) = (shape_a.primitive(), shape_b.primitive()) {
+    let (shape_a, shape_b) = (shape_a.primitive(), shape_b.primitive());
+    if !crate::valid_core_count(shape_a) || !crate::valid_core_count(shape_b) {
+        return Manifold2d::default();
+    }
+    if let (Shape2d::Segment(a), Shape2d::Segment(b)) = (shape_a, shape_b) {
         return segment_intersection(*a, tf_a, *b, tf_b);
     }
     let origin = tf_a.p;
@@ -192,21 +232,21 @@ pub fn collide_shapes_2d(
     } else {
         (tf_a, tf_b)
     };
-    let mut m = match (shape_a.primitive().clone(), shape_b.primitive().clone()) {
+    let mut m = match (shape_a, shape_b) {
         (Shape2d::Circle(a), Shape2d::Circle(b)) => {
-            collide_circles(a, tf_a, b, tf_b, speculative_distance)
+            collide_circles(*a, tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Circle(a), Shape2d::Box(b)) => {
-            collide_polygon_circle(&b.to_polygon(), tf_b, a, tf_a, speculative_distance).flip()
+            collide_polygon_circle(&b.to_polygon(), tf_b, *a, tf_a, speculative_distance).flip()
         }
         (Shape2d::Box(a), Shape2d::Circle(b)) => {
-            collide_polygon_circle(&a.to_polygon(), tf_a, b, tf_b, speculative_distance)
+            collide_polygon_circle(&a.to_polygon(), tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Circle(a), Shape2d::Polygon(b)) => {
-            collide_polygon_circle(&b, tf_b, a, tf_a, speculative_distance).flip()
+            collide_polygon_circle(b, tf_b, *a, tf_a, speculative_distance).flip()
         }
         (Shape2d::Polygon(a), Shape2d::Circle(b)) => {
-            collide_polygon_circle(&a, tf_a, b, tf_b, speculative_distance)
+            collide_polygon_circle(a, tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Box(a), Shape2d::Box(b)) => collide_polygons(
             &a.to_polygon(),
@@ -214,84 +254,95 @@ pub fn collide_shapes_2d(
             &b.to_polygon(),
             tf_b,
             speculative_distance,
+            prepared,
         ),
-        (Shape2d::Box(a), Shape2d::Polygon(b)) => {
-            collide_polygons(&a.to_polygon(), tf_a, &b, tf_b, speculative_distance)
-        }
-        (Shape2d::Polygon(a), Shape2d::Box(b)) => {
-            collide_polygons(&a, tf_a, &b.to_polygon(), tf_b, speculative_distance)
-        }
+        (Shape2d::Box(a), Shape2d::Polygon(b)) => collide_polygons(
+            &a.to_polygon(),
+            tf_a,
+            b,
+            tf_b,
+            speculative_distance,
+            prepared,
+        ),
+        (Shape2d::Polygon(a), Shape2d::Box(b)) => collide_polygons(
+            a,
+            tf_a,
+            &b.to_polygon(),
+            tf_b,
+            speculative_distance,
+            prepared,
+        ),
         (Shape2d::Polygon(a), Shape2d::Polygon(b)) => {
-            collide_polygons(&a, tf_a, &b, tf_b, speculative_distance)
+            collide_polygons(a, tf_a, b, tf_b, speculative_distance, prepared)
         }
         (Shape2d::Capsule(a), Shape2d::Circle(b)) => {
-            collide_capsule_circle(a, tf_a, b, tf_b, speculative_distance)
+            collide_capsule_circle(*a, tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Circle(a), Shape2d::Capsule(b)) => {
-            collide_capsule_circle(b, tf_b, a, tf_a, speculative_distance).flip()
+            collide_capsule_circle(*b, tf_b, *a, tf_a, speculative_distance).flip()
         }
         (Shape2d::Capsule(a), Shape2d::Capsule(b)) => {
-            collide_capsules(a, tf_a, b, tf_b, speculative_distance)
+            collide_capsules(*a, tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Polygon(a), Shape2d::Capsule(b)) => {
-            collide_polygon_capsule(&a, tf_a, b, tf_b, speculative_distance)
+            collide_polygon_capsule(a, tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Capsule(a), Shape2d::Polygon(b)) => {
-            collide_polygon_capsule(&b, tf_b, a, tf_a, speculative_distance).flip()
+            collide_polygon_capsule(b, tf_b, *a, tf_a, speculative_distance).flip()
         }
         (Shape2d::Box(a), Shape2d::Capsule(b)) => {
-            collide_polygon_capsule(&a.to_polygon(), tf_a, b, tf_b, speculative_distance)
+            collide_polygon_capsule(&a.to_polygon(), tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Capsule(a), Shape2d::Box(b)) => {
-            collide_polygon_capsule(&b.to_polygon(), tf_b, a, tf_a, speculative_distance).flip()
+            collide_polygon_capsule(&b.to_polygon(), tf_b, *a, tf_a, speculative_distance).flip()
         }
         (Shape2d::Segment(a), Shape2d::Circle(b)) => {
-            collide_segment_circle(a, tf_a, b, tf_b, speculative_distance)
+            collide_segment_circle(*a, tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Circle(a), Shape2d::Segment(b)) => {
-            collide_segment_circle(b, tf_b, a, tf_a, speculative_distance).flip()
+            collide_segment_circle(*b, tf_b, *a, tf_a, speculative_distance).flip()
         }
         (Shape2d::Segment(a), Shape2d::Capsule(b)) => {
-            collide_segment_capsule(a, tf_a, b, tf_b, speculative_distance)
+            collide_segment_capsule(*a, tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Capsule(a), Shape2d::Segment(b)) => {
-            collide_segment_capsule(b, tf_b, a, tf_a, speculative_distance).flip()
+            collide_segment_capsule(*b, tf_b, *a, tf_a, speculative_distance).flip()
         }
         (Shape2d::Segment(a), Shape2d::Box(b)) => {
-            collide_segment_polygon(a, tf_a, &b.to_polygon(), tf_b, speculative_distance)
+            collide_segment_polygon(*a, tf_a, &b.to_polygon(), tf_b, speculative_distance)
         }
         (Shape2d::Box(a), Shape2d::Segment(b)) => {
-            collide_segment_polygon(b, tf_b, &a.to_polygon(), tf_a, speculative_distance).flip()
+            collide_segment_polygon(*b, tf_b, &a.to_polygon(), tf_a, speculative_distance).flip()
         }
         (Shape2d::Segment(a), Shape2d::Polygon(b)) => {
-            collide_segment_polygon(a, tf_a, &b, tf_b, speculative_distance)
+            collide_segment_polygon(*a, tf_a, b, tf_b, speculative_distance)
         }
         (Shape2d::Polygon(a), Shape2d::Segment(b)) => {
-            collide_segment_polygon(b, tf_b, &a, tf_a, speculative_distance).flip()
+            collide_segment_polygon(*b, tf_b, a, tf_a, speculative_distance).flip()
         }
         (Shape2d::ChainSegment(a), Shape2d::Circle(b)) => {
-            collide_chain_circle(a, tf_a, b, tf_b, speculative_distance)
+            collide_chain_circle(*a, tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Circle(a), Shape2d::ChainSegment(b)) => {
-            collide_chain_circle(b, tf_b, a, tf_a, speculative_distance).flip()
+            collide_chain_circle(*b, tf_b, *a, tf_a, speculative_distance).flip()
         }
         (Shape2d::ChainSegment(a), Shape2d::Capsule(b)) => {
-            collide_chain_capsule(a, tf_a, b, tf_b, speculative_distance)
+            collide_chain_capsule(*a, tf_a, *b, tf_b, speculative_distance)
         }
         (Shape2d::Capsule(a), Shape2d::ChainSegment(b)) => {
-            collide_chain_capsule(b, tf_b, a, tf_a, speculative_distance).flip()
+            collide_chain_capsule(*b, tf_b, *a, tf_a, speculative_distance).flip()
         }
         (Shape2d::ChainSegment(a), Shape2d::Box(b)) => {
-            collide_chain_polygon(a, tf_a, &b.to_polygon(), tf_b, speculative_distance)
+            collide_chain_polygon(*a, tf_a, &b.to_polygon(), tf_b, speculative_distance)
         }
         (Shape2d::Box(a), Shape2d::ChainSegment(b)) => {
-            collide_chain_polygon(b, tf_b, &a.to_polygon(), tf_a, speculative_distance).flip()
+            collide_chain_polygon(*b, tf_b, &a.to_polygon(), tf_a, speculative_distance).flip()
         }
         (Shape2d::ChainSegment(a), Shape2d::Polygon(b)) => {
-            collide_chain_polygon(a, tf_a, &b, tf_b, speculative_distance)
+            collide_chain_polygon(*a, tf_a, b, tf_b, speculative_distance)
         }
         (Shape2d::Polygon(a), Shape2d::ChainSegment(b)) => {
-            collide_chain_polygon(b, tf_b, &a, tf_a, speculative_distance).flip()
+            collide_chain_polygon(*b, tf_b, a, tf_a, speculative_distance).flip()
         }
         // Chain surfaces do not form contacts with other surfaces.
         _ => Manifold2d::default(),

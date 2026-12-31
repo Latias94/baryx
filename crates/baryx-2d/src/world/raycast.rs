@@ -197,10 +197,13 @@ impl World2dF64 {
             if b.quarantined {
                 return;
             }
-            let bounds = s.shape.compute_aabb(Transform2 {
-                p: Vec2::ZERO,
-                q: b.transform.q * s.local_transform.q,
-            });
+            let bounds = baryx_geom2d::compute_validated_aabb_2d(
+                &s.shape,
+                Transform2 {
+                    p: Vec2::ZERO,
+                    q: b.transform.q * s.local_transform.q,
+                },
+            );
             let p = self.fixture_offset(s, min);
             let size = max - min;
             let lo = p.offset(bounds.min);
@@ -580,7 +583,7 @@ fn convex_exit(shape: &Shape2d, tf: Transform2, origin: Vec2, dir: Vec2) -> Opti
         p: Vec2::ZERO,
         ..tf
     };
-    let bounds = shape.compute_aabb(tf);
+    let bounds = baryx_geom2d::compute_validated_aabb_2d(shape, tf);
     let scale = max_f32(dir.x.abs(), dir.y.abs());
     let d = Vec2::new(dir.x / scale, dir.y / scale);
     let distance = |v: f32, lo: f32, hi: f32| {

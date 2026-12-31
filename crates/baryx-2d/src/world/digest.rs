@@ -70,7 +70,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !self.unstepped_start_asleep.is_empty() {
             h.push_u64(u64::MAX - 1);
             h.push_u64(self.unstepped_start_asleep.len() as u64);
-            for &index in &self.unstepped_start_asleep {
+            for index in self.unstepped_start_asleep.iter() {
                 h.push_u32(index);
             }
         }

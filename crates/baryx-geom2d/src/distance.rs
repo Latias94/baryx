@@ -524,6 +524,34 @@ impl PlacedCore {
         outward(origin + self.min, origin + self.max, 0., 0.)
     }
 }
+/// World fixtures have passed shape validation at insertion. Poses can still overflow.
+#[doc(hidden)]
+pub fn compute_validated_aabb_2d(shape: &Shape2d, t: Transform2) -> Aabb2 {
+    use baryx_foundation::math::{max_f64, min_f64};
+    if !valid_tf(t) {
+        return Aabb2::EMPTY;
+    }
+    let shape = shape.primitive();
+    let Shape2d::Polygon(poly) = shape else {
+        return query_bounds(shape, t);
+    };
+    // Preserve PlacedCore's f64 rotation, translation and skin order, but keep
+    // only the extrema. The same skin applies to every vertex.
+    let (c, s) = (f64::from(t.q.cos), f64::from(t.q.sin));
+    let mut lo = DVec2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = -lo;
+    for &p in poly.vertices() {
+        let p = wide(p);
+        let x = c * p.x - s * p.y;
+        let y = s * p.x + c * p.y;
+        lo = DVec2::new(min_f64(lo.x, x), min_f64(lo.y, y));
+        hi = DVec2::new(max_f64(hi.x, x), max_f64(hi.y, y));
+    }
+    let center = wide(t.p);
+    let r = f64::from(poly.radius);
+    let skin = DVec2::new(r, r);
+    outward(center + lo - skin, center + hi + skin, 0., 0.)
+}
 /// Bounds for validated query geometry. Round only after placing the core and skin.
 pub(crate) fn query_bounds(shape: &Shape2d, t: Transform2) -> Aabb2 {
     if let Shape2d::Box(b) = shape {

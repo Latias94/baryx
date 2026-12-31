@@ -73,7 +73,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if b.disabled || b.quarantined || !s.filter.matches(CollisionFilter::ALL) {
                     None
                 } else {
-                    let a = s.shape.compute_aabb(self.fixture_transform(s));
+                    let a = baryx_geom2d::compute_validated_aabb_2d(
+                        &s.shape,
+                        self.fixture_transform(s),
+                    );
                     if !a.min.is_finite() || !a.max.is_finite() {
                         None
                     } else if b.awake {
@@ -152,7 +155,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         } else {
             Layer::Sleeping
         };
-        let a = s.shape.compute_aabb(self.fixture_transform(s));
+        let a = baryx_geom2d::compute_validated_aabb_2d(&s.shape, self.fixture_transform(s));
         let s = &mut self.shapes[id as usize];
         s.aabb = a;
         if !a.min.is_finite() || !a.max.is_finite() {
@@ -732,13 +735,25 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         a: &ShapeRecord2d,
         b: &ShapeRecord2d,
     ) -> SolverContact2d {
+        self.mix_prepared_material(a, b, None)
+    }
+    #[inline]
+    fn mix_prepared_material(
+        &self,
+        a: &ShapeRecord2d,
+        b: &ShapeRecord2d,
+        roots: Option<(f32, f32)>,
+    ) -> SolverContact2d {
         use baryx_core::CoefficientCombineRule;
         let friction = if let Some(cb) = &self.friction_combiner {
             flush_subnormal_f32(cb(a.friction, a.user_data, b.friction, b.user_data))
         } else if a.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
             && b.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
         {
-            let raw = ContactRecord2d::mix_friction(a.friction, b.friction);
+            let raw = roots.map_or_else(
+                || ContactRecord2d::mix_friction(a.friction, b.friction),
+                |(x, y)| x * y,
+            );
             if raw.is_finite() {
                 raw
             } else if raw.is_sign_positive() {
@@ -799,11 +814,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let sb = &self.shapes[key.shape_b as usize];
         let ba_idx = sa.body_id.index as usize;
         let bb_idx = sb.body_id.index as usize;
-        let (sid_a, sid_b, tf_a, tf_b, teleported) = if let (Some(a), Some(b)) = (
-            &fixtures[key.shape_a as usize],
-            &fixtures[key.shape_b as usize],
-        ) {
-            if a.owner == b.owner
+        let prepared = fixtures[key.shape_a as usize]
+            .as_ref()
+            .zip(fixtures[key.shape_b as usize].as_ref());
+        let (sid_a, sid_b, tf_a, tf_b, teleported) = if let Some((a, b)) = prepared {
+            if !(a.simple_filter && b.simple_filter) {
+                self.allowed_pair(key, filter)?;
+            } else if a.owner == b.owner
                 || !(a.dynamic || b.dynamic)
                 || !a.filter.matches(b.filter)
                 || self.ignored.contains(a.owner, b.owner)
@@ -856,8 +873,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 )
             {
                 let body = moving.body_id;
-                if collide_shapes_2d(&moving.shape, tm, &hooks::two_sided(&surface.shape), ts, 0.)
-                    .point_count
+                if collide_validated_shapes_2d(
+                    &moving.shape,
+                    tm,
+                    &hooks::two_sided(&surface.shape),
+                    ts,
+                    0.,
+                )
+                .point_count
                     != 0
                 {
                     *passage = Some((body, id, if id == sid_a { sid_b } else { sid_a }));
@@ -870,7 +893,23 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 .contact_manifold(sa, sb, self.local_origin(), spec)
         } else {
             (
-                patch.unwrap_or_else(|| boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec)),
+                patch.unwrap_or_else(|| {
+                    if let Some((a, b)) = prepared
+                        && (a.rotation != usize::MAX || b.rotation != usize::MAX)
+                        && !matches!((&sa.shape, &sb.shape), (Shape2d::Box(_), Shape2d::Box(_)))
+                    {
+                        let rotations = &self.islands.box_cache.rotations;
+                        return baryx_geom2d::collide_prepared_shapes_2d(
+                            &sa.shape,
+                            tf_a,
+                            &sb.shape,
+                            tf_b,
+                            spec,
+                            [rotations.get(a.rotation), rotations.get(b.rotation)],
+                        );
+                    }
+                    boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec)
+                }),
                 [DVec2::ZERO; 2],
             )
         };
@@ -918,7 +957,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let was_touching = prev_rec.is_some_and(|p| p.touching && p.is_sensor == is_sensor);
 
         if !is_sensor || touching {
-            let mixed = self.mix_contact_material(sa, sb);
+            let mixed = self.mix_prepared_material(
+                sa,
+                sb,
+                prepared.map(|(a, b)| (a.friction_root, b.friction_root)),
+            );
             return Some(ContactRecord2d {
                 mass_scale: Default::default(),
                 last_h: prev_rec.map_or(0.0, |c| c.last_h),
@@ -957,59 +1000,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         scheduler: &dyn TaskScheduler,
     ) -> Result<(), PhysicsError> {
         // Only one-way latches require serial evaluation in key order.
-        let mut boxes = core::mem::take(&mut self.islands.boxes);
+        let mut fixtures = core::mem::take(&mut self.islands.fixtures);
         let mut cache = core::mem::take(&mut self.islands.box_cache.patches);
-        let mut box_fixtures = 0usize;
-        let mut repeated = 0usize;
-        if !self.candidate_pairs.is_empty() {
-            boxes.resize(self.shapes.len(), None);
-            if !Pos::DOUBLE {
-                self.islands.box_cache.begin(self.shapes.len());
-                for &(a, b) in &self.candidate_pairs {
-                    for id in [a, b] {
-                        let index = id as usize;
-                        if !self.islands.box_cache.first_visit(index) {
-                            continue;
-                        }
-                        let previous = boxes[index].as_ref().map(boxes::Fixture::bits);
-                        boxes[index] = None;
-                        let shape = &self.shapes[index];
-                        let Shape2d::Box(rect) = &shape.shape else {
-                            continue;
-                        };
-                        if !shape.alive || shape.one_way.is_some() || shape.is_sensor {
-                            continue;
-                        }
-                        let owner = shape.body_id;
-                        let body = &self.bodies[owner.index as usize];
-                        if body.disabled || body.quarantined || body.non_colliding_joint_count != 0
-                        {
-                            continue;
-                        }
-                        let Some(slot) = self.body_slots.get(owner.index as usize) else {
-                            continue;
-                        };
-                        let Some(generation) = self.shape_ids.generation_of(id) else {
-                            continue;
-                        };
-                        let mut fixture = boxes::Fixture {
-                            tf: self.fixture_transform(shape),
-                            half: rect.half_extents,
-                            id: ShapeId::from_raw(id, generation),
-                            owner,
-                            filter: shape.filter,
-                            dynamic: slot.body_type() == BodyType::Dynamic,
-                            teleported: body.teleported,
-                            repeated: false,
-                        };
-                        box_fixtures += 1;
-                        fixture.repeated = previous.is_some_and(|p| p == fixture.bits());
-                        repeated += usize::from(fixture.repeated);
-                        boxes[index] = Some(fixture);
-                    }
-                }
-            }
-        }
+        let (box_fixtures, repeated) = self.prepare_fixtures(&mut fixtures);
         // Only allocate optional box-patch cache storage when eligible boxes exist,
         // using fallible reservation so huge non-box or constrained-address-space
         // scenes never panic or waste memory.
@@ -1053,7 +1046,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             for i in 0..self.candidate_pairs.len() {
                 if i % 8 == 0 {
                     boxes::batch(
-                        &boxes,
+                        &fixtures,
                         &self.candidate_pairs[i..],
                         if use_cache { &mut cache[i..] } else { &mut [] },
                         limit,
@@ -1068,7 +1061,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if let Some(c) = self.contact_for_pair(
                     key,
                     self.contacts.get(index),
-                    &boxes,
+                    &fixtures,
                     patches[i % 8].take(),
                     filter,
                     &mut passage,
@@ -1099,7 +1092,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     for (i, slot) in out.iter_mut().enumerate() {
                         if i % 8 == 0 {
                             boxes::batch(
-                                &boxes,
+                                &fixtures,
                                 &pairs[base + i..base + out_len],
                                 if use_cache {
                                     &mut entries[i..]
@@ -1120,7 +1113,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         if let Some(c) = self.contact_for_pair(
                             key,
                             self.contacts.get(index),
-                            &boxes,
+                            &fixtures,
                             patches[i % 8].take(),
                             filter,
                             &mut None,
@@ -1140,11 +1133,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     }
                 };
             let kind = baryx_core::scheduler::TaskKind::NarrowPhaseCollide;
+            // Keep complete eight-lane groups together. Smaller polygon chunks balance
+            // early SAT exits against the more expensive clipped pairs.
+            let grain = if self.islands.box_cache.rotations.is_empty() {
+                128
+            } else {
+                64
+            };
             let status = if use_cache {
                 baryx_core::disjoint::for_each_dense_pair(
                     &mut cache[..pairs.len()],
                     &mut results,
-                    128,
+                    grain,
                     kind,
                     scheduler,
                     collide,
@@ -1152,7 +1152,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             } else {
                 baryx_core::disjoint::for_each_dense_chunk(
                     &mut results,
-                    128,
+                    grain,
                     kind,
                     scheduler,
                     |base, out| collide(base, &mut [], out),
@@ -1160,7 +1160,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             };
             self.next_contacts = results;
             if let Err(e) = status {
-                self.islands.boxes = boxes;
+                self.islands.fixtures = fixtures;
                 self.islands.box_cache.patches = cache;
                 return Err(e);
             }
@@ -1179,7 +1179,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     if let Some(c) = self.contact_for_pair(
                         ContactKey2d::new(a, b),
                         self.contacts.get(index),
-                        &boxes,
+                        &fixtures,
                         None,
                         filter,
                         &mut passage,
@@ -1200,7 +1200,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
 
-        self.islands.boxes = boxes;
+        self.islands.fixtures = fixtures;
         self.islands.box_cache.patches = cache;
         if self.friction_combiner.is_some() || self.restitution_combiner.is_some() {
             for c in &self.next_contacts {
@@ -1326,9 +1326,10 @@ pub(super) fn classify_motion(
     if p.layer != Layer::Awake || p.owner != s.body_id {
         return Restage;
     }
-    let a = s
-        .shape
-        .compute_aabb(compose_transform_2d(b.transform, s.local_transform));
+    let a = baryx_geom2d::compute_validated_aabb_2d(
+        &s.shape,
+        compose_transform_2d(b.transform, s.local_transform),
+    );
     if a == s.aabb {
         Unchanged
     } else if a.min.is_finite() && a.max.is_finite() {

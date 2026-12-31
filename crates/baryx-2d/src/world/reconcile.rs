@@ -216,7 +216,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let (tf_a, tf_b) =
                 self.bodies
                     .pair_fixture_transforms(sa, sb, self.local_origin(), false);
-            let m = collide_shapes_2d(
+            let m = collide_validated_shapes_2d(
                 &sa.shape,
                 tf_a,
                 &sb.shape,
@@ -256,7 +256,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     } else {
                         (a.compose(sa.local_transform), b.compose(sb.local_transform))
                     };
-                    let old_m = collide_shapes_2d(&sa.shape, old_tf_a, &sb.shape, old_tf_b, slop);
+                    let old_m =
+                        collide_validated_shapes_2d(&sa.shape, old_tf_a, &sb.shape, old_tf_b, slop);
                     let old_min_sep = old_m
                         .points()
                         .iter()
@@ -285,13 +286,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             let query_aabb = if Pos::DOUBLE {
                 let q = body.transform.q * s.local_transform.q;
-                let bounds = s.shape.compute_aabb(Transform2 { p: Vec2::ZERO, q });
+                let bounds = baryx_geom2d::compute_validated_aabb_2d(
+                    &s.shape,
+                    Transform2 { p: Vec2::ZERO, q },
+                );
                 Aabb2::from_f64_offset(
                     Aabb2::new(bounds.min - pad, bounds.max + pad),
                     self.fixture_offset(s, self.local_origin()),
                 )
             } else {
-                let bounds = s.shape.compute_aabb(self.fixture_transform(s));
+                let bounds =
+                    baryx_geom2d::compute_validated_aabb_2d(&s.shape, self.fixture_transform(s));
                 Aabb2::new(bounds.min - pad, bounds.max + pad)
             };
             let test_other = |other: u32| -> bool {
@@ -328,7 +333,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     self.bodies
                         .pair_fixture_transforms(s, o, self.local_origin(), false);
                 let is_sensor = s.is_sensor || o.is_sensor;
-                let m = collide_shapes_2d(
+                let m = collide_validated_shapes_2d(
                     &s.shape,
                     tf_s,
                     &o.shape,

@@ -123,8 +123,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         dst.latches.clone_from(&self.latches);
         dst.active.clone_from(&self.active);
         dst.pending_sleep.clone_from(&self.pending_sleep);
-        dst.unstepped_start_asleep
-            .clone_from(&self.unstepped_start_asleep);
+        self.unstepped_start_asleep
+            .capture(&mut dst.unstepped_start_asleep);
         dst.pending_contact_wake = self.pending_contact_wake;
         dst.sleeping_totals = self.sleeping_totals;
         if self.sleeping_totals.0 != self.sleeping_contacts.len() {
@@ -240,54 +240,57 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             Ok(())
         };
-        let mut visit_shape =
-            |id: u32, layer_mask: u8, require_sensor: bool| -> Result<(), PhysicsError> {
-                let Some(s) = self.shapes.get(id as usize) else {
-                    return Ok(());
-                };
-                if !s.alive {
-                    return Ok(());
-                }
-                let bi = s.body_id.index as usize;
-                let b = &self.bodies[bi];
-                if b.disabled || b.quarantined {
-                    return Ok(());
-                }
-                let aabb = s.shape.compute_aabb(self.fixture_transform(s));
-                if !aabb.min.is_finite() || !aabb.max.is_finite() {
-                    return Ok(());
-                }
-                let bounds = contacts::padded_bounds(aabb, &self.config);
-                let mut err: Result<(), PhysicsError> = Ok(());
-                self.visit_aabb_layers(layer_mask, bounds, s.filter, |other| {
-                    if err.is_err() || other == id {
-                        return;
-                    }
-                    let Some(o) = self.shapes.get(other as usize) else {
-                        return;
-                    };
-                    if !o.alive || o.body_id == s.body_id {
-                        return;
-                    }
-                    let ob = &self.bodies[o.body_id.index as usize];
-                    if ob.disabled || ob.quarantined || !s.filter.matches(o.filter) {
-                        return;
-                    }
-                    if require_sensor && !s.is_sensor && !o.is_sensor {
-                        return;
-                    }
-                    let other_aabb = o.shape.compute_aabb(self.fixture_transform(o));
-                    if !other_aabb.min.is_finite() || !other_aabb.max.is_finite() {
-                        return;
-                    }
-                    let other_bounds = contacts::padded_bounds(other_aabb, &self.config);
-                    if !bounds.intersects(other_bounds) {
-                        return;
-                    }
-                    err = push_pair(id, other);
-                });
-                err
+        let mut visit_shape = |id: u32,
+                               layer_mask: u8,
+                               require_sensor: bool|
+         -> Result<(), PhysicsError> {
+            let Some(s) = self.shapes.get(id as usize) else {
+                return Ok(());
             };
+            if !s.alive {
+                return Ok(());
+            }
+            let bi = s.body_id.index as usize;
+            let b = &self.bodies[bi];
+            if b.disabled || b.quarantined {
+                return Ok(());
+            }
+            let aabb = baryx_geom2d::compute_validated_aabb_2d(&s.shape, self.fixture_transform(s));
+            if !aabb.min.is_finite() || !aabb.max.is_finite() {
+                return Ok(());
+            }
+            let bounds = contacts::padded_bounds(aabb, &self.config);
+            let mut err: Result<(), PhysicsError> = Ok(());
+            self.visit_aabb_layers(layer_mask, bounds, s.filter, |other| {
+                if err.is_err() || other == id {
+                    return;
+                }
+                let Some(o) = self.shapes.get(other as usize) else {
+                    return;
+                };
+                if !o.alive || o.body_id == s.body_id {
+                    return;
+                }
+                let ob = &self.bodies[o.body_id.index as usize];
+                if ob.disabled || ob.quarantined || !s.filter.matches(o.filter) {
+                    return;
+                }
+                if require_sensor && !s.is_sensor && !o.is_sensor {
+                    return;
+                }
+                let other_aabb =
+                    baryx_geom2d::compute_validated_aabb_2d(&o.shape, self.fixture_transform(o));
+                if !other_aabb.min.is_finite() || !other_aabb.max.is_finite() {
+                    return;
+                }
+                let other_bounds = contacts::padded_bounds(other_aabb, &self.config);
+                if !bounds.intersects(other_bounds) {
+                    return;
+                }
+                err = push_pair(id, other);
+            });
+            err
+        };
         for &bi in &self.active {
             if !self.bodies[bi].awake {
                 continue;
@@ -515,7 +518,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.active.clone_from(&snapshot.active);
         self.pending_sleep.clone_from(&snapshot.pending_sleep);
         self.unstepped_start_asleep
-            .clone_from(&snapshot.unstepped_start_asleep);
+            .restore(&snapshot.unstepped_start_asleep);
         self.pending_contact_wake = snapshot.pending_contact_wake;
         self.sleeping_totals = snapshot.sleeping_totals;
         self.sleeping_contacts
@@ -640,7 +643,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             + size_of_val(self.passages.as_slice())
             + size_of_val(self.latches.as_slice())
             + size_of_val(self.changed_statics.as_slice())
-            + size_of_val(self.unstepped_start_asleep.as_slice())
+            + self.unstepped_start_asleep.bytes()
     }
     /// Preallocate hot storage and spare body directory pages. Counts must cover the
     /// live world and fit the dense index space. Up to 8192 spare pages are supported.
@@ -673,7 +676,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.moved_bodies, bodies)?;
         reserve(&mut self.active, bodies)?;
         reserve(&mut self.pending_sleep, bodies)?;
-        reserve(&mut self.unstepped_start_asleep, bodies)?;
+        self.unstepped_start_asleep.reserve(bodies, bodies)?;
         reserve(&mut self.changed_statics, bodies)?;
         reserve(&mut self.sleep_flags, bodies)?;
         reserve(&mut self.dense, bodies)?;
@@ -716,7 +719,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.islands.active_slots, bodies)?;
         reserve(&mut self.islands.contact_edges, pairs)?;
         reserve(&mut self.islands.raw_pairs, pairs)?;
-        reserve(&mut self.islands.boxes, shapes)?;
+        reserve(&mut self.islands.fixtures, shapes)?;
         reserve(&mut self.welded_indices, pairs)?;
         reserve(&mut self.disabled_pairs, pairs)?;
         reserve(&mut self.hook_cache, pairs)?;

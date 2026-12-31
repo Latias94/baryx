@@ -103,6 +103,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let mut body = self.bodies[b_idx];
         self.refresh_body_extents(&mut body);
         self.bodies[b_idx].max_extent = body.max_extent;
+        self.bodies[b_idx].sweep_extent = body.sweep_extent;
         self.bodies[b_idx].sweep_threshold = body.sweep_threshold;
 
         if let Some(slot) = self.body_slots.get_mut_pooled(b_idx, &mut self.slot_pool) {
@@ -148,7 +149,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         } else if body.awake {
             self.awake_bvh_dirty = true;
             self.wake_body_internal(b_idx);
-        } else if self.unstepped_start_asleep.contains(&body_id.index) {
+        } else if self.unstepped_start_asleep.contains(body_id.index) {
             self.sleeping_bvh_dirty = true;
         } else {
             // Auto-slept or manually-slept dynamic body gained a fixture: wake it.
@@ -159,17 +160,22 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     pub(super) fn refresh_body_extents(&self, b: &mut BodyData2d) {
         let mut max_ext = 0.0f32;
+        let mut sweep_extent = 0.;
         let mut min_sweep = f32::INFINITY;
         let mut cursor = b.first_shape;
         while let Some(s) = self.shapes.get(cursor as usize) {
             if s.alive {
-                let aabb = s.shape.compute_aabb(s.local_transform);
+                let aabb = baryx_geom2d::compute_validated_aabb_2d(&s.shape, s.local_transform);
                 let ext = (aabb.max - b.local_center)
                     .abs()
                     .max((aabb.min - b.local_center).abs())
                     .length();
                 if ext.is_finite() {
                     max_ext = max_f32(max_ext, ext);
+                    if !matches!(s.shape.primitive(), Shape2d::Circle(c) if s.local_transform.p+s.local_transform.q.rotate(c.center)==b.local_center)
+                    {
+                        sweep_extent = max_f32(sweep_extent, ext);
+                    }
                 }
                 if !s.is_sensor {
                     min_sweep = min_f32(min_sweep, super::ccd::sweep_threshold_2d(&s.shape));
@@ -178,6 +184,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             cursor = s.next_body_shape;
         }
         b.max_extent = max_ext;
+        b.sweep_extent = sweep_extent;
         b.sweep_threshold = min_sweep;
     }
 
@@ -187,6 +194,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 let mut b_copy = self.bodies[i];
                 self.refresh_body_extents(&mut b_copy);
                 self.bodies[i].max_extent = b_copy.max_extent;
+                self.bodies[i].sweep_extent = b_copy.sweep_extent;
                 self.bodies[i].sweep_threshold = b_copy.sweep_threshold;
             }
         }
@@ -350,7 +358,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             q: bodies::validate_rot2(desc.local_transform.q)?,
         };
         let world_tf = body_tf.compose(local_tf);
-        let aabb = desc.shape.compute_aabb(world_tf);
+        let aabb = baryx_geom2d::compute_validated_aabb_2d(&desc.shape, world_tf);
 
         if !aabb.min.is_finite() || !aabb.max.is_finite() {
             return Err(PhysicsError::NonFinite);

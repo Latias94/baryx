@@ -49,7 +49,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 continue;
             }
             let tf = frame.compose(s.local_transform);
-            let a = s.shape.compute_aabb(tf);
+            let a = baryx_geom2d::compute_validated_aabb_2d(&s.shape, tf);
             if !tf.p.is_finite() || !a.min.is_finite() || !a.max.is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
@@ -71,10 +71,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 // The absolute high word may erase the entire fixture extent.
                 // Validate in the fixture frame and require finite outward bounds.
                 let position = frame.position(s.local_transform.p);
-                let relative = s.shape.compute_aabb(Transform2 {
-                    p: Vec2::ZERO,
-                    q: tf.q,
-                });
+                let relative = baryx_geom2d::compute_validated_aabb_2d(
+                    &s.shape,
+                    Transform2 {
+                        p: Vec2::ZERO,
+                        q: tf.q,
+                    },
+                );
                 if !relative.min.is_finite()
                     || !relative.max.is_finite()
                     || position.x.abs() >= f64::from(f32::MAX)
@@ -219,8 +222,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let b_idx = body_id.index as usize;
         self.pending_sleep.retain(|&key| key != body_id);
         self.wake_body_footprint_sleepers(b_idx);
-        self.unstepped_start_asleep
-            .retain(|&idx| idx != body_id.index);
+        self.unstepped_start_asleep.remove(body_id.index);
         self.wake_body_internal(b_idx);
         self.remove_body_edges(b_idx);
         self.joints_dirty = true;
@@ -395,10 +397,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         {
             return Err(PhysicsError::InvalidParameter);
         }
-        let b = &mut self.bodies[idx];
-        (b.lin_vel, b.ang_vel) =
-            b.constrained_velocity(slot.body_type(), slot.flags(), linear, angular);
+        let next =
+            self.bodies[idx].constrained_velocity(slot.body_type(), slot.flags(), linear, angular);
         self.wake_body_internal(idx);
+        let b = &mut self.bodies[idx];
+        (b.lin_vel, b.ang_vel) = next;
         Ok(())
     }
 
@@ -416,8 +419,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if !next.is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
-            self.bodies[idx].force = next.flush_subnormal();
             self.wake_body_internal(idx);
+            self.bodies[idx].force = next.flush_subnormal();
         }
         Ok(())
     }
@@ -438,8 +441,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if !next.is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
-            self.bodies[idx].lin_vel = next.flush_subnormal();
             self.wake_body_internal(idx);
+            self.bodies[idx].lin_vel = next.flush_subnormal();
         }
         Ok(())
     }
@@ -599,9 +602,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     body.awake = true;
                     body.reset_sleep();
                     let next = core::mem::replace(&mut body.sleep_next, u32::MAX);
-                    if !self.unstepped_start_asleep.is_empty() {
-                        self.unstepped_start_asleep.retain(|&u| u != member as u32);
-                    }
+                    self.unstepped_start_asleep.remove(member as u32);
                     self.push_active(member);
                     self.stage_body(member);
                     member = next as usize;
