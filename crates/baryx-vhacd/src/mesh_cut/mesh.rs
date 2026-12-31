@@ -134,7 +134,6 @@ pub(super) fn dedup_exact_dvec3_points(points: &[DVec3]) -> (Vec<DVec3>, Vec<u32
 /// `is_cap` runs in lockstep with `tris` (`is_cap.len() == tris.len()`) and marks synthetic
 /// cross-section cap triangles created by plane cuts so re-merging two split children cancels
 /// opposing internal cap walls and keeps closed solids watertight.
-#[derive(Clone)]
 pub(super) struct IndexedMesh {
     pub(super) verts: Vec<DVec3>,
     pub(super) tris: Vec<[u32; 3]>,

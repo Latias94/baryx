@@ -127,10 +127,59 @@ impl<V: Vector> Constraints<V> {
         })
     }
 
-    // A narrow but open wedge can still slide out. Only a closed interval
-    // along the same axis is a pinch, including overlapping stationary slabs.
-    pub(super) fn pinched(&self) -> bool {
-        self.has_closing_pair(-0.99999)
+    // The speed guard can reject a perfectly feasible narrow wedge. A residual
+    // only triggers the search, never proves a crush on its own.
+    pub(super) fn pinched(&self, solved: V) -> bool {
+        let planes = &self.entries;
+        if planes.iter().enumerate().any(|(i, a)| {
+            planes[i + 1..].iter().any(|b| {
+                a.offset + b.offset > 1e-5 && (a.normal + b.normal).length_squared() <= 1e-11
+            })
+        }) {
+            return true;
+        }
+        if planes.len() < 3
+            || !planes
+                .iter()
+                .any(|c| c.offset - c.normal.dot(solved) > 1e-5)
+        {
+            return false;
+        }
+
+        // Farkas' lemma: positive weights cancel the normals but leave a
+        // strictly positive required speed. A minimal witness needs at most
+        // dimension + 1 planes. Settings cap the search at C(16,3) + C(16,4).
+        // Widen before taking minors so a tiny escape axis survives cancellation.
+        for (i, a) in planes.iter().enumerate() {
+            let x = a.normal.normal3();
+            for (j, b) in planes.iter().enumerate().skip(i + 1) {
+                let y = b.normal.normal3();
+                let xy = x.cross(y);
+                for (k, c) in planes.iter().enumerate().skip(j + 1) {
+                    let z = c.normal.normal3();
+                    let xyz = xy.dot(z);
+                    let yz = y.cross(z);
+                    let zx = z.cross(x);
+                    if xyz.abs() <= 1e-14 {
+                        // Project coplanar signed areas onto their common axis.
+                        let weights = [xy.dot(yz), xy.dot(zx), xy.dot(xy)];
+                        if closing(weights, [a.offset, b.offset, c.offset]) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    for d in &planes[k + 1..] {
+                        let w = d.normal.normal3();
+                        // Alternating 3x3 minors span the nullspace of [x y z w].
+                        let weights = [yz.dot(w), zx.dot(w), xy.dot(w), -xyz];
+                        if closing(weights, [a.offset, b.offset, c.offset, d.offset]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn is_feasible(&self, velocity: V, wish: V) -> bool {
@@ -245,6 +294,21 @@ impl<V: Vector> Constraints<V> {
     }
 }
 
+fn closing<const N: usize>(weights: [f64; N], offsets: [f32; N]) -> bool {
+    let sign = if weights[0] > 0. { 1. } else { -1. };
+    let mut sum = 0.;
+    let mut speed = 0.;
+    for (weight, offset) in weights.into_iter().zip(offsets) {
+        let positive = weight * sign;
+        if positive <= 1e-14 {
+            return false;
+        }
+        sum += positive;
+        speed += positive * offset as f64;
+    }
+    speed > 1e-5 * sum
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Steep<V> {
     normal: V,
@@ -277,7 +341,7 @@ pub(super) fn record_steep_constraint<V: Vector, P: Copy>(
 // A wall can redirect an initially separating wish back onto a steep face. Add
 // its horizontal plane to the same projection and repeat until no plane activates.
 pub(super) fn solve_slide<V: Vector>(
-    constraints: &mut Constraints<V>,
+    constraints: &Constraints<V>,
     uphill: &mut Constraints<V>,
     slopes: &[Steep<V>],
     wish: V,
@@ -300,6 +364,10 @@ pub(super) fn solve_slide<V: Vector>(
         }
     }
     let target = uphill.solve(wish);
+    // Keep synthetic uphill blockers out of the physical crush certificate.
+    // Reuse the uphill scratch for the augmented projection.
+    uphill.entries.clone_from(&constraints.entries);
+    uphill.planes.clone_from(&constraints.planes);
     let mut v = target;
     for _ in 0..=slopes.len() {
         let mut changed = false;
@@ -308,7 +376,7 @@ pub(super) fn solve_slide<V: Vector>(
             if (wish - slope.carry).dot(slope.normal) <= 0.
                 || (relative.dot(slope.normal) <= 1e-4 && relative.dot(slope.horizontal) < -1e-5)
             {
-                changed |= constraints.add(
+                changed |= uphill.add(
                     slope.horizontal,
                     slope.horizontal.dot(slope.carry),
                     slope.priority,
@@ -317,7 +385,7 @@ pub(super) fn solve_slide<V: Vector>(
                 );
             }
         }
-        let next = constraints.solve(target);
+        let next = uphill.solve(target);
         if !changed && next == v {
             break;
         }
@@ -344,5 +412,6 @@ fn three_closing_planes_do_not_amplify_small_axial_components() {
     for _ in 0..32 {
         v = constraints.solve(v);
         assert_eq!(v, Vec3::ZERO);
+        assert!(!constraints.pinched(v));
     }
 }

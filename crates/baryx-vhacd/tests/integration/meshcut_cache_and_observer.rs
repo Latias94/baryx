@@ -25,6 +25,8 @@ use baryx_vhacd::{
 };
 use core::f32::consts::{FRAC_PI_2, TAU};
 
+mod split_baselines;
+
 #[derive(Default, Clone)]
 struct MeshFixture {
     vertices: Vec<Vec3>,

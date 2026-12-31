@@ -99,6 +99,7 @@ pub(crate) trait Vector:
     const LINKS: bool = false;
     type Plane: Copy;
     const ZERO: Self;
+    fn normal3(self) -> baryx_foundation::math::DVec3;
     fn dot(self, rhs: Self) -> f32;
     fn length(self) -> f32;
     fn length_squared(self) -> f32 {
@@ -135,6 +136,9 @@ mod vec2 {
     impl Vector for Vec2 {
         type Plane = ConstraintPlane2d;
         const ZERO: Self = Self::ZERO;
+        fn normal3(self) -> baryx_foundation::math::DVec3 {
+            baryx_foundation::math::DVec3::new(self.x as f64, self.y as f64, 0.)
+        }
         fn dot(self, rhs: Self) -> f32 {
             self.dot(rhs)
         }
@@ -204,6 +208,9 @@ mod vec3 {
         const LINKS: bool = true;
         type Plane = ConstraintPlane3d;
         const ZERO: Self = Self::ZERO;
+        fn normal3(self) -> baryx_foundation::math::DVec3 {
+            self.into()
+        }
         fn dot(self, rhs: Self) -> f32 {
             self.dot(rhs)
         }

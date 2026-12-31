@@ -56,6 +56,8 @@ mod d2 {
         tilt(1.13)
     }
     type Angular = f32;
+    #[path = "enclosure.rs"]
+    mod enclosure;
     #[path = "shared.rs"]
     mod shared;
     use shared::*;
@@ -171,7 +173,26 @@ mod d3 {
     fn frame() -> Q {
         Q::from_axis_angle(v(0.37, 0.81, -0.45).normalize_or_zero(), 1.13)
     }
+    #[test]
+    fn tetrahedral_pistons_crush_once_and_release() {
+        let rotations = [
+            v(1., 1., 1.),
+            v(1., -1., -1.),
+            v(-1., 1., -1.),
+            v(-1., -1., 1.),
+        ]
+        .map(|n| {
+            let n = n.normalize_or_zero();
+            Q::from_axis_angle(
+                V::Y.cross(n).normalize_or_zero(),
+                baryx_3d::foundation::math::acos(n.y),
+            )
+        });
+        enclosure::check_pistons(&rotations);
+    }
     type Angular = V;
+    #[path = "enclosure.rs"]
+    mod enclosure;
     #[path = "shared.rs"]
     mod shared;
     use shared::*;

@@ -4,7 +4,8 @@ use super::{
     eval::{ConcavityScratch, F64Hull, compute_pair_concavity},
     mesh::{SplitMix64, aabb_dist_sq_dvec3, merge_two_indexed},
     planes::{
-        CutPlane, MeshPart, PartEvaluation, build_parts_retaining_all, candidate_planes_for_part,
+        CutPlane, MeshPart, PartEvaluation, Surface, Surfaces, build_parts_retaining_all,
+        candidate_planes_for_part,
     },
 };
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
     neighbors::{all_pairs, candidate_pairs},
     observer::ProgressTracker,
 };
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use baryx_foundation::math::{DVec3, abs_f64, ln, max_f64, sqrt_f64};
 
 // --- Bounded Deterministic MCTS Lookahead Cut Search ---
@@ -48,41 +49,96 @@ fn state_reward(worst_concavity: f64, total_vol: f64, root_vol: f64) -> f64 {
     1.0 / (1.0 + 4.0 * worst_concavity + 0.12 * vol_ratio)
 }
 
-pub(super) fn eval_split_parts(
-    part: &MeshPart,
-    plane: CutPlane,
+// Candidate normals already have a canonical orientation. Keep the sign
+// (it fixes child order), fold signed zero and ignore proposal priority.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SplitKey {
+    part: usize,
+    plane: [u64; 4],
+    cap: bool,
+}
+
+struct Split {
+    sides: [Vec<Arc<Surface>>; 2],
+    scores: BTreeMap<PartEvaluation, Option<Vec<MeshPart>>>,
+}
+
+// One search fixes extent and normalization. Discard losing surfaces before
+// searching the next root. Failures are cached at the tier that rejected them.
+pub(super) struct SplitCache {
     ctx: CutContext,
-    evaluation: PartEvaluation,
-    scratch: &mut ConcavityScratch,
-) -> Option<Vec<MeshPart>> {
-    let (neg_comps, pos_comps) = clip_and_split_indexed(
-        &part.mesh,
-        plane.normal,
-        plane.offset,
-        ctx.extent,
-        ctx.cap_boundaries,
-    )?;
-    let mut children = build_parts_retaining_all(
-        neg_comps,
-        |_| part.depth + 1,
-        ctx.global_diag,
-        evaluation,
-        scratch,
-        false,
-    )?;
-    let pos_children = build_parts_retaining_all(
-        pos_comps,
-        |_| part.depth + 1,
-        ctx.global_diag,
-        evaluation,
-        scratch,
-        false,
-    )?;
-    children.extend(pos_children);
-    if children.len() < 2 {
-        return None;
+    surfaces: Surfaces,
+    splits: BTreeMap<SplitKey, Option<Split>>,
+    candidates: BTreeMap<usize, Arc<[CutPlane]>>,
+}
+
+impl SplitCache {
+    pub(super) fn new(root: &MeshPart, ctx: CutContext) -> Self {
+        Self {
+            ctx,
+            surfaces: Surfaces::for_root(root),
+            splits: BTreeMap::new(),
+            candidates: BTreeMap::new(),
+        }
     }
-    Some(children)
+
+    fn candidates(&mut self, part: &MeshPart) -> Arc<[CutPlane]> {
+        self.candidates
+            .entry(part.id)
+            .or_insert_with(|| candidate_planes_for_part(&part.mesh, self.ctx.extent).into())
+            .clone()
+    }
+
+    pub(super) fn evaluate(
+        &mut self,
+        part: &MeshPart,
+        plane: CutPlane,
+        evaluation: PartEvaluation,
+        scratch: &mut ConcavityScratch,
+    ) -> Option<&[MeshPart]> {
+        let n = plane.normal;
+        let key = SplitKey {
+            part: part.id,
+            plane: [n.x, n.y, n.z, plane.offset].map(|x| if x == 0. { 0 } else { x.to_bits() }),
+            cap: self.ctx.cap_boundaries,
+        };
+        let split = self
+            .splits
+            .entry(key)
+            .or_insert_with(|| {
+                let (neg, pos) = clip_and_split_indexed(
+                    &part.mesh,
+                    n,
+                    plane.offset,
+                    self.ctx.extent,
+                    self.ctx.cap_boundaries,
+                )?;
+                Some(Split {
+                    sides: [neg, pos].map(|side| self.surfaces.prepare(side)),
+                    scores: BTreeMap::new(),
+                })
+            })
+            .as_mut()?;
+        split
+            .scores
+            .entry(evaluation)
+            .or_insert_with(|| {
+                let mut children = Vec::new();
+                for side in &split.sides {
+                    children.extend(build_parts_retaining_all(
+                        side,
+                        &mut self.surfaces,
+                        |_| part.depth + 1,
+                        self.ctx.global_diag,
+                        evaluation,
+                        scratch,
+                        false,
+                    )?);
+                }
+                (children.len() >= 2).then_some(children)
+            })
+            .as_deref()
+    }
 }
 
 fn worst_part_index(parts: &[MeshPart]) -> usize {
@@ -100,15 +156,16 @@ fn worst_part_index(parts: &[MeshPart]) -> usize {
 }
 
 /// Deterministic bounded MCTS search with SplitMix64 selecting the best cutting plane for `root_part`.
-pub(super) fn mcts_select_cut(
+pub(super) fn mcts_split(
     root_part: &MeshPart,
     ctx: CutContext,
     params: &VhacdParams,
     split_step: usize,
     tracker: &mut ProgressTracker<'_>,
     scratch: &mut ConcavityScratch,
-) -> Option<CutPlane> {
-    let root_candidates = candidate_planes_for_part(&root_part.mesh, ctx.extent);
+) -> Option<Vec<MeshPart>> {
+    let mut cache = SplitCache::new(root_part, ctx);
+    let root_candidates = cache.candidates(root_part).to_vec();
     let expansion = PartEvaluation {
         sample_budget: 24,
         hull_vert_cap: 48,
@@ -147,6 +204,7 @@ pub(super) fn mcts_select_cut(
     let mut best_root: Option<(f64, f64, f64, usize)> = None;
     const UCT_C: f64 = 0.25;
 
+    let mut rollout_parts = Vec::new();
     for iter in 0..iterations {
         if iter % 4 == 0 && tracker.check_cancel(VhacdStage::Split) {
             return None;
@@ -193,11 +251,9 @@ pub(super) fn mcts_select_cut(
 
             let plane = nodes[cur].candidates[cand_idx];
             let target_idx = worst_part_index(&nodes[cur].parts);
-            let target_part = nodes[cur].parts[target_idx].clone();
+            let target_part = &nodes[cur].parts[target_idx];
 
-            if let Some(split_children) =
-                eval_split_parts(&target_part, plane, ctx, expansion, scratch)
-            {
+            if let Some(split_children) = cache.evaluate(target_part, plane, expansion, scratch) {
                 let mut next_parts =
                     Vec::with_capacity(nodes[cur].parts.len() + split_children.len());
                 for (i, p) in nodes[cur].parts.iter().enumerate() {
@@ -205,7 +261,7 @@ pub(super) fn mcts_select_cut(
                         next_parts.push(p.clone());
                     }
                 }
-                next_parts.extend(split_children);
+                next_parts.extend_from_slice(split_children);
 
                 let imm_worst = state_worst_concavity(&next_parts);
                 let imm_vol = state_total_volume(&next_parts);
@@ -219,7 +275,7 @@ pub(super) fn mcts_select_cut(
                 let next_depth = nodes[cur].depth + 1;
                 let next_cands = if next_depth < max_depth && imm_worst > threshold {
                     let wi = worst_part_index(&next_parts);
-                    candidate_planes_for_part(&next_parts[wi].mesh, ctx.extent)
+                    cache.candidates(&next_parts[wi]).to_vec()
                 } else {
                     Vec::new()
                 };
@@ -248,11 +304,11 @@ pub(super) fn mcts_select_cut(
         let eval_node = expanded.unwrap_or(cur);
 
         // 3. Fast Bounded Rollout Simulation up to `max_depth` (1 deterministic cut per depth step)
-        let mut rollout_parts = nodes[eval_node].parts.clone();
+        rollout_parts.clone_from(&nodes[eval_node].parts);
         let mut d = nodes[eval_node].depth;
         while d < max_depth && state_worst_concavity(&rollout_parts) > threshold {
             let wi = worst_part_index(&rollout_parts);
-            let cands = candidate_planes_for_part(&rollout_parts[wi].mesh, ctx.extent);
+            let cands = cache.candidates(&rollout_parts[wi]);
             if cands.is_empty() {
                 break;
             }
@@ -264,11 +320,9 @@ pub(super) fn mcts_select_cut(
                 } else {
                     rng.next_usize(cands.len())
                 };
-                if let Some(ch) =
-                    eval_split_parts(&rollout_parts[wi], cands[ci], ctx, rollout, scratch)
-                {
+                if let Some(ch) = cache.evaluate(&rollout_parts[wi], cands[ci], rollout, scratch) {
                     rollout_parts.swap_remove(wi);
-                    rollout_parts.extend(ch);
+                    rollout_parts.extend_from_slice(ch);
                     d += 1;
                     stepped = true;
                     break;
@@ -327,7 +381,11 @@ pub(super) fn mcts_select_cut(
         }
     }
 
-    best_root.map(|(_, _, _, idx)| nodes[0].candidates[idx])
+    let (_, _, _, idx) = best_root?;
+    let winner = nodes[0].candidates[idx];
+    cache
+        .evaluate(root_part, winner, PartEvaluation::EXACT, scratch)
+        .map(<[_]>::to_vec)
 }
 
 // --- Post-Split Spatial Neighbor Merging ---
@@ -493,7 +551,7 @@ pub(super) fn merge_mesh_parts(
             forced,
             &mut scratch,
         );
-        if let Ok(m) = merged {
+        if let Some(m) = merged {
             if !forced && m.concavity > params.hausdorff_threshold {
                 // Exact Hausdorff + Rv verification rejected this optional merge; mark pair and continue.
                 costs.insert((i, j), (m.concavity, best_vol, true));
