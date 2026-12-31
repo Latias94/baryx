@@ -52,6 +52,63 @@ impl SensorPath<'_> {
     }
 }
 
+// Return 1 when no segment contains a confirmed crossing before the endpoint.
+fn sensor_fraction(
+    (shape, initial, arm, path): (&Shape3d, Transform3, Vec3, SensorPath<'_>),
+    (target, tb, other_arm, target_path): (&Shape3d, Transform3, Vec3, SensorPath<'_>),
+    mode: SimdMode,
+) -> f32 {
+    let zero = (Vec3::ZERO, Quat::IDENTITY);
+    let mut prev = zero;
+    let mut other_prev = zero;
+    let mut time = 1.;
+    let mut t = 0.;
+    let (mut vi, mut si) = (1, 1);
+    while t < time {
+        let vt = path.next(vi, t);
+        let st = target_path.next(si, t);
+        let next = min_f32(vt, st);
+        let (p, q) = path.sample(vi, next);
+        let target_next = target_path.sample(si, next);
+        let dt = next - t;
+        let r = prev.1.rotate(arm);
+        let start = Transform3 {
+            p: initial.p + prev.0 + (r - arm),
+            q: prev.1 * initial.q,
+        };
+        let rot = other_prev.1;
+        let rt = rot.rotate(other_arm);
+        let other = Transform3 {
+            p: tb.p + other_prev.0 + (rt - other_arm),
+            q: rot * tb.q,
+        };
+        geom::visit_pivot_hits_3d(
+            shape,
+            start,
+            p - prev.0 - (target_next.0 - other_prev.0),
+            turn(prev.1, q),
+            r,
+            target,
+            other,
+            turn(rot, target_next.1),
+            rt,
+            min_f32(1., (time - t) / dt),
+            mode,
+            |hit| {
+                if hit.status == ShapeCastStatus::Hit {
+                    time = min_f32(time, t + dt * hit.fraction);
+                }
+            },
+        );
+        prev = (p, q);
+        other_prev = target_next;
+        vi += usize::from(vt == next);
+        si += usize::from(st == next);
+        t = next;
+    }
+    time
+}
+
 impl<P: WorldPos3> World3dCore<P> {
     // Sweeps can discover both complete passes and new endpoint overlaps.
     pub(in crate::world) fn sensor_sweeps(
@@ -80,6 +137,46 @@ impl<P: WorldPos3> World3dCore<P> {
                 table.passes.push((time, e));
             }
             Ok(())
+        };
+        let mode = self.s.config.simd_mode;
+        let path_for = |i: usize| -> Res<_> {
+            let b = &self.s.sets.awake_set.sims[i];
+            let v = self.s.sets.awake_set.states[i];
+            let stop = self.broad.ccd.solid_time[i];
+            let grid = self.solver.path(i);
+            let end = if stop < 1. && !staged {
+                let final_sim = &self.finalized[i].as_ref().ok_or(BAD)?.sim;
+                (
+                    final_sim.com_delta(b),
+                    final_sim.rotation * b.rotation.conjugate(),
+                )
+            } else if stop < 1. {
+                (v.delta_pos, v.delta_rot)
+            } else {
+                grid.last().copied().unwrap_or((v.delta_pos, v.delta_rot))
+            };
+            let bend = self.broad.ccd.bends[i].unwrap_or(Bend {
+                time: stop,
+                pose: end,
+                until: stop,
+            });
+            Ok(SensorPath { grid, bend, end })
+        };
+        let body_path = |slot: BodySlot| -> Res<_> {
+            if slot.set_index == SET_AWAKE {
+                path_for(slot.local_index as usize)
+            } else {
+                let zero = (Vec3::ZERO, Quat::IDENTITY);
+                Ok(SensorPath {
+                    grid: &[],
+                    bend: Bend {
+                        time: 1.,
+                        pose: zero,
+                        until: 1.,
+                    },
+                    end: zero,
+                })
+            }
         };
         for &(time, e, leg) in &self.broad.hook_cache.swept_sensors {
             if self
@@ -133,7 +230,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let (a, ta) = endpoint(e.sensor_body)?;
             let (b, tb) = endpoint(e.visitor_body)?;
-            if !matches!(leg, SensorLeg::Projection) && time >= min_f32(ta, tb) {
+            if matches!(leg, SensorLeg::Initial | SensorLeg::Slide(_)) && time >= min_f32(ta, tb) {
                 continue;
             }
             let da = self.s.shape(e.sensor_shape)?.data();
@@ -148,35 +245,38 @@ impl<P: WorldPos3> World3dCore<P> {
                 y.pose,
                 self.s.config.simd_mode,
             );
+            // A wake probe predicts motion before solving. Recast on both committed
+            // paths, keeping the convex sleeper first even for a concave platform.
+            let time = if let SensorLeg::Wake(platform) = leg
+                && !overlap
+            {
+                let fixture = |id, d: &ShapeDesc3d| -> Res<_> {
+                    let slot = self.s.slot(id)?;
+                    let body = self.s.sim(slot);
+                    let arm = body.rotation.rotate(d.local_transform.p - body.center);
+                    Ok((relative_instance(body, d, origin), arm, body_path(slot)?))
+                };
+                let (pose, arm, path) = fixture(e.sensor_body, da)?;
+                let left = (&da.shape, pose, arm, path);
+                let (pose, arm, path) = fixture(e.visitor_body, db)?;
+                let right = (&db.shape, pose, arm, path);
+                let verified = if platform == e.sensor_body {
+                    sensor_fraction(right, left, mode)
+                } else {
+                    sensor_fraction(left, right, mode)
+                };
+                if verified >= 1. {
+                    continue;
+                }
+                verified
+            } else {
+                time
+            };
             publish(&mut self.s.sensors, time, e, overlap)?;
         }
         if self.s.sensors.ids.is_empty() {
             return Ok(());
         }
-        let mode = self.s.config.simd_mode;
-        let path_for = |i: usize| -> Res<_> {
-            let b = &self.s.sets.awake_set.sims[i];
-            let v = self.s.sets.awake_set.states[i];
-            let stop = self.broad.ccd.solid_time[i];
-            let grid = self.solver.path(i);
-            let end = if stop < 1. && !staged {
-                let final_sim = &self.finalized[i].as_ref().ok_or(BAD)?.sim;
-                (
-                    final_sim.com_delta(b),
-                    final_sim.rotation * b.rotation.conjugate(),
-                )
-            } else if stop < 1. {
-                (v.delta_pos, v.delta_rot)
-            } else {
-                grid.last().copied().unwrap_or((v.delta_pos, v.delta_rot))
-            };
-            let bend = self.broad.ccd.bends[i].unwrap_or(Bend {
-                time: stop,
-                pose: end,
-                until: stop,
-            });
-            Ok(SensorPath { grid, bend, end })
-        };
         let moving = &mut self.broad.ccd.moving_sensors;
         moving.clear();
         // A visitor can cross a sensor that starts and ends outside its own
@@ -352,67 +452,12 @@ impl<P: WorldPos3> World3dCore<P> {
                         continue;
                     }
                     let other_arm = target.rotation.rotate(ds.local_transform.p - target.center);
-                    let zero = (Vec3::ZERO, Quat::IDENTITY);
-                    let target_path = if ss.set_index == SET_AWAKE {
-                        path_for(ss.local_index as usize)?
-                    } else {
-                        SensorPath {
-                            grid: &[],
-                            bend: Bend {
-                                time: 1.,
-                                pose: zero,
-                                until: 1.,
-                            },
-                            end: zero,
-                        }
-                    };
-                    let mut prev = zero;
-                    let mut other_prev = zero;
-                    let mut time = 1.;
-                    let mut t = 0.;
-                    let (mut vi, mut si) = (1, 1);
-                    while t < time {
-                        let vt = path.next(vi, t);
-                        let st = target_path.next(si, t);
-                        let next = min_f32(vt, st);
-                        let (p, q) = path.sample(vi, next);
-                        let target_next = target_path.sample(si, next);
-                        let dt = next - t;
-                        let r = prev.1.rotate(arm);
-                        let start = Transform3 {
-                            p: initial.p + prev.0 + (r - arm),
-                            q: prev.1 * initial.q,
-                        };
-                        let rot = other_prev.1;
-                        let rt = rot.rotate(other_arm);
-                        let other = Transform3 {
-                            p: tb.p + other_prev.0 + (rt - other_arm),
-                            q: rot * tb.q,
-                        };
-                        geom::visit_pivot_hits_3d(
-                            &da.shape,
-                            start,
-                            p - prev.0 - (target_next.0 - other_prev.0),
-                            turn(prev.1, q),
-                            r,
-                            frame.shape(ds),
-                            other,
-                            turn(rot, target_next.1),
-                            rt,
-                            min_f32(1., (time - t) / dt),
-                            mode,
-                            |hit| {
-                                if hit.status == ShapeCastStatus::Hit {
-                                    time = min_f32(time, t + dt * hit.fraction);
-                                }
-                            },
-                        );
-                        prev = (p, q);
-                        other_prev = target_next;
-                        vi += usize::from(vt == next);
-                        si += usize::from(st == next);
-                        t = next;
-                    }
+                    let target_path = body_path(ss)?;
+                    let time = sensor_fraction(
+                        (&da.shape, initial, arm, path),
+                        (frame.shape(ds), tb, other_arm, target_path),
+                        mode,
+                    );
                     let e = SensorEvent {
                         sensor_shape: sensor.id,
                         visitor_shape: visitor.id,

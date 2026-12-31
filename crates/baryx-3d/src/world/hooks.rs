@@ -426,6 +426,10 @@ impl SolverContact3d {
 }
 /// Tier-two callbacks run serially in canonical pair and patch order before packing.
 pub trait PhysicsHooks3d {
+    /// Tier 1, shared by discrete and continuous pair tests unless explicitly overridden.
+    fn pair_filter(&self) -> &dyn PureParallelContactFilter {
+        &AllowAllContactFilter
+    }
     /// Select solid pairs for ordered callbacks. Parallel pair filtering is independent.
     fn hook_scope(&self) -> ContactHookScope {
         ContactHookScope::OptInShapes
@@ -573,6 +577,14 @@ impl Passage {
         if self.ignores(surface.id, other.owner) {
             return Ok(true);
         }
+        self.starts_passage(s, surface, other)
+    }
+    fn starts_passage<P: WorldPos3>(
+        &self,
+        s: &State<P>,
+        surface: &ShapeSlot3d,
+        other: &ShapeSlot3d,
+    ) -> Res<bool> {
         if self.surfaces.is_empty() {
             return Ok(false);
         }
@@ -762,8 +774,9 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn set_one_way_surface(&mut self, id: ShapeId, surface: Option<OneWaySurface3d>) -> Res {
         let sh = self.s.shape(id)?;
         let b = sh.owner;
-        check(self.s.editable(b)?.body_type() != BodyType::Dynamic && !sh.data().is_sensor)?;
+        let slot = self.s.editable(b)?;
         if let Some(s) = surface {
+            check(slot.body_type() != BodyType::Dynamic && !sh.data().is_sensor)?;
             finite(s.normal.is_finite())?;
         }
         let n = surface.map(|s| s.normal.normalize_or_zero());
@@ -779,7 +792,6 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             return Ok(());
         }
-        let slot = self.s.slot(b)?;
         self.broad.wakes.clear();
         if slot.set_index != SET_DISABLED {
             self.collect_shape_wakes(b, id)?;
@@ -822,6 +834,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Wake a body and ignore a supporting platform until its last shape separates.
     pub fn request_drop_through(&mut self, body: BodyId, platform: ShapeId) -> Res {
+        self.s.shape(platform)?;
         check(
             self.s.slot(body)?.body_type() == BodyType::Dynamic
                 && self.s.passage.surfaces.iter().any(|x| x.0 == platform),
@@ -1121,7 +1134,9 @@ impl HookCache {
     }
 }
 mod discrete;
-pub(super) use discrete::{modify, order_and_pack};
+#[cfg(test)]
+mod passage_tests;
+pub(super) use discrete::{latch_passages, modify, order_and_pack};
 
 #[test]
 fn cached_mask_and_subshapes_are_patch_local() {

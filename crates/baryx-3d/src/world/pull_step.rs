@@ -525,7 +525,7 @@ impl<P: WorldPos3> World3dCore<P> {
         scheduler: &'a dyn TaskScheduler,
         hooks: &'a dyn PhysicsHooks3d,
     ) -> Res<WorldStep3d<'a, P>> {
-        self.begin_step_with_options(dt, scheduler, &AllowAllContactFilter, Some(hooks))
+        self.begin_step_with_options(dt, scheduler, hooks.pair_filter(), Some(hooks))
     }
 
     /// Starts a pull-model fixed tick (`dt` in `s`, `1e-8..=1e3`) with an explicit host scheduler,

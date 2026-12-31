@@ -192,7 +192,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
-    /// Retire distinct, editable handles as one transaction in caller order.
+    /// Retire distinct unmounted bodies, including quarantined ones, in caller order.
     pub fn destroy_bodies_batch(&mut self, items: &[BodyId]) -> Res {
         if items.is_empty() {
             return Ok(());
@@ -202,7 +202,7 @@ impl<P: WorldPos3> World3dCore<P> {
         check(!sorted.windows(2).any(|v| v[0] == v[1]))?;
         self.broad.wakes.clear();
         for &id in items {
-            let slot = self.s.editable(id)?;
+            let slot = self.s.unmounted(id)?;
             if slot.set_index == SET_STATIC {
                 self.append_static_body(*self.s.sim(slot))?;
             }
@@ -263,4 +263,59 @@ impl<P: WorldPos3> World3dCore<P> {
             Ok(())
         })
     }
+}
+
+#[test]
+fn batch_retirement_accepts_quarantine_and_rejects_invalid_sets_atomically() {
+    let mut w = World3d::new();
+    let fault = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+    let shape = w
+        .attach_shape(
+            fault,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    w.set_gravity(-Vec3::Y * 1e20).unwrap();
+    w.set_body_gravity_scale(fault, 1e20).unwrap();
+    w.step(1. / 60.).unwrap();
+    assert_eq!(w.is_body_quarantined(fault), Some(true));
+    assert_eq!(
+        w.set_one_way_surface(shape, None),
+        Err(PhysicsError::InvalidParameter)
+    );
+    let other = w.create_body(BodyDesc3d::dynamic_at(Vec3::X)).unwrap();
+    let stale = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    w.destroy_body(stale).unwrap();
+    let chunk = w
+        .mount_static_chunk(StaticChunkBvh4_3d::prepare(
+            DVec3::ZERO,
+            alloc::vec![Bvh4Leaf3d {
+                bounds: Aabb3::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+                leaf_id: 7,
+                tie_key: 0,
+                filter: CollisionFilter::ALL,
+            }],
+        ))
+        .unwrap();
+    let mounted = w.s.chunks.entries[0].body;
+    let leaf = w.s.chunks.entries[0].leaves[0].1;
+    assert_eq!(
+        w.set_one_way_surface(leaf, None),
+        Err(PhysicsError::InvalidHandle)
+    );
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    for (bad, error) in [
+        (fault, PhysicsError::InvalidParameter),
+        (stale, PhysicsError::InvalidHandle),
+        (mounted, PhysicsError::InvalidHandle),
+    ] {
+        assert_eq!(w.destroy_bodies_batch(&[other, fault, bad]), Err(error));
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    }
+    w.destroy_bodies_batch(&[other, fault]).unwrap();
+    assert_eq!(w.is_body_quarantined(fault), None);
+    assert_eq!(w.body_transform(other), None);
+    assert_eq!(w.shape_owner(shape), None);
+    w.unmount_static_chunk(chunk).unwrap();
+    w.validate_invariants().unwrap();
 }

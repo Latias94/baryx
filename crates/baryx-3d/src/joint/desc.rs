@@ -285,7 +285,8 @@ impl JointDesc3d {
         };
         Self::new(body_a, body_b, frame, JointKind3d::SwingTwist(settings))
     }
-    pub(crate) fn breakable(&self) -> bool {
+    /// Whether any force, torque, or impulse threshold is configured.
+    pub fn breakable(&self) -> bool {
         self.break_force.is_some() || self.break_torque.is_some() || self.break_impulse.is_some()
     }
     pub(crate) fn validate(&mut self) -> Result<(), PhysicsError> {

@@ -1,5 +1,30 @@
 use super::*;
 
+// Only a real rear overlap initiates passage. A sibling already passing
+// through the same surface must not change which children initiate it.
+pub(in crate::world) fn latch_passages<P: WorldPos3>(
+    s: &mut State<P>,
+    hits: &[(PairKey, usize)],
+) -> Res {
+    for &(key, _) in hits {
+        let (x, y) = key.shapes();
+        for (x, y) in [(x, y), (y, x)] {
+            let (surface, other) = (s.by_index(x), s.by_index(y));
+            if !other.data().is_sensor
+                && s.passage
+                    .surfaces
+                    .binary_search_by_key(&surface.id, |x| x.0)
+                    .is_ok()
+                && s.passage.starts_passage(s, surface, other)?
+                && s.overlaps(surface.id, other.id)?
+            {
+                s.passage.latch(surface.id, other.owner, other.id);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::world) fn modify<P: WorldPos3>(
     s: &mut State<P>,
     cache: &mut HookCache,
@@ -18,7 +43,7 @@ pub(in crate::world) fn modify<P: WorldPos3>(
         let (x, y) = key.shapes();
         let (a, b) = (s.by_index(x), s.by_index(y));
         let sensor = a.data().is_sensor || b.data().is_sensor;
-        let mut latch = None;
+        let mut suppressed = false;
         if !sensor && !s.passage.surfaces.is_empty() {
             for (surface, other) in [(a, b), (b, a)] {
                 if s.passage
@@ -27,15 +52,12 @@ pub(in crate::world) fn modify<P: WorldPos3>(
                     .is_ok()
                     && s.passage.suppresses(s, surface, other)?
                 {
-                    latch = Some((surface.id, other.owner, other.id));
+                    suppressed = true;
                     break;
                 }
             }
         }
-        if let Some((id, body, child)) = latch {
-            if s.overlaps(id, child)? {
-                s.passage.latch(id, body, child);
-            }
+        if suppressed {
             read += count;
             continue;
         }

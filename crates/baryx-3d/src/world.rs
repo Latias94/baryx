@@ -354,8 +354,12 @@ impl<P: WorldPos3> State<P> {
         }
     }
     fn editable(&self, id: BodyId) -> Res<BodySlot> {
-        let s = self.slot(id)?;
+        let s = self.unmounted(id)?;
         check(s.flags() & body_flags::QUARANTINED == 0)?;
+        Ok(s)
+    }
+    fn unmounted(&self, id: BodyId) -> Res<BodySlot> {
+        let s = self.slot(id)?;
         if s.flags() & MOUNTED != 0 {
             return Err(BAD);
         }
@@ -681,7 +685,7 @@ impl<P: WorldPos3> World3dCore<P> {
         scheduler: &dyn TaskScheduler,
         hooks: &dyn PhysicsHooks3d,
     ) -> Res {
-        self.step_with_options(dt, scheduler, &AllowAllContactFilter, Some(hooks))
+        self.step_with_options(dt, scheduler, hooks.pair_filter(), Some(hooks))
     }
     /// Combine a host scheduler, parallel pair filter and optional ordered hooks.
     pub fn step_with_options(
