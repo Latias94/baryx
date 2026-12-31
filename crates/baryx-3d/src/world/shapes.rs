@@ -177,12 +177,12 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<ShapeId> {
         let s = self.s.editable(owner)?;
         validate_shape(&mut d, s.body_type())?;
-        if self
-            .limits
-            .is_some_and(|v| self.s.ids.shape.live_count() >= v.1)
-        {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        baryx_core::capacity::check_dense_growth(
+            self.s.ids.shape.live_count(),
+            1,
+            self.limits.map(|v| v.1),
+            self.s.ids.shape.next_slot(),
+        )?;
         let bounds = self.validate_bounds(self.s.sim(s), &d)?;
         let mass = (!defer_mass && !d.is_sensor)
             .then(|| self.proposed_mass(s, s.body_type(), None, Some(&d)))
@@ -213,9 +213,6 @@ impl<P: WorldPos3> World3dCore<P> {
             self.wake_dependents(owner)?;
         }
         let s = self.s.slot(owner)?;
-        if self.s.ids.shape.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
-            return Err(PhysicsError::CapacityExceeded);
-        }
         let (i, g) = Arc::make_mut(&mut self.s.ids).shape.try_alloc()?;
         let id = ShapeId::from_raw(i, g);
         if i as usize >= self.s.shapes.len() {

@@ -24,7 +24,7 @@ pub(crate) use math::{
 };
 pub use types::{
     AngularLimitRange3d, AngularMotor3d, AngularMotorSpring3d, GearJoint3d, JointAxis3d,
-    JointDrive3d, JointFrame3d, JointKind3d, PulleyJoint3d, RackAndPinionJoint3d,
+    JointDrive3d, JointFrame3d, JointKind3d, PulleyJoint3d, RackAndPinionJoint3d, RevoluteJoint3d,
     SwingTwistJoint3d, normalize_angular_limits,
 };
 

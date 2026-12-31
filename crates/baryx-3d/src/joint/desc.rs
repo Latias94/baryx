@@ -209,6 +209,15 @@ impl JointDesc3d {
     pub fn distance(a: BodyId, b: BodyId, frame: JointFrame3d, min: f32, max: f32) -> Self {
         Self::new(a, b, frame, JointKind3d::Distance(min, max))
     }
+    /// Set passive friction for hinges and swing-twist joints. Other kinds are unchanged.
+    pub const fn with_max_friction_torque(mut self, torque: f32) -> Self {
+        match &mut self.kind {
+            JointKind3d::Revolute(r) => r.max_friction_torque = torque,
+            JointKind3d::SwingTwist(st) => st.max_friction_torque = torque,
+            _ => {}
+        }
+        self
+    }
     /// Construct a Revolute joint.
     pub fn revolute(
         a: BodyId,
@@ -217,7 +226,16 @@ impl JointDesc3d {
         limits: Option<(f32, f32)>,
         drive: Option<JointDrive3d>,
     ) -> Self {
-        Self::new(a, b, frame, JointKind3d::Revolute(limits, drive))
+        Self::new(
+            a,
+            b,
+            frame,
+            JointKind3d::Revolute(RevoluteJoint3d {
+                limits,
+                drive,
+                max_friction_torque: 0.0,
+            }),
+        )
     }
     /// Construct a Prismatic joint.
     pub fn prismatic(
@@ -303,6 +321,19 @@ impl JointDesc3d {
             finite(threshold.is_finite())?;
             check(threshold > 0.)?;
         }
+        if let Revolute(RevoluteJoint3d {
+            max_friction_torque: t,
+            ..
+        })
+        | SwingTwist(SwingTwistJoint3d {
+            max_friction_torque: t,
+            ..
+        }) = &mut self.kind
+        {
+            finite(t.is_finite())?;
+            check(*t >= 0.0)?;
+            *t = flush_subnormal_f32(*t);
+        }
         let normalize = |axis: &mut Vec3| {
             finite(axis.is_finite())?;
             *axis = axis.normalize_or_zero();
@@ -374,7 +405,12 @@ impl JointDesc3d {
             }
             Spherical | Fixed => true,
             Distance(l, u) => l.is_finite() && u.is_finite(),
-            Prismatic(b, d) | Revolute(b, d) => {
+            Prismatic(b, d)
+            | Revolute(RevoluteJoint3d {
+                limits: b,
+                drive: d,
+                ..
+            }) => {
                 b.is_none_or(|(l, u)| l.is_finite() && u.is_finite()) && d.is_none_or(drive_finite)
             }
             Motor(v, w, f, t) => v.is_finite() && w.is_finite() && f.is_finite() && t.is_finite(),
@@ -403,7 +439,12 @@ impl JointDesc3d {
             Pulley(p) => p.ratio > 0. && p.max_length >= 0.,
             Spherical | Fixed | Path(_) => true,
             Distance(l, u) => l >= 0.0 && u > 0.0 && bounds((l, u), false),
-            Revolute(b, d) | Prismatic(b, d) => {
+            Revolute(RevoluteJoint3d {
+                limits: b,
+                drive: d,
+                ..
+            })
+            | Prismatic(b, d) => {
                 b.is_none_or(|v| bounds(v, matches!(self.kind, Revolute(..))))
                     && d.is_none_or(drive)
             }
@@ -494,7 +535,11 @@ impl JointDesc3d {
             Fixed => anchor || err.length_squared() > tol * tol,
             Distance(l, u) => outside(gap.length(), l, u, false),
             Motor(v, w, f, t) => (f > 0. && v != Vec3::ZERO) || (t > 0. && w != Vec3::ZERO),
-            Revolute(bounds, d) => {
+            Revolute(RevoluteJoint3d {
+                limits: bounds,
+                drive: d,
+                ..
+            }) => {
                 let (_, [c0, c1]) = hinge_perpendicular_rows(a, b);
                 anchor
                     || d.is_some_and(drive)

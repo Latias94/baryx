@@ -178,6 +178,7 @@ pub(super) struct PartitionedIslandPlan<const W: usize> {
 pub(super) struct IslandGroup<const W: usize> {
     #[cfg(test)]
     pub(super) fused: bool,
+    pub(super) fused_states: u128,
     pub(super) global: Vec<usize>,
     pub(super) modified: bool,
     pub(super) states: Vec<BodyState3d>,
@@ -448,14 +449,30 @@ where
         if sample {
             self.samples.resize(samples, (Vec3::ZERO, Quat::IDENTITY));
         }
+        let mut endpoint = prep.batch_endpoints();
         macro_rules! prepare {
             ($storage:ident) => {
                 for batch in &mut self.$storage.items[..self.$storage.len] {
                     if !broad.override_pool.is_empty() {
-                        self.modified |=
-                            batch.prepare::<P, true>(s, broad, budget, prep, combiners, false)?;
+                        self.modified |= batch.prepare::<P, true>(
+                            s,
+                            broad,
+                            budget,
+                            prep,
+                            combiners,
+                            false,
+                            &mut endpoint,
+                        )?;
                     } else {
-                        batch.prepare::<P, false>(s, broad, budget, prep, combiners, false)?;
+                        batch.prepare::<P, false>(
+                            s,
+                            broad,
+                            budget,
+                            prep,
+                            combiners,
+                            false,
+                            &mut endpoint,
+                        )?;
                     }
                 }
             };
@@ -499,7 +516,7 @@ fn solve_prepared<const W: usize>(
     let iters = group.budgets.iter().map(|r| r.iters).max().unwrap_or(1);
     for step in 0..steps {
         for (i, (v, r)) in group.states.iter_mut().zip(&mut group.budgets).enumerate() {
-            if step < r.steps {
+            if step < r.steps && group.fused_states & (1 << i) == 0 {
                 r.integrate_velocity(v);
                 if cfg.enable_sleeping && step + 1 == r.steps {
                     group.free[i] = (v.lin_vel, v.ang_vel);
@@ -525,8 +542,8 @@ fn solve_prepared<const W: usize>(
         }
         let mut rotated = false;
         let mut offset = 0;
-        for (v, r) in group.states.iter_mut().zip(&mut group.budgets) {
-            if step < r.steps {
+        for (i, (v, r)) in group.states.iter_mut().zip(&mut group.budgets).enumerate() {
+            if step < r.steps && group.fused_states & (1 << i) == 0 {
                 if r.integrate_position(v) && r.rotating {
                     rotated |= r.refresh_inertia(v, step + 1);
                 }
@@ -601,6 +618,9 @@ impl<const W: usize, const PASS: u8> SimdDispatch for LocalPass<'_, W, PASS> {
             let range = r.first..r.end;
             if r.kind == Kind::Contact {
                 for b in &mut g.contacts.items[range] {
+                    if independent_static::selected(b, g.fused_states) {
+                        continue;
+                    }
                     let (mut x, mut y) = (io(b.states.0), io(b.states.1));
                     macro_rules! contact {
                         ($mass:ty) => {
@@ -709,12 +729,15 @@ pub(super) fn solve_island_group_4(
     paths: &crate::path::PathRegistry,
     sample: bool,
 ) {
-    if !sample && independent_static::eligible(group, cfg) {
+    group.fused_states = independent_static::eligible(group, cfg);
+    if group.fused_states != 0 {
         run_local_w4(
             level,
             independent_static::IndependentStaticBatch { group, cfg },
         );
-        return;
+        if group.fused_states.count_ones() as usize == group.states.len() {
+            return;
+        }
     }
     solve_prepared(level, group, cfg, paths, sample, run_local_pass_4);
 }
@@ -749,12 +772,15 @@ pub(super) fn solve_island_group_8(
     paths: &crate::path::PathRegistry,
     sample: bool,
 ) {
-    if !sample && independent_static::eligible(group, cfg) {
+    group.fused_states = independent_static::eligible(group, cfg);
+    if group.fused_states != 0 {
         run_local_w8(
             SimdLevel::Avx2,
             independent_static::IndependentStaticBatch { group, cfg },
         );
-        return;
+        if group.fused_states.count_ones() as usize == group.states.len() {
+            return;
+        }
     }
     solve_prepared(SimdLevel::Avx2, group, cfg, paths, sample, run_local_pass_8);
 }

@@ -1,0 +1,263 @@
+//! Independent static CCD. No motion versions, bends or recast heap.
+use super::*;
+use pipeline::trim_joint_paths;
+
+impl<P: WorldPos3> World3dCore<P> {
+    // Keep the tick-start scene immutable until all searches and responses finish.
+    pub(in crate::world) fn stage_static_sweeps(
+        &mut self,
+        filter: &dyn PureParallelContactFilter,
+        scheduler: &dyn TaskScheduler,
+        dt: f32,
+    ) -> Res {
+        debug_assert!(self.broad.ccd.moving.leaves.is_empty());
+        debug_assert!(self.s.passage.surfaces.is_empty());
+        let scratch = &mut self.broad.ccd;
+        let scene = SweepScene {
+            s: &self.s,
+            solver: &self.solver,
+            sleeping: self.layers.sleeping.committed(),
+            static_tree: self.layers.static_tree.committed(),
+            awake: self.layers.awake.committed(),
+            moving: &scratch.moving,
+            #[cfg(feature = "articulation")]
+            tree_versions: &scratch.tree_versions,
+            versions: &[],
+            cutoffs: &[],
+            finals: &[],
+            suppressed: &self.broad.suppressed,
+            filter,
+            combiners: self.combiners,
+        };
+        let awake = &self.s.sets.awake_set;
+        let len = awake.sims.len();
+        // Both kernels overwrite every cutoff. Only initialize newly grown slots.
+        scratch.solid_time.resize(len, 1.);
+        scratch.states.resize(len, BodyState3d::default());
+        scratch.static_impacts.resize(len, Ok([None; 2]));
+        let trim_joints = !self.s.links.is_empty() && !self.solver.tracks.bullets;
+        if trim_joints {
+            scratch.hits.resize(len, Ok(None));
+            for_each_dense_indexed(
+                &mut scratch.states,
+                &mut scratch.solid_time,
+                &mut scratch.hits,
+                TaskKind::FinalizeBodies,
+                scheduler,
+                |base, states, times, hits| {
+                    for (k, ((v, time), slot)) in states.iter_mut().zip(times).zip(hits).enumerate()
+                    {
+                        let i = base + k;
+                        *v = awake.states[i];
+                        *slot = scene.search_static(&awake.sims[i], v, dt);
+                        *time = slot.ok().flatten().map_or(1., |h| h.time);
+                    }
+                },
+            )?;
+            for hit in &scratch.hits {
+                (*hit)?;
+            }
+            trim_joint_paths(
+                &self.s,
+                &self.solver,
+                &mut scratch.states,
+                &mut scratch.solid_time,
+                &mut scratch.hits,
+            )?;
+            let hits = &scratch.hits;
+            for_each_dense_indexed(
+                &mut scratch.states,
+                &mut scratch.solid_time,
+                &mut scratch.static_impacts,
+                TaskKind::FinalizeBodies,
+                scheduler,
+                |base, states, _, results| {
+                    for (k, (v, result)) in states.iter_mut().zip(results).enumerate() {
+                        let i = base + k;
+                        *result = match hits[i] {
+                            Ok(Some(hit)) => scene.resolve_static(&awake.sims[i], v, hit),
+                            Ok(None) => Ok([None; 2]),
+                            Err(e) => Err(e),
+                        };
+                    }
+                },
+            )?;
+        } else {
+            for_each_dense_indexed(
+                &mut scratch.states,
+                &mut scratch.solid_time,
+                &mut scratch.static_impacts,
+                TaskKind::FinalizeBodies,
+                scheduler,
+                |base, states, times, results| {
+                    for (k, ((v, time), result)) in
+                        states.iter_mut().zip(times).zip(results).enumerate()
+                    {
+                        let i = base + k;
+                        *v = awake.states[i];
+                        *result = scene.sweep_static(&awake.sims[i], v, time, dt);
+                    }
+                },
+            )?;
+        }
+        // Publish the first and optional sliding impact together in awake order.
+        let prev_contacts = self.s.contacts.pairs.len();
+        for result in &scratch.static_impacts {
+            let pair = (*result)?;
+            // A single hit per source against a static target gives distinct keys
+            // even when every bullet shares a wall. An empty prefix proves novelty.
+            if prev_contacts == 0
+                && let [Some(impact), None] = pair
+            {
+                self.s
+                    .contacts
+                    .publish_impact(impact, None, &mut self.events);
+                continue;
+            }
+            for impact in pair.into_iter().flatten() {
+                self.s.contacts.impact(
+                    &mut self.broad.contact_index,
+                    self.s.slots.len(),
+                    impact,
+                    &mut self.events,
+                );
+            }
+        }
+        ::core::mem::swap(&mut self.s.sets.awake_set.states, &mut scratch.states);
+        self.finalize_ccd_contacts(prev_contacts);
+        Ok(())
+    }
+}
+
+impl<P: WorldPos3> SweepScene<'_, P> {
+    // A unique static leaf excludes competing times and seam welds. Reject
+    // ambiguous paths before changing any state, including the cutoff.
+    pub(super) fn direct_face(
+        &self,
+        b: &BodySim3d<P>,
+        v: &mut BodyState3d,
+        cutoff: &mut f32,
+        slot: BodySlot,
+    ) -> Res<Option<[Option<ImpactSeed>; 2]>> {
+        if self.static_tree.leaf_count() != 1
+            || !self.s.ids.planes.is_empty()
+            || !self.s.chunks.entries.is_empty()
+            || v.flags != 0
+            || v.ang_vel != Vec3::ZERO
+            || v.delta_rot != Quat::IDENTITY
+            || b.inv_mass <= 0.
+            || !b.inv_mass.is_finite()
+        {
+            return Ok(None);
+        }
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            return Ok(None);
+        }
+        let Some(id) = b.head else { return Ok(None) };
+        let a = self.s.shape(id)?;
+        let da = a.data();
+        if a.next.is_some()
+            || da.is_sensor
+            || da.tangent_speed != 0.
+            || !sphere_at_pivot(&da.shape, da.local_transform.p - b.center)
+        {
+            return Ok(None);
+        }
+        if slot.locked_axes().0 != 0 || !self.solver.path(slot.local_index as usize).is_empty() {
+            return Ok(None);
+        }
+        let (origin, start) = sweep_frame(b, da);
+        let d = v.delta_pos;
+        let bounds = da.shape.compute_aabb(start);
+        let swept = bounds.union(Aabb3::new(bounds.min + d, bounds.max + d));
+        let mut index = None;
+        self.static_tree.query_aabb_with(
+            Aabb3::from_f64_offset(swept, origin),
+            da.filter,
+            self.s.config.simd_mode,
+            |i| index = Some(i),
+        );
+        let Some(i) = index else { return Ok(None) };
+        let wall = self.s.by_index(i);
+        let dc = wall.data();
+        let ws = self.s.slot(wall.owner)?;
+        if ws.body_type() != BodyType::Static
+            || dc.is_sensor
+            || dc.tangent_speed != 0.
+            || !da.filter.matches(dc.filter)
+            || self.s.ignored.contains(b.id, wall.owner)
+            || self
+                .suppressed
+                .binary_search(&sorted(b.id, wall.owner))
+                .is_ok()
+        {
+            return Ok(None);
+        }
+        let other = relative_instance(self.s.sim(ws), dc, origin);
+        let Some(Some(face)) = search::sphere_box_face(&da.shape, start, d, &dc.shape, other, 1.)
+        else {
+            return Ok(None);
+        };
+        let n = -face.normal;
+        let speed = n.dot(v.lin_vel);
+        if speed <= 0. || !speed.is_finite() || n * speed != v.lin_vel {
+            return Ok(None);
+        }
+        let t = face.fraction;
+        let budget = penetration_budget(&da.shape, &dc.shape, self.s.config.linear_slop);
+        let fixed = (Vec3::ZERO, Quat::IDENTITY);
+        let allow = fraction_plus_slop(
+            (t, (d * t, Quat::IDENTITY), fixed),
+            ::core::iter::once((1., (d, Quat::IDENTITY), fixed)),
+            face.normal,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            None,
+            budget,
+        );
+        if allow >= 1. {
+            return Ok(None);
+        }
+        let advance = min_f32(1., t + min_f32(allow - t, 32. * f32::EPSILON / d.length()));
+        let (first, second) = if id < wall.id { (a, wall) } else { (wall, a) };
+        if !self.filter.should_collide(
+            first.id,
+            first.owner,
+            first.data().user_data,
+            second.id,
+            second.owner,
+            second.data().user_data,
+        ) {
+            return Ok(Some([None; 2]));
+        }
+        let material =
+            hooks::resolve_pair_material_slots(first, second, &self.s.materials, self.combiners)?;
+        let e = if speed > self.s.config.restitution_threshold {
+            material.restitution
+        } else {
+            0.
+        };
+        // The unit coordinate normal and collinear lever give exactly zero
+        // torque. Keep the division and subsequent multiply in solver order.
+        let impulse = (1. + e) * speed / b.inv_mass;
+        let velocity = v.lin_vel - (n * b.inv_mass) * impulse;
+        if !impulse.is_finite() || !velocity.is_finite() {
+            return Ok(None);
+        }
+        v.delta_pos = d * advance;
+        v.lin_vel = velocity;
+        *cutoff = advance;
+        let hit = (da.enable_hit_events || dc.enable_hit_events)
+            && solver::meets_hit_event_threshold(self.s.config, speed);
+        Ok(Some([
+            Some(ImpactSeed {
+                source: b.id,
+                shapes: [first.id, second.id],
+                bodies: [first.owner, second.owner],
+                hit: hit.then_some((speed, impulse)),
+            }),
+            None,
+        ]))
+    }
+}

@@ -396,3 +396,92 @@ fn jointed_chain_discards_phantom_later_static_impact_with_hook_parity() {
     };
     assert_eq!(run(false), run(true));
 }
+
+#[test]
+fn independent_face_matches_general_response_and_event_bits() {
+    // A distant second leaf forces the full sweep with identical local geometry.
+    let run = |axis: Vec3, general: bool, slip: Vec3, spin: Vec3, tilted: bool| {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_dynamic_ccd: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wall = w
+            .create_body(BodyDesc3d {
+                rotation: if tilted {
+                    Quat::from_axis_angle(Vec3::Y, 0.07)
+                } else {
+                    Quat::IDENTITY
+                },
+                ..BodyDesc3d::static_at(Vec3::ZERO)
+            })
+            .unwrap();
+        let mut shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+        shape.restitution = 0.75;
+        shape.enable_hit_events = true;
+        w.attach_shape(wall, shape).unwrap();
+        let body = w
+            .create_body(BodyDesc3d {
+                is_bullet: true,
+                linear_velocity: axis * 180. + slip,
+                angular_velocity: spin,
+                ..BodyDesc3d::dynamic_at(axis * (-1.))
+            })
+            .unwrap();
+        w.attach_shape(
+            body,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.08).unwrap())),
+        )
+        .unwrap();
+        if general {
+            let extra = w
+                .create_body(BodyDesc3d::static_at(Vec3::splat(120.)))
+                .unwrap();
+            w.attach_shape(
+                extra,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+            )
+            .unwrap();
+        }
+        w.step(1. / 60.).unwrap();
+        assert!(w.broad.ccd.bends.is_empty() && w.broad.ccd.versions.is_empty());
+        let hits: Vec<_> = w
+            .events()
+            .contacts
+            .iter()
+            .filter_map(|e| match e.kind {
+                ContactEventKind::Hit {
+                    normal_impulse,
+                    approach_speed,
+                } => Some((normal_impulse.to_bits(), approach_speed.to_bits())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hits.len(), 1);
+        let (v, omega) = w.body_velocity(body).unwrap();
+        let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        (
+            bits(w.body_transform(body).unwrap().p),
+            bits(v),
+            bits(omega),
+            hits,
+            w.broad.ccd.solid_time[0].to_bits(),
+        )
+    };
+    for axis in [Vec3::X, -Vec3::Y, Vec3::Z, -Vec3::X] {
+        for (slip, spin, tilted) in [
+            (Vec3::ZERO, Vec3::ZERO, false),
+            (Vec3::ONE, Vec3::ZERO, false),
+            (Vec3::ZERO, Vec3::Y, false),
+            (Vec3::ZERO, Vec3::ZERO, true),
+        ] {
+            assert_eq!(
+                run(axis, false, slip, spin, tilted),
+                run(axis, true, slip, spin, tilted)
+            );
+        }
+    }
+}

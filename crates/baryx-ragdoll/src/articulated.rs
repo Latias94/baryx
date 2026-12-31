@@ -153,6 +153,14 @@ impl<P: WorldPos3> ArticulatedRagdoll3d<P> {
             )?;
             if let Some(&d) = dynamics.get(index - 1) {
                 tree.set_joint_dynamics(index, d)?;
+            } else if desc.max_friction_torque > 0. {
+                tree.set_joint_dynamics(
+                    index,
+                    ArticulationJointDynamics {
+                        friction: desc.max_friction_torque,
+                        ..Default::default()
+                    },
+                )?;
             }
             if let Some(&sl) = soft_limits.get(index - 1) {
                 tree.set_joint_soft_limit(index, sl)?;

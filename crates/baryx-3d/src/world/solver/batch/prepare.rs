@@ -1,6 +1,7 @@
 use super::*;
 
 impl<const W: usize, D: Rows<W>> Batch<W, D> {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::world::solver) fn prepare<P: WorldPos3, const CUSTOM: bool>(
         &mut self,
         s: &State<P>,
@@ -9,6 +10,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         prep: &Preparation,
         combiners: hooks::MaterialCombiners,
         rebuild: bool,
+        endpoint: &mut impl FnMut(BodySlot, &BodySim3d<P>) -> (SlimBody, Rigid),
     ) -> Res<bool> {
         let mut modified = false;
         let batch = self;
@@ -52,7 +54,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 batch.rate[i] = Rate::default();
             }
         }
-        let mut endpoint = prep.batch_endpoints();
         for i in 0..batch.len {
             let k = batch.ids[i];
             // The exact topology comparison validated both generations and
@@ -293,12 +294,14 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 let corners =
                     box_pair || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
                 // A scaled response has no compatible cross-tick impulse cache.
-                let warm_scale =
-                    if w.last_h == 0. || edit.is_some_and(|e| !e.mass_scale.is_identity()) {
-                        0.
-                    } else {
-                        policy::warm_scale(rate.h, w.last_h)
-                    };
+                let warm_scale = if !baryx_core::hooks::permits_cached_contact_impulses(
+                    w.last_h,
+                    edit.is_some_and(|e| !e.mass_scale.is_identity()),
+                ) {
+                    0.
+                } else {
+                    policy::warm_scale(rate.h, w.last_h)
+                };
                 let (w_slide, w_roll, w_spin) = if warm_scale == 1.0 {
                     (w.slide, w.roll, w.spin)
                 } else {

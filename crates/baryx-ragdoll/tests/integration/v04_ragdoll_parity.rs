@@ -1110,6 +1110,7 @@ fn layer5_disable_parent_child_collisions_with_separation_prevents_bind_explosio
     // Build a 3-bone chain where bone 0 (pelvis) and bone 2 (non-parent-child limb)
     // deliberately overlap / lie closer than min_separation = 0.03 m in bind pose!
     let mk_joint = |p_a: Vec3, p_b: Vec3| RagdollJointDesc3d {
+        max_friction_torque: 0.0,
         parent_frame: Transform3 {
             p: p_a,
             q: Quat::IDENTITY,
@@ -2179,6 +2180,7 @@ fn audit_f8_pool_atomicity_autobreak_braces_subtree_root_and_respawn_parity() {
         let raw = RagdollAsset3d::humanoid_preset().unwrap();
         let pivot = raw.bind_poses()[2].p;
         let brace = AdditionalJointDesc3d {
+            max_friction_torque: 0.0,
             bone_a: 4,
             bone_b: 6,
             frame: JointFrame3d {

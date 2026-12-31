@@ -25,7 +25,7 @@ fn compare<S: Simd, const W: usize>(s: S) {
     let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
     for (kind, row) in [
         (Kind::Fixed, JointKind3d::Fixed),
-        (Kind::Hinge, JointKind3d::Revolute(None, None)),
+        (Kind::Hinge, JointKind3d::Revolute(Default::default())),
     ] {
         let mut batch = Batch::<W, Joints<W>> {
             len: W,
@@ -116,4 +116,11 @@ fn compare<S: Simd, const W: usize>(s: S) {
             }
         }
     }
+}
+
+#[test]
+fn passive_friction_changes_hinge_partition() {
+    let plain = JointDesc3d::revolute(BodyId::NULL, BodyId::NULL, Default::default(), None, None);
+    assert!(Kind::joint(plain) == Kind::Hinge);
+    assert!(Kind::joint(plain.with_max_friction_torque(1.)) == Kind::Joint);
 }

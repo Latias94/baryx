@@ -26,14 +26,22 @@ impl<P: WorldPos3> World3dCore<P> {
         let count = items
             .iter()
             .try_fold(0usize, |n, x| n.checked_add(x.shapes.len()).ok_or(capacity))?;
-        let (bodies, shapes, _) =
-            self.limits
-                .unwrap_or((baryx_core::MAX_DENSE_SLOTS, baryx_core::MAX_DENSE_SLOTS, 0));
-        if items.len() > bodies.saturating_sub(self.body_count())
-            || count > shapes.saturating_sub(self.s.ids.shape.live_count())
-            || next_indices(&self.s.ids.body)
-                .nth(items.len() - 1)
-                .is_none_or(|i| i >= baryx_core::MAX_DENSE_SLOTS)
+        use baryx_core::capacity::check_dense_growth;
+        check_dense_growth(
+            self.body_count(),
+            items.len(),
+            self.limits.map(|v| v.0),
+            self.s.ids.body.next_slot(),
+        )?;
+        check_dense_growth(
+            self.s.ids.shape.live_count(),
+            count,
+            self.limits.map(|v| v.1),
+            self.s.ids.shape.next_slot(),
+        )?;
+        if next_indices(&self.s.ids.body)
+            .nth(items.len() - 1)
+            .is_none_or(|i| i >= baryx_core::MAX_DENSE_SLOTS)
             || (count > 0
                 && next_indices(&self.s.ids.shape)
                     .nth(count - 1)

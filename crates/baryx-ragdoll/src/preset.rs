@@ -9,6 +9,11 @@ use crate::{
 };
 
 impl RagdollAsset3d {
+    /// Humanoid with passive friction weighted by each joint's drive torque ceiling.
+    pub fn humanoid_with_passive_friction(base_torque: f32) -> Res<Self> {
+        Self::humanoid_preset()?.with_passive_joint_friction(base_torque)
+    }
+
     /// Builds a 14-bone, Y-up, +Z-forward adult humanoid in metres.
     ///
     /// Order: pelvis, spine, chest, head, left upper/lower arm, right upper/lower arm,
@@ -141,6 +146,7 @@ impl Preset {
     ) {
         let parent_center = parent.map_or(Vec3::ZERO, |parent| self.centers[parent]);
         let joint = joint.map(|(pivot, frame, limits, max_torque)| RagdollJointDesc3d {
+            max_friction_torque: 0.0,
             parent_frame: Transform3 {
                 p: pivot - parent_center,
                 q: frame,

@@ -655,7 +655,8 @@ impl Joint {
                 };
                 distance_args = Some((n, len, min, max));
             }
-            Revolute(bounds, motor) => {
+            Revolute(r) => {
+                let bounds = r.limits;
                 let (axes_2, errs_2) = hinge_perpendicular_rows(qa, qb);
                 let mut pair = [self.rows[4], self.rows[5]];
                 solve_angular_pair_2x2(a, b, angular_k, axes_2, errs_2, &mut pair, warm, s);
@@ -664,7 +665,16 @@ impl Joint {
                 if let Some((l, u)) = bounds {
                     axes[3] = JointAxis3d::Limited(l, u);
                 }
-                drive = motor.map(|d| (true, d));
+                let effective_drive = r.drive.filter(|d| d.max_effort > 0.0).or_else(|| {
+                    (r.max_friction_torque > 0.0).then_some(JointDrive3d {
+                        speed: 0.0,
+                        max_effort: r.max_friction_torque,
+                    })
+                });
+                drive = effective_drive.map(|d| (true, d));
+                if drive.is_none() {
+                    self.rows[6] = 0.0;
+                }
             }
             Prismatic(bounds, motor) => {
                 axes[1..3].fill(JointAxis3d::Locked);

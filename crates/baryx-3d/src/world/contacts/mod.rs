@@ -1,4 +1,4 @@
-use super::ccd::{CcdImpact, CcdScratch};
+use super::ccd::{CcdScratch, ImpactSeed};
 use super::*;
 
 mod detect;
@@ -296,21 +296,29 @@ impl Contacts {
         &mut self,
         index: &mut ContactIndex,
         slots: usize,
-        impact: CcdImpact,
+        impact: ImpactSeed,
         events: &mut StepEvents,
     ) {
-        let CcdImpact {
-            source,
-            shapes,
-            bodies,
-            hit,
-            ..
-        } = impact;
+        let ImpactSeed { source, shapes, .. } = impact;
         let key = PairKey::new(shapes[0].index, shapes[1].index);
         index.update(&self.pairs, slots);
         let existing = index
             .incident(&self.pairs, source)
             .find(|&i| self.pairs[i].key == key);
+        self.publish_impact(impact, existing, events);
+    }
+    pub(super) fn publish_impact(
+        &mut self,
+        impact: ImpactSeed,
+        existing: Option<usize>,
+        events: &mut StepEvents,
+    ) {
+        let ImpactSeed {
+            shapes,
+            bodies,
+            hit,
+            ..
+        } = impact;
         let p = if let Some(i) = existing {
             let p = &mut self.pairs[i];
             if !p.touching {
@@ -320,7 +328,7 @@ impl Contacts {
             *p
         } else {
             let p = Pair {
-                key,
+                key: PairKey::new(shapes[0].index, shapes[1].index),
                 shapes,
                 bodies,
                 sensor: None,

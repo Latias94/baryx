@@ -267,7 +267,7 @@ impl Kind {
             JointKind3d::Spherical => Self::Spherical,
             JointKind3d::Fixed => Self::Fixed,
             JointKind3d::Distance(..) if d.limit_spring.is_none() => Self::Distance,
-            JointKind3d::Revolute(None, None) => Self::Hinge,
+            JointKind3d::Revolute(r) if r.is_plain() => Self::Hinge,
             JointKind3d::Prismatic(None, None) => Self::Rail,
             _ => Self::Joint,
         }

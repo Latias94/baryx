@@ -179,8 +179,26 @@ pub struct RagdollJointDesc3d {
     pub child_frame: Transform3,
     /// Admissible relative orientations.
     pub limits: RagdollJointLimits3d,
+    /// Passive torque limit per inactive motor channel, in N m. Use zero to disable.
+    pub max_friction_torque: f32,
     /// Per-joint ceilings for the requested active-drive gains and torque.
     pub drive: RagdollDrive3d,
+}
+
+impl Default for RagdollJointDesc3d {
+    /// Free rotation at coincident local origins, without a motor or passive friction.
+    fn default() -> Self {
+        Self {
+            parent_frame: Transform3::IDENTITY,
+            child_frame: Transform3::IDENTITY,
+            limits: RagdollJointLimits3d::SwingTwist {
+                swing: PI,
+                twist: (-PI, PI),
+            },
+            drive: RagdollDrive3d::default(),
+            max_friction_torque: 0.,
+        }
+    }
 }
 
 impl RagdollJointDesc3d {
@@ -247,6 +265,21 @@ pub struct AdditionalJointDesc3d {
     pub frame: JointFrame3d,
     /// Angular stops. A full sphere with free twist gives a ball joint.
     pub limits: RagdollJointLimits3d,
+    /// Passive torque limit per inactive motor channel, in N m. Use zero to disable.
+    pub max_friction_torque: f32,
+}
+
+impl Default for AdditionalJointDesc3d {
+    /// Frictionless ball joint between the first two bones at their local origins.
+    fn default() -> Self {
+        Self {
+            bone_a: 0,
+            bone_b: 1,
+            frame: JointFrame3d::default(),
+            limits: RagdollJointDesc3d::default().limits,
+            max_friction_torque: 0.,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -269,7 +302,35 @@ struct Asset {
 #[derive(Clone, Debug)]
 pub struct RagdollAsset3d(Arc<Asset>);
 
+fn validated_torque(value: f32) -> Res<f32> {
+    finite(value.is_finite())?;
+    check(value >= 0.)?;
+    Ok(flush_subnormal_f32(value))
+}
+
 impl RagdollAsset3d {
+    /// Assign passive torque in proportion to the tree joints' drive ceilings.
+    /// The strongest joint receives the full base torque. If all drives are disabled,
+    /// all joints receive the base torque. Loop constraints keep their own caps.
+    pub fn with_passive_joint_friction(mut self, base_torque: f32) -> Res<Self> {
+        let base = validated_torque(base_torque)?;
+        let joints = self.0.bones.iter().filter_map(|b| b.joint);
+        let peak = joints.map(|j| j.drive.max_torque).fold(0., max_f32);
+        for j in Arc::make_mut(&mut self.0)
+            .bones
+            .iter_mut()
+            .filter_map(|b| b.joint.as_mut())
+        {
+            let weight = if peak > 0. {
+                j.drive.max_torque / peak
+            } else {
+                1.
+            };
+            j.max_friction_torque = flush_subnormal_f32(base * weight);
+        }
+        Ok(self)
+    }
+
     /// Validates one parent-first tree and additional unordered pairs to ignore.
     ///
     /// The symmetric collision table supports up to u16::MAX bones.
@@ -333,6 +394,7 @@ impl RagdollAsset3d {
                     joint.parent_frame = transform(joint.parent_frame)?;
                     joint.child_frame = transform(joint.child_frame)?;
                     joint.limits = joint.limits.validated()?;
+                    joint.max_friction_torque = validated_torque(joint.max_friction_torque)?;
                     joint.drive = joint.drive.validated()?;
                     let pivot = bone.bind_pose.transform_point(joint.child_frame.p);
                     let mismatch = pivot - joint.parent_frame.p;
@@ -575,6 +637,7 @@ impl RagdollAsset3d {
                     },
             )?;
             desc.limits = desc.limits.validated()?;
+            desc.max_friction_torque = validated_torque(desc.max_friction_torque)?;
             let q = a.q.inv_mul(b.q);
             check(
                 (a.p - b.p).length() <= 1e-4

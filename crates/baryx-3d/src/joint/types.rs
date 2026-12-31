@@ -175,6 +175,44 @@ impl Default for AngularMotor3d {
         }
     }
 }
+/// Hinge around joint X with optional stops, drive and passive friction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RevoluteJoint3d {
+    /// Angular interval in radians.
+    pub limits: Option<(f32, f32)>,
+    /// Speed drive with a torque cap.
+    pub drive: Option<JointDrive3d>,
+    /// Passive torque cap in N m per inactive motor channel. Zero disables friction.
+    pub max_friction_torque: f32,
+}
+impl RevoluteJoint3d {
+    /// Construct a freely rotating hinge.
+    pub const fn new() -> Self {
+        Self {
+            limits: None,
+            drive: None,
+            max_friction_torque: 0.0,
+        }
+    }
+    /// Set angular bounds in radians.
+    pub const fn with_limits(mut self, lower: f32, upper: f32) -> Self {
+        self.limits = Some((lower, upper));
+        self
+    }
+    /// Attach a speed drive.
+    pub const fn with_drive(mut self, drive: JointDrive3d) -> Self {
+        self.drive = Some(drive);
+        self
+    }
+    pub(crate) fn is_plain(self) -> bool {
+        self.limits.is_none() && self.drive.is_none() && self.max_friction_torque == 0.0
+    }
+    /// Limit passive friction when a motor channel is inactive, in N m.
+    pub const fn with_max_friction_torque(mut self, torque: f32) -> Self {
+        self.max_friction_torque = torque;
+        self
+    }
+}
 /// Elliptical swing-cone and twist constraint with optional orientation + velocity motor,
 /// solved inside every TGS substep alongside pivot linear rows and contacts.
 ///
@@ -194,8 +232,16 @@ pub struct SwingTwistJoint3d {
     pub twist_max: f32,
     /// Optional angular orientation and feedforward velocity motor.
     pub motor: Option<AngularMotor3d>,
+    /// Passive torque cap in N m per inactive motor channel. Zero disables friction.
+    pub max_friction_torque: f32,
 }
 impl SwingTwistJoint3d {
+    /// Limit passive friction when a motor channel is inactive, in N m.
+    pub const fn with_max_friction_torque(mut self, torque: f32) -> Self {
+        self.max_friction_torque = torque;
+        self
+    }
+
     /// Construct a swing-twist constraint with elliptical half-cone and twist limits.
     pub const fn new(
         normal_half_cone_angle: f32,
@@ -209,6 +255,7 @@ impl SwingTwistJoint3d {
             twist_min,
             twist_max,
             motor: None,
+            max_friction_torque: 0.0,
         }
     }
     /// Attach an angular orientation and feedforward velocity motor.
@@ -225,6 +272,7 @@ impl Default for SwingTwistJoint3d {
             twist_min: -PI,
             twist_max: PI,
             motor: None,
+            max_friction_torque: 0.0,
         }
     }
 }
@@ -287,7 +335,7 @@ pub enum JointKind3d {
     /// Radial bounds in metres. Equal bounds give a spring at that length.
     Distance(f32, f32),
     /// Hinge with optional angular interval and motor.
-    Revolute(Option<(f32, f32)>, Option<JointDrive3d>),
+    Revolute(RevoluteJoint3d),
     /// Slider with optional displacement interval and motor.
     Prismatic(Option<(f32, f32)>, Option<JointDrive3d>),
     /// Weld both frames.

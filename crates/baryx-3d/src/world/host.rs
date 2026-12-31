@@ -633,10 +633,48 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn set_joint_drive(&mut self, id: JointId, drive: Option<JointDrive3d>) -> Res {
         let mut d = *self.joint_desc(id).ok_or(BAD)?;
         match &mut d.kind {
-            JointKind3d::Revolute(_, m) | JointKind3d::Prismatic(_, m) => *m = drive,
+            JointKind3d::Revolute(r) => r.drive = drive,
+            JointKind3d::Prismatic(_, m) => *m = drive,
             _ => return Err(PhysicsError::InvalidParameter),
         }
         self.edit_joint(id, d, Some(6))
+    }
+    /// Set the passive torque cap (N m) for inactive hinge or swing-twist channels.
+    pub fn set_joint_max_friction_torque(&mut self, id: JointId, torque: f32) -> Res {
+        let mut d = *self.joint_desc(id).ok_or(BAD)?;
+        let cap = match &mut d.kind {
+            JointKind3d::Revolute(r) => &mut r.max_friction_torque,
+            JointKind3d::SwingTwist(st) => &mut st.max_friction_torque,
+            _ => return Err(PhysicsError::InvalidParameter),
+        };
+        finite(torque.is_finite())?;
+        check(torque >= 0.0)?;
+        let torque = flush_subnormal_f32(torque);
+        if *cap == torque {
+            return Ok(());
+        }
+        *cap = torque;
+        self.preflight_wake(d.body_a)?;
+        self.preflight_wake(d.body_b)?;
+        self.wake_body(d.body_a)?;
+        self.wake_body(d.body_b)?;
+        let i = self.joint_index(id)?;
+        let j = &mut self.s.links[i];
+        j.desc.kind = d.kind;
+        if let JointKind3d::SwingTwist(st) = d.kind {
+            let m = st.motor.unwrap_or_default();
+            if m.twist.max_torque == 0.0 {
+                j.cache.angular.x = 0.;
+            }
+            if m.swing.max_torque == 0.0 {
+                j.cache.angular.y = 0.;
+                j.cache.angular.z = 0.;
+            }
+        } else {
+            j.cache.rows[6] = 0.;
+        }
+        self.solver.invalidate_plan();
+        Ok(())
     }
     /// Update soft constraint frequency in Hz and damping ratio.
     pub fn set_joint_softness(&mut self, id: JointId, hertz: f32, damping_ratio: f32) -> Res {
@@ -658,8 +696,8 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn set_joint_limits(&mut self, id: JointId, limits: Option<(f32, f32)>) -> Res {
         let mut d = *self.joint_desc(id).ok_or(BAD)?;
         let k = match &mut d.kind {
-            JointKind3d::Revolute(l, _) => {
-                *l = limits;
+            JointKind3d::Revolute(r) => {
+                r.limits = limits;
                 3
             }
             JointKind3d::Prismatic(l, _) => {
@@ -725,6 +763,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let JointKind3d::SwingTwist(st) = &mut d.kind else {
             return Err(PhysicsError::InvalidParameter);
         };
+        let old = st.motor.unwrap_or_default();
+        let new = motor.unwrap_or_default();
         st.motor = motor;
         d.validate()?;
         self.preflight_wake(d.body_a)?;
@@ -734,8 +774,12 @@ impl<P: WorldPos3> World3dCore<P> {
         let i = self.joint_index(id)?;
         let j = &mut self.s.links[i];
         j.desc.kind = d.kind;
-        if motor.is_none() {
-            j.cache.angular = Vec3::ZERO;
+        if (old.twist.max_torque > 0.) != (new.twist.max_torque > 0.) {
+            j.cache.angular.x = 0.;
+        }
+        if (old.swing.max_torque > 0.) != (new.swing.max_torque > 0.) {
+            j.cache.angular.y = 0.;
+            j.cache.angular.z = 0.;
         }
         Ok(())
     }
@@ -774,6 +818,49 @@ impl<P: WorldPos3> World3dCore<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn passive_friction_toggle_drops_only_repurposed_warm_slots() {
+        let mut w = World3d::new();
+        let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        let id = w
+            .create_joint(
+                JointDesc3d::swing_twist(a, b, Default::default(), Default::default())
+                    .with_max_friction_torque(1.),
+            )
+            .unwrap();
+        let motor = AngularMotor3d {
+            twist: AngularMotorSpring3d::new(0., 0., 1.),
+            ..Default::default()
+        };
+        for mode in [Some(motor), None] {
+            w.s.links[0].cache.angular = Vec3::ONE;
+            w.s.links[0].cache.rows[0] = 0.25;
+            w.set_joint_swing_twist_motor(id, mode).unwrap();
+            assert_eq!(w.s.links[0].cache.angular, Vec3::new(0., 1., 1.));
+            assert_eq!(w.s.links[0].cache.rows[0], 0.25);
+        }
+        w.set_joint_max_friction_torque(id, 2.).unwrap();
+        assert_eq!(w.s.links[0].cache.angular, Vec3::ZERO);
+        w.destroy_joint(id).unwrap();
+        let id = w
+            .create_joint(
+                JointDesc3d::revolute(a, b, Default::default(), None, None)
+                    .with_max_friction_torque(1.),
+            )
+            .unwrap();
+        for mode in [
+            Some(JointDrive3d {
+                speed: 1.,
+                max_effort: 2.,
+            }),
+            None,
+        ] {
+            w.s.links[0].cache.rows[6] = 0.5;
+            w.set_joint_drive(id, mode).unwrap();
+            assert_eq!(w.s.links[0].cache.rows[6], 0.);
+        }
+    }
     fn rebase<P: WorldPos3>(o: P) {
         let mut w = World3dCore::<P>::new();
         let k = w.create_body(BodyDesc3d::kinematic_at(o)).unwrap();

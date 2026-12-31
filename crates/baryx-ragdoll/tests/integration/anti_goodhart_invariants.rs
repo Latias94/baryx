@@ -229,6 +229,7 @@ fn pair(rest: Quat, limits: RagdollJointLimits3d) -> RagdollAsset3d {
         parent: Some(0),
         bind_pose: frame,
         joint: Some(RagdollJointDesc3d {
+            max_friction_torque: 0.0,
             parent_frame: frame,
             child_frame: Transform3::IDENTITY,
             limits,

@@ -297,7 +297,28 @@ fn diff_joint_kind_3d<P: WorldPos3>(
             check_joint(id, "distance.min", f32_bits(lo1), f32_bits(lo2))
                 .or_else(|| check_joint(id, "distance.max", f32_bits(hi1), f32_bits(hi2)))
         }
-        (JointKind3d::Revolute(l1, d1), JointKind3d::Revolute(l2, d2))
+        (JointKind3d::Revolute(r1), JointKind3d::Revolute(r2))
+            if r1.max_friction_torque != r2.max_friction_torque =>
+        {
+            check_joint(
+                id,
+                "revolute.max_friction_torque",
+                f32_bits(r1.max_friction_torque),
+                f32_bits(r2.max_friction_torque),
+            )
+        }
+        (
+            JointKind3d::Revolute(crate::RevoluteJoint3d {
+                limits: l1,
+                drive: d1,
+                ..
+            }),
+            JointKind3d::Revolute(crate::RevoluteJoint3d {
+                limits: l2,
+                drive: d2,
+                ..
+            }),
+        )
         | (JointKind3d::Prismatic(l1, d1), JointKind3d::Prismatic(l2, d2)) => {
             let (lo1, hi1) = l1.map_or((None, None), |(x, y)| (Some(x), Some(y)));
             let (lo2, hi2) = l2.map_or((None, None), |(x, y)| (Some(x), Some(y)));
@@ -348,6 +369,14 @@ fn diff_joint_kind_3d<P: WorldPos3>(
                 "swing_twist.twist_max",
                 f32_bits(s1.twist_max),
                 f32_bits(s2.twist_max),
+            )
+        })
+        .or_else(|| {
+            check_joint(
+                id,
+                "swing_twist.max_friction_torque",
+                f32_bits(s1.max_friction_torque),
+                f32_bits(s2.max_friction_torque),
             )
         })
         .or_else(|| {

@@ -853,7 +853,7 @@ impl<const W: usize> Patch<W> {
                     .chain(&c.inertia_scale)
                     .any(|scale| scale.0[i] != 1.)
             });
-        w.last_h = if scaled { 0. } else { h };
+        w.last_h = baryx_core::hooks::contact_cache_step(h, scaled);
         w.lambda.iter().chain(&w.reported).all(|v| v.is_finite())
             && w.slide.is_finite()
             && w.roll.is_finite()

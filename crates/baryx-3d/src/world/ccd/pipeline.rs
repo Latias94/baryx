@@ -631,119 +631,6 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
 
-    // The ordinary CCD stage cleared moving targets and initialized solid_time.
-    // Keep the tick-start scene immutable until all searches and responses finish.
-    pub(in crate::world) fn stage_static_sweeps(
-        &mut self,
-        filter: &dyn PureParallelContactFilter,
-        scheduler: &dyn TaskScheduler,
-        dt: f32,
-    ) -> Res {
-        debug_assert!(self.broad.ccd.moving.leaves.is_empty());
-        debug_assert!(self.s.passage.surfaces.is_empty());
-        let scratch = &mut self.broad.ccd;
-        let scene = SweepScene {
-            s: &self.s,
-            solver: &self.solver,
-            sleeping: self.layers.sleeping.committed(),
-            static_tree: self.layers.static_tree.committed(),
-            awake: self.layers.awake.committed(),
-            moving: &scratch.moving,
-            #[cfg(feature = "articulation")]
-            tree_versions: &scratch.tree_versions,
-            versions: &[],
-            cutoffs: &[],
-            finals: &[],
-            suppressed: &self.broad.suppressed,
-            filter,
-            combiners: self.combiners,
-        };
-        let awake = &self.s.sets.awake_set;
-        let len = awake.sims.len();
-        scratch.states.resize(len, BodyState3d::default());
-        scratch.static_impacts.resize(len, Ok([None; 2]));
-        let trim_joints = !self.s.links.is_empty() && !self.solver.tracks.bullets;
-        if trim_joints {
-            scratch.hits.resize(len, Ok(None));
-            for_each_dense_indexed(
-                &mut scratch.states,
-                &mut scratch.solid_time,
-                &mut scratch.hits,
-                TaskKind::FinalizeBodies,
-                scheduler,
-                |base, states, times, hits| {
-                    for (k, ((v, time), slot)) in states.iter_mut().zip(times).zip(hits).enumerate()
-                    {
-                        let i = base + k;
-                        *v = awake.states[i];
-                        *slot = scene.search_static(&awake.sims[i], v, dt);
-                        *time = slot.ok().flatten().map_or(1., |h| h.time);
-                    }
-                },
-            )?;
-            for hit in &scratch.hits {
-                (*hit)?;
-            }
-            trim_joint_paths(
-                &self.s,
-                &self.solver,
-                &mut scratch.states,
-                &mut scratch.solid_time,
-                &mut scratch.hits,
-            )?;
-            let hits = &scratch.hits;
-            for_each_dense_indexed(
-                &mut scratch.states,
-                &mut scratch.solid_time,
-                &mut scratch.static_impacts,
-                TaskKind::FinalizeBodies,
-                scheduler,
-                |base, states, _, results| {
-                    for (k, (v, result)) in states.iter_mut().zip(results).enumerate() {
-                        let i = base + k;
-                        *result = match hits[i] {
-                            Ok(Some(hit)) => scene.resolve_static(&awake.sims[i], v, hit),
-                            Ok(None) => Ok([None; 2]),
-                            Err(e) => Err(e),
-                        };
-                    }
-                },
-            )?;
-        } else {
-            for_each_dense_indexed(
-                &mut scratch.states,
-                &mut scratch.solid_time,
-                &mut scratch.static_impacts,
-                TaskKind::FinalizeBodies,
-                scheduler,
-                |base, states, times, results| {
-                    for (k, ((v, time), result)) in
-                        states.iter_mut().zip(times).zip(results).enumerate()
-                    {
-                        let i = base + k;
-                        *v = awake.states[i];
-                        *result = scene.sweep_static(&awake.sims[i], v, time, dt);
-                    }
-                },
-            )?;
-        }
-        // Publish the first and optional sliding impact together in awake order.
-        let prev_contacts = self.s.contacts.pairs.len();
-        for result in &scratch.static_impacts {
-            for impact in (*result)?.into_iter().flatten() {
-                self.s.contacts.impact(
-                    &mut self.broad.contact_index,
-                    self.s.slots.len(),
-                    impact,
-                    &mut self.events,
-                );
-            }
-        }
-        ::core::mem::swap(&mut self.s.sets.awake_set.states, &mut scratch.states);
-        self.finalize_ccd_contacts(prev_contacts);
-        Ok(())
-    }
-
     pub(in crate::world) fn stage_sweeps(
         &mut self,
         filter: &dyn PureParallelContactFilter,
@@ -759,13 +646,6 @@ impl<P: WorldPos3> World3dCore<P> {
             scratch.tree_versions.clear();
             scratch.tree_versions.resize(self.s.trees.len(), 0);
         }
-        scratch.versions.clear();
-        scratch.versions.resize(n, 0);
-        scratch.bends.clear();
-        scratch.bends.resize(n, None);
-        scratch.solid_time.clear();
-        scratch.solid_time.resize(n, 1.);
-
         if !self.solver.tracks.kinematic && !self.solver.tracks.bullets {
             return Ok(false);
         }
@@ -785,6 +665,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.stage_static_sweeps(filter, scheduler, dt)?;
             return Ok(true);
         }
+        scratch.prepare_general(n);
         scratch.pushes.clear();
         scratch.pushes.resize(n, None);
         if indexed {
@@ -1249,7 +1130,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.contacts.impact(
                 &mut self.broad.contact_index,
                 self.s.slots.len(),
-                impact,
+                impact.into(),
                 &mut self.events,
             );
         }
@@ -1402,7 +1283,7 @@ pub(super) fn sample_path(
 // neighbor continues past it (either unimpeded or to a later phantom hit).
 // Propagate the earlier stop along rigid joints before resolving impulses,
 // discarding later hits that the trimmed path never reaches.
-fn trim_joint_paths<P: WorldPos3>(
+pub(super) fn trim_joint_paths<P: WorldPos3>(
     s: &State<P>,
     solver: &Scratch,
     states: &mut [BodyState3d],

@@ -423,10 +423,9 @@ impl<const W: usize> Anchors<W> {
     }
     pub(super) fn set(&mut self, i: usize, j: &Joint) {
         self.set_row(i, j.ra, j.rb, j.base, j.linear, j.soft, j.is_soft());
-        if matches!(
-            j.kind,
-            JointKind3d::Fixed | JointKind3d::Revolute(None, None)
-        ) {
+        if matches!(j.kind, JointKind3d::Fixed)
+            || matches!(j.kind, JointKind3d::Revolute(r) if r.is_plain())
+        {
             self.set_inverse(i, j.mass);
             self.k_epoch = 0;
         }
