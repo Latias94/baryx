@@ -70,9 +70,6 @@ impl PreparedJoint2d {
                 enable_limit,
                 lower_angle,
                 upper_angle,
-                enable_motor,
-                motor_speed,
-                max_motor_torque,
                 ..
             } => {
                 let inv_i_sum = i_a + i_b;
@@ -106,7 +103,8 @@ impl PreparedJoint2d {
                     sb.ang_vel += i_b * d_imp;
                 }
 
-                if enable_motor && axial_mass > 0.0 {
+                let (motor_speed, max_motor_torque) = self.kind.revolute_drive();
+                if max_motor_torque > 0. && axial_mass > 0.0 {
                     let cdot = (sb.ang_vel - sa.ang_vel) - motor_speed;
                     let mut impulse = -axial_mass * cdot;
                     let old = self.motor_impulse;

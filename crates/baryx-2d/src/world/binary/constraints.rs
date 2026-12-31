@@ -1,6 +1,8 @@
 use super::*;
 use baryx_geom2d::{FeatureId, Manifold2d, ManifoldPoint2d};
 
+const HAS_FRICTION_2D: u8 = 0x80;
+
 fn kind_write(w: &mut BinaryWriter<'_>, k: JointKind2d) -> Result<(), PhysicsError> {
     match k {
         JointKind2d::Revolute {
@@ -13,8 +15,13 @@ fn kind_write(w: &mut BinaryWriter<'_>, k: JointKind2d) -> Result<(), PhysicsErr
             enable_motor,
             motor_speed,
             max_motor_torque,
+            max_friction_torque,
         } => {
-            w.u8(0)?;
+            w.u8(if max_friction_torque > 0. {
+                HAS_FRICTION_2D
+            } else {
+                0
+            })?;
             write_vec2(w, local_anchor_a)?;
             write_vec2(w, local_anchor_b)?;
             w.finite_f32(reference_angle)?;
@@ -23,7 +30,11 @@ fn kind_write(w: &mut BinaryWriter<'_>, k: JointKind2d) -> Result<(), PhysicsErr
             w.finite_f32(upper_angle)?;
             w.u8(enable_motor as u8)?;
             w.finite_f32(motor_speed)?;
-            w.finite_f32(max_motor_torque)
+            w.finite_f32(max_motor_torque)?;
+            if max_friction_torque > 0. {
+                w.finite_f32(max_friction_torque)?;
+            }
+            Ok(())
         }
         JointKind2d::Distance {
             local_anchor_a,
@@ -142,7 +153,7 @@ fn kind_write(w: &mut BinaryWriter<'_>, k: JointKind2d) -> Result<(), PhysicsErr
 }
 fn kind_read(r: &mut BinaryReader<'_>) -> Result<JointKind2d, PhysicsError> {
     Ok(match r.u8()? {
-        0 => JointKind2d::Revolute {
+        tag @ (0 | HAS_FRICTION_2D) => JointKind2d::Revolute {
             local_anchor_a: read_vec2(r)?,
             local_anchor_b: read_vec2(r)?,
             reference_angle: r.finite_f32()?,
@@ -152,6 +163,15 @@ fn kind_read(r: &mut BinaryReader<'_>) -> Result<JointKind2d, PhysicsError> {
             enable_motor: read_bool(r)?,
             motor_speed: r.finite_f32()?,
             max_motor_torque: r.finite_f32()?,
+            max_friction_torque: if tag == HAS_FRICTION_2D {
+                let torque = r.finite_f32()?;
+                if flush_subnormal_f32(torque) <= 0. {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                torque
+            } else {
+                0.
+            },
         },
         1 => JointKind2d::Distance {
             local_anchor_a: read_vec2(r)?,
@@ -619,4 +639,37 @@ pub(super) fn decode(
         }
     }
     finish(&r)
+}
+
+#[test]
+fn friction_tag_is_optional_and_canonical() {
+    let desc = JointDesc2d::revolute(
+        BodyId::from_raw(0, 1),
+        BodyId::from_raw(1, 1),
+        Vec2::ZERO,
+        Vec2::ZERO,
+    );
+    let mut bytes = Vec::new();
+    kind_write(&mut BinaryWriter::new(&mut bytes), desc.kind).unwrap();
+    assert_eq!(bytes, [0; 39]);
+    bytes[0] = HAS_FRICTION_2D;
+    assert!(kind_read(&mut BinaryReader::new(&bytes)).is_err());
+    for value in [
+        0.,
+        -0.,
+        -1.,
+        1.0e-25_f32,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1.,
+    ] {
+        bytes.truncate(39);
+        bytes.extend_from_slice(&value.to_le_bytes());
+        for tag in [0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0xff] {
+            bytes[0] = tag;
+            let result = kind_read(&mut BinaryReader::new(&bytes));
+            assert_eq!(result.is_ok(), tag == 0x80 && value == 1.);
+        }
+    }
 }

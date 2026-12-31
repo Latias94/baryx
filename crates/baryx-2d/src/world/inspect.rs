@@ -406,7 +406,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     sink.line(a.p, p, color);
                     sink.line(p, q, color);
                     sink.line(q, b.p, color);
-                    sink.point(p, 4.0, color);
+                    let friction = matches!(j.kind, JointKind2d::Revolute { max_friction_torque, enable_motor, max_motor_torque,.. } if max_friction_torque>0. && (!enable_motor || max_motor_torque==0.));
+                    sink.point(p, if friction { 6. } else { 4. }, color);
                     sink.point(q, 4.0, color);
                 }
                 if flags.joint_limits {

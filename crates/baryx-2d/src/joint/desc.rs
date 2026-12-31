@@ -87,6 +87,8 @@ pub enum JointKind2d {
         motor_speed: f32,
         /// Maximum motor torque (N*m).
         max_motor_torque: f32,
+        /// Passive torque budget (N*m) when the motor is disabled or has no budget.
+        max_friction_torque: f32,
     },
     /// Distance constraint maintaining anchor separation within `[min_length, max_length]`.
     Distance {
@@ -313,6 +315,19 @@ impl JointDesc2d {
         self
     }
 
+    /// Sets a revolute joint's passive friction budget in N*m. Other kinds are unchanged.
+    /// Creation rejects non-finite and negative torques.
+    pub fn with_max_friction_torque(mut self, torque: f32) -> Self {
+        if let JointKind2d::Revolute {
+            max_friction_torque,
+            ..
+        } = &mut self.kind
+        {
+            *max_friction_torque = torque;
+        }
+        self
+    }
+
     /// Creates a revolute (hinge) joint descriptor with sensible rigid defaults.
     #[inline]
     pub fn revolute(
@@ -334,6 +349,7 @@ impl JointDesc2d {
                 enable_motor: false,
                 motor_speed: 0.0,
                 max_motor_torque: 0.0,
+                max_friction_torque: 0.0,
             },
             hertz: 0.0,
             damping_ratio: 1.0,
@@ -598,6 +614,7 @@ impl JointDesc2d {
                 enable_motor,
                 motor_speed,
                 max_motor_torque,
+                ..
             } => {
                 let gap = gap(local_anchor_a, local_anchor_b);
                 if spring.is_some_and(|s| {
@@ -757,6 +774,24 @@ impl JointDesc2d {
 }
 
 impl JointKind2d {
+    /// The hinge motor and passive brake share one axial impulse channel.
+    #[inline]
+    pub(super) fn revolute_drive(&self) -> (f32, f32) {
+        match *self {
+            Self::Revolute {
+                enable_motor: true,
+                motor_speed,
+                max_motor_torque,
+                ..
+            } if max_motor_torque > 0. => (motor_speed, max_motor_torque),
+            Self::Revolute {
+                max_friction_torque,
+                ..
+            } => (0., max_friction_torque),
+            _ => (0., 0.),
+        }
+    }
+
     pub(crate) fn clear_disabled_motors(
         self,
         linear: &mut Vec2,
@@ -764,12 +799,8 @@ impl JointKind2d {
         motor: &mut f32,
     ) {
         match self {
-            Self::Revolute {
-                enable_motor,
-                max_motor_torque: cap,
-                ..
-            }
-            | Self::Prismatic {
+            Self::Revolute { .. } if self.revolute_drive().1 == 0. => *motor = 0.,
+            Self::Prismatic {
                 enable_motor,
                 max_motor_force: cap,
                 ..

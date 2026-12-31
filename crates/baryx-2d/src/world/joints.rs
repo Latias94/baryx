@@ -4,7 +4,7 @@ use super::*;
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Creates a 2D constraint joint connecting `desc.body_a` and `desc.body_b`.
-    pub fn create_joint(&mut self, desc: JointDesc2d) -> Result<JointId, PhysicsError> {
+    pub fn create_joint(&mut self, mut desc: JointDesc2d) -> Result<JointId, PhysicsError> {
         desc.validate_limits()?;
         if desc.body_a == desc.body_b
             || !self
@@ -25,7 +25,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if matches!(desc.kind, JointKind2d::Filter) && desc.collide_connected {
             return Err(PhysicsError::InvalidParameter);
         }
-        validate_joint_kind(&desc.kind)?;
+        normalize_joint_kind(&mut desc.kind)?;
 
         let (index, generation) = self.joint_ids.try_alloc()?;
         let j_idx = index as usize;
@@ -93,6 +93,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 }
 
+pub(super) fn normalize_joint_kind(kind: &mut JointKind2d) -> Result<(), PhysicsError> {
+    validate_joint_kind(kind)?;
+    if let JointKind2d::Revolute {
+        max_friction_torque,
+        ..
+    } = kind
+    {
+        *max_friction_torque = flush_subnormal_f32(*max_friction_torque);
+    }
+    Ok(())
+}
+
 pub(super) fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError> {
     match *kind {
         JointKind2d::Revolute {
@@ -104,6 +116,7 @@ pub(super) fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError
             upper_angle,
             motor_speed,
             max_motor_torque,
+            max_friction_torque,
             ..
         } => {
             if !local_anchor_a.is_finite()
@@ -113,10 +126,12 @@ pub(super) fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError
                 || !upper_angle.is_finite()
                 || !motor_speed.is_finite()
                 || !max_motor_torque.is_finite()
+                || !max_friction_torque.is_finite()
             {
                 return Err(PhysicsError::NonFinite);
             }
             if max_motor_torque < 0.0
+                || max_friction_torque < 0.
                 || (enable_limit
                     && (lower_angle > upper_angle
                         || abs_f32(lower_angle) > core::f32::consts::PI

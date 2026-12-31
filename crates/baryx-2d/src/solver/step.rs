@@ -301,7 +301,13 @@ pub(crate) fn solve_2d_substep_range_in(
                 run_pass(gang, scratch, prep, Pass::Push)?;
             }
 
-            // 2d. Integrate positions.
+            // 2d. Integrate positions. Reduce the exact static sweep predicate
+            // while displacement, angular travel and body inputs are still hot.
+            use core::sync::atomic::{AtomicBool, Ordering};
+            let check_motion = substep + 1 == substeps
+                && !scratch.need_sweep
+                && scratch.fast_static == Some(false);
+            let fast = AtomicBool::new(false);
 
             let max_ang_bullet = prep.max_ang_speed_bullet;
             let max_ang_normal = prep.max_ang_speed_normal;
@@ -314,9 +320,10 @@ pub(crate) fn solve_2d_substep_range_in(
                     for (st, step) in states.iter_mut().zip(&scratch.velocity[base..]) {
                         integrate::limit_velocity(st, step.limits);
                     }
-                    dispatch_simd(
+                    let chunk_fast = dispatch_simd(
                         prep.simd_level,
                         PositionKernel {
+                            sweep: check_motion.then(|| &scratch.velocity[base..]),
                             states,
                             travel,
                             fast: fast_rot,
@@ -325,8 +332,14 @@ pub(crate) fn solve_2d_substep_range_in(
                             bullet: max_ang_bullet,
                         },
                     );
+                    if chunk_fast {
+                        fast.store(true, Ordering::Relaxed);
+                    }
                 },
             )?;
+            if fast.into_inner() {
+                scratch.fast_static = Some(true);
+            }
             let mut start = 1;
             for &(index, angle) in &scratch.target_angles {
                 for i in start..index {
@@ -511,11 +524,7 @@ pub(crate) fn finish_2d_step_in(
             let batch = &scratch.batches[address / WIDE];
             let impact = &scratch.impacts[address / WIDE];
             let lane = address % WIDE;
-            contact.last_h = if contact.mass_scale.is_identity() {
-                prep.h
-            } else {
-                0.0
-            };
+            contact.last_h = contact.mass_scale.cache_step(prep.h);
             contact.mass_scale = Default::default();
             contact.manifold.rolling_impulse = flush_subnormal_f32(batch.rolling_impulse[lane]);
             let mut total_n = 0.0f32;

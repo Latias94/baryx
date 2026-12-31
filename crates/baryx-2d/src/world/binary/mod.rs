@@ -792,6 +792,29 @@ mod flat_v1_tests {
     }
 
     #[test]
+    fn legacy_revolute_frame() {
+        let mut w = World2d::new();
+        let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+        w.create_joint(JointDesc2d::revolute(a, b, Vec2::X, Vec2::ZERO))
+            .unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let checksum = bytes.iter().fold(0u64, |acc, &v| {
+            acc.wrapping_mul(257).wrapping_add(u64::from(v))
+        });
+        // Frozen before adding the optional revolute torque to v1.
+        assert_eq!((bytes.len(), checksum), (950, 10736219270547128144));
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            [
+                241, 241, 177, 84, 206, 17, 237, 107, 3, 103, 136, 75, 76, 190, 1, 82, 2, 217, 182,
+                176, 92, 129, 190, 224, 238, 106, 79, 33, 81, 151, 98, 239
+            ]
+        );
+    }
+
+    #[test]
     fn disabled_motor_caches_are_invalid_on_the_wire() {
         for case in 0..4 {
             let mut w = World2d::new();

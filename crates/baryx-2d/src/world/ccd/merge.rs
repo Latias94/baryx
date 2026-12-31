@@ -117,6 +117,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         impulse: f32,
         friction: f32,
         approach: f32,
+        unique_static: bool,
     ) -> Result<(), PhysicsError> {
         let key = ContactKey2d::new(impact.a.index, impact.b.index);
         if impact.material.report_solved {
@@ -161,7 +162,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 // them from the next discrete warm start.
                 manifold.points[0].normal_impulse = impulse;
                 manifold.points[0].tangent_impulse = friction;
-                self.stage_ccd_contact(ContactRecord2d {
+                let contact = ContactRecord2d {
                     mass_scale: Default::default(),
                     last_h: 0.0,
                     retired: false,
@@ -185,7 +186,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     enable_hit_events: sa.enable_hit_events || sb.enable_hit_events,
                     max_approach_speed: approach,
                     total_normal_impulse: impulse,
-                })?;
+                };
+                if unique_static {
+                    self.append_ccd_contact(contact, true)?;
+                } else {
+                    self.stage_ccd_contact(contact)?;
+                }
             }
         }
         Ok(())
@@ -207,13 +213,28 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 max_f32(first.max_approach_speed, contact.max_approach_speed);
             return Ok(());
         }
+        self.append_ccd_contact(contact, false)
+    }
+
+    // Unordered appends are exclusive to a complete, proven-unique batch.
+    // No run lookup may observe it before merge_ccd_contacts drains it.
+    fn append_ccd_contact(
+        &mut self,
+        contact: ContactRecord2d,
+        unique: bool,
+    ) -> Result<(), PhysicsError> {
+        let order = &mut self.recasts.extra.contact_order;
         if self
             .limits
             .is_some_and(|(_, _, limit)| self.contacts.len() + order.len() >= limit)
         {
             return Err(PhysicsError::CapacityExceeded);
         }
-        stage(order, 0, contact.key, self.ccd_contacts.len());
+        if unique {
+            order.push((contact.key, self.ccd_contacts.len()));
+        } else {
+            stage(order, 0, contact.key, self.ccd_contacts.len());
+        }
         self.ccd_contacts.push(contact);
         Ok(())
     }
@@ -224,7 +245,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return;
         }
         let order = &mut self.recasts.extra.contact_order;
-        order.sort_unstable();
+        if !order.is_sorted() {
+            order.sort_unstable();
+        } else if self.contacts.is_empty()
+            && order.iter().enumerate().all(|(i, &(_, index))| i == index)
+        {
+            self.contacts.append(pending);
+            order.clear();
+            return;
+        }
         // New keys are absent from the original sorted stream. Merge from the back.
         let mut old = self.contacts.len();
         self.contacts
@@ -280,6 +309,43 @@ impl Impact {
         }
     }
 
+    pub(super) fn apply_static(
+        self,
+        a: &BodyData2d,
+        sa: &mut BodyState2d,
+        b: &BodyData2d,
+        threshold: f32,
+        centered: bool,
+    ) -> Option<(f32, f32, f32)> {
+        let n = self.hit.contact_normal;
+        // Exact axis and arm tests only. Even a tiny tangential residual must
+        // reach the general solver, including oblique or off-center strikes.
+        if centered
+            && sa.ang_vel == 0.
+            && self.material.tangent_velocity == 0.
+            && ((n.x.abs() == 1. && n.y == 0. && self.arm.y == 0. && sa.lin_vel.y == 0.)
+                || (n.y.abs() == 1. && n.x == 0. && self.arm.x == 0. && sa.lin_vel.x == 0.))
+            && self.material.mass_scale.is_identity()
+        {
+            let vn = sa.lin_vel.dot(n);
+            let mass = crate::body::projected_mass(a.mobility(), n);
+            if vn < 0. && mass > 0. {
+                let e = if -vn >= threshold {
+                    self.material.restitution
+                } else {
+                    0.
+                };
+                let impulse = -(1. + e) * vn / mass;
+                let delta = a.linear_locks.mask(n) * (a.inv_mass * impulse);
+                if delta.is_finite() {
+                    sa.lin_vel += delta;
+                    return Some((impulse, 0., -vn));
+                }
+            }
+        }
+        self.apply(a, sa, b, &mut BodyState2d::default(), threshold)
+    }
+
     pub(super) fn apply(
         self,
         a: &BodyData2d,
@@ -312,21 +378,26 @@ impl Impact {
             sb.ang_vel -= rt.perp_dot(axis) * ib * impulse;
         };
         let vn = speed(sa, sb).dot(n);
-        if vn < 0. && mass(n) > 0. {
+        if vn >= 0. {
+            return None;
+        }
+        let normal_mass = mass(n);
+        if vn < 0. && normal_mass > 0. {
             let e = if -vn >= threshold {
                 self.material.restitution
             } else {
                 0.
             };
-            let impulse = -(1. + e) * vn / mass(n);
+            let impulse = -(1. + e) * vn / normal_mass;
             apply(sa, sb, n, impulse);
             let tangent = Vec2::new(n.y, -n.x);
             let limit = self.material.friction * impulse;
-            if mass(tangent) == 0. {
+            let tangent_mass = mass(tangent);
+            if tangent_mass == 0. {
                 return Some((impulse, 0., -vn));
             }
             let jt = clamp_f32(
-                (self.material.tangent_velocity - speed(sa, sb).dot(tangent)) / mass(tangent),
+                (self.material.tangent_velocity - speed(sa, sb).dot(tangent)) / tangent_mass,
                 -limit,
                 limit,
             );
@@ -356,6 +427,12 @@ fn staged_impacts_preserve_first_manifold_and_accumulation_order() {
         )
     };
     let reserved = capacities(&world);
+    // A sorted index run does not imply the backing contacts are sorted.
+    world.stage_ccd_contact(contact(4, 1.)).unwrap();
+    world.stage_ccd_contact(contact(2, 3.)).unwrap();
+    world.merge_ccd_contacts();
+    assert_eq!(world.contacts[0].key.shape_a, 2);
+    world.contacts.clear();
     world.contacts.extend([contact(2, 3.), contact(4, 1.)]);
     for (i, impulse) in [(5, 2.), (3, 1.), (1, 7.), (3, 4.), (3, 2.)] {
         world.stage_ccd_contact(contact(i, impulse)).unwrap();

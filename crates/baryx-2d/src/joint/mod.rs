@@ -213,6 +213,7 @@ pub(crate) fn rigid_pin(record: &JointRecord2d) -> bool {
             JointKind2d::Revolute {
                 enable_limit: false,
                 enable_motor: false,
+                max_friction_torque: 0.,
                 ..
             }
         )

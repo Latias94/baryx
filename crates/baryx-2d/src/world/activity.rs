@@ -24,7 +24,7 @@ impl BodyData2d {
         config: &SolverConfig,
         dt: f32,
     ) -> bool {
-        let radius = max_f32(config.linear_slop, 1.0e-5);
+        let radius = baryx_core::sleep::sleep_window_radius(config.linear_slop);
         let q = self.transform.q;
         let start = self.prev_transform.q;
         // Suppress solver jitter only at the start of a window. Even if every
@@ -544,7 +544,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let max_vel = b.lin_vel.length() + abs_f32(b.ang_vel) * b.max_extent;
             let can_sleep = sleep
                 && slot.flags() & body_flags::ENABLE_SLEEP != 0
-                && b.sleep_time >= self.config.sleep_time_threshold
+                && baryx_core::sleep::sleep_ready(b.sleep_time, self.config.sleep_time_threshold)
                 && max_vel <= self.config.sleep_linear_threshold
                 && abs_f32(b.ang_vel) <= self.config.sleep_angular_threshold;
             self.islands

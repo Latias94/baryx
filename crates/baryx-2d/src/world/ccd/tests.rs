@@ -30,6 +30,7 @@ fn filtered_static_impacts_preserve_threshold_and_worker_replay() {
         let mut slab = ShapeDesc2d::new(Shape2d::Box(
             baryx_geom2d::Box2d::try_new(Vec2::new(0.01, 160.)).unwrap(),
         ));
+        slab.enable_hit_events = true;
         slab.restitution = 1.;
         slab.filter = CollisionFilter::new(1, 2);
         world.attach_shape(wall, slab).unwrap();
@@ -68,6 +69,29 @@ fn filtered_static_impacts_preserve_threshold_and_worker_replay() {
                 assert!((vx - wanted).abs() < 0.001, "{i} {vx}");
             }
             let digest = world.state_digest(DigestMode::ExactInternal).unwrap();
+            if workers == 1 && replay == 1 {
+                // No-op hooks force the general queue and scalar response.
+                struct Hooks;
+                impl PhysicsHooks2d for Hooks {}
+                assert!(world.recasts.extra.impacts.is_empty());
+                let events = world.events.contacts.clone();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e.kind, ContactEventKind::Hit { .. }))
+                        .count(),
+                    ids.len()
+                );
+                world.restore_snapshot(&snapshot).unwrap();
+                world
+                    .step_with_hooks(1. / 60., &crate::InlineScheduler, &Hooks)
+                    .unwrap();
+                assert_eq!(events, world.events.contacts);
+                assert_eq!(
+                    world.state_digest(DigestMode::ExactInternal).unwrap(),
+                    digest
+                );
+            }
             assert_eq!(*expected.get_or_insert(digest), digest);
         }
     }

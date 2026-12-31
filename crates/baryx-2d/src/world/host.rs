@@ -1,3 +1,4 @@
+mod drives;
 use super::*;
 /// Persistent solver impulses for a 2D joint.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -6,7 +7,7 @@ pub struct JointWarmStart2d {
     pub linear: Vec2,
     /// Angular impulse.
     pub angular: f32,
-    /// Motor impulse.
+    /// Motor or passive hinge friction impulse.
     pub motor: f32,
     /// Limit impulse.
     pub limit: f32,
@@ -811,7 +812,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub fn joint_break_limits(&self, id: JointId) -> Option<(Option<f32>, Option<f32>)> {
         self.joint_desc(id).map(|d| (d.break_force, d.break_torque))
     }
-    fn edit_joint(&mut self, id: JointId, d: JointDesc2d, motor: bool, limits: bool) -> Res {
+    fn edit_joint(&mut self, id: JointId, mut d: JointDesc2d, motor: bool, limits: bool) -> Res {
         let old = self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         if !d.hertz.is_finite() || !d.damping_ratio.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -826,7 +827,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::InvalidParameter);
         }
         d.validate_limits()?;
-        validate_joint_kind(&d.kind)?;
+        joints::normalize_joint_kind(&mut d.kind)?;
         let j = &mut self.joints[id.index as usize];
         j.desc = d;
         if motor {
@@ -1058,159 +1059,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.wake_body_internal(bb);
         self.resume_contacts();
         Ok(())
-    }
-    /// Replace targets, offsets, motor budgets and compliance on an existing joint.
-    /// The kind, endpoints and collision policy must match.
-    pub fn set_joint_parameters(&mut self, id: JointId, joint: JointDesc2d) -> Res {
-        self.edit_joint(id, joint, true, true)
-    }
-    /// Update frequency in Hz and dimensionless damping ratio.
-    pub fn set_joint_softness(&mut self, id: JointId, hertz: f32, damping_ratio: f32) -> Res {
-        let mut d = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
-        d.hertz = hertz;
-        d.damping_ratio = damping_ratio;
-        self.set_joint_parameters(id, d)
-    }
-    /// Configures or clears a unified damped [`crate::joint::JointSpring2d`] on a live
-    /// `Revolute`, `Prismatic`, or `Distance` joint without altering its limits or motor.
-    pub fn set_joint_spring(
-        &mut self,
-        id: JointId,
-        spring: Option<crate::joint::JointSpring2d>,
-    ) -> Res {
-        let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
-        let is_distance = match old.kind {
-            JointKind2d::Revolute { .. } | JointKind2d::Prismatic { .. } => false,
-            JointKind2d::Distance { .. } => true,
-            _ => return Err(PhysicsError::InvalidParameter),
-        };
-        if let Some(sp) = spring {
-            sp.validate(is_distance)?;
-        }
-        let j = &mut self.joints[id.index as usize];
-        j.spring = spring;
-        j.spring_impulse = 0.0;
-        self.wake_body_internal(old.body_a.index as usize);
-        self.wake_body_internal(old.body_b.index as usize);
-        self.joints_dirty = true;
-        Ok(())
-    }
-
-    /// Returns the unified [`crate::joint::JointSpring2d`] configured on `id`, if any.
-    pub fn joint_spring(&self, id: JointId) -> Option<crate::joint::JointSpring2d> {
-        if !self.joint_ids.is_valid(id.index, id.generation) {
-            return None;
-        }
-        self.joints
-            .get(id.index as usize)
-            .filter(|j| j.alive)
-            .and_then(|j| j.spring)
-    }
-
-    /// Updates the target angle (rad), translation (m), or length (m) of an active
-    /// [`crate::joint::JointSpring2d`] on `id`, preserving its warm-start impulse.
-    pub fn set_joint_spring_target(&mut self, id: JointId, target: f32) -> Res {
-        let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
-        let is_distance = matches!(old.kind, JointKind2d::Distance { .. });
-        let mut sp = self.joints[id.index as usize]
-            .spring
-            .ok_or(PhysicsError::InvalidParameter)?;
-        sp.target = target;
-        sp.validate(is_distance)?;
-        self.joints[id.index as usize].spring = Some(sp);
-        self.wake_body_internal(old.body_a.index as usize);
-        self.wake_body_internal(old.body_b.index as usize);
-        Ok(())
-    }
-
-    /// Updates the optional maximum force/torque cap of an active [`crate::joint::JointSpring2d`].
-    pub fn set_joint_spring_limits(&mut self, id: JointId, max_effort: Option<f32>) -> Res {
-        let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
-        let is_distance = matches!(old.kind, JointKind2d::Distance { .. });
-        let mut sp = self.joints[id.index as usize]
-            .spring
-            .ok_or(PhysicsError::InvalidParameter)?;
-        sp.max_effort = max_effort;
-        sp.validate(is_distance)?;
-        self.joints[id.index as usize].spring = Some(sp);
-        self.wake_body_internal(old.body_a.index as usize);
-        self.wake_body_internal(old.body_b.index as usize);
-        Ok(())
-    }
-
-    /// Set a hinge, slider, or wheel motor. Pass None to disable it.
-    pub fn set_joint_drive(&mut self, id: JointId, drive: Option<JointDrive2d>) -> Res {
-        let mut d = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
-        match &mut d.kind {
-            JointKind2d::Revolute {
-                enable_motor,
-                motor_speed,
-                max_motor_torque: budget,
-                ..
-            }
-            | JointKind2d::Prismatic {
-                enable_motor,
-                motor_speed,
-                max_motor_force: budget,
-                ..
-            }
-            | JointKind2d::Wheel {
-                enable_motor,
-                motor_speed,
-                max_motor_torque: budget,
-                ..
-            } => {
-                *enable_motor = drive.is_some();
-                if let Some(v) = drive {
-                    *motor_speed = v.speed;
-                    *budget = v.max_effort;
-                }
-            }
-            _ => return Err(PhysicsError::InvalidParameter),
-        }
-        self.edit_joint(id, d, true, false)
-    }
-    /// Update distance bounds or optional hinge/slider/wheel limits. Equal distance bounds set a rest length.
-    pub fn set_joint_limits(&mut self, id: JointId, limits: Option<(f32, f32)>) -> Res {
-        let mut d = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
-        match &mut d.kind {
-            JointKind2d::Revolute {
-                enable_limit,
-                lower_angle: l,
-                upper_angle: u,
-                ..
-            }
-            | JointKind2d::Prismatic {
-                enable_limit,
-                lower_translation: l,
-                upper_translation: u,
-                ..
-            }
-            | JointKind2d::Wheel {
-                enable_limit,
-                lower_translation: l,
-                upper_translation: u,
-                ..
-            } => {
-                *enable_limit = limits.is_some();
-                if let Some(pair) = limits {
-                    (*l, *u) = pair;
-                }
-            }
-            JointKind2d::Distance {
-                length,
-                min_length,
-                max_length,
-                ..
-            } => {
-                (*min_length, *max_length) = limits.ok_or(PhysicsError::InvalidParameter)?;
-                if min_length == max_length {
-                    *length = *min_length;
-                }
-            }
-            _ => return Err(PhysicsError::InvalidParameter),
-        }
-        self.edit_joint(id, d, false, true)
     }
 }
 

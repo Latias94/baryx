@@ -285,10 +285,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if self.awake_bvh_dirty {
             self.active.sort_unstable();
         }
-        self.dense.resize(self.bodies.len(), u32::MAX);
-        for (d, &i) in self.active.iter().enumerate() {
-            self.dense[i] = d as u32;
-        }
         // Joint edits and body-type transitions invalidate the joint revision
         // in refresh_joints. Compare active slots and every contact ordinal too.
         let cacheable = self.custom.is_empty()
@@ -299,6 +295,22 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             && self.joint_topology_len == Some(self.active.len())
             && self.islands.same_edges
             && self.active == self.islands.active_slots;
+        self.dense.resize(self.bodies.len(), u32::MAX);
+        let scratch = &mut self.solver_scratch;
+        let reuse_dense = reuse
+            && scratch.readonly_states.len() == 1
+            && scratch.dynamic_awake_bodies.len() == self.active.len();
+        if reuse_dense {
+            scratch
+                .body_to_encoded
+                .resize(self.bodies.len(), STATIC_DUMMY_ENCODED);
+        }
+        for (d, &i) in self.active.iter().enumerate() {
+            self.dense[i] = d as u32;
+            if reuse_dense {
+                scratch.body_to_encoded[i] = encode_dynamic_state(d as u32);
+            }
+        }
         if cacheable && !reuse {
             self.islands.active_slots.clone_from(&self.active);
         }
@@ -436,7 +448,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if self.sleeping_bvh_dirty || !self.events.quarantined.is_empty() {
             self.awake_bvh_dirty = true;
         }
-        self.update_awake_bounds();
+        self.update_awake_bounds(tick);
         self.commit_query_epoch();
         self.prev_substep_h = dt / (total_substeps as f32);
         self.unstepped_start_asleep.clear();
@@ -539,6 +551,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         );
         scratch.reuse_joint_graph = reuse;
         scratch.need_sweep = self.one_way_count != 0;
+        scratch.fast_static = None;
+        scratch.single_fixture_sources = false;
         scratch
             .body_to_encoded
             .resize(self.bodies.len(), STATIC_DUMMY_ENCODED);
@@ -549,9 +563,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             && scratch.readonly_states.len() == 1
             && scratch.dynamic_awake_bodies.len() == self.active.len()
         {
-            for (d, &idx) in self.active.iter().enumerate() {
-                scratch.body_to_encoded[idx] = encode_dynamic_state(d as u32);
-            }
+            // The dense indexing pass already populated body_to_encoded.
             let grain = if self.active.len() < self.config.min_parallel_color_constraints.max(1024)
             {
                 self.active.len().max(1)

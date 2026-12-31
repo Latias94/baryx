@@ -65,15 +65,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(shape)
     }
     pub(super) fn check_shape_capacity(&self, additional: usize) -> Result<(), PhysicsError> {
-        let total = self
-            .shape_ids
-            .live_count()
-            .checked_add(additional)
-            .ok_or(PhysicsError::CapacityExceeded)?;
-        if total > baryx_core::MAX_DENSE_SLOTS || self.limits.is_some_and(|l| total > l.1) {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        Ok(())
+        baryx_core::capacity::check_dense_growth(
+            self.shape_ids.live_count(),
+            additional,
+            self.limits.map(|l| l.1),
+            self.shape_ids.next_slot(),
+        )
     }
     /// Attaches a shape to `body_id` (`1:N` topology) and recomputes body mass properties.
     /// The first non-sensor shape on a dynamic body must supply positive mass.
@@ -89,9 +86,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.recompute_body_mass(&mut body, &shape, false)?;
         }
         self.check_shape_capacity(1)?;
-        if self.shape_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
-            return Err(PhysicsError::CapacityExceeded);
-        }
         let (index, generation) = self.shape_ids.try_alloc()?;
         let s_idx = index as usize;
         if self.shapes.len() <= s_idx {

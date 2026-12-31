@@ -200,8 +200,18 @@ pub(crate) fn prepare_2d_step(
             .invariants
             .reserve(scratch.dynamic_awake_bodies.len());
     }
+    let mut fast_static = false;
+    let mut single_fixture_sources = scratch.need_sweep;
     for &id in &scratch.dynamic_awake_bodies {
         let b = &bodies[id as usize];
+        if scratch.need_sweep {
+            single_fixture_sources = single_fixture_sources
+                && shapes
+                    .get(b.first_shape as usize)
+                    .is_none_or(|s| s.next_body_shape == u32::MAX);
+        } else {
+            fast_static = fast_static || (b.lin_vel * dt).length() > b.sweep_threshold;
+        }
         scratch
             .velocity
             .push(integrate::VelocityStep::new(b, gravity, h));
@@ -209,6 +219,8 @@ pub(crate) fn prepare_2d_step(
             scratch.invariants.push(BodyInfo::new(b));
         }
     }
+    scratch.fast_static = Some(fast_static);
+    scratch.single_fixture_sources = single_fixture_sources;
     let info = |enc, index: usize| {
         if is_dynamic_state(enc) {
             scratch.invariants[decode_state_index(enc)]
@@ -251,7 +263,7 @@ pub(crate) fn prepare_2d_step(
                 let ba = ba.scaled(scale.inv_mass[0], scale.inv_inertia[0]);
                 let bb = bb.scaled(scale.inv_mass[1], scale.inv_inertia[1]);
                 // Hook scales are transient. Only identity-to-identity impulses are reusable.
-                let warm_scale = if scale.is_identity() {
+                let warm_scale = if scale.permits_cached_impulses(contact.last_h) {
                     impulse_scale(h, contact.last_h, warm_scale)
                 } else {
                     0.0

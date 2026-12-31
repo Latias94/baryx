@@ -271,7 +271,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         self.publish_edits();
     }
-    pub(super) fn update_awake_bounds(&mut self) {
+    pub(super) fn update_awake_bounds(&mut self, tick: u64) {
+        self.stage_awake_bounds();
+        self.awake_bvh
+            .commit_updates_with_optimization(1.0, Some(tick));
+    }
+    fn stage_awake_bounds(&mut self) {
         if self.has_unplaced_awake_proxies {
             // Retry all awake fixtures, including unchanged poses. Only a full
             // scan can establish that every finite proxy has been placed.
@@ -279,7 +284,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             for i in 0..self.active.len() {
                 self.stage_body(self.active[i]);
             }
-            self.awake_bvh.commit_updates(1.0);
             return;
         }
         if self.awake_bvh.active_count() == 0 && !self.awake_bvh.has_pending() {
@@ -315,8 +319,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             self.stage_body(self.active[i]);
         }
-        // Allow foundation's cost watchdog on motion-only frames.
-        self.awake_bvh.commit_updates(1.0);
     }
     pub(super) fn commit_query_epoch(&mut self) {
         self.prepare_shape_order();

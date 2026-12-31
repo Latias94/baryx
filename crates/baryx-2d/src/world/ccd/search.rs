@@ -259,6 +259,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
     }
 
+    // Each dynamic body owns a disjoint set of trigger IDs. With only static
+    // targets, one emitted hit per source also proves unique unordered keys.
+    pub(super) fn independent_static_hit(&self, hit: &Impact) -> bool {
+        !hit.rear
+            && self
+                .body_slots
+                .get(self.shapes[hit.surface.index as usize].body_id.index as usize)
+                .is_some_and(|s| s.body_type() == BodyType::Static)
+    }
+
     pub(super) fn collect_impacts(
         &self,
         idx: usize,

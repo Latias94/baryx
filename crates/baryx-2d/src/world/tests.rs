@@ -729,9 +729,9 @@ fn m3_p1_9_incremental_bvh_refit_avoids_full_rebuild_and_rebalances_on_drift() {
     )
     .unwrap();
     let mut bodies = Vec::new();
-    for i in 0..128 {
-        let x = (i % 16) as f32 * 3.0;
-        let y = (i / 16) as f32 * 3.0;
+    for i in 0..1024 {
+        let x = (i % 32) as f32 * 3.0;
+        let y = (i / 32) as f32 * 3.0;
         let b = w
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(x, y)))
             .unwrap();
@@ -753,18 +753,22 @@ fn m3_p1_9_incremental_bvh_refit_avoids_full_rebuild_and_rebalances_on_drift() {
         "single mover should refit incrementally without full SAH rebuild"
     );
 
-    // Drive a subset monotonically across a 400m span so SAH ancestor perimeter bloats past 1.5x.
-    for (i, &b) in bodies.iter().enumerate().take(12) {
-        let dir = if i % 2 == 0 {
-            Vec2::new(300.0, 250.0)
-        } else {
-            Vec2::new(-300.0, -250.0)
-        };
-        w.set_body_velocity(b, dir, 0.0).unwrap();
+    // Scramble the same grid in one publication. The normalized SAH cost
+    // must grow faster than the bounded sibling swaps can repair it.
+    for (i, &b) in bodies.iter().enumerate() {
+        let slot = (i * 397) % 1024;
+        let p = Vec2::new((slot % 32) as f32, (slot / 32) as f32) * 3.;
+        w.set_body_transform(
+            b,
+            Transform2 {
+                p,
+                q: Rot2::IDENTITY,
+            },
+        )
+        .unwrap();
     }
-    for _ in 0..30 {
-        w.step_with_scheduler(1.0 / 60.0, &InlineScheduler).unwrap();
-    }
+    w.step(1. / 60.).unwrap();
+    w.awake_bvh.validate_invariants().unwrap();
     assert!(
         w.awake_bvh.rebuild_count() > builds_after_init,
         "SAH watchdog must trigger rebalance after spatial scrambling"
@@ -1406,7 +1410,7 @@ fn stationary_box_plan_is_transient_and_tracks_replaced_edges() {
 }
 
 #[test]
-fn quarantine_rebuild_commits_zero_duration_sleep_in_slot_order() {
+fn quarantine_rebuild_keeps_vetoed_body_awake_at_zero_threshold() {
     let mut w = World2d::try_with_config(
         -Vec2::Y,
         SolverConfig {
@@ -1436,8 +1440,9 @@ fn quarantine_rebuild_commits_zero_duration_sleep_in_slot_order() {
     );
     assert_eq!(w.moved_bodies.len(), 1);
     assert_eq!(w.moved_bodies[0].body_id, b);
-    assert!(w.moved_bodies[0].went_to_sleep);
-    assert!(!w.bodies[b.index as usize].awake);
+    assert!(!w.moved_bodies[0].went_to_sleep);
+    assert!(w.bodies[b.index as usize].awake);
+    assert_eq!(w.body_sleep_time(b), Some(0.));
 }
 
 mod fixture_edits;

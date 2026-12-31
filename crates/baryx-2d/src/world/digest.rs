@@ -595,6 +595,7 @@ fn hash_joint_kind(h: &mut CanonicalHasher, kind: JointKind2d) -> Result<(), Phy
             enable_motor,
             motor_speed,
             max_motor_torque,
+            max_friction_torque,
         } => {
             h.push_u32(0);
             h.push_vec2(local_anchor_a)?;
@@ -606,6 +607,10 @@ fn hash_joint_kind(h: &mut CanonicalHasher, kind: JointKind2d) -> Result<(), Phy
             h.push_u32(u32::from(enable_motor));
             h.push_f32(motor_speed)?;
             h.push_f32(max_motor_torque)?;
+            if max_friction_torque > 0. {
+                h.push_u32(0x80);
+                h.push_f32(max_friction_torque)?;
+            }
         }
         JointKind2d::Distance {
             local_anchor_a,
