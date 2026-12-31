@@ -369,6 +369,5 @@ fn solve_upper_limit(
 }
 
 pub(crate) fn rigid_softness(h: f32) -> Softness {
-    // Box2D v3 constraint tuning, capped at a quarter of the substep frequency.
-    Softness::from_hertz_zeta_with_cap(60.0, 2.0, h, 0.25)
+    Softness::rigid_joint(h)
 }

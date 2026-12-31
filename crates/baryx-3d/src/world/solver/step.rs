@@ -288,11 +288,17 @@ impl<P: WorldPos3> World3dCore<P> {
         tracks.bullets = false;
         tracks.samples.clear();
         tracks.kinematic = false;
+        // A one-way surface decides eligibility from the starting side.
+        // Missing first contact can turn a landing into a pass-through.
+        tracks.passage_limit = (!s.passage.surfaces.is_empty())
+            .then_some(max_f32(cfg.linear_slop, cfg.speculative_distance));
 
         let gravity = s.gravity;
         let sims = &s.sets.awake_set.sims;
         let shapes = &s.shapes;
         let awake_slots = &prep.topology.awake;
+        let fine_paths =
+            !s.sensors.ids.is_empty() || !s.continuous.is_empty() || tracks.passage_limit.is_some();
         let any_rot = ::core::sync::atomic::AtomicBool::new(false);
         let any_sample = ::core::sync::atomic::AtomicBool::new(false);
         let max_steps = ::core::sync::atomic::AtomicU32::new(cfg.substeps);
@@ -351,6 +357,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 h,
                 steps,
                 iters: y + 1,
+                initial_travel_sq: (v.lin_vel * dt).length_squared(),
                 linear: gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
                     + product(b.force, inv_mass),
                 angular,
@@ -400,7 +407,11 @@ impl<P: WorldPos3> World3dCore<P> {
                             if d.is_sensor || d.shape.is_empty() {
                                 continue;
                             }
-                            let threshold = ccd::sweep_threshold(&d.shape, cfg);
+                            let threshold = if fine_paths {
+                                ccd::path_threshold(&d.shape, cfg)
+                            } else {
+                                ccd::sweep_threshold(&d.shape)
+                            };
                             if (arc != 0. && arc >= threshold)
                                 || sample_rotation(b, d, angle, threshold)
                             {

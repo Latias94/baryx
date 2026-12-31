@@ -14,12 +14,14 @@ mod hook_regressions;
 mod pipeline;
 mod search;
 #[cfg(test)]
+mod static_tests;
+#[cfg(test)]
 mod tests;
 mod toi;
 
 use pipeline::sample_path;
-pub(super) use toi::sweep_threshold;
 use toi::*;
+pub(super) use toi::{path_threshold, sweep_threshold};
 
 #[derive(Clone, Copy)]
 pub(super) enum SensorLeg {

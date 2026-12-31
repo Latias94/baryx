@@ -101,7 +101,7 @@ fn spherical_preset_keeps_positive_frequencies_soft() {
             j.zeta = 0.65;
             j.prepare(Vec3::ZERO, &a, &b, h);
             let expected = if hz == 0. {
-                Softness::from_hertz_zeta_with_cap(60., 2., h, 0.25)
+                Softness::rigid_joint(h)
             } else {
                 Softness::from_hertz_zeta(hz, 0.65, h)
             };

@@ -162,13 +162,12 @@ impl<P: WorldPos3> World3dCore<P> {
         slot: BodySlot,
         shapes: &PagedCowVec<ShapeSlot3d, 256>,
         solver: &solver::Scratch,
-        c: SolverConfig,
         dt: f32,
     ) -> bool {
         children(shapes, sim).any(|child| {
             let Ok(sh) = child else { return true };
             let d = sh.data();
-            !d.is_sensor && !d.shape.is_empty() && Self::needs_sweep(sim, v, slot, d, solver, c, dt)
+            !d.is_sensor && !d.shape.is_empty() && Self::needs_sweep(sim, v, slot, d, solver, dt)
         })
     }
 
@@ -180,25 +179,27 @@ impl<P: WorldPos3> World3dCore<P> {
         slot: BodySlot,
         d: &ShapeDesc3d,
         solver: &solver::Scratch,
-        c: SolverConfig,
         dt: f32,
     ) -> bool {
         if slot.body_type() != BodyType::Dynamic {
             return false;
         }
-        let path = solver.path(slot.local_index as usize);
+        let i = slot.local_index as usize;
+        let path = solver.path(i);
+        let threshold = ccd::sweep_threshold(&d.shape);
+        let threshold = solver
+            .tracks
+            .passage_limit
+            .map_or(threshold, |limit| min_f32(threshold, limit));
+        let fast = slot.flags() & body_flags::IS_BULLET != 0
+            || solver.fast_translation(i, v.delta_pos, threshold);
         if !path.is_empty() {
-            let threshold = ccd::sweep_threshold(&d.shape, c);
-            return slot.flags() & body_flags::IS_BULLET != 0
-                || v.delta_pos.length_squared() >= threshold * threshold
-                || ccd::sampled_travel(sim, d, path) >= threshold;
+            return fast || ccd::sampled_travel(sim, d, path) >= threshold;
         }
         if v.delta_pos == Vec3::ZERO && v.delta_rot == Quat::IDENTITY {
             return false;
         }
-        let threshold = ccd::sweep_threshold(&d.shape, c);
-        let dist_sq = v.delta_pos.length_squared();
-        if slot.flags() & body_flags::IS_BULLET != 0 || dist_sq >= threshold * threshold {
+        if fast {
             return true;
         }
         if v.delta_rot == Quat::IDENTITY
@@ -208,7 +209,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let sin_half = Vec3::new(v.delta_rot.x, v.delta_rot.y, v.delta_rot.z).length();
         let angle = max_f32(::core::f32::consts::PI * sin_half, v.ang_vel.length() * dt);
-        angle >= 0.25 || sqrt_f32(dist_sq) + angle * extent(sim, d) >= threshold
+        angle >= 0.25 || v.delta_pos.length() + angle * extent(sim, d) >= threshold
     }
 
     pub(in crate::world) fn sleep_eligible(slot: BodySlot) -> bool {
@@ -327,7 +328,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 slot,
                 &self.s.shapes,
                 &self.solver,
-                c,
                 dt,
             )
         };
@@ -337,6 +337,8 @@ impl<P: WorldPos3> World3dCore<P> {
             if scheduler.worker_count() > 1 && sims.len() >= 256 {
                 use ::core::sync::atomic::{AtomicBool, Ordering};
                 let any = AtomicBool::new(false);
+                let deferred = AtomicBool::new(false);
+                let margin_squared = c.speculative_distance * c.speculative_distance;
                 self.staging.resize(sims.len(), BodyMoveRecord3d::empty());
                 for_each_dense_chunk(
                     &mut self.staging,
@@ -347,13 +349,37 @@ impl<P: WorldPos3> World3dCore<P> {
                         let mut check = static_only && !any.load(Ordering::Relaxed);
                         for (k, rec) in dst.iter_mut().enumerate() {
                             *rec = BodyMoveRecord3d::initial(&sims[base + k]);
-                            if check && needs_static(base + k) {
+                            if !check {
+                                continue;
+                            }
+                            // Keep long child walks off the move-copy path for
+                            // bodies outside the speculative contact shell.
+                            if awake.states[base + k].delta_pos.length_squared() > margin_squared {
+                                deferred.store(true, Ordering::Relaxed);
+                                check = false;
+                            } else if needs_static(base + k) {
                                 any.store(true, Ordering::Relaxed);
                                 check = false;
                             }
                         }
                     },
                 )?;
+                if deferred.into_inner() && !any.load(Ordering::Relaxed) {
+                    // Test widths before allocating or filling any impact slots.
+                    for_each_dense_chunk(
+                        &mut self.staging,
+                        256,
+                        TaskKind::FinalizeBodies,
+                        scheduler,
+                        |base, chunk| {
+                            if !any.load(Ordering::Relaxed)
+                                && (base..base + chunk.len()).any(needs_static)
+                            {
+                                any.store(true, Ordering::Relaxed);
+                            }
+                        },
+                    )?;
+                }
                 sweep = any.into_inner();
             } else {
                 self.staging.clear();
@@ -385,6 +411,11 @@ impl<P: WorldPos3> World3dCore<P> {
             // No remaining moving targets or untested static sweeps.
             staged = true;
             in_place = true;
+        } else if !staged && !self.s.links.is_empty() && !self.s.cold.static_set.sims.is_empty() {
+            // Ordered hooks and sensors must see the same joint cutoffs as
+            // the parallel static path, before any body is finalized.
+            self.time_ccd(|world| world.stage_ordered_joint_sweeps(filter, hooks, dt))?;
+            staged = true;
         }
         let len = self.s.sets.awake_set.sims.len();
         if in_place {
@@ -406,7 +437,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                     v: &mut BodyState3d,
                                     dst: &mut FinalizeProxy| {
                     let slot = *slots.get(sim.id.index as usize)?;
-                    if !staged && Self::body_needs_sweep(sim, v, slot, shapes, solver, c, dt) {
+                    if !staged && Self::body_needs_sweep(sim, v, slot, shapes, solver, dt) {
                         return None;
                     }
                     let mut chain = children(shapes, sim);
@@ -495,7 +526,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let mut v = self.s.sets.awake_set.states[i];
                     let slot = self.s.slot(b.id)?;
                     if !staged
-                        && Self::body_needs_sweep(&b, &v, slot, &self.s.shapes, &self.solver, c, dt)
+                        && Self::body_needs_sweep(&b, &v, slot, &self.s.shapes, &self.solver, dt)
                     {
                         self.time_ccd(|world| world.sweep(&b, &mut v, filter, hooks))?;
                     }
@@ -622,8 +653,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             continue;
                         }
                         let d = sh.data();
-                        if !staged
-                            && Self::body_needs_sweep(sim, v, slot, shapes, &self.solver, c, dt)
+                        if !staged && Self::body_needs_sweep(sim, v, slot, shapes, &self.solver, dt)
                         {
                             continue;
                         }
@@ -675,8 +705,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let b = self.s.sets.awake_set.sims[i];
                 let mut v = self.s.sets.awake_set.states[i];
                 let slot = self.s.slot(b.id)?;
-                if !staged
-                    && Self::body_needs_sweep(&b, &v, slot, &self.s.shapes, &self.solver, c, dt)
+                if !staged && Self::body_needs_sweep(&b, &v, slot, &self.s.shapes, &self.solver, dt)
                 {
                     self.time_ccd(|world| world.sweep(&b, &mut v, filter, hooks))?;
                 }

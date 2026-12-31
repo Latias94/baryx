@@ -88,7 +88,11 @@ pub(super) fn box_wall_disjoint(
             (lc - ext, lc + ext)
         };
         let (lo0, hi0) = local_box(tb.p, tb.q);
-        let (lo1, hi1) = local_box(tb_end_p, tb_end_q);
+        let (lo1, hi1) = if target_pos == Vec3::ZERO && target_rot == Quat::IDENTITY {
+            (lo0, hi0)
+        } else {
+            local_box(tb_end_p, tb_end_q)
+        };
         let sag = if dtheta > 0. {
             let axis = target_spin * (1. / dtheta);
             let rel0 = c - (tb.p - target_arm);
@@ -122,9 +126,17 @@ pub(super) fn box_wall_disjoint(
     }
 }
 
-pub(in crate::world) fn sweep_threshold(shape: &Shape3d, c: SolverConfig) -> f32 {
+// Static solid CCD starts at half the child's minimum extent, independent
+// of the distance used to generate speculative contacts.
+pub(in crate::world) fn sweep_threshold(shape: &Shape3d) -> f32 {
+    width(shape) * 0.25
+}
+
+// Keep finer resolution for trajectory sampling and sensor crossings:
+// a grazing or reversing path can enter and leave a sensor within one tick.
+pub(in crate::world) fn path_threshold(shape: &Shape3d, c: SolverConfig) -> f32 {
     min_f32(
-        width(shape) * 0.25,
+        sweep_threshold(shape),
         max_f32(c.speculative_distance, c.linear_slop),
     )
 }

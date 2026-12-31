@@ -289,7 +289,7 @@ fn linear_track_sampling_skips_smooth_cruising_and_honors_smallest_compound_shap
     assert!(cruise.solver.path(1).is_empty());
 
     // Under acceleration whose reversal arc (0.25 * 72 / 1024 = 0.0176 m) is below
-    // the large shape's threshold (0.02 m) but above the small shape's (0.0075 m),
+    // the large shape's sensor sampling threshold (0.02 m) but above the small shape's (0.0075 m),
     // both attachment orders must sample and detect the sensor crossing.
     for small_first in [true, false] {
         let mut w = World3d::try_with_config(

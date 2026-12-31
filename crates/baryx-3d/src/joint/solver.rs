@@ -95,11 +95,16 @@ impl Joint {
         self.soft = if self.hertz == 0.0 {
             if matches!(
                 self.kind,
-                JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_) | JointKind3d::Pulley(_)
+                // A rail's angular rows couple translation to the moving
+                // tangent frame, as in the other geared mechanisms.
+                JointKind3d::Gear(_)
+                    | JointKind3d::RackAndPinion(_)
+                    | JointKind3d::Pulley(_)
+                    | JointKind3d::Path(_)
             ) {
                 Softness::from_hertz_zeta_with_cap(30., max_f32(self.zeta, 1.0), h, 0.125)
             } else {
-                Softness::from_hertz_zeta_with_cap(60., 2., h, 0.25)
+                Softness::rigid_joint(h)
             }
         } else {
             Softness::from_hertz_zeta(self.hertz, self.zeta, h)

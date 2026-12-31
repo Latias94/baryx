@@ -5,6 +5,7 @@ pub(in crate::world) struct Budget {
     pub(super) h: f32,
     pub(in crate::world) steps: u32,
     pub(super) iters: u32,
+    pub(super) initial_travel_sq: f32,
     pub(super) linear: Vec3,
     pub(super) angular: Vec3,
     pub(super) inv_i: SymMat3,

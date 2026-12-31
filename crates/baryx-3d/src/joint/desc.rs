@@ -77,8 +77,8 @@ pub struct JointDesc3d {
     /// Compliance of unilateral limits, independent of structural joint softness.
     pub limit_spring: Option<LimitSpring3d>,
     /// Positive frequencies configure a compliant user spring (retained in both Push and Relax).
-    /// Zero selects the structural rigid constraint preset (60 Hz, damping ratio 2, quarter-cycle
-    /// cap in Push and rigid velocity projection in Relax).
+    /// Zero selects the shared structural joint preset in Push and rigid velocity
+    /// projection in Relax.
     pub hertz: f32,
     /// Damping ratio.
     pub zeta: f32,

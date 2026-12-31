@@ -335,7 +335,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let swept = swept_points(&da.shape, initial, arm, path.points());
                 let scan_static = da.is_sensor
                     || slot.flags() & body_flags::IS_BULLET != 0
-                    || swept.travel >= sweep_threshold(&da.shape, self.s.config);
+                    || swept.travel >= path_threshold(&da.shape, self.s.config);
                 if !scan_static && moving.is_empty() {
                     continue;
                 }
@@ -556,6 +556,50 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
 
+    pub(in crate::world) fn stage_ordered_joint_sweeps(
+        &mut self,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
+        dt: f32,
+    ) -> Res {
+        let prev_contacts = self.s.contacts.pairs.len();
+        let awake = &self.s.sets.awake_set;
+        let len = awake.sims.len();
+        self.broad.ccd.states.resize(len, BodyState3d::default());
+        if hooks.is_some() {
+            self.broad.ccd.order_sources(&awake.sims);
+        }
+        for rank in 0..len {
+            let i = if hooks.is_some() {
+                self.broad.ccd.ordered_sources[rank]
+            } else {
+                rank
+            };
+            let b = self.s.sets.awake_set.sims[i];
+            let mut v = self.s.sets.awake_set.states[i];
+            if v.flags == 0
+                && Self::body_needs_sweep(
+                    &b,
+                    &v,
+                    self.s.slot(b.id)?,
+                    &self.s.shapes,
+                    &self.solver,
+                    dt,
+                )
+            {
+                self.sweep(&b, &mut v, filter, hooks)?;
+            }
+            self.broad.ccd.states[i] = v;
+        }
+        trim_joint_paths(&self.s, &self.solver, &mut self.broad.ccd)?;
+        ::core::mem::swap(
+            &mut self.s.sets.awake_set.states,
+            &mut self.broad.ccd.states,
+        );
+        self.finalize_ccd_contacts(prev_contacts);
+        Ok(())
+    }
+
     // The ordinary CCD stage cleared moving targets and initialized solid_time.
     // Keep the tick-start scene immutable until all searches and responses finish.
     pub(in crate::world) fn stage_static_sweeps(
@@ -603,6 +647,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             },
         )?;
+        if !self.solver.tracks.bullets {
+            trim_joint_paths(&self.s, &self.solver, scratch)?;
+        }
         // Publish the first and optional sliding impact together in awake order.
         let prev_contacts = self.s.contacts.pairs.len();
         for result in &scratch.static_impacts {
@@ -1272,4 +1319,75 @@ pub(super) fn sample_path(
     let (end, rot) = path[index - 1];
     let alpha = t * path.len() as f32 - (index - 1) as f32;
     (p + (end - p) * alpha, rotate_by(q, turn(q, rot), alpha))
+}
+
+// An isolated static TOI can stop one end of a rigid joint while its
+// neighbor advances a full tick. Trim only unimpeded trajectories, never
+// move an impact witness or extrapolate beyond a certified interval.
+fn trim_joint_paths<P: WorldPos3>(s: &State<P>, solver: &Scratch, scratch: &mut CcdScratch) -> Res {
+    if s.links.is_empty() || !scratch.solid_time.iter().any(|&t| t < 1.) {
+        return Ok(());
+    }
+    let awake = &s.sets.awake_set;
+    // One pass in each direction propagates stops along ordered chains with
+    // bounded work even for loops. Each free endpoint can be trimmed once.
+    for link in s.links.iter().rev().chain(&s.links) {
+        let d = &link.desc;
+        if d.hertz != 0.
+            || !matches!(
+                d.kind,
+                JointKind3d::Spherical
+                    | JointKind3d::Revolute(..)
+                    | JointKind3d::Fixed
+                    | JointKind3d::SwingTwist(_)
+            )
+        {
+            continue;
+        }
+        let (a, b) = (s.slot(d.body_a)?, s.slot(d.body_b)?);
+        if [a, b]
+            .iter()
+            .any(|slot| slot.set_index != SET_AWAKE || slot.body_type() != BodyType::Dynamic)
+        {
+            continue;
+        }
+        let mut i = a.local_index as usize;
+        let mut j = b.local_index as usize;
+        let mut ra = d.frame.local_anchor_a;
+        let mut rb = d.frame.local_anchor_b;
+        if scratch.solid_time[j] < scratch.solid_time[i] {
+            ::core::mem::swap(&mut i, &mut j);
+            ::core::mem::swap(&mut ra, &mut rb);
+        }
+        let t = scratch.solid_time[i];
+        if t >= 1. || scratch.solid_time[j] < 1. {
+            continue;
+        }
+        let (a, b) = (&awake.sims[i], &awake.sims[j]);
+        let va = scratch.states[i];
+        let vb = scratch.states[j];
+        if va.flags != 0 || vb.flags != 0 {
+            continue;
+        }
+        let fixed = va.delta_pos + va.delta_rot.rotate(a.rotation.rotate(ra - a.center));
+        let arm = b.rotation.rotate(rb - b.center);
+        let base = b.com_delta(a) - fixed;
+        let gap = |p: Vec3, q: Quat| (base + p + q.rotate(arm)).length_squared();
+        let current = gap(vb.delta_pos, vb.delta_rot);
+        if current <= s.config.linear_slop * s.config.linear_slop {
+            continue;
+        }
+        let path = solver.path(j);
+        let mut k = 1;
+        while k < path.len() && k as f32 / (path.len() as f32) < t {
+            k += 1;
+        }
+        let (p, q) = sample_path(path, k, t, vb.delta_pos, vb.delta_rot);
+        if gap(p, q) < current {
+            scratch.states[j].delta_pos = p;
+            scratch.states[j].delta_rot = q;
+            scratch.solid_time[j] = t;
+        }
+    }
+    Ok(())
 }
