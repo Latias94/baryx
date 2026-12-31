@@ -7,7 +7,7 @@ use PhysicsError::{CapacityExceeded, DegenerateShape, NonFinite};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use baryx_foundation::{
     error::PhysicsError,
-    math::{DVec3, SymMat3, Vec3, abs_f32, max_f32, min_f32},
+    math::{Aabb3, DVec3, SymMat3, Vec3, abs_f32, max_f32, min_f32},
     simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
 };
 
@@ -45,6 +45,17 @@ pub struct HullFace {
     /// Number of boundary edges.
     pub edge_count: u16,
 }
+/// One representative per twin pair, in increasing half-edge order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HullEdge {
+    pub origin: u16,
+    pub twin_origin: u16,
+    pub face0: u16,
+    pub face1: u16,
+    pub half_edge_id: u16,
+    pub cos_dihedral: f32,
+}
+
 /// Immutable polyhedral core plus a spherical collision margin.
 #[derive(Clone, Debug)]
 pub struct ConvexHull3d {
@@ -53,6 +64,12 @@ pub struct ConvexHull3d {
     soa_y: Vec<f32>,
     soa_z: Vec<f32>,
     planes: Vec<Plane3>,
+    face_nx: Vec<f32>,
+    face_ny: Vec<f32>,
+    face_nz: Vec<f32>,
+    face_offset: Vec<f32>,
+    pub(crate) aabb: Aabb3,
+    pub(crate) edges: Vec<HullEdge>,
     faces: Vec<HullFace>,
     half_edges: Vec<HullHalfEdge>,
     edge_ids: Vec<u16>,
@@ -359,14 +376,24 @@ impl ConvexHull3d {
             half_edges[i].twin = *directed.get(&(b, a)).ok_or(DegenerateShape)? as u16
         }
         let mut edge_ids = vec![0u16; half_edges.len()];
-        let mut next_edge_id = 0usize;
+        let mut edges = Vec::with_capacity(count / 2);
         for i in 0..half_edges.len() {
             let twin = half_edges[i].twin as usize;
             if i < twin {
-                let id = next_edge_id as u16;
+                let id = edges.len() as u16;
                 edge_ids[i] = id;
                 edge_ids[twin] = id;
-                next_edge_id += 1;
+                let (a, b) = (half_edges[i], half_edges[twin]);
+                edges.push(HullEdge {
+                    origin: a.origin,
+                    twin_origin: b.origin,
+                    face0: a.face,
+                    face1: b.face,
+                    half_edge_id: i as u16,
+                    cos_dihedral: planes[a.face as usize]
+                        .normal
+                        .dot(planes[b.face as usize].normal),
+                });
             }
         }
         let is_canonical_box = vertices.len() == 8
@@ -409,7 +436,20 @@ impl ConvexHull3d {
             data.resize(padded, data[0]);
             data
         };
+        let pack_face = |get: fn(Plane3) -> f32| {
+            let mut data: Vec<_> = planes.iter().copied().map(get).collect();
+            data.resize(planes.len().next_multiple_of(8), 0.0);
+            data
+        };
         Ok(Self {
+            face_nx: pack_face(|p| p.normal.x),
+            face_ny: pack_face(|p| p.normal.y),
+            face_nz: pack_face(|p| p.normal.z),
+            face_offset: pack_face(|p| p.offset),
+            edges,
+            aabb: vertices
+                .iter()
+                .fold(Aabb3::EMPTY, |bounds, &v| bounds.union(Aabb3::new(v, v))),
             soa_x: pack(|v| v.x),
             soa_y: pack(|v| v.y),
             soa_z: pack(|v| v.z),
@@ -550,6 +590,10 @@ impl ConvexHull3d {
             f2
         }
     }
+    pub(crate) fn face_dots<const PLANES: bool>(&self, d: Vec3, mode: SimdMode, out: &mut [f32]) {
+        dispatch_simd(SimdLevel::resolve(mode), FaceDots::<PLANES>(self, d, out));
+    }
+
     /// Maximizes the local dot product, taking the first vertex on exact ties.
     pub fn support_vertex_simd(&self, dir: Vec3, mode: SimdMode) -> (usize, Vec3) {
         let i = if !dir.is_finite() {
@@ -615,6 +659,25 @@ fn check_edge_widths(
     }
     Ok(())
 }
+struct FaceDots<'a, const PLANES: bool>(&'a ConvexHull3d, Vec3, &'a mut [f32]);
+impl<const PLANES: bool> SimdDispatch for FaceDots<'_, PLANES> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        let Self(h, d, out) = self;
+        for i in (0..h.face_nx.len()).step_by(S::LANES) {
+            let x = s.mul(s.load_f32s(&h.face_nx[i..]), s.splat_f32(d.x));
+            let y = s.mul(s.load_f32s(&h.face_ny[i..]), s.splat_f32(d.y));
+            let z = s.mul(s.load_f32s(&h.face_nz[i..]), s.splat_f32(d.z));
+            let mut dot = s.add(s.add(x, y), z);
+            if PLANES {
+                dot = s.sub(dot, s.load_f32s(&h.face_offset[i..]));
+            }
+            s.store_f32s(dot, &mut out[i..]);
+        }
+    }
+}
+
 struct Support<'a>(&'a ConvexHull3d, Vec3);
 impl SimdDispatch for Support<'_> {
     type Output = usize;
