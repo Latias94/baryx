@@ -92,6 +92,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         body.first_shape = index;
         self.commit_fixture_mass(body_id, body);
+        self.islands.box_cache.axes.clear();
         Arc::make_mut(&mut self.shape_revision);
         self.shapes[s_idx] = shape;
         self.finish_attach(body_id, body_type, 1);

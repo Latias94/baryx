@@ -480,3 +480,62 @@ fn polygon_pile_is_bit_exact_and_allocation_free_after_warmup() {
         }
     }
 }
+
+#[test]
+fn polygon_delta_merge_and_axis_replay_allocate_nothing() {
+    crate::measure();
+    let mut w = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let poly = ShapeDesc2d::new(Shape2d::Polygon(
+        Box2d::try_new(Vec2::splat(0.5)).unwrap().to_polygon(),
+    ));
+    let mut movers = Vec::new();
+    for i in 0..16 {
+        let p = Vec2::X * (i as f32 * 5.);
+        for offset in [0., 2.] {
+            let b = w
+                .create_body(BodyDesc2d::static_at(p + Vec2::X * offset))
+                .unwrap();
+            w.attach_shape(b, poly.clone()).unwrap();
+        }
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(p + Vec2::Y * 1.03))
+            .unwrap();
+        w.attach_shape(b, poly.clone()).unwrap();
+        movers.push((b, p));
+    }
+    let mut snap = World2dSnapshot::default();
+    let mut cycle = || {
+        for x in [0., 0.125, 2., 2.125] {
+            for &(b, p) in &movers {
+                w.set_body_transform(
+                    b,
+                    Transform2 {
+                        p: p + Vec2::new(x, 1.03),
+                        ..Transform2::IDENTITY
+                    },
+                )
+                .unwrap();
+            }
+            w.step(DT).unwrap();
+            w.step(DT).unwrap();
+        }
+        w.capture_snapshot(&mut snap);
+        w.restore_snapshot(&snap).unwrap();
+        w.step(DT).unwrap();
+    };
+    for _ in 0..4 {
+        cycle();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..4 {
+        cycle();
+    }
+    assert_eq!(crate::ALLOC.counts(), before);
+}

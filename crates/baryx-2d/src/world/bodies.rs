@@ -247,6 +247,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         self.custom.remove_body(body_id);
         self.cancel_target(body_id);
+        self.islands.box_cache.axes.clear();
         Arc::make_mut(&mut self.shape_revision);
         // Detach owned shapes in O(k) via intrusive per-body shape list.
         let mut s_cursor = self.bodies[b_idx].first_shape;

@@ -208,3 +208,100 @@ fn signed_zero_bounds_match_on_every_axis() {
         }
     }
 }
+
+#[test]
+fn prepared_simd_matches_scalar_faces_and_clipping_bits() {
+    use baryx_foundation::simd::{SimdLevel, SimdMode};
+    let polys: alloc::vec::Vec<_> = shapes()
+        .into_iter()
+        .filter(|s| matches!(s, Shape2d::Polygon(p) if matches!(p.count,4|6|8)))
+        .map(|s| ValidatedShape2d::try_new(s).unwrap())
+        .collect();
+    let pose = |x, y, angle| Transform2 {
+        p: Vec2::new(x, y),
+        q: Rot2::from_radians(angle),
+    };
+    let a = pose(-0., 0., -0.);
+    for left in &polys {
+        let ra = prepare_polygon_2d(left, a.q).unwrap();
+        for right in &polys {
+            for mode in [
+                SimdMode::Scalar4,
+                SimdMode::Wide4,
+                #[cfg(target_arch = "x86_64")]
+                SimdMode::Avx2,
+            ] {
+                let level = SimdLevel::resolve(mode);
+                let mut hint = 0;
+                // Parallel supports tie. A separation of 0.05 is the crossover
+                // of equal A/B separations and the reference-face bias.
+                for b in [
+                    pose(1.2, 0., 0.),
+                    pose(1., -0., 0.),
+                    pose(1.0_f32.next_down(), 0., 0.),
+                    pose(1.0_f32.next_up(), 0., 0.),
+                    pose(1.05_f32.next_down(), 0., 0.),
+                    pose(1.05, 0., 0.),
+                    pose(1.05_f32.next_up(), 0., 0.),
+                    pose(-0., 0., -0.),
+                    pose(0.72, 0.4, 0.721),
+                    pose(-0.13, -0.88, -0.142),
+                    pose(0.8, 0.8, 1.3),
+                ] {
+                    let rb = prepare_polygon_2d(right, b.q).unwrap();
+                    for margin in [0., 0.02, 0.0625] {
+                        let oracle = words(collide_validated_shapes_2d(left, a, right, b, margin));
+                        for h in [&mut hint, &mut 0, &mut 255] {
+                            let got =
+                                collide_prepared_cached_2d(&ra, a.p, &rb, b.p, margin, level, h);
+                            assert_eq!(oracle, words(got), "{mode:?} {b:?} {margin}");
+                            if got.point_count != 0 {
+                                assert_eq!(*h, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_b_face_short_circuits_before_a_and_retests_strict_limit() {
+    use baryx_foundation::simd::SimdLevel;
+    let shape = ValidatedShape2d::try_new(Shape2d::Polygon(
+        Box2d::try_new(Vec2::splat(0.5)).unwrap().to_polygon(),
+    ))
+    .unwrap();
+    let p = prepare_polygon_2d(&shape, Rot2::IDENTITY).unwrap();
+    let collide = |delta, hint: &mut u8| {
+        collide_prepared_cached_2d(
+            &p,
+            Vec2::ZERO,
+            &p,
+            delta,
+            0.03125,
+            SimdLevel::detect(),
+            hint,
+        )
+    };
+    // Both A-right and B-left separate. Full SAT always returns A first,
+    // so retaining B proves each warm query stopped before the full scan.
+    let mut warm = 12;
+    let mut hits = 0;
+    for i in 0..64 {
+        let delta = Vec2::new(1.03125_f32.next_up(), i as f32 / 128.);
+        let mut cold = 0;
+        assert_eq!(
+            words(collide(delta, &mut cold)),
+            words(collide(delta, &mut warm))
+        );
+        assert_eq!(cold, 2);
+        hits += usize::from(warm == 12);
+    }
+    assert_eq!(hits, 64);
+    assert_eq!(collide(Vec2::Y * 1.04, &mut warm).point_count, 0);
+    assert_eq!(warm, 3);
+    assert_eq!(collide(Vec2::Y * 1.03125, &mut warm).point_count, 2);
+    assert_eq!(warm, 0);
+}

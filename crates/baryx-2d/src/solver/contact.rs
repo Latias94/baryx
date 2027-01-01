@@ -2,6 +2,21 @@
 
 use super::*;
 
+#[inline(always)]
+fn accumulate<S: Simd>(
+    s: S,
+    point: &mut SimdContactPoint2d,
+    off: usize,
+    old: S::F32s,
+    delta: S::F32s,
+) -> S::F32s {
+    let next = s.add(old, delta);
+    let total = s.add(s.load_f32s(&point.total_normal_impulse[off..]), delta);
+    s.store_f32s(next, &mut point.normal_impulse[off..]);
+    s.store_f32s(total, &mut point.total_normal_impulse[off..]);
+    next
+}
+
 /// Apply the previous substep's normal, tangent and rolling impulses together.
 pub(super) struct WarmStart2dKernel<'a> {
     pub(super) static_a: bool,
@@ -50,7 +65,8 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
                     };
                     let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
-                    for pt in &mut batch.points {
+                    let count = batch.point_count();
+                    for pt in &mut batch.points[..count] {
                         let pn = s.load_f32s(&pt.normal_impulse[off..]);
                         let prev_tot = s.load_f32s(&pt.total_normal_impulse[off..]);
                         s.store_f32s(s.add(prev_tot, pn), &mut pt.total_normal_impulse[off..]);
@@ -257,16 +273,8 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     let ray0 = s.load_f32s(&batch.points[0].r_ay[off..]);
                     let rbx0 = s.load_f32s(&batch.points[0].r_bx[off..]);
                     let rby0 = s.load_f32s(&batch.points[0].r_by[off..]);
-                    let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
-                    let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
-                    let rbx1 = s.load_f32s(&batch.points[1].r_bx[off..]);
-                    let rby1 = s.load_f32s(&batch.points[1].r_by[off..]);
-
                     let rn_a0 = s.sub(s.mul(rax0, ny), s.mul(ray0, nx));
                     let rn_b0 = s.sub(s.mul(rbx0, ny), s.mul(rby0, nx));
-                    let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
-                    let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
-
                     let sep0 = s.load_f32s(&batch.points[0].separation[off..]);
                     let spec0 = s.cmp_gt(sep0, zero);
                     let vb0 = s.select(
@@ -280,94 +288,91 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     let ms0 = s.select(spec0, one, soft_ms);
                     let is0 = s.select(spec0, zero, soft_is);
 
-                    let sep1 = s.load_f32s(&batch.points[1].separation[off..]);
-                    let spec1 = s.cmp_gt(sep1, zero);
-                    let vb1 = s.select(
-                        spec1,
-                        s.mul(sep1, inv_h_v),
-                        s.max(
-                            s.mul(s.mul(soft_ms, bias_rate), s.min(sep1, zero)),
-                            neg_max_push,
-                        ),
-                    );
-                    let ms1 = s.select(spec1, one, soft_ms);
-                    let is1 = s.select(spec1, zero, soft_is);
-
                     let n_mass0 = s.load_f32s(&batch.points[0].normal_mass[off..]);
-                    let n_mass1 = s.load_f32s(&batch.points[1].normal_mass[off..]);
                     let old0 = s.load_f32s(&batch.points[0].normal_impulse[off..]);
-                    let old1 = s.load_f32s(&batch.points[1].normal_impulse[off..]);
-
                     let dvx = s.sub(v_bx, v_ax);
                     let dvy = s.sub(v_by, v_ay);
                     let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
                     let vn0 = s.sub(s.add(vnc, s.mul(w_b, rn_b0)), s.mul(w_a, rn_a0));
-                    let vn1 = s.sub(s.add(vnc, s.mul(w_b, rn_b1)), s.mul(w_a, rn_a1));
-
-                    let k00 = s.load_f32s(&batch.k00[off..]);
-                    let k01 = s.load_f32s(&batch.k01[off..]);
-                    let k11 = s.load_f32s(&batch.k11[off..]);
-                    let inv_det = s.load_f32s(&batch.inv_det[off..]);
-                    let use_block = s.cmp_gt(inv_det, zero);
-                    let ka0 = s.add(s.mul(k00, old0), s.mul(k01, old1));
-                    let ka1 = s.add(s.mul(k01, old0), s.mul(k11, old1));
-                    let b0 = s.sub(s.mul(ms0, s.sub(ka0, vn0)), vb0);
-                    let b1 = s.sub(s.mul(ms1, s.sub(ka1, vn1)), vb1);
-                    let (blk_x0, blk_x1) = solve_block_lcp_2x2_simd(
-                        s, k00, k01, k11, n_mass0, n_mass1, inv_det, b0, b1,
-                    );
-                    let blk_d0 = s.sub(blk_x0, old0);
-                    let blk_d1 = s.sub(blk_x1, old1);
-
-                    // Sequential 1-point fallback for 1-point or ill-conditioned lanes.
-                    let (imp0, imp1) = if !batch.simple_block && s.any_true(s.mask_not(use_block)) {
-                        let seq_d0 = s.max(
+                    let sequential = || {
+                        s.max(
                             s.sub(
                                 s.mul(s.neg(n_mass0), s.add(s.mul(ms0, vn0), vb0)),
                                 s.mul(is0, old0),
                             ),
                             s.neg(old0),
-                        );
-                        let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
-                        let seq_d1 = s.max(
-                            s.sub(
-                                s.mul(s.neg(n_mass1), s.add(s.mul(ms1, vn1_after), vb1)),
-                                s.mul(is1, old1),
-                            ),
-                            s.neg(old1),
-                        );
-
-                        (
-                            s.select(use_block, blk_d0, seq_d0),
-                            s.select(use_block, blk_d1, seq_d1),
                         )
-                    } else {
-                        (blk_d0, blk_d1)
                     };
 
-                    s.store_f32s(
-                        s.add(old0, imp0),
-                        &mut batch.points[0].normal_impulse[off..],
-                    );
-                    s.store_f32s(
-                        s.add(
-                            s.load_f32s(&batch.points[0].total_normal_impulse[off..]),
-                            imp0,
-                        ),
-                        &mut batch.points[0].total_normal_impulse[off..],
-                    );
-                    s.store_f32s(
-                        s.add(old1, imp1),
-                        &mut batch.points[1].normal_impulse[off..],
-                    );
-                    s.store_f32s(
-                        s.add(
-                            s.load_f32s(&batch.points[1].total_normal_impulse[off..]),
-                            imp1,
-                        ),
-                        &mut batch.points[1].total_normal_impulse[off..],
-                    );
+                    let (imp0, imp1, rn_a1, rn_b1) = if batch.single {
+                        (sequential(), zero, zero, zero)
+                    } else {
+                        let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
+                        let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
+                        let rbx1 = s.load_f32s(&batch.points[1].r_bx[off..]);
+                        let rby1 = s.load_f32s(&batch.points[1].r_by[off..]);
 
+                        let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
+                        let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
+
+                        let sep1 = s.load_f32s(&batch.points[1].separation[off..]);
+                        let spec1 = s.cmp_gt(sep1, zero);
+                        let vb1 = s.select(
+                            spec1,
+                            s.mul(sep1, inv_h_v),
+                            s.max(
+                                s.mul(s.mul(soft_ms, bias_rate), s.min(sep1, zero)),
+                                neg_max_push,
+                            ),
+                        );
+                        let ms1 = s.select(spec1, one, soft_ms);
+                        let is1 = s.select(spec1, zero, soft_is);
+
+                        let n_mass1 = s.load_f32s(&batch.points[1].normal_mass[off..]);
+                        let old1 = s.load_f32s(&batch.points[1].normal_impulse[off..]);
+
+                        let vn1 = s.sub(s.add(vnc, s.mul(w_b, rn_b1)), s.mul(w_a, rn_a1));
+
+                        let k00 = s.load_f32s(&batch.k00[off..]);
+                        let k01 = s.load_f32s(&batch.k01[off..]);
+                        let k11 = s.load_f32s(&batch.k11[off..]);
+                        let inv_det = s.load_f32s(&batch.inv_det[off..]);
+                        let use_block = s.cmp_gt(inv_det, zero);
+                        let ka0 = s.add(s.mul(k00, old0), s.mul(k01, old1));
+                        let ka1 = s.add(s.mul(k01, old0), s.mul(k11, old1));
+                        let b0 = s.sub(s.mul(ms0, s.sub(ka0, vn0)), vb0);
+                        let b1 = s.sub(s.mul(ms1, s.sub(ka1, vn1)), vb1);
+                        let (blk_x0, blk_x1) = solve_block_lcp_2x2_simd(
+                            s, k00, k01, k11, n_mass0, n_mass1, inv_det, b0, b1,
+                        );
+                        let blk_d0 = s.sub(blk_x0, old0);
+                        let blk_d1 = s.sub(blk_x1, old1);
+
+                        // Sequential 1-point fallback for ill-conditioned two-point lanes.
+                        let (imp0, imp1) =
+                            if !batch.simple_block && s.any_true(s.mask_not(use_block)) {
+                                let seq_d0 = sequential();
+                                let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
+                                let seq_d1 = s.max(
+                                    s.sub(
+                                        s.mul(s.neg(n_mass1), s.add(s.mul(ms1, vn1_after), vb1)),
+                                        s.mul(is1, old1),
+                                    ),
+                                    s.neg(old1),
+                                );
+
+                                (
+                                    s.select(use_block, blk_d0, seq_d0),
+                                    s.select(use_block, blk_d1, seq_d1),
+                                )
+                            } else {
+                                (blk_d0, blk_d1)
+                            };
+
+                        accumulate(s, &mut batch.points[1], off, old1, imp1);
+                        (imp0, imp1, rn_a1, rn_b1)
+                    };
+                    accumulate(s, &mut batch.points[0], off, old0, imp0);
                     let imp_sum = s.add(imp0, imp1);
                     let px = s.mul(imp_sum, nx);
                     let py = s.mul(imp_sum, ny);
@@ -486,16 +491,8 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     let ray0 = s.load_f32s(&batch.points[0].r_ay[off..]);
                     let rbx0 = s.load_f32s(&batch.points[0].r_bx[off..]);
                     let rby0 = s.load_f32s(&batch.points[0].r_by[off..]);
-                    let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
-                    let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
-                    let rbx1 = s.load_f32s(&batch.points[1].r_bx[off..]);
-                    let rby1 = s.load_f32s(&batch.points[1].r_by[off..]);
-
                     let rn_a0 = s.sub(s.mul(rax0, ny), s.mul(ray0, nx));
                     let rn_b0 = s.sub(s.mul(rbx0, ny), s.mul(rby0, nx));
-                    let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
-                    let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
-
                     let (srax0, sray0, srbx0, srby0) = if batch.shared_arms {
                         (rax0, ray0, rbx0, rby0)
                     } else {
@@ -520,89 +517,89 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     s.store_f32s(sep0, &mut batch.points[0].separation[off..]);
                     let sb0 = s.select(s.cmp_gt(sep0, zero), s.mul(sep0, inv_h_v), zero);
 
-                    let (srax1, sray1, srbx1, srby1) = if batch.shared_arms {
-                        (rax1, ray1, rbx1, rby1)
-                    } else {
-                        let arms = &self.cold[batch.index].arms[1];
-                        (
-                            s.load_f32s(&arms.r_ax[off..]),
-                            s.load_f32s(&arms.r_ay[off..]),
-                            s.load_f32s(&arms.r_bx[off..]),
-                            s.load_f32s(&arms.r_by[off..]),
-                        )
-                    };
-                    let rot_ax1 = s.sub(s.mul(qac, srax1), s.mul(qas, sray1));
-                    let rot_ay1 = s.add(s.mul(qas, srax1), s.mul(qac, sray1));
-                    let rot_bx1 = s.sub(s.mul(qbc, srbx1), s.mul(qbs, srby1));
-                    let rot_by1 = s.add(s.mul(qbs, srbx1), s.mul(qbc, srby1));
-                    let dsx1 = s.add(dpx, s.sub(rot_bx1, rot_ax1));
-                    let dsy1 = s.add(dpy, s.sub(rot_by1, rot_ay1));
-                    let sep1 = s.add(
-                        s.load_f32s(&batch.points[1].base_sep[off..]),
-                        s.add(s.mul(dsx1, nx), s.mul(dsy1, ny)),
-                    );
-                    s.store_f32s(sep1, &mut batch.points[1].separation[off..]);
-                    let sb1 = s.select(s.cmp_gt(sep1, zero), s.mul(sep1, inv_h_v), zero);
-
                     let n_mass0 = s.load_f32s(&batch.points[0].normal_mass[off..]);
-                    let n_mass1 = s.load_f32s(&batch.points[1].normal_mass[off..]);
                     let old0 = s.load_f32s(&batch.points[0].normal_impulse[off..]);
-                    let old1 = s.load_f32s(&batch.points[1].normal_impulse[off..]);
-
                     let dvx = s.sub(v_bx, v_ax);
                     let dvy = s.sub(v_by, v_ay);
                     let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
                     let vn0 = s.sub(s.add(vnc, s.mul(w_b, rn_b0)), s.mul(w_a, rn_a0));
-                    let vn1 = s.sub(s.add(vnc, s.mul(w_b, rn_b1)), s.mul(w_a, rn_a1));
+                    let sequential = || s.max(s.mul(s.neg(n_mass0), s.add(vn0, sb0)), s.neg(old0));
 
-                    let k00 = s.load_f32s(&batch.k00[off..]);
-                    let k01 = s.load_f32s(&batch.k01[off..]);
-                    let k11 = s.load_f32s(&batch.k11[off..]);
-                    let inv_det = s.load_f32s(&batch.inv_det[off..]);
-                    let use_block = s.cmp_gt(inv_det, zero);
-                    let ka0 = s.add(s.mul(k00, old0), s.mul(k01, old1));
-                    let ka1 = s.add(s.mul(k01, old0), s.mul(k11, old1));
-                    let b0 = s.sub(s.sub(ka0, vn0), sb0);
-                    let b1 = s.sub(s.sub(ka1, vn1), sb1);
-                    let (blk_x0, blk_x1) = solve_block_lcp_2x2_simd(
-                        s, k00, k01, k11, n_mass0, n_mass1, inv_det, b0, b1,
-                    );
-                    let blk_d0 = s.sub(blk_x0, old0);
-                    let blk_d1 = s.sub(blk_x1, old1);
-
-                    let (imp0, imp1) = if !batch.simple_block && s.any_true(s.mask_not(use_block)) {
-                        let seq_d0 = s.max(s.mul(s.neg(n_mass0), s.add(vn0, sb0)), s.neg(old0));
-                        let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
-                        let seq_d1 =
-                            s.max(s.mul(s.neg(n_mass1), s.add(vn1_after, sb1)), s.neg(old1));
-
-                        (
-                            s.select(use_block, blk_d0, seq_d0),
-                            s.select(use_block, blk_d1, seq_d1),
-                        )
+                    let mut next1 = zero;
+                    let (imp0, imp1, rn_a1, rn_b1) = if batch.single {
+                        (sequential(), zero, zero, zero)
                     } else {
-                        (blk_d0, blk_d1)
+                        let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
+                        let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
+                        let rbx1 = s.load_f32s(&batch.points[1].r_bx[off..]);
+                        let rby1 = s.load_f32s(&batch.points[1].r_by[off..]);
+
+                        let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
+                        let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
+
+                        let (srax1, sray1, srbx1, srby1) = if batch.shared_arms {
+                            (rax1, ray1, rbx1, rby1)
+                        } else {
+                            let arms = &self.cold[batch.index].arms[1];
+                            (
+                                s.load_f32s(&arms.r_ax[off..]),
+                                s.load_f32s(&arms.r_ay[off..]),
+                                s.load_f32s(&arms.r_bx[off..]),
+                                s.load_f32s(&arms.r_by[off..]),
+                            )
+                        };
+                        let rot_ax1 = s.sub(s.mul(qac, srax1), s.mul(qas, sray1));
+                        let rot_ay1 = s.add(s.mul(qas, srax1), s.mul(qac, sray1));
+                        let rot_bx1 = s.sub(s.mul(qbc, srbx1), s.mul(qbs, srby1));
+                        let rot_by1 = s.add(s.mul(qbs, srbx1), s.mul(qbc, srby1));
+                        let dsx1 = s.add(dpx, s.sub(rot_bx1, rot_ax1));
+                        let dsy1 = s.add(dpy, s.sub(rot_by1, rot_ay1));
+                        let sep1 = s.add(
+                            s.load_f32s(&batch.points[1].base_sep[off..]),
+                            s.add(s.mul(dsx1, nx), s.mul(dsy1, ny)),
+                        );
+                        s.store_f32s(sep1, &mut batch.points[1].separation[off..]);
+                        let sb1 = s.select(s.cmp_gt(sep1, zero), s.mul(sep1, inv_h_v), zero);
+
+                        let n_mass1 = s.load_f32s(&batch.points[1].normal_mass[off..]);
+                        let old1 = s.load_f32s(&batch.points[1].normal_impulse[off..]);
+
+                        let vn1 = s.sub(s.add(vnc, s.mul(w_b, rn_b1)), s.mul(w_a, rn_a1));
+
+                        let k00 = s.load_f32s(&batch.k00[off..]);
+                        let k01 = s.load_f32s(&batch.k01[off..]);
+                        let k11 = s.load_f32s(&batch.k11[off..]);
+                        let inv_det = s.load_f32s(&batch.inv_det[off..]);
+                        let use_block = s.cmp_gt(inv_det, zero);
+                        let ka0 = s.add(s.mul(k00, old0), s.mul(k01, old1));
+                        let ka1 = s.add(s.mul(k01, old0), s.mul(k11, old1));
+                        let b0 = s.sub(s.sub(ka0, vn0), sb0);
+                        let b1 = s.sub(s.sub(ka1, vn1), sb1);
+                        let (blk_x0, blk_x1) = solve_block_lcp_2x2_simd(
+                            s, k00, k01, k11, n_mass0, n_mass1, inv_det, b0, b1,
+                        );
+                        let blk_d0 = s.sub(blk_x0, old0);
+                        let blk_d1 = s.sub(blk_x1, old1);
+
+                        let (imp0, imp1) =
+                            if !batch.simple_block && s.any_true(s.mask_not(use_block)) {
+                                let seq_d0 = sequential();
+                                let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
+                                let seq_d1 = s
+                                    .max(s.mul(s.neg(n_mass1), s.add(vn1_after, sb1)), s.neg(old1));
+
+                                (
+                                    s.select(use_block, blk_d0, seq_d0),
+                                    s.select(use_block, blk_d1, seq_d1),
+                                )
+                            } else {
+                                (blk_d0, blk_d1)
+                            };
+
+                        next1 = accumulate(s, &mut batch.points[1], off, old1, imp1);
+                        (imp0, imp1, rn_a1, rn_b1)
                     };
-                    let next0 = s.add(old0, imp0);
-                    let next1 = s.add(old1, imp1);
-
-                    s.store_f32s(next0, &mut batch.points[0].normal_impulse[off..]);
-                    s.store_f32s(
-                        s.add(
-                            s.load_f32s(&batch.points[0].total_normal_impulse[off..]),
-                            imp0,
-                        ),
-                        &mut batch.points[0].total_normal_impulse[off..],
-                    );
-                    s.store_f32s(next1, &mut batch.points[1].normal_impulse[off..]);
-                    s.store_f32s(
-                        s.add(
-                            s.load_f32s(&batch.points[1].total_normal_impulse[off..]),
-                            imp1,
-                        ),
-                        &mut batch.points[1].total_normal_impulse[off..],
-                    );
-
+                    let next0 = accumulate(s, &mut batch.points[0], off, old0, imp0);
                     let imp_sum = s.add(imp0, imp1);
                     let px = s.mul(imp_sum, nx);
                     let py = s.mul(imp_sum, ny);
@@ -630,7 +627,8 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                         w_b = s.add(w_b, s.mul(i_b, d_roll));
                     }
                     // Coulomb tangent friction per contact point.
-                    for pt in &mut batch.points {
+                    let count = batch.point_count();
+                    for pt in &mut batch.points[..count] {
                         let rax = s.load_f32s(&pt.r_ax[off..]);
                         let ray = s.load_f32s(&pt.r_ay[off..]);
                         let rbx = s.load_f32s(&pt.r_bx[off..]);

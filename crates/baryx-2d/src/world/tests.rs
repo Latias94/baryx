@@ -1452,5 +1452,6 @@ fn quarantine_rebuild_keeps_vetoed_body_awake_at_zero_threshold() {
     assert_eq!(w.body_sleep_time(b), Some(0.));
 }
 
+mod finale;
 mod fixture_edits;
 mod symmetry;

@@ -36,8 +36,59 @@ impl Fixture {
     }
 }
 
+// Candidate ordinals can shift even without a fat-pair change. Merge the
+// previous sorted keys once so workers only touch disjoint byte slices.
+#[derive(Clone, Debug, Default)]
+pub(super) struct AxisCache {
+    keys: Vec<(u32, u32)>,
+    pub faces: Vec<u8>,
+    next: Vec<u8>,
+}
+impl AxisCache {
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.faces.clear();
+        self.next.clear();
+    }
+    pub fn reserve(&mut self, n: usize) -> Result<(), PhysicsError> {
+        self.keys
+            .try_reserve(n.saturating_sub(self.keys.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        for v in [&mut self.faces, &mut self.next] {
+            v.try_reserve(n.saturating_sub(v.len()))
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+        }
+        Ok(())
+    }
+    pub fn align(&mut self, pairs: &[(u32, u32)]) {
+        if pairs == self.keys {
+            return;
+        }
+        if self.reserve(pairs.len()).is_err() {
+            self.clear();
+            return;
+        }
+        self.next.clear();
+        let mut old = 0;
+        for key in pairs {
+            while old < self.keys.len() && self.keys[old] < *key {
+                old += 1;
+            }
+            self.next.push(if self.keys.get(old) == Some(key) {
+                self.faces[old]
+            } else {
+                0
+            });
+        }
+        core::mem::swap(&mut self.faces, &mut self.next);
+        self.keys.clear();
+        self.keys.extend_from_slice(pairs);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Cache {
+    pub axes: AxisCache,
     stamps: Vec<u32>,
     generation: u32,
     pub patches: Vec<CachedPatch>,
@@ -45,6 +96,7 @@ pub(super) struct Cache {
 }
 impl Cache {
     pub fn reset(&mut self) {
+        self.axes.clear();
         self.stamps.clear();
         self.patches.clear();
         self.rotations.clear();
@@ -75,9 +127,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return (0, 0);
         }
         fixtures.resize(self.shapes.len(), None);
-        if Pos::DOUBLE {
-            return (0, 0);
-        }
         self.islands.box_cache.begin(self.shapes.len());
         for &(a, b) in &self.candidate_pairs {
             for id in [a, b] {

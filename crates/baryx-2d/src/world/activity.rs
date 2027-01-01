@@ -1,6 +1,69 @@
 //! Active slot indices, sleeping components and contact migration.
 use super::*;
 
+type Pair = (u32, u32);
+
+#[derive(Clone, Default, Debug)]
+pub(super) struct PairStream {
+    pub raw: Vec<Pair>,
+    pub removed: Vec<Pair>,
+    pub inserted: Vec<Pair>,
+    merged: Vec<Pair>,
+}
+impl PairStream {
+    pub fn reserve(&mut self, count: usize) -> Result<(), PhysicsError> {
+        for v in [
+            &mut self.raw,
+            &mut self.removed,
+            &mut self.inserted,
+            &mut self.merged,
+        ] {
+            v.try_reserve(count.saturating_sub(v.len()))
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+        }
+        Ok(())
+    }
+    pub fn reset(&mut self) {
+        self.raw.clear();
+        self.removed.clear();
+        self.inserted.clear();
+        self.merged.clear();
+    }
+    // Each delta is unique. A slot rebind can put the same key in both:
+    // discard its old occurrence before consuming the new one.
+    pub fn merge(&mut self, count: usize) -> Result<(), PhysicsError> {
+        if self.removed.is_empty() && self.inserted.is_empty() {
+            return Ok(());
+        }
+        self.removed.sort_unstable();
+        self.inserted.sort_unstable();
+        self.merged.clear();
+        self.merged
+            .try_reserve(count)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        let mut minus = self.removed.as_slice();
+        let mut plus = self.inserted.as_slice();
+        for &key in &self.raw {
+            if minus.first() == Some(&key) {
+                minus = &minus[1..];
+                continue;
+            }
+            while let Some(&new) = plus.first()
+                && new < key
+            {
+                self.merged.push(new);
+                plus = &plus[1..];
+            }
+            self.merged.push(key);
+        }
+        self.merged.extend_from_slice(plus);
+        debug_assert!(minus.is_empty());
+        debug_assert_eq!(self.merged.len(), count);
+        core::mem::swap(&mut self.raw, &mut self.merged);
+        Ok(())
+    }
+}
+
 // Sensor transitions remain live regardless of either body's sleep state.
 fn live_contact(
     c: &ContactRecord2d,
@@ -278,7 +341,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.refresh_pairs()?;
         if self.pair_table.is_empty() {
             self.candidate_pairs.clear();
-            self.islands.raw_pairs.clear();
+            self.islands.stream.raw.clear();
+            self.islands.complete_pairs = true;
             return self.include_sleeping_hook_overlaps();
         }
         // The tree's extra margin is historical. Only exact padded overlaps may
@@ -291,12 +355,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let a = self.shapes[i as usize].aabb;
             Aabb2::new(a.min - pad, a.max + pad)
         };
-        // Cache the ordered fat stream, never acceptance. Proxy changes
-        // invalidate it before refresh_pairs edits the table. In a bounded
-        // world excess fat overlaps must not consume tight-pair capacity.
+        // Excess fat overlaps must not consume bounded tight-pair capacity.
+        // A partial stream cannot serve as a base for the next delta.
         let pair_limit = self.limits.map_or(usize::MAX, |l| l.2);
         let cacheable = self.pair_table.len() <= pair_limit;
-        let raw = &mut self.islands.raw_pairs;
+        let raw = &mut self.islands.stream.raw;
         if !self.islands.complete_pairs || !cacheable {
             self.islands.complete_pairs = false;
             raw.clear();
