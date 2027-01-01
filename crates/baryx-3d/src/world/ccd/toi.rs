@@ -418,6 +418,22 @@ impl Support<'_> {
         };
         sqrt_f32(r2)
     }
+    pub(super) fn local_support(&self, q: Quat, n: Vec3) -> Option<Vec3> {
+        use geom::ConvexSupport3d;
+        let axis = q.inv_rotate(n);
+        let d = self.base.inv_rotate(axis);
+        let v = match self.shape.baked() {
+            Shape3d::Box(x) => x.support(d),
+            Shape3d::Sphere(x) => x.center,
+            Shape3d::Capsule(x) => x.support(d),
+            Shape3d::TaperedCapsule(x) => x.support(d),
+            Shape3d::Cylinder(x) => x.support(d),
+            Shape3d::TaperedCylinder(x) => x.support(d),
+            Shape3d::ConvexHull(x) => x.support(d),
+            _ => return None,
+        };
+        Some(self.arm + self.base.rotate(v))
+    }
     pub(super) fn height(&self, q: Quat, n: Vec3) -> f32 {
         use geom::ConvexSupport3d;
         let axis = q.inv_rotate(n);
@@ -449,10 +465,17 @@ impl Support<'_> {
         }
     }
 }
-// Only an infinite half-space admits a support-only root. Finite targets
-// continue inside the per-primitive geometric cast after the opening prefix.
+pub(super) enum SwitchedEntry {
+    KeepWitness,
+    Skip,
+    Entry(ShapeCastHit3d),
+}
+
+// Evaluate the actual target geometry (convex, HalfSpace, TriMesh, HeightField)
+// at candidate entry time `u` and select the deepest approaching contact point,
+// preserving the true subshape ID with deterministic tie-breaking.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn half_space_entry(
+fn sample_approaching_hit(
     query: Support<'_>,
     start: Transform3,
     relative: Vec3,
@@ -460,62 +483,151 @@ pub(super) fn half_space_entry(
     target: &Shape3d,
     other: Transform3,
     normal: Vec3,
-    separation: f32,
-    limit: f32,
+    u: f32,
+    margin: f32,
+    normal_cos_limit: f32,
     mode: SimdMode,
 ) -> Option<ShapeCastHit3d> {
-    let initial = query.height(Quat::IDENTITY, -normal);
-    let depth = |u| {
-        query.height(rotate_by(Quat::IDENTITY, spin, u), -normal)
-            - initial
-            - relative.dot(normal) * u
-            - separation
-    };
-    let curvature = normal.cross(spin).length() * spin.length() * query.radius();
-    // Find a clear sample on the opening branch. The chord bound certifies
-    // that no point can have plunged and returned before this sample.
-    let mut lo = limit;
-    for _ in 0..24 {
-        if depth(lo) + 0.5 * curvature * lo * lo < -separation {
-            break;
-        }
-        lo *= 0.5;
-    }
-    // If the initial overlap never clears, transfer when the new corner
-    // takes over the original depth, without spending another skin budget.
-    let level = max_f32(0., depth(lo));
-    let error = 0.125 * curvature * (limit - lo) * (limit - lo);
-    let u = first_crossing(
-        &depth,
-        level,
-        (lo, depth(lo)),
-        (limit, depth(limit)),
-        error,
-        20,
-    )?;
     let dq = rotate_by(Quat::IDENTITY, spin, u);
     let pose = Transform3 {
         p: start.p + relative * u + (dq.rotate(query.arm) - query.arm),
         q: dq * start.q,
     };
-    let patch = geom::manifold::collide_shapes_3d(query.shape, pose, target, other, 1.0e-5, mode);
-    if patch.normal.dot(normal) > -0.9999 {
-        return None;
+    let mut best: Option<(f32, u32, ShapeCastHit3d)> = None;
+    geom::manifold::visit_oriented_cached(
+        query.shape,
+        pose,
+        target,
+        other,
+        margin,
+        ShapeQueryOptions3d::default(),
+        mode,
+        None,
+        |sub, patch, _, _| {
+            if patch.point_count == 0 || patch.normal.dot(normal) > normal_cos_limit {
+                return;
+            }
+            for (i, point) in patch.points().iter().enumerate() {
+                let lever = dq.rotate(query.arm) + pose.q.rotate(point.local_anchor_a);
+                if normal.dot(relative + spin.cross(lever)) >= 0. {
+                    continue;
+                }
+                let sep = point.separation;
+                let better = best.as_ref().is_none_or(|&(best_sep, best_sub, _)| {
+                    sep.total_cmp(&best_sep).then(sub.cmp(&best_sub)).is_lt()
+                });
+                if better
+                    && let Some(mut hit) =
+                        ShapeCastHit3d::from_manifold(&patch, i, pose, other, sub)
+                {
+                    hit.fraction = u;
+                    hit.precise_fraction = f64::from(u);
+                    hit.status = ShapeCastStatus::Hit;
+                    best = Some((sep, sub, hit));
+                }
+            }
+        },
+    );
+    best.map(|(_, _, hit)| hit)
+}
+
+// Resolve a switched-corner entry on a flat static target when the initial
+// grazing/lifting witness does not explain the later support penetration:
+// - Infinite HalfSpace (`fraction == 0`, lifting/grazing start): search the
+//   support envelope root over `[0, bound]`.
+// - Finite flat target (`Box`, `TriMesh`, `HeightField`, witness `ra` itself
+//   stays within `budget` while another corner crosses `budget` at `u_allow`):
+//   bisect that penetrating corner back to its exact plane entry `u*` and
+//   validate against the real finite target geometry (skipping empty air past
+//   a ledge, while preserving true triangle/cell subshape IDs).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn switched_corner_entry(
+    query: Support<'_>,
+    start: Transform3,
+    relative: Vec3,
+    spin: Vec3,
+    target: &Shape3d,
+    other: Transform3,
+    normal: Vec3,
+    hit_fraction: f32,
+    u_allow: f32,
+    bound: f32,
+    separation: f32,
+    mode: SimdMode,
+) -> SwitchedEntry {
+    if matches!(target.baked(), Shape3d::HalfSpace(_)) {
+        let initial = query.height(Quat::IDENTITY, -normal);
+        let depth = |u| {
+            query.height(rotate_by(Quat::IDENTITY, spin, u), -normal)
+                - initial
+                - relative.dot(normal) * u
+                - separation
+        };
+        let curvature = normal.cross(spin).length() * spin.length() * query.radius();
+        // Find a clear sample on the opening branch. The chord bound certifies
+        // that no point can have plunged and returned before this sample.
+        let mut lo = bound;
+        for _ in 0..24 {
+            if depth(lo) + 0.5 * curvature * lo * lo < -separation {
+                break;
+            }
+            lo *= 0.5;
+        }
+        // If the initial overlap never clears, transfer when the new corner
+        // takes over the original depth, without spending another skin budget.
+        let level = max_f32(0., depth(lo));
+        let error = 0.125 * curvature * (bound - lo) * (bound - lo);
+        let Some(u) = first_crossing(
+            &depth,
+            level,
+            (lo, depth(lo)),
+            (bound, depth(bound)),
+            error,
+            20,
+        ) else {
+            return SwitchedEntry::Skip;
+        };
+        return match sample_approaching_hit(
+            query, start, relative, spin, target, other, normal, u, 1.0e-5, -0.9999, mode,
+        ) {
+            Some(entry) => SwitchedEntry::Entry(entry),
+            None => SwitchedEntry::Skip,
+        };
     }
-    let (i, _) = patch
-        .points()
-        .iter()
-        .enumerate()
-        .filter(|(_, point)| {
-            let lever = dq.rotate(query.arm) + pose.q.rotate(point.local_anchor_a);
-            normal.dot(relative + spin.cross(lever)) < 0.
-        })
-        .min_by(|(_, a), (_, b)| a.separation.total_cmp(&b.separation))?;
-    let mut hit = ShapeCastHit3d::from_manifold(&patch, i, pose, other, 0)?;
-    hit.fraction = u;
-    hit.precise_fraction = f64::from(u);
-    hit.status = ShapeCastStatus::Hit;
-    Some(hit)
+    if !(u_allow > hit_fraction && u_allow.is_finite()) {
+        return SwitchedEntry::KeepWitness;
+    }
+    let q_hit = rotate_by(Quat::IDENTITY, spin, hit_fraction);
+    let q_allow = rotate_by(Quat::IDENTITY, spin, u_allow);
+    let Some(r_deep) = query.local_support(q_allow, -normal) else {
+        return SwitchedEntry::KeepWitness;
+    };
+    let base_h = query.height(q_hit, -normal);
+    let pen = |u: f32| {
+        let r_u = rotate_by(Quat::IDENTITY, spin, u).rotate(r_deep);
+        (-normal.dot(r_u) - base_h) - normal.dot(relative) * (u - hit_fraction) - separation
+    };
+    if pen(hit_fraction) >= 0. {
+        return SwitchedEntry::KeepWitness;
+    }
+    if pen(u_allow) <= 0. {
+        return SwitchedEntry::Skip;
+    }
+    let (mut lo, mut hi) = (hit_fraction, u_allow);
+    for _ in 0..24 {
+        let mid = (lo + hi) * 0.5;
+        if pen(mid) >= 0. {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    match sample_approaching_hit(
+        query, start, relative, spin, target, other, normal, hi, 1.0e-4, -0.99, mode,
+    ) {
+        Some(entry) => SwitchedEntry::Entry(entry),
+        None => SwitchedEntry::Skip,
+    }
 }
 
 pub(super) fn fraction_plus_slop(

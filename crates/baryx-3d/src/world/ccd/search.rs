@@ -706,55 +706,68 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 if allow >= 1. {
                                     return;
                                 }
-                                // On a finite target, if this witness `ra` itself never crosses
-                                // `budget` and even the full convex support stays safe through
-                                // the end of this substep (`allow > t1`), do not pin rotation
-                                // at `toi` on a grazing pivot; let the later substep sweep
-                                // discover the actual entering corner and its true lever.
-                                if plane_query.is_some()
-                                    && !matches!(dc.shape.baked(), Shape3d::HalfSpace(_))
-                                    && allow > t1
-                                    && fraction_plus_slop(
-                                        (toi, a_hit, b_hit),
-                                        ::core::iter::once(sample).chain(grid.clone()),
-                                        hit.normal,
-                                        ra,
-                                        rb,
-                                        None,
-                                        budget,
-                                    ) >= 1.
-                                {
-                                    return;
-                                }
-                                if !hit.capped
-                                    && hit.fraction == 0.
+                                // Never use a full-body support test (`plane_query`) to clamp at
+                                // a different grazing/lifting witness's `(toi, lever)`. When the
+                                // witness `ra` does not explain `allow < 1`, advance to the true
+                                // entering corner (or defer to the later substep if `allow > t1`).
+                                let mut switched = None;
+                                if let Some(mut query) = plane_query
+                                    && !hit.capped
                                     && angular != Vec3::ZERO
                                     && s.body_type() == BodyType::Static
-                                    && matches!(dc.shape.baked(), Shape3d::HalfSpace(_))
-                                    && hit.normal.dot(relative + angular.cross(ra)) >= 0.
-                                    && let Some(mut query) = plane_query
                                 {
-                                    query.arm = arm0;
-                                    query.base = start.q;
-                                    let Some(entry) = half_space_entry(
-                                        query,
-                                        start,
-                                        relative,
-                                        angular,
-                                        frame.shape(dc),
-                                        other,
-                                        hit.normal,
-                                        hit.separation,
-                                        bound,
-                                        mode,
-                                    ) else {
-                                        return;
+                                    let is_half_space =
+                                        matches!(dc.shape.baked(), Shape3d::HalfSpace(_));
+                                    let needs_switch = if is_half_space {
+                                        hit.fraction == 0.
+                                            && hit.normal.dot(relative + angular.cross(ra)) >= 0.
+                                    } else {
+                                        fraction_plus_slop(
+                                            (toi, a_hit, b_hit),
+                                            ::core::iter::once(sample).chain(grid.clone()),
+                                            hit.normal,
+                                            ra,
+                                            rb,
+                                            None,
+                                            budget,
+                                        ) >= 1.
                                     };
+                                    if needs_switch {
+                                        if !is_half_space && allow > t1 {
+                                            return;
+                                        }
+                                        query.arm = arm0;
+                                        query.base = start.q;
+                                        let u_allow = min_f32(bound, (allow - t0) / (t1 - t0));
+                                        match switched_corner_entry(
+                                            query,
+                                            start,
+                                            relative,
+                                            angular,
+                                            frame.shape(dc),
+                                            other,
+                                            hit.normal,
+                                            hit.fraction,
+                                            u_allow,
+                                            bound,
+                                            hit.separation,
+                                            mode,
+                                        ) {
+                                            SwitchedEntry::KeepWitness => {}
+                                            SwitchedEntry::Skip => return,
+                                            SwitchedEntry::Entry(entry) => {
+                                                switched = Some(entry);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(entry) = switched {
                                     hit.fraction = entry.fraction;
                                     hit.witness_query = entry.witness_query;
                                     hit.witness_target = entry.witness_target;
                                     hit.separation = entry.separation;
                                     hit.normal = entry.contact_normal;
+                                    hit.subshape = entry.subshape;
                                     hit.initial_overlap = false;
                                     edge = Some(entry);
                                     toi = t0 + (t1 - t0) * hit.fraction;

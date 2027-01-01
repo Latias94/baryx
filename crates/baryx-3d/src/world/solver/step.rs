@@ -326,10 +326,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let sims = &s.sets.awake_set.sims;
         let shapes = &s.shapes;
         let awake_slots = &prep.topology.awake;
-        let fine_paths = !s.sensors.ids.is_empty()
-            || !s.continuous.is_empty()
-            || tracks.passage_limit.is_some()
-            || tracks.static_limit.is_some();
+        let fine_paths =
+            !s.sensors.ids.is_empty() || !s.continuous.is_empty() || tracks.passage_limit.is_some();
         let any_rot = ::core::sync::atomic::AtomicBool::new(false);
         let any_sample = ::core::sync::atomic::AtomicBool::new(false);
         let max_steps = ::core::sync::atomic::AtomicU32::new(cfg.substeps);
@@ -427,12 +425,24 @@ impl<P: WorldPos3> World3dCore<P> {
                     // already exact constant-twist arcs with an empty path.
                     angle >= ::core::f32::consts::FRAC_PI_2
                 } else {
-                    // Acceleration and damping bend the translation away from its chord.
+                    // Acceleration and damping bend translation and spin away from the
+                    // single constant-twist chord. Ordinary constant-spin tumbling is
+                    // already represented exactly by one constant-twist sweep unless
+                    // sensors, one-way surfaces, torque/damping reversals, or gyroscopic
+                    // precession require finer substep tracks.
                     let linear_accel =
                         budget_out.linear.length() + v.lin_vel.length() * b.linear_damping;
                     let arc = linear_accel * (0.25 * dt * dt);
+                    let angular_accel = angular.length() + v.ang_vel.length() * b.angular_damping;
+                    let angular_arc = angular_accel * (0.25 * dt * dt);
                     let mut sample = angle >= ::core::f32::consts::FRAC_PI_2;
                     if !sample && (angle != 0. || arc != 0.) {
+                        let precesses = budget_out.precesses();
+                        let rot_axis = if free && !precesses && b.torque == Vec3::ZERO {
+                            v.ang_vel
+                        } else {
+                            Vec3::ZERO
+                        };
                         let mut cursor = b.head;
                         while let Some(id) = cursor {
                             let sh = shapes.get(id.index as usize).expect("live proxy");
@@ -441,23 +451,29 @@ impl<P: WorldPos3> World3dCore<P> {
                             if d.is_sensor || d.shape.is_empty() {
                                 continue;
                             }
-                            let threshold = if fine_paths {
+                            let base_threshold = if fine_paths {
                                 ccd::path_threshold(&d.shape, cfg)
                             } else {
                                 ccd::sweep_threshold(&d.shape)
                             };
-                            if (arc != 0. && arc >= threshold)
-                                || sample_rotation(
-                                    b,
-                                    d,
-                                    if free && !budget_out.precesses() && b.torque == Vec3::ZERO {
-                                        v.ang_vel
-                                    } else {
-                                        Vec3::ZERO
-                                    },
-                                    angle,
-                                    threshold,
-                                )
+                            let static_threshold = tracks
+                                .static_limit
+                                .map_or(base_threshold, |limit| min_f32(base_threshold, limit));
+                            let rot_threshold = if precesses {
+                                static_threshold
+                            } else {
+                                base_threshold
+                            };
+                            if (arc != 0. && arc >= static_threshold)
+                                || (angular_arc != 0.
+                                    && sample_rotation(
+                                        b,
+                                        d,
+                                        Vec3::ZERO,
+                                        angular_arc,
+                                        static_threshold,
+                                    ))
+                                || sample_rotation(b, d, rot_axis, angle, rot_threshold)
                             {
                                 sample = true;
                                 break;

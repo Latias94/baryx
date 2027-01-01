@@ -351,6 +351,58 @@ fn broad_reversal_hits_static_wall_with_or_without_unrelated_sensor() {
 }
 
 #[test]
+fn broad_angular_torque_reversal_hits_static_wall_with_or_without_unrelated_sensor() {
+    let hits = [false, true].map(|sensor| {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wall = w
+            .create_body(BodyDesc3d::static_at(Vec3::new(0., 2.04, 1.5)))
+            .unwrap();
+        let mut wd = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(3., 0.005, 0.5)).unwrap(),
+        ));
+        w.attach_shape(wall, wd.clone()).unwrap();
+        if sensor {
+            wd.local_transform.p = Vec3::Y * 20.;
+            wd.is_sensor = true;
+            w.attach_shape(wall, wd).unwrap();
+        }
+        let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(
+            body,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(2.)).unwrap())),
+        )
+        .unwrap();
+        // Reverse angular velocity cleanly over two substeps so net delta_rot == I,
+        // while the corner at (0, 2, 2) arcs upward past y = 2.04 on substep 0.
+        w.set_body_mass_properties(body, 1., Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+            .unwrap();
+        w.set_body_velocity(body, Vec3::ZERO, Vec3::X * -6.)
+            .unwrap();
+        w.apply_torque(body, Vec3::X * 256.).unwrap();
+        w.step(1. / 32.).unwrap();
+        assert!(w.events().quarantined.is_empty());
+        let toi = w.broad.ccd.solid_time.first().copied().unwrap_or(1.);
+        assert!(
+            toi < 1.,
+            "sensor={sensor} missed angular reversal: toi={toi}"
+        );
+        (
+            toi,
+            w.body_transform(body).unwrap(),
+            w.body_velocity(body).unwrap(),
+        )
+    });
+    assert_eq!(hits[0], hits[1]);
+}
+
+#[test]
 fn linear_track_sampling_skips_smooth_cruising_and_honors_smallest_compound_shape() {
     // Ordinary cruising speed under normal gravity stays well within the straight
     // chord bound (0.25 * 9.81 / 3600 = 0.68 mm << 20 mm) for both single shapes
