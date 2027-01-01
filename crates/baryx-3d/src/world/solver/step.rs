@@ -153,7 +153,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if !reuse && !direct {
             topology
                 .components
-                .build(s, &topology.contacts, &topology.joints)?;
+                .build(s, &topology.groups.edges, &topology.joints)?;
         }
         #[cfg(feature = "articulation")]
         let scope_changed = !direct && topology.components.refresh_tree_scope(s, dt)?;
@@ -227,9 +227,6 @@ impl<P: WorldPos3> World3dCore<P> {
             result?;
         }
 
-        if !reuse && !direct {
-            graph.sort_mesh_contacts();
-        }
         topology.valid = plan_cacheable && !direct;
         if cfg.enable_determinism_log {
             let mut h = CanonicalHasher::new("colors");
@@ -260,11 +257,14 @@ impl<P: WorldPos3> World3dCore<P> {
                     .iter()
                     .chain(bucket.mesh_contacts.iter().map(|m| &m.0))
                 {
-                    let p = s.contacts.pairs[k as usize];
-                    for id in p.shapes {
-                        h.push_u64(id.raw());
+                    let edge = &topology.groups.edges[k as usize];
+                    for member in topology.groups.members(edge) {
+                        let p = &s.contacts.pairs[member.pair];
+                        for id in p.shapes {
+                            h.push_u64(id.raw());
+                        }
+                        h.push_u32(p.count as u32);
                     }
-                    h.push_u32(p.count as u32);
                 }
                 h.push_u64(bucket.joints.len() as u64);
                 for &k in &bucket.joints {

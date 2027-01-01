@@ -208,6 +208,9 @@ pub(super) struct Writeback {
     pub(super) group: usize,
     pub(super) batch: usize,
     pub(super) lane: usize,
+    pub(super) first_patch: usize,
+    pub(super) patch_count: u8,
+    pub(super) flipped: bool,
     // None means that the ordered store must handle a slab or empty pair.
     pub(super) valid: Option<bool>,
 }
@@ -320,42 +323,27 @@ pub(super) fn solve_contact_patches<
             }
         }
         if PASS == Pass::Relax as u8 {
-            let mut refine_left = 0u8;
-            let mut refine_mask = [false; W];
-            let mut use_refine = false;
-            loop {
-                let (lane_active, lane_all) = if use_refine {
-                    (&refine_mask, false)
-                } else {
-                    (active, all_active)
-                };
-                patch_relax(s, c, &mut a, &mut b, h, cfg, lane_active, lane_all, pose);
-                if use_refine {
-                    refine_left -= 1;
-                    if refine_left == 0 {
-                        a.scatter(x, &refine_mask, false);
-                        b.scatter(y, &refine_mask, false);
-                        a = A::gather(s, body_a, x, pose);
-                        b = ContactBody::<S, C>::gather(s, body_b, y, pose);
-                        break;
+            patch_relax(s, c, &mut a, &mut b, h, cfg, active, all_active, pose);
+            // Refine rolling lanes without spilling either endpoint. Inactive
+            // lanes cannot scatter, and ordinary neighbors keep their first sweep.
+            if c.has_rolling
+                && let Some(cols) = c.cold.as_deref()
+            {
+                let lanes = policy::rolling_lanes(active, &cols.rolling.0, &c.count.0);
+                let mask = s.mask_and(
+                    cols.rolling.read(s).gt(X::splat(s, 0.)),
+                    c.count.read(s).gt(X::splat(s, 1.)),
+                );
+                if s.bitmask(mask) != 0 {
+                    let saved_a = a.velocities(s);
+                    let (v, w) = (b.v, b.w);
+                    for _ in 0..policy::ROLLING_REFINEMENTS {
+                        patch_relax(s, c, &mut a, &mut b, h, cfg, &lanes, false, pose);
                     }
-                    continue;
+                    a.merge_refinement(mask, saved_a);
+                    b.v = b.v.when(mask, v);
+                    b.w = b.w.when(mask, w);
                 }
-                // Rolling drag and the contact-plane impulse share angular DOFs.
-                // Refine this coupled system locally before releasing the batch.
-                if c.has_rolling
-                    && let Some(cold_cols) = c.cold.as_deref()
-                {
-                    refine_mask = policy::rolling_lanes(active, &cold_cols.rolling.0, &c.count.0);
-                    if refine_mask.iter().any(|&v| v) {
-                        a.scatter(x, active, all_active);
-                        b.scatter(y, active, all_active);
-                        use_refine = true;
-                        refine_left = policy::ROLLING_REFINEMENTS;
-                        continue;
-                    }
-                }
-                break;
             }
         } else {
             match pass {

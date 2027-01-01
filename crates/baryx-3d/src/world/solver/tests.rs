@@ -831,7 +831,7 @@ fn canonical_prefix_replay_matches_every_bucket_and_mask() {
         world.step(1. / 60.).unwrap();
         let t = &world.solver.prepared.topology;
         let mut full = ConstraintGraph::new();
-        for (k, p) in t.contacts.iter().enumerate() {
+        for (k, p) in t.groups.edges.iter().enumerate() {
             let (ids, n) = owners(p.slots[0], p.slots[1]);
             full.try_add_contact(k as u32, &ids[..n]).unwrap();
         }

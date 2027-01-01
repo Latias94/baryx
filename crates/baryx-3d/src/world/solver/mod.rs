@@ -5,6 +5,10 @@ use ::core::ops::{Add, Div, Mul, Neg, Sub};
 
 mod batch;
 mod contact;
+#[cfg(test)]
+mod contact_group_tests;
+mod contact_groups;
+use contact_groups::*;
 mod contact_kernel;
 mod independent_static;
 mod integrate;
@@ -74,6 +78,7 @@ struct Topology {
     awake_body_count: usize,
     awake: Vec<(BodyId, BodySlot)>,
     contacts: Vec<ContactKey>,
+    groups: ContactGroups,
     joints: Vec<JointKey>,
     pub(in crate::world) has_phase_joints: bool,
 }
@@ -98,6 +103,7 @@ impl Topology {
             && self.contacts.len() == s.contacts.pairs.len()
             && self.joints.len() == s.links.len();
         self.awake.truncate(awake.len());
+        reserve(&mut self.contacts, s.contacts.pairs.len())?;
         self.contacts.truncate(s.contacts.pairs.len());
         self.joints.truncate(s.links.len());
         for (i, b) in awake.iter().enumerate() {
@@ -107,6 +113,7 @@ impl Topology {
         let body_epoch = s.ids.body.epoch();
         let shape_epoch = s.ids.shape.epoch();
         let joint_epoch = s.ids.joint.epoch();
+        let mut same_contacts = same;
         let skip_contacts = same
             && persistent_contacts
             && prev_body_epoch == body_epoch
@@ -115,7 +122,7 @@ impl Topology {
             for (i, p) in s.contacts.pairs.iter().enumerate() {
                 let [a, b] = p.bodies;
                 let [x, y] = p.shapes;
-                same &= match_entry(
+                same_contacts &= match_entry(
                     &mut self.contacts,
                     i,
                     ContactKey {
@@ -131,6 +138,10 @@ impl Topology {
                         ],
                     },
                 );
+            }
+            if !same_contacts {
+                self.groups.rebuild(&self.contacts)?;
+                same = false;
             }
             self.shape_epoch = shape_epoch;
         }
@@ -315,6 +326,7 @@ impl Scratch {
         reserve(&mut self.prepared.topology.components.nodes, bodies)?;
         self.prepared.topology.components.budgets.reserve(bodies)?;
         reserve(&mut self.prepared.topology.contacts, pairs)?;
+        self.prepared.topology.groups.reserve(pairs)?;
         reserve(&mut self.prepared.topology.joints, pairs)?;
         reserve(&mut self.prepared.bodies, bodies)?;
         reserve(&mut self.prepared.soft, 128)?;
@@ -338,14 +350,6 @@ impl Scratch {
             self.graph.clear_preserving_capacity();
             for _ in 0..32 {
                 let _ = self.graph.try_add_contact(0, &[0]);
-            }
-            self.graph.clear_preserving_capacity();
-            for _ in 0..32 {
-                let _ = self.graph.try_add_rigid_mesh_contact(0, 1, pair);
-            }
-            self.graph.clear_preserving_capacity();
-            for _ in 0..32 {
-                let _ = self.graph.try_add_rigid_mesh_contact(0, 1, &[0]);
             }
             self.graph.clear_preserving_capacity();
             for _ in 0..32 {

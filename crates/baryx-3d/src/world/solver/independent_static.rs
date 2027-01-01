@@ -1,4 +1,6 @@
-//! Fuse the substeps of disjoint, single-contact island components.
+//! Fuse the substeps of disjoint island components with one body edge each.
+//! A lane may have any number of child manifolds. Eligibility, execution and
+//! inertia refresh all visit the full live prefix of the batch arena.
 use super::*;
 
 // The plan packs at most 128 states. Verify its existing lane ownership

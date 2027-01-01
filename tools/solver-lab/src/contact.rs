@@ -549,3 +549,87 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod compound {
+    use super::*;
+
+    #[test]
+    fn four_child_manifolds_share_velocities_and_are_passive_in_either_order() {
+        fn solve(mask: usize) -> Vec<u32> {
+            let mut a = BodySim3d::cuboid(Vec3::ZERO, 2., Vec3::ONE);
+            let mut b = BodySim3d::cuboid(Vec3::Y, 1., Vec3::ONE);
+            b.state.lin_vel = Vec3::new(0.5, -3., 0.25);
+            let initial = a.energy() + b.energy();
+            let h = 1. / 240.;
+            let mut patches = Vec::new();
+            for i in 0..4 {
+                let center = Vec3::new(
+                    if i & 1 == 0 { -0.6 } else { 0.6 },
+                    0.,
+                    if i < 2 { -0.6 } else { 0.6 },
+                );
+                let mut anchors = [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z].map(|offset| {
+                    let p = center + offset * 0.15;
+                    [p + Vec3::Y * 0.5, p - Vec3::Y * 0.5]
+                });
+                let mut scales = [0.75 + i as f32 * 0.0625, 1.];
+                let mut n = Vec3::Y;
+                let mut ids = [0, 1];
+                if mask & (1 << i) != 0 {
+                    ids.reverse();
+                    n = -n;
+                    scales.reverse();
+                    for p in &mut anchors {
+                        p.reverse();
+                    }
+                }
+                let mut c = Contact::new(ids, n, &anchors).unwrap();
+                c.friction = 0.1 + 0.15 * i as f32;
+                c.twist = 0.03;
+                c.rolling = 0.02;
+                if c.pair[0] == 1 {
+                    c.pair.reverse();
+                    c.normal = -c.normal;
+                    for p in &mut c.points {
+                        p.local.reverse();
+                    }
+                    scales.reverse();
+                }
+                let mut left = a.clone();
+                let mut right = b.clone();
+                left.inv_mass *= scales[0];
+                right.inv_mass *= scales[1];
+                c.prepare(&left, &right, h);
+                patches.push((c, left, right));
+            }
+            let mut trace = Vec::new();
+            for _ in 0..32 {
+                for (c, left, right) in &mut patches {
+                    left.state = a.state;
+                    right.state = b.state;
+                    c.normals(left, right, h, false);
+                    c.friction(left, right);
+                    a.state = left.state;
+                    b.state = right.state;
+                    trace.push(c.compression().to_bits());
+                }
+                assert!(a.energy() + b.energy() <= initial);
+                for v in [
+                    a.state.lin_vel,
+                    a.state.ang_vel,
+                    b.state.lin_vel,
+                    b.state.ang_vel,
+                ] {
+                    trace.extend([v.x, v.y, v.z].map(f32::to_bits));
+                }
+            }
+            assert!((a.state.lin_vel - b.state.lin_vel).y.abs() < 0.001);
+            trace
+        }
+        let reference = solve(0);
+        for mask in 1..16 {
+            assert_eq!(solve(mask), reference);
+        }
+    }
+}

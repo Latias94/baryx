@@ -60,34 +60,56 @@ impl LinkWriteback {
     }
 }
 
+impl<const W: usize> Patches<W> {
+    #[inline]
+    fn patch(&self, index: usize) -> &Patch<W> {
+        if index == 0 {
+            &self.first
+        } else {
+            &self.extra[index - 1]
+        }
+    }
+}
+
+impl Writeback {
+    #[inline]
+    fn write<const W: usize>(&self, patch: &Patch<W>, h: f32, w: &mut Warm) -> bool {
+        let ok = patch.write_warm(self.lane, h, w);
+        if self.flipped {
+            w.slide = (-w.slide).flush_subnormal();
+            w.roll = (-w.roll).flush_subnormal();
+        }
+        ok
+    }
+}
+
 fn store_contact<P: WorldPos3, const W: usize>(
     data: &Patches<W>,
     k: usize,
-    i: usize,
+    slot: Writeback,
     lane_h: f32,
     s: &mut State<P>,
     events: &mut StepEvents,
-    written: &[Writeback],
 ) -> Res {
+    let i = slot.lane;
     let mut peak = 0.;
     let mut speed = 0.;
     let mut valid = true;
-    if let Some(ok) = written.get(k).and_then(|slot| slot.valid) {
+    if let Some(ok) = slot.valid {
+        let first = data.patch(slot.first_patch);
         valid = ok;
-        peak = max_f32(peak, data.first.peak.0[i]);
-        if data.first.any_measure
-            && let Some(cold) = data.first.cold.as_deref()
+        peak = max_f32(peak, first.peak.0[i]);
+        if first.any_measure
+            && let Some(cold) = first.cold.as_deref()
         {
             speed = max_f32(speed, cold.approach.0[i]);
         }
     } else {
-        for (w, c) in s
-            .contacts
-            .warm_mut(k)
-            .iter_mut()
-            .zip(::core::iter::once(&data.first).chain(&data.extra[..data.extra_len]))
-        {
-            valid &= c.write_warm(i, lane_h, w);
+        let warm = s.contacts.warm_mut(k);
+        debug_assert_eq!(warm.len(), usize::from(slot.patch_count));
+        for (offset, w) in warm.iter_mut().enumerate() {
+            let c = data.patch(slot.first_patch + offset);
+            valid &= slot.write(c, lane_h, w);
             peak += c.peak.0[i];
             if c.any_measure
                 && let Some(cold) = c.cold.as_deref()
@@ -161,18 +183,9 @@ impl<const W: usize> Storage<W, Patches<W>> {
         k: usize,
         s: &mut State<P>,
         events: &mut StepEvents,
-        written: &[Writeback],
     ) -> Res {
         let batch = &self.items[slot.batch];
-        store_contact(
-            &batch.data,
-            k,
-            slot.lane,
-            batch.h.0[slot.lane],
-            s,
-            events,
-            written,
-        )
+        store_contact(&batch.data, k, slot, batch.h.0[slot.lane], s, events)
     }
 }
 
@@ -298,9 +311,9 @@ impl<const W: usize> Pack<W> {
                             continue;
                         };
                         let b = &contacts(slot.group).items[slot.batch];
-                        let first = &b.data.first;
+                        let first = b.data.patch(slot.first_patch);
                         let i = slot.lane;
-                        let ok = first.write_warm(i, b.h.0[i], w);
+                        let ok = slot.write(first, b.h.0[i], w);
                         slot.valid = Some(ok);
                         let peak = first.peak.0[i];
                         let speed = if first.any_measure {
@@ -343,7 +356,7 @@ impl<const W: usize> Pack<W> {
         if ordered {
             for &k in &plan.contact_order {
                 let slot = self.reverse[k];
-                contacts(slot.group).store(slot, k, s, events, &self.reverse)?;
+                contacts(slot.group).store(slot, k, s, events)?;
             }
         }
         if effects {
@@ -429,7 +442,23 @@ fn finish_projection_keeps_separated_warm_lane_out_of_events_and_digest() {
                 true,
             );
             for i in 0..W {
-                store_contact(&patches, start + i, i, 1., &mut w.s, &mut w.events, &[]).unwrap();
+                store_contact(
+                    &patches,
+                    start + i,
+                    Writeback {
+                        lane: i,
+                        group: 0,
+                        batch: 0,
+                        first_patch: 0,
+                        patch_count: 1,
+                        flipped: false,
+                        valid: None,
+                    },
+                    1.,
+                    &mut w.s,
+                    &mut w.events,
+                )
+                .unwrap();
             }
         }
     }

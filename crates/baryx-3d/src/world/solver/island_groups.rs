@@ -69,7 +69,7 @@ impl SolveComponents {
     pub(super) fn build<P: WorldPos3>(
         &mut self,
         s: &State<P>,
-        contacts: &[ContactKey],
+        contacts: &[ContactEdge],
         joints: &[JointKey],
     ) -> Res {
         self.nodes.clear();
@@ -82,7 +82,6 @@ impl SolveComponents {
             }));
         let edges = contacts
             .iter()
-            .filter(|c| c.sensor.is_none())
             .map(|c| c.slots)
             .chain(joints.iter().map(|j| j.slots))
             .chain(s.custom.solve_edges(s));
@@ -129,7 +128,6 @@ impl SolveComponents {
         if self.has_kinematics {
             for pair in contacts
                 .iter()
-                .filter(|c| c.sensor.is_none())
                 .map(|c| c.slots)
                 .chain(joints.iter().map(|j| j.slots))
             {
@@ -337,7 +335,7 @@ impl<const W: usize> PartitionedIslandPlan<W> {
                 .contacts
                 .iter()
                 .chain(bucket.mesh_contacts.iter().map(|p| &p.0))
-                .map(|&k| topology.contacts[k as usize].slots)
+                .map(|&k| topology.groups.edges[k as usize].slots)
                 .chain(
                     bucket
                         .joints
@@ -419,6 +417,7 @@ impl<const W: usize> PartitionedIslandPlan<W> {
         id: usize,
         stage: usize,
         [a, b]: [BodySlot; 2],
+        edges: &[ContactEdge],
     ) -> Option<(usize, usize, usize)> {
         let (ids, n) = owners(a, b);
         let index = self.body_owner[ids[0] as usize].0;
@@ -438,7 +437,12 @@ impl<const W: usize> PartitionedIslandPlan<W> {
             .runs
             .last()
             .is_none_or(|r| r.stage != stage || r.kind != kind);
-        let new = fresh || g.runs.last().is_some_and(|r| r.count.is_multiple_of(W));
+        let new = fresh
+            || if kind == Kind::Contact {
+                g.contacts.needs_batch(id, edges)
+            } else {
+                g.runs.last().is_some_and(|r| r.count.is_multiple_of(W))
+            };
         macro_rules! push {
             ($storage:ident) => {{
                 let end =

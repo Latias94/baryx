@@ -368,3 +368,47 @@ fn passive_friction_is_allocation_free_and_worker_invariant() {
         }
     }
 }
+
+#[test]
+fn twelve_compound_patches_step_capture_restore_without_allocations() {
+    crate::measure();
+    let mut w = World3d::try_with_config(
+        -Vec3::Y * 9.81,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.reserve_rollback_capacity(2, 24, 48, 4).unwrap();
+    let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut desc = BodyDesc3d::dynamic_at(Vec3::Y);
+    desc.fixed_rotation = true;
+    let upper = w.create_body(desc).unwrap();
+    let mut children = Vec::new();
+    for i in 0..12 {
+        let mut shape = cube(Vec3::splat(0.5));
+        shape.local_transform.p = Vec3::X * (i as f32 - 5.5) * 1.5;
+        let order = if i % 2 == 0 {
+            [floor, upper]
+        } else {
+            [upper, floor]
+        };
+        children.push(order.map(|id| w.attach_shape(id, shape.clone()).unwrap()));
+    }
+    let mut snapshot = World3dSnapshot::default();
+    for pass in 0..8 {
+        let before = crate::ALLOC.counts();
+        w.step(DT).unwrap();
+        w.capture_snapshot(&mut snapshot);
+        w.restore_snapshot(&snapshot).unwrap();
+        w.step(DT).unwrap();
+        if pass >= 4 {
+            assert_eq!(before, crate::ALLOC.counts());
+        }
+        for &[a, b] in &children {
+            assert_eq!(w.manifold_count(a, b), 1);
+            assert!(w.contact_impulse(a, b, 0).unwrap().load.is_finite());
+        }
+    }
+}

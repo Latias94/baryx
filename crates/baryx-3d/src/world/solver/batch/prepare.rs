@@ -28,19 +28,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         match batch.data.view() {
             View::Contact(p) => {
                 p.first.reset(batch.len);
-                p.extra_len = 0;
-                // Reserve cold columns before a mesh promotes to eight manifolds.
-                if p.extra.len() < 7
-                    && batch.ids[..batch.len].iter().any(|&k| {
-                        let key = &prep.topology.contacts[k];
-                        key.count > 1 || key.concave.contains(&true)
-                    })
-                {
-                    reserve(&mut p.extra, 7)?;
-                    p.extra.resize_with(7, || Patch {
-                        cold: Some(Box::default()),
-                        ..Default::default()
-                    });
+                for patch in &mut p.extra[..p.extra_len] {
+                    patch.reset(0);
                 }
             }
             View::Spherical(j) => j.reset(batch.len),
@@ -59,7 +48,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             // The exact topology comparison validated both generations and
             // dense slots this tick, before any solver workers were launched.
             let [sa, sb] = if kind == Kind::Contact {
-                prep.topology.contacts[k].slots
+                prep.topology.groups.edges[k].slots
             } else {
                 prep.topology.joints[k].slots
             };
@@ -177,11 +166,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 }
                 continue;
             }
-            let p = &s.contacts.pairs[k];
-            let sha = s.shape(p.shapes[0])?;
-            let shb = s.shape(p.shapes[1])?;
-            let (da, db) = (sha.data(), shb.data());
-            let mut defaults = None;
             let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
             let softness = prep.soft[rate.steps as usize].ok_or(BAD)?;
             let soft = policy::pair_softness(
@@ -191,268 +175,316 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 bb.inv_mass,
                 s.config.contact_hertz,
             );
-            let shapes = (da.shape.baked(), db.shape.baked());
-            let cap = matches!(
-                shapes,
-                (Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_), _)
-                    | (_, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
-            );
-            let id_a = da.local_transform.q == Quat::IDENTITY
-                && da.local_transform.p == Vec3::ZERO
-                && ba.center == Vec3::ZERO;
-            let id_b = db.local_transform.q == Quat::IDENTITY
-                && db.local_transform.p == Vec3::ZERO
-                && bb.center == Vec3::ZERO;
-            let rad_a = rolling_skin_radius(shapes.0);
-            let rad_b = rolling_skin_radius(shapes.1);
-            // Static fixtures need only the local patch geometry for friction.
-            let static_a = P::DOUBLE
-                && sa.body_type() == BodyType::Static
-                && da.local_transform.p != Vec3::ZERO;
-            let static_b = P::DOUBLE
-                && sb.body_type() == BodyType::Static
-                && db.local_transform.p != Vec3::ZERO;
-            let second = CUSTOM && (static_a || matches!(shapes.0, Shape3d::HalfSpace(_)));
-            let box_pair = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)));
-            for (t, w) in s.contacts.warm(p).iter().enumerate() {
-                let m = broad.manifold(p.start + t);
-                let edit = if CUSTOM {
-                    broad.modified(p.start + t)
+            let groups = &prep.topology.groups;
+            let edge = &groups.edges[k];
+            for member in groups.members(edge) {
+                let p = &s.contacts.pairs[member.pair];
+                let flipped = member.flipped;
+                let left = s.shape(p.shapes[0])?;
+                let right = s.shape(p.shapes[1])?;
+                let (da, db) = if flipped {
+                    (right.data(), left.data())
                 } else {
-                    None
+                    (left.data(), right.data())
                 };
-                let (mut a, mut b) = (a, b);
-                let (mut iso_a, mut iso_b) = (pa.iso_inv_i, pb.iso_inv_i);
-                let hooks::PairMaterialCoeffs {
-                    friction,
-                    restitution,
-                    tangent_velocity: speed,
-                    rolling_resistance: rolling,
-                    twist_resistance: twist,
-                } = match edit {
-                    Some(e) => {
-                        modified = true;
-                        e.coeffs()
-                    }
-                    None if !s.materials.is_empty() && m.subshape_materials != [0, 0] => {
-                        let [a, b] = m.subshape_materials;
-                        hooks::resolve_pair_material_descriptors(
-                            [da, db],
-                            [sha.sqrt_friction, shb.sqrt_friction],
-                            [
-                                if a == 0 { da.material_id } else { a },
-                                if b == 0 { db.material_id } else { b },
-                            ],
-                            &s.materials,
-                            combiners,
-                        )?
-                    }
-                    None => match defaults {
-                        Some(coeffs) => coeffs,
-                        None => {
-                            let coeffs = hooks::resolve_pair_material_slots(
-                                sha,
-                                shb,
+                let mut defaults = None;
+                let shapes = (da.shape.baked(), db.shape.baked());
+                let cap = matches!(
+                    shapes,
+                    (Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_), _)
+                        | (_, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
+                );
+                let id_a = da.local_transform.q == Quat::IDENTITY
+                    && da.local_transform.p == Vec3::ZERO
+                    && ba.center == Vec3::ZERO;
+                let id_b = db.local_transform.q == Quat::IDENTITY
+                    && db.local_transform.p == Vec3::ZERO
+                    && bb.center == Vec3::ZERO;
+                let rad_a = rolling_skin_radius(shapes.0);
+                let rad_b = rolling_skin_radius(shapes.1);
+                // Static fixtures need only the local patch geometry for friction.
+                let static_a = P::DOUBLE
+                    && sa.body_type() == BodyType::Static
+                    && da.local_transform.p != Vec3::ZERO;
+                let static_b = P::DOUBLE
+                    && sb.body_type() == BodyType::Static
+                    && db.local_transform.p != Vec3::ZERO;
+                let second = CUSTOM && (static_a || matches!(shapes.0, Shape3d::HalfSpace(_)));
+                let box_pair = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)));
+                for (t, w) in s.contacts.warm(p).iter().enumerate() {
+                    let column = member.first_patch + t;
+                    let raw = broad.manifold(p.start + t);
+                    // Keep point order and feature IDs in shape space. Only geometry
+                    // used by the solver changes orientation.
+                    let mut reversed;
+                    let m = if flipped {
+                        reversed = *raw;
+                        reversed.normal = (-raw.normal).flush_subnormal();
+                        for point in reversed.points_mut() {
+                            ::core::mem::swap(&mut point.local_anchor_a, &mut point.local_anchor_b);
+                        }
+                        &reversed
+                    } else {
+                        raw
+                    };
+                    let mut oriented;
+                    let edit = if CUSTOM && let Some(e) = broad.modified(p.start + t) {
+                        if flipped {
+                            oriented = *e;
+                            oriented.mass_scale.inv_mass.reverse();
+                            oriented.mass_scale.inv_inertia.reverse();
+                            // conveyor_axis is invariant under n -> -n. The angular
+                            // surface field and normal both reverse, preserving spin.
+                            oriented.tangent_velocity = -e.tangent_velocity;
+                            oriented.normal = -e.normal;
+                            oriented.surface_motion.linear = -e.surface_motion.linear;
+                            oriented.surface_motion.angular = -e.surface_motion.angular;
+                            Some(&oriented)
+                        } else {
+                            Some(e)
+                        }
+                    } else {
+                        None
+                    };
+                    let (mut a, mut b) = (a, b);
+                    let (mut iso_a, mut iso_b) = (pa.iso_inv_i, pb.iso_inv_i);
+                    let hooks::PairMaterialCoeffs {
+                        friction,
+                        restitution,
+                        tangent_velocity: speed,
+                        rolling_resistance: rolling,
+                        twist_resistance: twist,
+                    } = match edit {
+                        Some(e) => {
+                            modified = true;
+                            e.coeffs()
+                        }
+                        None if !s.materials.is_empty() && m.subshape_materials != [0, 0] => {
+                            let [a, b] = m.subshape_materials;
+                            hooks::resolve_pair_material_descriptors(
+                                [left.data(), right.data()],
+                                [left.sqrt_friction, right.sqrt_friction],
+                                [
+                                    if a == 0 { left.data().material_id } else { a },
+                                    if b == 0 { right.data().material_id } else { b },
+                                ],
                                 &s.materials,
                                 combiners,
-                            )?;
-                            defaults = Some(coeffs);
-                            coeffs
+                            )?
                         }
-                    },
-                };
-                let disabled = edit.map_or(0, |e| e.disabled_points);
-                if let Some(edit) = edit {
-                    let scale = edit.mass_scale;
-                    if !scale.is_identity() {
-                        hooks::apply_mass_scale(scale, &mut a, 0);
-                        hooks::apply_mass_scale(scale, &mut b, 1);
-                        finite(
-                            a.inv_mass.is_finite()
-                                && b.inv_mass.is_finite()
-                                && finite_tensor(a.inv_i)
-                                && finite_tensor(b.inv_i),
-                        )?;
-                        if iso_a >= 0. {
-                            iso_a = a.inv_i.xx;
-                        }
-                        if iso_b >= 0. {
-                            iso_b = b.inv_i.xx;
-                        }
-                    }
-                }
-                let apply_edit = |patch: &mut Patch<W>| -> Res {
-                    if let Some(edit) = edit
-                        && (disabled != 0
-                            || edit.surface_motion != SurfaceMotion3d::default()
-                            || !edit.mass_scale.is_identity())
-                    {
-                        patch.apply_edit(i, edit, if second { bb } else { ba }, second)?;
-                    }
-                    Ok(())
-                };
-                let corners =
-                    box_pair || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
-                // A scaled response has no compatible cross-tick impulse cache.
-                let warm_scale = if !baryx_core::hooks::permits_cached_contact_impulses(
-                    w.last_h,
-                    edit.is_some_and(|e| !e.mass_scale.is_identity()),
-                ) {
-                    0.
-                } else {
-                    policy::warm_scale(rate.h, w.last_h)
-                };
-                let (w_slide, w_roll, w_spin) = if warm_scale == 1.0 {
-                    (w.slide, w.roll, w.spin)
-                } else {
-                    (
-                        (w.slide * warm_scale).flush_subnormal(),
-                        (w.roll * warm_scale).flush_subnormal(),
-                        flush_subnormal_f32(w.spin * warm_scale),
-                    )
-                };
-                let paired = m.point_count == 4 && (cap || corners && paired_corners(m));
-                if disabled == 0
-                    && p.count == 1
-                    && (1..=4).contains(&m.point_count)
-                    && id_a
-                    && id_b
-                    && pa.iso_inv_i >= 0.
-                    && (pb.iso_inv_i >= 0. || pa.is_static)
-                    && restitution == 0.
-                    && !da.enable_hit_events
-                    && !db.enable_hit_events
-                    && rolling == 0.
-                    && w_roll == Vec3::ZERO
-                    && twist == 0.
-                    && speed == 0.
-                    && rad_a == 0.
-                    && rad_b == 0.
-                    && !matches!(
-                        shapes,
-                        (Shape3d::HalfSpace(_), _) | (_, Shape3d::HalfSpace(_))
-                    )
-                    && let View::Contact(data) = batch.data.view()
-                {
-                    finite(friction.is_finite())?;
-                    data.first.prepare_direct(
-                        i,
-                        m,
-                        &a,
-                        &b,
-                        pa.is_static,
-                        pb.iso_inv_i < 0.,
-                        policy::patch_softness(soft, paired, rate.h),
-                        friction,
-                        paired,
-                        &w.lambda,
-                        warm_scale,
-                        w_slide,
-                        w_spin,
-                        s.config.simd_mode,
-                    );
-                    apply_edit(&mut data.first)?;
-                    continue;
-                }
-                let mut c = Contact {
-                    normal: m.normal,
-                    measure: da.enable_hit_events || db.enable_hit_events,
-                    friction,
-                    restitution,
-                    rolling,
-                    twist,
-                    speed,
-                    rad_a,
-                    rad_b,
-                    paired: paired && disabled == 0,
-                    tangent: w_slide,
-                    roll: w_roll,
-                    spin: w_spin,
-                    ..Default::default()
-                };
-                finite(c.friction.is_finite() && c.speed.is_finite())?;
-                let local = |d: &ShapeDesc3d, x: Vec3, center: Vec3, identity: bool| {
-                    if identity {
-                        x
+                        None => match defaults {
+                            Some(coeffs) => coeffs,
+                            None => {
+                                let coeffs = hooks::resolve_pair_material_slots(
+                                    left,
+                                    right,
+                                    &s.materials,
+                                    combiners,
+                                )?;
+                                defaults = Some(coeffs);
+                                coeffs
+                            }
+                        },
+                    };
+                    // Material combiners always see the original shape order.
+                    let speed = if flipped && edit.is_none() {
+                        -speed
                     } else {
-                        (d.local_transform.p - center) + d.local_transform.q.rotate(x)
+                        speed
+                    };
+                    let disabled = edit.map_or(0, |e| e.disabled_points);
+                    if let Some(edit) = edit {
+                        let scale = edit.mass_scale;
+                        if !scale.is_identity() {
+                            hooks::apply_mass_scale(scale, &mut a, 0);
+                            hooks::apply_mass_scale(scale, &mut b, 1);
+                            finite(
+                                a.inv_mass.is_finite()
+                                    && b.inv_mass.is_finite()
+                                    && finite_tensor(a.inv_i)
+                                    && finite_tensor(b.inv_i),
+                            )?;
+                            if iso_a >= 0. {
+                                iso_a = a.inv_i.xx;
+                            }
+                            if iso_b >= 0. {
+                                iso_b = b.inv_i.xx;
+                            }
+                        }
                     }
-                };
-                for (index, v) in m.points().iter().enumerate() {
-                    if disabled & (1 << index) != 0 {
+                    let apply_edit = |patch: &mut Patch<W>| -> Res {
+                        if let Some(edit) = edit
+                            && (disabled != 0
+                                || edit.surface_motion != SurfaceMotion3d::default()
+                                || !edit.mass_scale.is_identity())
+                        {
+                            patch.apply_edit(i, edit, if second { bb } else { ba }, second)?;
+                        }
+                        Ok(())
+                    };
+                    let corners = box_pair
+                        || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
+                    // A scaled response has no compatible cross-tick impulse cache.
+                    let warm_scale = if !baryx_core::hooks::permits_cached_contact_impulses(
+                        w.last_h,
+                        edit.is_some_and(|e| !e.mass_scale.is_identity()),
+                    ) {
+                        0.
+                    } else {
+                        policy::warm_scale(rate.h, w.last_h)
+                    };
+                    let (w_slide, w_roll, w_spin) = if warm_scale == 1.0 {
+                        (w.slide, w.roll, w.spin)
+                    } else {
+                        (
+                            (w.slide * warm_scale).flush_subnormal(),
+                            (w.roll * warm_scale).flush_subnormal(),
+                            flush_subnormal_f32(w.spin * warm_scale),
+                        )
+                    };
+                    // Slide and roll are world vectors on B. Spin multiplies n,
+                    // so its signed scalar is unchanged by swapping the endpoints.
+                    let (w_slide, w_roll) = if flipped {
+                        ((-w_slide).flush_subnormal(), (-w_roll).flush_subnormal())
+                    } else {
+                        (w_slide, w_roll)
+                    };
+                    let paired = m.point_count == 4 && (cap || corners && paired_corners(m));
+                    if disabled == 0
+                        && edge.patches == 1
+                        && (1..=4).contains(&m.point_count)
+                        && id_a
+                        && id_b
+                        && pa.iso_inv_i >= 0.
+                        && (pb.iso_inv_i >= 0. || pa.is_static)
+                        && restitution == 0.
+                        && !da.enable_hit_events
+                        && !db.enable_hit_events
+                        && rolling == 0.
+                        && w_roll == Vec3::ZERO
+                        && twist == 0.
+                        && speed == 0.
+                        && rad_a == 0.
+                        && rad_b == 0.
+                        && !matches!(
+                            shapes,
+                            (Shape3d::HalfSpace(_), _) | (_, Shape3d::HalfSpace(_))
+                        )
+                        && let View::Contact(data) = batch.data.view()
+                    {
+                        finite(friction.is_finite())?;
+                        data.first.prepare_direct(
+                            i,
+                            m,
+                            &a,
+                            &b,
+                            pa.is_static,
+                            pb.iso_inv_i < 0.,
+                            policy::patch_softness(soft, paired, rate.h),
+                            friction,
+                            paired,
+                            &w.lambda,
+                            warm_scale,
+                            w_slide,
+                            w_spin,
+                            s.config.simd_mode,
+                        );
+                        apply_edit(&mut data.first)?;
                         continue;
                     }
-                    let l = c.count;
-                    c.count += 1;
-                    c.points[l].separation = v.separation;
-                    c.points[l].local = [
-                        if static_a {
-                            da.local_transform.q.rotate(v.local_anchor_a)
-                        } else {
-                            local(da, v.local_anchor_a, ba.center, id_a)
-                        },
-                        if static_b {
-                            db.local_transform.q.rotate(v.local_anchor_b)
-                        } else {
-                            local(db, v.local_anchor_b, bb.center, id_b)
-                        },
-                    ];
-                    c.points[l].lambda = if warm_scale == 1.0 {
-                        w.lambda[index]
-                    } else {
-                        flush_subnormal_f32(w.lambda[index] * warm_scale)
+                    let mut c = Contact {
+                        normal: m.normal,
+                        measure: da.enable_hit_events || db.enable_hit_events,
+                        friction,
+                        restitution,
+                        rolling,
+                        twist,
+                        speed,
+                        rad_a,
+                        rad_b,
+                        paired: paired && disabled == 0,
+                        tangent: w_slide,
+                        roll: w_roll,
+                        spin: w_spin,
+                        ..Default::default()
                     };
-                }
-                // The plane anchor has no angular response and can be arbitrarily far away.
-                if let Some(side) = match shapes {
-                    (Shape3d::HalfSpace(_), _) => Some(0),
-                    (_, Shape3d::HalfSpace(_)) => Some(1),
-                    _ => None,
-                } {
-                    for point in &mut c.points[..c.count] {
-                        point.local[side] = Vec3::ZERO;
-                    }
-                }
-                let ps = policy::patch_softness(soft, c.paired, rate.h);
-                c.prepare(&a, &b, ps, pa.is_static, iso_a, iso_b, s.config.simd_mode);
-                if c.measure || c.restitution > 0.0 {
-                    // Capture tick-start per-point approach speed BEFORE integrate_velocity
-                    // and Warm so resting contacts have incoming == 0 and graph color order
-                    // cannot pollute impact speeds.
-                    let va = s.state(sa);
-                    let vb = s.state(sb);
-                    let n = c.normal;
-                    for pt in &mut c.points[..c.count] {
-                        let v_a = va.lin_vel + va.ang_vel.cross(pt.ra);
-                        let v_b = vb.lin_vel + vb.ang_vel.cross(pt.rb);
-                        let force_step = |slot: BodySlot, arm: Vec3| {
-                            if slot.set_index != SET_AWAKE || slot.body_type() != BodyType::Dynamic
-                            {
-                                return Vec3::ZERO;
-                            }
-                            let r = budget[slot.local_index as usize];
-                            (mask(r.linear, r.bits) + r.angular.cross(arm)) * r.h
-                        };
-                        pt.force_delta = n.dot(force_step(sb, pt.rb) - force_step(sa, pt.ra));
-                        pt.incoming = max_f32(0.0, -n.dot(v_b - v_a));
-                    }
-                }
-                batch.bounce |= c.restitution > 0.;
-                if let View::Contact(p) = batch.data.view() {
-                    if t == 0 {
-                        p.first.pack(i, &c);
-                        apply_edit(&mut p.first)?;
-                    } else {
-                        while p.extra_len < t {
-                            if p.extra.len() <= p.extra_len {
-                                return Err(PhysicsError::CapacityExceeded);
-                            }
-                            // Extra manifolds may be absent even in live lanes.
-                            p.extra[p.extra_len].reset(0);
-                            p.extra_len += 1;
+                    finite(c.friction.is_finite() && c.speed.is_finite())?;
+                    let local = |d: &ShapeDesc3d, x: Vec3, center: Vec3, identity: bool| {
+                        if identity {
+                            x
+                        } else {
+                            (d.local_transform.p - center) + d.local_transform.q.rotate(x)
                         }
-                        p.extra[t - 1].pack(i, &c);
-                        apply_edit(&mut p.extra[t - 1])?;
+                    };
+                    for (index, v) in m.points().iter().enumerate() {
+                        if disabled & (1 << index) != 0 {
+                            continue;
+                        }
+                        let l = c.count;
+                        c.count += 1;
+                        c.points[l].separation = v.separation;
+                        c.points[l].local = [
+                            if static_a {
+                                da.local_transform.q.rotate(v.local_anchor_a)
+                            } else {
+                                local(da, v.local_anchor_a, ba.center, id_a)
+                            },
+                            if static_b {
+                                db.local_transform.q.rotate(v.local_anchor_b)
+                            } else {
+                                local(db, v.local_anchor_b, bb.center, id_b)
+                            },
+                        ];
+                        c.points[l].lambda = if warm_scale == 1.0 {
+                            w.lambda[index]
+                        } else {
+                            flush_subnormal_f32(w.lambda[index] * warm_scale)
+                        };
+                    }
+                    // The plane anchor has no angular response and can be arbitrarily far away.
+                    if let Some(side) = match shapes {
+                        (Shape3d::HalfSpace(_), _) => Some(0),
+                        (_, Shape3d::HalfSpace(_)) => Some(1),
+                        _ => None,
+                    } {
+                        for point in &mut c.points[..c.count] {
+                            point.local[side] = Vec3::ZERO;
+                        }
+                    }
+                    let ps = policy::patch_softness(soft, c.paired, rate.h);
+                    c.prepare(&a, &b, ps, pa.is_static, iso_a, iso_b, s.config.simd_mode);
+                    if c.measure || c.restitution > 0.0 {
+                        // Capture tick-start per-point approach speed BEFORE integrate_velocity
+                        // and Warm so resting contacts have incoming == 0 and graph color order
+                        // cannot pollute impact speeds.
+                        let va = s.state(sa);
+                        let vb = s.state(sb);
+                        let n = c.normal;
+                        for pt in &mut c.points[..c.count] {
+                            let v_a = va.lin_vel + va.ang_vel.cross(pt.ra);
+                            let v_b = vb.lin_vel + vb.ang_vel.cross(pt.rb);
+                            let force_step = |slot: BodySlot, arm: Vec3| {
+                                if slot.set_index != SET_AWAKE
+                                    || slot.body_type() != BodyType::Dynamic
+                                {
+                                    return Vec3::ZERO;
+                                }
+                                let r = budget[slot.local_index as usize];
+                                (mask(r.linear, r.bits) + r.angular.cross(arm)) * r.h
+                            };
+                            pt.force_delta = n.dot(force_step(sb, pt.rb) - force_step(sa, pt.ra));
+                            pt.incoming = max_f32(0.0, -n.dot(v_b - v_a));
+                        }
+                    }
+                    batch.bounce |= c.restitution > 0.;
+                    if let View::Contact(p) = batch.data.view() {
+                        let patch = if column == 0 {
+                            &mut p.first
+                        } else {
+                            &mut p.extra[column - 1]
+                        };
+                        patch.pack(i, &c);
+                        apply_edit(patch)?;
                     }
                 }
             }
