@@ -85,6 +85,7 @@ impl Broad {
     fn move_sat(&mut self, from: usize, to: Option<usize>) {
         let src = &mut self.blocks[from / BLOCK];
         let axis = src.axes.get_mut(from % BLOCK).and_then(Option::take);
+        // Empty and moving pairs never read the manifold buffer.
         let memo = src.boxes.get_mut(from % BLOCK).and_then(Option::take);
         if let Some(i) = to {
             let dst = &mut self.blocks[i / BLOCK];
@@ -92,9 +93,13 @@ impl Broad {
                 dst.axes.resize(BLOCK, None);
                 dst.axes[i % BLOCK] = axis;
             }
-            if memo.is_some() {
+            if let Some(memo) = memo {
                 dst.boxes.resize(BLOCK, None);
-                dst.boxes[i % BLOCK] = memo;
+                dst.boxes[i % BLOCK] = Some(memo);
+                if memo.has_patch {
+                    let patch = self.blocks[from / BLOCK].patches[from % BLOCK];
+                    self.blocks[i / BLOCK].save_patch(i % BLOCK, patch);
+                }
             }
         }
     }
@@ -205,6 +210,8 @@ impl Broad {
                 reserve(&mut axes, BLOCK)?;
                 let mut boxes = Vec::new();
                 reserve(&mut boxes, BLOCK)?;
+                let mut patches = Vec::new();
+                reserve(&mut patches, BLOCK)?;
                 let mut triangle_cache = Vec::new();
                 triangle_cache
                     .try_reserve_exact(BLOCK)
@@ -221,6 +228,7 @@ impl Broad {
                     hooked_hits,
                     seams,
                     boxes,
+                    patches,
                     axes,
                     triangle_cache,
                     ..Default::default()

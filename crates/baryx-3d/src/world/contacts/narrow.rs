@@ -19,6 +19,7 @@ pub(in crate::world) struct NarrowBlock {
     pub(super) recycled_boxes: usize,
     pub(super) boxes: Vec<Option<BoxMemo>>,
     pub(super) axes: Vec<Option<AxisEntry>>,
+    pub(super) patches: Vec<Manifold3d>,
     pub(super) has_mesh: bool,
     pub(super) has_sensor: bool,
     pub(super) has_sleep: bool,
@@ -70,6 +71,7 @@ impl NarrowBlock {
             .unwrap_or(AxisEntry {
                 shapes,
                 hint: AxisHint::None,
+                pose_tag: None,
             })
     }
 
@@ -419,24 +421,37 @@ impl NarrowBlock {
                     }
                 }
                 (Shape3d::Box(a), Shape3d::Box(b)) => {
-                    // A raw box query is a pure function of exactly these bits.
-                    // Even signed zero must match. Wall clipping, materials, hooks
-                    // and compound IDs are deliberately applied AFTER the memo.
-                    let key = BoxKey {
+                    let mut axis = self.axis(slot, ids);
+                    // A tag only predicts reuse. A collision can cost one extra
+                    // memo write, never a false hit: compare every input bit below.
+                    let tag = pose_tag(ta, tc);
+                    let repeated = axis.pose_tag == Some(tag);
+                    let admit = cached
+                        && (repeated
+                            || (axis.pose_tag.is_none() && stationary(s, sa) && stationary(s, sc)));
+                    let key = admit.then(|| BoxKey {
                         shapes: [box_bits(a.half_extents, ta), box_bits(b.half_extents, tc)],
                         limit: limit.to_bits(),
                         mode,
-                    };
-                    let mut axis = self.axis(slot, ids);
-                    let m = if cached
+                    });
+                    let m = if repeated
+                        && let Some(key) = key
                         && let Some(saved) = self.boxes.get(slot).and_then(Option::as_ref)
-                        && saved.ids == ids
                         && saved.key == key
                     {
                         self.recycled_boxes += 1;
-                        saved.manifold
+                        if saved.has_patch {
+                            self.patches[slot]
+                        } else {
+                            Manifold3d::default()
+                        }
                     } else {
-                        let m = if let Some(patch) = aligned_faces(left, ta, right, tc, limit) {
+                        let m = if ta.q.x == 0.
+                            && ta.q.y == 0.
+                            && tc.q.x == 0.
+                            && tc.q.y == 0.
+                            && let Some(patch) = aligned_faces(left, ta, right, tc, limit)
+                        {
                             axis.hint = AxisHint::None;
                             patch
                         } else {
@@ -453,14 +468,19 @@ impl NarrowBlock {
                             m
                         };
                         if cached {
+                            axis.pose_tag = Some(tag);
                             self.axes.resize(BLOCK, None);
                             self.axes[slot] = Some(axis);
-                            self.boxes.resize(BLOCK, None);
-                            self.boxes[slot] = Some(BoxMemo {
-                                ids,
-                                key,
-                                manifold: m,
-                            });
+                            if let Some(key) = key {
+                                self.boxes.resize(BLOCK, None);
+                                let has_patch = m.point_count != 0;
+                                self.boxes[slot] = Some(BoxMemo { key, has_patch });
+                                if has_patch {
+                                    self.save_patch(slot, m);
+                                }
+                            } else if let Some(old) = self.boxes.get_mut(slot) {
+                                *old = None;
+                            }
                         }
                         m
                     };
@@ -616,20 +636,13 @@ impl NarrowBlock {
                         if sh.data().shape.is_concave() {
                             continue;
                         }
-                        if let Some(child) = s
-                            .ids
-                            .compounds
-                            .0
-                            .iter()
-                            .filter(|b| b.handle.body == sh.owner)
-                            .find_map(|b| b.shapes.iter().position(|id| *id == Some(sh.id)))
-                        {
+                        if let Some(child) = s.ids.compounds.child(sh.id) {
                             for m in &mut self.manifolds[start..] {
                                 for p in m.points_mut() {
                                     if side == 0 {
-                                        p.subshape_a = child as u32;
+                                        p.subshape_a = child;
                                     } else {
-                                        p.subshape_b = child as u32;
+                                        p.subshape_b = child;
                                     }
                                 }
                             }
@@ -1353,10 +1366,40 @@ struct BoxKey {
 }
 #[derive(Clone, Copy)]
 pub(super) struct BoxMemo {
-    ids: [ShapeId; 2],
     key: BoxKey,
-    manifold: Manifold3d,
+    pub(super) has_patch: bool,
 }
+
+fn stationary<P: WorldPos3>(s: &State<P>, slot: BodySlot) -> bool {
+    if slot.set_index != SET_AWAKE {
+        return true;
+    }
+    let v = &s.sets.awake_set.states[slot.local_index as usize];
+    v.lin_vel == Vec3::ZERO && v.ang_vel == Vec3::ZERO
+}
+
+fn pose_tag(a: Transform3, b: Transform3) -> u32 {
+    let tag = |t: Transform3| {
+        t.p.x.to_bits()
+            ^ t.p.y.to_bits().rotate_left(7)
+            ^ t.p.z.to_bits().rotate_left(14)
+            ^ t.q.x.to_bits().rotate_left(3)
+            ^ t.q.y.to_bits().rotate_left(11)
+            ^ t.q.z.to_bits().rotate_left(17)
+            ^ t.q.w.to_bits().rotate_left(23)
+    };
+    tag(a) ^ tag(b).rotate_left(13)
+}
+
+impl NarrowBlock {
+    pub(super) fn save_patch(&mut self, slot: usize, patch: Manifold3d) {
+        if self.patches.len() <= slot {
+            self.patches.resize(BLOCK, Manifold3d::default());
+        }
+        self.patches[slot] = patch;
+    }
+}
+
 fn box_bits(h: Vec3, t: Transform3) -> [u32; 10] {
     [
         h.x, h.y, h.z, t.p.x, t.p.y, t.p.z, t.q.x, t.q.y, t.q.z, t.q.w,

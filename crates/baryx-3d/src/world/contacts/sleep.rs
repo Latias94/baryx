@@ -155,6 +155,39 @@ fn commit_proxy(
     tree.try_update_proxy(proxy, bounds, movement)
 }
 
+// For an unrotated local box every corner satisfies |arm + v| <= |arm| + h.
+// Bound each cross product component by the sum of its absolute products.
+// The rounded products, sums of squares and sqrt are monotone in these
+// nonnegative operands. Use the same normalized axis and TwoSum correction
+// as ccd::rotation_radius, including its zero-axis full-radius fallback.
+fn box_radius_bound(center: Vec3, offset: Vec3, h: Vec3, axis: Vec3) -> f32 {
+    let arm = offset - center;
+    let r = arm.abs() + h;
+    let bound = if axis == Vec3::ZERO {
+        r
+    } else {
+        Vec3::new(
+            axis.y * r.z + axis.z * r.y,
+            axis.z * r.x + axis.x * r.z,
+            axis.x * r.y + axis.y * r.x,
+        )
+    };
+    // Use the full oracle for centered boxes (which have their own four-corner
+    // path) and whenever the squared norm is outside the normal range.
+    let squared = bound.length_squared();
+    if arm == Vec3::ZERO || !squared.is_normal() {
+        return f32::INFINITY;
+    }
+    let radius = sqrt_f32(squared);
+    let back = arm - offset;
+    let residual = (offset - (arm - back)) - (center + back);
+    if residual == Vec3::ZERO {
+        radius
+    } else {
+        (radius + residual.length()).next_up()
+    }
+}
+
 impl<P: WorldPos3> World3dCore<P> {
     pub(in crate::world) fn body_needs_sweep(
         sim: &BodySim3d<P>,
@@ -164,51 +197,57 @@ impl<P: WorldPos3> World3dCore<P> {
         solver: &solver::Scratch,
         dt: f32,
     ) -> bool {
+        let mut motion = None;
         children(shapes, sim).any(|child| {
             let Ok(sh) = child else { return true };
             let d = sh.data();
-            !d.is_sensor && !d.shape.is_empty() && Self::needs_sweep(sim, v, slot, d, solver, dt)
+            if slot.body_type() != BodyType::Dynamic || d.is_sensor || d.shape.is_empty() {
+                return false;
+            }
+            let i = slot.local_index as usize;
+            let path = solver.path(i);
+            if path.is_empty() && v.delta_pos == Vec3::ZERO && v.delta_rot == Quat::IDENTITY {
+                return false;
+            }
+            let threshold = ccd::sweep_threshold(&d.shape);
+            let threshold = solver
+                .tracks
+                .passage_limit
+                .map_or(threshold, |limit| min_f32(threshold, limit));
+            if slot.flags() & body_flags::IS_BULLET != 0
+                || solver.fast_translation(i, v.delta_pos, threshold)
+            {
+                return true;
+            }
+            // A sampled arc can return to its start. Never use an endpoint bound here.
+            if !path.is_empty() {
+                return ccd::sampled_travel(sim, d, path) >= threshold;
+            }
+            if v.delta_rot == Quat::IDENTITY {
+                return false;
+            }
+            let (spin, angle, travel, axis) = *motion.get_or_insert_with(|| {
+                let spin = ccd::turn(Quat::IDENTITY, v.delta_rot);
+                (
+                    spin,
+                    max_f32(spin.length(), v.ang_vel.length() * dt),
+                    v.delta_pos.length(),
+                    sim.rotation.inv_rotate(spin).normalize_or_zero().abs(),
+                )
+            });
+            if angle < 0.25
+                && let Shape3d::Box(b) = d.shape.baked()
+                && d.local_transform.q == Quat::IDENTITY
+                && travel
+                    + angle
+                        * box_radius_bound(sim.center, d.local_transform.p, b.half_extents, axis)
+                    < threshold
+            {
+                return false;
+            }
+            let radius = ccd::rotation_radius(sim, d, spin);
+            radius > 0. && (angle >= 0.25 || travel + angle * radius >= threshold)
         })
-    }
-
-    // An endpoint test alone cannot bound a sampled arc, including a full turn
-    // back to the original pose.
-    fn needs_sweep(
-        sim: &BodySim3d<P>,
-        v: &BodyState3d,
-        slot: BodySlot,
-        d: &ShapeDesc3d,
-        solver: &solver::Scratch,
-        dt: f32,
-    ) -> bool {
-        if slot.body_type() != BodyType::Dynamic {
-            return false;
-        }
-        let i = slot.local_index as usize;
-        let path = solver.path(i);
-        let threshold = ccd::sweep_threshold(&d.shape);
-        let threshold = solver
-            .tracks
-            .passage_limit
-            .map_or(threshold, |limit| min_f32(threshold, limit));
-        let fast = slot.flags() & body_flags::IS_BULLET != 0
-            || solver.fast_translation(i, v.delta_pos, threshold);
-        if !path.is_empty() {
-            return fast || ccd::sampled_travel(sim, d, path) >= threshold;
-        }
-        if v.delta_pos == Vec3::ZERO && v.delta_rot == Quat::IDENTITY {
-            return false;
-        }
-        if fast {
-            return true;
-        }
-        if v.delta_rot == Quat::IDENTITY {
-            return false;
-        }
-        let spin = ccd::turn(Quat::IDENTITY, v.delta_rot);
-        let radius = ccd::rotation_radius(sim, d, spin);
-        let angle = max_f32(spin.length(), v.ang_vel.length() * dt);
-        radius > 0. && (angle >= 0.25 || v.delta_pos.length() + angle * radius >= threshold)
     }
 
     pub(in crate::world) fn sleep_eligible(slot: BodySlot) -> bool {
@@ -338,6 +377,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 let any = AtomicBool::new(false);
                 let deferred = AtomicBool::new(false);
                 let margin_squared = c.speculative_distance * c.speculative_distance;
+                let outside_shell =
+                    |i: usize| awake.states[i].delta_pos.length_squared() > margin_squared;
                 self.staging.resize(sims.len(), BodyMoveRecord3d::empty());
                 for_each_dense_chunk(
                     &mut self.staging,
@@ -351,11 +392,8 @@ impl<P: WorldPos3> World3dCore<P> {
                             if !check {
                                 continue;
                             }
-                            // Keep long child walks off the move-copy path for
-                            // bodies outside the speculative contact shell.
-                            if awake.states[base + k].delta_pos.length_squared() > margin_squared {
+                            if outside_shell(base + k) {
                                 deferred.store(true, Ordering::Relaxed);
-                                check = false;
                             } else if needs_static(base + k) {
                                 any.store(true, Ordering::Relaxed);
                                 check = false;
@@ -364,7 +402,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     },
                 )?;
                 if deferred.into_inner() && !any.load(Ordering::Relaxed) {
-                    // Test widths before allocating or filling any impact slots.
+                    // Only visit deferred bodies. Every other child chain was
+                    // already certified while staging its move record.
                     for_each_dense_chunk(
                         &mut self.staging,
                         256,
@@ -372,7 +411,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         scheduler,
                         |base, chunk| {
                             if !any.load(Ordering::Relaxed)
-                                && (base..base + chunk.len()).any(needs_static)
+                                && (base..base + chunk.len())
+                                    .any(|i| outside_shell(i) && needs_static(i))
                             {
                                 any.store(true, Ordering::Relaxed);
                             }
@@ -426,6 +466,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad
                 .finalize_proxy
                 .resize(len, FinalizeProxy::default());
+            self.layout_finalize_children();
             let pending = ::core::sync::atomic::AtomicU8::new(0);
             {
                 let awake = &mut self.s.sets.awake_set;
@@ -436,91 +477,149 @@ impl<P: WorldPos3> World3dCore<P> {
                 let solver = &self.solver;
                 // Returning None leaves the initial pose and velocities intact
                 // for ordered CCD or quarantine in the serial fallback.
-                let finalize_one = |i: usize,
-                                    sim: &mut BodySim3d<P>,
-                                    v: &mut BodyState3d,
-                                    dst: &mut FinalizeProxy| {
-                    let slot = *slots.get(sim.id.index as usize)?;
-                    if !staged && Self::body_needs_sweep(sim, v, slot, shapes, solver, dt) {
-                        return None;
-                    }
-                    let mut chain = children(shapes, sim);
-                    let sh = chain.next()?.ok()?;
-                    let mut body_ext = 0.;
-                    if sleeping && Self::sleep_eligible(slot) {
-                        body_ext = extent(sim, sh.data());
-                        for child in chain {
-                            body_ext = max_f32(body_ext, extent(sim, child.ok()?.data()));
-                        }
-                    }
-                    let (mut next, state, movement, quarantined) =
-                        finish_body(*sim, *v, slot, c, dt, body_ext);
-                    if !movement.is_finite() || !valid_pos(next.com()) {
-                        return None;
-                    }
-                    let mut flags = if sh.next.is_some() {
-                        // Validate the entire compound before publishing any part of it.
-                        for child in children(shapes, sim) {
-                            let child = child.ok()?;
-                            let d = child.data();
-                            if d.shape.is_empty() {
-                                continue;
-                            }
-                            let proxy = (*proxies.get(child.id.index as usize)?)?;
-                            if awake_tree.proxy(proxy)?.leaf_id != child.id.index
-                                || !valid_bounds(proxy_bounds(&next, d, c.speculative_distance))
-                            {
-                                return None;
-                            }
-                        }
-                        FIN_MULTI_PROXY
-                    } else {
-                        let proxy = (*proxies.get(sh.id.index as usize)?)?;
-                        let bounds = proxy_bounds(&next, sh.data(), c.speculative_distance);
-                        if !valid_bounds(bounds) {
+                let finalize_one =
+                    |i: usize,
+                     sim: &mut BodySim3d<P>,
+                     v: &mut BodyState3d,
+                     dst: &mut FinalizeProxy,
+                     output: &mut [FinalizeChild]| {
+                        let slot = *slots.get(sim.id.index as usize)?;
+                        if !staged && Self::body_needs_sweep(sim, v, slot, shapes, solver, dt) {
                             return None;
                         }
-                        let flags = proxy_flags(awake_tree, proxy, bounds);
-                        if flags != 0 {
-                            dst.proxy = proxy;
-                            dst.bounds = bounds;
+                        let mut chain = children(shapes, sim);
+                        let sh = chain.next()?.ok()?;
+                        let mut body_ext = 0.;
+                        if sleeping && Self::sleep_eligible(slot) {
+                            body_ext = extent(sim, sh.data());
+                            for child in chain {
+                                body_ext = max_f32(body_ext, extent(sim, child.ok()?.data()));
+                            }
                         }
-                        flags
+                        let (mut next, state, movement, quarantined) =
+                            finish_body(*sim, *v, slot, c, dt, body_ext);
+                        if !movement.is_finite() || !valid_pos(next.com()) {
+                            return None;
+                        }
+                        let mut flags = if sh.next.is_some() {
+                            // No pose or BVH publication until the entire chain passes.
+                            // A failed prefix is discarded before ordered CCD fallback.
+                            let mut out = output.iter_mut();
+                            for child in children(shapes, sim) {
+                                let child = child.ok()?;
+                                let d = child.data();
+                                if d.shape.is_empty() {
+                                    continue;
+                                }
+                                let proxy = (*proxies.get(child.id.index as usize)?)?;
+                                let bounds = proxy_bounds(&next, d, c.speculative_distance);
+                                if awake_tree.proxy(proxy)?.leaf_id != child.id.index
+                                    || !valid_bounds(bounds)
+                                {
+                                    return None;
+                                }
+                                let dst = out.next()?;
+                                debug_assert_eq!(dst.shape, child.id.index);
+                                dst.proxy = proxy;
+                                dst.bounds = bounds;
+                                dst.flags = proxy_flags(awake_tree, proxy, bounds);
+                            }
+                            FIN_MULTI_PROXY
+                        } else {
+                            let proxy = (*proxies.get(sh.id.index as usize)?)?;
+                            let bounds = proxy_bounds(&next, sh.data(), c.speculative_distance);
+                            if !valid_bounds(bounds) {
+                                return None;
+                            }
+                            let flags = proxy_flags(awake_tree, proxy, bounds);
+                            if flags != 0 {
+                                dst.proxy = proxy;
+                                dst.bounds = bounds;
+                            }
+                            flags
+                        };
+                        if next.sleep > 0. && solver.prevents_sleep(i, state.lin_vel, state.ang_vel)
+                        {
+                            next.reset_sleep();
+                        }
+                        *sim = next;
+                        *v = state;
+                        if quarantined {
+                            flags |= FIN_QUARANTINED;
+                        }
+                        if flags != 0 {
+                            dst.movement = movement;
+                        }
+                        Some(flags)
                     };
-                    if next.sleep > 0. && solver.prevents_sleep(i, state.lin_vel, state.ang_vel) {
-                        next.reset_sleep();
-                    }
-                    *sim = next;
-                    *v = state;
-                    if quarantined {
-                        flags |= FIN_QUARANTINED;
+                let run = |base: usize,
+                           sims: &mut [BodySim3d<P>],
+                           states: &mut [BodyState3d],
+                           out: &mut [FinalizeProxy],
+                           mut children: &mut [FinalizeChild]| {
+                    let mut flags = 0;
+                    for (k, ((sim, v), dst)) in sims.iter_mut().zip(states).zip(out).enumerate() {
+                        let i = base + k;
+                        let count = children.iter().take_while(|child| child.body == i).count();
+                        let (own, rest) = children.split_at_mut(count);
+                        children = rest;
+                        dst.flags = finalize_one(i, sim, v, dst, own).unwrap_or(FIN_SERIAL);
+                        flags |= dst.flags;
                     }
                     if flags != 0 {
-                        dst.movement = movement;
+                        pending.fetch_or(flags, ::core::sync::atomic::Ordering::Relaxed);
                     }
-                    Some(flags)
                 };
-                for_each_dense_indexed(
-                    &mut awake.sims,
-                    &mut awake.states,
-                    &mut self.broad.finalize_proxy,
-                    TaskKind::FinalizeBodies,
-                    scheduler,
-                    |base, sims, states, out| {
-                        let mut flags = 0;
-                        for (k, ((sim, v), dst)) in sims.iter_mut().zip(states).zip(out).enumerate()
-                        {
-                            dst.flags = finalize_one(base + k, sim, v, dst).unwrap_or(FIN_SERIAL);
-                            flags |= dst.flags;
-                        }
-                        if flags != 0 {
-                            pending.fetch_or(flags, ::core::sync::atomic::Ordering::Relaxed);
-                        }
-                    },
-                )?;
+                let proxies = &mut self.broad.finalize_proxy;
+                let children = &mut self.broad.finalize_children;
+                if children.is_empty() {
+                    for_each_dense_indexed(
+                        &mut awake.sims,
+                        &mut awake.states,
+                        proxies,
+                        TaskKind::FinalizeBodies,
+                        scheduler,
+                        |base, sims, states, out| {
+                            run(base, sims, states, out, &mut []);
+                        },
+                    )?;
+                } else if scheduler.worker_count() <= 1 || len <= 128 {
+                    run(0, &mut awake.sims, &mut awake.states, proxies, children);
+                } else {
+                    // Split the variable-length child buffer at body boundaries.
+                    // Borrowed ranges live on the stack for this fork/join only.
+                    const RANGES: usize = 64;
+                    let grain = len.div_ceil(RANGES).max(128);
+                    let mut ranges = awake
+                        .sims
+                        .chunks_mut(grain)
+                        .zip(awake.states.chunks_mut(grain))
+                        .zip(proxies.chunks_mut(grain));
+                    let mut tail = children.as_mut_slice();
+                    let mut jobs: [_; RANGES] = ::core::array::from_fn(|k| {
+                        let ((sims, states), out) = ranges.next()?;
+                        let end = tail.partition_point(|child| child.body < (k + 1) * grain);
+                        let own = tail.split_off_mut(..end)?;
+                        Some((k * grain, sims, states, out, own))
+                    });
+                    for_each_dense_chunk(
+                        &mut jobs[..len.div_ceil(grain)],
+                        1,
+                        TaskKind::FinalizeBodies,
+                        scheduler,
+                        |_, jobs| {
+                            for (base, sims, states, out, own) in jobs.iter_mut().flatten() {
+                                run(*base, sims, states, out, own);
+                            }
+                        },
+                    )?;
+                }
             }
             let pending = pending.into_inner();
             if pending & FIN_SERIAL != 0 {
+                self.broad.finalize_children.retain(|child| {
+                    self.broad.finalize_proxy[child.body].flags & FIN_MULTI_PROXY != 0
+                });
                 let prev_contacts = self.s.contacts.pairs.len();
                 for i in 0..len {
                     if self.broad.finalize_proxy[i].flags & FIN_SERIAL == 0 {
@@ -556,9 +655,6 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             if sleeping {
                 let _ = self.refresh_islands()?;
-            }
-            if pending & FIN_MULTI_PROXY != 0 {
-                self.stage_finalize_children(scheduler)?;
             }
             if pending != 0 {
                 let mut child_index = 0;
@@ -847,42 +943,30 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
-    fn stage_finalize_children(&mut self, scheduler: &dyn TaskScheduler) -> Res {
-        let sims = &self.s.sets.awake_set.sims;
+    fn layout_finalize_children(&mut self) {
         let out = &mut self.broad.finalize_children;
         out.clear();
-        // Flatten in publication order. Workers only classify against the
-        // original tree, leaving all BVH mutations to the ordered commit.
-        for (body, f) in self.broad.finalize_proxy.iter().enumerate() {
-            if f.flags & FIN_MULTI_PROXY == 0 {
+        let shapes = &self.s.shapes;
+        for (body, sim) in self.s.sets.awake_set.sims.iter().enumerate() {
+            let Some(head) = sim.head.and_then(|id| shapes.get(id.index as usize)) else {
+                continue;
+            };
+            if head.next.is_none() {
                 continue;
             }
-            for child in children(&self.s.shapes, &sims[body]) {
-                let sh = child?;
-                if sh.data().shape.is_empty() {
-                    continue;
+            // A malformed chain is handled by finalize_one and its serial fallback.
+            for sh in children(shapes, sim).map_while(Result::ok) {
+                if !sh.data().shape.is_empty() {
+                    out.push(FinalizeChild {
+                        body,
+                        shape: sh.id.index,
+                        proxy: DynamicProxyId(0),
+                        bounds: Aabb3::EMPTY,
+                        flags: 0,
+                    });
                 }
-                out.push(FinalizeChild {
-                    body,
-                    shape: sh.id.index,
-                    proxy: self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
-                    bounds: Aabb3::EMPTY,
-                    flags: 0,
-                });
             }
         }
-        let tree = &self.layers.awake;
-        let state = &self.s;
-        for_each_dense_chunk(out, 256, TaskKind::FinalizeBodies, scheduler, |_, chunk| {
-            for child in chunk {
-                let d = state.by_index(child.shape).data();
-                // The body pass validated these same immutable poses and shapes.
-                child.bounds =
-                    proxy_bounds(&sims[child.body], d, state.config.speculative_distance);
-                debug_assert!(valid_bounds(child.bounds));
-                child.flags = proxy_flags(tree, child.proxy, child.bounds);
-            }
-        })
     }
 
     fn finish_sleep(&mut self, c: SolverConfig) -> Res {
@@ -1342,5 +1426,54 @@ fn batch_sleep_indexes_static_anchors_with_linear_custom_member_visits() {
     for (body, anchor) in pairs {
         assert_eq!(w.is_body_awake(body), Some(false));
         assert_eq!(w.broad.supports[anchor.index as usize], [body]);
+    }
+}
+
+#[test]
+fn compound_finalize_agrees_with_serial_pose_quarantine_and_sleep() {
+    let mut world = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let id = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+        .unwrap();
+    for offset in [Vec3::ZERO, Vec3::X, Vec3::Y] {
+        let mut d = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap()));
+        d.local_transform.p = offset;
+        world.attach_shape(id, d).unwrap();
+    }
+    let dt = 1. / 60.;
+    // Seed the solver's sleep budget before driving finalize directly.
+    world.step(dt).unwrap();
+    for flags in [0, 1, 0] {
+        let slot = world.s.slot(id).unwrap();
+        let b = *world.s.sim(slot);
+        let v = BodyState3d {
+            flags,
+            delta_pos: Vec3::Y * 0.00001,
+            ..Default::default()
+        };
+        world.s.sets.awake_set.states[slot.local_index as usize] = v;
+        let expected = world.finalize_compound(b, v, slot, dt, true).unwrap();
+        let events = world.events.quarantined.len();
+        world
+            .finalize(dt, &AllowAllContactFilter, &InlineScheduler, None)
+            .unwrap();
+        let actual = world.s.sim(slot);
+        assert_eq!(actual.position, expected.sim.position);
+        assert_eq!(actual.sleep.to_bits(), expected.sim.sleep.to_bits());
+        assert_eq!(actual.sleep_drift, expected.sim.sleep_drift);
+        assert_eq!(
+            world.events.quarantined.len() - events,
+            usize::from(expected.quarantined)
+        );
+        assert_eq!(world.broad.finalize_children.len(), 3);
+        for child in &world.broad.finalize_children {
+            let shape = world.s.by_index(child.shape).data();
+            let bounds = proxy_bounds(&expected.sim, shape, world.s.config.speculative_distance);
+            assert_eq!(child.bounds, bounds);
+            assert_eq!(
+                world.layers.awake.proxy(child.proxy).unwrap().tight_aabb,
+                bounds
+            );
+        }
     }
 }

@@ -43,7 +43,8 @@ use baryx_foundation::{
     simd::SimdMode,
 };
 
-/// Transient rejection hint. A box index selects one of its three unsigned face axes.
+/// Transient rejection hint. Boxes use faces 0..3 and encode their nine
+/// cross axes in the unused FaceA range 3..12. Hulls use face indices only.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AxisHint {
@@ -51,6 +52,13 @@ pub enum AxisHint {
     None,
     FaceA(u8),
     FaceB(u8),
+}
+
+impl AxisHint {
+    // Keep the shared two-byte hint and the exhaustive hull dispatch intact.
+    fn box_edge(i: usize, j: usize) -> Self {
+        Self::FaceA((3 + 3 * i + j) as u8)
+    }
 }
 
 /// Direct analytic OBB contact query for pre-validated boxes and transforms.
