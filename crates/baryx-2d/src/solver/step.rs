@@ -197,7 +197,8 @@ pub(crate) fn solve_2d_substep_range_in(
             if !config.enable_warm_starting {
                 for batch in &mut scratch.batches {
                     batch.rolling_impulse = [0.0; WIDE];
-                    for pt in &mut batch.points {
+                    let count = batch.point_count();
+                    for pt in &mut batch.points[..count] {
                         pt.normal_impulse = [0.0; WIDE];
                         pt.tangent_impulse = [0.0; WIDE];
                     }
@@ -371,7 +372,10 @@ pub(crate) fn solve_2d_substep_range_in(
                 // Sample the converged impulse once per substep. Warm starts and
                 // intermediate iterations must not count as separate compressions.
                 for (batch, impact) in scratch.batches.iter().zip(&mut scratch.impacts) {
-                    for (p, hit) in batch.points.iter().zip(&mut impact.points) {
+                    for (p, hit) in batch.points[..batch.point_count()]
+                        .iter()
+                        .zip(&mut impact.points)
+                    {
                         for i in 0..batch.lane_count as usize {
                             if p.separation[i] <= CONTACT_EPS {
                                 hit.compression[i] += p.normal_impulse[i];
@@ -457,7 +461,11 @@ pub(crate) fn finish_2d_step_in(
     let propagate = config.enable_restitution_propagation;
     if prep.bounce {
         for (impact, batch) in scratch.impacts.iter_mut().zip(&scratch.batches) {
-            for (hit, point) in impact.points.iter_mut().zip(&batch.points) {
+            for (hit, point) in impact
+                .points
+                .iter_mut()
+                .zip(&batch.points[..batch.point_count()])
+            {
                 hit.total_normal_impulse = point.total_normal_impulse;
             }
         }

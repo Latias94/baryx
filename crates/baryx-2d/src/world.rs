@@ -266,7 +266,7 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     hooked_shape_count: u32,
     sweep_scratch: Box<Bvh4BuildScratch2d>,
     changed_shapes: Vec<u32>,
-    moved_mask: Vec<bool>,
+    moved_mask: Vec<contacts::Movement>,
     ccd_hook_start: usize,
     hook_cache: Vec<(ContactKey2d, SolverContact2d)>,
     pair_table: baryx_core::pair_table::PersistentPairTable,

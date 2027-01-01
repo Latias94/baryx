@@ -44,6 +44,38 @@ impl Default for PreparedStep2d {
     }
 }
 
+// Only real colors have disjoint writable endpoints. Keep the serial spill in
+// graph order and keep each point class stable, including its short tail.
+fn pack_color(
+    indices: &[u32],
+    contacts: &[ContactRecord2d],
+    spill: bool,
+    mut emit: impl FnMut(&[u32]),
+) {
+    if spill {
+        for id in indices {
+            emit(core::slice::from_ref(id));
+        }
+        return;
+    }
+    let mut lanes = [[0; WIDE]; 2];
+    let mut used = [0; 2];
+    for &id in indices {
+        let class = usize::from(contacts[id as usize].manifold.point_count == 1);
+        lanes[class][used[class]] = id;
+        used[class] += 1;
+        if used[class] == WIDE {
+            emit(&lanes[class]);
+            used[class] = 0;
+        }
+    }
+    for (group, n) in lanes.iter().zip(used) {
+        if n != 0 {
+            emit(&group[..n]);
+        }
+    }
+}
+
 /// Prepares SIMD contact batches, overflow contacts, joints, and custom constraints
 /// once at the start of a tick.
 #[allow(clippy::too_many_arguments)]
@@ -92,13 +124,22 @@ pub(crate) fn prepare_2d_step(
         1.0
     };
 
-    // Packing and disjoint verification depend only on the ordered endpoints.
-    // Mass, anchors, material and warm starts are refreshed every tick.
+    // A manifold can gain or lose a point without changing the graph.
+    // Repack only the contact lanes in that case, leaving joint colors intact.
     let plan = &mut scratch.plan;
     if !scratch.reuse_joint_graph
         || !pairs_by_color
             .contacts
             .is_valid_for(scratch.awake_states.len(), scratch.readonly_states.len())
+        || scratch
+            .batches
+            .iter()
+            .zip(&scratch.cold)
+            .any(|(batch, cold)| {
+                cold.indices[..batch.lane_count as usize]
+                    .iter()
+                    .any(|&i| (contacts[i as usize].manifold.point_count == 1) != batch.single)
+            })
     {
         plan.stages.clear();
         plan.has_joints = false;
@@ -119,12 +160,11 @@ pub(crate) fn prepare_2d_step(
                     continue;
                 }
                 plan.has_joints |= !bucket.joints.is_empty();
-                let width = if spill { 1 } else { WIDE };
                 let first = pairs.len();
                 let proof_start = ranges.len();
                 let mut static_a = true;
                 let mut static_b = true;
-                for group in bucket.contacts.chunks(width) {
+                pack_color(&bucket.contacts, contacts, spill, |group| {
                     let index = pairs.len();
                     if index == batches.len() {
                         batches.push(SimdContactBatch2d::default());
@@ -138,6 +178,7 @@ pub(crate) fn prepare_2d_step(
                         scratch.impacts[index] = ImpactBatch::default();
                     }
                     batch.index = index;
+                    batch.single = contacts[group[0] as usize].manifold.point_count == 1;
                     scratch.impacts[index].index = index;
                     batch.lane_count = group.len() as u8;
                     batch.dynamic = group.len() == WIDE;
@@ -157,7 +198,7 @@ pub(crate) fn prepare_2d_step(
                     if spill {
                         ranges.push((index, index + 1, true));
                     }
-                }
+                });
                 plan.stages.push(ActiveStage {
                     color: stage,
                     contacts: bucket.contacts.len(),
@@ -242,11 +283,8 @@ pub(crate) fn prepare_2d_step(
             batch.shared_arms = false;
             batch.isotropic = true;
             batch.needs_rolling = false;
-            let wide = batch.lane_count as usize == WIDE
-                && cold
-                    .indices
-                    .iter()
-                    .all(|&i| contacts[i as usize].manifold.point_count == 2);
+            let wide = batch.lane_count as usize == WIDE;
+            let count = batch.point_count();
             // Full dynamic batches have no dummy or read-only gathers. Keep
             // their fixed-trip loop separate from scalar point and spill work.
             let mut inputs = [AnchorInputs::default(); 2];
@@ -255,8 +293,7 @@ pub(crate) fn prepare_2d_step(
                                   bb: BodyInfo,
                                   sa: BodyState2d,
                                   sb: BodyState2d,
-                                  mut soft: Softness,
-                                  two_points: bool| {
+                                  mut soft: Softness| {
                 let contact = &contacts[cold.indices[lane] as usize];
                 // Full batches, short lanes and graph spills all enter here.
                 let scale = contact.mass_scale;
@@ -290,10 +327,13 @@ pub(crate) fn prepare_2d_step(
 
                 let rad_a = shape_skin_radius(&shapes[contact.shape_a.index as usize].shape);
                 let rad_b = shape_skin_radius(&shapes[contact.shape_b.index as usize].shape);
-                if two_points {
+                if wide {
                     inputs[0].set(lane, ba, sa, rad_a);
                     inputs[1].set(lane, bb, sb, rad_b);
-                    for (pt, mp) in batch.points.iter_mut().zip(&contact.manifold.points) {
+                    for (pt, mp) in batch.points[..count]
+                        .iter_mut()
+                        .zip(&contact.manifold.points)
+                    {
                         // Stage center-relative arms in place for the wide rotation.
                         let a = mp.local_anchor_a - ba.local_center;
                         let b = mp.local_anchor_b - bb.local_center;
@@ -382,31 +422,8 @@ pub(crate) fn prepare_2d_step(
                     batch.k01[lane] = block.k01;
                     batch.k11[lane] = block.k11;
                     batch.inv_det[lane] = block.inv_det;
-                } else {
-                    batch.k00[lane] = 0.;
-                    batch.k01[lane] = 0.;
-                    batch.k11[lane] = 0.;
-                    batch.inv_det[lane] = 0.;
-                    let pt = &mut batch.points[1];
-                    let arms = &mut cold.arms[1];
-                    let hit = &mut impact.points[1];
-                    pt.r_ax[lane] = 0.;
-                    pt.r_ay[lane] = 0.;
-                    pt.r_bx[lane] = 0.;
-                    pt.r_by[lane] = 0.;
-                    arms.r_ax[lane] = 0.;
-                    arms.r_ay[lane] = 0.;
-                    arms.r_bx[lane] = 0.;
-                    arms.r_by[lane] = 0.;
-                    pt.base_sep[lane] = 0.;
-                    pt.normal_mass[lane] = 0.;
-                    pt.tangent_mass[lane] = 0.;
-                    pt.normal_impulse[lane] = 0.;
-                    pt.tangent_impulse[lane] = 0.;
-                    pt.total_normal_impulse[lane] = 0.;
-                    pt.separation[lane] = 0.;
-                    hit.rel_vel[lane] = 0.;
                 }
+                // Single-point batches never read the second row or block matrix.
                 batch.mass_scale[lane] = soft.mass_scale;
                 batch.impulse_scale[lane] = soft.impulse_scale;
             };
@@ -421,7 +438,6 @@ pub(crate) fn prepare_2d_step(
                         scratch.awake_states[a],
                         scratch.awake_states[b],
                         dyn_softness,
-                        true,
                     );
                 }
             } else {
@@ -441,7 +457,6 @@ pub(crate) fn prepare_2d_step(
                         read_scalar_state(a, &scratch.awake_states, &scratch.readonly_states),
                         read_scalar_state(b, &scratch.awake_states, &scratch.readonly_states),
                         soft,
-                        wide,
                     );
                 }
             }
@@ -471,7 +486,7 @@ pub(crate) fn prepare_2d_step(
             }
             // Prove the common path once for all passes. The determinant
             // guard remains mandatory even on a full two-point manifold.
-            batch.simple_block = wide && batch.inv_det.iter().all(|&d| d > 0.);
+            batch.simple_block = !batch.single && wide && batch.inv_det.iter().all(|&d| d > 0.);
         }
         if local_bounce {
             bounce.store(true, Ordering::Relaxed);
@@ -500,8 +515,8 @@ pub(crate) fn prepare_2d_step(
     }
     let bounce = bounce.into_inner();
     if bounce {
-        for impact in &mut scratch.impacts {
-            for hit in &mut impact.points {
+        for (impact, batch) in scratch.impacts.iter_mut().zip(&scratch.batches) {
+            for hit in &mut impact.points[..batch.point_count()] {
                 hit.compression = [0.; WIDE];
                 hit.restitution_impulse = [0.; WIDE];
             }
@@ -600,7 +615,11 @@ impl SimdDispatch for AnchorKernel<'_> {
         let [a, b] = self.inputs;
         let zero = s.splat_f32(0.);
         let mut separate = false;
-        for (pt, hit) in batch.points.iter_mut().zip(&mut self.impact.points) {
+        let count = batch.point_count();
+        for (pt, hit) in batch.points[..count]
+            .iter_mut()
+            .zip(&mut self.impact.points)
+        {
             pt.total_normal_impulse = [0.; WIDE];
             pt.separation = pt.base_sep;
 
@@ -637,7 +656,7 @@ impl SimdDispatch for AnchorKernel<'_> {
         }
         batch.shared_arms = !separate;
         if separate {
-            for (pt, arms) in batch.points.iter().zip(&mut self.cold.arms) {
+            for (pt, arms) in batch.points[..count].iter().zip(&mut self.cold.arms) {
                 for i in 0..WIDE {
                     arms.r_ax[i] = pt.r_ax[i] - batch.normal_x[i] * a.radius[i];
                     arms.r_ay[i] = pt.r_ay[i] - batch.normal_y[i] * a.radius[i];
@@ -691,7 +710,8 @@ impl SimdDispatch for MassKernel<'_> {
             let ib = load(&batch.inv_i_b);
             let mut an = [zero; 2];
             let mut bn = an;
-            for (i, p) in batch.points.iter_mut().enumerate() {
+            let count = batch.point_count();
+            for (i, p) in batch.points[..count].iter_mut().enumerate() {
                 let cross = |x, y, dx, dy| s.sub(s.mul(x, dy), s.mul(y, dx));
                 let x = load(&p.r_ax);
                 let y = load(&p.r_ay);
@@ -718,6 +738,9 @@ impl SimdDispatch for MassKernel<'_> {
                     warm(tangent, load(&p.tangent_impulse)),
                     &mut p.tangent_impulse[off..],
                 );
+            }
+            if batch.single {
+                continue;
             }
             let k = |i: usize, j: usize| {
                 s.add(

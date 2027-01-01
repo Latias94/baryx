@@ -222,7 +222,8 @@ impl SimdDispatch for Restitution2dKernel<'_> {
                     .enumerate()
                     .take(batch.lane_count as usize)
                 {
-                    if self.pass.propagate
+                    if batch.single
+                        || self.pass.propagate
                         || *e <= 0.
                         || batch.inv_det[i] == 0.
                         || !impact.points.iter().all(|p| {
@@ -299,7 +300,10 @@ impl SimdDispatch for Restitution2dKernel<'_> {
                         let m_by = s.load_f32s(&batch.inv_mass_by[off..]);
                         let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
-                        for (pt, hit) in batch.points.iter().zip(&mut impact.points) {
+                        for (pt, hit) in batch.points[..batch.point_count()]
+                            .iter()
+                            .zip(&mut impact.points)
+                        {
                             let rel_v = s.load_f32s(&hit.rel_vel[off..]);
                             let tot_n = s.load_f32s(&hit.total_normal_impulse[off..]);
                             let rax = s.load_f32s(&pt.r_ax[off..]);

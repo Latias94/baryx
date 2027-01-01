@@ -1,6 +1,8 @@
 //! Convex polygon SAT, Sutherland-Hodgman clipping, and polygon-vs-primitive manifolds.
 
+mod sat;
 use baryx_foundation::math::{Rot2, Transform2, Vec2, clamp_f32, max_f32, min_f32, sqrt_f32};
+use baryx_foundation::simd::SimdLevel;
 
 use crate::shape::{Capsule2d, Circle2d, ConvexPolygon2d, Segment2d};
 
@@ -98,26 +100,44 @@ pub(super) fn collide_polygon_circle(
     m
 }
 
+// Store rotated components once in lane order. SAT can load a group of
+// normals and face origins directly, while clipping still addresses a vertex.
+#[derive(Clone, Debug, Default)]
+struct Components {
+    x: [f32; crate::MAX_POLYGON_VERTICES_2D],
+    y: [f32; crate::MAX_POLYGON_VERTICES_2D],
+}
+impl Components {
+    fn set(&mut self, i: usize, v: Vec2) {
+        self.x[i] = v.x;
+        self.y[i] = v.y;
+    }
+    #[inline]
+    fn get(&self, i: usize) -> Vec2 {
+        Vec2::new(self.x[i], self.y[i])
+    }
+}
+
 /// Translation-free so a fixture can appear on either side of any rebased pair.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct PreparedPolygon2d {
     poly: ConvexPolygon2d,
     q: Rot2,
-    vertices: [Vec2; crate::MAX_POLYGON_VERTICES_2D],
-    normals: [Vec2; crate::MAX_POLYGON_VERTICES_2D],
+    vertices: Components,
+    normals: Components,
 }
 impl PreparedPolygon2d {
     fn new(poly: &ConvexPolygon2d, q: Rot2) -> Self {
         let mut result = Self {
             poly: *poly,
             q,
-            vertices: [Vec2::ZERO; crate::MAX_POLYGON_VERTICES_2D],
-            normals: [Vec2::ZERO; crate::MAX_POLYGON_VERTICES_2D],
+            vertices: Components::default(),
+            normals: Components::default(),
         };
         for (i, (&v, &n)) in poly.vertices().iter().zip(poly.normals()).enumerate() {
-            result.vertices[i] = q.rotate(v);
-            result.normals[i] = q.rotate(n);
+            result.vertices.set(i, q.rotate(v));
+            result.normals.set(i, q.rotate(n));
         }
         result
     }
@@ -151,15 +171,30 @@ pub fn collide_prepared_shapes_2d(
     pb: Vec2,
     margin: f32,
 ) -> Manifold2d {
+    collide_prepared_cached_2d(a, pa, b, pb, margin, SimdLevel::detect(), &mut 0)
+}
+
+/// A hint names a face only. Its separation is recomputed at the current poses.
+#[doc(hidden)]
+pub fn collide_prepared_cached_2d(
+    a: &PreparedPolygon2d,
+    pa: Vec2,
+    b: &PreparedPolygon2d,
+    pb: Vec2,
+    margin: f32,
+    level: SimdLevel,
+    hint: &mut u8,
+) -> Manifold2d {
     let (x, y) = if pa == Vec2::ZERO {
         (pa, pb)
     } else {
         (Vec2::ZERO, pb - pa)
     };
     if !pa.is_finite() || !y.is_finite() || !margin.is_finite() || margin < 0. {
+        *hint = 0;
         return Manifold2d::default();
     }
-    let mut m = collide_placed(a.place(x), b.place(y), margin);
+    let mut m = collide_placed(a.place(x), b.place(y), margin, Some(level), hint);
     for pt in m.points_mut() {
         pt.point = (pt.point + pa).flush_subnormal();
     }
@@ -174,36 +209,8 @@ struct Placed<'a> {
 impl Placed<'_> {
     #[inline]
     fn vertex(&self, i: usize) -> Vec2 {
-        self.tf.p + self.rotated.vertices[i]
+        self.tf.p + self.rotated.vertices.get(i)
     }
-}
-
-fn find_max_separation_2d(a: &Placed<'_>, b: &Placed<'_>, limit: f32) -> (usize, f32) {
-    let mut best_idx = 0;
-    let mut best_sep = f32::NEG_INFINITY;
-    for i in 0..a.poly.vertices().len() {
-        let n = a.rotated.normals[i];
-        // Project in B's local frame to preserve first-vertex ties and rounding.
-        let axis = b.tf.q.inv_rotate(n);
-        let mut min_proj = f32::INFINITY;
-        let mut support = 0;
-        for (j, &v) in b.poly.vertices().iter().enumerate() {
-            let proj = v.dot(axis);
-            if proj < min_proj {
-                min_proj = proj;
-                support = j;
-            }
-        }
-        let sep = n.dot(b.vertex(support) - a.vertex(i));
-        if sep > limit {
-            return (i, sep);
-        }
-        if sep > best_sep {
-            best_sep = sep;
-            best_idx = i;
-        }
-    }
-    (best_idx, best_sep)
 }
 
 #[derive(Copy, Clone)]
@@ -272,21 +279,24 @@ pub(super) fn collide_polygons(
         PreparedPolygon2d::new(poly_a, tf_a.q).place(tf_a.p),
         PreparedPolygon2d::new(poly_b, tf_b.q).place(tf_b.p),
         speculative,
+        None,
+        &mut 0,
     )
 }
-fn collide_placed(a: Placed<'_>, b: Placed<'_>, speculative: f32) -> Manifold2d {
+fn collide_placed(
+    a: Placed<'_>,
+    b: Placed<'_>,
+    speculative: f32,
+    level: Option<SimdLevel>,
+    hint: &mut u8,
+) -> Manifold2d {
     let (poly_a, poly_b, tf_a, tf_b) = (a.poly, b.poly, a.tf, b.tf);
     let total_radius = poly_a.radius + poly_b.radius;
     let max_sep = total_radius + speculative;
 
-    let (face_a, sep_a) = find_max_separation_2d(&a, &b, max_sep);
-    if sep_a > max_sep {
+    let Some([(face_a, sep_a), (face_b, sep_b)]) = sat::faces(&a, &b, max_sep, level, hint) else {
         return Manifold2d::default();
-    }
-    let (face_b, sep_b) = find_max_separation_2d(&b, &a, max_sep);
-    if sep_b > max_sep {
-        return Manifold2d::default();
-    }
+    };
 
     // Hysteresis bias prevents reference-face flicker on parallel box stacks (Box2D standard).
     let flip = sep_b > (0.98 * sep_a + 0.001);
@@ -298,16 +308,16 @@ fn collide_placed(a: Placed<'_>, b: Placed<'_>, speculative: f32) -> Manifold2d 
     let (ref_poly, ref_tf, inc_poly, inc_tf) =
         (reference.poly, reference.tf, incident.poly, incident.tf);
     let ref_verts = ref_poly.vertices();
-    let ref_n = reference.rotated.normals[ref_face];
+    let ref_n = reference.rotated.normals.get(ref_face);
     let v1 = reference.vertex(ref_face);
     let v2 = reference.vertex((ref_face + 1) % ref_verts.len());
 
     // Find most anti-parallel incident edge on `inc_poly`.
-    let inc_norms = &incident.rotated.normals[..inc_poly.vertices().len()];
     let inc_verts = inc_poly.vertices();
     let mut inc_face = 0usize;
     let mut min_dot = f32::INFINITY;
-    for (i, &n_loc) in inc_norms.iter().enumerate() {
+    for i in 0..inc_verts.len() {
+        let n_loc = incident.rotated.normals.get(i);
         let d = ref_n.dot(n_loc);
         if d < min_dot {
             min_dot = d;

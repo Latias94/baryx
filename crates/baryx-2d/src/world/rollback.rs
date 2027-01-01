@@ -733,7 +733,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.next_contacts, pairs)?;
         reserve(&mut self.islands.active_slots, bodies)?;
         reserve(&mut self.islands.contact_edges, pairs)?;
-        reserve(&mut self.islands.raw_pairs, pairs)?;
+        self.islands.stream.reserve(pairs)?;
+        self.islands.box_cache.axes.reserve(pairs)?;
         reserve(&mut self.islands.fixtures, shapes)?;
         reserve(&mut self.welded_indices, pairs)?;
         reserve(&mut self.disabled_pairs, pairs)?;

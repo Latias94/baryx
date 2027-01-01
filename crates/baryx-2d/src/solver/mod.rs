@@ -139,8 +139,15 @@ pub(crate) struct SimdContactBatch2d {
     pub lane_count: u8,
     needs_rolling: bool,
     simple_block: bool,
+    single: bool,
 }
 
+impl SimdContactBatch2d {
+    #[inline]
+    fn point_count(&self) -> usize {
+        if self.single { 1 } else { 2 }
+    }
+}
 impl Default for SimdContactBatch2d {
     fn default() -> Self {
         Self {
@@ -151,6 +158,7 @@ impl Default for SimdContactBatch2d {
             lane_count: 0,
             needs_rolling: false,
             simple_block: false,
+            single: false,
             normal_x: [0.0; WIDE],
             normal_y: [0.0; WIDE],
             inv_mass_ax: [0.0; WIDE],

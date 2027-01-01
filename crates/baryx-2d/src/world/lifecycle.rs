@@ -262,6 +262,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 slot.shape_count -= 1;
             }
         }
+        self.islands.box_cache.axes.clear();
         Arc::make_mut(&mut self.shape_revision);
         self.refresh_body_extents(&mut body);
         self.commit_fixture_mass(owner, body);
@@ -411,6 +412,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::InvalidParameter);
         }
         if shape.enable_contact_hooks != enabled {
+            self.islands.box_cache.axes.clear();
             Arc::make_mut(&mut self.shape_revision);
             shape.enable_contact_hooks = enabled;
             if enabled {
