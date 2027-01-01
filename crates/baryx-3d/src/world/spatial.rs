@@ -107,8 +107,10 @@ impl Slab {
         let v = |p: &[[f32; 4]; 3]| Vec3::new(p[0][i], p[1][i], p[2][i]);
         Aabb3::new(v(&self.lo), v(&self.hi))
     }
+    #[inline(always)]
     fn mask<S: Simd4>(&self, s: S, b: Aabb3) -> u32 {
-        let mut mask = 15;
+        let invalid = s.cmp_eq_u32(s.load_u32s(&self.ids), s.splat_u32(u32::MAX));
+        let mut mask = s.bitmask(s.mask_not(invalid));
         for (k, (lo, hi)) in [(b.min.x, b.max.x), (b.min.y, b.max.y), (b.min.z, b.max.z)]
             .into_iter()
             .enumerate()
@@ -126,6 +128,8 @@ pub(super) struct Aggregates {
     // Retain each body's capacity through sleep, wake, teardown and rollback.
     bodies: Vec<Vec<Slab>>,
     active: usize,
+    #[cfg(test)]
+    fail_reserve: Option<u32>,
 }
 impl Aggregates {
     pub(super) fn has(&self, body: u32) -> bool {
@@ -147,8 +151,7 @@ impl Aggregates {
             self.active -= 1;
         }
     }
-    fn begin(&mut self, body: u32, count: usize) -> Res {
-        self.clear(body);
+    pub(super) fn reserve_for(&mut self, body: u32, count: usize) -> Res {
         if count < 2 {
             return Ok(());
         }
@@ -158,12 +161,69 @@ impl Aggregates {
             self.bodies.resize_with(n, Vec::new);
         }
         let slabs = &mut self.bodies[body as usize];
-        slabs
-            .try_reserve_exact(count.div_ceil(4))
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        slabs.resize(count.div_ceil(4), Slab::EMPTY);
-        self.active += 1;
+        #[cfg(test)]
+        if self.fail_reserve == Some(body) && slabs.capacity() < count.div_ceil(4) {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        rollback::reserve(slabs, count.div_ceil(4))
+    }
+    pub(super) fn reserve_for_state<P: WorldPos3>(&mut self, s: &State<P>) -> Res {
+        let sleepers = s
+            .sets
+            .sleeping_directory()
+            .iter()
+            .flatten()
+            .flat_map(|slab| &slab.bodies);
+        for sim in s.sets.awake_set.sims.iter().chain(sleepers) {
+            let count = s.slot(sim.id)?.shape_count as usize;
+            if count > 1
+                && self
+                    .bodies
+                    .get(sim.id.index as usize)
+                    .is_none_or(|slabs| slabs.capacity() < count.div_ceil(4))
+            {
+                self.reserve_for(sim.id.index, s.finite_children(sim)?)?;
+            }
+        }
         Ok(())
+    }
+    fn install_reserved(&mut self, body: u32, count: usize) {
+        self.clear(body);
+        if count >= 2 {
+            let slabs = &mut self.bodies[body as usize];
+            debug_assert!(slabs.capacity() >= count.div_ceil(4));
+            slabs.resize(count.div_ceil(4), Slab::EMPTY);
+            self.active += 1;
+        }
+    }
+    fn slabs(&self, body: u32) -> &[Slab] {
+        self.bodies.get(body as usize).map_or(&[], Vec::as_slice)
+    }
+    pub(super) fn lane(&self, body: u32, k: usize) -> Option<(u32, Aabb3)> {
+        let slab = self.slabs(body).get(k / 4)?;
+        Some((slab.ids[k % 4], slab.bounds(k % 4)))
+    }
+    // The caller checks each live lane against the independent shape chain.
+    // Inspect the full tail, including any lanes hidden behind an early sentinel.
+    pub(super) fn valid_layout(&self, body: u32, count: usize) -> bool {
+        let slabs = self.slabs(body);
+        if count < 2 {
+            return slabs.is_empty();
+        }
+        slabs.len() == count.div_ceil(4)
+            && (count..slabs.len() * 4).all(|k| {
+                let slab = &slabs[k / 4];
+                let lane = k % 4;
+                slab.ids[lane] == u32::MAX
+                    && (0..3).all(|axis| {
+                        slab.lo[axis][lane] == f32::INFINITY
+                            && slab.hi[axis][lane] == f32::NEG_INFINITY
+                    })
+            })
+    }
+    pub(super) fn valid_directory(&self, expected: usize) -> bool {
+        self.count() == expected
+            && self.bodies.iter().filter(|slabs| !slabs.is_empty()).count() == expected
     }
     pub(super) fn put(&mut self, body: u32, k: usize, id: u32, a: Aabb3) {
         self.bodies[body as usize][k / 4].put(k % 4, id, a);
@@ -183,45 +243,158 @@ impl Aggregates {
     }
 }
 
+impl<P: WorldPos3> State<P> {
+    pub(super) fn finite_children(&self, sim: &BodySim3d<P>) -> Res<usize> {
+        let mut next = sim.head;
+        let mut n = 0;
+        while let Some(id) = next {
+            let sh = self.shape(id)?;
+            next = sh.next;
+            n += usize::from(!sh.data().shape.is_empty());
+        }
+        Ok(n)
+    }
+}
+
 impl<P: WorldPos3> World3dCore<P> {
-    // Only moving bodies can share handles. During wake the old sleeping slab
-    // has already been detached, so walk the supplied simulation directly.
-    pub(super) fn remove_moving(&mut self, sim: &BodySim3d<P>) -> Res {
+    // Shape pages describe desired membership. Handles, filters and slab order
+    // are runtime data and must agree before a refit can reuse a root.
+    pub(super) fn has_moving_proxy(&self, sim: &BodySim3d<P>, owner: ProxyOwner) -> Res<bool> {
+        let mut next = sim.head;
+        let mut root = None;
+        let mut count = 0;
+        let mut filter = CollisionFilter::NONE;
+        let aggregates = &self.layers.aggregates;
+        while let Some(id) = next {
+            let sh = self.s.shape(id)?;
+            next = sh.next;
+            let handle = self
+                .proxies_by_shape
+                .get(id.index as usize)
+                .copied()
+                .flatten();
+            if sh.data().shape.is_empty() {
+                if sh.proxy_owner != ProxyOwner::Disabled || handle.is_some() {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let Some(handle) = handle else {
+                return Ok(false);
+            };
+            if sh.proxy_owner != owner || root.get_or_insert((id, handle)).1 != handle {
+                return Ok(false);
+            }
+            if aggregates.has(sim.id.index)
+                && aggregates.lane(sim.id.index, count).map(|l| l.0) != Some(id.index)
+            {
+                return Ok(false);
+            }
+            count += 1;
+            filter.memberships |= sh.data().filter.memberships;
+            filter.filters |= sh.data().filter.filters;
+        }
+        Ok(aggregates.valid_layout(sim.id.index, count)
+            && root.is_none_or(|(id, handle)| {
+                self.layers.tree(owner).proxy(handle).is_some_and(|p| {
+                    p.leaf_id == id.index && p.tie_key == id.raw() && p.filter == filter
+                })
+            }))
+    }
+    // Remove the runtime root once, without dirtying shared shape pages.
+    pub(super) fn unlink_moving(&mut self, sim: &BodySim3d<P>) -> Res {
         let mut next = sim.head;
         let mut removed = false;
         while let Some(id) = next {
             let sh = self.s.shape(id)?;
             next = sh.next;
-            let owner = sh.proxy_owner;
             if let Some(p) = self.proxies_by_shape[id.index as usize].take()
                 && !removed
+                && self
+                    .layers
+                    .tree(sh.proxy_owner)
+                    .proxy(p)
+                    .is_some_and(|leaf| {
+                        self.s
+                            .shapes
+                            .get(leaf.leaf_id as usize)
+                            .is_some_and(|root| root.owner == sim.id)
+                    })
             {
-                self.layers.edit(owner, &mut self.broad).remove_proxy(p);
-                removed = true;
-            }
-            if owner != ProxyOwner::Disabled {
-                self.shape_mut(id)?.proxy_owner = ProxyOwner::Disabled;
+                removed = self
+                    .layers
+                    .edit(sh.proxy_owner, &mut self.broad)
+                    .remove_proxy(p);
             }
         }
         self.layers.aggregates.clear(sim.id.index);
         self.dirty = true;
         Ok(())
     }
+    pub(super) fn remove_moving(&mut self, sim: &BodySim3d<P>) -> Res {
+        self.rebuild_moving(sim, ProxyOwner::Disabled)
+    }
     pub(super) fn rebuild_moving(&mut self, sim: &BodySim3d<P>, owner: ProxyOwner) -> Res {
-        self.forget(sim.id.index, None);
-        self.remove_moving(sim)?;
-        if owner == ProxyOwner::Disabled {
+        let enabled = owner != ProxyOwner::Disabled;
+        if enabled && self.has_moving_proxy(sim, owner)? {
+            self.forget(sim.id.index, None);
+            self.refit_moving(sim, owner, Vec3::ZERO, true)?;
+            self.dirty = true;
             return Ok(());
         }
+        let count = if enabled {
+            self.s.finite_children(sim)?
+        } else {
+            0
+        };
+        self.layers.aggregates.reserve_for(sim.id.index, count)?;
+        // Split every changed page before touching the tree. The old layer is
+        // still needed to unlink the handle, so commit ownership afterwards.
+        let desired = |sh: &ShapeSlot3d| {
+            if sh.data().shape.is_empty() {
+                ProxyOwner::Disabled
+            } else {
+                owner
+            }
+        };
         let mut next = sim.head;
         while let Some(id) = next {
             let sh = self.s.shape(id)?;
             next = sh.next;
-            if !sh.data().shape.is_empty() {
-                self.shape_mut(id)?.proxy_owner = owner;
+            if sh.proxy_owner != desired(sh) {
+                self.shape_mut(id)?;
             }
         }
-        self.insert_moving(sim, owner)
+        if enabled {
+            self.forget(sim.id.index, None);
+        }
+        self.unlink_moving(sim)?;
+        let mut next = sim.head;
+        while let Some(id) = next {
+            let sh = self.s.shape(id)?;
+            next = sh.next;
+            let target = desired(sh);
+            if sh.proxy_owner != target {
+                self.shape_mut(id)?.proxy_owner = target;
+            }
+        }
+        if enabled {
+            self.insert_moving(sim, owner)?;
+        }
+        Ok(())
+    }
+    // Check the reverse direction once per affected layer before reinstalling
+    // missing roots. An unclaimed live leaf must never be inserted twice.
+    pub(super) fn check_root_bindings(&self, owner: ProxyOwner) -> Res {
+        let tree = self.layers.tree(owner);
+        for k in 0..tree.active_count() {
+            let handle = tree.active_proxy(k).ok_or(BAD)?;
+            let root = tree.proxy(handle).ok_or(BAD)?.leaf_id;
+            if self.proxies_by_shape.get(root as usize) != Some(&Some(handle)) {
+                return Err(BAD);
+            }
+        }
+        Ok(())
     }
     // Restore calls this after swapping in the original immutable shape pages.
     pub(super) fn insert_moving(&mut self, sim: &BodySim3d<P>, owner: ProxyOwner) -> Res {
@@ -240,7 +413,7 @@ impl<P: WorldPos3> World3dCore<P> {
             filter.memberships |= sh.data().filter.memberships;
             filter.filters |= sh.data().filter.filters;
         }
-        self.layers.aggregates.begin(sim.id.index, count)?;
+        self.layers.aggregates.install_reserved(sim.id.index, count);
         let Some(root) = root else { return Ok(()) };
         let mut bounds = Aabb3::EMPTY;
         for (k, i) in SpatialLeaf::members(&self.s.shapes, root.index).enumerate() {
@@ -337,6 +510,7 @@ struct Scan<'a, P> {
 }
 impl<P: WorldPos3> Simd4Dispatch for Scan<'_, P> {
     type Output = Res<usize>;
+    #[inline(always)]
     fn call<S: Simd4>(self, s: S) -> Self::Output {
         let roots = self.roots;
         let shapes = &roots.state.shapes;

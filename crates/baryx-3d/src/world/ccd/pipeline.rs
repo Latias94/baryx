@@ -279,9 +279,12 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let moving = &mut self.broad.ccd.moving_sensors;
         moving.clear();
+        let roots = &mut self.broad.ccd.sensor_roots;
+        roots.clear();
         // A visitor can cross a sensor that starts and ends outside its own
         // swept box. Index the complete sensor paths, including target rotations.
         for (i, b) in self.s.sets.awake_set.sims.iter().enumerate() {
+            let first = moving.len();
             let mut next = b.head;
             while let Some(id) = next {
                 let sh = self.s.shape(id)?;
@@ -304,10 +307,24 @@ impl<P: WorldPos3> World3dCore<P> {
                     });
                 }
             }
+            // Swept members are contiguous by owner. Index the owner first so
+            // sibling sensors never traverse one another's paths.
+            if let Some((&head, rest)) = moving[first..].split_first() {
+                let mut root = Bvh4Leaf3d {
+                    leaf_id: first as u32,
+                    ..head
+                };
+                for leaf in rest {
+                    root.bounds = root.bounds.union(leaf.bounds);
+                    root.filter.memberships |= leaf.filter.memberships;
+                    root.filter.filters |= leaf.filter.filters;
+                }
+                roots.push(root);
+            }
         }
         let tree = &mut self.broad.ccd.sensor_tree;
-        if moving.len() > LINEAR_TARGETS {
-            tree.try_rebuild_sah_with_scratch(moving, &mut self.broad.ccd.sensor_build)?;
+        if roots.len() > LINEAR_TARGETS {
+            tree.try_rebuild_sah_with_scratch(roots, &mut self.broad.ccd.sensor_build)?;
         }
         let candidates = &mut self.broad.ccd.sensor_candidates;
         for (i, b) in self.s.sets.awake_set.sims.iter().enumerate() {
@@ -344,7 +361,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 if scan_static {
                     let mut add = |i| {
                         let sh = self.s.by_index(i);
-                        if sh.data().is_sensor || da.is_sensor {
+                        if sh.owner != b.id
+                            && (sh.data().is_sensor || da.is_sensor)
+                            && da.filter.matches(sh.data().filter)
+                            && (matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_))
+                                || area.intersects(self.s.bounds(sh)))
+                        {
                             candidates.push(sh.id);
                         }
                     };
@@ -359,43 +381,67 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     if da.is_sensor {
                         self.s.chunks.visit(area, da.filter, mode, &mut add);
-                        self.layers.awake.committed().query_shapes(
-                            &self.s.shapes,
-                            area,
-                            da.filter,
-                            mode,
-                            &mut add,
-                        );
                     }
                     for plane in &self.s.ids.planes {
                         add(plane.index);
                     }
+                    // Awake convex solids run their own visitor sweep. Only a
+                    // concave solid needs the sensor as its moving visitor.
+                    if da.is_sensor {
+                        self.layers.awake.committed().query_aabb_with(
+                            area,
+                            da.filter,
+                            mode,
+                            |root| {
+                                if self.s.by_index(root).owner == b.id {
+                                    return;
+                                }
+                                for child in SpatialLeaf::members(&self.s.shapes, root) {
+                                    let d = self.s.by_index(child).data();
+                                    if !d.is_sensor && d.shape.is_concave() {
+                                        add(child);
+                                    }
+                                }
+                            },
+                        );
+                    }
                 }
-                if moving.len() > LINEAR_TARGETS {
-                    tree.query_aabb_with(area, da.filter, mode, |i| {
-                        candidates.push(self.s.by_index(i).id)
-                    });
+                let mut visit = |first: u32| {
+                    let leaves = &moving[first as usize..];
+                    let owner = self.s.by_index(leaves[0].leaf_id).owner;
+                    if owner == b.id {
+                        return;
+                    }
+                    for leaf in leaves {
+                        let sh = self.s.by_index(leaf.leaf_id);
+                        if sh.owner != owner {
+                            break;
+                        }
+                        if leaf.filter.matches(da.filter)
+                            && leaf.bounds.intersects(area)
+                            && (!da.is_sensor
+                                || sh.data().shape.is_concave()
+                                || id.index < sh.id.index)
+                        {
+                            candidates.push(sh.id);
+                        }
+                    }
+                };
+                if roots.len() > LINEAR_TARGETS {
+                    tree.query_aabb_with(area, da.filter, mode, visit);
                 } else {
-                    for leaf in moving.iter() {
+                    for leaf in roots.iter() {
                         if leaf.filter.matches(da.filter) && leaf.bounds.intersects(area) {
-                            candidates.push(self.s.by_index(leaf.leaf_id).id);
+                            visit(leaf.leaf_id);
                         }
                     }
                 }
                 candidates.sort_unstable();
-                candidates.dedup();
+                debug_assert!(candidates.windows(2).all(|pair| pair[0] != pair[1]));
                 for &other in candidates.iter() {
                     let sh = self.s.shape(other)?;
                     let ds = sh.data();
                     let ss = self.s.slot(sh.owner)?;
-                    // The moving visitor handles awake solid vs awake sensor.
-                    if da.is_sensor
-                        && ss.set_index == SET_AWAKE
-                        && !ds.shape.is_concave()
-                        && (!ds.is_sensor || id.index > other.index)
-                    {
-                        continue;
-                    }
                     let (sensor, visitor) =
                         if da.is_sensor && (!ds.is_sensor || id.index < other.index) {
                             (a, sh)
@@ -417,12 +463,6 @@ impl<P: WorldPos3> World3dCore<P> {
                             .prev
                             .binary_search_by_key(&(sensor.id, visitor.id), sensors::key)
                             .is_ok()
-                    {
-                        continue;
-                    }
-                    if ss.set_index != SET_AWAKE
-                        && !matches!(ds.shape.baked(), Shape3d::HalfSpace(_))
-                        && !area.intersects(self.s.bounds(sh))
                     {
                         continue;
                     }

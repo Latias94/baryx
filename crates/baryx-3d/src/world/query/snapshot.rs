@@ -195,7 +195,15 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     .flat_map(|root| SpatialLeaf::members(self.s.shapes, root))
             }))
     }
-    pub(super) fn committed_members(&self, root: u32, mut visit: impl FnMut(&ShapeSlot3d)) {
+    pub(super) fn committed_members(&self, root: u32, visit: impl FnMut(&ShapeSlot3d)) {
+        self.visit_committed(root, None, visit);
+    }
+    pub(super) fn visit_committed(
+        &self,
+        root: u32,
+        area: Option<Aabb3>,
+        mut visit: impl FnMut(&ShapeSlot3d),
+    ) {
         let Some(sh) = self.committed_shape(root) else {
             return;
         };
@@ -207,7 +215,9 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             let child = self.s.by_index(i);
             // The unrestricted fast path trusts the BVH filter. Its OR mask
             // can pass even when this member cannot match any query.
-            if CollisionFilter::ALL.matches(child.data().filter) {
+            if CollisionFilter::ALL.matches(child.data().filter)
+                && area.is_none_or(|a| self.s.bounds(child).intersects(a))
+            {
                 visit(child);
             }
         }

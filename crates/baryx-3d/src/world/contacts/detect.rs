@@ -251,6 +251,7 @@ impl Broad {
         reserve(&mut self.retiring, pairs)?;
         reserve(&mut self.transitions, pairs)?;
         reserve(&mut self.wakes.sets, pairs.min(256))?;
+        reserve(&mut self.wakes.pairs, pairs)?;
         reserve(&mut self.sat_keys, pairs)?;
         reserve(&mut self.right_shifts, pairs)?;
         reserve(&mut self.mesh_cache_keys, pairs)?;
@@ -303,23 +304,35 @@ impl<P: WorldPos3> World3dCore<P> {
                     let area = s.bounds(sh);
                     let mask = sh.data().filter;
                     let start = b.wakes.pairs.len();
-                    let visit = |i| {
+                    let mut overflow = false;
+                    tree.query_shapes(&s.shapes, area, mask, mode, |i| {
                         let other = s.by_index(i);
-                        if other.owner != body.id
-                            && mask.matches(other.data().filter)
-                            && area.intersects(s.bounds(other))
+                        if other.owner == body.id
+                            || !mask.matches(other.data().filter)
+                            || !area.intersects(s.bounds(other))
                         {
-                            let key = PairKey::new(id.index, i);
-                            if !b.wakes.pairs.contains(&key) {
-                                b.wakes.pairs.push(key);
-                            }
+                            return;
                         }
-                    };
-                    tree.query_shapes(&s.shapes, area, mask, mode, visit);
-                    if b.candidates.len() + b.wakes.pairs.len() > limit {
+                        let key = PairKey::new(id.index, i);
+                        // Parked sensor overlaps already occupy candidate slots.
+                        if b.candidates.binary_search(&key).is_ok() || b.wakes.pairs.contains(&key)
+                        {
+                            return;
+                        }
+                        if b.wakes.pairs.len() >= limit.saturating_sub(b.candidates.len()) {
+                            overflow = true;
+                        } else {
+                            b.wakes.pairs.push(key);
+                        }
+                    });
+                    if overflow {
                         return Err(PhysicsError::CapacityExceeded);
                     }
                     for key in &b.wakes.pairs[start..] {
+                        let (x, y) = key.shapes();
+                        if s.by_index(x).data().is_sensor || s.by_index(y).data().is_sensor {
+                            continue;
+                        }
                         b.preview.collide(
                             s,
                             ::core::slice::from_ref(key),
@@ -333,7 +346,6 @@ impl<P: WorldPos3> World3dCore<P> {
                         if b.preview.hits.is_empty() {
                             continue;
                         }
-                        let (x, y) = key.shapes();
                         let owner = s.by_index(if x == id.index { y } else { x }).owner;
                         let other = s.slot(owner)?.set_index;
                         if other >= FIRST_SLEEPING_SET && !b.wakes.sets.contains(&other) {
@@ -542,12 +554,13 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let b = &mut self.broad;
             if !b.parked_sensors.is_empty() {
-                b.candidates.extend_from_slice(&b.parked_sensors);
-                b.candidates.sort_unstable();
-                b.candidates.dedup();
-                if b.candidates.len() > limit {
+                // Parked pairs have two inactive endpoints, disjoint from the
+                // awake pair stream. Check capacity before extending scratch.
+                if b.parked_sensors.len() > limit.saturating_sub(b.candidates.len()) {
                     return Err(PhysicsError::CapacityExceeded);
                 }
+                b.candidates.extend_from_slice(&b.parked_sensors);
+                b.candidates.sort_unstable();
             }
             // Hook sensors have no permanent sensor proxy. Recheck parked
             // overlaps until separation or a change in hook policy.

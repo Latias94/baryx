@@ -503,7 +503,6 @@ fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
         let mut bounds = Aabb3::EMPTY;
         let mut filter = CollisionFilter::NONE;
         let mut count = 0;
-        let mut lanes = w.layers.aggregates.children(sh.owner.index);
         let mut cursor = if owner == ProxyOwner::Static {
             Some(sh.id)
         } else {
@@ -529,7 +528,7 @@ fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
             filter.memberships |= child.data().filter.memberships;
             filter.filters |= child.data().filter.filters;
             if w.layers.aggregates.has(sh.owner.index) {
-                check(lanes.next() == Some((id.index, a)))?;
+                check(w.layers.aggregates.lane(sh.owner.index, count) == Some((id.index, a)))?;
             }
             count += 1;
         }
@@ -541,8 +540,7 @@ fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
         };
         check(
             count != 0
-                && (count > 1) == w.layers.aggregates.has(sh.owner.index)
-                && lanes.next().is_none()
+                && w.layers.aggregates.valid_layout(sh.owner.index, count)
                 && SpatialLeaf::resolve(&s.shapes, p.leaf_id) == expected
                 && p.filter == filter
                 && p.tight_aabb == bounds,
@@ -551,7 +549,7 @@ fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
     }
     check(
         covered == finite_count
-            && aggregates == w.layers.aggregates.count()
+            && w.layers.aggregates.valid_directory(aggregates)
             && counts
                 == [
                     w.layers.awake.active_count(),

@@ -231,7 +231,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         {
             for tree in self.trees(f) {
                 tree.query_aabb_with(a, f.collision, mode, |i| {
-                    self.committed_members(i, |sh| {
+                    self.visit_committed(i, Some(a), |sh| {
                         // Committed rigid proxies belong to live shape and body slots.
                         if let Some(&slot) = self.s.slots.get(sh.owner.index as usize) {
                             refine(sh, slot, true);
@@ -282,14 +282,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             let d = sh.data();
             let overlaps = match d.shape.baked() {
                 Shape3d::HalfSpace(_) => planes::intersects(b, d, a, 0.),
-                _ => b
-                    .position
-                    .conservative_world_aabb(d.shape.compute_aabb(pose(
-                        b,
-                        b.position.to_dvec3(),
-                        d,
-                    )))
-                    .intersects(a),
+                _ => proxy_bounds(b, d, 0.).intersects(a),
             };
             if overlaps {
                 out.push(map(b.id, sh.id));

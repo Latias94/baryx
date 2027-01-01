@@ -217,7 +217,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     .retain(|id| self.s.slot(*id).is_ok_and(|s| self.s.sim(s).sleep > 0.));
             }
         }
-        self.preflight_attach(owner)?;
+        self.preflight_attach(owner, !d.shape.is_empty())?;
         if standalone && s.set_index == SET_STATIC {
             self.commit_wakes()?;
         }
@@ -290,7 +290,19 @@ impl<P: WorldPos3> World3dCore<P> {
         if s.set_index == SET_STATIC {
             self.broad.wakes.clear();
         }
-        self.preflight_body(owner)?;
+        // Only the retired shape and its predecessor change on an in-layer unlink.
+        self.slot_mut(owner.index)?;
+        self.shape_mut(id)?;
+        let mut prev = None;
+        let mut cursor = self.s.sim(s).head;
+        while cursor != Some(id) {
+            let current = cursor.ok_or(BAD)?;
+            prev = Some(current);
+            cursor = self.s.shape(current)?.next;
+        }
+        if let Some(prev) = prev {
+            self.shape_mut(prev)?;
+        }
         self.invalidate_shape(owner, id, mass.is_some())?;
         self.prepare_shape_edit_ids();
         let s = self.s.slot(owner)?;
@@ -298,22 +310,15 @@ impl<P: WorldPos3> World3dCore<P> {
         if regroup {
             let sim = *self.s.sim(s);
             self.forget(owner.index, None);
-            self.remove_moving(&sim)?;
+            self.unlink_moving(&sim)?;
         } else {
             self.proxy(id, false)?;
         }
         let next = self.s.shape(id)?.next;
-        let mut cursor = self.s.sim(s).head;
-        if cursor == Some(id) {
-            self.sim_mut(s).head = next;
+        if let Some(prev) = prev {
+            self.shape_mut(prev)?.next = next;
         } else {
-            while let Some(i) = cursor {
-                cursor = self.s.shape(i)?.next;
-                if cursor == Some(id) {
-                    self.shape_mut(i)?.next = next;
-                    break;
-                }
-            }
+            self.sim_mut(s).head = next;
         }
         self.s.passage.detach(id, owner);
         Arc::make_mut(&mut self.s.ids).compounds.detach(owner, id);
@@ -368,8 +373,11 @@ impl<P: WorldPos3> World3dCore<P> {
             .transpose()?;
         if s.set_index == SET_STATIC {
             self.plan_static_shape(*self.s.sim(s), &d)?;
+        } else if s.set_index != SET_DISABLED && sh.data().shape.is_empty() && !d.shape.is_empty() {
+            let n = self.s.finite_children(self.s.sim(s))? + 1;
+            self.layers.aggregates.reserve_for(owner.index, n)?;
         }
-        self.preflight_body(owner)?;
+        self.shape_mut(id)?;
         self.invalidate_shape(owner, id, mass.is_some())?;
         self.s.sensors.register(id, d.is_sensor);
         let slot = self.shape_mut(id)?;
