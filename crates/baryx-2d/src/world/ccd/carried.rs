@@ -24,8 +24,9 @@ pub(super) struct CarriedFrontier {
     pub(super) far: Vec<usize>,
     endpoints: Vec<Option<Aabb2>>,
     closure_mask: Vec<bool>,
+    supported_mask: Vec<bool>,
+    enclosures: Vec<(u32, Aabb2, u32)>,
     pub(super) closure_visitors: Vec<u32>,
-    intervals: Vec<(u32, Aabb2)>,
     pub(super) wall_pairs: Vec<(u32, u32)>,
 }
 
@@ -43,8 +44,9 @@ impl CarriedFrontier {
         reserve_vec(&mut self.far, bodies)?;
         reserve_vec(&mut self.endpoints, shapes)?;
         reserve_vec(&mut self.closure_mask, shapes)?;
+        reserve_vec(&mut self.supported_mask, bodies)?;
+        reserve_vec(&mut self.enclosures, shapes)?;
         reserve_vec(&mut self.closure_visitors, shapes)?;
-        reserve_vec(&mut self.intervals, shapes)?;
         reserve_vec(&mut self.wall_pairs, pairs)?;
         Ok(())
     }
@@ -56,6 +58,8 @@ impl CarriedFrontier {
         if self.next_mask.len() < n_bodies {
             self.next_mask.resize(n_bodies, false);
         }
+        self.supported_mask.clear();
+        self.supported_mask.resize(n_bodies, false);
         self.frontier.clear();
         self.next_list.clear();
         self.wall_pairs.clear();
@@ -504,9 +508,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         result
     }
 
-    // Closing speeds can add across a gap larger than the speculative skin.
-    // Join end intervals once, without dynamic BVH queries. Only genuinely
-    // closing pairs are projected, and none are promoted merely for moving.
+    // Closing speeds can add across a gap larger than the speculative skin
+    // wherever a fast dynamic body strikes a moving-wall-supported component
+    // (either directly at the wall boundary or through a resting stack resting
+    // on that wall). By the triangle inequality, closing > skin requires at
+    // least one body to have tip_travel > 0.5 * skin, so only fast bodies query
+    // the awake tree and unrelated isolated bodies are never touched.
     fn gather_closures(
         &self,
         state: &mut CarriedFrontier,
@@ -514,52 +521,178 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hooks: bool,
         skin: f32,
         pairs: &mut Vec<(u32, u32)>,
-    ) {
-        // The union chooses the sweep axis only. Membership comes exclusively
-        // from individual moving walls, regardless of the current frontier.
-        let mut region = empty_aabb();
-        state.intervals.clear();
-        for &a in &state.closure_visitors {
-            let end = self.swept_bounds(&self.shapes[a as usize]);
-            region = region.union(end);
-            state.intervals.push((a, end));
+    ) -> Result<(), PhysicsError> {
+        let enc = &self.solver_scratch.body_to_encoded;
+        let reach = Vec2::splat(self.local_sweep_reach());
+        let fast_threshold = (0.5 * skin) * (1.0 - 4.0 * f32::EPSILON);
+        let CarriedFrontier {
+            frontier,
+            closure_visitors,
+            supported_mask,
+            enclosures,
+            endpoints,
+            far,
+            ..
+        } = state;
+        // Group moving non-one-way wall leaves by owning kinematic body so only
+        // a single multi-shape compound body (e.g. a rotating drum) defines an
+        // enclosure; separate distant walls never merge into a global AABB.
+        enclosures.clear();
+        reserve_vec(enclosures, self.recasts.extra.kinematic_leaves.len())?;
+        for leaf in &self.recasts.extra.kinematic_leaves {
+            if !leaf.moving {
+                continue;
+            }
+            let sw = &self.shapes[leaf.shape_id as usize];
+            if sw.one_way.is_some() {
+                continue;
+            }
+            enclosures.push((sw.body_id.index, leaf.swept_aabb, 1));
         }
-        let size = region.max - region.min;
-        let along = |p: Vec2| if size.x >= size.y { p.x } else { p.y };
-        state.intervals.sort_unstable_by(|a, b| {
-            along(a.1.min)
-                .total_cmp(&along(b.1.min))
-                .then(a.0.cmp(&b.0))
-        });
-        for (i, &(a, ea)) in state.intervals.iter().enumerate() {
-            let sa = &self.shapes[a as usize];
-            let ia = sa.body_id.index as usize;
-            let (ma, ta) = self.motion(ia);
-            for &(b, eb) in &state.intervals[i + 1..] {
-                if along(eb.min) > along(ea.max) {
-                    break;
-                }
-                if !ea.intersects(eb) {
-                    continue;
-                }
-                let sb = &self.shapes[b as usize];
-                let ib = sb.body_id.index as usize;
-                let (mb, tb) = self.motion(ib);
-                if (ma.delta_pos - mb.delta_pos).length()
-                    + min_f32(2., ta) * self.bodies[ia].sweep_extent
-                    + min_f32(2., tb) * self.bodies[ib].sweep_extent
-                    <= skin
-                {
-                    continue;
-                }
-                let key = ContactKey2d::new(a, b);
-                if self.allowed_pair(key, filter).is_some()
-                    && !(hooks && self.disabled_pairs.binary_search(&key).is_ok())
-                {
-                    pairs.push((key.shape_a, key.shape_b));
-                }
+        enclosures.sort_unstable_by_key(|e| e.0);
+        let mut write = 0usize;
+        for read in 0..enclosures.len() {
+            let (bi, bounds, count) = enclosures[read];
+            if write > 0 && enclosures[write - 1].0 == bi {
+                enclosures[write - 1].1 = enclosures[write - 1].1.union(bounds);
+                enclosures[write - 1].2 += count;
+            } else {
+                enclosures[write] = (bi, bounds, count);
+                write += 1;
             }
         }
+        enclosures.truncate(write);
+        enclosures.retain(|e| e.2 >= 2);
+
+        if closure_visitors.is_empty() && frontier.is_empty() && enclosures.is_empty() {
+            return Ok(());
+        }
+        for &a in closure_visitors.iter() {
+            supported_mask[self.shapes[a as usize].body_id.index as usize] = true;
+        }
+        for &bi in frontier.iter() {
+            supported_mask[bi] = true;
+        }
+        // Propagate wall support along live non-sensor dynamic-dynamic contacts.
+        for _ in 0..16 {
+            let mut changed = false;
+            for c in &self.contacts {
+                if c.is_sensor || (!c.touching && c.total_normal_impulse <= 0.) {
+                    continue;
+                }
+                let a = c.body_a.index as usize;
+                let b = c.body_b.index as usize;
+                if !is_dynamic_state(enc[a])
+                    || !is_dynamic_state(enc[b])
+                    || self.is_bullet(a)
+                    || self.is_bullet(b)
+                {
+                    continue;
+                }
+                if supported_mask[a] && !supported_mask[b] {
+                    supported_mask[b] = true;
+                    changed = true;
+                } else if supported_mask[b] && !supported_mask[a] {
+                    supported_mask[a] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let in_enclosure = |shape_id: u32, aabb: Aabb2| -> bool {
+            for &(kin_body, bounds, _) in enclosures.iter() {
+                if !aabb.intersects(bounds) {
+                    continue;
+                }
+                let mut w = self.bodies[kin_body as usize].first_shape;
+                while let Some(sw) = self.shapes.get(w as usize) {
+                    if sw.alive && !sw.is_sensor && sw.one_way.is_none() {
+                        let key = ContactKey2d::new(shape_id, w);
+                        if self.allowed_pair(key, filter).is_some()
+                            && !(hooks && self.disabled_pairs.binary_search(&key).is_ok())
+                        {
+                            return true;
+                        }
+                    }
+                    w = sw.next_body_shape;
+                }
+            }
+            false
+        };
+        for &id in &self.solver_scratch.dynamic_awake_bodies {
+            let ia = id as usize;
+            if self.is_bullet(ia) || self.tip_travel(ia) <= fast_threshold {
+                continue;
+            }
+            let (ma, ta) = self.motion(ia);
+            let mut a = self.bodies[ia].first_shape;
+            while let Some(sa) = self.shapes.get(a as usize) {
+                let next_shape = sa.next_body_shape;
+                if sa.alive && !sa.is_sensor && sa.one_way.is_none() {
+                    let aabb_a =
+                        *endpoints[a as usize].get_or_insert_with(|| self.swept_bounds(sa));
+                    let a_supported = supported_mask[ia] || in_enclosure(a, aabb_a);
+                    let search_a = Aabb2::new(aabb_a.min - reach, aabb_a.max + reach);
+                    let mut check_dynamic = |b: u32| {
+                        if a == b {
+                            return;
+                        }
+                        let sb = &self.shapes[b as usize];
+                        let ib = sb.body_id.index as usize;
+                        if ia == ib
+                            || sb.is_sensor
+                            || sb.one_way.is_some()
+                            || !is_dynamic_state(enc[ib])
+                            || self.is_bullet(ib)
+                            || (a > b && self.tip_travel(ib) > fast_threshold)
+                        {
+                            return;
+                        }
+                        let (mb, tb) = self.motion(ib);
+                        if (ma.delta_pos - mb.delta_pos).length()
+                            + min_f32(2., ta) * self.bodies[ia].sweep_extent
+                            + min_f32(2., tb) * self.bodies[ib].sweep_extent
+                            <= skin
+                        {
+                            return;
+                        }
+                        let aabb_b =
+                            *endpoints[b as usize].get_or_insert_with(|| self.swept_bounds(sb));
+                        if !aabb_a.intersects(aabb_b) {
+                            return;
+                        }
+                        if !(a_supported || supported_mask[ib] || in_enclosure(b, aabb_b)) {
+                            return;
+                        }
+                        let key = ContactKey2d::new(a, b);
+                        if self.allowed_pair(key, filter).is_some()
+                            && !(hooks && self.disabled_pairs.binary_search(&key).is_ok())
+                        {
+                            pairs.push((key.shape_a, key.shape_b));
+                        }
+                    };
+                    self.awake_bvh.committed().query_aabb_with(
+                        search_a,
+                        sa.filter,
+                        self.config.simd_mode,
+                        &mut check_dynamic,
+                    );
+                    for &i in far.iter() {
+                        let mut id = self.bodies[i].first_shape;
+                        while let Some(s) = self.shapes.get(id as usize) {
+                            if s.alive {
+                                check_dynamic(id);
+                            }
+                            id = s.next_body_shape;
+                        }
+                    }
+                }
+                a = next_shape;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn limit_carried_pairs(
@@ -575,7 +708,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let skin = max_f32(self.config.speculative_distance, self.config.linear_slop);
             let scope = hooks.map(PhysicsHooks2d::hook_scope);
             self.gather_wall_visitors(&mut state, filter, hooks.is_some(), skin)?;
-            reserve_vec(&mut state.intervals, state.closure_visitors.len())?;
             // Project walls first. A nearby fixture alone never enters the frontier.
             sort_dedup_pairs(&mut state.wall_pairs, 0);
             if let Some(hooks) = hooks {
@@ -619,7 +751,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     state.mark_frontier(i);
                 }
             }
-            self.gather_closures(&mut state, filter, hooks.is_some(), skin, &mut pairs);
+            // Cache endpoints lazily for verified wall visitors, the frontier,
+            // and their direct neighbors; never scan unrelated interior bodies.
+            state.endpoints.clear();
+            reserve_vec(&mut state.endpoints, self.shapes.len())?;
+            state.endpoints.resize(self.shapes.len(), None);
+            let reach = self.local_sweep_reach();
+            for &i in &state.frontier {
+                if self.tip_travel(i) > reach && !state.far.contains(&i) {
+                    state.far.push(i);
+                }
+            }
+            self.gather_closures(&mut state, filter, hooks.is_some(), skin, &mut pairs)?;
             if state.frontier.is_empty() {
                 if pairs.len() > base {
                     sort_dedup_pairs(&mut pairs, base);
@@ -639,22 +782,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 pairs.truncate(base);
                 state.promote_next_to_frontier();
             }
-            // Both entry paths may already have shifted bodies. Cache endpoints
-            // lazily for the frontier and its neighbors, never the entire world.
-            state.endpoints.clear();
-            reserve_vec(&mut state.endpoints, self.shapes.len())?;
-            state.endpoints.resize(self.shapes.len(), None);
             for iteration in 0..16 {
                 // Only frontier bodies can have left the original reach bound.
                 for &i in &state.frontier {
-                    if iteration != 0 {
-                        let mut id = self.bodies[i].first_shape;
-                        while let Some(shape) = self.shapes.get(id as usize) {
-                            state.endpoints[id as usize] = None;
-                            id = shape.next_body_shape;
-                        }
+                    let mut id = self.bodies[i].first_shape;
+                    while let Some(shape) = self.shapes.get(id as usize) {
+                        state.endpoints[id as usize] = None;
+                        id = shape.next_body_shape;
                     }
-                    if self.tip_travel(i) > self.local_sweep_reach() && !state.far.contains(&i) {
+                    if self.tip_travel(i) > reach && !state.far.contains(&i) {
                         state.far.push(i);
                     }
                 }
