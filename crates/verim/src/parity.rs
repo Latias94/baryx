@@ -267,11 +267,10 @@ impl SimdDispatch for TrigAndExp {
                 powf_simd(s, x, other),
                 s.sqrt(x),
             ];
-            let bits = results.map(|v| {
-                let mut bits = [0; MAX_SIMD_LANES];
-                s.store_u32s(s.f32_to_bits(v), &mut bits);
-                bits
-            });
+            let mut bits = [[0u32; MAX_SIMD_LANES]; 13];
+            for (dst, v) in bits.iter_mut().zip(results) {
+                s.store_u32s(s.f32_to_bits(v), dst);
+            }
             for lane in 0..S::LANES {
                 for result in &bits {
                     digest.bytes(result[lane].to_le_bytes());
@@ -345,26 +344,24 @@ impl crate::simd::Simd64Kernel for Binary64 {
             }));
             // Ops with canonical NaN contracts are hashed verbatim without extra normalization.
             let canonical_results = [
-                s.div(x, s.splat(3.)),
-                s.sqrt(s.abs(x)),
-                s.sqrt(x),
-                crate::simd::dot3_f64(s, [x, y, x], [y, y, s.splat(-0.5)]),
-            ]
-            .map(|v| s.to_array(v));
+                s.to_array(s.div(x, s.splat(3.))),
+                s.to_array(s.sqrt(s.abs(x))),
+                s.to_array(s.sqrt(x)),
+                s.to_array(crate::simd::dot3_f64(s, [x, y, x], [y, y, s.splat(-0.5)])),
+            ];
             // Raw IEEE ops have unspecified NaN payload/sign across ISAs (e.g. Wasm128); normalize
             // NaN lanes before hashing while preserving all finite, signed-zero, and infinity bits.
             let raw_results = [
-                s.add(x, y),
-                s.sub(x, y),
-                s.mul(x, y),
-                s.min(x, s.splat(0.)),
-                s.max(s.splat(0.), x),
-                s.neg_if(s.lt(x, y), x),
-                s.flush_subnormal(x),
-                s.flush_subnormal_eps(x, eps),
-                s.mul_add_separate(x, y, s.splat(-1.)),
-            ]
-            .map(|v| s.to_array(v));
+                s.to_array(s.add(x, y)),
+                s.to_array(s.sub(x, y)),
+                s.to_array(s.mul(x, y)),
+                s.to_array(s.min(x, s.splat(0.))),
+                s.to_array(s.max(s.splat(0.), x)),
+                s.to_array(s.neg_if(s.lt(x, y), x)),
+                s.to_array(s.flush_subnormal(x)),
+                s.to_array(s.flush_subnormal_eps(x, eps)),
+                s.to_array(s.mul_add_separate(x, y, s.splat(-1.))),
+            ];
             for lane in 0..S::LANES {
                 for result in &canonical_results {
                     digest.bytes(result[lane].to_le_bytes());

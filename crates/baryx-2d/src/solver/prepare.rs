@@ -607,6 +607,42 @@ struct AnchorKernel<'a> {
     inputs: &'a [AnchorInputs; 2],
     h: f32,
 }
+#[inline(always)]
+fn load_column<S: Simd>(s: S, off: usize, v: &[f32; WIDE]) -> S::F32s {
+    s.load_f32s(&v[off..])
+}
+
+#[inline(always)]
+fn anchor_endpoint<S: Simd>(
+    s: S,
+    off: usize,
+    body: &AnchorInputs,
+    x: &mut [f32; WIDE],
+    y: &mut [f32; WIDE],
+    zero: S::F32s,
+) -> (S::F32s, S::F32s, S::Mask) {
+    let (c, sn) = (
+        load_column(s, off, &body.cos),
+        load_column(s, off, &body.sin),
+    );
+    let (u, v) = (load_column(s, off, x), load_column(s, off, y));
+    let rx = s.sub(s.mul(c, u), s.mul(sn, v));
+    let ry = s.add(s.mul(sn, u), s.mul(c, v));
+    s.store_f32s(rx, &mut x[off..]);
+    s.store_f32s(ry, &mut y[off..]);
+    // Keep the negation before multiplication and the two point
+    // velocities before subtraction, as in the scalar hit metric.
+    let w = load_column(s, off, &body.w);
+    let vx = s.add(load_column(s, off, &body.vx), s.mul(s.neg(w), ry));
+    let vy = s.add(load_column(s, off, &body.vy), s.mul(w, rx));
+    // Adding a signed zero can change the sign of a zero arm.
+    let needs_core = s.mask_or(
+        s.mask_not(s.cmp_eq(load_column(s, off, &body.radius), zero)),
+        s.mask_or(s.cmp_eq(rx, zero), s.cmp_eq(ry, zero)),
+    );
+    (vx, vy, needs_core)
+}
+
 impl SimdDispatch for AnchorKernel<'_> {
     type Output = ();
     #[inline(always)]
@@ -624,32 +660,12 @@ impl SimdDispatch for AnchorKernel<'_> {
             pt.separation = pt.base_sep;
 
             for off in (0..WIDE).step_by(S::LANES) {
-                let load = |v: &[f32; WIDE]| s.load_f32s(&v[off..]);
-                let endpoint = |body: &AnchorInputs, x: &mut [f32; WIDE], y: &mut [f32; WIDE]| {
-                    let (c, sn) = (load(&body.cos), load(&body.sin));
-                    let (u, v) = (load(x), load(y));
-                    let rx = s.sub(s.mul(c, u), s.mul(sn, v));
-                    let ry = s.add(s.mul(sn, u), s.mul(c, v));
-                    s.store_f32s(rx, &mut x[off..]);
-                    s.store_f32s(ry, &mut y[off..]);
-                    // Keep the negation before multiplication and the two point
-                    // velocities before subtraction, as in the scalar hit metric.
-                    let w = load(&body.w);
-                    let vx = s.add(load(&body.vx), s.mul(s.neg(w), ry));
-                    let vy = s.add(load(&body.vy), s.mul(w, rx));
-                    // Adding a signed zero can change the sign of a zero arm.
-                    let needs_core = s.mask_or(
-                        s.mask_not(s.cmp_eq(load(&body.radius), zero)),
-                        s.mask_or(s.cmp_eq(rx, zero), s.cmp_eq(ry, zero)),
-                    );
-                    (vx, vy, needs_core)
-                };
-                let (ax, ay, ma) = endpoint(a, &mut pt.r_ax, &mut pt.r_ay);
-                let (bx, by, mb) = endpoint(b, &mut pt.r_bx, &mut pt.r_by);
+                let (ax, ay, ma) = anchor_endpoint(s, off, a, &mut pt.r_ax, &mut pt.r_ay, zero);
+                let (bx, by, mb) = anchor_endpoint(s, off, b, &mut pt.r_bx, &mut pt.r_by, zero);
                 separate |= s.any_true(s.mask_or(ma, mb));
                 let v = s.add(
-                    s.mul(load(&batch.normal_x), s.sub(bx, ax)),
-                    s.mul(load(&batch.normal_y), s.sub(by, ay)),
+                    s.mul(load_column(s, off, &batch.normal_x), s.sub(bx, ax)),
+                    s.mul(load_column(s, off, &batch.normal_y), s.sub(by, ay)),
                 );
                 s.store_f32s(v, &mut hit.rel_vel[off..]);
             }

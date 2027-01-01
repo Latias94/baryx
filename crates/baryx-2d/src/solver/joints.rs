@@ -536,6 +536,18 @@ impl Pins {
     }
 }
 
+#[inline(always)]
+fn load_column<S: Simd>(s: S, off: usize, v: &Column) -> S::F32s {
+    s.load_f32s(&v[off..])
+}
+
+#[inline(always)]
+fn store_lanes<S: Simd>(s: S, values: S::F32s) -> Column {
+    let mut out = [0.; WIDE];
+    s.store_f32s(values, &mut out[..S::LANES]);
+    out
+}
+
 struct PinKernel<'a, const WARM: bool, const PUSH: bool> {
     static_a: bool,
     record_peak: bool,
@@ -559,20 +571,36 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
                 let mut b = gather(Some(&sb), PUSH, true);
                 let mut off = 0;
                 while off < WIDE {
-                    let load = |v: &Column| s.load_f32s(&v[off..]);
-                    let (ax0, ay0, bx0, by0) =
-                        (load(&pin.ax), load(&pin.ay), load(&pin.bx), load(&pin.by));
-                    let (ca, sa_r, cb, sb_r) =
-                        (load(&a.drc), load(&a.drs), load(&b.drc), load(&b.drs));
+                    let (ax0, ay0, bx0, by0) = (
+                        load_column(s, off, &pin.ax),
+                        load_column(s, off, &pin.ay),
+                        load_column(s, off, &pin.bx),
+                        load_column(s, off, &pin.by),
+                    );
+                    let (ca, sa_r, cb, sb_r) = (
+                        load_column(s, off, &a.drc),
+                        load_column(s, off, &a.drs),
+                        load_column(s, off, &b.drc),
+                        load_column(s, off, &b.drs),
+                    );
                     let ax = s.sub(s.mul(ca, ax0), s.mul(sa_r, ay0));
                     let ay = s.add(s.mul(sa_r, ax0), s.mul(ca, ay0));
                     let bx = s.sub(s.mul(cb, bx0), s.mul(sb_r, by0));
                     let by = s.add(s.mul(sb_r, bx0), s.mul(cb, by0));
-                    let (vx, vy, w) = (load(&a.vx), load(&a.vy), load(&a.w));
-                    let (ux, uy, z) = (load(&b.vx), load(&b.vy), load(&b.w));
-                    let (ma, mb) = (load(&pin.ma), load(&pin.mb));
-                    let (ia, ib) = (load(&pin.ia), load(&pin.ib));
-                    let (old_x, old_y) = (load(&pin.px), load(&pin.py));
+                    let (vx, vy, w) = (
+                        load_column(s, off, &a.vx),
+                        load_column(s, off, &a.vy),
+                        load_column(s, off, &a.w),
+                    );
+                    let (ux, uy, z) = (
+                        load_column(s, off, &b.vx),
+                        load_column(s, off, &b.vy),
+                        load_column(s, off, &b.w),
+                    );
+                    let (ma, mb) = (load_column(s, off, &pin.ma), load_column(s, off, &pin.mb));
+                    let (ia, ib) = (load_column(s, off, &pin.ia), load_column(s, off, &pin.ib));
+                    let (old_x, old_y) =
+                        (load_column(s, off, &pin.px), load_column(s, off, &pin.py));
                     let (px, py, ta, tb) = if WARM {
                         let ta = s.add(s.sub(s.mul(ax, old_y), s.mul(ay, old_x)), zero);
                         let tb = s.add(s.sub(s.mul(bx, old_y), s.mul(by, old_x)), zero);
@@ -585,8 +613,14 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
                         let mut y = s.sub(s.add(uy, s.mul(z, bx)), s.add(vy, s.mul(w, ax)));
 
                         if PUSH {
-                            let dx = s.add(load(&pin.dx), s.sub(load(&b.dpx), load(&a.dpx)));
-                            let dy = s.add(load(&pin.dy), s.sub(load(&b.dpy), load(&a.dpy)));
+                            let dx = s.add(
+                                load_column(s, off, &pin.dx),
+                                s.sub(load_column(s, off, &b.dpx), load_column(s, off, &a.dpx)),
+                            );
+                            let dy = s.add(
+                                load_column(s, off, &pin.dy),
+                                s.sub(load_column(s, off, &b.dpy), load_column(s, off, &a.dpy)),
+                            );
                             let cx = s.sub(s.add(dx, bx), ax);
                             let cy = s.sub(s.add(dy, by), ay);
                             let ms = s.splat_f32(soft.mass_scale);
@@ -634,14 +668,21 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
                         let fallback =
                             s.mask_and(s.mask_not(fast), s.mask_or(pos, s.mask_not(finite)));
                         if s.any_true(fallback) {
-                            let lanes = |values| {
-                                let mut out = [0.; WIDE];
-                                s.store_f32s(values, &mut out[..S::LANES]);
-                                out
-                            };
-                            let [ax, ay, bx, by, x, y, fb] =
-                                [ax, ay, bx, by, x, y, s.select(fallback, one, zero)].map(lanes);
-                            let [mut xs, mut ys, mut tas, mut tbs] = [px, py, ta, tb].map(lanes);
+                            let [ax, ay, bx, by, x, y, fb] = [
+                                store_lanes(s, ax),
+                                store_lanes(s, ay),
+                                store_lanes(s, bx),
+                                store_lanes(s, by),
+                                store_lanes(s, x),
+                                store_lanes(s, y),
+                                store_lanes(s, s.select(fallback, one, zero)),
+                            ];
+                            let [mut xs, mut ys, mut tas, mut tbs] = [
+                                store_lanes(s, px),
+                                store_lanes(s, py),
+                                store_lanes(s, ta),
+                                store_lanes(s, tb),
+                            ];
                             for lane in 0..S::LANES {
                                 if fb[lane] > 0. {
                                     let i = off + lane;
@@ -660,8 +701,12 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
                                     tbs[lane] = b;
                                 }
                             }
-                            [px, py, ta, tb] =
-                                [xs, ys, tas, tbs].map(|v| s.load_f32s(&v[..S::LANES]));
+                            [px, py, ta, tb] = [
+                                s.load_f32s(&xs[..S::LANES]),
+                                s.load_f32s(&ys[..S::LANES]),
+                                s.load_f32s(&tas[..S::LANES]),
+                                s.load_f32s(&tbs[..S::LANES]),
+                            ];
                         }
                         s.store_f32s(s.add(old_x, px), &mut pin.px[off..]);
                         s.store_f32s(s.add(old_y, py), &mut pin.py[off..]);

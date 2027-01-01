@@ -295,10 +295,11 @@ impl<const W: usize> Patch<W> {
         let z = X::splat(s, 0.);
         let one = X::splat(s, 1.);
         let zero = V(z, z, z);
-        let inv = |x: X<S>| {
+        #[inline(always)]
+        fn positive_inverse<S: Simd>(x: X<S>, z: X<S>, one: X<S>) -> X<S> {
             let valid = x.gt(z);
             (one / x.when(valid, one)).when(valid, z)
-        };
+        }
         let (mass, tensor) = match (a, b) {
             (Some(x), Some(y)) => {
                 let (p, q) = (x.inertia, y.inertia);
@@ -335,7 +336,7 @@ impl<const W: usize> Patch<W> {
                     }
                 }
             }
-            let mut value = inv(diag);
+            let mut value = positive_inverse(diag, z, one);
             if self.has_paired {
                 let valid = s.mask_and(diag.gt(z), s.mask_not(diag.gt(X::splat(s, f32::MAX))));
                 value = diag.when(valid, z).when(paired, value);
@@ -347,8 +348,14 @@ impl<const W: usize> Patch<W> {
             let live = s.mask_and(mask, count.gt(X::splat(s, k as f32)));
             pt.mass.store(s, value.when(live, pt.mass.read(s)));
         }
-        let ra = a.map(|m| (m.inertia, self.center_ra.read(s)));
-        let rb = b.map(|m| (m.inertia, self.center_rb.read(s)));
+        let ra = match a {
+            Some(m) => Some((m.inertia, self.center_ra.read(s))),
+            None => None,
+        };
+        let rb = match b {
+            Some(m) => Some((m.inertia, self.center_rb.read(s))),
+            None => None,
+        };
         // These transforms must stay inside the target-feature dispatch even
         // when the generic mass refresh is too large for closure inlining.
         #[inline(always)]
@@ -410,7 +417,7 @@ impl<const W: usize> Patch<W> {
             }
         }
         let live = s.mask_and(mask, count.gt(z));
-        let spin = inv(n.dot(tensor.mul(n)));
+        let spin = positive_inverse(n.dot(tensor.mul(n)), z, one);
         self.spin_mass
             .store(s, spin.when(live, self.spin_mass.read(s)));
         if self.has_paired {
