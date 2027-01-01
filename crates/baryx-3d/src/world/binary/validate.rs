@@ -366,6 +366,7 @@ pub(super) fn restore<P: WorldPos3>(
         }
     }
     bodies(w)?;
+    w.awake_multi_shape_count = w.count_awake_multi_shape();
     constraints(&w.s)?;
     chunks(&w.s)?;
     Arc::make_mut(&mut w.s.chunks).rebuild_index();
@@ -639,6 +640,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// mutating the world.
     pub fn validate_invariants(&self) -> Res {
         bodies(self)?;
+        check(self.awake_multi_shape_count == self.count_awake_multi_shape())?;
         check(self.s.hooked_shape_count == self.s.count_hooked_shapes())?;
         constraints(&self.s)?;
         chunks(&self.s)?;
@@ -650,6 +652,61 @@ impl<P: WorldPos3> World3dCore<P> {
 mod invariant_tests {
     use super::*;
     use geom::{Box3d, Sphere3d};
+
+    #[test]
+    fn awake_multi_shape_count_tracks_edits_migrations_and_restore() {
+        let mut w = World3d::new();
+        let check_count = |world: &World3d, count| {
+            assert_eq!(world.awake_multi_shape_count, count);
+            world.validate_invariants().unwrap();
+        };
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        let shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.2).unwrap()));
+        w.attach_shape(id, shape.clone()).unwrap();
+        check_count(&w, 0);
+        let second = w.attach_shape(id, shape.clone()).unwrap();
+        check_count(&w, 1);
+        let third = w.attach_shape(id, shape.clone()).unwrap();
+        check_count(&w, 1);
+        w.detach_shape(third).unwrap();
+        w.set_body_sleeping(id, true).unwrap();
+        check_count(&w, 0);
+        w.set_body_sleeping(id, false).unwrap();
+        check_count(&w, 1);
+        w.set_body_enabled(id, false).unwrap();
+        check_count(&w, 0);
+        w.set_body_enabled(id, true).unwrap();
+        check_count(&w, 1);
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        w.detach_shape(second).unwrap();
+        check_count(&w, 0);
+        w.step(1. / 60.).unwrap();
+        check_count(&w, 0);
+        w.restore_snapshot(&snap).unwrap();
+        check_count(&w, 1);
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut decoded = World3d::new();
+        decoded.decode_binary_state(&bytes).unwrap();
+        check_count(&decoded, 1);
+        decoded.destroy_body(id).unwrap();
+        check_count(&decoded, 0);
+        let mut ids = Vec::new();
+        decoded
+            .create_bodies_batch(
+                &[BodyBatchItem3d {
+                    body: BodyDesc3d::dynamic_at(Vec3::ZERO),
+                    shapes: &[shape.clone(), shape],
+                    enabled: true,
+                }],
+                &mut ids,
+            )
+            .unwrap();
+        check_count(&decoded, 1);
+        decoded.awake_multi_shape_count = 0;
+        assert!(decoded.validate_invariants().is_err());
+    }
 
     #[test]
     fn infinite_damping_or_sleep_time_invalidates_body() {

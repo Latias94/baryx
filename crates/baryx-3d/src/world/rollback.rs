@@ -622,6 +622,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.custom.adopt_handles();
         self.resolve_custom_supports();
         self.awake_sleep_eligible_count = None;
+        self.awake_multi_shape_count = self.count_awake_multi_shape();
         self.broad.contact_index.reset();
         if reindex {
             self.cold_scans += 1;

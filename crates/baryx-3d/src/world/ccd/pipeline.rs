@@ -724,6 +724,18 @@ impl<P: WorldPos3> World3dCore<P> {
                 scheduler,
             )?;
         }
+        // Bullets and ordered effects retain their complete search. Otherwise
+        // only a nearby prescribed leaf or an independent static sweep can hit.
+        let local = !self.solver.tracks.bullets && !ordered && self.s.sensors.ids.is_empty();
+        #[cfg(feature = "articulation")]
+        let local = local && self.s.trees.is_empty();
+        if local {
+            self.broad.ccd.moving.mark_near_kinematic(
+                &self.s,
+                &self.solver,
+                self.layers.awake.committed(),
+            )?;
+        }
         let len = self.s.sets.awake_set.sims.len();
         self.broad.ccd.states.resize(len, BodyState3d::default());
         self.broad.ccd.hits.resize(len, Ok(None));
@@ -776,6 +788,20 @@ impl<P: WorldPos3> World3dCore<P> {
                         *v = awake.states[start + i];
                         *hit = (|| {
                             let slot = scene.s.slot(b.id)?;
+                            if local
+                                && !scene.moving.near_kinematic[start + i]
+                                && (scene.solver.tracks.static_limit.is_none()
+                                    || !Self::body_needs_sweep(
+                                        b,
+                                        v,
+                                        slot,
+                                        &scene.s.shapes,
+                                        scene.solver,
+                                        dt,
+                                    ))
+                            {
+                                return Ok(None);
+                            }
                             if v.flags == 0 && slot.body_type() == BodyType::Dynamic {
                                 return scene.search(b, v, slot, None, None);
                             }

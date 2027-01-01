@@ -155,39 +155,6 @@ fn commit_proxy(
     tree.try_update_proxy(proxy, bounds, movement)
 }
 
-// For an unrotated local box every corner satisfies |arm + v| <= |arm| + h.
-// Bound each cross product component by the sum of its absolute products.
-// The rounded products, sums of squares and sqrt are monotone in these
-// nonnegative operands. Use the same normalized axis and TwoSum correction
-// as ccd::rotation_radius, including its zero-axis full-radius fallback.
-fn box_radius_bound(center: Vec3, offset: Vec3, h: Vec3, axis: Vec3) -> f32 {
-    let arm = offset - center;
-    let r = arm.abs() + h;
-    let bound = if axis == Vec3::ZERO {
-        r
-    } else {
-        Vec3::new(
-            axis.y * r.z + axis.z * r.y,
-            axis.z * r.x + axis.x * r.z,
-            axis.x * r.y + axis.y * r.x,
-        )
-    };
-    // Use the full oracle for centered boxes (which have their own four-corner
-    // path) and whenever the squared norm is outside the normal range.
-    let squared = bound.length_squared();
-    if arm == Vec3::ZERO || !squared.is_normal() {
-        return f32::INFINITY;
-    }
-    let radius = sqrt_f32(squared);
-    let back = arm - offset;
-    let residual = (offset - (arm - back)) - (center + back);
-    if residual == Vec3::ZERO {
-        radius
-    } else {
-        (radius + residual.length()).next_up()
-    }
-}
-
 impl<P: WorldPos3> World3dCore<P> {
     pub(in crate::world) fn body_needs_sweep(
         sim: &BodySim3d<P>,
@@ -219,6 +186,15 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 return true;
             }
+            // For broad fixtures the speculative shell ends before the core
+            // threshold. Only actual motion can cross that uncovered interval.
+            let threshold = solver
+                .tracks
+                .static_limit
+                .map_or(threshold, |limit| min_f32(threshold, limit.next_up()));
+            if v.delta_pos.length_squared() >= threshold * threshold {
+                return true;
+            }
             // A sampled arc can return to its start. Never use an endpoint bound here.
             if !path.is_empty() {
                 return ccd::sampled_travel(sim, d, path) >= threshold;
@@ -240,7 +216,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 && d.local_transform.q == Quat::IDENTITY
                 && travel
                     + angle
-                        * box_radius_bound(sim.center, d.local_transform.p, b.half_extents, axis)
+                        * ccd::box_radius_bound(
+                            sim.center,
+                            d.local_transform.p,
+                            b.half_extents,
+                            axis,
+                        )
                     < threshold
             {
                 return false;
@@ -349,11 +330,15 @@ impl<P: WorldPos3> World3dCore<P> {
             && self.s.passage.surfaces.is_empty();
         #[cfg(feature = "articulation")]
         let in_place_base = in_place_base && self.s.trees.is_empty();
+        let has_static =
+            !self.s.cold.static_set.sims.is_empty() || !self.s.chunks.entries.is_empty();
+        self.solver.tracks.static_limit =
+            has_static.then_some(max_f32(c.speculative_distance, c.linear_slop));
         let static_only = in_place_base
             && self.s.continuous.is_empty()
             && !self.solver.tracks.kinematic
             && !self.solver.tracks.bullets
-            && !self.s.cold.static_set.sims.is_empty();
+            && has_static;
         let awake = &self.s.sets.awake_set;
         let needs_static = |i: usize| {
             let sim = &awake.sims[i];
@@ -367,6 +352,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 &self.s.shapes,
                 &self.solver,
                 dt,
+            ) && self.s.static_sweep_candidate(
+                self.layers.static_tree.committed(),
+                &self.solver,
+                i,
+                children(&self.s.shapes, sim),
             )
         };
         let mut sweep = false;
@@ -455,7 +445,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 .ccd
                 .prepare_general(self.s.sets.awake_set.sims.len());
         }
-        if !staged && !self.s.links.is_empty() && !self.s.cold.static_set.sims.is_empty() {
+        if !staged && !self.s.links.is_empty() && has_static {
             // Ordered hooks and sensors must see the same joint cutoffs as
             // the parallel static path, before any body is finalized.
             self.time_ccd(|world| world.stage_ordered_joint_sweeps(filter, hooks, dt))?;
@@ -466,7 +456,12 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad
                 .finalize_proxy
                 .resize(len, FinalizeProxy::default());
-            self.layout_finalize_children();
+            let single = self.awake_multi_shape_count == 0;
+            if single {
+                self.broad.finalize_children.clear();
+            } else {
+                self.layout_finalize_children();
+            }
             let pending = ::core::sync::atomic::AtomicU8::new(0);
             {
                 let awake = &mut self.s.sets.awake_set;
@@ -482,18 +477,23 @@ impl<P: WorldPos3> World3dCore<P> {
                      sim: &mut BodySim3d<P>,
                      v: &mut BodyState3d,
                      dst: &mut FinalizeProxy,
-                     output: &mut [FinalizeChild]| {
+                     output: Option<&mut [FinalizeChild]>| {
                         let slot = *slots.get(sim.id.index as usize)?;
                         if !staged && Self::body_needs_sweep(sim, v, slot, shapes, solver, dt) {
                             return None;
                         }
-                        let mut chain = children(shapes, sim);
-                        let sh = chain.next()?.ok()?;
+                        let head = sim.head?;
+                        let sh = shapes.get(head.index as usize)?;
+                        if sh.id != head || sh.owner != sim.id || sh.desc.is_none() {
+                            return None;
+                        }
                         let mut body_ext = 0.;
                         if sleeping && Self::sleep_eligible(slot) {
                             body_ext = extent(sim, sh.data());
-                            for child in chain {
-                                body_ext = max_f32(body_ext, extent(sim, child.ok()?.data()));
+                            if output.is_some() && sh.next.is_some() {
+                                for child in children(shapes, sim).skip(1) {
+                                    body_ext = max_f32(body_ext, extent(sim, child.ok()?.data()));
+                                }
                             }
                         }
                         let (mut next, state, movement, quarantined) =
@@ -501,7 +501,9 @@ impl<P: WorldPos3> World3dCore<P> {
                         if !movement.is_finite() || !valid_pos(next.com()) {
                             return None;
                         }
-                        let mut flags = if sh.next.is_some() {
+                        let mut flags = if let Some(output) = output
+                            && sh.next.is_some()
+                        {
                             // No pose or BVH publication until the entire chain passes.
                             // A failed prefix is discarded before ordered CCD fallback.
                             let mut union = Aabb3::EMPTY;
@@ -576,7 +578,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         let count = children.iter().take_while(|child| child.body == i).count();
                         let (own, rest) = children.split_at_mut(count);
                         children = rest;
-                        dst.flags = finalize_one(i, sim, v, dst, own).unwrap_or(FIN_SERIAL);
+                        dst.flags = finalize_one(i, sim, v, dst, Some(own)).unwrap_or(FIN_SERIAL);
                         flags |= dst.flags;
                     }
                     if flags != 0 {
@@ -585,7 +587,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 };
                 let proxies = &mut self.broad.finalize_proxy;
                 let children = &mut self.broad.finalize_children;
-                if children.is_empty() {
+                if single {
                     for_each_dense_indexed(
                         &mut awake.sims,
                         &mut awake.states,
@@ -593,7 +595,17 @@ impl<P: WorldPos3> World3dCore<P> {
                         TaskKind::FinalizeBodies,
                         scheduler,
                         |base, sims, states, out| {
-                            run(base, sims, states, out, &mut []);
+                            let mut flags = 0;
+                            for (k, ((sim, v), dst)) in
+                                sims.iter_mut().zip(states).zip(out).enumerate()
+                            {
+                                dst.flags =
+                                    finalize_one(base + k, sim, v, dst, None).unwrap_or(FIN_SERIAL);
+                                flags |= dst.flags;
+                            }
+                            if flags != 0 {
+                                pending.fetch_or(flags, ::core::sync::atomic::Ordering::Relaxed);
+                            }
                         },
                     )?;
                 } else if scheduler.worker_count() <= 1 || len <= 128 {

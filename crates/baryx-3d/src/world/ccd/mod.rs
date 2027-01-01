@@ -140,7 +140,7 @@ struct PreparedBody {
 struct MovingShapes {
     bullet_filter: CollisionFilter,
     moving_kinematic_bounds: Option<Aabb3>,
-    moving_kinematic_bodies: Vec<(Aabb3, CollisionFilter, usize)>,
+    near_kinematic: Vec<bool>,
     kinematic_leaves: Vec<Bvh4Leaf3d>,
     leaves: Vec<Bvh4Leaf3d>,
     local_bounds: Vec<Aabb3>,
@@ -287,6 +287,134 @@ fn sweep_path<const BOUNDS: bool>(
     out
 }
 
+// For an unrotated local box every corner satisfies |arm + v| <= |arm| + h.
+// Bound each cross product component by the sum of its absolute products.
+// The rounded products, sums of squares and sqrt are monotone in these
+// nonnegative operands. Use the same normalized axis and TwoSum correction
+// as ccd::rotation_radius, including its zero-axis full-radius fallback.
+pub(super) fn box_radius_bound(center: Vec3, offset: Vec3, h: Vec3, axis: Vec3) -> f32 {
+    let arm = offset - center;
+    let r = arm.abs() + h;
+    let bound = if axis == Vec3::ZERO {
+        r
+    } else {
+        Vec3::new(
+            axis.y * r.z + axis.z * r.y,
+            axis.z * r.x + axis.x * r.z,
+            axis.x * r.y + axis.y * r.x,
+        )
+    };
+    // Use the full oracle for centered boxes (which have their own four-corner
+    // path) and whenever the squared norm is outside the normal range.
+    let squared = bound.length_squared();
+    if arm == Vec3::ZERO || !squared.is_normal() {
+        return f32::INFINITY;
+    }
+    let radius = sqrt_f32(squared);
+    let back = arm - offset;
+    let residual = (offset - (arm - back)) - (center + back);
+    if residual == Vec3::ZERO {
+        radius
+    } else {
+        (radius + residual.length()).next_up()
+    }
+}
+
+impl SweptShape {
+    // Apply the same clearance test during dispatch and search. An unrelated
+    // fast mover staging a static pass must not change a resting contact.
+    fn can_cross(
+        &self,
+        a: &Shape3d,
+        ta: Transform3,
+        b: &Shape3d,
+        tb: Transform3,
+        slop: f32,
+    ) -> bool {
+        // A persistent box overlap deeper than every point's travel cannot
+        // separate and re-enter. The discrete solver owns that overlap.
+        if ta.q == Quat::IDENTITY
+            && tb.q == Quat::IDENTITY
+            && let (Shape3d::Box(a), Shape3d::Box(b)) = (a.baked(), b.baked())
+            && min_component(a.half_extents + b.half_extents - (ta.p - tb.p).abs()) > self.travel
+        {
+            return false;
+        }
+        // Padded proxies may touch while the complete sweep stays within slop.
+        let bounds = b.compute_aabb(tb);
+        let overlap = (self.bounds.max - bounds.min).min(bounds.max - self.bounds.min);
+        min_component(overlap) > penetration_budget(a, b, slop)
+    }
+}
+
+impl<P: WorldPos3> State<P> {
+    // Avoid staging a whole static pass for free flight or tangential travel.
+    // Keep the original core sweep for thin walls and initially fast movers.
+    pub(super) fn static_sweep_candidate<'a>(
+        &self,
+        tree: &Bvh4Tree3d,
+        solver: &Scratch,
+        i: usize,
+        mut shapes: impl Iterator<Item = Res<&'a ShapeSlot3d>>,
+    ) -> bool {
+        let b = &self.sets.awake_set.sims[i];
+        let v = &self.sets.awake_set.states[i];
+        let path = solver.path(i);
+        let end = [(v.delta_pos, v.delta_rot)];
+        let points = if path.is_empty() { &end[..] } else { path };
+        shapes.any(|child| {
+            let Ok(sh) = child else { return true };
+            let d = sh.data();
+            if d.is_sensor || d.shape.is_empty() {
+                return false;
+            }
+            let core = sweep_threshold(&d.shape);
+            if solver.fast_translation(i, v.delta_pos, core) {
+                return true;
+            }
+            let (origin, ta) = sweep_frame(b, d);
+            let arm = b.rotation.rotate(d.local_transform.p - b.center);
+            let swept = swept_points(b, d, ta, arm, points.iter().copied());
+            if swept.travel >= core {
+                return true;
+            }
+            let area = Aabb3::from_f64_offset(swept.bounds, origin);
+            if self.ids.planes.iter().any(|plane| {
+                let target = self.by_index(plane.index);
+                let other = target.data();
+                d.filter.matches(other.filter)
+                    && !other.is_sensor
+                    && self
+                        .slot(target.owner)
+                        .is_ok_and(|slot| planes::intersects(self.sim(slot), other, area, 0.))
+            }) {
+                return true;
+            }
+            let mode = self.config.simd_mode;
+            let mut candidate = false;
+            tree.query_aabb_with(area, d.filter, mode, |j| {
+                let target = self.by_index(j);
+                let other = target.data();
+                if candidate || other.is_sensor {
+                    return;
+                }
+                let Ok(slot) = self.slot(target.owner) else {
+                    candidate = true;
+                    return;
+                };
+                let tb = relative_instance(self.sim(slot), other, origin);
+                candidate =
+                    swept.can_cross(&d.shape, ta, &other.shape, tb, self.config.linear_slop);
+            });
+            if !candidate {
+                self.chunks
+                    .visit(area, d.filter, mode, |_| candidate = true);
+            }
+            candidate
+        })
+    }
+}
+
 impl CcdScratch {
     #[cfg(test)]
     pub(super) fn sensor_scratch(&self) -> (usize, usize, usize, usize) {
@@ -363,7 +491,7 @@ impl CcdScratch {
         reserve(&mut self.ordered_sources, bodies)?;
         reserve(&mut self.recasts, shapes)?;
         reserve(&mut self.recast_count, bodies)?;
-        reserve(&mut self.moving.moving_kinematic_bodies, bodies)?;
+        reserve(&mut self.moving.near_kinematic, bodies)?;
         reserve(&mut self.moving.kinematic_leaves, shapes)?;
         reserve(&mut self.pushes, bodies)?;
         self.carried.reserve(bodies, shapes)?;
@@ -392,7 +520,7 @@ impl MovingShapes {
         self.by_shape.clear();
         self.leaves.clear();
         self.local_bounds.clear();
-        self.moving_kinematic_bodies.clear();
+        self.near_kinematic.clear();
         self.kinematic_leaves.clear();
         self.targets.clear();
         self.moving_kinematic_bounds = None;
@@ -453,24 +581,12 @@ impl MovingShapes {
         let mut inflation = SweepInflation::default();
         self.by_shape.resize(s.shapes.len(), usize::MAX);
 
-        let mut push_shape = |p: PreparedShape,
-                              kin_body: &mut Option<(Aabb3, CollisionFilter)>,
-                              inflation: &mut SweepInflation| {
+        let mut push_shape = |p: PreparedShape, inflation: &mut SweepInflation| {
             if p.kinematic && p.travel > 0. {
                 self.moving_kinematic_bounds = Some(
                     self.moving_kinematic_bounds
                         .map_or(p.bounds, |a| a.union(p.bounds)),
                 );
-                *kin_body = Some(match *kin_body {
-                    None => (p.bounds, p.filter),
-                    Some((a, f)) => (
-                        a.union(p.bounds),
-                        CollisionFilter {
-                            memberships: f.memberships | p.filter.memberships,
-                            filters: f.filters | p.filter.filters,
-                        },
-                    ),
-                });
             }
             if !p.kinematic {
                 // Prescribed motion always has its own swept leaves; keep kinematic
@@ -562,7 +678,6 @@ impl MovingShapes {
             // Deterministic reduction in awake body order (100% worker-count invariant).
             for i in 0..awake.sims.len() {
                 let item = self.prepared[i];
-                let mut kin_body = None;
                 if item.multi {
                     let b = &awake.sims[i];
                     let kinematic = s.slot(b.id)?.body_type() == BodyType::Kinematic;
@@ -573,14 +688,11 @@ impl MovingShapes {
                         let sh = s.shape(id)?;
                         cursor = sh.next;
                         if let Some(p) = compute_shape(b, v, path, kinematic, sh) {
-                            push_shape(p, &mut kin_body, &mut inflation);
+                            push_shape(p, &mut inflation);
                         }
                     }
                 } else if let Some(p) = item.entry {
-                    push_shape(p, &mut kin_body, &mut inflation);
-                }
-                if let Some((bounds, filter)) = kin_body {
-                    self.moving_kinematic_bodies.push((bounds, filter, i));
+                    push_shape(p, &mut inflation);
                 }
             }
         } else {
@@ -591,17 +703,13 @@ impl MovingShapes {
                     continue;
                 }
                 let path = solver.path(i);
-                let mut kin_body = None;
                 let mut cursor = b.head;
                 while let Some(id) = cursor {
                     let sh = s.shape(id)?;
                     cursor = sh.next;
                     if let Some(p) = compute_shape(b, v, path, kinematic, sh) {
-                        push_shape(p, &mut kin_body, &mut inflation);
+                        push_shape(p, &mut inflation);
                     }
-                }
-                if let Some((bounds, filter)) = kin_body {
-                    self.moving_kinematic_bodies.push((bounds, filter, i));
                 }
             }
         }
@@ -614,6 +722,66 @@ impl MovingShapes {
                 self.tree_ready = true;
             }
         }
+        Ok(())
+    }
+
+    // Reverse the same swept-index query used by forward searches. A rotating
+    // compound contributes individual leaves, never the empty space between them.
+    fn mark_near_kinematic<P: WorldPos3>(
+        &mut self,
+        s: &State<P>,
+        solver: &Scratch,
+        awake: &Bvh4Tree3d,
+    ) -> Res {
+        let mut near = ::core::mem::take(&mut self.near_kinematic);
+        near.resize(s.sets.awake_set.sims.len(), false);
+        for leaf in &self.kinematic_leaves {
+            let (wall, travel) = self.targets[leaf.leaf_id as usize];
+            let target = s.by_index(wall);
+            let slot = s.slot(target.owner)?;
+            let sim = s.sim(slot);
+            let v = s.state(slot);
+            let d = target.data();
+            let arm = sim.rotation.rotate(d.local_transform.p - sim.center);
+            let single_arc = solver.path(slot.local_index as usize).is_empty();
+            self.visit(
+                (awake, &s.shapes),
+                leaf.bounds,
+                leaf.filter,
+                s.config.simd_mode,
+                true,
+                |id, _| {
+                    let index = self.by_shape[id as usize];
+                    let Some(&bounds) = self.local_bounds.get(index) else {
+                        return;
+                    };
+                    let sh = s.by_index(id);
+                    let Ok(body) = s.slot(sh.owner) else { return };
+                    let i = body.local_index as usize;
+                    if near[i] {
+                        return;
+                    }
+                    if let Shape3d::Box(cube) = d.shape.baked() {
+                        let origin = instance(s.sim(body), sh.data());
+                        let tb = relative_instance(sim, d, origin);
+                        if box_wall_disjoint(
+                            *cube,
+                            tb,
+                            bounds,
+                            travel,
+                            v.delta_pos,
+                            v.delta_rot,
+                            arm,
+                            single_arc,
+                        ) {
+                            return;
+                        }
+                    }
+                    near[i] = true;
+                },
+            );
+        }
+        self.near_kinematic = near;
         Ok(())
     }
 

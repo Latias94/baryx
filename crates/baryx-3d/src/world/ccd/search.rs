@@ -324,9 +324,15 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 let area = Aabb3::from_f64_offset(swept.bounds, origin);
                 (swept, area)
             };
-            let sweep_static = bullet
+            let core_sweep = bullet
                 || self.solver.fast_translation(body_index, d, thresh)
                 || swept.travel >= thresh;
+            let sweep_static = core_sweep
+                || self
+                    .solver
+                    .tracks
+                    .static_limit
+                    .is_some_and(|limit| swept.travel > limit);
             let check_passage =
                 !sweep_static && passage_limit.is_some_and(|limit| swept.travel >= limit);
             if !sweep_static && !check_passage && self.moving.moving_kinematic_bounds.is_none() {
@@ -375,6 +381,14 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 }
                 let frame = LocalFrameCollider3d::new(self.s.sim(s), dc, origin);
                 let tb = frame.pose;
+                if !core_sweep
+                    && !ordered
+                    && s.set_index == SET_STATIC
+                    && frame.plane().is_none()
+                    && !swept.can_cross(&da.shape, ta, &dc.shape, tb, self.s.config.linear_slop)
+                {
+                    return;
+                }
                 let target_path = if s.set_index == SET_AWAKE {
                     self.solver.path(s.local_index as usize)
                 } else {
@@ -957,7 +971,15 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         }
                     };
                     let face = if !ordered && angular == Vec3::ZERO && target_spin == Vec3::ZERO {
-                        sphere_box_face(&da.shape, start, relative, frame.shape(dc), other, bound)
+                        face_cast(
+                            &da.shape,
+                            start,
+                            relative,
+                            frame.shape(dc),
+                            other,
+                            bound,
+                            !bullet && s.body_type() == BodyType::Static,
+                        )
                     } else {
                         None
                     };
@@ -1399,9 +1421,8 @@ pub(super) struct SweepContact {
     subshape: u32,
 }
 
-// A sphere moving perpendicular to a box face with its centre strictly
-// inside that face's transverse footprint can only hit the face. Leave
-// grazing, rounded-edge and initial-touch cases to the general cast.
+// Axial casts with full transverse support have a centered face witness.
+// Leave partial overlap, grazing and initial contact to the general cast.
 pub(super) fn sphere_box_face(
     a: &Shape3d,
     ta: Transform3,
@@ -1410,28 +1431,49 @@ pub(super) fn sphere_box_face(
     tb: Transform3,
     limit: f32,
 ) -> Option<Option<SweepContact>> {
-    let (Shape3d::Sphere(s), Shape3d::Box(b)) = (a.baked(), b.baked()) else {
+    face_cast(a, ta, d, b, tb, limit, false)
+}
+
+fn face_cast(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    allow_box: bool,
+) -> Option<Option<SweepContact>> {
+    let (footprint, support) = match a.baked() {
+        Shape3d::Sphere(s) if s.center == Vec3::ZERO => (Vec3::ZERO, Vec3::splat(s.radius)),
+        Shape3d::Box(cube) if allow_box && ta.q == Quat::IDENTITY => {
+            (cube.half_extents, cube.half_extents)
+        }
+        _ => return None,
+    };
+    let Shape3d::Box(wall) = b.baked() else {
         return None;
     };
-    if s.center != Vec3::ZERO || tb.q != Quat::IDENTITY {
+    if tb.q != Quat::IDENTITY {
         return None;
     }
-    let h = b.half_extents;
-    let p = ta.p - tb.p;
-    let (axis, speed, half) =
-        if d.x != 0. && d.y == 0. && d.z == 0. && p.y.abs() < h.y && p.z.abs() < h.z {
-            (Vec3::X, d.x, h.x)
-        } else if d.y != 0. && d.x == 0. && d.z == 0. && p.x.abs() < h.x && p.z.abs() < h.z {
-            (Vec3::Y, d.y, h.y)
-        } else if d.z != 0. && d.x == 0. && d.y == 0. && p.x.abs() < h.x && p.y.abs() < h.y {
-            (Vec3::Z, d.z, h.z)
-        } else {
-            return None;
-        };
+    let h = wall.half_extents;
+    let reach = (ta.p - tb.p).abs() + footprint;
+    let axis = if d.x != 0. && d.y == 0. && d.z == 0. && reach.y < h.y && reach.z < h.z {
+        Vec3::X
+    } else if d.y != 0. && d.x == 0. && d.z == 0. && reach.x < h.x && reach.z < h.z {
+        Vec3::Y
+    } else if d.z != 0. && d.x == 0. && d.y == 0. && reach.x < h.x && reach.y < h.y {
+        Vec3::Z
+    } else {
+        return None;
+    };
+    let speed = d.dot(axis);
+    let half = h.dot(axis);
+    let radius = support.dot(axis);
     let sign = if speed > 0. { -1. } else { 1. };
     let n = axis * sign;
     let gap = sign as f64 * (ta.p.dot(axis) as f64 - tb.p.dot(axis) as f64)
-        - (half as f64 + s.radius as f64);
+        - (half as f64 + radius as f64);
     if gap <= 8. * f32::EPSILON as f64 || !gap.is_finite() || !speed.is_finite() {
         return None;
     }
@@ -1440,7 +1482,7 @@ pub(super) fn sphere_box_face(
         return Some(None);
     }
     let fraction = narrow_down_f32(time);
-    let witness = ta.p + d * fraction - n * s.radius;
+    let witness = ta.p + d * fraction - n * radius;
     Some(Some(SweepContact {
         capped: false,
         initial_overlap: false,
