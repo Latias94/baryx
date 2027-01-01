@@ -41,10 +41,15 @@ impl<P: WorldPos3> World3dCore<P> {
     // Split every required shared page before editing topology. A failed split
     // can leave an identical private page, but never a partially edited record.
     pub(super) fn preflight_body(&mut self, id: BodyId) -> Res {
+        let s = self.s.slot(id)?;
+        if s.body_type() != BodyType::Static && s.set_index != SET_DISABLED && s.shape_count > 1 {
+            self.layers
+                .aggregates
+                .reserve_for(id.index, self.s.finite_children(self.s.sim(s))?)?;
+        }
         if self.limits.is_none() {
             return Ok(());
         }
-        let s = self.s.slot(id)?;
         let mut cursor = self.s.sim(s).head;
         self.slot_mut(id.index)?;
         while let Some(sh) = cursor {
@@ -78,13 +83,25 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
-    pub(super) fn preflight_attach(&mut self, id: BodyId) -> Res {
+    pub(super) fn preflight_attach(&mut self, id: BodyId, finite: bool) -> Res {
+        let slot = self.s.slot(id)?;
+        if finite
+            && slot.body_type() != BodyType::Static
+            && slot.set_index != SET_DISABLED
+            && slot.shape_count > 0
+        {
+            let count = self.s.finite_children(self.s.sim(slot))? + 1;
+            self.layers.aggregates.reserve_for(id.index, count)?;
+        }
         if self.limits.is_none() {
             return Ok(());
         }
         self.slot_mut(id.index)?;
         let i = next_indices(&self.s.ids.shape).next().ok_or(BAD)?;
         pooled(&mut self.s.shapes, i, &mut self.pools.cow.shape, true)?;
+        if slot.set_index >= FIRST_SLEEPING_SET && self.s.sim(slot).sleep > 0. {
+            self.preflight_wake(id)?;
+        }
         Ok(())
     }
     pub(super) fn put(&mut self, mut s: BodySlot, b: BodySim3d<P>, state: BodyState3d) -> Res {
@@ -589,6 +606,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 calculated
             })
         };
+        if enabled
+            && ty != BodyType::Static
+            && (s.body_type() == BodyType::Static || s.set_index == SET_DISABLED)
+        {
+            self.layers
+                .aggregates
+                .reserve_for(id.index, self.s.finite_children(b)?)?;
+        }
         let static_change = s.set_index == SET_STATIC || (enabled && ty == BodyType::Static);
         if static_change {
             self.plan_static_body(*b)?;

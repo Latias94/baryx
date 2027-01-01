@@ -1,5 +1,120 @@
 use baryx_3d::*;
 
+#[test]
+fn awake_teleport_and_aborted_edit_need_no_shared_shape_writes() {
+    let mut w = World3d::new();
+    let a = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    for x in [0., 1.] {
+        w.attach_shape(a, cuboid(Vec3::splat(0.2), Vec3::X * x))
+            .unwrap();
+    }
+    w.reserve_rollback_capacity(1, 2, 2, 0).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+    let result = w.try_core_transaction(&mut World3dCoreCheckpoint::default(), |w| {
+        w.set_body_transform(a, Vec3::Y, Quat::IDENTITY)?;
+        w.sync_queries()?;
+        Err::<(), _>(PhysicsError::InvalidParameter)
+    });
+    assert_eq!(result, Err(PhysicsError::InvalidParameter));
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), digest);
+    w.validate_invariants().unwrap();
+    w.set_body_transform(a, Vec3::X, Quat::IDENTITY).unwrap();
+    w.validate_invariants().unwrap();
+    w.restore_snapshot(&snap).unwrap();
+    w.validate_invariants().unwrap();
+}
+
+#[test]
+fn cross_page_attach_only_splits_the_new_child_page() {
+    for (parked, wake) in [(false, false), (true, false), (false, true)] {
+        let mut w = World3d::new();
+        let mut desc = BodyDesc3d::dynamic_at(Vec3::ZERO);
+        desc.start_asleep = parked;
+        let a = w.create_body(desc).unwrap();
+        let filler = w.create_body(BodyDesc3d::static_at(Vec3::Y * 10.)).unwrap();
+        let fixture = |x| cuboid(Vec3::splat(0.2), Vec3::X * x);
+        assert_eq!(w.attach_shape(a, fixture(0.)).unwrap().index, 0);
+        for i in 1..256 {
+            w.attach_shape(filler, fixture(i as f32)).unwrap();
+        }
+        if wake {
+            w.set_body_sleeping(a, true).unwrap();
+        }
+        w.reserve_rollback_capacity(2, 257, 4, 1).unwrap();
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        if wake {
+            // Waking also changes the layer of the existing child on page 0.
+            let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+            let result = w.try_core_transaction(&mut World3dCoreCheckpoint::default(), |w| {
+                w.attach_shape(a, fixture(1.))
+            });
+            assert_eq!(result, Err(PhysicsError::CapacityExceeded));
+            assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+            assert_eq!(w.is_body_awake(a), Some(false));
+            w.validate_invariants().unwrap();
+            w.reserve_rollback_capacity(2, 257, 4, 2).unwrap();
+            w.capture_snapshot(&mut snap);
+        }
+        let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+        let result = w.try_core_transaction(&mut World3dCoreCheckpoint::default(), |w| {
+            assert_eq!(w.attach_shape(a, fixture(1.))?.index, 256);
+            assert_eq!(w.is_body_awake(a), Some(!parked));
+            w.sync_queries()?;
+            w.validate_invariants()?;
+            Err::<(), _>(PhysicsError::InvalidParameter)
+        });
+        assert_eq!(
+            result,
+            Err(PhysicsError::InvalidParameter),
+            "parked={parked} wake={wake}"
+        );
+        w.validate_invariants().unwrap();
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), digest);
+        assert_eq!(w.attach_shape(a, fixture(1.)).unwrap().index, 256);
+        w.validate_invariants().unwrap();
+        w.restore_snapshot(&snap).unwrap();
+        w.validate_invariants().unwrap();
+    }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn cancelling_offsets_keep_live_and_frozen_aabbs_exact() {
+    for sign in [-1., 1.] {
+        let mut w = World3dF64::new();
+        let offset = sign * 1_000_000.;
+        let body = w
+            .create_body(BodyDesc3d::kinematic_at(DVec3::new(offset, 0., 0.)))
+            .unwrap();
+        let fixture = |x| cuboid(Vec3::splat(0.1), Vec3::X * x);
+        let near = w.attach_shape(body, fixture(-offset as f32)).unwrap();
+        w.attach_shape(body, fixture(-offset as f32 + 1.)).unwrap();
+        let pending = w.capture_query_snapshot();
+        for sync in [false, true] {
+            if sync {
+                w.sync_queries().unwrap();
+            }
+            let frozen = w.capture_query_snapshot();
+            for (x, expected) in [(0.099, vec![near]), (0.12, vec![]), (-0.12, vec![])] {
+                let p = Vec3::X * x;
+                let area = Aabb3::new(p, p);
+                let mut hits = Vec::new();
+                w.query_aabb(area, QueryFilter3d::ALL, &mut hits).unwrap();
+                assert_eq!(hits, expected);
+                for snapshot in [&pending, &frozen] {
+                    snapshot
+                        .query_aabb(area, QueryFilter3d::ALL, &mut hits)
+                        .unwrap();
+                    assert_eq!(hits, expected);
+                }
+            }
+        }
+    }
+}
+
 fn cuboid(half: Vec3, offset: Vec3) -> ShapeDesc3d {
     let mut d = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half).unwrap()));
     d.local_transform.p = offset;

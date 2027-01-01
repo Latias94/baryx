@@ -105,6 +105,7 @@ pub(super) struct CcdScratch {
     solid_time: Vec<f32>,
     bends: Vec<Option<pipeline::Bend>>,
     moving_sensors: Vec<Bvh4Leaf3d>,
+    sensor_roots: Vec<Bvh4Leaf3d>,
     sensor_tree: Bvh4Tree3d,
     sensor_build: Bvh4BuildScratch3d,
     sensor_candidates: Vec<ShapeId>,
@@ -287,6 +288,15 @@ fn sweep_path<const BOUNDS: bool>(
 }
 
 impl CcdScratch {
+    #[cfg(test)]
+    pub(super) fn sensor_scratch(&self) -> (usize, usize, usize, usize) {
+        (
+            self.moving_sensors.len(),
+            self.sensor_roots.len(),
+            self.sensor_candidates.len(),
+            self.sensor_candidates.capacity(),
+        )
+    }
     // Sleeping and waking swap dense slots. Hook order follows stable body handles.
     pub(in crate::world) fn prepare_general(&mut self, n: usize) {
         self.versions.clear();
@@ -358,6 +368,7 @@ impl CcdScratch {
         reserve(&mut self.pushes, bodies)?;
         self.carried.reserve(bodies, shapes)?;
         reserve(&mut self.moving_sensors, shapes)?;
+        reserve(&mut self.sensor_roots, bodies)?;
         reserve(&mut self.sensor_candidates, shapes)?;
         reserve(&mut self.moving.leaves, shapes)?;
         reserve(&mut self.moving.local_bounds, shapes)?;

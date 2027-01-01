@@ -233,12 +233,17 @@ impl<P: WorldPos3> World3dCore<P> {
             let mask = sh.data().filter;
             let mut add = |j| {
                 if eligible(i, j) == Some(true) {
-                    // Multiple dirty chunk bounds can rediscover the same sleeper.
+                    // Multiple dirty regions can rediscover a parked pair. At
+                    // capacity, compact and reject duplicates before growing.
+                    let key = PairKey::new(i, j);
                     if out.len() == out.capacity() {
                         out.sort_unstable();
                         out.dedup();
+                        if out.binary_search(&key).is_ok() {
+                            return;
+                        }
                     }
-                    out.push(PairKey::new(i, j))
+                    out.push(key)
                 }
             };
             self.layers
