@@ -374,6 +374,8 @@ impl Scratch {
 pub(super) struct Tracks {
     pub bullets: bool,
     pub(super) passage_limit: Option<f32>,
+    // Finalization only. Never enables trajectory sampling or dynamic CCD.
+    pub(super) static_limit: Option<f32>,
     offsets: Vec<usize>,
     parts: Vec<usize>,
     samples: Vec<(Vec3, Quat)>,

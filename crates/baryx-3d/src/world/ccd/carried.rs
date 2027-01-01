@@ -15,15 +15,10 @@
 //! - **Idle fast exit:** Moving kinematic walls are queried first with exact `Box3d` local OBB
 //!   culling; when no wall pair exceeds `penetration_budget` and no body was seeded, iteration 0
 //!   exits immediately with zero dynamic propagation.
-//! - **Two explicit iter-0 seeds:**
-//!   1. *Boundary-pushed contacts* (`seed_fast_carried_contacts`): dynamic bodies in discrete
-//!      contact with a moving kinematic whose own displacement exceeds `speculative_distance`
-//!      (e.g. a fast piston co-moving with box A into box B).
-//!   2. *High relative speed inside kinematic envelope* (`begin_carried_projection`): non-bullet
-//!      dynamics inside a matching moving kinematic's swept AABB whose velocity relative to that
-//!      kinematic exceeds `1.5 * speculative_distance` (free-falling/rebounding inside a drum).
-//! - **Trade-offs & host control:** Guarantees hard containment (`<= linear_slop` excess, zero
-//!   escapes) at the cost of extra post-CCD work when moving kinematics actively compress piles
+//! - **Local seeds:** CCD carries and fast discrete wall contacts enter the frontier
+//!   alongside actual wall corrections. Free flight inside a compound adds no work.
+//! - **Trade-offs & host control:** Prioritizes wall containment at the cost of
+//!   extra post-CCD work when moving kinematics actively compress piles
 //!   and position-only endpoint adjustments. Hosts that prefer pure TGS Soft + bullet CCD
 //!   throughput (using thick walls, higher `substeps`, or motorized dynamic bodies) can disable
 //!   this pass via `SolverConfig { enable_kinematic_containment: false, ..Default::default() }`.
@@ -54,10 +49,9 @@ pub(super) struct CarriedFrontier {
     before_projection: Vec<Vec3>,
     moved: Vec<bool>,
     next: Vec<bool>,
-    gathered: Vec<bool>,
-    gather_pos: Vec<Vec3>,
-    gather_shift: Vec<f32>,
-    max_shift: f32,
+    supports: Vec<bool>,
+    gather_pos: Vec<Option<Vec3>>,
+    index_pad: f32,
 }
 
 impl CarriedFrontier {
@@ -66,9 +60,8 @@ impl CarriedFrontier {
         reserve(&mut self.before_projection, bodies)?;
         reserve(&mut self.moved, bodies)?;
         reserve(&mut self.next, bodies)?;
-        reserve(&mut self.gathered, bodies)?;
+        reserve(&mut self.supports, bodies)?;
         reserve(&mut self.gather_pos, bodies)?;
-        reserve(&mut self.gather_shift, bodies)?;
         reserve(&mut self.projection_sensors, shapes)?;
         reserve(&mut self.endpoint_sensors, shapes)?;
         reserve(&mut self.wall_pairs, shapes)?;
@@ -101,13 +94,11 @@ impl CarriedFrontier {
         self.moved.clone_from(&self.ccd_carried);
         self.next.clear();
         self.next.resize(len, false);
-        self.gathered.clear();
-        self.gathered.resize(len, false);
+        self.supports.clear();
+        self.supports.resize(len, false);
         self.gather_pos.clear();
-        self.gather_pos.resize(len, Vec3::ZERO);
-        self.gather_shift.clear();
-        self.gather_shift.resize(len, 0.0);
-        self.max_shift = 0.0;
+        self.gather_pos.resize(len, None);
+        self.index_pad = 0.0;
         self.dyn_pairs.clear();
     }
 
@@ -131,27 +122,12 @@ impl CarriedFrontier {
         self.next[idx] = true;
         self.moved[idx] = true;
         let shift = (new_delta_pos - self.before_projection[idx]).length();
-        self.max_shift = max_f32(self.max_shift, shift);
+        self.index_pad = max_f32(self.index_pad, shift);
     }
 
     #[inline]
-    fn needs_dynamic_gather(
-        &self,
-        idx: usize,
-        cur_pos: Vec3,
-        quarter_spec_sq: f32,
-        quarter_spec: f32,
-    ) -> bool {
-        !(self.gathered[idx]
-            && (cur_pos - self.gather_pos[idx]).length_squared() <= quarter_spec_sq
-            && self.max_shift <= self.gather_shift[idx] + quarter_spec)
-    }
-
-    #[inline]
-    fn mark_gathered(&mut self, idx: usize, cur_pos: Vec3) {
-        self.gathered[idx] = true;
-        self.gather_pos[idx] = cur_pos;
-        self.gather_shift[idx] = self.max_shift;
+    fn needs_dynamic_gather(&self, idx: usize, cur_pos: Vec3, quarter_spec_sq: f32) -> bool {
+        self.gather_pos[idx].is_none_or(|p| (cur_pos - p).length_squared() > quarter_spec_sq)
     }
 }
 
@@ -169,9 +145,12 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         self.seed_fast_carried_contacts();
-        self.begin_carried_projection()?;
+        let scratch = &mut self.broad.ccd;
+        scratch.carried.begin_projection(&scratch.states);
         let tol = max_f32(1e-4, self.s.config.linear_slop * 0.25);
         let mut any_projected = false;
+        let mut frame = None;
+        let mut rigid_rotation = true;
         for iter in 0..16 {
             let mut worst = 0.;
             self.broad.ccd.carried.begin_iteration();
@@ -181,28 +160,50 @@ impl<P: WorldPos3> World3dCore<P> {
             self.gather_carried_walls(iter == 0, filter)?;
             for k in 0..self.broad.ccd.carried.wall_pairs.len() {
                 let pair = self.broad.ccd.carried.wall_pairs[k];
+                if rigid_rotation {
+                    let a = self.s.by_index(pair.0.index).owner;
+                    let wall = if self.s.slot(a)?.body_type() == BodyType::Kinematic {
+                        a
+                    } else {
+                        self.s.by_index(pair.1.index).owner
+                    };
+                    let i = self.s.slot(wall)?.local_index as usize;
+                    rigid_rotation = *frame.get_or_insert(wall) == wall
+                        && self.broad.ccd.states[i].delta_rot != Quat::IDENTITY;
+                }
                 let ex = self.project_carried_pair(pair, hooks)?;
                 if ex > 0. {
                     any_projected = true;
                     worst = max_f32(worst, ex);
                 }
             }
-            if iter == 0 && !any_projected && !self.broad.ccd.carried.any_moved() {
-                return Ok(());
+            if iter == 0 {
+                if !self.broad.ccd.carried.any_moved() {
+                    return Ok(());
+                }
+                self.include_carried_supports();
             }
-            // Dynamic propagation: ONLY bodies in the dirty frontier (`carried.moved`)
-            // query dynamic neighbors, caching active-frontier pairs until either body's
-            // cumulative shift invalidates the two-sided gather pad.
-            self.gather_carried_dynamics(filter)?;
+            // Fixtures on a single rotating frame cannot close on each other.
+            // Propagate through the support layer and its neighbors, then finish
+            // on the walls. Independent drivers and pistons retain the full
+            // convergence budget for compression across longer chains.
+            if iter >= 2 && rigid_rotation && frame.is_some() {
+                break;
+            }
+            // The first gather includes the far side of local supports. Later
+            // passes visit only pairs incident to a real endpoint correction.
+            self.gather_carried_dynamics(iter == 0, filter)?;
             for k in 0..self.broad.ccd.carried.dyn_pairs.len() {
                 let pair = self.broad.ccd.carried.dyn_pairs[k];
-                let (sa, sb) = (
-                    self.s.slot(self.s.by_index(pair.0.index).owner)?,
-                    self.s.slot(self.s.by_index(pair.1.index).owner)?,
-                );
-                let (ia, ib) = (sa.local_index as usize, sb.local_index as usize);
-                if !self.broad.ccd.carried.moved[ia] && !self.broad.ccd.carried.moved[ib] {
-                    continue;
+                if iter != 0 {
+                    let (sa, sb) = (
+                        self.s.slot(self.s.by_index(pair.0.index).owner)?,
+                        self.s.slot(self.s.by_index(pair.1.index).owner)?,
+                    );
+                    let (ia, ib) = (sa.local_index as usize, sb.local_index as usize);
+                    if !self.broad.ccd.carried.moved[ia] && !self.broad.ccd.carried.moved[ib] {
+                        continue;
+                    }
                 }
                 let ex = self.project_carried_pair(pair, hooks)?;
                 if ex > 0. {
@@ -219,6 +220,78 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         self.clamp_carried_motion(filter, hooks)
+    }
+
+    // A wall impulse may already have stopped the next body through the
+    // discrete solver. Its far side can meet an incoming body outside the
+    // original contact shell, even when its near side needs no projection.
+    // Read a frozen frontier so pair order cannot flood an entire island.
+    fn include_carried_supports(&mut self) {
+        let scratch = &mut self.broad.ccd;
+        let frontier = &mut scratch.carried;
+        let moving = &scratch.moving;
+        let spec = max_f32(
+            self.s.config.linear_slop,
+            self.s.config.speculative_distance,
+        );
+        // A rotating support can lose its discrete edge before the far-side
+        // impact. Cover one further fixture span around the original seeds,
+        // querying only fast incoming neighbors of those individual fixtures.
+        for (i, body) in self.s.sets.awake_set.sims.iter().enumerate() {
+            if !frontier.moved[i] {
+                continue;
+            }
+            let mut cursor = body.head;
+            while let Some(id) = cursor {
+                let shape = self.s.by_index(id.index);
+                cursor = shape.next;
+                let Some(leaf) = moving.leaves.get(moving.by_shape[id.index as usize]) else {
+                    continue;
+                };
+                let a = leaf.bounds;
+                let span = a.max - a.min;
+                let area = Aabb3::new(a.min - span, a.max + span);
+                moving.visit(
+                    (self.layers.awake.committed(), &self.s.shapes),
+                    area,
+                    leaf.filter,
+                    self.s.config.simd_mode,
+                    true,
+                    |j, travel| {
+                        if travel <= spec {
+                            return;
+                        }
+                        let neighbor = self.s.by_index(j);
+                        let Ok(slot) = self.s.slot(neighbor.owner) else {
+                            return;
+                        };
+                        if slot.body_type() == BodyType::Dynamic
+                            && slot.flags() & body_flags::IS_BULLET == 0
+                        {
+                            frontier.supports[slot.local_index as usize] = true;
+                        }
+                    },
+                );
+            }
+        }
+        for pair in self.s.contacts.live_pairs() {
+            if pair.sensor.is_some() {
+                continue;
+            }
+            let [Ok(a), Ok(b)] = pair.bodies.map(|id| self.s.slot(id)) else {
+                continue;
+            };
+            if [a, b].iter().any(|slot| {
+                slot.set_index != SET_AWAKE
+                    || slot.body_type() != BodyType::Dynamic
+                    || slot.flags() & body_flags::IS_BULLET != 0
+            }) {
+                continue;
+            }
+            let (i, j) = (a.local_index as usize, b.local_index as usize);
+            frontier.supports[i] |= frontier.moved[j];
+            frontier.supports[j] |= frontier.moved[i];
+        }
     }
 
     // Seed awake dynamic bodies already in discrete contact with a moving kinematic
@@ -268,73 +341,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 seed_dyn(sa, scratch);
             }
         }
-    }
-
-    fn begin_carried_projection(&mut self) -> Res {
-        let scratch = &mut self.broad.ccd;
-        scratch.carried.begin_projection(&scratch.states);
-        // Seed fast free-falling / high-relative-speed non-bullet dynamics inside
-        // a matching-filter moving kinematic region whose displacement relative
-        // to that specific matching moving kinematic exceeds 1.5x speculative_distance
-        // (evaluating per matching kinematic avoids action-at-a-distance from unrelated
-        // faraway kinematics while excluding bodies co-moving with a rotating tumbler).
-        if let Some(region) = scratch.moving.moving_kinematic_bounds {
-            let awake = &self.s.sets.awake_set;
-            let fast_rel = max_f32(
-                self.s.config.speculative_distance * 1.5,
-                self.s.config.linear_slop * 2.0,
-            );
-            let fast_rel_sq = fast_rel * fast_rel;
-            let kin_bodies = &scratch.moving.moving_kinematic_bodies;
-            for (i, b) in awake.sims.iter().enumerate() {
-                if scratch.carried.moved[i] {
-                    continue;
-                }
-                let slot = self.s.slot(b.id)?;
-                if slot.body_type() != BodyType::Dynamic
-                    || slot.flags() & body_flags::IS_BULLET != 0
-                {
-                    continue;
-                }
-                let dp = scratch.states[i].delta_pos;
-                let mut cursor = b.head;
-                'shapes: while let Some(id) = cursor {
-                    let sh = self.s.by_index(id.index);
-                    cursor = sh.next;
-                    let d = sh.data();
-                    if d.is_sensor || d.shape.is_empty() {
-                        continue;
-                    }
-                    let sb = self.s.bounds(sh);
-                    if !region.intersects(sb) {
-                        continue;
-                    }
-                    for &(bounds, filter, ki) in kin_bodies {
-                        if !filter.matches(d.filter) || !bounds.intersects(sb) {
-                            continue;
-                        }
-                        let kb = &awake.sims[ki];
-                        if self.s.ignored.contains(b.id, kb.id)
-                            || self
-                                .broad
-                                .suppressed
-                                .binary_search(&sorted(b.id, kb.id))
-                                .is_ok()
-                        {
-                            continue;
-                        }
-                        let kst = scratch.states[ki];
-                        let r = b.position.sub_to_f32(kb.position);
-                        let kin_step = kst.delta_pos + (kst.delta_rot.rotate(r) - r);
-                        if (dp - kin_step).length_squared() > fast_rel_sq {
-                            scratch.carried.moved[i] = true;
-                            break 'shapes;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     fn gather_carried_walls(&mut self, first: bool, filter: &dyn PureParallelContactFilter) -> Res {
@@ -519,33 +525,39 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
 
-    fn gather_carried_dynamics(&mut self, filter: &dyn PureParallelContactFilter) -> Res {
+    fn gather_carried_dynamics(
+        &mut self,
+        first: bool,
+        filter: &dyn PureParallelContactFilter,
+    ) -> Res {
         let mode = self.s.config.simd_mode;
         let spec = max_f32(
             self.s.config.linear_slop,
             self.s.config.speculative_distance,
         );
-        // Re-gather when either this body moved > 0.25*spec since its last gather OR
-        // the global max projection shift grew by > 0.25*spec (so opposing two-sided pushes
-        // always expand the query against pre-projection swept leaves before colliding).
+        // A pair can enter the contact band only if one endpoint leaves its
+        // cached neighborhood. That endpoint queries in both directions by
+        // inserting a canonical pair. A distant correction never invalidates it.
         let quarter_spec = spec * 0.25;
         let quarter_spec_sq = quarter_spec * quarter_spec;
         let scratch = &mut self.broad.ccd;
-        let max_shift = scratch.carried.max_shift;
-        // `proxy_bounds(d)` expands each side by `d * 0.5`; passing `2 * (spec + max_shift)`
-        // guarantees per-side padding >= `spec + max_shift`, covering two-sided shifts.
-        let gather_pad = 2.0 * (spec + max_shift);
+        // The index holds the original sweeps. This bound only expands new
+        // spatial queries, never the invalidation threshold or accepted pairs.
+        let index_pad = scratch.carried.index_pad;
+        // `proxy_bounds(d)` expands each side by `d * 0.5`; passing `2 * (spec + index_pad)`
+        // guarantees per-side padding >= `spec + index_pad`, covering two-sided shifts.
+        let gather_pad = 2.0 * (spec + index_pad);
         let moving = &scratch.moving;
         let awake_sims = &self.s.sets.awake_set.sims;
         let mut added = false;
         for (i, b) in awake_sims.iter().enumerate() {
-            if !scratch.carried.moved[i] {
+            if !(scratch.carried.moved[i] || first && scratch.carried.supports[i]) {
                 continue;
             }
             let cur_pos = scratch.states[i].delta_pos;
             if !scratch
                 .carried
-                .needs_dynamic_gather(i, cur_pos, quarter_spec_sq, quarter_spec)
+                .needs_dynamic_gather(i, cur_pos, quarter_spec_sq)
             {
                 continue;
             }
@@ -553,7 +565,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if slot.body_type() != BodyType::Dynamic || slot.flags() & body_flags::IS_BULLET != 0 {
                 continue;
             }
-            scratch.carried.mark_gathered(i, cur_pos);
+            scratch.carried.gather_pos[i] = Some(cur_pos);
             let mut body = *b;
             (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
             let mut cursor = b.head;
@@ -565,6 +577,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     continue;
                 }
                 let area = proxy_bounds(&body, d, gather_pad);
+                let neighborhood = proxy_bounds(&body, d, 2. * spec);
                 moving.visit(
                     (self.layers.awake.committed(), &self.s.shapes),
                     area,
@@ -580,6 +593,19 @@ impl<P: WorldPos3> World3dCore<P> {
                             || target.body_type() != BodyType::Dynamic
                             || target.flags() & body_flags::IS_BULLET != 0
                         {
+                            return;
+                        }
+                        // Endpoints are frozen during the gather. An earlier
+                        // first-pass query already covered the reverse pair.
+                        if first
+                            && scratch.carried.gather_pos[target.local_index as usize].is_some()
+                        {
+                            return;
+                        }
+                        let mut endpoint = *self.s.sim(target);
+                        (endpoint.position, endpoint.rotation) =
+                            endpoint.integrated_pose(scratch.states[target.local_index as usize]);
+                        if !proxy_bounds(&endpoint, other.data(), 0.).intersects(neighborhood) {
                             return;
                         }
                         let (a, b) = if sh.id < other.id {
@@ -1155,4 +1181,51 @@ fn kinematic_mesh_projection_selects_the_solving_face() {
         w.broad.ccd.states[0].delta_pos.x
     });
     assert!(shifts[0] < 0. && shifts[1] > 0., "{shifts:?}");
+}
+
+#[test]
+fn hollow_drum_free_flight_has_no_wall_candidates_or_carried_projection() {
+    let mut w = World3d::new();
+    let frame = w.create_body(BodyDesc3d::kinematic_at(Vec3::ZERO)).unwrap();
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        for sign in [-1., 1.] {
+            let mut wall = ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::splat(6.) - axis * 5.75).unwrap(),
+            ));
+            wall.local_transform.p = axis * (sign * 6.25);
+            w.attach_shape(frame, wall).unwrap();
+        }
+    }
+    let shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.15).unwrap()));
+    for i in 0..512 {
+        let mut body = BodyDesc3d::dynamic_at(
+            (Vec3::new((i % 8) as f32, (i / 8 % 8) as f32, (i / 64) as f32) - Vec3::splat(3.5))
+                * 0.32,
+        );
+        body.linear_velocity = -Vec3::Y * 6.;
+        let id = w.create_body(body).unwrap();
+        w.attach_shape(id, shape.clone()).unwrap();
+    }
+    w.set_body_transform(frame, Vec3::ZERO, Quat::from_axis_angle(Vec3::Z, 0.78))
+        .unwrap();
+    w.set_kinematic_target(frame, Vec3::ZERO, Quat::from_axis_angle(Vec3::Z, 0.79))
+        .unwrap();
+    w.step(1. / 60.).unwrap();
+    let near = &w.broad.ccd.moving.near_kinematic;
+    assert_eq!(near.len(), 513);
+    assert!(!near.iter().any(|&hit| hit));
+    assert!(!w.solver.tracks.bullets);
+    assert!(w.broad.ccd.carried.gather_pos.iter().all(Option::is_none));
+    assert!(w.broad.ccd.carried.dyn_pairs.is_empty());
+}
+
+#[test]
+fn projection_gather_invalidation_is_local() {
+    let mut frontier = CarriedFrontier::default();
+    frontier.reset_ccd_marks(2);
+    frontier.begin_projection(&[BodyState3d::default(); 2]);
+    frontier.gather_pos.fill(Some(Vec3::ZERO));
+    frontier.record_shift(0, Vec3::X);
+    assert!(frontier.needs_dynamic_gather(0, Vec3::X, 0.005 * 0.005));
+    assert!(!frontier.needs_dynamic_gather(1, Vec3::ZERO, 0.005 * 0.005));
 }

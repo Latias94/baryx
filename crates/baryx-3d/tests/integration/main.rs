@@ -11,9 +11,11 @@ mod contact_sleep_and_streaming_regressions;
 mod host_debug_and_ffi_layout_regressions;
 mod passive_friction;
 mod physics_3d_gates;
+mod rain_churn;
 mod rotated_stack_oracles;
 mod solver_restitution_and_terrain_regressions;
 mod spatial_queries_and_commands_3d;
+mod tumbler;
 mod v04_parity_full;
 
 // Keep non-std cases from mixed suites when the alloc binary is disabled.

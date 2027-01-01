@@ -191,8 +191,8 @@ pub(super) fn box_wall_disjoint(
     }
 }
 
-// Static solid CCD starts at half the child's minimum extent, independent
-// of the distance used to generate speculative contacts.
+// Core crossing remains active for thin fixtures even inside the speculative
+// shell. Wider fixtures also use the independent static boundary limit.
 pub(in crate::world) fn sweep_threshold(shape: &Shape3d) -> f32 {
     width(shape) * 0.25
 }

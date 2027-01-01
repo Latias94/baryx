@@ -125,6 +125,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 {
                     *count += 1;
                 }
+                self.awake_multi_shape_count += usize::from(s.shape_count > 1);
                 self.s.sets.awake_set.push(i, b, state)
             }
         };
@@ -163,6 +164,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 {
                     *count -= 1;
                 }
+                self.awake_multi_shape_count -= usize::from(s.shape_count > 1);
                 self.s.sets.awake_set.swap_remove(i)
             }
         };

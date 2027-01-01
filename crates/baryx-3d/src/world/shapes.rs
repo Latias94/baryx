@@ -1,11 +1,32 @@
 use super::*;
 
 impl<P: WorldPos3> World3dCore<P> {
+    pub(in crate::world) fn count_awake_multi_shape(&self) -> usize {
+        self.s
+            .sets
+            .awake_set
+            .body_indices
+            .iter()
+            .filter(|&&i| {
+                self.s
+                    .slots
+                    .get(i as usize)
+                    .is_some_and(|slot| slot.shape_count > 1)
+            })
+            .count()
+    }
+
     // Ordinary edits share cold storage with the checkpoint until a write.
     pub(super) fn shape_transaction<T>(&mut self, run: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let bodies = self.body_count();
         let mut checkpoint = self.journal.take().unwrap_or_default();
         let result = self.try_core_transaction(&mut checkpoint, run);
         self.journal = Some(checkpoint);
+        // Batch ingestion writes complete chains directly into the awake set,
+        // bypassing both put() and attach_shape(). Reconcile at publication.
+        if result.is_ok() && self.body_count() > bodies {
+            self.awake_multi_shape_count = self.count_awake_multi_shape();
+        }
         result
     }
 
@@ -268,6 +289,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.sim_mut(s).head = Some(id);
         }
         self.slot_mut(owner.index)?.shape_count += 1;
+        self.awake_multi_shape_count += usize::from(s.set_index == SET_AWAKE && s.shape_count == 1);
         if standalone {
             if !parked && let Some(mass) = mass {
                 self.commit_mass(s, mass);
@@ -328,6 +350,7 @@ impl<P: WorldPos3> World3dCore<P> {
             .shape
             .free(id.index, id.generation);
         self.slot_mut(owner.index)?.shape_count -= 1;
+        self.awake_multi_shape_count -= usize::from(s.set_index == SET_AWAKE && s.shape_count == 2);
         if regroup {
             self.proxies(self.s.slot(owner)?, true)?;
         }

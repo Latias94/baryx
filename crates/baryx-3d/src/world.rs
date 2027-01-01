@@ -570,6 +570,7 @@ pub struct World3dCore<P: WorldPos3> {
     broad: Box<Broad>,
     // Derived from awake slots. A decoded world starts with an unbuilt count.
     awake_sleep_eligible_count: Option<usize>,
+    awake_multi_shape_count: usize,
     finalized: Vec<Option<Finalized<P>>>,
     islands: Box<PersistentIslandGraph>,
     events: StepEvents,
@@ -612,6 +613,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             static_query: Default::default(),
             broad: Broad::new_boxed(),
             awake_sleep_eligible_count: None,
+            awake_multi_shape_count: 0,
             finalized: Vec::new(),
             islands: new_boxed_islands(),
             events: Default::default(),
