@@ -2902,3 +2902,118 @@ fn parity_2d_3d_passive_revolute_friction_hold_setter_and_binary_roundtrip() {
     check_3d!(World3d, Vec3);
     check_3d!(World3dF64, DVec3);
 }
+
+#[test]
+fn parity_impulse_overflow_and_locked_zero_response_preserve_sleep_all_four_worlds() {
+    use baryx::d2::{LockedAxes2d, World2dF64Snapshot, World2dSnapshot};
+    use baryx::d3::{LockedAxes3d, World3dF64Snapshot, World3dSnapshot};
+
+    macro_rules! check_2d {
+        ($world:ty, $pos:ty, $snap:ty) => {{
+            let mut w = <$world>::try_with_config(Vec2::ZERO, Default::default()).unwrap();
+            let mut desc = BodyDesc2d::dynamic_at(<$pos>::ZERO);
+            desc.start_asleep = true;
+            let a = w.create_body(desc).unwrap();
+            w.attach_shape(
+                a,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            w.set_body_mass_properties(a, 0.5, Vec2::ZERO, 1.0).unwrap();
+            w.set_body_sleeping(a, true).unwrap();
+
+            let mut locked_desc = BodyDesc2d::dynamic_at(<$pos>::new(4.0, 0.0));
+            locked_desc.start_asleep = true;
+            let b = w.create_body(locked_desc).unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            w.set_body_locked_axes(b, LockedAxes2d::LOCK_ROT).unwrap();
+            w.set_body_sleeping(b, true).unwrap();
+            w.step(DT).unwrap();
+
+            assert_eq!(w.is_body_awake(a), Some(false));
+            assert_eq!(w.is_body_awake(b), Some(false));
+
+            let mut snap = <$snap>::default();
+            w.capture_snapshot(&mut snap);
+            let before = w.state_digest(DigestMode2d::ExactInternal).unwrap();
+
+            assert_eq!(
+                w.apply_impulse(a, Vec2::new(f32::MAX, 0.0)),
+                Err(PhysicsError::NonFinite)
+            );
+            assert_eq!(w.is_body_awake(a), Some(false));
+            assert_eq!(w.state_digest(DigestMode2d::ExactInternal).unwrap(), before);
+
+            w.apply_angular_impulse(b, 5.0).unwrap();
+            assert_eq!(w.is_body_awake(b), Some(false));
+            assert_eq!(w.state_digest(DigestMode2d::ExactInternal).unwrap(), before);
+
+            w.apply_impulse(a, Vec2::ZERO).unwrap();
+            assert_eq!(w.is_body_awake(a), Some(false));
+            assert_eq!(w.state_digest(DigestMode2d::ExactInternal).unwrap(), before);
+        }};
+    }
+
+    macro_rules! check_3d {
+        ($world:ty, $pos:ty, $snap:ty) => {{
+            let mut w = <$world>::try_with_config(Vec3::ZERO, Default::default()).unwrap();
+            let mut desc = BodyDesc3d::dynamic_at(<$pos>::ZERO);
+            desc.start_asleep = true;
+            let a = w.create_body(desc).unwrap();
+            w.attach_shape(
+                a,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            w.set_body_mass_properties(a, 0.5, Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+                .unwrap();
+            w.set_body_sleeping(a, true).unwrap();
+
+            let mut locked_desc = BodyDesc3d::dynamic_at(<$pos>::new(4.0, 0.0, 0.0));
+            locked_desc.start_asleep = true;
+            let b = w.create_body(locked_desc).unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            let rot_lock =
+                LockedAxes3d::LOCK_ANG_X | LockedAxes3d::LOCK_ANG_Y | LockedAxes3d::LOCK_ANG_Z;
+            w.set_body_locked_axes(b, rot_lock).unwrap();
+            w.set_body_sleeping(b, true).unwrap();
+            w.step(DT).unwrap();
+
+            assert_eq!(w.is_body_awake(a), Some(false));
+            assert_eq!(w.is_body_awake(b), Some(false));
+
+            let mut snap = <$snap>::default();
+            w.capture_snapshot(&mut snap);
+            let before = w.state_digest(DigestMode3d::ExactInternal).unwrap();
+
+            assert_eq!(
+                w.apply_impulse(a, Vec3::new(f32::MAX, 0.0, 0.0)),
+                Err(PhysicsError::NonFinite)
+            );
+            assert_eq!(w.is_body_awake(a), Some(false));
+            assert_eq!(w.state_digest(DigestMode3d::ExactInternal).unwrap(), before);
+
+            w.apply_angular_impulse(b, Vec3::new(1.0, 2.0, 3.0))
+                .unwrap();
+            assert_eq!(w.is_body_awake(b), Some(false));
+            assert_eq!(w.state_digest(DigestMode3d::ExactInternal).unwrap(), before);
+
+            w.apply_impulse(a, Vec3::ZERO).unwrap();
+            assert_eq!(w.is_body_awake(a), Some(false));
+            assert_eq!(w.state_digest(DigestMode3d::ExactInternal).unwrap(), before);
+        }};
+    }
+
+    check_2d!(World2d, Vec2, World2dSnapshot);
+    check_2d!(World2dF64, DVec2, World2dF64Snapshot);
+    check_3d!(World3d, Vec3, World3dSnapshot);
+    check_3d!(World3dF64, DVec3, World3dF64Snapshot);
+}
