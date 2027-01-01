@@ -1,3 +1,4 @@
+use super::static_sweep::{SweepContact, face_cast};
 use super::*;
 
 // A single source, target and preceding grid pose. Overflow only invalidates
@@ -1434,89 +1435,4 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         }
         error.map_or(Ok(best), Err)
     }
-}
-
-pub(super) struct SweepContact {
-    capped: bool,
-    initial_overlap: bool,
-    pub(super) fraction: f32,
-    pub(super) normal: Vec3,
-    witness_query: Vec3,
-    witness_target: Vec3,
-    separation: f32,
-    subshape: u32,
-}
-
-// Axial casts with full transverse support have a centered face witness.
-// Leave partial overlap, grazing and initial contact to the general cast.
-pub(super) fn sphere_box_face(
-    a: &Shape3d,
-    ta: Transform3,
-    d: Vec3,
-    b: &Shape3d,
-    tb: Transform3,
-    limit: f32,
-) -> Option<Option<SweepContact>> {
-    face_cast(a, ta, d, b, tb, limit, false)
-}
-
-fn face_cast(
-    a: &Shape3d,
-    ta: Transform3,
-    d: Vec3,
-    b: &Shape3d,
-    tb: Transform3,
-    limit: f32,
-    allow_box: bool,
-) -> Option<Option<SweepContact>> {
-    let (footprint, support) = match a.baked() {
-        Shape3d::Sphere(s) if s.center == Vec3::ZERO => (Vec3::ZERO, Vec3::splat(s.radius)),
-        Shape3d::Box(cube) if allow_box && ta.q == Quat::IDENTITY => {
-            (cube.half_extents, cube.half_extents)
-        }
-        _ => return None,
-    };
-    let Shape3d::Box(wall) = b.baked() else {
-        return None;
-    };
-    if tb.q != Quat::IDENTITY {
-        return None;
-    }
-    let h = wall.half_extents;
-    let reach = (ta.p - tb.p).abs() + footprint;
-    let axis = if d.x != 0. && d.y == 0. && d.z == 0. && reach.y < h.y && reach.z < h.z {
-        Vec3::X
-    } else if d.y != 0. && d.x == 0. && d.z == 0. && reach.x < h.x && reach.z < h.z {
-        Vec3::Y
-    } else if d.z != 0. && d.x == 0. && d.y == 0. && reach.x < h.x && reach.y < h.y {
-        Vec3::Z
-    } else {
-        return None;
-    };
-    let speed = d.dot(axis);
-    let half = h.dot(axis);
-    let radius = support.dot(axis);
-    let sign = if speed > 0. { -1. } else { 1. };
-    let n = axis * sign;
-    let gap = sign as f64 * (ta.p.dot(axis) as f64 - tb.p.dot(axis) as f64)
-        - (half as f64 + radius as f64);
-    if gap <= 8. * f32::EPSILON as f64 || !gap.is_finite() || !speed.is_finite() {
-        return None;
-    }
-    let time = gap / speed.abs() as f64;
-    if time > limit as f64 {
-        return Some(None);
-    }
-    let fraction = narrow_down_f32(time);
-    let witness = ta.p + d * fraction - n * radius;
-    Some(Some(SweepContact {
-        capped: false,
-        initial_overlap: false,
-        fraction,
-        normal: n,
-        witness_query: witness,
-        witness_target: witness + n * (n.dot(tb.p - witness) + half),
-        separation: 0.,
-        subshape: 0,
-    }))
 }
