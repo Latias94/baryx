@@ -634,7 +634,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         config.validate()?;
         let previous = self.config;
         self.config = config;
-        self.awake_bvh.set_margin(config.awake_bvh_margin());
         if previous.speculative_distance != config.speculative_distance
             || previous.linear_slop != config.linear_slop
         {

@@ -9,6 +9,8 @@ pub(super) struct PairStream {
     pub removed: Vec<Pair>,
     pub inserted: Vec<Pair>,
     merged: Vec<Pair>,
+    #[cfg(test)]
+    pub(super) merge_reserve_override: Option<usize>,
 }
 impl PairStream {
     pub fn reserve(&mut self, count: usize) -> Result<(), PhysicsError> {
@@ -31,16 +33,18 @@ impl PairStream {
     }
     // Each delta is unique. A slot rebind can put the same key in both:
     // discard its old occurrence before consuming the new one.
-    pub fn merge(&mut self, count: usize) -> Result<(), PhysicsError> {
+    pub fn try_merge(&mut self, count: usize) -> bool {
         if self.removed.is_empty() && self.inserted.is_empty() {
-            return Ok(());
+            return true;
+        }
+        self.merged.clear();
+        #[cfg(test)]
+        let count = self.merge_reserve_override.take().unwrap_or(count);
+        if self.merged.try_reserve(count).is_err() {
+            return false;
         }
         self.removed.sort_unstable();
         self.inserted.sort_unstable();
-        self.merged.clear();
-        self.merged
-            .try_reserve(count)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
         let mut minus = self.removed.as_slice();
         let mut plus = self.inserted.as_slice();
         for &key in &self.raw {
@@ -60,7 +64,7 @@ impl PairStream {
         debug_assert!(minus.is_empty());
         debug_assert_eq!(self.merged.len(), count);
         core::mem::swap(&mut self.raw, &mut self.merged);
-        Ok(())
+        true
     }
 }
 

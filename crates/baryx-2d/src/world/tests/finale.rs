@@ -117,6 +117,114 @@ fn mixed_shared_endpoints_match_39b31ec() {
     }
 }
 
+fn dynamic_circle(w: &mut World2d, x: f32) -> (BodyId, ShapeId) {
+    let body = w.create_body(BodyDesc2d::dynamic_at(Vec2::X * x)).unwrap();
+    let circle = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+    (body, w.attach_shape(body, circle).unwrap())
+}
+
+fn check_awake_margin_expansion(restore: bool) {
+    let config = SolverConfig {
+        enable_sleeping: false,
+        ..Default::default()
+    };
+    let mut w = World2d::try_with_config(Vec2::ZERO, config).unwrap();
+    let (body_a, shape_a) = dynamic_circle(&mut w, 0.);
+    let (body_b, shape_b) = dynamic_circle(&mut w, 1.15);
+    w.step(DT).unwrap();
+    assert!(w.pair_table.is_empty() && w.changed_shapes.is_empty());
+    let expanded = SolverConfig {
+        speculative_distance: 0.2,
+        ..config
+    };
+    if restore {
+        // Keep the destination's small fat bounds and empty pair table intact.
+        let mut source = w.clone();
+        source.set_config(expanded).unwrap();
+        let mut snapshot = World2dSnapshot::default();
+        source.capture_snapshot(&mut snapshot);
+        w.restore_snapshot(&snapshot).unwrap();
+    } else {
+        w.set_config(expanded).unwrap();
+    }
+    w.set_body_transform(
+        body_b,
+        Transform2 {
+            p: Vec2::X * 0.99,
+            q: Rot2::IDENTITY,
+        },
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    let mut cold = World2d::try_with_config(Vec2::ZERO, config).unwrap();
+    cold.decode_binary_state(&bytes).unwrap();
+    w.step(DT).unwrap();
+    cold.step(DT).unwrap();
+    assert_eq!(w.contacts.len(), 1);
+    let points = w.contacts[0].manifold.points();
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].separation, 0.99 - 1.0);
+    assert_eq!(w.contacts, cold.contacts);
+    assert_eq!(
+        w.events.contacts,
+        [ContactEvent {
+            shape_a,
+            shape_b,
+            body_a,
+            body_b,
+            kind: ContactEventKind::Begin,
+        }]
+    );
+    assert_eq!(w.events.contacts, cold.events.contacts);
+    assert_eq!(
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        cold.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+}
+
+#[test]
+fn set_config_rediscovers_pairs_after_awake_margin_expansion() {
+    check_awake_margin_expansion(false);
+}
+
+#[test]
+fn restore_snapshot_rediscovers_pairs_after_awake_margin_expansion() {
+    check_awake_margin_expansion(true);
+}
+
+#[test]
+fn merge_reserve_failure_reuses_raw_pairs_and_finishes_step() {
+    let mut w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();
+    for i in 0..129 {
+        let x = 4. * i as f32;
+        dynamic_circle(&mut w, x);
+        dynamic_circle(&mut w, x + 1.08);
+    }
+    w.step(DT).unwrap();
+    assert!(w.islands.complete_pairs);
+    assert_eq!(w.islands.stream.raw.len(), 129);
+    let raw = w.islands.stream.raw.as_ptr();
+    let expected = w.islands.stream.raw[1..].to_vec();
+    let first = w.shapes[0].body_id;
+    w.set_body_transform(
+        first,
+        Transform2 {
+            p: -Vec2::X,
+            q: Rot2::IDENTITY,
+        },
+    )
+    .unwrap();
+    // Force a real try_reserve error without exhausting the process allocator.
+    w.islands.stream.merge_reserve_override = Some(usize::MAX);
+    w.step(DT).unwrap();
+    assert!(w.islands.stream.merge_reserve_override.is_none());
+    assert!(w.islands.complete_pairs);
+    assert_eq!(w.islands.stream.raw.as_ptr(), raw);
+    assert_eq!(w.islands.stream.raw, expected);
+    w.validate_invariants().unwrap();
+}
+
 fn check_against_rebuild(w: &mut World2d) {
     w.publish_edits();
     w.gather_pairs().unwrap();
