@@ -781,6 +781,8 @@ impl Simd4Dispatch for BoxPackets<'_> {
                 s.sub(s.mul(a[j], b[k]), s.mul(a[k], b[j]))
             })
         };
+        use super::triangle::{CROSS_EPS, CROSS_SIN_SQ, FACE_EPS};
+        let magnitude = |v: [S::F32s; 3]| s.add(s.add(s.abs(v[0]), s.abs(v[1])), s.abs(v[2]));
         let q = self.rotation.conjugate();
         let qv = splat(Vec3::new(q.x, q.y, q.z));
         let offset = splat(self.translation);
@@ -793,6 +795,7 @@ impl Simd4Dispatch for BoxPackets<'_> {
                 .v
                 .each_ref()
                 .map(|v| core::array::from_fn(|i| s.add(s.load_f32s(&v[i]), offset[i])));
+            let scales = p.map(magnitude);
             let n = packet.normal.each_ref().map(|v| s.load_f32s(v));
             // Mirror Quat::inv_rotate in MeshBox::collide, including the
             // order of both cross products. The absolute radius is even in n.
@@ -803,7 +806,10 @@ impl Simd4Dispatch for BoxPackets<'_> {
             });
             let radius = dot(d, h);
             let scale = s.add(radius, dot(p[0].map(|x| s.abs(x)), n.map(|x| s.abs(x))));
-            let slack = s.mul(s.splat_f32(16. * f32::EPSILON), scale);
+            let slack = s.mul(
+                s.splat_f32(FACE_EPS),
+                s.add(scale, s.add(magnitude(h), limit)),
+            );
             *mask &= !s.bitmask(s.cmp_gt(s.abs(dot(p[0], n)), s.add(s.add(radius, limit), slack)));
             for i in 0..3 {
                 if *mask == 0 {
@@ -813,10 +819,15 @@ impl Simd4Dispatch for BoxPackets<'_> {
                 // disappear through a backend-specific min/max operation.
                 let mut low = *mask;
                 let mut high = *mask;
+                // L1 bounds the absolute dot products, even if the rounded
+                // axis has a component near zero. Never cull a marginal lane.
+                let extent = s.add(h[i], limit);
+                let scale = s.max(scales[0], s.max(scales[1], scales[2]));
+                let bound = s.add(extent, s.mul(s.splat_f32(FACE_EPS), s.add(scale, extent)));
                 for v in p {
                     let x = dot(v, axes[i]);
-                    low &= s.bitmask(s.cmp_gt(s.sub(x, h[i]), limit));
-                    high &= s.bitmask(s.cmp_gt(s.sub(s.neg(x), h[i]), limit));
+                    low &= s.bitmask(s.cmp_gt(x, bound));
+                    high &= s.bitmask(s.cmp_gt(s.neg(x), bound));
                 }
                 *mask &= !(low | high);
             }
@@ -849,13 +860,11 @@ impl Simd4Dispatch for BoxPackets<'_> {
                 let u = s.mul(s.abs(dot(axis, axes[2])), h[2]);
                 let v = s.mul(s.abs(dot(axis, axes[0])), h[0]);
                 let raw = s.sub(s.sub(dot(start, axis), u), v);
-                let scale = s.add(
-                    s.add(dot(start.map(|x| s.abs(x)), axis.map(|x| s.abs(x))), u),
-                    v,
-                );
+                let scale = s.add(scales[j], s.add(magnitude(h), limit));
+                let err = s.mul(s.mul(s.splat_f32(CROSS_EPS), magnitude(edge)), scale);
                 let safe = s.mask_and(
-                    s.cmp_gt(len2, s.mul(length, s.splat_f32(1e-12))),
-                    s.cmp_gt(raw, s.mul(scale, s.splat_f32(64. * f32::EPSILON))),
+                    s.cmp_gt(len2, s.mul(length, s.splat_f32(CROSS_SIN_SQ))),
+                    s.cmp_gt(raw, err),
                 );
                 let candidates = eligible & s.bitmask(safe);
                 if candidates != 0 {
@@ -863,7 +872,8 @@ impl Simd4Dispatch for BoxPackets<'_> {
                         s.splat_f32(1.),
                         s.sqrt(s.select(safe, len2, s.splat_f32(1.))),
                     );
-                    *mask &= !(candidates & s.bitmask(s.cmp_gt(s.mul(raw, inv), limit)));
+                    *mask &=
+                        !(candidates & s.bitmask(s.cmp_gt(s.mul(s.sub(raw, err), inv), limit)));
                     eligible &= *mask;
                 }
             }

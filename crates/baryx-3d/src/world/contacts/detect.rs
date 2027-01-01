@@ -212,6 +212,56 @@ impl<P: WorldPos3> World3dCore<P> {
         self.pools.plan = plan;
         result
     }
+    // Only used if fat overlaps exhausted the reserved cache. Each awake
+    // pair is visited once, independently of which proxy moved. Never charge
+    // storage for a loose overlap or for two fixtures of the same body.
+    fn collect_tight_pairs(&mut self, limit: usize) -> Res {
+        let s = &self.s;
+        let layers = &self.layers;
+        let mode = s.config.simd_mode;
+        let candidates = &mut self.broad.candidates;
+        candidates.clear();
+        let tight = |i: u32| {
+            let sh = s.by_index(i);
+            self.proxies_by_shape[i as usize]
+                .and_then(|p| layers.tree(sh.proxy_owner).proxy(p))
+                .map_or_else(|| s.bounds(sh), |p| p.tight_aabb)
+        };
+        let mut accept = |a: u32, b: u32| {
+            if s.by_index(a).owner != s.by_index(b).owner && tight(a).intersects(tight(b)) {
+                if candidates.len() >= limit {
+                    return false;
+                }
+                candidates.push(PairKey::new(a, b));
+            }
+            true
+        };
+        let awake = layers.awake.committed();
+        if !awake.query_self_pairs_with(&mut accept)
+            || !awake.query_cross_pairs_with(layers.sleeping.committed(), &mut accept)
+            || !awake.query_cross_pairs_with(layers.static_tree.committed(), &mut accept)
+        {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        if !s.chunks.entries.is_empty() {
+            for leaf in awake.leaves() {
+                let mut complete = true;
+                s.chunks.visit(
+                    chunk_search(leaf.bounds, s.config.speculative_distance),
+                    leaf.filter,
+                    mode,
+                    |b| {
+                        complete = complete && accept(leaf.leaf_id, b);
+                    },
+                );
+                if !complete {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
+            }
+        }
+        candidates.sort_unstable();
+        Ok(())
+    }
     pub(in crate::world) fn detect(
         &mut self,
         dt: f32,
@@ -219,7 +269,7 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
-        self.materialize_wakes()?;
+        self.s.materialize_moves();
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
             if self.articulation_loop_count() != 0 {
@@ -277,73 +327,79 @@ impl<P: WorldPos3> World3dCore<P> {
             unchanged = true;
             parallel_begin_ready = false;
             has_begin = false;
-            let b = &mut self.broad;
-            b.compact_keys();
-            // Fat bounds only accelerate discovery. Expose the same tight pairs
-            // to capacity checks, filters, scheduling and logging after a refit.
-            b.candidates.clear();
             let limit = self.limits.map_or(usize::MAX, |v| v.2);
-            let parallel_filter = scheduler.worker_count() > 1
-                && b.keys.len() >= self.s.config.min_parallel_color_constraints.max(256)
-                && (self.limits.is_none() || b.keys.len() <= b.candidate_mask.capacity());
-            if parallel_filter {
-                b.candidate_mask.resize(b.keys.len(), 0);
-                let s = &self.s;
-                let layers = &self.layers;
-                let proxies = &self.proxies_by_shape;
-                let keys = &b.keys;
-                for_each_dense_chunk(
-                    &mut b.candidate_mask,
-                    256,
-                    TaskKind::NarrowPhaseCollide,
-                    scheduler,
-                    |base, flags| {
-                        let tight = |i: u32| -> (Aabb3, u8) {
-                            let sh = s.by_index(i);
-                            let tree = layers.tree(sh.proxy_owner);
-                            let inactive_flag = u8::from(sh.proxy_owner.cold());
-                            let aabb = proxies[i as usize]
-                                .and_then(|p| tree.proxy(p))
-                                .map_or_else(|| s.bounds(sh), |p| p.tight_aabb);
-                            (aabb, inactive_flag)
-                        };
-                        for (j, flag) in flags.iter_mut().enumerate() {
-                            let (x, y) = keys[base + j].shapes();
-                            let (ax, ix) = tight(x);
-                            let (ay, iy) = tight(y);
-                            *flag = u8::from(ax.intersects(ay)) | ((ix + iy) << 1);
-                        }
-                    },
-                )?;
-                for (&key, &flag) in b.keys.iter().zip(&b.candidate_mask) {
-                    self.profile.inactive_touches += (flag >> 1) as usize;
-                    if flag & 1 != 0 {
-                        if b.candidates.len() == limit {
-                            return Err(PhysicsError::CapacityExceeded);
-                        }
-                        b.candidates.push(key);
-                    }
-                }
+            // After publication, only leaves requeued by a full pair cache
+            // can remain pending. Tight tests also cover stationary proxies.
+            if self.layers.awake.has_pending() {
+                self.collect_tight_pairs(limit)?;
             } else {
-                let mut tight = |i| {
-                    let sh = self.s.by_index(i);
-                    let tree = self.layers.tree(sh.proxy_owner);
-                    self.profile.inactive_touches += usize::from(sh.proxy_owner.cold());
-                    self.proxies_by_shape[i as usize]
-                        .and_then(|p| tree.proxy(p))
-                        .map_or_else(|| self.s.bounds(sh), |p| p.tight_aabb)
-                };
-                for &key in &b.keys {
-                    let (x, y) = key.shapes();
-                    if tight(x).intersects(tight(y)) {
-                        if b.candidates.len() == limit {
-                            return Err(PhysicsError::CapacityExceeded);
+                let b = &mut self.broad;
+                b.compact_keys();
+                // Fat bounds only accelerate discovery. Expose the same tight pairs
+                // to capacity checks, filters, scheduling and logging after a refit.
+                b.candidates.clear();
+                let parallel_filter = scheduler.worker_count() > 1
+                    && b.keys.len() >= self.s.config.min_parallel_color_constraints.max(256)
+                    && (self.limits.is_none() || b.keys.len() <= b.candidate_mask.capacity());
+                if parallel_filter {
+                    b.candidate_mask.resize(b.keys.len(), 0);
+                    let s = &self.s;
+                    let layers = &self.layers;
+                    let proxies = &self.proxies_by_shape;
+                    let keys = &b.keys;
+                    for_each_dense_chunk(
+                        &mut b.candidate_mask,
+                        256,
+                        TaskKind::NarrowPhaseCollide,
+                        scheduler,
+                        |base, flags| {
+                            let tight = |i: u32| -> (Aabb3, u8) {
+                                let sh = s.by_index(i);
+                                let tree = layers.tree(sh.proxy_owner);
+                                let inactive_flag = u8::from(sh.proxy_owner.cold());
+                                let aabb = proxies[i as usize]
+                                    .and_then(|p| tree.proxy(p))
+                                    .map_or_else(|| s.bounds(sh), |p| p.tight_aabb);
+                                (aabb, inactive_flag)
+                            };
+                            for (j, flag) in flags.iter_mut().enumerate() {
+                                let (x, y) = keys[base + j].shapes();
+                                let (ax, ix) = tight(x);
+                                let (ay, iy) = tight(y);
+                                *flag = u8::from(ax.intersects(ay)) | ((ix + iy) << 1);
+                            }
+                        },
+                    )?;
+                    for (&key, &flag) in b.keys.iter().zip(&b.candidate_mask) {
+                        self.profile.inactive_touches += (flag >> 1) as usize;
+                        if flag & 1 != 0 {
+                            if b.candidates.len() == limit {
+                                return Err(PhysicsError::CapacityExceeded);
+                            }
+                            b.candidates.push(key);
                         }
-                        b.candidates.push(key);
+                    }
+                } else {
+                    let mut tight = |i| {
+                        let sh = self.s.by_index(i);
+                        let tree = self.layers.tree(sh.proxy_owner);
+                        self.profile.inactive_touches += usize::from(sh.proxy_owner.cold());
+                        self.proxies_by_shape[i as usize]
+                            .and_then(|p| tree.proxy(p))
+                            .map_or_else(|| self.s.bounds(sh), |p| p.tight_aabb)
+                    };
+                    for &key in &b.keys {
+                        let (x, y) = key.shapes();
+                        if tight(x).intersects(tight(y)) {
+                            if b.candidates.len() == limit {
+                                return Err(PhysicsError::CapacityExceeded);
+                            }
+                            b.candidates.push(key);
+                        }
                     }
                 }
             }
-
+            let b = &mut self.broad;
             if !b.parked_sensors.is_empty() {
                 b.candidates.extend_from_slice(&b.parked_sensors);
                 b.candidates.sort_unstable();

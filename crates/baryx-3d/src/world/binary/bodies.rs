@@ -96,7 +96,7 @@ pub(super) fn encode_sets<P: WorldPos3>(
     encode_set(w, &s.cold.static_set)?;
     encode_set(w, &s.cold.disabled_set)?;
     w.u64(s.sets.awake_set.body_indices.len() as u64)?;
-    for i in s.awake_rows() {
+    for i in 0..s.sets.awake_set.body_indices.len() {
         w.u32(s.sets.awake_set.body_indices[i])?;
         encode_body_sim(w, &s.sets.awake_set.sims[i])?;
         encode_body_state(w, &s.sets.awake_set.states[i])?;
