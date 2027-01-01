@@ -379,7 +379,7 @@ impl<P: WorldPos3> World3dCore<P> {
         candidates.clear();
         let roots = spatial::Roots {
             state: s,
-            suppressed: &self.broad.suppressed,
+            early_exclusions: self.limits.is_none().then_some(&self.broad.suppressed),
             layers,
             proxies: &self.proxies_by_shape,
         };
@@ -608,7 +608,7 @@ impl<P: WorldPos3> World3dCore<P> {
             b.wakes.bodies.clear();
             b.next.clear();
             let s = &mut self.s;
-            let prefiltered = refined && refined_len == b.candidates.len();
+            let prefiltered = self.limits.is_none() && refined && refined_len == b.candidates.len();
             let n = b.partition(b.candidates.len())?;
             b.remap_sat();
             b.hull_bounds.prepare(s, &b.candidates, scheduler)?;

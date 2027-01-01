@@ -474,7 +474,8 @@ impl<P: WorldPos3> World3dCore<P> {
 // tight lanes, even when the union and its world proxy did not change.
 pub(super) struct Roots<'a, P> {
     pub state: &'a State<P>,
-    pub suppressed: &'a [(BodyId, BodyId)],
+    // Bounded worlds bill every tight candidate before applying body exclusions.
+    pub early_exclusions: Option<&'a [(BodyId, BodyId)]>,
     pub layers: &'a SpatialLayers3d,
     pub proxies: &'a [Option<DynamicProxyId>],
 }
@@ -540,11 +541,13 @@ impl<P: WorldPos3> Simd4Dispatch for Scan<'_, P> {
             if !ax.intersects(ay) {
                 continue;
             }
-            if roots.state.excludes_pair(
-                roots.state.by_index(x).owner,
-                roots.state.by_index(y).owner,
-                roots.suppressed,
-            ) {
+            if let Some(suppressed) = roots.early_exclusions
+                && roots.state.excludes_pair(
+                    roots.state.by_index(x).owner,
+                    roots.state.by_index(y).owner,
+                    suppressed,
+                )
+            {
                 continue;
             }
             let (body, other, area) = match (
@@ -590,7 +593,7 @@ impl<P: WorldPos3> World3dCore<P> {
         b.compact_keys();
         let roots = Roots {
             state: &self.s,
-            suppressed: &b.suppressed,
+            early_exclusions: self.limits.is_none().then_some(&b.suppressed),
             layers: &self.layers,
             proxies: &self.proxies_by_shape,
         };

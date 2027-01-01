@@ -904,6 +904,54 @@ fn c5_p2_3_release_path() {
     assert!(weak.upgrade().is_none());
 }
 #[test]
+fn rollback_ignored_pair_costs_the_same_after_rebuilding_fat_bounds() {
+    let mut warm = world();
+    warm.reserve_rollback_capacity(4, 4, 1, 8).unwrap();
+    add(&mut warm, BodyDesc3d::static_at(O), plane());
+    let [a, b, c] = [Y * 1.4, X + Y * 1.4, X * 2.12 + Y * 0.5]
+        .map(|p| add(&mut warm, BodyDesc3d::dynamic_at(p), sphere(0.5)).0);
+    warm.ignore_body_pair(a, b).unwrap();
+    warm.sync_queries().unwrap();
+    // C stays within its old fat proxy. A rebuilt proxy also overlaps B's
+    // fat bounds, exhausting the pair cache and forcing tight collection.
+    warm.set_body_transform(c, X * 2.09 + Y * 0.5, Quat::IDENTITY)
+        .unwrap();
+    assert_eq!(warm.count_awake_candidate_pairs_up_to(2), Ok(2));
+    let mut snap = World3dSnapshot::default();
+    warm.capture_snapshot(&mut snap);
+    let mut cold = world();
+    cold.reserve_rollback_capacity(4, 4, 1, 8).unwrap();
+    cold.restore_snapshot(&snap).unwrap();
+    let before = digest(&warm);
+    assert_eq!(warm.step(DT), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(cold.step(DT), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(digest(&warm), before);
+    assert_eq!(digest(&cold), before);
+}
+
+#[test]
+fn rollback_ignored_compound_bills_each_tight_pair_without_solving_it() {
+    let mut w = world();
+    let [a, b] = [O, Y * 0.25].map(|p| {
+        let id = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+        for i in 0..6 {
+            let mut d = sphere(0.2);
+            d.local_transform.p = X * i as f32;
+            w.attach_shape(id, d).unwrap();
+        }
+        id
+    });
+    w.ignore_body_pair(a, b).unwrap();
+    assert_eq!(w.count_awake_candidate_pairs_up_to(6), Ok(6));
+    w.reserve_rollback_capacity(2, 12, 5, 8).unwrap();
+    assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+    w.reserve_rollback_capacity(2, 12, 6, 8).unwrap();
+    w.step(DT).unwrap();
+    assert!(w.events().contacts.is_empty());
+    assert_eq!([pos(&w, a), pos(&w, b)], [O, Y * 0.25]);
+}
+
+#[test]
 fn c5_p2_4_filtered_planes() {
     let mut w = world();
     for h in [0., 0.1] {

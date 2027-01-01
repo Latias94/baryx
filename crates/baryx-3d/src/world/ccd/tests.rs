@@ -254,6 +254,103 @@ fn linear_reversal_crosses_static_sensor_and_hits_thin_wall() {
 }
 
 #[test]
+fn near_kinematic_reuses_committed_tree_for_dynamic_targets_only() {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            enable_kinematic_containment: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap()));
+    let ball = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::X * 0.3))
+        .unwrap();
+    let shape = w.attach_shape(ball, sphere.clone()).unwrap();
+    let far = w
+        .create_body(BodyDesc3d::dynamic_at(-Vec3::X * 5.))
+        .unwrap();
+    w.attach_shape(far, sphere.clone()).unwrap();
+    for i in 0..LINEAR_TARGETS {
+        let p = Vec3::Y * i as f32;
+        let wall = w.create_body(BodyDesc3d::kinematic_at(p)).unwrap();
+        w.attach_shape(wall, sphere.clone()).unwrap();
+        w.set_kinematic_target(wall, p + Vec3::X * 0.2, Quat::IDENTITY)
+            .unwrap();
+    }
+    w.step(1. / 60.).unwrap();
+    let moving = &w.broad.ccd.moving;
+    assert!(moving.reuse.is_some());
+    assert!(moving.near_kinematic[w.s.slot(ball).unwrap().local_index as usize]);
+    assert_eq!(moving.near_kinematic.iter().filter(|&&hit| hit).count(), 1);
+    // Prescribed TOI still runs with containment disabled.
+    assert!(w.body_transform(ball).unwrap().p.x > 0.3);
+    let mut visited = Vec::new();
+    for leaf in &moving.kinematic_leaves {
+        moving.visit_targets(
+            (w.layers.awake.committed(), &w.s.shapes),
+            leaf.bounds,
+            leaf.filter,
+            w.s.config.simd_mode,
+            MovingTargets::Dynamic,
+            |id, _| visited.push(id),
+        );
+    }
+    assert_eq!(visited, [shape.index]);
+}
+
+#[test]
+fn broad_reversal_hits_static_wall_with_or_without_unrelated_sensor() {
+    for shape in [
+        Shape3d::Sphere(Sphere3d::try_new(2.).unwrap()),
+        Shape3d::Box(Box3d::try_new(Vec3::splat(2.)).unwrap()),
+    ] {
+        let hits = [false, true].map(|sensor| {
+            let mut w = World3d::try_with_config(
+                -Vec3::X * 1024.,
+                SolverConfig {
+                    substeps: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let wall = w
+                .create_body(BodyDesc3d::static_at(Vec3::X * 2.0625))
+                .unwrap();
+            let mut d = ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(0.005, 3., 3.)).unwrap(),
+            ));
+            w.attach_shape(wall, d.clone()).unwrap();
+            if sensor {
+                d.local_transform.p = Vec3::Y * 20.;
+                d.is_sensor = true;
+                w.attach_shape(wall, d).unwrap();
+            }
+            let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+            w.attach_shape(body, ShapeDesc3d::new(shape.clone()))
+                .unwrap();
+            w.set_body_velocity(body, Vec3::X * 24., Vec3::ZERO)
+                .unwrap();
+            w.step(1. / 32.).unwrap();
+            assert!(w.events().quarantined.is_empty());
+            // Equal and opposite 0.125 m substeps leave a zero-length chord.
+            let toi = w.broad.ccd.solid_time.first().copied().unwrap_or(1.);
+            assert!(
+                (toi - (0.0625 - 0.005) / 0.25).abs() < 1e-4,
+                "{sensor} {toi}"
+            );
+            (
+                toi,
+                w.body_transform(body).unwrap(),
+                w.body_velocity(body).unwrap(),
+            )
+        });
+        assert_eq!(hits[0], hits[1]);
+    }
+}
+
+#[test]
 fn linear_track_sampling_skips_smooth_cruising_and_honors_smallest_compound_shape() {
     // Ordinary cruising speed under normal gravity stays well within the straight
     // chord bound (0.25 * 9.81 / 3600 = 0.68 mm << 20 mm) for both single shapes
@@ -290,6 +387,18 @@ fn linear_track_sampling_skips_smooth_cruising_and_honors_smallest_compound_shap
         .unwrap();
     cruise
         .set_body_velocity(compound, Vec3::Z * 10., Vec3::ZERO)
+        .unwrap();
+    cruise.step(1. / 60.).unwrap();
+    assert!(cruise.solver.path(0).is_empty());
+    assert!(cruise.solver.path(1).is_empty());
+    let floor = cruise.create_body(BodyDesc3d::static_at(-Vec3::Y)).unwrap();
+    cruise
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(10., 0.5, 10.)).unwrap(),
+            )),
+        )
         .unwrap();
     cruise.step(1. / 60.).unwrap();
     assert!(cruise.solver.path(0).is_empty());
@@ -473,6 +582,93 @@ fn kinematic_push_sweeps_small_spheres_without_tunneling() {
         x1 <= x2,
         "small pushed sphere s1 tunneled past s2: x1={x1:.5}, x2={x2:.5}"
     );
+}
+
+fn push_chain(
+    config: SolverConfig,
+    (pivot, target, rotation): (Vec3, Vec3, Quat),
+    half_width: f32,
+    incoming: bool,
+    reverse: bool,
+) -> [(BodyPose3d, (Vec3, Vec3)); 2] {
+    let mut w = World3d::try_with_config(Vec3::ZERO, config).unwrap();
+    let wall = w.create_body(BodyDesc3d::kinematic_at(pivot)).unwrap();
+    let mut d = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(half_width, 1., 1.)).unwrap(),
+    ));
+    d.local_transform.p = -pivot;
+    w.attach_shape(wall, d).unwrap();
+    w.set_kinematic_target(wall, target, rotation).unwrap();
+    let mut ids = [BodyId::from_raw(0, 0); 2];
+    let x = [0.24, if incoming { 0.725 } else { 0.67 }];
+    for i in if reverse { [1, 0] } else { [0, 1] } {
+        let mut d = BodyDesc3d::dynamic_at(Vec3::X * x[i]);
+        if incoming && i == 1 {
+            d.linear_velocity = -Vec3::X * 1.5;
+        }
+        ids[i] = w.create_body(d).unwrap();
+        w.attach_shape(
+            ids[i],
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.2).unwrap())),
+        )
+        .unwrap();
+    }
+    w.step(1. / 60.).unwrap();
+    assert!(w.events().quarantined.is_empty());
+    ids.map(|id| (w.body_transform(id).unwrap(), w.body_velocity(id).unwrap()))
+}
+
+#[test]
+fn carried_piston_is_independent_of_awake_order() {
+    // The incoming support queries first in reverse order. Its endpoint
+    // misses A's original sweep but overlaps A's carried pose by 120 mm.
+    let config = SolverConfig {
+        enable_dynamic_ccd: false,
+        ..Default::default()
+    };
+    let run = |reverse| {
+        let states = push_chain(
+            config,
+            (Vec3::ZERO, Vec3::X * 0.21, Quat::IDENTITY),
+            0.01,
+            true,
+            reverse,
+        );
+        let overlap = 0.4 - (states[1].0.p - states[0].0.p).length();
+        assert!(overlap <= 0.005, "{reverse} {states:?} {overlap}");
+        states
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn carried_rotating_piston_and_eccentric_paddle_converge() {
+    let pivot = -Vec3::Y * 2.;
+    for wall @ (start, target, rotation) in [
+        (
+            Vec3::ZERO,
+            Vec3::X * 0.21,
+            Quat::from_axis_angle(Vec3::X, 0.001),
+        ),
+        (pivot, pivot, Quat::from_axis_angle(Vec3::Z, -0.105)),
+    ] {
+        // With zero slop and no dynamic recast, two rounds leave 145 / 4 mm
+        // of the piston's initial compression. Also check the default solver.
+        let isolated = SolverConfig {
+            enable_dynamic_ccd: false,
+            linear_slop: 0.,
+            ..Default::default()
+        };
+        for (config, half) in [(isolated, 0.005), (SolverConfig::default(), 0.01)] {
+            let [a, b] = push_chain(config, wall, half, false, false).map(|s| s.0.p);
+            let overlap = 0.4 - (b - a).length();
+            let intrusion = half + 0.2 - rotation.inv_rotate(a - target).x;
+            assert!(
+                overlap <= 0.005 && intrusion <= 0.005,
+                "{start:?} {half} {overlap} {intrusion}"
+            );
+        }
+    }
 }
 
 #[test]
