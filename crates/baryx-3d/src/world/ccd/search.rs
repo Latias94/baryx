@@ -386,7 +386,14 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     && !ordered
                     && s.set_index == SET_STATIC
                     && frame.plane().is_none()
-                    && !swept.can_cross(&da.shape, ta, &dc.shape, tb, self.s.config.linear_slop)
+                    && !swept.can_cross(
+                        &da.shape,
+                        ta,
+                        &dc.shape,
+                        tb,
+                        self.s.config.linear_slop,
+                        mode,
+                    )
                 {
                     return;
                 }
@@ -881,7 +888,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 && best.as_ref().is_none_or(|old: &SweepHit| key < old.key))
                         {
                             fraction = time;
-                            accepted.set(time);
+                            accepted.set(if t0 == 0. && t1 == 1. {
+                                time
+                            } else {
+                                min_f32(1., ((time - t0) / (t1 - t0)).next_up())
+                            });
                             let (motion, target_motion) =
                                 rewind.map_or_else(|| at(advance), |x| (x.1, x.2));
                             // A prescribed target keeps moving. Sweep the remaining
@@ -1125,19 +1136,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             };
                             // Mesh triangles can change between substeps. A new
                             // overlap must be examined even at a grid boundary.
-                            if !ordered
-                                && !enhanced
-                                && t0 == 0.
-                                && t1 == 1.
-                                && arm0 == Vec3::ZERO
-                                && angular != Vec3::ZERO
-                                && let Shape3d::Box(cube) = da.shape.baked()
-                            {
-                                context.visit_closest_box(
-                                    *cube,
+                            if !ordered && !enhanced {
+                                context.visit_closest(
+                                    &da.shape,
                                     start,
                                     relative,
                                     angular,
+                                    arm0,
                                     mesh,
                                     other,
                                     bound,

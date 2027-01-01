@@ -502,6 +502,10 @@ impl HeightField3d {
             }
         }
     }
+    /// Returns `true` if any occupied terrain block overlaps the closed local query box.
+    pub fn overlaps_local_aabb(&self, b: Aabb3, mode: SimdMode) -> bool {
+        b.intersects(self.bounds) && !self.blocks.query_aabb_while(b, mode, |_| false)
+    }
     pub(crate) fn visit(&self, b: Aabb3, mode: SimdMode, mut visit: impl FnMut(SurfaceTriangle)) {
         self.blocks.query_aabb_with(b, mode, |id| {
             self.visit_block(id, |f| {

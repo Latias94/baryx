@@ -37,7 +37,7 @@ fn translated_huge_triangle_never_seeds_past_first_contact() {
                 .face_start(
                     face,
                     BackFaceMode::DoubleSided,
-                    &mut BoxArcPlanes::default(),
+                    &mut ArcFaceCache::default(),
                     false,
                 )
                 .unwrap()
@@ -106,7 +106,25 @@ fn non_unit_target_bounds_include_distant_triangle() {
 
 #[test]
 fn closest_mesh_batch_preserves_ties_and_rejected_front_faces() {
-    let cube = Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap();
+    let cube = Shape3d::Box(Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap());
+    let capsule = Shape3d::Capsule(crate::Capsule3d::try_vertical(0.2, 0.35).unwrap());
+    let hull = Shape3d::ConvexHull(
+        crate::ConvexHull3d::try_from_points(
+            &[
+                Vec3::new(0.32, 0., 0.),
+                Vec3::new(-0.32, 0., 0.),
+                Vec3::new(0., 0., 0.32),
+                Vec3::new(0., 0., -0.32),
+                Vec3::new(0., 0.3, 0.),
+                Vec3::new(0., -0.3, 0.),
+            ],
+            0.,
+        )
+        .unwrap()
+        .into(),
+    );
+    let cylinder = Shape3d::Cylinder(crate::Cylinder3d::try_new(0.3, 0.25).unwrap());
+    let sphere = Shape3d::Sphere(Sphere3d::try_new(0.3).unwrap());
     let mut vertices = alloc::vec::Vec::new();
     let mut indices = alloc::vec::Vec::new();
     for layer in 0..12 {
@@ -127,51 +145,55 @@ fn closest_mesh_batch_preserves_ties_and_rejected_front_faces() {
     };
     let travel = -Vec3::Y * 2.;
     let mut context = crate::sweep::MeshSweepContext::default();
-    for spin in [Vec3::Y * 0.3, Vec3::X * 0.12] {
-        let mut full = alloc::vec::Vec::new();
-        context.visit(
-            &Shape3d::Box(cube),
-            start,
-            travel,
-            spin,
-            Vec3::ZERO,
-            &mesh,
-            Transform3::IDENTITY,
-            1.,
-            ShapeQueryOptions3d::default(),
-            SimdMode::Scalar4,
-            |hit, _| full.push(hit),
-        );
-        assert!(full.len() > 16);
-        for cutoff in [24, 18, 2] {
-            let key = |hit: &ShapeCastHit3d| (hit.fraction.to_bits(), hit.subshape);
-            let expected = full
-                .iter()
-                .filter(|hit| hit.subshape < cutoff)
-                .min_by_key(|hit| key(hit));
-            let mut best = None;
-            let mut visits = 0;
-            context.visit_closest_box(
-                cube,
+    for shape in [&cube, &capsule, &hull, &cylinder, &sphere] {
+        for spin in [Vec3::ZERO, Vec3::Y * 0.3, Vec3::X * 0.12] {
+            let mut full = alloc::vec::Vec::new();
+            context.visit(
+                shape,
                 start,
                 travel,
                 spin,
+                Vec3::ZERO,
                 &mesh,
                 Transform3::IDENTITY,
                 1.,
+                ShapeQueryOptions3d::default(),
                 SimdMode::Scalar4,
-                |hit, _| {
-                    visits += 1;
-                    if hit.subshape < cutoff && best.as_ref().is_none_or(|old| key(&hit) < key(old))
-                    {
-                        best = Some(hit);
-                    }
-                    best.map_or(1., |hit| hit.fraction)
-                },
+                |hit, _| full.push(hit),
             );
-            assert_eq!(best.as_ref(), expected);
-            if cutoff == 24 {
-                assert!(visits < full.len());
+            assert!(full.len() > 16);
+            for cutoff in [24, 18, 2] {
+                let key = |hit: &ShapeCastHit3d| (hit.fraction.to_bits(), hit.subshape);
+                let expected = full
+                    .iter()
+                    .filter(|hit| hit.subshape < cutoff)
+                    .min_by_key(|hit| key(hit));
+                let mut best = None;
+                let mut visits = 0;
+                context.visit_closest(
+                    shape,
+                    start,
+                    travel,
+                    spin,
+                    Vec3::ZERO,
+                    &mesh,
+                    Transform3::IDENTITY,
+                    1.,
+                    SimdMode::Scalar4,
+                    |hit, _| {
+                        visits += 1;
+                        if hit.subshape < cutoff
+                            && best.as_ref().is_none_or(|old| key(&hit) < key(old))
+                        {
+                            best = Some(hit);
+                        }
+                        best.map_or(1., |hit| hit.fraction)
+                    },
+                );
+                assert_eq!(best.as_ref(), expected);
+                if cutoff == 24 {
+                    assert!(visits < full.len());
+                }
             }
         }
     }
@@ -293,7 +315,7 @@ fn filtered_arc_only_suppresses_strict_initial_overlap() {
         .unwrap();
         let side = BackFaceMode::DoubleSided;
         let full = cast.cast_face(face, side);
-        let filtered = cast.cast_mesh_face(face, side, &mut BoxArcPlanes::default(), true);
+        let filtered = cast.cast_mesh_face(face, side, &mut ArcFaceCache::default(), true);
         if height < 0.6 {
             assert_eq!(full.unwrap().status, ShapeCastStatus::InitialOverlap);
             assert!(filtered.is_none());
@@ -512,6 +534,29 @@ fn convex_separator_preserves_exact_grazing_and_reentry_hits() {
             assert_eq!(actual, Some(hit));
             let bits = (hit.fraction.to_bits(), hit.precise_fraction.to_bits());
             assert_eq!(*expected.get_or_insert(bits), bits);
+        }
+    }
+}
+
+#[test]
+fn concave_overlaps_local_aabb_matches_surface_visit() {
+    let hf = crate::HeightField3d::try_new(5, 5, Vec3::ONE, alloc::vec![0.0_f32; 25], None, None)
+        .unwrap();
+    let grid = crate::VoxelGrid3d::try_from_coords(Vec3::ONE, &[[1, 0, 1]]).unwrap();
+    let empty_air = Aabb3::new(Vec3::new(0.5, 2.5, 0.5), Vec3::new(2.5, 3.5, 2.5));
+    let touching = Aabb3::new(Vec3::new(0.5, -0.5, 0.5), Vec3::new(2.5, 0.5, 2.5));
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+        assert!(!hf.overlaps_local_aabb(empty_air, mode));
+        assert!(hf.overlaps_local_aabb(touching, mode));
+        assert!(!grid.overlaps_local_aabb(empty_air, mode));
+        assert!(grid.overlaps_local_aabb(touching, mode));
+        for area in [empty_air, touching] {
+            let mut hf_hit = false;
+            hf.visit(area, mode, |_| hf_hit = true);
+            assert!(!hf_hit || hf.overlaps_local_aabb(area, mode));
+            let mut vx_hit = false;
+            grid.visit(area, mode, |_| vx_hit = true);
+            assert!(!vx_hit || grid.overlaps_local_aabb(area, mode));
         }
     }
 }

@@ -433,12 +433,29 @@ impl<P: WorldPos3> World3dCore<P> {
                     let linear_accel =
                         budget_out.linear.length() + v.lin_vel.length() * b.linear_damping;
                     let arc = linear_accel * (0.25 * dt * dt);
-                    let angular_accel = angular.length() + v.ang_vel.length() * b.angular_damping;
+                    let precesses = budget_out.precesses();
+                    // Bound Euler gyroscopic precession directly from |I^-1 (w x I w)|
+                    // rather than treating all spin of anisotropic bodies as curved precession.
+                    let gyro_accel = if precesses && v.ang_vel != Vec3::ZERO {
+                        if bits & 56 == 0 {
+                            let w_local = b.rotation.inv_rotate(v.ang_vel);
+                            let iw = b.inertia.mul_vec3(w_local);
+                            local_inv_i.mul_vec3(w_local.cross(iw)).length()
+                        } else {
+                            let m = SymMat3::rotate_sym(Mat3::from_quat(b.rotation), b.inertia);
+                            inv_i
+                                .mul_vec3(v.ang_vel.cross(m.mul_vec3(v.ang_vel)))
+                                .length()
+                        }
+                    } else {
+                        0.
+                    };
+                    let angular_accel =
+                        angular.length() + v.ang_vel.length() * b.angular_damping + gyro_accel;
                     let angular_arc = angular_accel * (0.25 * dt * dt);
                     let mut sample = angle >= ::core::f32::consts::FRAC_PI_2;
-                    if !sample && (angle != 0. || arc != 0.) {
-                        let precesses = budget_out.precesses();
-                        let rot_axis = if free && !precesses && b.torque == Vec3::ZERO {
+                    if !sample && (angle != 0. || arc != 0. || angular_arc != 0.) {
+                        let rot_axis = if free && gyro_accel == 0. && b.torque == Vec3::ZERO {
                             v.ang_vel
                         } else {
                             Vec3::ZERO
@@ -459,11 +476,6 @@ impl<P: WorldPos3> World3dCore<P> {
                             let static_threshold = tracks
                                 .static_limit
                                 .map_or(base_threshold, |limit| min_f32(base_threshold, limit));
-                            let rot_threshold = if precesses {
-                                static_threshold
-                            } else {
-                                base_threshold
-                            };
                             if (arc != 0. && arc >= static_threshold)
                                 || (angular_arc != 0.
                                     && sample_rotation(
@@ -473,7 +485,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                         angular_arc,
                                         static_threshold,
                                     ))
-                                || sample_rotation(b, d, rot_axis, angle, rot_threshold)
+                                || sample_rotation(b, d, rot_axis, angle, base_threshold)
                             {
                                 sample = true;
                                 break;

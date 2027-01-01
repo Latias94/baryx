@@ -338,6 +338,7 @@ impl SweptShape {
         b: &Shape3d,
         tb: Transform3,
         slop: f32,
+        mode: SimdMode,
     ) -> bool {
         // A persistent box overlap deeper than every point's travel cannot
         // separate and re-enter. The discrete solver owns that overlap.
@@ -351,7 +352,34 @@ impl SweptShape {
         // Padded proxies may touch while the complete sweep stays within slop.
         let bounds = b.compute_aabb(tb);
         let overlap = (self.bounds.max - bounds.min).min(bounds.max - self.bounds.min);
-        min_component(overlap) > penetration_budget(a, b, slop)
+        if min_component(overlap) <= penetration_budget(a, b, slop) {
+            return false;
+        }
+        // Large concave static shapes (terrains, level meshes, voxel worlds) have
+        // a single giant world AABB. Reject swept paths in open space before staging
+        // continuous sweeps or allocating mesh-search scratch.
+        let local_area = |bounds: Aabb3| {
+            let (lo, hi) = if tb.q == Quat::IDENTITY {
+                (bounds.min - tb.p, bounds.max - tb.p)
+            } else {
+                let iq = tb.q.conjugate();
+                let c = bounds.center();
+                let he = (bounds.max - bounds.min) * 0.5;
+                let lc = iq.rotate(c - tb.p);
+                let m = Mat3::from_quat(iq);
+                let ext = m.x_axis.abs() * he.x + m.y_axis.abs() * he.y + m.z_axis.abs() * he.z;
+                (lc - ext, lc + ext)
+            };
+            let scale = lo.abs().max(hi.abs()).dot(Vec3::splat(1.)) + 1.;
+            let pad = Vec3::splat(16. * f32::EPSILON * scale);
+            Aabb3::new(lo - pad, hi + pad)
+        };
+        match b.baked() {
+            Shape3d::TriMesh(mesh) => mesh.overlaps_local_aabb(local_area(self.bounds), mode),
+            Shape3d::HeightField(hf) => hf.overlaps_local_aabb(local_area(self.bounds), mode),
+            Shape3d::Voxels(voxels) => voxels.overlaps_local_aabb(local_area(self.bounds), mode),
+            _ => true,
+        }
     }
 }
 
@@ -411,8 +439,14 @@ impl<P: WorldPos3> State<P> {
                     return;
                 };
                 let tb = relative_instance(self.sim(slot), other, origin);
-                candidate =
-                    swept.can_cross(&d.shape, ta, &other.shape, tb, self.config.linear_slop);
+                candidate = swept.can_cross(
+                    &d.shape,
+                    ta,
+                    &other.shape,
+                    tb,
+                    self.config.linear_slop,
+                    mode,
+                );
             });
             if !candidate {
                 self.chunks

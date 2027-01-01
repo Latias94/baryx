@@ -107,6 +107,28 @@ fn gyroscopic_precession_sweeps_the_eccentric_sphere() {
 }
 
 #[test]
+fn principal_axis_capsule_spin_keeps_single_chord_path() {
+    let mut w = scene(4);
+    add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::Y * -2.),
+        cube(Vec3::new(10., 0.5, 10.)),
+    );
+    let mut bd = BodyDesc3d::dynamic_at(Vec3::Y * 2.);
+    bd.rotation = Quat::from_axis_angle(Vec3::X, ::core::f32::consts::FRAC_PI_2);
+    bd.linear_velocity = Vec3::X;
+    bd.angular_velocity = -Vec3::Z * 5.;
+    add(
+        &mut w,
+        bd,
+        Shape3d::Capsule(Capsule3d::try_vertical(0.2, 0.35).unwrap()),
+    );
+    w.step(DT).unwrap();
+    assert!(w.solver.path(0).is_empty());
+    assert!(w.events().quarantined.is_empty());
+}
+
+#[test]
 fn large_local_com_does_not_absorb_the_rotating_core() {
     let mut w = scene(1);
     let id = add(&mut w, BodyDesc3d::dynamic_at(Vec3::ZERO), ball(1.));

@@ -837,6 +837,10 @@ impl VoxelGrid3d {
             }
         });
     }
+    /// Returns `true` if any exposed voxel block overlaps the closed local query box.
+    pub fn overlaps_local_aabb(&self, b: Aabb3, mode: SimdMode) -> bool {
+        self.has_exposed_surface() && !self.blocks.query_aabb_while(b, mode, |_| false)
+    }
     pub(crate) fn visit(&self, b: Aabb3, mode: SimdMode, mut visit: impl FnMut(SurfaceTriangle)) {
         if !self.has_exposed_surface() {
             return;

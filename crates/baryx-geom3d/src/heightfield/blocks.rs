@@ -118,12 +118,21 @@ impl TerrainBvh4 {
     where
         F: FnMut(u32),
     {
+        let _ = self.query_aabb_while(aabb, mode, |id| {
+            visit(id);
+            true
+        });
+    }
+    pub(crate) fn query_aabb_while<F>(&self, aabb: Aabb3, mode: SimdMode, mut visit: F) -> bool
+    where
+        F: FnMut(u32) -> bool,
+    {
         if self.nodes.is_empty()
             || !aabb.min.is_finite()
             || !aabb.max.is_finite()
             || !self.root_bounds.intersects(aabb)
         {
-            return;
+            return true;
         }
         struct TerrainOverlap<'a, F> {
             nodes: &'a [Bvh4Node3d],
@@ -131,10 +140,10 @@ impl TerrainBvh4 {
             aabb: Aabb3,
             visit: &'a mut F,
         }
-        impl<F: FnMut(u32)> Simd4Dispatch for TerrainOverlap<'_, F> {
-            type Output = ();
+        impl<F: FnMut(u32) -> bool> Simd4Dispatch for TerrainOverlap<'_, F> {
+            type Output = bool;
             #[inline(always)]
-            fn call<S: Simd4>(self, s: S) {
+            fn call<S: Simd4>(self, s: S) -> bool {
                 let q_min_x = s.splat_f32(self.aabb.min.x);
                 let q_min_y = s.splat_f32(self.aabb.min.y);
                 let q_min_z = s.splat_f32(self.aabb.min.z);
@@ -168,13 +177,16 @@ impl TerrainBvh4 {
                         }
                         let idx = (cid & CHILD_INDEX_MASK) as usize;
                         if cid & IS_LEAF_BIT != 0 {
-                            (self.visit)(self.leaves[idx].leaf_id);
+                            if !(self.visit)(self.leaves[idx].leaf_id) {
+                                return false;
+                            }
                         } else if sp < stack.len() {
                             stack[sp] = idx as u32;
                             sp += 1;
                         }
                     }
                 }
+                true
             }
         }
         dispatch_simd4(
@@ -185,6 +197,6 @@ impl TerrainBvh4 {
                 aabb,
                 visit: &mut visit,
             },
-        );
+        )
     }
 }
