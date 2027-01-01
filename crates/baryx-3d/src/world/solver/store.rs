@@ -13,12 +13,12 @@ impl LinkWriteback {
     pub(super) fn write<const W: usize>(
         &self,
         link: &mut Link,
-        spherical_batches: &[Batch<W, Anchors<W>>],
-        joint_batches: &[Batch<W, Joints<W>>],
+        spherical_batches: &Storage<W, Anchors<W>>,
+        joint_batches: &Storage<W, Joints<W>>,
     ) -> Option<breakage::Peak> {
         let i = self.lane;
         let (invalid, cache, peak) = if self.spherical {
-            let b = &spherical_batches[self.batch];
+            let b = &spherical_batches.items[self.batch];
             (
                 b.invalid[i],
                 Cache {
@@ -26,10 +26,10 @@ impl LinkWriteback {
                     last_h: b.h.0[i],
                     ..Default::default()
                 },
-                b.data.peak_lane(i),
+                spherical_batches.arena.peaks[self.batch].lanes[i],
             )
         } else {
-            let b = &joint_batches[self.batch];
+            let b = &joint_batches.items[self.batch];
             let joints = &b.data;
             let j = &joints.joint[i];
             (
@@ -45,7 +45,7 @@ impl LinkWriteback {
                     phase: j.phase,
                     last_h: b.h.0[i],
                 },
-                joints.anchors.peak_lane(i),
+                joint_batches.arena.peaks[self.batch].lanes[i],
             )
         };
         let ok = !invalid
@@ -60,21 +60,32 @@ impl LinkWriteback {
     }
 }
 
-impl<const W: usize> Patches<W> {
+impl<const W: usize> Storage<W, Patches<W>> {
     #[inline]
-    fn patch(&self, index: usize) -> &Patch<W> {
+    fn patch(&self, batch: usize, index: usize) -> (&Patch<W>, &PatchCold<W>) {
+        let data = &self.items[batch].data;
         if index == 0 {
-            &self.first
+            (&data.first, &self.arena.first_cold[batch])
         } else {
-            &self.extra[index - 1]
+            let column = data.extra_start as usize + index - 1;
+            (
+                &self.arena.extra_patches[column],
+                &self.arena.extra_cold[column],
+            )
         }
     }
 }
 
 impl Writeback {
     #[inline]
-    fn write<const W: usize>(&self, patch: &Patch<W>, h: f32, w: &mut Warm) -> bool {
-        let ok = patch.write_warm(self.lane, h, w);
+    fn write<const W: usize>(
+        &self,
+        patch: &Patch<W>,
+        cold: &PatchCold<W>,
+        h: f32,
+        w: &mut Warm,
+    ) -> bool {
+        let ok = patch.write_warm(cold, self.lane, h, w);
         if self.flipped {
             w.slide = (-w.slide).flush_subnormal();
             w.roll = (-w.roll).flush_subnormal();
@@ -84,7 +95,7 @@ impl Writeback {
 }
 
 fn store_contact<P: WorldPos3, const W: usize>(
-    data: &Patches<W>,
+    data: &Storage<W, Patches<W>>,
     k: usize,
     slot: Writeback,
     lane_h: f32,
@@ -96,24 +107,20 @@ fn store_contact<P: WorldPos3, const W: usize>(
     let mut speed = 0.;
     let mut valid = true;
     if let Some(ok) = slot.valid {
-        let first = data.patch(slot.first_patch);
+        let (first, cold) = data.patch(slot.batch, slot.first_patch);
         valid = ok;
         peak = max_f32(peak, first.peak.0[i]);
-        if first.any_measure
-            && let Some(cold) = first.cold.as_deref()
-        {
+        if first.any_measure {
             speed = max_f32(speed, cold.approach.0[i]);
         }
     } else {
         let warm = s.contacts.warm_mut(k);
         debug_assert_eq!(warm.len(), usize::from(slot.patch_count));
         for (offset, w) in warm.iter_mut().enumerate() {
-            let c = data.patch(slot.first_patch + offset);
-            valid &= slot.write(c, lane_h, w);
+            let (c, cold) = data.patch(slot.batch, slot.first_patch + offset);
+            valid &= slot.write(c, cold, lane_h, w);
             peak += c.peak.0[i];
-            if c.any_measure
-                && let Some(cold) = c.cold.as_deref()
-            {
+            if c.any_measure {
                 speed = max_f32(speed, cold.approach.0[i]);
             }
         }
@@ -154,24 +161,19 @@ fn store_contact<P: WorldPos3, const W: usize>(
     Ok(())
 }
 
-impl<const W: usize, D: Rows<W>> Batch<W, D> {
+impl<const W: usize, D: Rows<W>> Work<'_, W, D> {
     pub(super) fn breakable_lanes(&mut self) -> usize {
-        match self.data.view() {
-            View::Spherical(j) => j.peaks.as_deref().map_or(0, |p| {
-                if p.any {
-                    p.lanes[..self.len].iter().filter(|x| x.enabled).count()
-                } else {
-                    0
-                }
-            }),
-            View::Joint(j) => j.anchors.peaks.as_deref().map_or(0, |p| {
-                if p.any {
-                    p.lanes[..self.len].iter().filter(|x| x.enabled).count()
-                } else {
-                    0
-                }
-            }),
-            View::Contact(_) => 0,
+        let cols = match self.batch.data.view(&mut self.cols) {
+            View::Spherical(_, cols) | View::Joint(_, cols) => cols,
+            View::Contact(..) => return 0,
+        };
+        if cols.peaks.any {
+            cols.peaks.lanes[..self.batch.len]
+                .iter()
+                .filter(|peak| peak.enabled)
+                .count()
+        } else {
+            0
         }
     }
 }
@@ -185,7 +187,7 @@ impl<const W: usize> Storage<W, Patches<W>> {
         events: &mut StepEvents,
     ) -> Res {
         let batch = &self.items[slot.batch];
-        store_contact(&batch.data, k, slot, batch.h.0[slot.lane], s, events)
+        store_contact(self, k, slot, batch.h.0[slot.lane], s, events)
     }
 }
 
@@ -260,9 +262,9 @@ impl<const W: usize> Pack<W> {
         };
         let write_link = |slot: &LinkWriteback, link: &mut Link| {
             if let Some(g) = groups.get(slot.group) {
-                slot.write(link, &g.spherical.items, &g.joints.items)
+                slot.write(link, &g.spherical, &g.joints)
             } else {
-                slot.write(link, &self.spherical.items, &self.joints.items)
+                slot.write(link, &self.spherical, &self.joints)
             }
         };
         for_each_dense_chunk(
@@ -311,13 +313,14 @@ impl<const W: usize> Pack<W> {
                             continue;
                         };
                         let b = &contacts(slot.group).items[slot.batch];
-                        let first = b.data.patch(slot.first_patch);
+                        let (first, cold) =
+                            contacts(slot.group).patch(slot.batch, slot.first_patch);
                         let i = slot.lane;
-                        let ok = slot.write(first, b.h.0[i], w);
+                        let ok = slot.write(first, cold, b.h.0[i], w);
                         slot.valid = Some(ok);
                         let peak = first.peak.0[i];
                         let speed = if first.any_measure {
-                            first.cold.as_deref().map_or(0., |c| c.approach.0[i])
+                            cold.approach.0[i]
                         } else {
                             0.
                         };
@@ -400,11 +403,13 @@ fn finish_projection_keeps_separated_warm_lane_out_of_events_and_digest() {
         let one = X::splat(s, 1.);
         let zero = V(z, z, z);
         for start in (0..8).step_by(W) {
-            let mut patches = Patches::<W>::default();
-            let c = &mut patches.first;
+            let mut patches = Storage::<W, Patches<W>>::default();
+            patches.items.push(Default::default());
+            patches.arena.first_cold.push(Default::default());
+            let c = &mut patches.items[0].data.first;
             c.max_points = 2;
             c.any_measure = true;
-            let cold = c.cold.try_get_or_init().unwrap();
+            let cold = &mut patches.arena.first_cold[0];
             for i in 0..W {
                 let k = start + i;
                 c.count.0[i] = if k == 5 { 2. } else { 1. };
@@ -434,6 +439,7 @@ fn finish_projection_keeps_separated_warm_lane_out_of_events_and_digest() {
             patch_finish(
                 s,
                 c,
+                cold,
                 &mut StaticSideA,
                 &mut b,
                 1,

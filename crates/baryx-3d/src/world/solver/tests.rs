@@ -497,7 +497,7 @@ fn spherical_kernel_and_parallel_store_preserve_cross_isa_and_thread_parity() {
 
 #[test]
 fn direct_columns_match_general_prepare_bit_for_bit() {
-    fn bits(p: &Patch<4>) -> Vec<u32> {
+    fn bits(p: &Patch<4>, cold: &PatchCold<4>) -> Vec<u32> {
         let mut result = Vec::new();
         let mut col = |c: Column<4>| result.extend(c.0.map(f32::to_bits));
         for t in [p.normal, p.center_ra, p.center_rb, p.u] {
@@ -532,7 +532,7 @@ fn direct_columns_match_general_prepare_bit_for_bit() {
                 col(c);
             }
         }
-        if let Some(cold) = p.cold.as_deref() {
+        {
             for c in [
                 cold.balanced,
                 cold.soft_bias_rate,
@@ -569,10 +569,12 @@ fn direct_columns_match_general_prepare_bit_for_bit() {
     };
     let mut vector = || Vec3::new(random(), random(), random());
     let mut direct = Patch::<4>::default();
+    let mut direct_cold = PatchCold::default();
+    let mut reference_cold = PatchCold::default();
     let mut reference = Patch::<4>::default();
     for round in 0..128 {
-        direct.reset(4).unwrap();
-        reference.reset(4).unwrap();
+        direct.reset(&mut direct_cold, 4).unwrap();
+        reference.reset(&mut reference_cold, 4).unwrap();
         for i in 0..4 {
             let count = 1 + (i + round) % 4;
             let static_a = round % 2 == 0;
@@ -647,8 +649,21 @@ fn direct_columns_match_general_prepare_bit_for_bit() {
             let mode = [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto][round % 3];
             direct
                 .prepare_direct(
-                    i, &m, &a, &b, static_a, full_b, soft, c.friction, paired, &lambda, scale,
-                    c.tangent, c.spin, mode,
+                    &mut direct_cold,
+                    i,
+                    &m,
+                    &a,
+                    &b,
+                    static_a,
+                    full_b,
+                    soft,
+                    c.friction,
+                    paired,
+                    &lambda,
+                    scale,
+                    c.tangent,
+                    c.spin,
+                    mode,
                 )
                 .unwrap();
             c.prepare(
@@ -660,9 +675,13 @@ fn direct_columns_match_general_prepare_bit_for_bit() {
                 if full_b { -1. } else { b.inv_i.xx },
                 mode,
             );
-            reference.pack(i, &c).unwrap();
+            reference.pack(&mut reference_cold, i, &c).unwrap();
         }
-        assert_eq!(bits(&direct), bits(&reference), "round {round}");
+        assert_eq!(
+            bits(&direct, &direct_cold),
+            bits(&reference, &reference_cold),
+            "round {round}"
+        );
     }
 }
 

@@ -137,6 +137,7 @@ fn compute_inv_k<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
 pub(super) fn spherical_kernel<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     s: S,
     j: &mut Anchors<W>,
+    cols: &AnchorSoftCols<W>,
     a: &mut A,
     b: &mut ContactBody<S, C>,
     pass: Pass,
@@ -204,7 +205,7 @@ pub(super) fn spherical_kernel<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const
     } else {
         let z = X::splat(s, 0.);
         let neg_one = X::splat(s, -1.);
-        let cols = j.soft_cols.as_deref().expect("non-uniform soft cols");
+
         let (rate, scale, decay) = if pass == Pass::Relax {
             let soft = cols.soft_relax.read(s).gt(z);
             (
@@ -266,6 +267,12 @@ pub(super) fn reaction_impulses(j: &Joint, linear: Vec3, qa: Quat, qb: Quat) -> 
     };
     (recover(f, fs), recover(t, ts))
 }
+impl<const W: usize> Peaks<W> {
+    pub(super) fn set(&mut self, lane: usize, peak: breakage::Peak) {
+        self.any |= peak.enabled;
+        self.lanes[lane] = peak;
+    }
+}
 #[derive(Default)]
 pub(super) struct AnchorSoftCols<const W: usize> {
     pub(super) rate: Column<W>,
@@ -295,8 +302,6 @@ pub(super) struct Anchors<const W: usize> {
     pub(super) ra: Triplet<W>,
     pub(super) rb: Triplet<W>,
     pub(super) base: Triplet<W>,
-    pub(super) soft_cols: FallibleSlot<AnchorSoftCols<W>>,
-    pub(super) peaks: FallibleSlot<Peaks<W>>,
 }
 impl<const W: usize> Default for Anchors<W> {
     fn default() -> Self {
@@ -317,13 +322,11 @@ impl<const W: usize> Default for Anchors<W> {
             ra: Triplet::default(),
             rb: Triplet::default(),
             base: Triplet::default(),
-            soft_cols: Default::default(),
-            peaks: Default::default(),
         }
     }
 }
 impl<const W: usize> Anchors<W> {
-    pub(super) fn reset(&mut self, len: usize) {
+    pub(super) fn reset(&mut self, cols: &mut AnchorSoftCols<W>, len: usize) {
         self.pose_epoch = 0;
         self.k_epoch = u32::MAX;
         self.has_soft = false;
@@ -331,10 +334,7 @@ impl<const W: usize> Anchors<W> {
         self.all_soft = false;
         self.has_soft_relax = false;
         self.soft_scalar = [0.0; 3];
-        if let Some(peaks) = self.peaks.as_deref_mut() {
-            peaks.any = false;
-        }
-        if let Some(cols) = self.soft_cols.as_deref_mut() {
+        {
             for i in len..W {
                 cols.rate.0[i] = 0.0;
                 cols.scale.0[i] = 0.0;
@@ -352,31 +352,12 @@ impl<const W: usize> Anchors<W> {
             self.linear.set(i, Vec3::ZERO);
         }
     }
-    #[inline(always)]
-    pub(super) fn set_peak(&mut self, i: usize, peak: breakage::Peak) -> Res {
-        if peak.enabled {
-            let peaks = self.peaks.try_get_or_init()?;
-            if !peaks.any {
-                peaks.lanes = [breakage::Peak::default(); W];
-            }
-            peaks.any = true;
-            peaks.lanes[i] = peak;
-        } else if let Some(peaks) = self.peaks.as_deref_mut() {
-            peaks.lanes[i] = peak;
-        }
-        Ok(())
-    }
-    #[inline(always)]
-    pub(super) fn peak_lane(&self, i: usize) -> breakage::Peak {
-        self.peaks
-            .as_deref()
-            .map_or(breakage::Peak::default(), |p| p.lanes[i])
-    }
     // As in Joint::prepare, bounded spherical rows need no scalar inverse.
     // The SIMD kernel evaluates K at the current pose, including after Relax.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_spherical(
         &mut self,
+        cols: &mut AnchorSoftCols<W>,
         i: usize,
         a: &Rigid,
         b: &Rigid,
@@ -419,11 +400,11 @@ impl<const W: usize> Anchors<W> {
         {
             return Ok(false);
         }
-        self.set_row(i, ra, rb, base, linear, soft, d.hertz > 0.0)?;
+        self.set_row(cols, i, ra, rb, base, linear, soft, d.hertz > 0.0)?;
         Ok(true)
     }
-    pub(super) fn try_set(&mut self, i: usize, j: &Joint) -> Res {
-        self.set_row(i, j.ra, j.rb, j.base, j.linear, j.soft, j.is_soft())?;
+    pub(super) fn try_set(&mut self, cols: &mut AnchorSoftCols<W>, i: usize, j: &Joint) -> Res {
+        self.set_row(cols, i, j.ra, j.rb, j.base, j.linear, j.soft, j.is_soft())?;
         if matches!(j.kind, JointKind3d::Fixed)
             || matches!(j.kind, JointKind3d::Revolute(r) if r.is_plain())
         {
@@ -431,10 +412,6 @@ impl<const W: usize> Anchors<W> {
             self.k_epoch = 0;
         }
         Ok(())
-    }
-    #[cfg(test)]
-    fn set(&mut self, i: usize, j: &Joint) {
-        self.try_set(i, j).unwrap();
     }
     fn set_inverse(&mut self, i: usize, m: SymMat3) {
         for (col, x) in self
@@ -448,6 +425,7 @@ impl<const W: usize> Anchors<W> {
     #[allow(clippy::too_many_arguments)]
     fn set_row(
         &mut self,
+        cols: &mut AnchorSoftCols<W>,
         i: usize,
         ra: Vec3,
         rb: Vec3,
@@ -473,7 +451,6 @@ impl<const W: usize> Anchors<W> {
             self.has_soft_relax |= is_soft;
             if self.uniform_soft && (soft_arr != self.soft_scalar || is_soft != self.all_soft) {
                 let prev_soft = if self.all_soft { 1.0 } else { 0.0 };
-                let cols = self.soft_cols.try_get_or_init()?;
                 cols.rate = Column([self.soft_scalar[0]; W]);
                 cols.scale = Column([self.soft_scalar[1]; W]);
                 cols.decay = Column([self.soft_scalar[2]; W]);
@@ -485,7 +462,6 @@ impl<const W: usize> Anchors<W> {
                 self.uniform_soft = false;
                 self.all_soft = false;
             } else if !self.uniform_soft {
-                let cols = self.soft_cols.try_get_or_init()?;
                 cols.rate.0[i] = soft_arr[0];
                 cols.scale.0[i] = soft_arr[1];
                 cols.decay.0[i] = soft_arr[2];
@@ -501,134 +477,83 @@ pub(super) struct MassExtra<const W: usize> {
     pub(super) angular_rest: [Column<W>; 5],
 }
 #[derive(Default)]
-pub(super) struct Mass<const W: usize> {
+pub(super) struct MassBase<const W: usize> {
     pub(super) linear_x: Column<W>,
     pub(super) angular_xx: Column<W>,
-    // Lazily allocated only when a lane has anisotropic mass or inertia (-216 B/side inline).
-    pub(super) extra: FallibleSlot<MassExtra<W>>,
 }
-impl<const W: usize> Mass<W> {
-    #[inline(always)]
-    pub(super) fn ensure_extra(&mut self) -> Res<&mut MassExtra<W>> {
-        let fresh = !self.extra.is_some();
-        let extra = self.extra.try_get_or_init()?;
-        if fresh {
-            extra.linear_yz = [self.linear_x; 2];
-            extra.angular_rest[2] = self.angular_xx;
-            extra.angular_rest[4] = self.angular_xx;
-        }
-        Ok(extra)
-    }
+pub(super) struct Mass<'a, const W: usize> {
+    pub(super) linear_x: &'a Column<W>,
+    pub(super) angular_xx: &'a Column<W>,
+    extra: &'a MassExtra<W>,
+}
+impl<const W: usize> Mass<'_, W> {
     #[inline(always)]
     pub(super) fn read_linear<S: Simd>(&self, s: S) -> V<S> {
         let lx = self.linear_x.read(s);
-        if let Some(ex) = self.extra.as_deref() {
-            V(lx, ex.linear_yz[0].read(s), ex.linear_yz[1].read(s))
-        } else {
-            V(lx, lx, lx)
-        }
+        let ex = self.extra;
+        V(lx, ex.linear_yz[0].read(s), ex.linear_yz[1].read(s))
     }
     #[inline(always)]
     pub(super) fn read_inertia<S: Simd>(&self, s: S) -> M<S> {
         let xx = self.angular_xx.read(s);
-        if let Some(ex) = self.extra.as_deref() {
-            let mut rest = [xx; 5];
-            for (dst, src) in rest.iter_mut().zip(&ex.angular_rest) {
-                *dst = src.read(s);
-            }
-            let [xy, xz, yy, yz, zz] = rest;
-            M(V(xx, xy, xz), V(xy, yy, yz), V(xz, yz, zz))
-        } else {
-            let z = X::splat(s, 0.);
-            M(V(xx, z, z), V(z, xx, z), V(z, z, xx))
+        let ex = self.extra;
+        let mut rest = [xx; 5];
+        for (dst, src) in rest.iter_mut().zip(&ex.angular_rest) {
+            *dst = src.read(s);
         }
+        let [xy, xz, yy, yz, zz] = rest;
+        M(V(xx, xy, xz), V(xy, yy, yz), V(xz, yz, zz))
     }
     pub(super) fn rigid(&self, i: usize, rotation: Quat, state: BodyState3d) -> Rigid {
         let lx = self.linear_x.0[i];
         let xx = self.angular_xx.0[i];
-        if let Some(ex) = self.extra.as_deref() {
-            Rigid {
-                inv_mass: Vec3::new(lx, ex.linear_yz[0].0[i], ex.linear_yz[1].0[i]),
-                inv_i: SymMat3 {
-                    xx,
-                    xy: ex.angular_rest[0].0[i],
-                    xz: ex.angular_rest[1].0[i],
-                    yy: ex.angular_rest[2].0[i],
-                    yz: ex.angular_rest[3].0[i],
-                    zz: ex.angular_rest[4].0[i],
-                },
-                rotation,
-                state,
-            }
-        } else {
-            Rigid {
-                inv_mass: Vec3::splat(lx),
-                inv_i: SymMat3 {
-                    xx,
-                    xy: 0.,
-                    xz: 0.,
-                    yy: xx,
-                    yz: 0.,
-                    zz: xx,
-                },
-                rotation,
-                state,
-            }
+        let ex = self.extra;
+        Rigid {
+            inv_mass: Vec3::new(lx, ex.linear_yz[0].0[i], ex.linear_yz[1].0[i]),
+            inv_i: SymMat3 {
+                xx,
+                xy: ex.angular_rest[0].0[i],
+                xz: ex.angular_rest[1].0[i],
+                yy: ex.angular_rest[2].0[i],
+                yz: ex.angular_rest[3].0[i],
+                zz: ex.angular_rest[4].0[i],
+            },
+            rotation,
+            state,
+        }
+    }
+}
+impl<const W: usize> MassBase<W> {
+    #[inline(always)]
+    pub(super) fn with_extra<'a>(&'a self, extra: &'a MassExtra<W>) -> Mass<'a, W> {
+        Mass {
+            linear_x: &self.linear_x,
+            angular_xx: &self.angular_xx,
+            extra,
         }
     }
     #[inline(always)]
-    pub(super) fn set_inv_i(&mut self, i: usize, m: SymMat3) {
-        self.angular_xx.0[i] = m.xx;
-        // Rotating lanes acquire storage in prepare, even when the initial
-        // world-space tensor happens to be isotropic.
-        debug_assert!(self.extra.is_some() || isotropic(m));
-        if let Some(ex) = self.extra.as_deref_mut() {
-            ex.angular_rest[0].0[i] = m.xy;
-            ex.angular_rest[1].0[i] = m.xz;
-            ex.angular_rest[2].0[i] = m.yy;
-            ex.angular_rest[3].0[i] = m.yz;
-            ex.angular_rest[4].0[i] = m.zz;
-        }
+    pub(super) fn set_inv_i(&mut self, extra: &mut MassExtra<W>, i: usize, tensor: SymMat3) {
+        self.angular_xx.0[i] = tensor.xx;
+        extra.angular_rest[0].0[i] = tensor.xy;
+        extra.angular_rest[1].0[i] = tensor.xz;
+        extra.angular_rest[2].0[i] = tensor.yy;
+        extra.angular_rest[3].0[i] = tensor.yz;
+        extra.angular_rest[4].0[i] = tensor.zz;
     }
     #[inline(always)]
-    #[cfg(test)]
-    fn set_fast(&mut self, i: usize, r: &Rigid, iso: bool) {
-        self.try_set_fast(i, r, iso).unwrap();
-    }
-    #[inline(always)]
-    pub(super) fn try_set_fast(&mut self, i: usize, r: &Rigid, iso: bool) -> Res {
-        self.linear_x.0[i] = r.inv_mass.x;
-        self.angular_xx.0[i] = r.inv_i.xx;
-        if self.extra.is_some() || !iso {
-            let ex = self.ensure_extra()?;
-            ex.linear_yz[0].0[i] = r.inv_mass.y;
-            ex.linear_yz[1].0[i] = r.inv_mass.z;
-            ex.angular_rest[0].0[i] = r.inv_i.xy;
-            ex.angular_rest[1].0[i] = r.inv_i.xz;
-            ex.angular_rest[2].0[i] = r.inv_i.yy;
-            ex.angular_rest[3].0[i] = r.inv_i.yz;
-            ex.angular_rest[4].0[i] = r.inv_i.zz;
-        }
-        Ok(())
-    }
-    #[inline(always)]
-    pub(super) fn set_zero(&mut self, i: usize) {
-        self.linear_x.0[i] = 0.;
-        self.angular_xx.0[i] = 0.;
-        if let Some(ex) = self.extra.as_deref_mut() {
-            ex.linear_yz[0].0[i] = 0.;
-            ex.linear_yz[1].0[i] = 0.;
-            for c in &mut ex.angular_rest {
-                c.0[i] = 0.;
-            }
-        }
+    pub(super) fn set(&mut self, extra: &mut MassExtra<W>, i: usize, body: &Rigid) {
+        self.linear_x.0[i] = body.inv_mass.x;
+        extra.linear_yz[0].0[i] = body.inv_mass.y;
+        extra.linear_yz[1].0[i] = body.inv_mass.z;
+        self.set_inv_i(extra, i, body.inv_i);
     }
 }
 #[derive(Default)]
 pub(super) struct Patches<const W: usize> {
     pub(super) first: Patch<W>,
-    pub(super) extra: Vec<Patch<W>>,
-    pub(super) extra_len: usize,
+    pub(super) extra_start: u32,
+    pub(super) extra_len: u16,
 }
 pub(super) struct Joints<const W: usize> {
     pub(super) kind: Kind,
@@ -653,6 +578,7 @@ impl<const W: usize> Joints<W> {
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(super) fn solve_wide<S: Simd>(
         &mut self,
+        cols: &AnchorSoftCols<W>,
         s: S,
         a: &mut DynSideA<S, FullMass<S>>,
         b: &mut ContactBody<S, FullMass<S>>,
@@ -676,11 +602,6 @@ impl<const W: usize> Joints<W> {
                 X::splat(s, self.anchors.soft_scalar[2]),
             )
         } else {
-            let cols = self
-                .anchors
-                .soft_cols
-                .as_deref()
-                .expect("non-uniform soft cols");
             if pass == Pass::Relax {
                 let soft = cols.soft_relax.read(s).gt(z);
                 (
@@ -816,7 +737,7 @@ impl<const W: usize> Joints<W> {
                 j.k_epoch = pose;
             }
             return spherical_kernel::<S, FullMass<S>, DynSideA<S, FullMass<S>>, W>(
-                s, j, a, b, pass, step, active, all_active,
+                s, j, cols, a, b, pass, step, active, all_active,
             );
         }
         let distance = self.kind == Kind::Distance;
@@ -934,37 +855,176 @@ impl<const W: usize> Joints<W> {
     }
 }
 
-// Only the transient borrow is tagged. Each backing vector has its own stride.
 pub(super) enum View<'a, const W: usize> {
-    Contact(&'a mut Patches<W>),
-    Spherical(&'a mut Anchors<W>),
-    Joint(&'a mut Joints<W>),
+    Contact(&'a mut Patches<W>, ContactCols<'a, W>),
+    Spherical(&'a mut Anchors<W>, AnchorCols<'a, W>),
+    Joint(&'a mut Joints<W>, AnchorCols<'a, W>),
 }
-pub(super) trait Rows<const W: usize>: Default + Send {
+pub(super) trait Rows<const W: usize>: Default + Send + 'static {
     const KIND: Kind;
-    fn view(&mut self) -> View<'_, W>;
+    type Arena: Default;
+    type Columns<'a>: Send;
+    fn view<'a>(&'a mut self, cols: &'a mut Self::Columns<'_>) -> View<'a, W>;
 }
 impl<const W: usize> Rows<W> for Patches<W> {
     const KIND: Kind = Kind::Contact;
+    type Arena = ContactArena<W>;
+    type Columns<'a> = ContactCols<'a, W>;
     #[inline(always)]
-    fn view(&mut self) -> View<'_, W> {
-        View::Contact(self)
+    fn view<'a>(&'a mut self, cols: &'a mut ContactCols<'_, W>) -> View<'a, W> {
+        View::Contact(
+            self,
+            ContactCols {
+                first: cols.first,
+                extra: cols.extra,
+                cold: cols.cold,
+            },
+        )
     }
 }
 impl<const W: usize> Rows<W> for Anchors<W> {
     const KIND: Kind = Kind::Spherical;
+    type Arena = AnchorArena<W>;
+    type Columns<'a> = AnchorCols<'a, W>;
     #[inline(always)]
-    fn view(&mut self) -> View<'_, W> {
-        View::Spherical(self)
+    fn view<'a>(&'a mut self, cols: &'a mut AnchorCols<'_, W>) -> View<'a, W> {
+        View::Spherical(
+            self,
+            AnchorCols {
+                soft: cols.soft,
+                peaks: cols.peaks,
+            },
+        )
     }
 }
 impl<const W: usize> Rows<W> for Joints<W> {
     const KIND: Kind = Kind::Joint;
+    type Arena = AnchorArena<W>;
+    type Columns<'a> = AnchorCols<'a, W>;
     #[inline(always)]
-    fn view(&mut self) -> View<'_, W> {
-        View::Joint(self)
+    fn view<'a>(&'a mut self, cols: &'a mut AnchorCols<'_, W>) -> View<'a, W> {
+        View::Joint(
+            self,
+            AnchorCols {
+                soft: cols.soft,
+                peaks: cols.peaks,
+            },
+        )
     }
 }
 
+#[cfg(test)]
+mod fixture {
+    use super::*;
+
+    #[derive(Default)]
+    pub(super) struct Side<const W: usize> {
+        hot: MassBase<W>,
+        extra: MassExtra<W>,
+    }
+    impl<const W: usize> Side<W> {
+        pub(super) fn set_fast(&mut self, lane: usize, body: &Rigid, _: bool) {
+            self.hot.set(&mut self.extra, lane, body);
+        }
+    }
+    #[derive(Default)]
+    pub(super) struct TestAnchors<const W: usize> {
+        rows: Anchors<W>,
+        soft: AnchorSoftCols<W>,
+    }
+    impl<const W: usize> TestAnchors<W> {
+        pub(super) fn reset(&mut self, len: usize) {
+            self.rows.reset(&mut self.soft, len);
+        }
+        pub(super) fn set(&mut self, lane: usize, joint: &Joint) {
+            self.rows.try_set(&mut self.soft, lane, joint).unwrap();
+        }
+    }
+    impl<const W: usize> ::core::ops::Deref for TestAnchors<W> {
+        type Target = Anchors<W>;
+        fn deref(&self) -> &Self::Target {
+            &self.rows
+        }
+    }
+    #[derive(Default)]
+    pub(super) struct TestRows<const W: usize, D> {
+        pub(super) anchors: TestAnchors<W>,
+        data: D,
+    }
+    impl<const W: usize, D> ::core::ops::Deref for TestRows<W, D> {
+        type Target = D;
+        fn deref(&self) -> &D {
+            &self.data
+        }
+    }
+    impl<const W: usize, D> ::core::ops::DerefMut for TestRows<W, D> {
+        fn deref_mut(&mut self) -> &mut D {
+            &mut self.data
+        }
+    }
+    impl<const W: usize, D: Default> Default for Batch<W, D> {
+        fn default() -> Self {
+            Self {
+                len: 0,
+                h: Column::default(),
+                rate: [Rate::default(); W],
+                a: Default::default(),
+                b: Default::default(),
+                data: Default::default(),
+            }
+        }
+    }
+    pub(super) struct Batch<const W: usize, D> {
+        pub(super) len: usize,
+        pub(super) h: Column<W>,
+        pub(super) rate: [Rate; W],
+        pub(super) a: Side<W>,
+        pub(super) b: Side<W>,
+        pub(super) data: TestRows<W, D>,
+    }
+    impl<const W: usize> Batch<W, Joints<W>> {
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn run<S: Simd>(
+            &mut self,
+            simd: S,
+            left: &mut impl LaneIo<W>,
+            right: &mut impl LaneIo<W>,
+            pass: Pass,
+            step: u32,
+            iter: u32,
+            cfg: SolverConfig,
+            paths: &crate::path::PathRegistry,
+        ) {
+            use ::core::mem::take;
+            let mut batch = super::super::Batch {
+                len: self.len,
+                h: self.h,
+                rate: self.rate,
+                a: take(&mut self.a.hot),
+                b: take(&mut self.b.hot),
+                data: take(&mut self.data.data),
+                ..Default::default()
+            };
+            batch.data.anchors = take(&mut self.data.anchors.rows);
+            let mut masses = [take(&mut self.a.extra), take(&mut self.b.extra)];
+            Work {
+                batch: &mut batch,
+                masses: &mut masses,
+                cols: AnchorCols {
+                    soft: &mut self.data.anchors.soft,
+                    peaks: &mut Peaks::default(),
+                },
+            }
+            .run(simd, left, right, pass, step, iter, cfg, paths);
+            self.data.anchors.rows = take(&mut batch.data.anchors);
+            self.data.data = batch.data;
+            self.a.hot = batch.a;
+            self.b.hot = batch.b;
+            [self.a.extra, self.b.extra] = masses;
+        }
+    }
+}
+#[cfg(test)]
+use fixture::Batch;
 #[cfg(test)]
 mod tests;

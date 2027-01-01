@@ -64,6 +64,26 @@ impl<P: WorldPos3> Context<'_, P> {
         if pack.breakable_count > 0 {
             reserve(&mut self.events.broken_joints, pack.breakable_count)?;
         }
+        let c_chunk = pack.contacts.mass_chunk(cfg.min_parallel_color_constraints);
+        let s_chunk = pack
+            .spherical
+            .mass_chunk(cfg.min_parallel_color_constraints);
+        let j_chunk = pack.joints.mass_chunk(cfg.min_parallel_color_constraints);
+        let mut contact_list = WorkList::new(
+            &mut pack.contact_work,
+            pack.contacts.work(0..pack.contacts.len),
+        )?;
+        let mut spherical_list = WorkList::new(
+            &mut pack.spherical_work,
+            pack.spherical.anchor_work(0..pack.spherical.len),
+        )?;
+        let mut joint_list = WorkList::new(
+            &mut pack.joint_work,
+            pack.joints.anchor_work(0..pack.joints.len),
+        )?;
+        let contacts = contact_list.entries.as_mut_slice();
+        let spherical = spherical_list.entries.as_mut_slice();
+        let joints = joint_list.entries.as_mut_slice();
         let awake = &mut s.sets.awake_set;
         let read = self.read;
         // The static dummy never changes. Kinematics are copied before each
@@ -117,6 +137,7 @@ impl<P: WorldPos3> Context<'_, P> {
                     )?;
                 }
                 self.profile.mark(5);
+                drop((contact_list, spherical_list, joint_list));
                 pack.store(
                     s,
                     self.events,
@@ -204,11 +225,6 @@ impl<P: WorldPos3> Context<'_, P> {
         let stages = &pack.stages;
         let any_bounce = pack.any_bounce;
         let has_anisotropic = self.prepared.has_rotating;
-        let c_chunk = pack.contacts.mass_chunk(cfg.min_parallel_color_constraints);
-        let s_chunk = pack
-            .spherical
-            .mass_chunk(cfg.min_parallel_color_constraints);
-        let j_chunk = pack.joints.mass_chunk(cfg.min_parallel_color_constraints);
         let has_tracks = !self.tracks.offsets.is_empty();
         let last_rot_epoch = ::core::sync::atomic::AtomicU32::new(0);
         let states = &mut awake.states;
@@ -216,9 +232,6 @@ impl<P: WorldPos3> Context<'_, P> {
         if budgets.len() != states.len() {
             return Err(PhysicsError::InvalidHandle);
         }
-        let contacts = &mut pack.contacts.items[..pack.contacts.len];
-        let spherical = &mut pack.spherical.items[..pack.spherical.len];
-        let joints = &mut pack.joints.items[..pack.joints.len];
         let custom = &mut s.custom;
         let tracks = &mut *self.tracks;
         #[cfg(feature = "articulation")]
@@ -639,6 +652,7 @@ impl<P: WorldPos3> Context<'_, P> {
             }
             Ok(())
         })?;
+        drop((contact_list, spherical_list, joint_list));
         #[cfg(feature = "articulation")]
         if TREES && steps > 0 {
             s.trees.dedup_hits(cfg, self.events);
@@ -672,10 +686,11 @@ impl<P: WorldPos3> Context<'_, P> {
 }
 
 #[cfg(feature = "articulation")]
-fn dynamic_batch_edges<const W: usize, D>(
-    batches: &[Batch<W, D>],
-) -> impl Iterator<Item = (usize, usize)> + '_ {
-    batches.iter().flat_map(|b| {
+fn dynamic_batch_edges<'a, const W: usize, D: Rows<W>>(
+    batches: &'a [Work<'_, W, D>],
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    batches.iter().flat_map(|work| {
+        let b = &work.batch;
         (0..b.len)
             .filter(|&i| is_dynamic_state(b.states.0[i]) && is_dynamic_state(b.states.1[i]))
             .map(|i| {
@@ -689,16 +704,16 @@ fn dynamic_batch_edges<const W: usize, D>(
 
 #[cfg(feature = "articulation")]
 fn clear_rolled_back_rigid_batches<const W: usize>(
-    contacts: &mut [Batch<W, Patches<W>>],
-    spherical: &mut [Batch<W, Anchors<W>>],
-    joints: &mut [Batch<W, Joints<W>>],
+    contacts: &mut [Work<'_, W, Patches<W>>],
+    spherical: &mut [Work<'_, W, Anchors<W>>],
+    joints: &mut [Work<'_, W, Joints<W>>],
     failed: impl Fn(usize) -> bool,
 ) {
     let touches = |a: u32, b: u32| {
         (is_dynamic_state(a) && failed(decode_state_index(a)))
             || (is_dynamic_state(b) && failed(decode_state_index(b)))
     };
-    let clear_patch = |p: &mut Patch<W>, lane: usize| {
+    let clear_patch = |p: &mut Patch<W>, cold: &mut PatchCold<W>, lane: usize| {
         p.disabled[lane] = 1;
         for pt in &mut p.points {
             pt.lambda.0[lane] = 0.0;
@@ -708,37 +723,35 @@ fn clear_rolled_back_rigid_batches<const W: usize>(
         p.spin.0[lane] = 0.0;
         p.peak.0[lane] = 0.0;
         p.substep_peak.0[lane] = 0.0;
-        if let Some(cold) = p.cold.as_deref_mut() {
+        {
             cold.roll.set(lane, Vec3::ZERO);
         }
     };
-    for batch in contacts {
+    for work in contacts {
+        let batch = &mut *work.batch;
         for lane in 0..batch.len {
             if touches(batch.states.0[lane], batch.states.1[lane]) {
-                clear_patch(&mut batch.data.first, lane);
-                for extra in &mut batch.data.extra[..batch.data.extra_len] {
-                    clear_patch(extra, lane);
+                for (patch, cold) in work.cols.patches(&mut batch.data.first) {
+                    clear_patch(patch, cold, lane);
                 }
             }
         }
     }
-    for batch in spherical {
+    for work in spherical {
+        let batch = &mut *work.batch;
         for lane in 0..batch.len {
             if touches(batch.states.0[lane], batch.states.1[lane]) {
                 batch.data.linear.set(lane, Vec3::ZERO);
-                if let Some(peaks) = batch.data.peaks.as_deref_mut() {
-                    peaks.lanes[lane] = breakage::Peak::default();
-                }
+                work.cols.peaks.lanes[lane] = breakage::Peak::default();
             }
         }
     }
-    for batch in joints {
+    for work in joints {
+        let batch = &mut *work.batch;
         for lane in 0..batch.len {
             if touches(batch.states.0[lane], batch.states.1[lane]) {
                 batch.data.anchors.linear.set(lane, Vec3::ZERO);
-                if let Some(peaks) = batch.data.anchors.peaks.as_deref_mut() {
-                    peaks.lanes[lane] = breakage::Peak::default();
-                }
+                work.cols.peaks.lanes[lane] = breakage::Peak::default();
                 let j = &mut batch.data.joint[lane];
                 j.linear = Vec3::ZERO;
                 j.angular = Vec3::ZERO;

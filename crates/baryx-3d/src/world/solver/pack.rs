@@ -1,138 +1,116 @@
 use super::*;
 
-// The previous assignment list is also the sparse list of owners to harvest.
-// Idle buffers and owner slots are reserved before publishing any assignment,
-// so even a failed cold-column allocation can be unwound without allocating.
-#[derive(Default)]
-pub(super) struct ExtraPool<const W: usize> {
-    pub(super) idle: Vec<Vec<Patch<W>>>,
-    requests: Vec<(usize, usize)>,
-    reserved: usize,
+fn reserve_cold<T>(values: &mut Vec<T>, count: usize) -> Res {
+    if count > values.capacity() {
+        let additional = count - values.len();
+        #[cfg(test)]
+        let additional = requested(Fault::Cold, additional);
+        values
+            .try_reserve(additional)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+    }
+    Ok(())
 }
-impl<const W: usize> ExtraPool<W> {
-    fn reserve(&mut self, slots: usize) -> Res {
-        reserve(&mut self.requests, slots)?;
-        reserve(&mut self.idle, slots)?;
-        self.reserved = self.reserved.max(slots);
+fn grow<T: Default>(values: &mut Vec<T>, count: usize) {
+    if values.len() < count {
+        values.resize_with(count, T::default);
+    }
+}
+impl<const W: usize, D: Rows<W>> Storage<W, D> {
+    fn reserve_items(&mut self, count: usize) -> Res {
+        reserve(&mut self.items, count)?;
+        reserve_cold(&mut self.masses, count)?;
+        grow(&mut self.items, count);
+        grow(&mut self.masses, count);
         Ok(())
     }
-
-    fn harvest(&mut self, items: &mut [Batch<W, Patches<W>>]) {
-        for (_, i) in self.requests.drain(..) {
-            let data = &mut items[i].data;
-            data.extra_len = 0;
-            if data.extra.capacity() != 0 {
-                self.idle.push(::core::mem::take(&mut data.extra));
-            }
-        }
+}
+impl<const W: usize> Patches<W> {
+    pub(super) fn range(&self) -> ::core::ops::Range<usize> {
+        let start = self.extra_start as usize;
+        start..start + usize::from(self.extra_len)
     }
-
-    fn grow(buf: &mut Vec<Patch<W>>, need: usize) -> Res {
-        if buf.capacity() < need {
-            let additional = need - buf.len();
-            #[cfg(test)]
-            let additional = requested(Fault::Buffer, additional);
-            buf.try_reserve_exact(additional)
-                .map_err(|_| PhysicsError::CapacityExceeded)?;
-        }
-        while buf.len() < need {
-            let mut patch = Patch::default();
-            patch.cold.try_get_or_init()?;
-            buf.push(patch);
-        }
+}
+impl<const W: usize> Storage<W, Patches<W>> {
+    fn reserve_batches(&mut self, count: usize) -> Res {
+        reserve_cold(&mut self.arena.first_cold, count)?;
+        self.reserve_items(count)?;
+        grow(&mut self.arena.first_cold, count);
         Ok(())
     }
-
-    fn assign(&mut self, items: &mut [Batch<W, Patches<W>>], edges: &[ContactEdge]) -> Res {
-        let mut total = 0usize;
-        for (i, batch) in items.iter_mut().enumerate() {
+    pub(super) fn layout(&mut self, edges: &[ContactEdge]) -> Res {
+        let sizes = |batch: &Batch<W, Patches<W>>| {
             let mut capacity = 0;
             let mut live = 0;
             for &id in &batch.ids[..batch.len] {
-                let edge = &edges[id];
-                capacity = capacity.max(edge.capacity - 1);
-                live = live.max(edge.patches - 1);
+                capacity = capacity.max(edges[id].capacity - 1);
+                live = live.max(edges[id].patches - 1);
             }
-            if capacity != 0 {
-                total = total
-                    .checked_add(capacity)
-                    .ok_or(PhysicsError::CapacityExceeded)?;
-                self.requests
-                    .try_reserve(1)
-                    .map_err(|_| PhysicsError::CapacityExceeded)?;
-                self.requests.push((capacity, i));
-                batch.data.extra_len = live;
-            }
-        }
-        if self.requests.is_empty() && self.idle.is_empty() {
-            return Ok(());
-        }
-        reserve(&mut self.idle, self.requests.len())?;
-        let limit = total.saturating_mul(2).max(self.reserved);
-        let mut spare = limit - total;
-        // A merge of sorted requests and buffers finds the smallest fitting
-        // buffer for each request in a single pass. Keep smaller ones for growth.
-        self.requests.sort_unstable();
-        self.idle.sort_unstable_by_key(Vec::capacity);
-        let mut next = 0;
-        for buf in &mut self.idle {
-            while let Some(&(need, i)) = self.requests.get(next) {
-                if buf.capacity() < need {
-                    break;
-                }
-                next += 1;
-                if buf.capacity() - need <= spare {
-                    spare -= buf.capacity() - need;
-                    items[i].data.extra = ::core::mem::take(buf);
-                    break;
-                }
+            (capacity, live)
+        };
+        let mut total = 0usize;
+        for batch in &self.items[..self.len] {
+            let (capacity, live) = sizes(batch);
+            total = total
+                .checked_add(capacity)
+                .ok_or(PhysicsError::CapacityExceeded)?;
+            if live > u16::MAX as usize || total > u32::MAX as usize {
+                return Err(PhysicsError::CapacityExceeded);
             }
         }
-        self.idle.retain(|v| v.capacity() != 0);
-        // Remaining requests either need growth or rejected an oversized
-        // allocation. Pop before growing so rollback never needs an extra slot.
-        for &(need, i) in self.requests.iter().rev() {
-            let data = &mut items[i].data;
-            if data.extra.len() >= need {
-                continue;
-            }
-            let mut buf = ::core::mem::take(&mut data.extra);
-            if buf.capacity() == 0 {
-                while self.idle.last().is_some_and(|v| v.capacity() >= need) {
-                    self.idle.pop();
-                }
-                buf = self.idle.pop().unwrap_or_default();
-            }
-            if let Err(err) = Self::grow(&mut buf, need) {
-                if buf.capacity() != 0 {
-                    self.idle.push(buf);
-                }
-                return Err(err);
-            }
-            data.extra = buf;
+        let extra = &mut self.arena.extra_patches;
+        if total > extra.capacity() {
+            let additional = total - extra.len();
+            #[cfg(test)]
+            let additional = requested(Fault::Buffer, additional);
+            extra
+                .try_reserve(additional)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
         }
-        self.idle.retain(|v| {
-            if v.capacity() > spare {
-                return false;
-            }
-            spare -= v.capacity();
-            true
-        });
-        Ok(())
-    }
-}
-
-impl<const W: usize> Storage<W, Patches<W>> {
-    pub(super) fn layout(&mut self, edges: &[ContactEdge]) -> Res {
-        let pool = &mut self.extra_pool;
-        pool.harvest(&mut self.items);
-        if let Err(err) = pool.assign(&mut self.items[..self.len], edges) {
-            pool.harvest(&mut self.items);
-            return Err(err);
+        reserve_cold(&mut self.arena.extra_cold, total)?;
+        self.reserve_batches(self.len)?;
+        grow(&mut self.arena.extra_patches, total);
+        grow(&mut self.arena.extra_cold, total);
+        let mut start = 0;
+        for batch in &mut self.items[..self.len] {
+            let (capacity, live) = sizes(batch);
+            batch.data.extra_start = start;
+            batch.data.extra_len = live as u16;
+            start += capacity as u32;
         }
         Ok(())
     }
-
+    pub(super) fn work(
+        &mut self,
+        range: ::core::ops::Range<usize>,
+    ) -> impl ExactSizeIterator<Item = Work<'_, W, Patches<W>>> {
+        let mut extra = self.arena.extra_patches.as_mut_slice();
+        let mut cold = self.arena.extra_cold.as_mut_slice();
+        let mut offset = 0;
+        self.items[range.clone()]
+            .iter_mut()
+            .zip(&mut self.masses[range.clone()])
+            .zip(&mut self.arena.first_cold[range])
+            .map(move |((batch, masses), first)| {
+                let span = batch.data.range();
+                let end = span.end - offset;
+                let skip = span.start - offset;
+                offset = span.end;
+                let (patches, rest) = ::core::mem::take(&mut extra).split_at_mut(end);
+                extra = rest;
+                let (columns, rest) = ::core::mem::take(&mut cold).split_at_mut(end);
+                cold = rest;
+                Work {
+                    batch,
+                    masses,
+                    cols: ContactCols {
+                        first,
+                        extra: &mut patches[skip..],
+                        cold: &mut columns[skip..],
+                    },
+                }
+            })
+    }
     pub(super) fn needs_batch(&self, k: usize, edges: &[ContactEdge]) -> bool {
         let last = &self.items[self.len - 1];
         last.len == W || edges[last.ids[0]].bucket() != edges[k].bucket()
@@ -162,42 +140,75 @@ fn map_contact(
     }
 }
 
-impl<const W: usize, D: Default> Storage<W, D> {
-    fn reserve_batches(&mut self, slots: usize, prepare: impl Fn(&mut D) -> Res) -> Res {
-        reserve(&mut self.items, slots)?;
-        while self.items.len() < slots {
-            self.items.push(Batch::default());
-        }
-        for batch in &mut self.items[..slots] {
-            batch.a.ensure_extra()?;
-            batch.b.ensure_extra()?;
-            prepare(&mut batch.data)?;
-        }
+impl<const W: usize, D> Storage<W, D>
+where
+    D: for<'a> Rows<W, Arena = AnchorArena<W>, Columns<'a> = AnchorCols<'a, W>>,
+{
+    fn reserve_anchors(&mut self, count: usize) -> Res {
+        reserve_cold(&mut self.arena.soft_cols, count)?;
+        reserve_cold(&mut self.arena.peaks, count)?;
+        self.reserve_items(count)?;
+        grow(&mut self.arena.soft_cols, count);
+        grow(&mut self.arena.peaks, count);
         Ok(())
+    }
+    pub(super) fn anchor_work(
+        &mut self,
+        range: ::core::ops::Range<usize>,
+    ) -> impl ExactSizeIterator<Item = Work<'_, W, D>> {
+        self.items[range.clone()]
+            .iter_mut()
+            .zip(&mut self.masses[range.clone()])
+            .zip(&mut self.arena.soft_cols[range.clone()])
+            .zip(&mut self.arena.peaks[range])
+            .map(|(((batch, masses), soft), peaks)| Work {
+                batch,
+                masses,
+                cols: AnchorCols { soft, peaks },
+            })
     }
 }
 
-impl<const W: usize> Anchors<W> {
-    fn reserve_columns(&mut self) -> Res {
-        self.soft_cols.try_get_or_init()?;
-        self.peaks.try_get_or_init()?;
-        Ok(())
+pub(super) struct WorkList<'a, const W: usize, D: Rows<W>> {
+    pub(super) entries: Vec<Work<'a, W, D>>,
+    spare: &'a mut Vec<Work<'static, W, D>>,
+}
+#[expect(
+    clippy::unnecessary_filter_map,
+    reason = "filter cannot rebind the lifetime of the empty work buffer"
+)]
+fn empty_work<'a, 'b, const W: usize, D: Rows<W>>(
+    mut buffer: Vec<Work<'a, W, D>>,
+) -> Vec<Work<'b, W, D>> {
+    buffer.clear();
+    buffer.into_iter().filter_map(|_| None).collect()
+}
+impl<const W: usize, D: Rows<W>> Drop for WorkList<'_, W, D> {
+    fn drop(&mut self) {
+        *self.spare = empty_work(::core::mem::take(&mut self.entries));
     }
 }
-
-impl<const W: usize> Patches<W> {
-    fn reserve_columns(&mut self) -> Res {
-        self.first.cold.try_get_or_init()?;
-        for patch in &mut self.extra {
-            patch.cold.try_get_or_init()?;
+impl<'a, const W: usize, D: Rows<W>> WorkList<'a, W, D> {
+    pub(super) fn new(
+        spare: &'a mut Vec<Work<'static, W, D>>,
+        work: impl ExactSizeIterator<Item = Work<'a, W, D>>,
+    ) -> Res<Self> {
+        let mut list = Self {
+            entries: empty_work(::core::mem::take(spare)),
+            spare,
+        };
+        reserve(&mut list.entries, work.len())?;
+        for item in work {
+            list.entries.push(item);
         }
-        Ok(())
+        Ok(list)
     }
 }
-
 impl<const W: usize> Pack<W> {
     pub(super) fn reserve(&mut self, pairs: usize) -> Res {
-        self.contacts.extra_pool.reserve(pairs)?;
+        reserve(&mut self.contact_work, pairs)?;
+        reserve(&mut self.spherical_work, pairs)?;
+        reserve(&mut self.joint_work, pairs)?;
         reserve(&mut self.bucket_order, pairs)?;
         reserve(&mut self.reverse, pairs)?;
         reserve(&mut self.reverse_links, pairs)?;
@@ -205,12 +216,9 @@ impl<const W: usize> Pack<W> {
         // per constraint, even on a wide backend. Kinds may alternate too.
         reserve(&mut self.runs, pairs.saturating_mul(2))?;
         reserve(&mut self.run_bad, pairs.saturating_mul(2))?;
-        self.contacts
-            .reserve_batches(pairs, Patches::reserve_columns)?;
-        self.spherical
-            .reserve_batches(pairs, Anchors::reserve_columns)?;
-        self.joints
-            .reserve_batches(pairs, |j| j.anchors.reserve_columns())?;
+        self.contacts.reserve_batches(pairs)?;
+        self.spherical.reserve_anchors(pairs)?;
+        self.joints.reserve_anchors(pairs)?;
         self.verified
             .rebuild(|indices| reserve(indices, pairs.saturating_mul(3)))?;
         reserve(&mut self.islands.contact_order, pairs)?;
@@ -239,17 +247,11 @@ impl<const W: usize> Pack<W> {
             reserve(&mut group.warm, 128)?;
             reserve(&mut group.samples, 128 * 16)?;
             reserve(&mut group.runs, 33 * 7)?;
-            group.contacts.extra_pool.reserve(rows)?;
+
             let slots = rows.div_ceil(W);
-            group
-                .contacts
-                .reserve_batches((slots + 33).min(rows), Patches::reserve_columns)?;
-            group
-                .spherical
-                .reserve_batches((slots + 33).min(rows), Anchors::reserve_columns)?;
-            group
-                .joints
-                .reserve_batches((slots + 33 * 5).min(rows), |j| j.anchors.reserve_columns())?;
+            group.contacts.reserve_batches((slots + 33).min(rows))?;
+            group.spherical.reserve_anchors((slots + 33).min(rows))?;
+            group.joints.reserve_anchors((slots + 33 * 5).min(rows))?;
         }
         Ok(())
     }
@@ -273,6 +275,9 @@ impl Scratch {
 
 pub(super) struct Pack<const W: usize> {
     pub(super) islands: PartitionedIslandPlan<W>,
+    pub(super) contact_work: Vec<Work<'static, W, Patches<W>>>,
+    pub(super) spherical_work: Vec<Work<'static, W, Anchors<W>>>,
+    pub(super) joint_work: Vec<Work<'static, W, Joints<W>>>,
     bucket_order: Vec<u32>,
     pub(super) reverse: Vec<Writeback>,
     pub(super) reverse_links: Vec<LinkWriteback>,
@@ -295,6 +300,9 @@ impl<const W: usize> Default for Pack<W> {
             planned: false,
             any_bounce: false,
             breakable_count: 0,
+            contact_work: Vec::new(),
+            spherical_work: Vec::new(),
+            joint_work: Vec::new(),
             bucket_order: Vec::new(),
             reverse: Vec::new(),
             reverse_links: Vec::new(),
@@ -520,6 +528,18 @@ impl<const W: usize> Pack<W> {
                 Ok(())
             })?;
         }
+        if !rebuild {
+            self.contacts.reserve_batches(self.contacts.len)?;
+        }
+        self.spherical.reserve_anchors(self.spherical.len)?;
+        self.joints.reserve_anchors(self.joints.len)?;
+        for group in &mut self.islands.groups[..self.islands.count] {
+            if !rebuild {
+                group.contacts.reserve_batches(group.contacts.len)?;
+            }
+            group.spherical.reserve_anchors(group.spherical.len)?;
+            group.joints.reserve_anchors(group.joints.len)?;
+        }
         for flag in &mut self.run_bad {
             *flag.get_mut() = 0;
         }
@@ -528,16 +548,17 @@ impl<const W: usize> Pack<W> {
         let splitter = LargeIslandSplitter::new(self.islands.large, scheduler);
         let run_bad = &self.run_bad;
         macro_rules! fill {
-            ($storage:ident, $track_runs:expr, $track_bounce:expr, $track_break:expr) => {{
-                let batches = &mut self.$storage.items[..self.$storage.len];
+            ($storage:ident, $spare:ident, $bind:ident, $track_runs:expr, $track_bounce:expr, $track_break:expr) => {{
+                let count = self.$storage.len;
+                let active = self.$storage.active;
+                let mut work = WorkList::new(&mut self.$spare, self.$storage.$bind(0..count))?;
+                let batches = &mut work.entries;
                 let prepare = if broad.override_pool.is_empty() {
-                    Batch::<W, _>::prepare::<P, false>
+                    Work::<W, _>::prepare::<P, false>
                 } else {
-                    Batch::<W, _>::prepare::<P, true>
+                    Work::<W, _>::prepare::<P, true>
                 };
-                let chunk = if self.$storage.active <= 64
-                    || self.$storage.active < s.config.min_parallel_color_constraints
-                {
+                let chunk = if active <= 64 || active < s.config.min_parallel_color_constraints {
                     batches.len().max(1)
                 } else {
                     64 / W
@@ -551,9 +572,9 @@ impl<const W: usize> Pack<W> {
                     let mut local_break = 0usize;
                     let mut cur_run = usize::MAX;
                     let mut cur_bad = 0u8;
-                    for batch in batches {
-                        batch.error = prepare(
-                            batch,
+                    for item in batches {
+                        item.batch.error = prepare(
+                            item,
                             s,
                             broad,
                             budget,
@@ -563,6 +584,7 @@ impl<const W: usize> Pack<W> {
                             &mut endpoint,
                         )
                         .err();
+                        let batch = &item.batch;
                         local_err |= batch.error.is_some();
                         if $track_bounce {
                             local_bounce |= batch.bounce;
@@ -581,7 +603,7 @@ impl<const W: usize> Pack<W> {
                             }
                         }
                         if $track_break {
-                            local_break += batch.breakable_lanes();
+                            local_break += item.breakable_lanes();
                         }
                     }
                     if $track_runs && cur_bad != 0 {
@@ -599,15 +621,15 @@ impl<const W: usize> Pack<W> {
                     }
                 })?;
                 if any_err.load(::core::sync::atomic::Ordering::Relaxed)
-                    && let Some(err) = batches.iter().find_map(|b| b.error)
+                    && let Some(err) = batches.iter().find_map(|b| b.batch.error)
                 {
                     return Err(err);
                 }
             }};
         }
-        fill!(contacts, true, true, false);
-        fill!(spherical, true, false, true);
-        fill!(joints, false, false, true);
+        fill!(contacts, contact_work, work, true, true, false);
+        fill!(spherical, spherical_work, anchor_work, true, false, true);
+        fill!(joints, joint_work, anchor_work, false, false, true);
         self.any_bounce = any_bounce.load(::core::sync::atomic::Ordering::Relaxed);
         self.breakable_count = breakable_total.load(::core::sync::atomic::Ordering::Relaxed);
         for (ri, r) in self.runs.iter_mut().enumerate() {
@@ -672,25 +694,31 @@ fn reserved_batches_include_cold_columns_and_local_plans() {
         pack.reserve_groups(512, pairs).unwrap();
         for contacts in [&pack.contacts, &pack.islands.groups[0].contacts] {
             assert!(!contacts.items.is_empty());
-            assert!(contacts.items.iter().all(|b| b.a.extra.is_some()
-                && b.b.extra.is_some()
-                && b.data.first.cold.is_some()));
+            assert_eq!(contacts.items.len(), contacts.masses.len());
+            assert_eq!(contacts.items.len(), contacts.arena.first_cold.len());
         }
         assert!(pack.contacts.items.len() > 512 && pack.joints.items.len() > 128);
         for spherical in [&pack.spherical, &pack.islands.groups[0].spherical] {
             assert!(!spherical.items.is_empty());
-            assert!(spherical.items.iter().all(|b| b.a.extra.is_some()
-                && b.b.extra.is_some()
-                && b.data.soft_cols.is_some()
-                && b.data.peaks.is_some()));
+            assert_eq!(spherical.items.len(), spherical.masses.len());
+            assert_eq!(spherical.items.len(), spherical.arena.soft_cols.len());
+            assert_eq!(spherical.items.len(), spherical.arena.peaks.len());
         }
         for joints in [&pack.joints, &pack.islands.groups[0].joints] {
-            assert!(
-                joints
-                    .items
-                    .iter()
-                    .all(|b| b.data.anchors.soft_cols.is_some() && b.data.anchors.peaks.is_some())
-            );
+            assert!(!joints.items.is_empty());
+            assert_eq!(joints.items.len(), joints.masses.len());
+            assert_eq!(joints.items.len(), joints.arena.soft_cols.len());
+            assert_eq!(joints.items.len(), joints.arena.peaks.len());
+        }
+        let pointer = pack.spherical_work.as_ptr().cast::<()>();
+        for _ in 0..2 {
+            let list = WorkList::new(
+                &mut pack.spherical_work,
+                pack.spherical.anchor_work(0..pairs),
+            )
+            .unwrap();
+            assert_eq!(list.entries.as_ptr().cast::<()>(), pointer);
+            assert_eq!(list.entries.len(), pairs);
         }
         pack.verified
             .rebuild(|indices| {
