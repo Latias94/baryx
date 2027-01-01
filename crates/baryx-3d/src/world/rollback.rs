@@ -238,6 +238,7 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut self.proxies_by_shape, shapes)?;
         self.static_query.reserve(shapes.max(self.s.shapes.len()))?;
         let b = &mut self.broad;
+        b.reserve_hull_bounds(shapes.max(self.s.shapes.len()), shapes)?;
         self.layers.awake.reserve(shapes)?;
         self.layers.sleeping.reserve(shapes)?;
         self.layers.static_tree.reserve(shapes)?;

@@ -1,5 +1,115 @@
 use super::*;
 
+fn flat_grid() -> geom::TriMesh3d {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for z in 0..5 {
+        for x in 0..5 {
+            vertices.push(Vec3::new(x as f32, 0., z as f32));
+            if x < 4 && z < 4 {
+                let i = 5 * z + x;
+                indices.extend([[i, i + 5, i + 1], [i + 1, i + 5, i + 6]]);
+            }
+        }
+    }
+    geom::TriMesh3d::try_new(vertices, indices).unwrap()
+}
+
+#[test]
+fn smooth_core_budget_requires_continuous_finite_support() {
+    let mesh = flat_grid();
+    let half = Vec3::splat(0.125);
+    let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
+    let check = |surface: &geom::TriMesh3d, x, delta: Vec3| {
+        let start = Transform3 {
+            p: Vec3::new(x, 0.109375, 2.25),
+            q: Quat::IDENTITY,
+        };
+        let path = [
+            (delta, Quat::IDENTITY),
+            (Vec3::X * delta.x - Vec3::Y * 0.03125, Quat::IDENTITY),
+        ];
+        let swept = sweep_path::<true>(&shape, start, Vec3::ZERO, path.into_iter(), |_| {
+            half.length()
+        });
+        smooth_support_within_budget(
+            surface,
+            swept.bounds,
+            start,
+            Vec3::ZERO,
+            half,
+            &path,
+            0.005,
+            SimdMode::Scalar4,
+        )
+    };
+    assert!(check(&mesh, 2.25, Vec3::ZERO));
+    assert!(!check(&mesh, 2.25, Vec3::Y * 0.03125));
+    // A ghost makes the boundary smooth but cannot supply a finite start
+    // witness. The box stays below the plane throughout this lateral entry.
+    let tiled = mesh
+        .with_active_halo(alloc::vec![[
+            Vec3::new(0., 0., 3.),
+            Vec3::new(0., 0., 2.),
+            Vec3::new(-1., 0., 2.),
+        ]])
+        .unwrap();
+    assert_eq!(tiled.edge_angles()[16], [-1; 3]);
+    assert!(!check(&tiled, -0.25, Vec3::X * 0.5));
+}
+
+#[test]
+fn landing_from_outside_finite_grid_matches_ordered_cast() {
+    struct Noop;
+    impl PhysicsHooks3d for Noop {}
+    let mesh = Shape3d::TriMesh(flat_grid().into());
+    let run = |ordered| {
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * 320.,
+            SolverConfig {
+                substeps: 4,
+                linear_slop: 0.005,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ground = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let mut floor = ShapeDesc3d::new(mesh.clone());
+        floor.enable_contact_hooks = true;
+        w.attach_shape(ground, floor).unwrap();
+        let body = w
+            .create_body(BodyDesc3d {
+                linear_velocity: Vec3::new(64., 12., 0.),
+                ..BodyDesc3d::dynamic_at(Vec3::new(-1.25, 0.109375, 2.25))
+            })
+            .unwrap();
+        w.attach_shape(
+            body,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.125)).unwrap())),
+        )
+        .unwrap();
+        // Ordered hook traversal always casts the finite triangles.
+        if ordered {
+            w.step_with_hooks(1. / 16., &InlineScheduler, &Noop)
+                .unwrap();
+        } else {
+            w.step(1. / 16.).unwrap();
+        }
+        (
+            w.broad.ccd.solid_time[0],
+            w.body_transform(body).unwrap().p,
+            w.body_velocity(body).unwrap(),
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+        )
+    };
+    let reference = run(true);
+    assert!((reference.0 - 0.90625).abs() < 1e-5, "{reference:?}");
+    let impact_x = -1.25 + 4. * reference.0;
+    assert!((impact_x - 2.375).abs() < 1e-5, "{reference:?}");
+    assert!((reference.1.y - 0.125).abs() < 1e-5, "{reference:?}");
+    assert_eq!(run(false), reference);
+}
+
 #[test]
 fn moderate_hull_and_compound_motion_skips_static_sweeps() {
     let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();

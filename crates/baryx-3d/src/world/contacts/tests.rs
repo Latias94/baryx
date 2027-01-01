@@ -1,4 +1,117 @@
 use super::*;
+
+#[test]
+fn expanding_margin_rediscovers_awake_pairs_on_config_and_restore() {
+    let small = SolverConfig {
+        speculative_distance: 0.005,
+        ..Default::default()
+    };
+    let large = SolverConfig {
+        speculative_distance: 0.15,
+        ..small
+    };
+    let mut w = World3d::try_with_config(Vec3::ZERO, small).unwrap();
+    for x in [0., 1.125] {
+        let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::X * x)).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+        )
+        .unwrap();
+    }
+    w.sync_queries().unwrap();
+    assert!(w.broad.keys.is_empty());
+    let mut original = World3dSnapshot::default();
+    w.capture_snapshot(&mut original);
+    w.set_config(large).unwrap();
+    let mut expanded = World3dSnapshot::default();
+    w.capture_snapshot(&mut expanded);
+    w.sync_queries().unwrap();
+    assert_eq!(w.broad.keys.len(), 1);
+    // Start with tight proxies in a fresh tree. Shrinking an existing fat
+    // proxy may legitimately retain a superset of the candidate pairs.
+    let mut w = World3d::new();
+    w.restore_snapshot(&original).unwrap();
+    assert!(w.broad.keys.is_empty());
+    assert!(w.s.shapes.shares_directory_with(&expanded.state().shapes));
+    w.restore_snapshot(&expanded).unwrap();
+    assert_eq!(w.broad.keys.len(), 1);
+    w.step(1. / 60.).unwrap();
+    assert_eq!(w.s.contacts.len(), 1);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sparse_hull_directory_first_contact_is_allocation_free() {
+    extern crate std;
+    let mut w = World3d::new();
+    let ground = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let body = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::Y * 0.99))
+        .unwrap();
+    let cube = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+    w.attach_shape(ground, cube.clone()).unwrap();
+    let spare: Vec<_> = (0..1022)
+        .map(|_| w.attach_shape(ground, cube.clone()).unwrap())
+        .collect();
+    let last = w.attach_shape(body, cube).unwrap();
+    for id in spare.into_iter().rev() {
+        w.detach_shape(id).unwrap();
+    }
+    assert_eq!(last.index, 1023);
+    w.reserve_rollback_capacity(2, 2, 1, 4).unwrap();
+    w.sync_queries().unwrap();
+    let isolated = std::env::args().any(|arg| arg == "--exact");
+    let before = COUNTER.counts();
+    w.detect(1. / 60., &InlineScheduler, &AllowAllContactFilter, None)
+        .unwrap();
+    if isolated {
+        assert_eq!(COUNTER.counts(), before);
+    }
+    assert_eq!(w.s.contacts.len(), 1);
+    assert_eq!(w.broad.hull_bounds.slots.len(), 1024);
+    assert!(w.broad.hull_bounds.active.capacity() < 1024);
+}
+
+#[test]
+fn hull_bounds_skip_plane_and_mesh_pairs() {
+    let mesh = geom::TriMesh3d::try_new(
+        alloc::vec![
+            Vec3::new(-4., 0., -4.),
+            Vec3::Z * 4.,
+            Vec3::new(4., 0., -4.)
+        ],
+        alloc::vec![[0, 1, 2]],
+    )
+    .unwrap();
+    for floor in [
+        Shape3d::HalfSpace(geom::HalfSpace3d::try_new(Vec3::Y, 0.).unwrap()),
+        Shape3d::TriMesh(mesh.into()),
+    ] {
+        let mut w = World3d::new();
+        let count = if matches!(floor, Shape3d::HalfSpace(_)) {
+            100
+        } else {
+            1
+        };
+        let ground = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(ground, ShapeDesc3d::new(floor)).unwrap();
+        let hull = pile_hull();
+        for i in 0..count {
+            let b = w
+                .create_body(BodyDesc3d {
+                    angular_velocity: Vec3::Y,
+                    ..BodyDesc3d::dynamic_at(Vec3::new(i as f32 * 2., 0.3, 0.))
+                })
+                .unwrap();
+            w.attach_shape(b, ShapeDesc3d::new(hull.clone())).unwrap();
+        }
+        w.step(1. / 60.).unwrap();
+        assert_eq!(w.s.contacts.len(), count);
+        assert!(w.broad.hull_bounds.active.is_empty());
+    }
+}
+
 #[test]
 fn near_boundary_eccentric_faces_defer_to_sat() {
     let a = Vec3::new(2., 200., 0.5);

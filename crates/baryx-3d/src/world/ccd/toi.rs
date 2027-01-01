@@ -765,7 +765,7 @@ pub(super) fn smooth_support_within_budget(
             hi = max_f32(hi, d + error);
         }
     });
-    let Some((n, _, _)) = plane else {
+    let Some((n, material, _)) = plane else {
         return false;
     };
     if !smooth || hi - lo > pad || hi >= 0. || !hi.is_finite() || !lo.is_finite() {
@@ -777,15 +777,9 @@ pub(super) fn smooth_support_within_budget(
     if (start.q.dot(start.q) - 1.).abs() > 4. * f32::EPSILON {
         return false;
     }
-    // When strictly penetrating at t = 0 (guaranteed InitialOverlap in the
-    // non-bullet static sweep), allow the same `0.25 * width` total core cap
-    // enforced by `initial_overlap_budget` in `search.rs` instead of re-casting
-    // smooth landing compression (`0.5 * min_component(half) == 0.25 * width`).
-    let allow = if prev < -pad {
-        max_f32(budget, 0.5 * min_component(half))
-    } else {
-        budget
-    };
+    let mut continuous = prev < -pad;
+    let mut needs_core = false;
+    let core = max_f32(budget, 0.5 * min_component(half));
     let mut last = Quat::IDENTITY;
     for &(p, q) in path {
         let angle = turn(last, q).length();
@@ -796,13 +790,39 @@ pub(super) fn smooth_support_within_budget(
             angle * angle * radius * 0.125 + pad + 64. * f32::EPSILON * (1. + radius + p.length());
         if !(angle < 0.25
             && (q.dot(q) - 1.).abs() <= 4. * f32::EPSILON
-            && prev > error - allow
-            && next > error - allow)
+            && prev > error - core
+            && next > error - core)
         {
+            return false;
+        }
+        needs_core |= min_f32(prev, next) <= error - budget;
+        // At any instant, use the supporting corner of the nearer endpoint.
+        // Its excess height at the other end is at most twice the arc length,
+        // weighted by at most 1/2. Include the chord and plane uncertainties.
+        continuous &= max_f32(prev, next) + angle * radius + error + (hi - lo) < 0.;
+        if needs_core && !continuous {
             return false;
         }
         last = q;
         prev = next;
     }
-    true
+    // Only pay for a finite witness when the ordinary budget was exceeded.
+    // The neighborhood check above excluded every reachable non-support face.
+    !needs_core
+        || geom::sweep::cast_shape_trimesh_3d(
+            &Shape3d::Box(geom::Box3d { half_extents: half }),
+            start,
+            Vec3::ZERO,
+            mesh,
+            Transform3 {
+                p: origin,
+                q: Quat::IDENTITY,
+            },
+            0.,
+            mode,
+        )
+        .is_some_and(|hit| {
+            hit.status == ShapeCastStatus::InitialOverlap
+                && mesh.surface_by_subshape(hit.subshape) == Some((n, material))
+        })
 }
