@@ -397,14 +397,16 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
             let m = r.local_inv_i;
             r.rotating && (m.xx >= 1e-12 || m.yy >= 1e-12 || m.zz >= 1e-12)
         });
-    let initial = wide.then(|| {
+    let initial = if wide {
         let base = V::load::<W>(s, |k| {
             let q = budgets[indices[k]].rotation;
             Vec3::new(q.x, q.y, q.z)
         });
         let w = X::load::<W>(s, |k| budgets[indices[k]].rotation.w);
-        (base, w, tensor(s, indices, budgets, |r| r.local_inv_i))
-    });
+        Some((base, w, tensor(s, indices, budgets, |r| r.local_inv_i)))
+    } else {
+        None
+    };
     let mut current = mass.read_inertia(s);
     for step in 0..steps {
         let body = &mut state.body.0;

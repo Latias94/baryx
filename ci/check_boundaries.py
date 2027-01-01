@@ -316,6 +316,9 @@ def check_source_invariants(errors: list[str]) -> None:
 
         if library.match(rpath):
             production = _strip_cfg_test_items(code)
+            if (rpath.startswith("crates/") and "tests" not in rpath.split("/")
+                    and path.stem != "tests" and not path.stem.endswith("_tests")):
+                check_simd_closures(production, rpath, errors)
             for token in sorted(set(retired.findall(production))):
                 errors.append(f"[OWNERSHIP] retired {token} in {rpath} (ADR-0021)")
             if extensions.match(rpath) and visit_shapes.search(production):
@@ -445,48 +448,297 @@ def _is_cfg_test_attr(attr_text: str) -> bool:
 
 
 def _strip_cfg_test_items(code: str) -> str:
-    """Blank out any Rust item preceded by a `#[cfg(...test...)]` outer attribute."""
-    chars = list(code)
-    n = len(chars)
-    i = 0
-    while i < n:
-        if chars[i] == "#" and i + 1 < n and chars[i + 1] == "[":
-            end_attr = _find_matching(code, i + 1, "[", "]")
-            if end_attr >= n:
-                break
-            attr_text = code[i : end_attr + 1]
-            if _is_cfg_test_attr(attr_text):
-                # Advance past any sibling attributes before the gated item.
-                j = end_attr + 1
-                while j < n:
-                    while j < n and code[j].isspace():
-                        j += 1
-                    if j + 1 < n and code[j] == "#" and code[j + 1] == "[":
-                        j = _find_matching(code, j + 1, "[", "]") + 1
-                    else:
-                        break
-                # Skip the gated item (up to its `;` or balanced `{...}`).
-                k = j
-                while k < n:
-                    if code[k] == "{":
-                        k = _find_matching(code, k, "{", "}") + 1
-                        break
-                    if code[k] == ";":
-                        k += 1
-                        break
-                    if code[k] == "(":
-                        k = _find_matching(code, k, "(", ")") + 1
-                        continue
-                    k += 1
-                for p in range(i, min(k, n)):
-                    if chars[p] != "\n":
-                        chars[p] = " "
-                i = k
-                continue
-            i = end_attr + 1
+    """Blank test items and fields without moving any source locations."""
+    if "test" not in code:
+        return code
+    out = []
+    pos = i = 0
+    n = len(code)
+    while (i := code.find("#[", i)) >= 0:
+        # Keep sibling attributes together so an inline attribute on a removed
+        # function cannot accidentally transfer to its production successor.
+        start = i
+        test = False
+        while code.startswith("#[", i):
+            end = _find_matching(code, i + 1, "[", "]") + 1
+            attr = code[i:end]
+            test |= _is_cfg_test_attr(attr) or bool(re.fullmatch(r"#\[\s*test\s*\]", attr))
+            i = end
+            while i < n and code[i].isspace():
+                i += 1
+        if not test:
             continue
-        i += 1
-    return "".join(chars)
+        # A comma in a where clause is not a field/variant separator.
+        item = re.match(r"(?:(?:pub(?:\([^)]*\))?|unsafe|async|const)\s+)*"
+                        r"(?:fn|struct|enum|trait|impl|type)\b", code[i:])
+        while i < n:
+            ch = code[i]
+            if ch in "})" or (ch == "," and not item):
+                break
+            if ch == "{":
+                i = _find_matching(code, i, "{", "}") + 1
+                break
+            if ch == ";":
+                i += 1
+                break
+            if ch in "([" or (ch == "<" and (item or ":" in code[start:i])):
+                close = {"(": ")", "[": "]", "<": ">"}[ch]
+                match = _find_matching(code, i, ch, close)
+                i = match + 1 if match < n else i + 1
+            else:
+                i += 1
+        out.extend((code[pos:start], re.sub(r"[^\n]+", lambda m: " " * len(m[0]), code[start:i])))
+        pos = i
+    return "".join(out) + code[pos:]
+
+
+# Only tokenize candidate files. The source pass already blanks literals,
+# comments and test-only items, retaining offsets for diagnostics.
+_TRAVERSALS = {"visit_contacts", "visit_wide", "for_each_batch_io", "for_each_batch_b_only_io", "for_each_batch"}
+_ADAPTERS = {"map", "then", "and_then", "map_or", "any", "all", "fold", "for_each", "from_fn"}
+_SIMD_TOKEN = re.compile(r"\w+|::|->|=>|==|!=|\S")
+_WIDE_SCOPE = re.compile(r"\b(?:Simd|Simd64|SimdDispatch|Simd64Kernel|target_feature)\b")
+_WIDE_BOUND = re.compile(r"(?: : | \+ | impl )(?::: )?(?:\w+ :: )*Simd(?:64)?\b")
+_VECTOR_TYPE = re.compile(r"\b(?:\w+ :: (?:F32s|U32s|F64s|U64s|Mask(?:64)?)\b|[XVM] < \w+ >|FullMass\b|IsoMass\b)")
+_SCALAR_RESULT = {"lanes", "to_lanes", "store_lanes", "bitmask", "any_true", "all_true", "to_array"}
+
+
+class _SimdScan:
+    """Small lexical check for code that could escape a target-feature boundary."""
+
+    def __init__(self, code: str, path: str, errors: list[str]):
+        self.code, self.path, self.errors = code, path, errors
+        self.vector_functions = set()
+        self.t = []
+        self.offset = []
+        self.pair = {}
+        self.parent = []
+        stack = []
+        for i, match in enumerate(_SIMD_TOKEN.finditer(code)):
+            tok = match[0]
+            self.t.append(tok)
+            self.offset.append(match.start())
+            self.parent.append(stack[-1] if stack else -1)
+            if tok in ("(", "[", "{"):
+                stack.append(i)
+            elif tok in (")", "]", "}") and stack:
+                start = stack.pop()
+                self.pair[start] = i
+                self.pair[i] = start
+
+    def report(self, i: int, rule: str, message: str) -> None:
+        line = self.code.count("\n", 0, self.offset[i]) + 1
+        self.errors.append(f"[SIMD_CLOSURE] {self.path}:{line}: {rule} {message}")
+
+    def until(self, i: int, end: int, stops: set[str], *, header: bool = False) -> int:
+        """Skip balanced groups, including generic lists but not comparisons."""
+        depth = 0
+        while i < end:
+            tok = self.t[i]
+            if not depth and tok in stops:
+                break
+            if tok == "<" and (header or depth or self.t[i - 1] == "::"):
+                depth += 1
+            elif tok == ">" and depth:
+                depth -= 1
+            elif tok in ("(", "[", "{"):
+                i = self.pair.get(i, end)
+            i += 1
+        return min(i, end)
+
+    def attributes(self, i: int) -> tuple[int, set[str]]:
+        """Read only attributes attached to this function or closure."""
+        t = self.t
+        while i and t[i - 1] in ("move", "async", "unsafe", "const", "extern", "pub"):
+            i -= 1
+        if i and t[i - 1] == ")" and i - 1 in self.pair and t[self.pair[i - 1] - 1] == "pub":
+            i = self.pair[i - 1] - 1
+        attrs = set()
+        while i and t[i - 1] == "]" and i - 1 in self.pair:
+            start = self.pair[i - 1]
+            if not start or t[start - 1] != "#":
+                break
+            attrs.add("".join(t[start + 1:i - 1]))
+            i = start - 1
+        return i, attrs
+
+    def functions(self) -> None:
+        t = self.t
+        impls = {}
+        bodies = {}
+        i = 0
+        while i + 1 < len(t):
+            if t[i] not in ("impl", "fn") or (t[i] == "fn" and not t[i + 1].isidentifier()):
+                i += 1
+                continue
+            start = self.until(i + 1, len(t), {"{", ";", "}", ")"}, header=True)
+            if start not in self.pair or t[start] != "{":
+                i = start + 1
+                continue
+            header = " ".join(t[i:start])
+            if t[i] == "impl":
+                impls[start] = header
+            else:
+                bodies[i] = (start, header, impls.get(self.parent[i], ""))
+                if _VECTOR_TYPE.search(header.partition(" -> ")[2]):
+                    self.vector_functions.add(t[i + 1])
+            i = start + 1
+
+        for i, (start, header, impl) in bodies.items():
+            name = t[i + 1]
+            _, attrs = self.attributes(i)
+            dispatch = re.search(r"\b(SimdDispatch|Simd64Kernel) for\b", impl)
+            if dispatch and name == "call" and "inline(always)" not in attrs:
+                self.report(i, "SIMD001", f"{dispatch[1]}::call requires #[inline(always)]")
+            # The foundation BVH also has an unrelated scalar visit_wide.
+            traversal = name in _TRAVERSALS and not (
+                name == "visit_wide" and self.path == "crates/baryx-foundation/src/bvh/slab.rs"
+            )
+            if traversal and "inline(always)" not in attrs:
+                self.report(i, "SIMD004", f"{name} requires #[inline(always)]")
+            target = any(a.startswith("target_feature(") for a in attrs)
+            if not (dispatch or target) and re.search(r"\bSimd4(?:Dispatch|Ext)?\b", impl + " " + header):
+                continue
+            if dispatch or target or traversal or _WIDE_BOUND.search(impl + " " + header):
+                end = self.pair[start]
+                if "|" in t[start:end]:
+                    self.closures(start, end, header, impl, bodies)
+
+    def caller(self, before: int) -> int:
+        """Find the callee for an argument, also for fold(init, ...) and turbofish."""
+        t = self.t
+        opening = self.parent[before]
+        while opening > 0 and t[opening] == "(" and t[opening - 1] in ("(", ","):
+            opening = self.parent[opening]
+        if opening < 1 or t[opening] != "(" or t[before - 1] not in ("(", ","):
+            return -1
+        i = opening - 1
+        if t[i] == ">":
+            depth = 1
+            while depth and i > 0:
+                i -= 1
+                depth += (t[i] == ">") - (t[i] == "<")
+            i -= 2  # name :: < ... >
+        return i
+
+    def carries(self, start: int, end: int, wide: set[str]) -> bool:
+        t = self.t
+        for i in range(start, end):
+            if t[i] in wide and t[i - 1] not in (".", "::"):
+                return True
+            if t[i] == "lanes" and t[i + 1:i + 3] == ["::", "<"]:
+                return True
+        return bool(_VECTOR_TYPE.search(" ".join(t[start:end])))
+
+    def binding(self, i: int, end: int, wide: set[str], callbacks: dict[str, bool]) -> None:
+        """Follow local vector aliases, including destructuring and named closures."""
+        t = self.t
+        eq = self.until(i + 1, end, {"=", ";", "}"}, header=True)
+        if eq >= end or t[eq] != "=":
+            return
+        lhs = t[i + 1:eq]
+        pattern = lhs[:lhs.index(":")] if ":" in lhs else lhs
+        names = {n for n in pattern if n.isidentifier() and n not in ("mut", "ref", "_", "Some", "Ok")}
+        stop = self.until(eq + 1, end, {";", "}"})
+        rhs = t[eq + 1:stop]
+        first = eq + 1
+        while t[first] == "#" and t[first + 1] == "[":
+            first = self.pair[first + 1] + 1
+        closure = t[first] == "|" or t[first:first + 2] == ["move", "|"]
+        if closure:
+            vector = self.carries(first, stop, wide)
+        else:
+            # A helper accepting a dispatch token can still return a scalar.
+            # Propagate known vector producers, not arbitrary calls taking s.
+            vector = _SCALAR_RESULT.isdisjoint(rhs) and (
+                bool(_VECTOR_TYPE.search(" ".join(rhs))) or any(
+                    (t[j] in wide and t[j] not in ("s", "simd") and t[j - 1] not in (".", "::"))
+                    or (t[j] in ("s", "simd") and t[j + 1] == ".")
+                    or (t[j] in ("X", "V", "M") and t[j + 1] in ("::", "("))
+                    or (t[j] == "read" and t[j + 1] == "(" and t[j + 2] in ("s", "simd"))
+                    or (t[j] in self.vector_functions and t[j + 1] in ("(", "::"))
+                    for j in range(first, stop)
+                )
+            )
+        wide.difference_update(names)
+        for name in names:
+            callbacks.pop(name, None)
+        if vector or _VECTOR_TYPE.search(" ".join(lhs)):
+            wide.update(names)
+        if closure:
+            _, attrs = self.attributes(first)
+            for name in names:
+                callbacks[name] = "inline(always)" in attrs
+
+    def check_closure(self, i: int, end: int, wide: set[str]) -> int:
+        """Return the closing pipe so the scan continues inside the closure."""
+        t = self.t
+        before, attrs = self.attributes(i)
+        if t[before - 1] not in ("=", "(", "[", "{", ",", ";", "=>", "return", ":"):
+            return i  # bitwise or logical OR
+        close = self.until(i + 1, end, {"|", ";", "}"}, header=True)
+        if close >= end or t[close] != "|":
+            return i
+        body = close + 1
+        if t[body] == "{":
+            stop = self.pair[body] + 1
+        else:
+            stop = self.until(body, end, {",", ";", ")", "]", "}"})
+        call = self.caller(before)
+        callee = t[call] if call >= 0 else ""
+        inline = "inline(always)" in attrs
+        params = set(t[i + 1:close])
+        vector = self.carries(i + 1, stop, wide - params)
+        if callee in _TRAVERSALS:
+            if not inline:
+                self.report(i, "SIMD004", f"{callee} callback requires #[inline(always)]")
+        elif callee in _ADAPTERS and (vector or (t[call - 1] == "." and t[call - 2] in wide)):
+            self.report(i, "SIMD003", f"{callee} may outline SIMD operations even with #[inline(always)]")
+        elif vector and not inline:
+            self.report(i, "SIMD002", "SIMD closure may escape dispatch. Use an #[inline(always)] helper")
+        return close
+
+    def closures(self, start: int, end: int, header: str, impl: str, bodies: dict) -> None:
+        t = self.t
+        wide = {"s", "simd"}
+        if _VECTOR_TYPE.search(impl.partition(" where ")[0]):
+            wide.add("self")
+        backends = set(re.findall(r"(\w+) : (?:\w+ :: )*Simd(?:64)?\b", impl + " " + header))
+        for name, ty in re.findall(r"(\w+) : ([^,()]+)", header):
+            if _VECTOR_TYPE.search(ty) or ty.strip() in backends:
+                wide.add(name)
+        # Track shadowing across blocks. Nested functions have independent
+        # bounds and cannot capture locals. Nested closures can and must be checked.
+        blocks = []
+        callbacks = {}
+        i = start + 1
+        while i < end:
+            tok = t[i]
+            if i in bodies:
+                i = self.pair[bodies[i][0]] + 1
+                continue
+            if tok == "{":
+                blocks.append((wide.copy(), callbacks.copy()))
+            elif tok == "}":
+                wide, callbacks = blocks.pop()
+            elif tok == "let":
+                self.binding(i, end, wide, callbacks)
+            elif tok in callbacks and t[i + 1] in (")", ","):
+                call = self.caller(i)
+                if call >= 0 and t[call] in _TRAVERSALS and not callbacks[tok]:
+                    self.report(i, "SIMD004", f"{t[call]} callback {tok} requires #[inline(always)]")
+                elif call >= 0 and t[call] in _ADAPTERS and tok in wide:
+                    self.report(i, "SIMD003", f"{t[call]} receives SIMD closure {tok}")
+            elif tok == "|":
+                i = self.check_closure(i, end, wide)
+            i += 1
+
+
+def check_simd_closures(code: str, path: str, errors: list[str]) -> None:
+    """Check sanitized production source using only Python 3.9+ builtins."""
+    if (("Simd" in code and _WIDE_SCOPE.search(code)) or "target_feature" in code
+            or any(name in code for name in _TRAVERSALS)):
+        _SimdScan(code, path, errors).functions()
 
 
 def _is_trait_impl_header(header: str) -> bool:

@@ -894,9 +894,8 @@ impl<const W: usize> Joints<W> {
                 let n = V::load::<W>(s, |i| normals[i]);
                 (n, gap.dot(n))
             };
-            let clamp = |v: X<S>| v.max(lo).min(hi);
             let (next, p) = if warm {
-                let p = clamp(old).when(enabled, z);
+                let p = old.max(lo).min(hi).when(enabled, z);
                 (p, p)
             } else {
                 let k = n.had(a.0.m.mass + b.m.mass)
@@ -908,7 +907,7 @@ impl<const W: usize> Joints<W> {
                     * (n.dot(relative) - target + rate * error)
                     / den.when(valid, one)
                     - z.when(speculative, decay) * old;
-                let mut next = clamp(old + dp).flush().when(valid, old);
+                let mut next = (old + dp).max(lo).min(hi).flush().when(valid, old);
                 if distance {
                     // A coincident slack rope explicitly drops its stale cache.
                     next = z.when(s.mask_and(s.mask_not(enabled), n.dot(n).eq(z)), next);

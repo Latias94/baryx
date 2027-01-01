@@ -109,8 +109,16 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Refresh<'_, W, D> {
             }
             match batch.data.view() {
                 View::Contact(p) => {
-                    let a = (!batch.static_a).then(|| FullMass::read(s, &batch.a));
-                    let b = (!batch.static_b).then(|| FullMass::read(s, &batch.b));
+                    let a = if batch.static_a {
+                        None
+                    } else {
+                        Some(FullMass::read(s, &batch.a))
+                    };
+                    let b = if batch.static_b {
+                        None
+                    } else {
+                        Some(FullMass::read(s, &batch.b))
+                    };
                     let mask = X::load::<W>(s, |i| u8::from(changed[i]) as f32).gt(X::splat(s, 0.));
                     for patch in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len])
                     {

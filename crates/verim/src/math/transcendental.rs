@@ -361,6 +361,13 @@ fn pow_reduced(m: f32, exponent: f32, y: f32) -> f32 {
     ((1.0 + f * estrin7(f, EXP2_POLY)) * scale) as f32
 }
 
+#[inline(always)]
+fn to_lanes<S: Simd>(s: S, v: S::F32s) -> [f32; crate::simd::MAX_SIMD_LANES] {
+    let mut r = [0.0; crate::simd::MAX_SIMD_LANES];
+    s.store_f32s(v, &mut r);
+    r
+}
+
 /// Applies [powf] independently to each SIMD lane with identical bits, binary64 range reduction,
 /// and IEEE-754 special cases. Dispatch the enclosing loop with [crate::simd::dispatch_simd].
 #[inline(always)]
@@ -378,12 +385,7 @@ pub fn powf_simd<S: Simd>(s: S, x: S::F32s, y: S::F32s) -> S::F32s {
     let fraction = s.bit_and_u32(shifted, s.splat_u32(0x007f_ffff));
     let m = s.bits_to_f32(s.add_u32(fraction, s.splat_u32(0x3f00_0000 + CUTOFF)));
     let e = s.i32_to_f32(s.sub_u32(biased, s.splat_u32(127)));
-    let lanes = |v| {
-        let mut r = [0.0; crate::simd::MAX_SIMD_LANES];
-        s.store_f32s(v, &mut r);
-        r
-    };
-    let (m, e, powers) = (lanes(m), lanes(e), lanes(y));
+    let (m, e, powers) = (to_lanes(s, m), to_lanes(s, e), to_lanes(s, y));
     // Simd has no f64 registers. Keep fixed-width arrays branch-free so LLVM
     // packs 4 lanes into two f64x2 vectors (SSE2/NEON/Wasm128) or 8 lanes into
     // two f64x4 vectors (AVX2) without evaluating unused padding lanes.
@@ -399,7 +401,7 @@ pub fn powf_simd<S: Simd>(s: S, x: S::F32s, y: S::F32s) -> S::F32s {
     }
     let exceptions = s.bitmask(s.mask_not(valid));
     if exceptions != 0 {
-        repair_powers(&mut results, lanes(x), powers, exceptions);
+        repair_powers(&mut results, to_lanes(s, x), powers, exceptions);
     }
     s.load_f32s(&results)
 }

@@ -487,6 +487,19 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
     }
 }
 
+impl<const W: usize> Patch<W> {
+    // Keep all four loads inside the dispatch target-feature boundary.
+    #[inline(always)]
+    fn read_lambdas<S: Simd>(&self, s: S) -> [X<S>; 4] {
+        [
+            self.points[0].lambda.read(s),
+            self.points[1].lambda.read(s),
+            self.points[2].lambda.read(s),
+            self.points[3].lambda.read(s),
+        ]
+    }
+}
+
 /// Restitution (`iter == 0`) and final inelastic projection + reporting (`iter != 0`, `Pass::Finish`).
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[allow(clippy::too_many_arguments)]
@@ -507,10 +520,7 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
     let ra = c.center_ra.read(s);
     let rb = c.center_rb.read(s);
     let count = c.max_points;
-    let lambda = c.points.each_ref().map(
-        #[inline(always)]
-        |p| p.lambda.read(s),
-    );
+    let lambda = c.read_lambdas(s);
     if iter == 0 {
         if cfg.enable_restitution_propagation || !c.has_restitution {
             return;
@@ -673,7 +683,14 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
             }
         }
     }
-    if projected.iter().any(|p| s.any_true(p.gt(z))) {
+    let mut any_projected = false;
+    for p in &projected {
+        if s.any_true(p.gt(z)) {
+            any_projected = true;
+            break;
+        }
+    }
+    if any_projected {
         // A multi-point patch may still have separated witnesses even
         // when one corner projects. Use the same eligibility as Relax.
         let mut eligible = [[true; W]; 4];
@@ -768,10 +785,7 @@ pub(super) fn patch_warm<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: us
     let ra = c.center_ra.read(s);
     let rb = c.center_rb.read(s);
     let count = c.max_points;
-    let lambda = c.points.each_ref().map(
-        #[inline(always)]
-        |p| p.lambda.read(s),
-    );
+    let lambda = c.read_lambdas(s);
     if !(c.any_measure && step > 0) && !c.has_rolling {
         let mut empty = c.tangent_u.read(s).eq(z);
         empty = s.mask_and(empty, c.tangent_v.read(s).eq(z));
@@ -901,10 +915,7 @@ fn solve_normal_sweep<
     let one = X::splat(s, 1.);
     let four = X::splat(s, 4.);
     let count = c.max_points;
-    let mut lambda = c.points.each_ref().map(
-        #[inline(always)]
-        |p| p.lambda.read(s),
-    );
+    let mut lambda = c.read_lambdas(s);
     let mut uniform = if c.has_balanced
         && let Some(cold) = c.cold.as_deref()
     {
@@ -1130,10 +1141,12 @@ fn solve_normal_sweep<
                 .store(s, c.substep_peak.read(s).max(compression));
         }
     } else {
-        let values = lambda.map(
-            #[inline(always)]
-            |l| l.lanes::<W>(),
-        );
+        let values = [
+            lambda[0].lanes::<W>(),
+            lambda[1].lanes::<W>(),
+            lambda[2].lanes::<W>(),
+            lambda[3].lanes::<W>(),
+        ];
         let loads = if RELAX && c.any_measure {
             compression.lanes::<W>()
         } else {

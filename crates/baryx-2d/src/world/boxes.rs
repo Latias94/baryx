@@ -603,6 +603,31 @@ macro_rules! load {
     }}
 }
 #[inline(always)]
+fn rotate_corner<S: Simd>(s: S, c: S::F32s, sn: S::F32s, x: S::F32s, y: S::F32s) -> Pair<S::F32s> {
+    [
+        s.sub(s.mul(c, x), s.mul(sn, y)),
+        s.add(s.mul(sn, x), s.mul(c, y)),
+    ]
+}
+
+#[inline(always)]
+fn add_pair<S: Simd>(s: S, p: Pair<S::F32s>, v: Pair<S::F32s>) -> Pair<S::F32s> {
+    [s.add(p[0], v[0]), s.add(p[1], v[1])]
+}
+
+#[inline(always)]
+fn store_lanes<S: Simd>(s: S, x: S::F32s) -> [f32; 8] {
+    let mut values = [0.; 8];
+    s.store_f32s(x, &mut values);
+    values
+}
+
+#[inline(always)]
+fn store_pair<S: Simd>(s: S, p: Pair<S::F32s>) -> Pair<[f32; 8]> {
+    [store_lanes(s, p[0]), store_lanes(s, p[1])]
+}
+
+#[inline(always)]
 fn wide_rect<S: Simd>(
     s: S,
     v: &[Input; 8],
@@ -618,22 +643,20 @@ fn wide_rect<S: Simd>(
     let sn = load!(v, off, s, tf.q.sin);
     let hx = load!(v, off, s, half.x);
     let hy = load!(v, off, s, half.y);
-    let rotate = |x| {
-        [
-            s.sub(s.mul(c, x), s.mul(sn, hy)),
-            s.add(s.mul(sn, x), s.mul(c, hy)),
-        ]
-    };
-    let r = rotate(hx);
-    let l = rotate(s.neg(hx));
-    let plus = |v: Pair<S::F32s>| [s.add(p[0], v[0]), s.add(p[1], v[1])];
+    let r = rotate_corner(s, c, sn, hx, hy);
+    let l = rotate_corner(s, c, sn, s.neg(hx), hy);
     let x = [s.sub(c, s.mul(sn, zero)), s.add(sn, s.mul(c, zero))];
     let y = [s.sub(s.mul(c, zero), sn), s.add(s.mul(sn, zero), c)];
     WideRect {
         p,
         q: [c, sn],
         h: [hx, hy],
-        corners: [diff(s, p, r), diff(s, p, l), plus(r), plus(l)],
+        corners: [
+            diff(s, p, r),
+            diff(s, p, l),
+            add_pair(s, p, r),
+            add_pair(s, p, l),
+        ],
         normals: [[s.neg(y[0]), s.neg(y[1])], x, y, [s.neg(x[0]), s.neg(x[1])]],
     }
 }
@@ -657,28 +680,26 @@ impl SimdDispatch for BoxKernel<'_> {
             let (ib, db) = wide_face(s, &b, &a);
             let flip = s.cmp_gt(db, s.add(s.mul(s.splat_f32(0.98), da), s.splat_f32(0.001)));
             let face = s.select(flip, ib, ia);
-            let reference = |a, b| choose(s, flip, b, a);
-            let incident = |a, b| choose(s, flip, a, b);
             let mut n = [zero; 2];
             let mut start = n;
             let mut end = n;
             for i in 0..4 {
                 let m = s.cmp_eq(face, s.splat_f32(i as f32));
                 let k = (i + 1) & 3;
-                n = choose(s, m, reference(a.normals[i], b.normals[i]), n);
-                start = choose(s, m, reference(a.corners[i], b.corners[i]), start);
-                end = choose(s, m, reference(a.corners[k], b.corners[k]), end);
+                n = choose(s, m, choose(s, flip, b.normals[i], a.normals[i]), n);
+                start = choose(s, m, choose(s, flip, b.corners[i], a.corners[i]), start);
+                end = choose(s, m, choose(s, flip, b.corners[k], a.corners[k]), end);
             }
             let mut best = s.splat_f32(f32::INFINITY);
             let mut edge = [[zero; 2]; 2];
             let mut ids = [zero; 2];
             for j in 0..4 {
-                let d = dot(s, n, incident(a.normals[j], b.normals[j]));
+                let d = dot(s, n, choose(s, flip, a.normals[j], b.normals[j]));
                 let m = s.cmp_lt(d, best);
                 best = s.select(m, d, best);
                 for t in 0..2 {
                     let k = (j + t) & 3;
-                    edge[t] = choose(s, m, incident(a.corners[k], b.corners[k]), edge[t]);
+                    edge[t] = choose(s, m, choose(s, flip, a.corners[k], b.corners[k]), edge[t]);
                     ids[t] = s.select(m, s.splat_f32(k as f32), ids[t]);
                 }
             }
@@ -726,12 +747,6 @@ impl SimdDispatch for BoxKernel<'_> {
                 }
             }
             let plane = dot(s, n, start);
-            let store = |x| {
-                let mut values = [0.; 8];
-                s.store_f32s(x, &mut values);
-                values
-            };
-            let vectors = |p: Pair<S::F32s>| [store(p[0]), store(p[1])];
             macro_rules! point {
                 ($j:literal) => {{
                     let p = edge[$j];
@@ -749,27 +764,33 @@ impl SimdDispatch for BoxKernel<'_> {
                         mid,
                     );
                     (
-                        store(sep),
-                        store(ids[$j]),
-                        vectors(point),
-                        vectors(inverse(
+                        store_lanes(s, sep),
+                        store_lanes(s, ids[$j]),
+                        store_pair(s, point),
+                        store_pair(
                             s,
-                            reference(a.q, b.q),
-                            diff(s, proj, reference(a.p, b.p)),
-                        )),
-                        vectors(inverse(
+                            inverse(
+                                s,
+                                choose(s, flip, b.q, a.q),
+                                diff(s, proj, choose(s, flip, b.p, a.p)),
+                            ),
+                        ),
+                        store_pair(
                             s,
-                            incident(a.q, b.q),
-                            diff(s, p, incident(a.p, b.p)),
-                        )),
+                            inverse(
+                                s,
+                                choose(s, flip, a.q, b.q),
+                                diff(s, p, choose(s, flip, a.p, b.p)),
+                            ),
+                        ),
                     )
                 }};
             }
             let outputs = [point!(0), point!(1)];
-            let normal = vectors(n);
-            let faces = store(face);
+            let normal = store_pair(s, n);
+            let faces = store_lanes(s, face);
             let flips = s.bitmask(flip);
-            let gaps = store(s.max(da, db));
+            let gaps = store_lanes(s, s.max(da, db));
             let valid = s.bitmask(ok);
             for lane in 0..S::LANES {
                 if active & (1 << lane) == 0 {
