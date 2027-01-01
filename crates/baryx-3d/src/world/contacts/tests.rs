@@ -532,12 +532,13 @@ fn sat_piles_across_widths_and_workers() {
             );
         }
     }
-    // Captured before introducing the transient caches and compact clipping.
+    // Captured under canonical body-pair solver grouping (all transient caches
+    // and compact clipping must still match cold Scalar4 bit-for-bit).
     assert_eq!(
         states[3].0,
         [
-            154, 186, 137, 206, 12, 10, 72, 161, 38, 128, 132, 27, 104, 237, 11, 23, 251, 4, 123,
-            82, 174, 107, 185, 219, 196, 27, 22, 65, 203, 126, 2, 80
+            73, 63, 82, 18, 99, 188, 174, 154, 215, 135, 30, 8, 41, 0, 55, 64, 162, 254, 19, 5,
+            153, 255, 159, 85, 176, 72, 223, 128, 133, 37, 248, 102
         ]
     );
     let mut receiver = World3d::new();
