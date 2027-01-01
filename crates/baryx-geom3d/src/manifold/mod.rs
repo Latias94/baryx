@@ -54,6 +54,24 @@ pub enum AxisHint {
     FaceB(u8),
 }
 
+/// Transient active SAT feature. Indices are hints only, never contact identities.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HullFeature {
+    #[default]
+    None,
+    Face {
+        on_b: bool,
+        index: u8,
+        support: u8,
+        incident: u8,
+    },
+    Edge {
+        a: u8,
+        b: u8,
+    },
+}
+
 impl AxisHint {
     // Keep the shared two-byte hint and the exhaustive hull dispatch intact.
     fn box_edge(i: usize, j: usize) -> Self {
@@ -85,12 +103,37 @@ pub fn collide_boxes_with_hint(
     speculative_distance: f32,
     hint: &mut AxisHint,
 ) -> Manifold3d {
+    collide_boxes_cached(
+        a,
+        tf_a,
+        b,
+        tf_b,
+        speculative_distance,
+        hint,
+        &mut BoxRotation::default(),
+    )
+}
+
+#[doc(hidden)]
+pub use sat::BoxRotation;
+
+/// Box SAT with a shared relative rotation for consecutive child queries.
+#[doc(hidden)]
+pub fn collide_boxes_cached(
+    a: Box3d,
+    tf_a: Transform3,
+    b: Box3d,
+    tf_b: Transform3,
+    speculative_distance: f32,
+    hint: &mut AxisHint,
+    rotation: &mut BoxRotation,
+) -> Manifold3d {
     let origin = tf_a.p;
     if origin == Vec3::ZERO {
-        sat::boxes_with_hint(a, tf_a, b, tf_b, speculative_distance, hint)
+        sat::boxes_cached(a, tf_a, b, tf_b, speculative_distance, hint, rotation)
     } else {
         let (ta, tb) = crate::relative_pair(tf_a, tf_b);
-        sat::boxes_with_hint(a, ta, b, tb, speculative_distance, hint).translated(origin)
+        sat::boxes_cached(a, ta, b, tb, speculative_distance, hint, rotation).translated(origin)
     }
 }
 
@@ -134,6 +177,7 @@ pub fn collide_shapes_3d_with_options(
         options,
         simd_mode,
         &mut AxisHint::None,
+        &mut HullFeature::None,
     )
 }
 
@@ -148,6 +192,22 @@ pub fn collide_hulls_with_hint(
     mode: SimdMode,
     hint: &mut AxisHint,
 ) -> Manifold3d {
+    collide_hulls_cached(a, ta, b, tb, limit, mode, hint, &mut HullFeature::None)
+}
+
+/// Hull/hull or hull/box SAT with transient rejection and contact hints.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn collide_hulls_cached(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    hint: &mut AxisHint,
+    feature: &mut HullFeature,
+) -> Manifold3d {
     collide_with_hint(
         a,
         ta,
@@ -157,6 +217,7 @@ pub fn collide_hulls_with_hint(
         ShapeQueryOptions3d::default(),
         mode,
         hint,
+        feature,
     )
 }
 
@@ -170,7 +231,9 @@ fn collide_with_hint(
     options: ShapeQueryOptions3d,
     simd_mode: SimdMode,
     hint: &mut AxisHint,
+    feature: &mut HullFeature,
 ) -> Manifold3d {
+    let active = core::mem::take(feature);
     let previous = core::mem::take(hint);
     let (a, b, ta, tb, limit, mode) = (
         shape_a.baked(),
@@ -260,11 +323,12 @@ fn collide_with_hint(
         (_, _, Some(x), Some(y))
             if matches!(
                 (x.core, y.core),
-                (poly::Core::Hull(..), poly::Core::Hull(..))
+                (poly::Core::Hull(..), _) | (_, poly::Core::Hull(..))
             ) =>
         {
             *hint = previous;
-            hull_sat::collide_with_hint(x, y, limit, hint)
+            *feature = active;
+            hull_sat::collide_with_hint(x, y, limit, hint, feature)
         }
         (_, _, Some(x), Some(y)) => polys(x, y, limit),
         _ => {

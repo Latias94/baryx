@@ -339,6 +339,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             None,
                             self.layers.static_tree.committed(),
                             &b.suppressed,
+                            false,
                             filter,
                             None,
                             dt,
@@ -378,6 +379,7 @@ impl<P: WorldPos3> World3dCore<P> {
         candidates.clear();
         let roots = spatial::Roots {
             state: s,
+            suppressed: &self.broad.suppressed,
             layers,
             proxies: &self.proxies_by_shape,
         };
@@ -481,6 +483,8 @@ impl<P: WorldPos3> World3dCore<P> {
             let limit = self.limits.map_or(usize::MAX, |v| v.2);
             // After publication, only leaves requeued by a full pair cache
             // can remain pending. Tight tests also cover stationary proxies.
+            self.broad.sync_suppressed(&self.s.links);
+            let refined = self.layers.awake.has_pending() || self.layers.aggregates.any();
             if self.layers.awake.has_pending() {
                 self.collect_tight_pairs(limit)?;
             } else if self.layers.aggregates.any() {
@@ -553,6 +557,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             let b = &mut self.broad;
+            let refined_len = b.candidates.len();
             if !b.parked_sensors.is_empty() {
                 // Parked pairs have two inactive endpoints, disjoint from the
                 // awake pair stream. Check capacity before extending scratch.
@@ -603,7 +608,7 @@ impl<P: WorldPos3> World3dCore<P> {
             b.wakes.bodies.clear();
             b.next.clear();
             let s = &mut self.s;
-            b.sync_suppressed(&s.links);
+            let prefiltered = refined && refined_len == b.candidates.len();
             let n = b.partition(b.candidates.len())?;
             b.remap_sat();
             b.hull_bounds.prepare(s, &b.candidates, scheduler)?;
@@ -677,6 +682,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 Some(hull_bounds),
                                 self.layers.static_tree.committed(),
                                 suppressed,
+                                prefiltered,
                                 filter,
                                 clock,
                                 dt,

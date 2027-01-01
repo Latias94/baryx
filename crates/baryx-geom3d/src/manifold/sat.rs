@@ -668,6 +668,42 @@ pub(super) fn boxes_with_hint(
     limit: f32,
     hint: &mut AxisHint,
 ) -> Manifold3d {
+    boxes_cached(a, ta, b, tb, limit, hint, &mut BoxRotation::default())
+}
+
+/// Last pair of box orientations and their relative SAT basis.
+#[derive(Default)]
+pub struct BoxRotation(Option<([u32; 8], Mat3)>);
+
+impl BoxRotation {
+    fn relative(&mut self, left: Quat, right: Quat) -> Mat3 {
+        if left == right {
+            return Mat3::IDENTITY;
+        }
+        let key = [
+            left.x, left.y, left.z, left.w, right.x, right.y, right.z, right.w,
+        ]
+        .map(f32::to_bits);
+        if let Some((saved, matrix)) = self.0
+            && key == saved
+        {
+            return matrix;
+        }
+        let matrix = Mat3::from_quat(left.conjugate() * right);
+        self.0 = Some((key, matrix));
+        matrix
+    }
+}
+
+pub(super) fn boxes_cached(
+    a: Box3d,
+    ta: Transform3,
+    b: Box3d,
+    tb: Transform3,
+    limit: f32,
+    hint: &mut AxisHint,
+    rotation: &mut BoxRotation,
+) -> Manifold3d {
     let ha = coords(a.half_extents);
     let hb = coords(b.half_extents);
     let delta = tb.p - ta.p;
@@ -677,11 +713,7 @@ pub(super) fn boxes_with_hint(
         ta.q.inv_rotate(delta)
     };
     let t = coords(t_vec);
-    let r_mat = if ta.q == tb.q {
-        Mat3::IDENTITY
-    } else {
-        Mat3::from_quat(ta.q.conjugate() * tb.q)
-    };
+    let r_mat = rotation.relative(ta.q, tb.q);
     let r = [
         coords(r_mat.x_axis),
         coords(r_mat.y_axis),
@@ -1079,7 +1111,7 @@ pub(super) fn separated_on_edges<B: Iterator<Item = [Vec3; 2]>>(
 #[derive(Clone, Copy)]
 pub(super) struct IncidentVertex {
     pub(super) index: usize,
-    pub(super) local_n: Vec3,
+    pub(super) face: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -1164,10 +1196,7 @@ pub(super) fn finish_sat<const N: usize>(
     }
     let (ref_p, inc_p, ref_axis) = if use_fb { (b, a, fb) } else { (a, b, fa) };
     let (incident, support) = match (inc_p.core, incident_vertex(use_fb)) {
-        (Core::Hull(h, _), Some(v)) => (
-            h.find_incident_face_from_vertex(v.index, v.local_n),
-            Some(h.vertices()[v.index]),
-        ),
+        (Core::Hull(h, _), Some(v)) => (v.face, Some(h.vertices()[v.index])),
         _ => (inc_p.find_incident_face(ref_axis.n), None),
     };
     // A triangle gains at most one vertex per side plane. Retry at the

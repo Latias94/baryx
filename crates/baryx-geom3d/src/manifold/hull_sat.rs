@@ -2,7 +2,7 @@
 #[cfg(test)]
 mod tests;
 use super::{
-    AxisHint,
+    AxisHint, HullFeature,
     poly::{Core, Edge, Poly},
     sat::{Directions, EdgeAxis, FaceAxis, FaceChoice, finish_sat, on_arc},
     types::{LINEAR_SLOP, Manifold3d, PARALLEL_EDGE_SIN_SQ},
@@ -115,6 +115,13 @@ impl<'a> Solid<'a> {
             h.support_index_with_simd(s, d)
         } else {
             usize::from(d.x >= 0.) | (usize::from(d.y >= 0.) << 1) | (usize::from(d.z >= 0.) << 2)
+        }
+    }
+
+    fn edge_index(self, id: usize) -> u8 {
+        match self.poly.core {
+            Core::Hull(h, _) => h.undirected_edge_id(id) as u8,
+            _ => id as u8,
         }
     }
 
@@ -234,6 +241,95 @@ impl FaceBounds {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FaceProbe {
+    hit: FaceHit,
+    support: u8,
+    incident: u8,
+}
+
+// Every visited vertex supplies a lower bound on max(dot), hence an upper
+// bound on separation. Never accept a local maximum as the exact support:
+// rounding can change both the maximum and the first vertex on a plateau.
+// Only strict losers bypass SIMD. All ties and winners use the cold reduction.
+#[inline]
+fn loses_to_support(
+    h: &crate::ConvexHull3d,
+    d: Vec3,
+    plane: f32,
+    best: FaceHit,
+    probe: Option<FaceProbe>,
+) -> bool {
+    let vertices = h.vertices();
+    let floor = best.axis.gap;
+    if plane - vertices[best.support].dot(d) < floor {
+        return true;
+    }
+    let Some(probe) = probe else { return false };
+    if let Some(v) = vertices.get(probe.support as usize)
+        && plane - v.dot(d) < floor
+    {
+        return true;
+    }
+    // Small hulls are cheaper to scan in one or two packets. On larger
+    // ones start at the last incident polygon and climb the vertex fan.
+    let Some(face) = h.faces().get(probe.incident as usize) else {
+        return false;
+    };
+    let edges = h.half_edges();
+    let mut start = face.first_edge;
+    let mut high = vertices[edges[start as usize].origin as usize].dot(d);
+    if plane - high < floor {
+        return true;
+    }
+    for _ in 0..8 {
+        let e = edges[start as usize];
+        let twin = edges[e.twin as usize];
+        let dot = vertices[twin.origin as usize].dot(d);
+        if plane - dot < floor {
+            return true;
+        }
+        if dot > high {
+            start = e.twin;
+            high = dot;
+        }
+        start = edges[edges[start as usize].twin as usize].next;
+    }
+    false
+}
+
+#[inline(always)]
+fn seed_face<S: Simd>(simd: S, dots: &[f32], count: usize, probe: Option<FaceProbe>) -> usize {
+    let mut seed = 0;
+    if let Some(probe) = probe
+        && dots[0].is_finite()
+        && dots[probe.hit.axis.index].is_finite()
+    {
+        seed = probe.hit.axis.index;
+    }
+    for base in (0..count).step_by(S::LANES) {
+        let packet = simd.load_f32s(&dots[base..]);
+        let threshold = simd.splat_f32(dots[seed]);
+        let mut mask = if base < seed {
+            simd.bitmask(simd.cmp_ge(packet, threshold))
+        } else {
+            simd.bitmask(simd.cmp_gt(packet, threshold))
+        };
+        while mask != 0 {
+            let index = base + mask.trailing_zeros() as usize;
+            if index >= count {
+                break;
+            }
+            if dots[index] > dots[seed] || (dots[index] == dots[seed] && index < seed) {
+                seed = index;
+            }
+            mask &= mask - 1;
+        }
+    }
+    seed
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn faces<S: Simd>(
     s: S,
@@ -243,6 +339,7 @@ fn faces<S: Simd>(
     bounds: FaceBounds,
     initial_floor: f32,
     dots: &mut [f32],
+    probe: Option<FaceProbe>,
 ) -> Result<FaceHit, FaceAxis> {
     let FaceBounds {
         radius_bound,
@@ -250,31 +347,59 @@ fn faces<S: Simd>(
         ..
     } = bounds;
     a.dots::<S, false>(s, ab.point(b.center) - a.center, dots);
-    let dots = &dots[..a.poly.face_count()];
-    let mut seed = 0;
-    for i in 1..dots.len() {
-        if dots[i] > dots[seed] {
-            seed = i;
-        }
-    }
+    let count = a.poly.face_count();
+    let seed = seed_face(s, dots, count, probe);
     let inv = ab.r.transpose();
-    let mut best = bounds.test::<S, true>(s, a, b, ab, inv, seed);
+    // Consume a precomputed active face only in its original position. In
+    // particular the losing B face can still affect speculative edge slabs.
+    let mut best = match probe {
+        Some(p) if p.hit.axis.index == seed => p.hit,
+        _ => bounds.test::<S, true>(s, a, b, ab, inv, seed),
+    };
     if best.axis.gap > max_gap {
         return Err(best.axis);
     }
     // B only needs to beat A or reject the pair. Keep a real B face
     // even when the seed is below A, for the probe and speculative slabs.
     let floor = min_f32(max_f32(initial_floor, best.axis.gap), max_gap);
-    for (i, &dot) in dots.iter().enumerate() {
-        if i == seed || dot - radius_bound < max_f32(floor, best.axis.gap) {
-            continue;
-        }
-        let hit = bounds.test::<S, true>(s, a, b, ab, inv, i);
-        if hit.axis.gap > max_gap {
-            return Err(hit.axis);
-        }
-        if hit.axis.gap > best.axis.gap || (hit.axis.gap == best.axis.gap && i < best.axis.index) {
-            best = hit;
+    let radius = s.splat_f32(radius_bound);
+    for base in (0..count).step_by(S::LANES) {
+        let upper = s.sub(s.load_f32s(&dots[base..]), radius);
+        let threshold = s.splat_f32(max_f32(floor, best.axis.gap));
+        let mut mask = !s.bitmask(s.cmp_lt(upper, threshold)) & ((1 << S::LANES) - 1);
+        while mask != 0 {
+            let i = base + mask.trailing_zeros() as usize;
+            if i >= count {
+                break;
+            }
+            mask &= mask - 1;
+            if i == seed || dots[i] - radius_bound < max_f32(floor, best.axis.gap) {
+                continue;
+            }
+            let hit = if let Some(p) = probe
+                && p.hit.axis.index == i
+            {
+                p.hit
+            } else {
+                if let Core::Hull(h, _) = b.poly.core
+                    && b.vertices.len() >= 24
+                {
+                    let n = a.poly.local_normal(i);
+                    let plane = (ab.p - a.poly.local_vertex(i, 0)).dot(n);
+                    if loses_to_support(h, -inv.mul_vec3(n), plane, best, probe) {
+                        continue;
+                    }
+                }
+                bounds.test::<S, true>(s, a, b, ab, inv, i)
+            };
+            if hit.axis.gap > max_gap {
+                return Err(hit.axis);
+            }
+            if hit.axis.gap > best.axis.gap
+                || (hit.axis.gap == best.axis.gap && i < best.axis.index)
+            {
+                best = hit;
+            }
         }
     }
     Ok(best)
@@ -395,18 +520,53 @@ struct EdgeQuery<'a> {
     error: f32,
 }
 impl EdgeQuery<'_> {
-    #[inline(always)]
-    fn run<S: Simd>(&self, s: S) -> Option<EdgeAxis> {
-        match self.ca.len() {
-            0..=8 => self.edge_query_cap::<S, 8>(s),
-            9..=16 => self.edge_query_cap::<S, 16>(s),
-            17..=32 => self.edge_query_cap::<S, 32>(s),
-            _ => self.edge_query_cap::<S, NE>(s),
+    fn probe(&self, active: HullFeature) -> Option<EdgeAxis> {
+        let HullFeature::Edge { a, b } = active else {
+            return None;
+        };
+        if !self.ca.contains(&a) || !self.cb.contains(&b) {
+            return None;
+        }
+        let ea = self.a.edge(self.a.edges[a as usize]);
+        let local = self.b.edge(self.b.edges[b as usize]);
+        let eb = Edge {
+            line: local.line.map(|point| self.ab.point(point)),
+            normals: local.normals.map(|normal| self.ab.r.mul_vec3(normal)),
+            id: local.id,
+        };
+        let dir_a = ea.line[1] - ea.line[0];
+        let dir_b = eb.line[1] - eb.line[0];
+        if dir_a.dot(eb.normals[0]) * dir_a.dot(eb.normals[1]) < 0.
+            && dir_b.dot(ea.normals[0]) * dir_b.dot(ea.normals[1]) < 0.
+        {
+            self.refine(ea, dir_a, eb, dir_b)
+        } else {
+            None
         }
     }
 
     #[inline(always)]
-    fn edge_query_cap<S: Simd, const CAP: usize>(&self, s: S) -> Option<EdgeAxis> {
+    fn run<S: Simd>(&self, s: S, active: HullFeature) -> Option<EdgeAxis> {
+        let probe = self.probe(active);
+        if let Some(axis) = probe
+            && axis.gap > self.max_gap
+        {
+            return probe;
+        }
+        match self.ca.len() {
+            0..=8 => self.edge_query_cap::<S, 8>(s, probe),
+            9..=16 => self.edge_query_cap::<S, 16>(s, probe),
+            17..=32 => self.edge_query_cap::<S, 32>(s, probe),
+            _ => self.edge_query_cap::<S, NE>(s, probe),
+        }
+    }
+
+    #[inline(always)]
+    fn edge_query_cap<S: Simd, const CAP: usize>(
+        &self,
+        s: S,
+        probe: Option<EdgeAxis>,
+    ) -> Option<EdgeAxis> {
         debug_assert!(self.ca.len() <= CAP && CAP.is_multiple_of(S::LANES));
         // Zero tails cannot strictly straddle an arc. Both backends reduce
         // hits in (B half-edge, A half-edge) order, including partial packets.
@@ -464,7 +624,14 @@ impl EdgeQuery<'_> {
                         normals: [left.get(lane), right.get(lane)],
                         id: e.half_edge_id as usize,
                     };
-                    let Some(axis) = self.refine(ea, dirs.get(lane), eb, v) else {
+                    let axis = if let Some(hit) = probe
+                        && hit.a.id == ea.id
+                        && hit.b.id == eb.id
+                    {
+                        hit
+                    } else if let Some(hit) = self.refine(ea, dirs.get(lane), eb, v) {
+                        hit
+                    } else {
                         continue;
                     };
                     let gap = axis.gap;
@@ -522,7 +689,7 @@ impl EdgeQuery<'_> {
 }
 
 pub(super) fn collide(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
-    collide_with_hint(a, b, limit, &mut AxisHint::None)
+    collide_with_hint(a, b, limit, &mut AxisHint::None, &mut HullFeature::None)
 }
 
 pub(super) fn collide_with_hint(
@@ -530,6 +697,7 @@ pub(super) fn collide_with_hint(
     b: Poly<'_>,
     limit: f32,
     hint: &mut AxisHint,
+    feature: &mut HullFeature,
 ) -> Manifold3d {
     let ta = a.tf;
     let relative = Transform3 {
@@ -548,7 +716,13 @@ pub(super) fn collide_with_hint(
     };
     let mut patch = dispatch_simd(
         SimdLevel::resolve(a.poly.mode),
-        LocalSat { a, b, limit, hint },
+        LocalSat {
+            a,
+            b,
+            limit,
+            hint,
+            feature,
+        },
     );
     if patch.point_count != 0 {
         patch.normal = ta.q.rotate(patch.normal).flush_subnormal();
@@ -564,12 +738,13 @@ struct LocalSat<'a> {
     b: Solid<'a>,
     limit: f32,
     hint: &'a mut AxisHint,
+    feature: &'a mut HullFeature,
 }
 impl SimdDispatch for LocalSat<'_> {
     type Output = Manifold3d;
     #[inline(always)]
     fn call<S: Simd>(self, s: S) -> Self::Output {
-        local_sat(s, self.a, self.b, self.limit, self.hint)
+        local_sat(s, self.a, self.b, self.limit, self.hint, self.feature)
     }
 }
 
@@ -580,6 +755,7 @@ fn local_sat<S: Simd>(
     b: Solid<'_>,
     limit: f32,
     hint: &mut AxisHint,
+    feature: &mut HullFeature,
 ) -> Manifold3d {
     let max_gap = limit + a.poly.margin() + b.poly.margin();
     let ab = Frame {
@@ -610,6 +786,7 @@ fn local_sat<S: Simd>(
         max_gap,
         error,
     };
+    let active = core::mem::take(feature);
     let separated = match *hint {
         AxisHint::FaceA(i) => bounds.rejects(s, a, b, ab, i),
         AxisHint::FaceB(i) => bounds.rejects(s, b, a, ba, i),
@@ -620,6 +797,40 @@ fn local_sat<S: Simd>(
     }
     // A miss has no influence on seeding, pruning, or tie-breaking.
     *hint = AxisHint::None;
+    let mut probes = [None; 2];
+    if let HullFeature::Face {
+        on_b,
+        index,
+        support,
+        incident,
+    } = active
+    {
+        let (reference, other, frame) = if on_b { (b, a, ba) } else { (a, b, ab) };
+        let i = index as usize;
+        if i < reference.poly.face_count() {
+            let hit = bounds.test::<S, true>(s, reference, other, frame, frame.r.transpose(), i);
+            // A cold search cannot skip this face before a rejection if its
+            // center bound reaches max_gap (same certificate as rejects).
+            if hit.axis.gap > max_gap
+                && hit.axis.gap.is_finite()
+                && error.is_finite()
+                && hit.axis.n.dot(frame.point(other.center) - reference.center) - radius_bound
+                    >= max_gap
+            {
+                *hint = if on_b {
+                    AxisHint::FaceB(index)
+                } else {
+                    AxisHint::FaceA(index)
+                };
+                return Manifold3d::default();
+            }
+            probes[usize::from(on_b)] = Some(FaceProbe {
+                hit,
+                support,
+                incident,
+            });
+        }
+    }
     // Face projections and both candidate passes consume the same scratch
     // sequentially. Every call overwrites all active lanes before reading.
     let mut small;
@@ -631,7 +842,7 @@ fn local_sat<S: Simd>(
         large = [0.; NF];
         &mut large
     };
-    let fa = match faces(s, a, b, ab, bounds, f32::NEG_INFINITY, scratch) {
+    let fa = match faces(s, a, b, ab, bounds, f32::NEG_INFINITY, scratch, probes[0]) {
         Ok(hit) => hit,
         Err(axis) => {
             if axis.gap.is_finite() {
@@ -640,7 +851,7 @@ fn local_sat<S: Simd>(
             return Manifold3d::default();
         }
     };
-    let fb = match faces(s, b, a, ba, bounds, fa.axis.gap, scratch) {
+    let fb = match faces(s, b, a, ba, bounds, fa.axis.gap, scratch, probes[1]) {
         Ok(hit) => hit,
         Err(axis) => {
             if axis.gap.is_finite() {
@@ -665,9 +876,20 @@ fn local_sat<S: Simd>(
     }
     let incident = |use_fb: bool| {
         let hit = if use_fb { fb } else { fa };
+        let other = if use_fb { a } else { b };
+        let face = match other.poly.core {
+            Core::Hull(h, _) => h.find_incident_face_from_vertex(hit.support, hit.local_n),
+            _ => 0,
+        };
+        *feature = HullFeature::Face {
+            on_b: use_fb,
+            index: hit.axis.index as u8,
+            support: hit.support as u8,
+            incident: face as u8,
+        };
         Some(super::sat::IncidentVertex {
             index: hit.support,
-            local_n: hit.local_n,
+            face,
         })
     };
     let ready = ca.len != 0 && cb.len != 0;
@@ -700,7 +922,7 @@ fn local_sat<S: Simd>(
             max_gap,
             error,
         }
-        .run(s)
+        .run(s, active)
     } else {
         None
     };
@@ -729,8 +951,20 @@ fn local_sat<S: Simd>(
     if let Some(patch) = finish_sat::<16>(
         a.poly, b.poly, limit, choice, edge_axis, separated, incident,
     ) {
+        if let Some(edge) = edge_axis
+            && (edge.gap > max_gap
+                || (patch.point_count != 0 && patch.points[0].feature_id.0 >> 16 == 3))
+        {
+            *feature = HullFeature::Edge {
+                a: a.edge_index(edge.a.id),
+                b: b.edge_index(edge.b.id),
+            };
+        } else if patch.point_count == 0 {
+            *feature = HullFeature::None;
+        }
         return patch;
     }
+    *feature = HullFeature::None;
     let fallback;
     let vertices = match vertices {
         Some(v) => v,

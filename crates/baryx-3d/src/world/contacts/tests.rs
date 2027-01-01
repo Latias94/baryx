@@ -133,6 +133,7 @@ fn near_boundary_eccentric_faces_defer_to_sat() {
             0.,
             SimdMode::Scalar4,
             &mut AxisHint::None,
+            &mut geom::manifold::BoxRotation::default(),
         );
         assert!(m.point_count > 0);
         assert!(m.points().iter().all(|p| p.separation <= 0.));
@@ -523,6 +524,13 @@ fn sat_piles_across_widths_and_workers() {
             warm.capture_snapshot(&mut snap);
             assert_eq!(warm.broad.hull_bounds.active.len(), 16);
             assert!(warm.broad.sat_keys.len() > BLOCK * 2);
+            assert!(
+                warm.broad
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.axes.iter().flatten())
+                    .any(|entry| entry.feature != HullFeature::None)
+            );
             assert!(
                 warm.broad
                     .blocks

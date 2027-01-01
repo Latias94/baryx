@@ -474,6 +474,7 @@ impl<P: WorldPos3> World3dCore<P> {
 // tight lanes, even when the union and its world proxy did not change.
 pub(super) struct Roots<'a, P> {
     pub state: &'a State<P>,
+    pub suppressed: &'a [(BodyId, BodyId)],
     pub layers: &'a SpatialLayers3d,
     pub proxies: &'a [Option<DynamicProxyId>],
 }
@@ -539,6 +540,13 @@ impl<P: WorldPos3> Simd4Dispatch for Scan<'_, P> {
             if !ax.intersects(ay) {
                 continue;
             }
+            if roots.state.excludes_pair(
+                roots.state.by_index(x).owner,
+                roots.state.by_index(y).owner,
+                roots.suppressed,
+            ) {
+                continue;
+            }
             let (body, other, area) = match (
                 SpatialLeaf::resolve(shapes, x),
                 SpatialLeaf::resolve(shapes, y),
@@ -578,13 +586,14 @@ pub(super) struct Run {
 }
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn refine_roots(&mut self, limit: usize, scheduler: &dyn TaskScheduler) -> Res {
+        let b = &mut self.broad;
+        b.compact_keys();
         let roots = Roots {
             state: &self.s,
+            suppressed: &b.suppressed,
             layers: &self.layers,
             proxies: &self.proxies_by_shape,
         };
-        let b = &mut self.broad;
-        b.compact_keys();
         b.candidates.clear();
         // Bounded worlds use their single pre-reserved candidate buffer. An
         // individual root can consume the entire budget on its own.
