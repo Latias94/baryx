@@ -329,6 +329,21 @@ struct EdgeQuery<'a, const CAP: usize> {
     b: Poly<'a>,
     threshold: f32,
 }
+pub(super) struct DirPacket<S: Simd> {
+    x: S::F32s,
+    y: S::F32s,
+    z: S::F32s,
+}
+impl<S: Simd> DirPacket<S> {
+    #[inline(always)]
+    pub(super) fn dot(&self, s: S, d: Vec3) -> S::F32s {
+        let xy = s.add(
+            s.mul(self.x, s.splat_f32(d.x)),
+            s.mul(self.y, s.splat_f32(d.y)),
+        );
+        s.add(xy, s.mul(self.z, s.splat_f32(d.z)))
+    }
+}
 pub(super) struct Directions<const CAP: usize>(pub(super) [[f32; CAP]; 3]);
 impl<const CAP: usize> Directions<CAP> {
     pub(super) fn set(&mut self, i: usize, d: Vec3) {
@@ -341,18 +356,16 @@ impl<const CAP: usize> Directions<CAP> {
         Vec3::new(self.0[0][i], self.0[1][i], self.0[2][i])
     }
     #[inline(always)]
-    pub(super) fn packet<S: Simd>(&self, s: S, i: usize) -> impl Fn(Vec3) -> S::F32s {
-        let x = s.load_f32s(&self.0[0][i..]);
-        let y = s.load_f32s(&self.0[1][i..]);
-        let z = s.load_f32s(&self.0[2][i..]);
-        move |d| {
-            let xy = s.add(s.mul(x, s.splat_f32(d.x)), s.mul(y, s.splat_f32(d.y)));
-            s.add(xy, s.mul(z, s.splat_f32(d.z)))
+    pub(super) fn packet<S: Simd>(&self, s: S, i: usize) -> DirPacket<S> {
+        DirPacket {
+            x: s.load_f32s(&self.0[0][i..]),
+            y: s.load_f32s(&self.0[1][i..]),
+            z: s.load_f32s(&self.0[2][i..]),
         }
     }
     #[inline(always)]
     pub(super) fn dot<S: Simd>(&self, s: S, i: usize, d: Vec3) -> S::F32s {
-        self.packet(s, i)(d)
+        self.packet(s, i).dot(s, d)
     }
 }
 impl<const CAP: usize> SimdDispatch for EdgeQuery<'_, CAP> {

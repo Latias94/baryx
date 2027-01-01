@@ -3,6 +3,31 @@
 use super::*;
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn push_single<S: Simd>(
+    s: S,
+    n_mass: S::F32s,
+    ms: S::F32s,
+    vn: S::F32s,
+    vb: S::F32s,
+    is: S::F32s,
+    old: S::F32s,
+) -> S::F32s {
+    s.max(
+        s.sub(
+            s.mul(s.neg(n_mass), s.add(s.mul(ms, vn), vb)),
+            s.mul(is, old),
+        ),
+        s.neg(old),
+    )
+}
+
+#[inline(always)]
+fn relax_single<S: Simd>(s: S, n_mass: S::F32s, vn: S::F32s, sb: S::F32s, old: S::F32s) -> S::F32s {
+    s.max(s.mul(s.neg(n_mass), s.add(vn, sb)), s.neg(old))
+}
+
+#[inline(always)]
 fn accumulate<S: Simd>(
     s: S,
     point: &mut SimdContactPoint2d,
@@ -294,18 +319,14 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     let dvy = s.sub(v_by, v_ay);
                     let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
                     let vn0 = s.sub(s.add(vnc, s.mul(w_b, rn_b0)), s.mul(w_a, rn_a0));
-                    let sequential = || {
-                        s.max(
-                            s.sub(
-                                s.mul(s.neg(n_mass0), s.add(s.mul(ms0, vn0), vb0)),
-                                s.mul(is0, old0),
-                            ),
-                            s.neg(old0),
-                        )
-                    };
 
                     let (imp0, imp1, rn_a1, rn_b1) = if batch.single {
-                        (sequential(), zero, zero, zero)
+                        (
+                            push_single(s, n_mass0, ms0, vn0, vb0, is0, old0),
+                            zero,
+                            zero,
+                            zero,
+                        )
                     } else {
                         let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
                         let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
@@ -351,7 +372,7 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                         // Sequential 1-point fallback for ill-conditioned two-point lanes.
                         let (imp0, imp1) =
                             if !batch.simple_block && s.any_true(s.mask_not(use_block)) {
-                                let seq_d0 = sequential();
+                                let seq_d0 = push_single(s, n_mass0, ms0, vn0, vb0, is0, old0);
                                 let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
                                 let seq_d1 = s.max(
                                     s.sub(
@@ -523,11 +544,10 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     let dvy = s.sub(v_by, v_ay);
                     let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
                     let vn0 = s.sub(s.add(vnc, s.mul(w_b, rn_b0)), s.mul(w_a, rn_a0));
-                    let sequential = || s.max(s.mul(s.neg(n_mass0), s.add(vn0, sb0)), s.neg(old0));
 
                     let mut next1 = zero;
                     let (imp0, imp1, rn_a1, rn_b1) = if batch.single {
-                        (sequential(), zero, zero, zero)
+                        (relax_single(s, n_mass0, vn0, sb0, old0), zero, zero, zero)
                     } else {
                         let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
                         let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
@@ -583,7 +603,7 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
 
                         let (imp0, imp1) =
                             if !batch.simple_block && s.any_true(s.mask_not(use_block)) {
-                                let seq_d0 = sequential();
+                                let seq_d0 = relax_single(s, n_mass0, vn0, sb0, old0);
                                 let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
                                 let seq_d1 = s
                                     .max(s.mul(s.neg(n_mass1), s.add(vn1_after, sb1)), s.neg(old1));

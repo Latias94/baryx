@@ -669,6 +669,54 @@ impl SimdDispatch for AnchorKernel<'_> {
     }
 }
 
+#[inline(always)]
+fn projected_inv_mass<S: Simd>(s: S, x: S::F32s, y: S::F32s, dx: S::F32s, dy: S::F32s) -> S::F32s {
+    s.select(
+        s.cmp_eq(x, y),
+        x,
+        s.add(s.mul(s.mul(x, dx), dx), s.mul(s.mul(y, dy), dy)),
+    )
+}
+
+#[inline(always)]
+fn cross2<S: Simd>(s: S, x: S::F32s, y: S::F32s, dx: S::F32s, dy: S::F32s) -> S::F32s {
+    s.sub(s.mul(x, dy), s.mul(y, dx))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn point_effective_mass<S: Simd>(
+    s: S,
+    m: S::F32s,
+    ia: S::F32s,
+    ib: S::F32s,
+    a: S::F32s,
+    b: S::F32s,
+    zero: S::F32s,
+    one: S::F32s,
+) -> S::F32s {
+    let k = s.add(s.add(m, s.mul(s.mul(ia, a), a)), s.mul(s.mul(ib, b), b));
+    s.select(s.cmp_gt(k, zero), s.div(one, k), zero)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn block_entry<S: Simd>(
+    s: S,
+    mn: S::F32s,
+    ia: S::F32s,
+    ib: S::F32s,
+    ai: S::F32s,
+    aj: S::F32s,
+    bi: S::F32s,
+    bj: S::F32s,
+) -> S::F32s {
+    s.add(
+        s.add(mn, s.mul(ia, s.mul(ai, aj))),
+        s.mul(ib, s.mul(bi, bj)),
+    )
+}
+
 pub(super) struct MassKernel<'a>(pub(super) &'a mut SimdContactBatch2d, pub(super) f32);
 impl SimdDispatch for MassKernel<'_> {
     type Output = ();
@@ -680,75 +728,71 @@ impl SimdDispatch for MassKernel<'_> {
         let one = s.splat_f32(1.);
         let eps = s.splat_f32(1.0e-20);
         for off in (0..WIDE).step_by(S::LANES) {
-            let load = |a: &[f32; WIDE]| s.load_f32s(&a[off..]);
-            let nx = load(&batch.normal_x);
-            let ny = load(&batch.normal_y);
+            let nx = s.load_f32s(&batch.normal_x[off..]);
+            let ny = s.load_f32s(&batch.normal_y[off..]);
             let tx = ny;
             let ty = s.neg(nx);
-            let projected = |x, y, dx, dy| {
-                s.select(
-                    s.cmp_eq(x, y),
-                    x,
-                    s.add(s.mul(s.mul(x, dx), dx), s.mul(s.mul(y, dy), dy)),
-                )
-            };
-            let ax = load(&batch.inv_mass_ax);
-            let ay = load(&batch.inv_mass_ay);
-            let bx = load(&batch.inv_mass_bx);
-            let by = load(&batch.inv_mass_by);
+            let ax = s.load_f32s(&batch.inv_mass_ax[off..]);
+            let ay = s.load_f32s(&batch.inv_mass_ay[off..]);
+            let bx = s.load_f32s(&batch.inv_mass_bx[off..]);
+            let by = s.load_f32s(&batch.inv_mass_by[off..]);
             let (ma, mb, mt) = if batch.isotropic {
                 (ax, bx, s.add(ax, bx))
             } else {
                 (
-                    projected(ax, ay, nx, ny),
-                    projected(bx, by, nx, ny),
-                    s.add(projected(ax, ay, tx, ty), projected(bx, by, tx, ty)),
+                    projected_inv_mass(s, ax, ay, nx, ny),
+                    projected_inv_mass(s, bx, by, nx, ny),
+                    s.add(
+                        projected_inv_mass(s, ax, ay, tx, ty),
+                        projected_inv_mass(s, bx, by, tx, ty),
+                    ),
                 )
             };
             let mn = s.add(ma, mb);
-            let ia = load(&batch.inv_i_a);
-            let ib = load(&batch.inv_i_b);
+            let ia = s.load_f32s(&batch.inv_i_a[off..]);
+            let ib = s.load_f32s(&batch.inv_i_b[off..]);
             let mut an = [zero; 2];
             let mut bn = an;
             let count = batch.point_count();
             for (i, p) in batch.points[..count].iter_mut().enumerate() {
-                let cross = |x, y, dx, dy| s.sub(s.mul(x, dy), s.mul(y, dx));
-                let x = load(&p.r_ax);
-                let y = load(&p.r_ay);
-                let u = load(&p.r_bx);
-                let v = load(&p.r_by);
-                an[i] = cross(x, y, nx, ny);
-                bn[i] = cross(u, v, nx, ny);
+                let x = s.load_f32s(&p.r_ax[off..]);
+                let y = s.load_f32s(&p.r_ay[off..]);
+                let u = s.load_f32s(&p.r_bx[off..]);
+                let v = s.load_f32s(&p.r_by[off..]);
+                an[i] = cross2(s, x, y, nx, ny);
+                bn[i] = cross2(s, u, v, nx, ny);
                 // Scalar point masses multiply left to right. The block below
                 // multiplies the two arms first, as in NormalBlock::prepare.
-                let mass = |m, a, b| {
-                    let k = s.add(s.add(m, s.mul(s.mul(ia, a), a)), s.mul(s.mul(ib, b), b));
-                    s.select(s.cmp_gt(k, zero), s.div(one, k), zero)
-                };
-                let normal = mass(mn, an[i], bn[i]);
-                let tangent = mass(mt, cross(x, y, tx, ty), cross(u, v, tx, ty));
+                let normal = point_effective_mass(s, mn, ia, ib, an[i], bn[i], zero, one);
+                let tangent = point_effective_mass(
+                    s,
+                    mt,
+                    ia,
+                    ib,
+                    cross2(s, x, y, tx, ty),
+                    cross2(s, u, v, tx, ty),
+                    zero,
+                    one,
+                );
                 s.store_f32s(normal, &mut p.normal_mass[off..]);
                 s.store_f32s(tangent, &mut p.tangent_mass[off..]);
-                let warm = |m, impulse| s.select(s.cmp_eq(m, zero), zero, impulse);
+                let pn = s.load_f32s(&p.normal_impulse[off..]);
+                let pt = s.load_f32s(&p.tangent_impulse[off..]);
                 s.store_f32s(
-                    warm(normal, load(&p.normal_impulse)),
+                    s.select(s.cmp_eq(normal, zero), zero, pn),
                     &mut p.normal_impulse[off..],
                 );
                 s.store_f32s(
-                    warm(tangent, load(&p.tangent_impulse)),
+                    s.select(s.cmp_eq(tangent, zero), zero, pt),
                     &mut p.tangent_impulse[off..],
                 );
             }
             if batch.single {
                 continue;
             }
-            let k = |i: usize, j: usize| {
-                s.add(
-                    s.add(mn, s.mul(ia, s.mul(an[i], an[j]))),
-                    s.mul(ib, s.mul(bn[i], bn[j])),
-                )
-            };
-            let (k00, k01, k11) = (k(0, 0), k(0, 1), k(1, 1));
+            let k00 = block_entry(s, mn, ia, ib, an[0], an[0], bn[0], bn[0]);
+            let k01 = block_entry(s, mn, ia, ib, an[0], an[1], bn[0], bn[1]);
+            let k11 = block_entry(s, mn, ia, ib, an[1], an[1], bn[1], bn[1]);
             let product = s.mul(k00, k11);
             let det = s.sub(product, s.mul(k01, k01));
             let valid = s.mask_and(
@@ -763,9 +807,9 @@ impl SimdDispatch for MassKernel<'_> {
             );
             let ratio = s.mul(s.mul(s.splat_f32(2.), s.div(ma, mn)), s.div(mb, mn));
             let target = s.select(unequal, s.min(half, s.max(eighth, ratio)), half);
-            let br = load(&batch.bias_rate);
-            let ms = load(&batch.mass_scale);
-            let is = load(&batch.impulse_scale);
+            let br = s.load_f32s(&batch.bias_rate[off..]);
+            let ms = s.load_f32s(&batch.mass_scale[off..]);
+            let is = s.load_f32s(&batch.impulse_scale[off..]);
             let has_soft = s.mask_and(
                 s.cmp_gt(ms, zero),
                 s.mask_and(s.cmp_gt(is, zero), s.cmp_gt(br, zero)),

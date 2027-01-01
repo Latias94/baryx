@@ -449,8 +449,8 @@ impl EdgeQuery<'_> {
             };
             let v = eb.line[1] - eb.line[0];
             for i in (0..self.ca.len()).step_by(S::LANES) {
-                let dot = dirs.packet(s, i);
-                let x = s.mul(dot(eb.normals[0]), dot(eb.normals[1]));
+                let packet = dirs.packet(s, i);
+                let x = s.mul(packet.dot(s, eb.normals[0]), packet.dot(s, eb.normals[1]));
                 let y = s.mul(left.dot(s, i, v), right.dot(s, i, v));
                 let mut hits = s.bitmask(s.mask_and(s.cmp_lt(x, zero), s.cmp_lt(y, zero)));
                 while hits != 0 {

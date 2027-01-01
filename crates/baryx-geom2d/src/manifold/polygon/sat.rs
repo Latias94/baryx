@@ -98,55 +98,78 @@ impl SimdDispatch for Axes<'_> {
 }
 
 #[inline(always)]
+fn dot2<S: Simd>(s: S, x: S::F32s, y: S::F32s, u: S::F32s, v: S::F32s) -> S::F32s {
+    s.add(s.mul(x, u), s.mul(y, v))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn project_vertex<S: Simd>(
+    s: S,
+    b: &Placed<'_>,
+    i: usize,
+    ax: S::F32s,
+    ay: S::F32s,
+    min_proj: &mut S::F32s,
+    x: &mut S::F32s,
+    y: &mut S::F32s,
+) {
+    let local = b.poly.vertices[i];
+    let proj = dot2(s, s.splat_f32(local.x), s.splat_f32(local.y), ax, ay);
+    // Strict ordered comparison preserves the first support even on +/-0 ties.
+    let take = s.cmp_lt(proj, *min_proj);
+    *min_proj = s.select(take, proj, *min_proj);
+    *x = s.select(take, s.splat_f32(b.rotated.vertices.x[i]), *x);
+    *y = s.select(take, s.splat_f32(b.rotated.vertices.y[i]), *y);
+}
+
+#[inline(always)]
 fn wide<S: Simd>(s: S, a: &Placed<'_>, b: &Placed<'_>, limit: f32) -> Face {
     let count = a.poly.vertices().len();
-    let splat = |v| s.splat_f32(v);
-    let dot = |x, y, u, v| s.add(s.mul(x, u), s.mul(y, v));
     let mut best = (0, f32::NEG_INFINITY);
+    // Keep wide SAT free of closures so Release builds inline completely inside
+    // the caller's AVX2 target-feature boundary.
     // The prepared arrays have eight initialized entries, including tail lanes.
+    let q = b.tf.q;
+    let q_cos = s.splat_f32(q.cos);
+    let q_sin = s.splat_f32(q.sin);
+    let q_neg_sin = s.splat_f32(-q.sin);
+    let b_px = s.splat_f32(b.tf.p.x);
+    let b_py = s.splat_f32(b.tf.p.y);
+    let a_px = s.splat_f32(a.tf.p.x);
+    let a_py = s.splat_f32(a.tf.p.y);
     for start in (0..count).step_by(S::LANES) {
-        let load = |v: &[f32; 8]| s.load_f32s(&v[start..]);
-        let nx = load(&a.rotated.normals.x);
-        let ny = load(&a.rotated.normals.y);
-        let q = b.tf.q;
-        let ax = dot(splat(q.cos), splat(q.sin), nx, ny);
-        let ay = dot(splat(-q.sin), splat(q.cos), nx, ny);
-        let mut min_proj = splat(f32::INFINITY);
-        let mut x = splat(b.rotated.vertices.x[0]);
-        let mut y = splat(b.rotated.vertices.y[0]);
-        let mut project = |i: usize| {
-            let local = b.poly.vertices[i];
-            let rotated = b.rotated.vertices.get(i);
-            let proj = dot(splat(local.x), splat(local.y), ax, ay);
-            // Strict ordered comparison preserves the first support even on +/-0 ties.
-            let take = s.cmp_lt(proj, min_proj);
-            min_proj = s.select(take, proj, min_proj);
-            x = s.select(take, splat(rotated.x), x);
-            y = s.select(take, splat(rotated.y), y);
-        };
+        let nx = s.load_f32s(&a.rotated.normals.x[start..]);
+        let ny = s.load_f32s(&a.rotated.normals.y[start..]);
+        let ax = dot2(s, q_cos, q_sin, nx, ny);
+        let ay = dot2(s, q_neg_sin, q_cos, nx, ny);
+        let mut min_proj = s.splat_f32(f32::INFINITY);
+        let mut x = s.splat_f32(b.rotated.vertices.x[0]);
+        let mut y = s.splat_f32(b.rotated.vertices.y[0]);
         // All three specialized sizes share the first four projections.
         // Keep support comparisons in vertex order, including the short tails.
-        for i in 0..4 {
-            project(i);
-        }
+        project_vertex(s, b, 0, ax, ay, &mut min_proj, &mut x, &mut y);
+        project_vertex(s, b, 1, ax, ay, &mut min_proj, &mut x, &mut y);
+        project_vertex(s, b, 2, ax, ay, &mut min_proj, &mut x, &mut y);
+        project_vertex(s, b, 3, ax, ay, &mut min_proj, &mut x, &mut y);
         if b.poly.count >= 6 {
-            project(4);
-            project(5);
+            project_vertex(s, b, 4, ax, ay, &mut min_proj, &mut x, &mut y);
+            project_vertex(s, b, 5, ax, ay, &mut min_proj, &mut x, &mut y);
         }
         if b.poly.count == 8 {
-            project(6);
-            project(7);
+            project_vertex(s, b, 6, ax, ay, &mut min_proj, &mut x, &mut y);
+            project_vertex(s, b, 7, ax, ay, &mut min_proj, &mut x, &mut y);
         }
         let dx = s.sub(
-            s.add(splat(b.tf.p.x), x),
-            s.add(splat(a.tf.p.x), load(&a.rotated.vertices.x)),
+            s.add(b_px, x),
+            s.add(a_px, s.load_f32s(&a.rotated.vertices.x[start..])),
         );
         let dy = s.sub(
-            s.add(splat(b.tf.p.y), y),
-            s.add(splat(a.tf.p.y), load(&a.rotated.vertices.y)),
+            s.add(b_py, y),
+            s.add(a_py, s.load_f32s(&a.rotated.vertices.y[start..])),
         );
         let mut lanes = [0.; 8];
-        s.store_f32s(dot(nx, ny, dx, dy), &mut lanes);
+        s.store_f32s(dot2(s, nx, ny, dx, dy), &mut lanes);
         for (lane, &sep) in lanes[..S::LANES.min(count - start)].iter().enumerate() {
             if sep > limit {
                 return (start + lane, sep);
