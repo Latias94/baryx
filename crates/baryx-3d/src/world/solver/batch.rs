@@ -68,6 +68,19 @@ pub(super) struct Run {
 #[derive(Default)]
 pub(super) struct ContactArena<const W: usize> {
     pub(super) first_cold: Vec<PatchCold<W>>,
+    pub(super) start: usize,
+    pub(super) count: usize,
+    // Borrowed by ownership only while the independent static kernel runs.
+    pub(super) extra: ExtraArena<W>,
+}
+impl<const W: usize> ::core::ops::Deref for ContactArena<W> {
+    type Target = ExtraArena<W>;
+    fn deref(&self) -> &Self::Target {
+        &self.extra
+    }
+}
+#[derive(Default)]
+pub(super) struct ExtraArena<const W: usize> {
     pub(super) extra_patches: Vec<Patch<W>>,
     pub(super) extra_cold: Vec<PatchCold<W>>,
 }
@@ -1257,13 +1270,8 @@ pub(super) trait LaneDispatch<const W: usize> {
         batches: &mut [Work<'_, W, Anchors<W>>],
     ) -> Res;
     fn overflow_joints(args: OverflowArgs<'_, W>, batches: &mut [Work<'_, W, Joints<W>>]) -> Res;
-    fn solve_island_group(
-        level: SimdLevel,
-        group: &mut IslandGroup<W>,
-        cfg: SolverConfig,
-        paths: &crate::path::PathRegistry,
-        sample: bool,
-    );
+    fn fuse(level: SimdLevel, group: &mut IslandGroup<W>, cfg: SolverConfig);
+    fn local_pass(level: SimdLevel, group: &mut LocalRows<'_, W>, pass: Pass, step: u32, iter: u32);
 }
 
 #[inline(always)]
@@ -1502,14 +1510,17 @@ impl LaneDispatch<4> for Width<4> {
     fn overflow_joints(args: OverflowArgs<'_, 4>, batches: &mut [Work<'_, 4, Joints<4>>]) -> Res {
         dispatch_simd_w4(args.level, Overflow { args, batches })
     }
-    fn solve_island_group(
+    fn fuse(level: SimdLevel, group: &mut IslandGroup<4>, cfg: SolverConfig) {
+        fuse_4(level, group, cfg);
+    }
+    fn local_pass(
         level: SimdLevel,
-        group: &mut IslandGroup<4>,
-        cfg: SolverConfig,
-        paths: &crate::path::PathRegistry,
-        sample: bool,
+        group: &mut LocalRows<'_, 4>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
     ) {
-        solve_island_group_4(level, group, cfg, paths, sample);
+        run_local_pass_4(level, group, pass, step, iter);
     }
 }
 
@@ -1589,14 +1600,17 @@ impl LaneDispatch<8> for Width<8> {
     fn overflow_joints(args: OverflowArgs<'_, 8>, batches: &mut [Work<'_, 8, Joints<8>>]) -> Res {
         dispatch_simd_w8(Overflow { args, batches }).ok_or(BAD)?
     }
-    fn solve_island_group(
+    fn fuse(_level: SimdLevel, group: &mut IslandGroup<8>, cfg: SolverConfig) {
+        fuse_8(group, cfg);
+    }
+    fn local_pass(
         _level: SimdLevel,
-        group: &mut IslandGroup<8>,
-        cfg: SolverConfig,
-        paths: &crate::path::PathRegistry,
-        sample: bool,
+        group: &mut LocalRows<'_, 8>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
     ) {
-        solve_island_group_8(group, cfg, paths, sample);
+        run_local_pass_8(group, pass, step, iter);
     }
 }
 

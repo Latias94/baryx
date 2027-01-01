@@ -28,7 +28,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
 impl<const W: usize> Patches<W> {
     pub(super) fn range(&self) -> ::core::ops::Range<usize> {
         let start = self.extra_start as usize;
-        start..start + usize::from(self.extra_len)
+        start..start + self.extra_len as usize
     }
 }
 impl<const W: usize> Storage<W, Patches<W>> {
@@ -38,27 +38,66 @@ impl<const W: usize> Storage<W, Patches<W>> {
         grow(&mut self.arena.first_cold, count);
         Ok(())
     }
-    pub(super) fn layout(&mut self, edges: &[ContactEdge]) -> Res {
-        let sizes = |batch: &Batch<W, Patches<W>>| {
-            let mut capacity = 0;
-            let mut live = 0;
-            for &id in &batch.ids[..batch.len] {
-                capacity = capacity.max(edges[id].capacity - 1);
-                live = live.max(edges[id].patches - 1);
-            }
-            (capacity, live)
-        };
-        let mut total = 0usize;
-        for batch in &self.items[..self.len] {
-            let (capacity, live) = sizes(batch);
-            total = total
-                .checked_add(capacity)
-                .ok_or(PhysicsError::CapacityExceeded)?;
-            if live > u16::MAX as usize || total > u32::MAX as usize {
-                return Err(PhysicsError::CapacityExceeded);
-            }
+    pub(super) fn work(
+        &mut self,
+        range: ::core::ops::Range<usize>,
+    ) -> impl ExactSizeIterator<Item = Work<'_, W, Patches<W>>> {
+        contact_views(
+            &mut self.items,
+            &mut self.masses,
+            &mut self.arena.first_cold,
+            self.arena.extra.slices(),
+            range,
+        )
+    }
+    pub(super) fn work_in<'a>(
+        &'a mut self,
+        range: ::core::ops::Range<usize>,
+        extra: ExtraSlices<'a, W>,
+    ) -> impl ExactSizeIterator<Item = Work<'a, W, Patches<W>>> {
+        contact_views(
+            &mut self.items,
+            &mut self.masses,
+            &mut self.arena.first_cold,
+            extra,
+            range,
+        )
+    }
+    pub(super) fn needs_batch(&self, k: usize, edges: &[ContactEdge]) -> bool {
+        let last = &self.items[self.len - 1];
+        last.len == W || edges[last.ids[0]].bucket() != edges[k].bucket()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ExtraSlices<'a, const W: usize> {
+    pub(super) hot: &'a mut [Patch<W>],
+    pub(super) cold: &'a mut [PatchCold<W>],
+}
+impl<'a, const W: usize> ExtraSlices<'a, W> {
+    pub(super) fn reborrow(&mut self) -> ExtraSlices<'_, W> {
+        ExtraSlices {
+            hot: self.hot,
+            cold: self.cold,
         }
-        let extra = &mut self.arena.extra_patches;
+    }
+    pub(super) fn take(&mut self, n: usize) -> Self {
+        let (hot, tail) = ::core::mem::take(&mut self.hot).split_at_mut(n);
+        self.hot = tail;
+        let (cold, tail) = ::core::mem::take(&mut self.cold).split_at_mut(n);
+        self.cold = tail;
+        Self { hot, cold }
+    }
+}
+impl<const W: usize> ExtraArena<W> {
+    pub(super) fn slices(&mut self) -> ExtraSlices<'_, W> {
+        ExtraSlices {
+            hot: &mut self.extra_patches,
+            cold: &mut self.extra_cold,
+        }
+    }
+    pub(super) fn ensure(&mut self, total: usize) -> Res {
+        let extra = &mut self.extra_patches;
         if total > extra.capacity() {
             let additional = total - extra.len();
             #[cfg(test)]
@@ -67,54 +106,41 @@ impl<const W: usize> Storage<W, Patches<W>> {
                 .try_reserve(additional)
                 .map_err(|_| PhysicsError::CapacityExceeded)?;
         }
-        reserve_cold(&mut self.arena.extra_cold, total)?;
-        self.reserve_batches(self.len)?;
-        grow(&mut self.arena.extra_patches, total);
-        grow(&mut self.arena.extra_cold, total);
-        let mut start = 0;
-        for batch in &mut self.items[..self.len] {
-            let (capacity, live) = sizes(batch);
-            batch.data.extra_start = start;
-            batch.data.extra_len = live as u16;
-            start += capacity as u32;
-        }
+        reserve_cold(&mut self.extra_cold, total)?;
+        grow(extra, total);
+        grow(&mut self.extra_cold, total);
         Ok(())
     }
-    pub(super) fn work(
-        &mut self,
-        range: ::core::ops::Range<usize>,
-    ) -> impl ExactSizeIterator<Item = Work<'_, W, Patches<W>>> {
-        let mut extra = self.arena.extra_patches.as_mut_slice();
-        let mut cold = self.arena.extra_cold.as_mut_slice();
-        let mut offset = 0;
-        self.items[range.clone()]
-            .iter_mut()
-            .zip(&mut self.masses[range.clone()])
-            .zip(&mut self.arena.first_cold[range])
-            .map(move |((batch, masses), first)| {
-                let span = batch.data.range();
-                let end = span.end - offset;
-                let skip = span.start - offset;
-                offset = span.end;
-                let (patches, rest) = ::core::mem::take(&mut extra).split_at_mut(end);
-                extra = rest;
-                let (columns, rest) = ::core::mem::take(&mut cold).split_at_mut(end);
-                cold = rest;
-                Work {
-                    batch,
-                    masses,
-                    cols: ContactCols {
-                        first,
-                        extra: &mut patches[skip..],
-                        cold: &mut columns[skip..],
-                    },
-                }
-            })
-    }
-    pub(super) fn needs_batch(&self, k: usize, edges: &[ContactEdge]) -> bool {
-        let last = &self.items[self.len - 1];
-        last.len == W || edges[last.ids[0]].bucket() != edges[k].bucket()
-    }
+}
+fn contact_views<'a, const W: usize>(
+    items: &'a mut [Batch<W, Patches<W>>],
+    masses: &'a mut [[MassExtra<W>; 2]],
+    first_cold: &'a mut [PatchCold<W>],
+    slices: ExtraSlices<'a, W>,
+    range: ::core::ops::Range<usize>,
+) -> impl ExactSizeIterator<Item = Work<'a, W, Patches<W>>> {
+    let mut slices = slices;
+    let mut offset = 0;
+    items[range.clone()]
+        .iter_mut()
+        .zip(&mut masses[range.clone()])
+        .zip(&mut first_cold[range])
+        .map(move |((batch, masses), first)| {
+            let span = batch.data.range();
+            let end = span.end - offset;
+            let skip = span.start - offset;
+            offset = span.end;
+            let columns = slices.take(end);
+            Work {
+                batch,
+                masses,
+                cols: ContactCols {
+                    first,
+                    extra: &mut columns.hot[skip..],
+                    cold: &mut columns.cold[skip..],
+                },
+            }
+        })
 }
 
 fn map_contact(
@@ -193,15 +219,22 @@ impl<'a, const W: usize, D: Rows<W>> WorkList<'a, W, D> {
         spare: &'a mut Vec<Work<'static, W, D>>,
         work: impl ExactSizeIterator<Item = Work<'a, W, D>>,
     ) -> Res<Self> {
+        reserve(spare, work.len())?;
+        Ok(Self::reserved(spare, work))
+    }
+    pub(super) fn reserved(
+        spare: &'a mut Vec<Work<'static, W, D>>,
+        work: impl ExactSizeIterator<Item = Work<'a, W, D>>,
+    ) -> Self {
         let mut list = Self {
             entries: empty_work(::core::mem::take(spare)),
             spare,
         };
-        reserve(&mut list.entries, work.len())?;
+        debug_assert!(list.entries.capacity() >= work.len());
         for item in work {
             list.entries.push(item);
         }
-        Ok(list)
+        list
     }
 }
 impl<const W: usize> Pack<W> {
@@ -249,9 +282,12 @@ impl<const W: usize> Pack<W> {
             reserve(&mut group.runs, 33 * 7)?;
 
             let slots = rows.div_ceil(W);
-            group.contacts.reserve_batches((slots + 33).min(rows))?;
-            group.spherical.reserve_anchors((slots + 33).min(rows))?;
-            group.joints.reserve_anchors((slots + 33 * 5).min(rows))?;
+            let batches = (slots + 33).min(rows);
+            let joints = (slots + 33 * 5).min(rows);
+            group.reserve_refresh(batches, batches, joints)?;
+            group.contacts.reserve_batches(batches)?;
+            group.spherical.reserve_anchors(batches)?;
+            group.joints.reserve_anchors(joints)?;
         }
         Ok(())
     }
@@ -275,6 +311,10 @@ impl Scratch {
 
 pub(super) struct Pack<const W: usize> {
     pub(super) islands: PartitionedIslandPlan<W>,
+    pub(super) extra: ExtraArena<W>,
+    // The independent static kernel takes an owning group. Lend one buffer
+    // per concurrent stripe, ranked by demand so a moving edge reuses slot 0.
+    pub(super) fused_scratch: [ExtraArena<W>; 16],
     pub(super) contact_work: Vec<Work<'static, W, Patches<W>>>,
     pub(super) spherical_work: Vec<Work<'static, W, Anchors<W>>>,
     pub(super) joint_work: Vec<Work<'static, W, Joints<W>>>,
@@ -297,6 +337,8 @@ impl<const W: usize> Default for Pack<W> {
     fn default() -> Self {
         Self {
             islands: Default::default(),
+            extra: Default::default(),
+            fused_scratch: Default::default(),
             planned: false,
             any_bounce: false,
             breakable_count: 0,
@@ -319,6 +361,50 @@ impl<const W: usize> Default for Pack<W> {
 }
 
 impl<const W: usize> Pack<W> {
+    pub(super) fn layout(&mut self, edges: &[ContactEdge]) -> Res {
+        let sizes = |batch: &Batch<W, Patches<W>>| {
+            let mut capacity = 0;
+            let mut live = 0;
+            for &id in &batch.ids[..batch.len] {
+                capacity = capacity.max(edges[id].capacity - 1);
+                live = live.max(edges[id].patches - 1);
+            }
+            (capacity, live)
+        };
+        let groups = &mut self.islands.groups[..self.islands.count];
+        let mut total = 0usize;
+        // Reserve every column before publishing any new batch spans. Only
+        // the active prefix participates, including on a smaller retry.
+        for storage in
+            ::core::iter::once(&mut self.contacts).chain(groups.iter_mut().map(|g| &mut g.contacts))
+        {
+            for batch in &storage.items[..storage.len] {
+                let (capacity, live) = sizes(batch);
+                total = total
+                    .checked_add(capacity)
+                    .ok_or(PhysicsError::CapacityExceeded)?;
+                if live > capacity || total > u32::MAX as usize {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
+            }
+            storage.reserve_batches(storage.len)?;
+        }
+        self.extra.ensure(total)?;
+        let mut start = 0;
+        for storage in
+            ::core::iter::once(&mut self.contacts).chain(groups.iter_mut().map(|g| &mut g.contacts))
+        {
+            storage.arena.start = start;
+            for batch in &mut storage.items[..storage.len] {
+                let (capacity, live) = sizes(batch);
+                batch.data.extra_start = (start - storage.arena.start) as u32;
+                batch.data.extra_len = live as u32;
+                start += capacity;
+            }
+            storage.arena.count = start - storage.arena.start;
+        }
+        Ok(())
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build<P: WorldPos3>(
         &mut self,
@@ -512,10 +598,7 @@ impl<const W: usize> Pack<W> {
                     overflow,
                 };
             }
-            self.contacts.layout(edges)?;
-            for g in &mut self.islands.groups[..self.islands.count] {
-                g.contacts.layout(edges)?;
-            }
+            self.layout(edges)?;
             reserve(&mut self.run_bad, self.runs.len())?;
             while self.run_bad.len() < self.runs.len() {
                 self.run_bad.push(::core::sync::atomic::AtomicU8::new(0));
@@ -537,6 +620,7 @@ impl<const W: usize> Pack<W> {
             if !rebuild {
                 group.contacts.reserve_batches(group.contacts.len)?;
             }
+            group.reserve_refresh(group.contacts.len, group.spherical.len, group.joints.len)?;
             group.spherical.reserve_anchors(group.spherical.len)?;
             group.joints.reserve_anchors(group.joints.len)?;
         }
@@ -548,10 +632,10 @@ impl<const W: usize> Pack<W> {
         let splitter = LargeIslandSplitter::new(self.islands.large, scheduler);
         let run_bad = &self.run_bad;
         macro_rules! fill {
-            ($storage:ident, $spare:ident, $bind:ident, $track_runs:expr, $track_bounce:expr, $track_break:expr) => {{
+            ($storage:ident, $spare:ident, $bind:ident $(($extra:expr))?, $track_runs:expr, $track_bounce:expr, $track_break:expr) => {{
                 let count = self.$storage.len;
                 let active = self.$storage.active;
-                let mut work = WorkList::new(&mut self.$spare, self.$storage.$bind(0..count))?;
+                let mut work = WorkList::new(&mut self.$spare, self.$storage.$bind(0..count $(, $extra)?))?;
                 let batches = &mut work.entries;
                 let prepare = if broad.override_pool.is_empty() {
                     Work::<W, _>::prepare::<P, false>
@@ -627,7 +711,14 @@ impl<const W: usize> Pack<W> {
                 }
             }};
         }
-        fill!(contacts, contact_work, work, true, true, false);
+        fill!(
+            contacts,
+            contact_work,
+            work_in(self.extra.slices().take(self.contacts.arena.count)),
+            true,
+            true,
+            false
+        );
         fill!(spherical, spherical_work, anchor_work, true, false, true);
         fill!(joints, joint_work, anchor_work, false, false, true);
         self.any_bounce = any_bounce.load(::core::sync::atomic::Ordering::Relaxed);

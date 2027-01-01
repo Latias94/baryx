@@ -62,16 +62,18 @@ impl LinkWriteback {
 
 impl<const W: usize> Storage<W, Patches<W>> {
     #[inline]
-    fn patch(&self, batch: usize, index: usize) -> (&Patch<W>, &PatchCold<W>) {
+    fn patch<'a>(
+        &'a self,
+        extra: &'a ExtraArena<W>,
+        batch: usize,
+        index: usize,
+    ) -> (&'a Patch<W>, &'a PatchCold<W>) {
         let data = &self.items[batch].data;
         if index == 0 {
             (&data.first, &self.arena.first_cold[batch])
         } else {
-            let column = data.extra_start as usize + index - 1;
-            (
-                &self.arena.extra_patches[column],
-                &self.arena.extra_cold[column],
-            )
+            let column = self.arena.start + data.extra_start as usize + (index - 1);
+            (&extra.extra_patches[column], &extra.extra_cold[column])
         }
     }
 }
@@ -96,6 +98,7 @@ impl Writeback {
 
 fn store_contact<P: WorldPos3, const W: usize>(
     data: &Storage<W, Patches<W>>,
+    extra: &ExtraArena<W>,
     k: usize,
     slot: Writeback,
     lane_h: f32,
@@ -107,7 +110,7 @@ fn store_contact<P: WorldPos3, const W: usize>(
     let mut speed = 0.;
     let mut valid = true;
     if let Some(ok) = slot.valid {
-        let (first, cold) = data.patch(slot.batch, slot.first_patch);
+        let (first, cold) = data.patch(extra, slot.batch, slot.first_patch);
         valid = ok;
         peak = max_f32(peak, first.peak.0[i]);
         if first.any_measure {
@@ -117,7 +120,7 @@ fn store_contact<P: WorldPos3, const W: usize>(
         let warm = s.contacts.warm_mut(k);
         debug_assert_eq!(warm.len(), usize::from(slot.patch_count));
         for (offset, w) in warm.iter_mut().enumerate() {
-            let (c, cold) = data.patch(slot.batch, slot.first_patch + offset);
+            let (c, cold) = data.patch(extra, slot.batch, slot.first_patch + offset);
             valid &= slot.write(c, cold, lane_h, w);
             peak += c.peak.0[i];
             if c.any_measure {
@@ -181,13 +184,14 @@ impl<const W: usize, D: Rows<W>> Work<'_, W, D> {
 impl<const W: usize> Storage<W, Patches<W>> {
     fn store<P: WorldPos3>(
         &self,
+        extra: &ExtraArena<W>,
         slot: Writeback,
         k: usize,
         s: &mut State<P>,
         events: &mut StepEvents,
     ) -> Res {
         let batch = &self.items[slot.batch];
-        store_contact(self, k, slot, batch.h.0[slot.lane], s, events)
+        store_contact(self, extra, k, slot, batch.h.0[slot.lane], s, events)
     }
 }
 
@@ -314,7 +318,7 @@ impl<const W: usize> Pack<W> {
                         };
                         let b = &contacts(slot.group).items[slot.batch];
                         let (first, cold) =
-                            contacts(slot.group).patch(slot.batch, slot.first_patch);
+                            contacts(slot.group).patch(&self.extra, slot.batch, slot.first_patch);
                         let i = slot.lane;
                         let ok = slot.write(first, cold, b.h.0[i], w);
                         slot.valid = Some(ok);
@@ -359,7 +363,7 @@ impl<const W: usize> Pack<W> {
         if ordered {
             for &k in &plan.contact_order {
                 let slot = self.reverse[k];
-                contacts(slot.group).store(slot, k, s, events)?;
+                contacts(slot.group).store(&self.extra, slot, k, s, events)?;
             }
         }
         if effects {
@@ -450,6 +454,7 @@ fn finish_projection_keeps_separated_warm_lane_out_of_events_and_digest() {
             for i in 0..W {
                 store_contact(
                     &patches,
+                    &ExtraArena::default(),
                     start + i,
                     Writeback {
                         lane: i,

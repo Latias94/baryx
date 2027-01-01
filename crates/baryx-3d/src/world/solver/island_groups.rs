@@ -284,7 +284,40 @@ pub(super) struct IslandGroup<const W: usize> {
     pub(super) spherical: Storage<W, Anchors<W>>,
     pub(super) joints: Storage<W, Joints<W>>,
     pub(super) runs: Vec<Run>,
+    contact_work: Vec<Work<'static, W, Patches<W>>>,
+    spherical_work: Vec<Work<'static, W, Anchors<W>>>,
+    joint_work: Vec<Work<'static, W, Joints<W>>>,
     pub(super) error: Option<PhysicsError>,
+}
+
+impl<const W: usize> IslandGroup<W> {
+    // Only independent static contacts can enter the fused kernel. Its
+    // interface takes owned columns, so lend it one stripe's scratch.
+    pub(super) fn fused_capacity(&self, cfg: SolverConfig) -> usize {
+        if self.contacts.arena.count != 0
+            && cfg.enable_warm_starting
+            && !cfg.enable_determinism_log
+            && self.spherical.len == 0
+            && self.joints.len == 0
+            && self.contacts.items[..self.contacts.len]
+                .iter()
+                .all(|b| !is_dynamic_state(b.states.0[0]) || !is_dynamic_state(b.states.1[0]))
+        {
+            self.contacts.arena.count
+        } else {
+            0
+        }
+    }
+    pub(super) fn reserve_refresh(
+        &mut self,
+        contacts: usize,
+        spherical: usize,
+        joints: usize,
+    ) -> Res {
+        reserve(&mut self.contact_work, contacts)?;
+        reserve(&mut self.spherical_work, spherical)?;
+        reserve(&mut self.joint_work, joints)
+    }
 }
 
 impl<const W: usize> PartitionedIslandPlan<W> {
@@ -528,6 +561,8 @@ where
         tracks: &Tracks,
         combiners: hooks::MaterialCombiners,
         level: SimdLevel,
+        mut extra: ExtraSlices<'_, W>,
+        scratch: &mut ExtraArena<W>,
     ) -> Res {
         let awake = &s.sets.awake_set;
         let cfg = s.config;
@@ -553,8 +588,8 @@ where
         }
         let mut endpoint = prep.batch_endpoints();
         macro_rules! prepare {
-            ($storage:ident,$bind:ident) => {
-                for mut batch in self.$storage.$bind(0..self.$storage.len) {
+            ($batches:expr) => {
+                for mut batch in $batches {
                     if !broad.override_pool.is_empty() {
                         self.modified |= batch.prepare::<P, true>(
                             s,
@@ -585,12 +620,50 @@ where
         }
         // Only groups that consume an override must opt out of the fused solver.
         self.modified = false;
-        prepare!(contacts, work);
-        prepare!(spherical, anchor_work);
-        prepare!(joints, anchor_work);
-        <Width<W> as LaneDispatch<W>>::solve_island_group(level, self, cfg, paths, sample);
+        let use_scratch = self.fused_capacity(cfg) != 0;
+        let columns = if use_scratch {
+            scratch.slices()
+        } else {
+            extra.reborrow()
+        };
+        prepare!(self.contacts.work_in(0..self.contacts.len, columns));
+        prepare!(self.spherical.anchor_work(0..self.spherical.len));
+        prepare!(self.joints.anchor_work(0..self.joints.len));
+        self.fused_states = 0;
+        if use_scratch || extra.hot.is_empty() {
+            if use_scratch {
+                ::core::mem::swap(&mut self.contacts.arena.extra, scratch);
+            }
+            <Width<W> as LaneDispatch<W>>::fuse(level, self, cfg);
+            if use_scratch {
+                ::core::mem::swap(&mut self.contacts.arena.extra, scratch);
+                // Return every live column, including any unfused batches
+                // still needed by the staged passes and ordered writeback.
+                for batch in &self.contacts.items[..self.contacts.len] {
+                    let span = batch.data.range();
+                    extra.hot[span.clone()]
+                        .swap_with_slice(&mut scratch.extra_patches[span.clone()]);
+                    extra.cold[span.clone()].swap_with_slice(&mut scratch.extra_cold[span]);
+                }
+            }
+            if self.fused_states.count_ones() as usize == self.states.len() {
+                return Ok(());
+            }
+        }
+        solve_prepared(level, self, cfg, paths, sample, extra);
         Ok(())
     }
+}
+
+pub(super) struct LocalRows<'a, const W: usize> {
+    contacts: WorkList<'a, W, Patches<W>>,
+    spherical: WorkList<'a, W, Anchors<W>>,
+    joints: WorkList<'a, W, Joints<W>>,
+    runs: &'a [Run],
+    states: &'a mut [BodyState3d],
+    fused_states: u128,
+    cfg: SolverConfig,
+    paths: &'a crate::path::PathRegistry,
 }
 
 fn solve_prepared<const W: usize>(
@@ -599,15 +672,7 @@ fn solve_prepared<const W: usize>(
     cfg: SolverConfig,
     paths: &crate::path::PathRegistry,
     sample: bool,
-    run_pass: fn(
-        SimdLevel,
-        &mut IslandGroup<W>,
-        Pass,
-        u32,
-        u32,
-        SolverConfig,
-        &crate::path::PathRegistry,
-    ),
+    extra: ExtraSlices<'_, W>,
 ) where
     Width<W>: LaneDispatch<W>,
 {
@@ -616,8 +681,29 @@ fn solve_prepared<const W: usize>(
         .any(|b| b.bounce);
     let steps = group.budgets.iter().map(|r| r.steps).max().unwrap_or(0);
     let iters = group.budgets.iter().map(|r| r.iters).max().unwrap_or(1);
+    // Each work list borrows a disjoint set of batches for the entire solve.
+    // Refresh and all passes reuse the same views across substeps.
+    let mut rows = LocalRows {
+        contacts: WorkList::reserved(
+            &mut group.contact_work,
+            group.contacts.work_in(0..group.contacts.len, extra),
+        ),
+        spherical: WorkList::reserved(
+            &mut group.spherical_work,
+            group.spherical.anchor_work(0..group.spherical.len),
+        ),
+        joints: WorkList::reserved(
+            &mut group.joint_work,
+            group.joints.anchor_work(0..group.joints.len),
+        ),
+        runs: &group.runs,
+        states: &mut group.states,
+        fused_states: group.fused_states,
+        cfg,
+        paths,
+    };
     for step in 0..steps {
-        for (i, (v, r)) in group.states.iter_mut().zip(&mut group.budgets).enumerate() {
+        for (i, (v, r)) in rows.states.iter_mut().zip(&mut group.budgets).enumerate() {
             if step < r.steps && group.fused_states & (1 << i) == 0 {
                 r.integrate_velocity(v);
                 if cfg.enable_sleeping && step + 1 == r.steps {
@@ -627,24 +713,31 @@ fn solve_prepared<const W: usize>(
         }
         if cfg.enable_restitution_propagation && bounce {
             for i in 0..cfg.restitution_iterations {
-                run_pass(level, group, Pass::Propagate, step, i, cfg, paths);
+                <Width<W> as LaneDispatch<W>>::local_pass(
+                    level,
+                    &mut rows,
+                    Pass::Propagate,
+                    step,
+                    i,
+                );
             }
         }
         if cfg.enable_warm_starting {
-            run_pass(level, group, Pass::Warm, step, 0, cfg, paths);
+            <Width<W> as LaneDispatch<W>>::local_pass(level, &mut rows, Pass::Warm, step, 0);
         }
         if step == 0 {
-            sanitize(&mut group.states);
+            sanitize(rows.states);
             if cfg.enable_determinism_log {
-                group.warm.clone_from(&group.states);
+                group.warm.clear();
+                group.warm.extend_from_slice(rows.states);
             }
         }
         for i in 0..iters {
-            run_pass(level, group, Pass::Push, step, i, cfg, paths);
+            <Width<W> as LaneDispatch<W>>::local_pass(level, &mut rows, Pass::Push, step, i);
         }
         let mut rotated = false;
         let mut offset = 0;
-        for (i, (v, r)) in group.states.iter_mut().zip(&mut group.budgets).enumerate() {
+        for (i, (v, r)) in rows.states.iter_mut().zip(&mut group.budgets).enumerate() {
             if step < r.steps && group.fused_states & (1 << i) == 0 {
                 if r.integrate_position(v) && r.rotating {
                     rotated |= r.refresh_inertia(v, step + 1);
@@ -658,54 +751,43 @@ fn solve_prepared<const W: usize>(
             }
         }
         if rotated {
-            for mut work in group.contacts.work(0..group.contacts.len) {
-                <Width<W> as LaneDispatch<W>>::refresh_contacts(
-                    level,
-                    &group.budgets,
-                    ::core::slice::from_mut(&mut work),
-                    step + 1,
-                );
+            macro_rules! refresh {
+                ($storage:ident, $dispatch:ident) => {
+                    if !rows.$storage.entries.is_empty() {
+                        <Width<W> as LaneDispatch<W>>::$dispatch(
+                            level,
+                            &group.budgets,
+                            &mut rows.$storage.entries,
+                            step + 1,
+                        );
+                    }
+                };
             }
-            for mut work in group.spherical.anchor_work(0..group.spherical.len) {
-                <Width<W> as LaneDispatch<W>>::refresh_spherical(
-                    level,
-                    &group.budgets,
-                    ::core::slice::from_mut(&mut work),
-                    step + 1,
-                );
-            }
-            for mut work in group.joints.anchor_work(0..group.joints.len) {
-                <Width<W> as LaneDispatch<W>>::refresh_joints(
-                    level,
-                    &group.budgets,
-                    ::core::slice::from_mut(&mut work),
-                    step + 1,
-                );
-            }
+            refresh!(contacts, refresh_contacts);
+            refresh!(spherical, refresh_spherical);
+            refresh!(joints, refresh_joints);
         }
         for i in 0..iters {
-            run_pass(level, group, Pass::Relax, step, i, cfg, paths);
+            <Width<W> as LaneDispatch<W>>::local_pass(level, &mut rows, Pass::Relax, step, i);
         }
         if bounce && !cfg.enable_restitution_propagation {
-            run_pass(level, group, Pass::Finish, step, 0, cfg, paths);
+            <Width<W> as LaneDispatch<W>>::local_pass(level, &mut rows, Pass::Finish, step, 0);
         }
-        run_pass(level, group, Pass::Finish, step, 1, cfg, paths);
+        <Width<W> as LaneDispatch<W>>::local_pass(level, &mut rows, Pass::Finish, step, 1);
     }
-    for (v, r) in group.states.iter_mut().zip(&group.budgets) {
+    for (v, r) in rows.states.iter_mut().zip(&group.budgets) {
         r.finish_motion(v);
     }
 }
 
 // Keep the gather and the arithmetic in the same target-feature boundary.
 // An out-of-line closure around batch.run would spill every AVX register.
-struct LocalPass<'a, const W: usize, const PASS: u8> {
-    group: &'a mut IslandGroup<W>,
+struct LocalPass<'a, 'work, const W: usize, const PASS: u8> {
+    group: &'a mut LocalRows<'work, W>,
     step: u32,
     iter: u32,
-    cfg: SolverConfig,
-    paths: &'a crate::path::PathRegistry,
 }
-impl<const W: usize, const PASS: u8> SimdDispatch for LocalPass<'_, W, PASS> {
+impl<const W: usize, const PASS: u8> SimdDispatch for LocalPass<'_, '_, W, PASS> {
     type Output = ();
     #[inline(always)]
     fn call<S: Simd>(self, s: S) {
@@ -717,15 +799,15 @@ impl<const W: usize, const PASS: u8> SimdDispatch for LocalPass<'_, W, PASS> {
             group: g,
             step,
             iter,
-            cfg,
-            paths,
         } = self;
-        let states = ::core::cell::Cell::from_mut(g.states.as_mut_slice()).as_slice_of_cells();
+        let cfg = g.cfg;
+        let paths = g.paths;
+        let states = ::core::cell::Cell::from_mut(&mut *g.states).as_slice_of_cells();
         let io = |indices| LocalIo { states, indices };
-        for r in &g.runs {
+        for r in g.runs {
             let range = r.first..r.end;
             if r.kind == Kind::Contact {
-                for mut b in g.contacts.work(range) {
+                for b in &mut g.contacts.entries[range] {
                     if independent_static::selected(b.batch, g.fused_states) {
                         continue;
                     }
@@ -757,7 +839,7 @@ impl<const W: usize, const PASS: u8> SimdDispatch for LocalPass<'_, W, PASS> {
             } else if PASS != Pass::Finish as u8 && PASS != Pass::Propagate as u8 {
                 macro_rules! joints {
                     ($storage:ident) => {
-                        for mut b in g.$storage.anchor_work(range) {
+                        for b in &mut g.$storage.entries[range] {
                             b.run(
                                 s,
                                 &mut io(b.batch.states.0),
@@ -793,7 +875,7 @@ fn run_local_w8<F: SimdDispatch<Output = ()>>(_level: SimdLevel, f: F) {
 }
 
 macro_rules! dispatch_local_pass {
-    ($runner:ident, $level:expr, $W:literal, $group:expr, $pass:expr, $step:expr, $iter:expr, $cfg:expr, $paths:expr) => {{
+    ($runner:ident, $level:expr, $W:literal, $group:expr, $pass:expr, $step:expr, $iter:expr) => {{
         macro_rules! go {
             ($phase:ident) => {
                 $runner(
@@ -802,8 +884,6 @@ macro_rules! dispatch_local_pass {
                         group: $group,
                         step: $step,
                         iter: $iter,
-                        cfg: $cfg,
-                        paths: $paths,
                     },
                 )
             };
@@ -818,77 +898,38 @@ macro_rules! dispatch_local_pass {
     }};
 }
 
-fn run_local_pass_4(
+pub(super) fn run_local_pass_4(
     level: SimdLevel,
-    group: &mut IslandGroup<4>,
+    group: &mut LocalRows<'_, 4>,
     pass: Pass,
     step: u32,
     iter: u32,
-    cfg: SolverConfig,
-    paths: &crate::path::PathRegistry,
 ) {
-    dispatch_local_pass!(run_local_w4, level, 4, group, pass, step, iter, cfg, paths);
+    dispatch_local_pass!(run_local_w4, level, 4, group, pass, step, iter);
 }
 
-pub(super) fn solve_island_group_4(
-    level: SimdLevel,
-    group: &mut IslandGroup<4>,
-    cfg: SolverConfig,
-    paths: &crate::path::PathRegistry,
-    sample: bool,
-) {
+pub(super) fn fuse_4(level: SimdLevel, group: &mut IslandGroup<4>, cfg: SolverConfig) {
     group.fused_states = independent_static::eligible(group, cfg);
     if group.fused_states != 0 {
         run_local_w4(
             level,
             independent_static::IndependentStaticBatch { group, cfg },
         );
-        if group.fused_states.count_ones() as usize == group.states.len() {
-            return;
-        }
     }
-    solve_prepared(level, group, cfg, paths, sample, run_local_pass_4);
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-fn run_local_pass_8(
-    _level: SimdLevel,
-    group: &mut IslandGroup<8>,
-    pass: Pass,
-    step: u32,
-    iter: u32,
-    cfg: SolverConfig,
-    paths: &crate::path::PathRegistry,
-) {
-    dispatch_local_pass!(
-        run_local_w8,
-        SimdLevel::Avx2,
-        8,
-        group,
-        pass,
-        step,
-        iter,
-        cfg,
-        paths
-    );
+pub(super) fn run_local_pass_8(group: &mut LocalRows<'_, 8>, pass: Pass, step: u32, iter: u32) {
+    dispatch_local_pass!(run_local_w8, SimdLevel::Avx2, 8, group, pass, step, iter);
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-pub(super) fn solve_island_group_8(
-    group: &mut IslandGroup<8>,
-    cfg: SolverConfig,
-    paths: &crate::path::PathRegistry,
-    sample: bool,
-) {
+pub(super) fn fuse_8(group: &mut IslandGroup<8>, cfg: SolverConfig) {
     group.fused_states = independent_static::eligible(group, cfg);
     if group.fused_states != 0 {
         run_local_w8(
             SimdLevel::Avx2,
             independent_static::IndependentStaticBatch { group, cfg },
         );
-        if group.fused_states.count_ones() as usize == group.states.len() {
-            return;
-        }
     }
-    solve_prepared(SimdLevel::Avx2, group, cfg, paths, sample, run_local_pass_8);
 }
