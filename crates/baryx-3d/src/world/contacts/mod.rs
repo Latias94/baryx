@@ -590,12 +590,25 @@ pub(super) struct WakeQueue {
     pub trees: Vec<usize>,
 }
 
-use geom::manifold::AxisHint;
+use geom::manifold::{AxisHint, HullFeature};
+
+impl<P: WorldPos3> State<P> {
+    pub(super) fn excludes_pair(
+        &self,
+        a: BodyId,
+        b: BodyId,
+        suppressed: &[(BodyId, BodyId)],
+    ) -> bool {
+        (!self.ignored.entries().is_empty() && self.ignored.contains(a, b))
+            || (!suppressed.is_empty() && suppressed.binary_search(&sorted(a, b)).is_ok())
+    }
+}
 
 #[derive(Clone, Copy)]
 struct AxisEntry {
     shapes: [ShapeId; 2],
     hint: AxisHint,
+    feature: HullFeature,
     pose_tag: Option<u32>,
 }
 

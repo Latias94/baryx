@@ -222,6 +222,26 @@ fn detect(w: &mut World3d) {
 }
 
 #[test]
+fn excluded_roots_skip_child_expansion_and_resume_in_key_order() {
+    let mut world = World3d::new();
+    let left = compound_body(&mut world, 6);
+    let right = compound_body(&mut world, 6);
+    detect(&mut world);
+    let keys = world.broad.candidates.clone();
+    assert_eq!(keys.len(), 6);
+    assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+    world.ignore_body_pair(left, right).unwrap();
+    detect(&mut world);
+    assert!(world.broad.candidates.is_empty());
+    world.remove_ignored_body_pair(left, right).unwrap();
+    detect(&mut world);
+    assert_eq!(world.broad.candidates, keys);
+    world.broad.suppressed.push(sorted(left, right));
+    world.refine_roots(0, &InlineScheduler).unwrap();
+    assert!(world.broad.candidates.is_empty());
+}
+
+#[test]
 fn contained_l_rotation_refines_the_unmoved_root_on_the_first_touching_tick() {
     let mut w = World3d::try_with_config(
         Vec3::ZERO,

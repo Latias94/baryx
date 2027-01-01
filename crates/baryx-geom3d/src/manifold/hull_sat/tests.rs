@@ -355,11 +355,11 @@ fn floor_b_preserves_the_winning_face_and_rejections() {
                 max_gap: 0.025,
                 error: 1e-4,
             };
-            let Ok(fa) = faces(s, a, b, ab, bounds, f32::NEG_INFINITY, &mut scratch) else {
+            let Ok(fa) = faces(s, a, b, ab, bounds, f32::NEG_INFINITY, &mut scratch, None) else {
                 continue;
             };
-            let baseline = faces(s, b, a, ba, bounds, f32::NEG_INFINITY, &mut scratch);
-            let pruned = faces(s, b, a, ba, bounds, fa.axis.gap, &mut scratch);
+            let baseline = faces(s, b, a, ba, bounds, f32::NEG_INFINITY, &mut scratch, None);
+            let pruned = faces(s, b, a, ba, bounds, fa.axis.gap, &mut scratch, None);
             assert_eq!(baseline.is_err(), pruned.is_err());
             let (Ok(full), Ok(fast)) = (baseline, pruned) else {
                 rejected += 1;
@@ -384,7 +384,7 @@ fn edge_query_cap_tiers_match_full_capacity_and_eager_transforms() {
     impl SimdDispatch for Query<'_> {
         type Output = Option<EdgeAxis>;
         fn call<S: Simd>(self, s: S) -> Self::Output {
-            self.0.run(s)
+            self.0.run(s, HullFeature::None)
         }
     }
     let h = ellipsoid(0.);
@@ -423,7 +423,7 @@ fn edge_query_cap_tiers_match_full_capacity_and_eager_transforms() {
                     error: 0.,
                 };
                 let expected = query
-                    .edge_query_cap::<_, NE>(baryx_foundation::simd::Scalar4Token)
+                    .edge_query_cap::<_, NE>(baryx_foundation::simd::Scalar4Token, None)
                     .map(key);
                 hits += usize::from(expected.is_some());
                 for &mode in MODES {
@@ -584,6 +584,71 @@ fn every_hint_preserves_gap_boundary_and_nearly_parallel_witnesses() {
     for i in [1, 5, 8] {
         check_hints(&h, ta, pose(i), 0.02);
         check_hints(&h, pose(i), ta, 0.02);
+    }
+}
+
+#[test]
+fn active_features_match_cold_sat_through_motion_and_stale_indices() {
+    let hull = ellipsoid(0.006);
+    let slab = Shape3d::Box(Box3d::try_new(Vec3::new(0.6, 1.2, 0.7)).unwrap());
+    for &mode in MODES {
+        let mut hint = AxisHint::None;
+        let mut feature = HullFeature::None;
+        let mut seen = [false; 3];
+        for (left, right) in [(&hull, &hull), (&slab, &hull), (&hull, &slab)] {
+            for step in 0..96 {
+                let mut transform = pose(step);
+                for delta in [0., 0., 0.0001, -0.02] {
+                    transform.p.x += delta;
+                    let query = |hint: &mut AxisHint, feature: &mut HullFeature| {
+                        crate::manifold::collide_hulls_cached(
+                            left,
+                            Transform3::IDENTITY,
+                            right,
+                            transform,
+                            0.025,
+                            mode,
+                            hint,
+                            feature,
+                        )
+                    };
+                    let expected = collide_shapes_3d(
+                        left,
+                        Transform3::IDENTITY,
+                        right,
+                        transform,
+                        0.025,
+                        SimdMode::Scalar4,
+                    );
+                    assert_bits(expected, query(&mut hint, &mut feature));
+                    if expected.point_count != 0 {
+                        match feature {
+                            HullFeature::Face { on_b, .. } => seen[usize::from(on_b)] = true,
+                            HullFeature::Edge { .. } => seen[2] = true,
+                            HullFeature::None => {}
+                        }
+                    }
+                    for mut stale in [
+                        HullFeature::Face {
+                            on_b: false,
+                            index: 0,
+                            support: 255,
+                            incident: 255,
+                        },
+                        HullFeature::Face {
+                            on_b: true,
+                            index: 255,
+                            support: 0,
+                            incident: 0,
+                        },
+                        HullFeature::Edge { a: 255, b: 255 },
+                    ] {
+                        assert_bits(expected, query(&mut AxisHint::None, &mut stale));
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, [true; 3]);
     }
 }
 

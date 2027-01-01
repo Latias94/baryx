@@ -71,6 +71,7 @@ impl NarrowBlock {
             .unwrap_or(AxisEntry {
                 shapes,
                 hint: AxisHint::None,
+                feature: HullFeature::None,
                 pose_tag: None,
             })
     }
@@ -192,6 +193,7 @@ impl NarrowBlock {
         hull_bounds: Option<&HullBounds>,
         static_tree: &Bvh4Tree3d,
         suppressed: &[(BodyId, BodyId)],
+        prefiltered: bool,
         filter: &dyn PureParallelContactFilter,
         clock: Option<fn() -> u64>,
         dt: f32,
@@ -212,14 +214,27 @@ impl NarrowBlock {
         self.penetration = 0.;
         self.manifolds.clear();
         let mode = s.config.simd_mode;
+        let mut previous = None;
+        let mut first_pose = None;
+        let mut rotation = geom::manifold::BoxRotation::default();
         for (slot, &key) in keys.iter().enumerate() {
             let (x, y) = key.shapes();
             let a = s.by_index(x);
             let c = s.by_index(y);
             let da = a.data();
             let dc = c.data();
-            let sa = s.slot(a.owner)?;
-            let sc = s.slot(c.owner)?;
+            let owners = (a.owner, c.owner);
+            let (sa, sc, ba, bc, excluded) = match previous {
+                Some((saved, pair)) if saved == owners => pair,
+                _ => {
+                    let sa = s.slot(a.owner)?;
+                    let sc = s.slot(c.owner)?;
+                    let excluded = !prefiltered && s.excludes_pair(a.owner, c.owner, suppressed);
+                    let pair = (sa, sc, s.sim(sa), s.sim(sc), excluded);
+                    previous = Some((owners, pair));
+                    pair
+                }
+            };
             let sensor = if da.is_sensor {
                 Some(0)
             } else if dc.is_sensor {
@@ -230,18 +245,23 @@ impl NarrowBlock {
             if (sensor.is_none()
                 && sa.body_type() != BodyType::Dynamic
                 && sc.body_type() != BodyType::Dynamic)
-                || !da.filter.matches(dc.filter)
-                || s.ignored.contains(a.owner, c.owner)
-                || (!suppressed.is_empty()
-                    && suppressed.binary_search(&sorted(a.owner, c.owner)).is_ok())
+                || excluded
+                || (!prefiltered && !da.filter.matches(dc.filter))
                 || !filter.should_collide(a.id, a.owner, da.user_data, c.id, c.owner, dc.user_data)
             {
                 continue;
             }
-            let ba = s.sim(sa);
-            let bc = s.sim(sc);
-            let anchor = contact_origin(ba, da, bc, dc);
-            let ta = pose(ba, anchor, da);
+            let (anchor, ta) = match first_pose {
+                Some((id, frame)) if id == x => frame,
+                _ => {
+                    let anchor = contact_origin(ba, da, bc, dc);
+                    let frame = (anchor, pose(ba, anchor, da));
+                    if !matches!(da.shape.baked(), Shape3d::HalfSpace(_)) {
+                        first_pose = Some((x, frame));
+                    }
+                    frame
+                }
+            };
             let tc = pose(bc, anchor, dc);
             let limit = if sensor.is_some() {
                 0.0
@@ -456,8 +476,16 @@ impl NarrowBlock {
                             patch
                         } else {
                             let begin = clock.map_or(0, |now| now());
-                            let mut m =
-                                general_contact(left, ta, right, tc, limit, mode, &mut axis.hint);
+                            let mut m = general_contact(
+                                left,
+                                ta,
+                                right,
+                                tc,
+                                limit,
+                                mode,
+                                &mut axis.hint,
+                                &mut rotation,
+                            );
                             if let Some(now) = clock {
                                 self.box_nanos += now().saturating_sub(begin);
                                 self.box_pairs += 1;
@@ -488,9 +516,10 @@ impl NarrowBlock {
                         self.manifolds.push(m);
                     }
                 }
-                (Shape3d::ConvexHull(_), Shape3d::ConvexHull(_)) => {
+                (Shape3d::ConvexHull(_), Shape3d::ConvexHull(_) | Shape3d::Box(_))
+                | (Shape3d::Box(_), Shape3d::ConvexHull(_)) => {
                     let mut axis = self.axis(slot, ids);
-                    let m = geom::manifold::collide_hulls_with_hint(
+                    let m = geom::manifold::collide_hulls_cached(
                         left,
                         ta,
                         right,
@@ -498,6 +527,7 @@ impl NarrowBlock {
                         limit,
                         mode,
                         &mut axis.hint,
+                        &mut axis.feature,
                     );
                     if cached {
                         self.axes.resize(BLOCK, None);
@@ -704,6 +734,7 @@ impl NarrowBlock {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn general_contact(
     a: &Shape3d,
     ta: Transform3,
@@ -712,9 +743,10 @@ pub(super) fn general_contact(
     limit: f32,
     mode: SimdMode,
     hint: &mut AxisHint,
+    rotation: &mut geom::manifold::BoxRotation,
 ) -> Manifold3d {
     if let (Shape3d::Box(x), Shape3d::Box(y)) = (a, b) {
-        let m = geom::manifold::collide_boxes_with_hint(*x, ta, *y, tb, limit, hint);
+        let m = geom::manifold::collide_boxes_cached(*x, ta, *y, tb, limit, hint, rotation);
         // For coplanar co-rotated boxes, clipping can round a boundary witness
         // away in one reference frame. Check the opposite face before rejecting it.
         if m.point_count == 0 && ta.q == tb.q && ta.q != Quat::IDENTITY {
