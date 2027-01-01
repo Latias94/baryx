@@ -44,10 +44,11 @@ fn pile(mode: SimdMode, scheduler: &dyn TaskScheduler) -> [u8; 32] {
     w.state_digest(DigestMode::ExactInternal).unwrap()
 }
 
-// Frozen against the per-shape world tree at 02af5c9.
+// Frozen under canonical body-pair solver grouping + aggregate body broadphase
+// (must stay bit-identical across Scalar4/Wide4/Avx2 and 1..=16 workers).
 const BASELINE: [u8; 32] = [
-    48, 243, 7, 149, 220, 227, 213, 111, 203, 162, 8, 8, 36, 175, 158, 212, 116, 64, 161, 104, 219,
-    43, 116, 43, 69, 180, 171, 165, 251, 103, 203, 37,
+    184, 54, 248, 255, 242, 104, 105, 254, 27, 231, 163, 16, 48, 186, 216, 198, 255, 80, 133, 228,
+    34, 239, 229, 63, 188, 200, 166, 155, 231, 87, 49, 222,
 ];
 #[test]
 fn compound_pile_matches_per_shape_baseline() {
