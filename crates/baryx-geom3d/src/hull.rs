@@ -677,6 +677,17 @@ impl ConvexHull3d {
 
     #[inline(always)]
     pub(crate) fn support_index_with_simd<S: Simd>(&self, s: S, d: Vec3) -> usize {
+        self.support_projection::<S, false>(s, d).1
+    }
+
+    // Preserve the full projection for SAT and the first winning vertex for
+    // the probe and incident-face walk. Equal values keep the earlier tag.
+    #[inline(always)]
+    pub(crate) fn support_projection<S: Simd, const SAT: bool>(
+        &self,
+        s: S,
+        d: Vec3,
+    ) -> (f32, usize) {
         debug_assert!(self.vertices.len() <= 128);
         let mut best = s.splat_f32(f32::NEG_INFINITY);
         // Compare full projections before tagging. Embedding directly into a projection
@@ -687,14 +698,21 @@ impl ConvexHull3d {
             let dot = self.vertex_dots(s, i, d);
             let take = s.cmp_gt(dot, best);
             tags = s.select(take, s.embed_index(bias, i as u32), tags);
-            best = s.select(take, dot, best);
+            // SAT must use exactly the same max operation as support_max_dot,
+            // including the last operand on a tie. Tags still select the first.
+            best = if SAT {
+                s.max(best, dot)
+            } else {
+                s.select(take, dot, best)
+            };
         }
         let max = horizontal_max(s, best);
-        s.min_index(s.select(
+        let index = s.min_index(s.select(
             s.cmp_eq(best, s.splat_f32(max)),
             tags,
             s.splat_f32(f32::INFINITY),
-        )) as usize
+        )) as usize;
+        (max, index)
     }
 
     /// Maximizes the local dot product, taking the first vertex on exact ties.

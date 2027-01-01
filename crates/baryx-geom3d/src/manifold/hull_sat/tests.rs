@@ -252,6 +252,9 @@ fn support_max_dot_matches_indexed_and_scalar_projections() {
     impl SimdDispatch for Project<'_> {
         type Output = (u32, usize);
         fn call<S: Simd>(self, s: S) -> Self::Output {
+            let (dot, index) = self.0.support_projection::<S, true>(s, self.1);
+            assert_eq!(dot.to_bits(), self.0.support_max_dot(s, self.1).to_bits());
+            assert_eq!(index, self.0.support_index_with_simd(s, self.1));
             (
                 self.0.support_max_dot(s, self.1).to_bits(),
                 self.0.support_index_with_simd(s, self.1),
@@ -352,13 +355,13 @@ fn floor_b_preserves_the_winning_face_and_rejections() {
                 max_gap: 0.025,
                 error: 1e-4,
             };
-            let Some(fa) = faces(s, a, b, ab, bounds, f32::NEG_INFINITY, &mut scratch) else {
+            let Ok(fa) = faces(s, a, b, ab, bounds, f32::NEG_INFINITY, &mut scratch) else {
                 continue;
             };
             let baseline = faces(s, b, a, ba, bounds, f32::NEG_INFINITY, &mut scratch);
             let pruned = faces(s, b, a, ba, bounds, fa.axis.gap, &mut scratch);
-            assert_eq!(baseline.is_none(), pruned.is_none());
-            let (Some(full), Some(fast)) = (baseline, pruned) else {
+            assert_eq!(baseline.is_err(), pruned.is_err());
+            let (Ok(full), Ok(fast)) = (baseline, pruned) else {
                 rejected += 1;
                 continue;
             };
@@ -510,4 +513,155 @@ fn translated_hull_with_more_than_64_faces_matches_world_axes() {
             }
         }
     }
+}
+
+fn check_hints(shape: &Shape3d, ta: Transform3, tb: Transform3, limit: f32) -> Manifold3d {
+    use crate::manifold::{collide_boxes_with_hint, collide_hulls_with_hint};
+    let expected = collide_shapes_3d(shape, ta, shape, tb, limit, SimdMode::Scalar4);
+    for &mode in MODES {
+        let query = |hint: &mut AxisHint| match shape {
+            Shape3d::Box(b) => collide_boxes_with_hint(*b, ta, *b, tb, limit, hint),
+            _ => collide_hulls_with_hint(shape, ta, shape, tb, limit, mode, hint),
+        };
+        let mut hint = AxisHint::None;
+        assert_bits(expected, query(&mut hint));
+        assert_bits(expected, query(&mut hint));
+        for i in 0..=u8::MAX {
+            for mut wrong in [AxisHint::FaceA(i), AxisHint::FaceB(i)] {
+                assert_bits(expected, query(&mut wrong));
+                if expected.point_count != 0 {
+                    assert_eq!(wrong, AxisHint::None);
+                }
+            }
+        }
+    }
+    expected
+}
+
+#[test]
+fn every_hint_preserves_gap_boundary_and_nearly_parallel_witnesses() {
+    let ta = Transform3::IDENTITY;
+    let h = Vec3::splat(0.5);
+    for shape in [
+        Shape3d::ConvexHull(ConvexHull3d::from_box(h).unwrap().into()),
+        Shape3d::Box(Box3d::try_new(h).unwrap()),
+    ] {
+        // 3.5 and 2.5 have the same ulp, and both subtractions are exact.
+        for distance in [3.5_f32.next_down(), 3.5, 3.5_f32.next_up()] {
+            let tb = Transform3 {
+                p: Vec3::X * distance,
+                ..ta
+            };
+            let m = check_hints(&shape, ta, tb, 2.5);
+            assert_eq!(m.point_count != 0, distance <= 3.5);
+            if distance > 3.5 {
+                let mut hint = AxisHint::None;
+                if let Shape3d::Box(b) = shape {
+                    crate::manifold::collide_boxes_with_hint(b, ta, b, tb, 2.5, &mut hint);
+                } else {
+                    crate::manifold::collide_hulls_with_hint(
+                        &shape,
+                        ta,
+                        &shape,
+                        tb,
+                        2.5,
+                        SimdMode::Scalar4,
+                        &mut hint,
+                    );
+                }
+                assert!(matches!(hint, AxisHint::FaceA(_)));
+            }
+        }
+        for angle in [1e-7, 1e-4, 0.013] {
+            let tb = Transform3 {
+                p: Vec3::new(0.999, 0.02, 0.17),
+                q: Quat::from_axis_angle(Vec3::Y, angle),
+            };
+            assert!(check_hints(&shape, ta, tb, 0.02).point_count > 0);
+        }
+    }
+    let h = ellipsoid(0.006);
+    for i in [1, 5, 8] {
+        check_hints(&h, ta, pose(i), 0.02);
+        check_hints(&h, pose(i), ta, 0.02);
+    }
+}
+
+#[test]
+fn face_certificate_requires_both_the_pruning_bound_and_verified_gap() {
+    let s = baryx_foundation::simd::Scalar4Token;
+    let shape = Shape3d::ConvexHull(ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap().into());
+    let mut ca = [Vec3::ZERO; 8];
+    let mut cb = ca;
+    let a = solid(&shape, Transform3::IDENTITY, &mut ca);
+    let tf = Transform3 {
+        p: Vec3::X * 1.25,
+        ..Transform3::IDENTITY
+    };
+    let b = solid(&shape, tf, &mut cb);
+    let ab = Frame {
+        p: tf.p,
+        r: Mat3::IDENTITY,
+    };
+    let face = (0..a.poly.face_count())
+        .find(|&i| a.poly.local_normal(i) == Vec3::X)
+        .unwrap() as u8;
+    let bounds = FaceBounds {
+        max_gap: 0.125,
+        radius_bound: 1.125,
+        error: 0.25,
+    };
+    assert!(bounds.rejects(s, a, b, ab, face));
+    assert!(
+        !FaceBounds {
+            radius_bound: 1.125_f32.next_up(),
+            ..bounds
+        }
+        .rejects(s, a, b, ab, face)
+    );
+    assert!(
+        !FaceBounds {
+            radius_bound: 0.,
+            max_gap: 0.25,
+            ..bounds
+        }
+        .rejects(s, a, b, ab, face)
+    );
+    for invalid in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+        assert!(
+            !FaceBounds {
+                radius_bound: invalid,
+                ..bounds
+            }
+            .rejects(s, a, b, ab, face)
+        );
+        assert!(
+            !FaceBounds {
+                max_gap: invalid,
+                ..bounds
+            }
+            .rejects(s, a, b, ab, face)
+        );
+    }
+}
+
+#[test]
+fn triangular_hull_clipping_matches_original_capacity() {
+    use super::super::sat::clip_incident;
+    let h = ellipsoid(0.006);
+    let a = Poly::new(&h, Transform3::IDENTITY, SimdMode::Scalar4).unwrap();
+    let mut count = 0;
+    for i in 0..32 {
+        let b = Poly::new(&h, pose(i), SimdMode::Scalar4).unwrap();
+        for index in 0..a.face_count() {
+            let n = a.local_normal(index);
+            let face = FaceAxis { index, n, gap: 0. };
+            let incident = b.find_incident_face(n);
+            let small = clip_incident::<8>(a, b, face, 0.025, None, false, incident);
+            let original = clip_incident::<16>(a, b, face, 0.025, None, false, incident);
+            assert_bits(original, small);
+            count += usize::from(original.point_count != 0);
+        }
+    }
+    assert!(count > 0);
 }

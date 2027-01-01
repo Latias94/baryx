@@ -464,6 +464,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     pub(super) fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<CowPools>) -> Res {
         let snap_s = snap.state();
+        self.broad.clear_sat_cache();
         // Transactions can reuse the aborted publication's epoch on the next edit.
         self.static_query.invalidate();
         // Packed lane indices belong to the old dense directory, even on a

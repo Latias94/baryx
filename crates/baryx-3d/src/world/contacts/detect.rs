@@ -1,8 +1,124 @@
 use super::*;
 
+impl HullBounds {
+    fn reserve(&mut self, shapes: usize) -> Res {
+        reserve(&mut self.slots, shapes)?;
+        reserve(&mut self.active, shapes)
+    }
+
+    fn prepare<P: WorldPos3>(
+        &mut self,
+        s: &State<P>,
+        keys: &[PairKey],
+        scheduler: &dyn TaskScheduler,
+    ) -> Res {
+        self.active.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.clear();
+            self.epoch = 1;
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if self.slots.len() < s.shapes.len() {
+            self.reserve(s.shapes.len())?;
+            self.slots.resize(s.shapes.len(), (0, 0));
+        }
+        for key in keys {
+            let (x, y) = key.shapes();
+            for id in [x, y] {
+                let (epoch, slot) = &mut self.slots[id as usize];
+                if *epoch == self.epoch {
+                    continue;
+                }
+                *epoch = self.epoch;
+                if matches!(s.by_index(id).data().shape.baked(), Shape3d::ConvexHull(_)) {
+                    *slot = self.active.len() as u32;
+                    self.active.push((id, [DVec3::ZERO; 2]));
+                }
+            }
+        }
+        for_each_dense_chunk(
+            &mut self.active,
+            64,
+            TaskKind::NarrowPhaseCollide,
+            scheduler,
+            |_, chunk| {
+                for (id, bounds) in chunk {
+                    let sh = s.by_index(*id);
+                    let d = sh.data();
+                    if let Shape3d::ConvexHull(h) = d.shape.baked()
+                        && let Ok(slot) = s.slot(sh.owner)
+                    {
+                        *bounds = h.rotated_bounds(s.sim(slot).rotation * d.local_transform.q);
+                    }
+                }
+            },
+        )
+    }
+}
+
 impl Broad {
+    pub(in crate::world) fn clear_sat_cache(&mut self) {
+        self.hull_bounds.active.clear();
+        for block in &mut self.blocks[..self.sat_keys.len().div_ceil(BLOCK)] {
+            block.axes.clear();
+            block.boxes.clear();
+        }
+        self.sat_keys.clear();
+    }
+
+    fn move_sat(&mut self, from: usize, to: Option<usize>) {
+        let src = &mut self.blocks[from / BLOCK];
+        let axis = src.axes.get_mut(from % BLOCK).and_then(Option::take);
+        let memo = src.boxes.get_mut(from % BLOCK).and_then(Option::take);
+        if let Some(i) = to {
+            let dst = &mut self.blocks[i / BLOCK];
+            if axis.is_some() {
+                dst.axes.resize(BLOCK, None);
+                dst.axes[i % BLOCK] = axis;
+            }
+            if memo.is_some() {
+                dst.boxes.resize(BLOCK, None);
+                dst.boxes[i % BLOCK] = memo;
+            }
+        }
+    }
+
+    // Matching indices are monotone in both sorted lists. Left moves can be
+    // consumed in order, right moves in reverse, without staging whole patches.
+    pub(super) fn remap_sat(&mut self) {
+        if self.sat_keys.is_empty() || self.sat_keys == self.candidates {
+            return;
+        }
+        let mut new = 0;
+        for old in 0..self.sat_keys.len() {
+            let key = self.sat_keys[old];
+            while self.candidates.get(new).is_some_and(|&k| k < key) {
+                new += 1;
+            }
+            if self.candidates.get(new) != Some(&key) {
+                self.move_sat(old, None);
+                continue;
+            }
+            if new < old {
+                self.move_sat(old, Some(new));
+            }
+            if new > old {
+                self.right_shifts.push((old, new));
+            }
+            new += 1;
+        }
+        while let Some((old, new)) = self.right_shifts.pop() {
+            self.move_sat(old, Some(new));
+        }
+        self.sat_keys.clone_from(&self.candidates);
+    }
+
     // Keep the persistent pair table and dirty proxy lists for the retry.
     pub(in crate::world) fn discard_step_scratch(&mut self) {
+        self.clear_sat_cache();
         self.candidates.clear();
         self.candidate_mask.clear();
         self.moved.clear();
@@ -72,6 +188,8 @@ impl Broad {
                 seams
                     .try_reserve_exact(BLOCK)
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut axes = Vec::new();
+                reserve(&mut axes, BLOCK)?;
                 let mut boxes = Vec::new();
                 reserve(&mut boxes, BLOCK)?;
                 let mut triangle_cache = Vec::new();
@@ -90,6 +208,7 @@ impl Broad {
                     hooked_hits,
                     seams,
                     boxes,
+                    axes,
                     triangle_cache,
                     ..Default::default()
                 });
@@ -111,6 +230,10 @@ impl Broad {
         reserve(&mut self.retiring, pairs)?;
         reserve(&mut self.transitions, pairs)?;
         reserve(&mut self.wakes.sets, pairs.min(256))?;
+        // The moved-proxy list is reserved to the world's shape budget.
+        self.hull_bounds.reserve(self.moved.capacity())?;
+        reserve(&mut self.sat_keys, pairs)?;
+        reserve(&mut self.right_shifts, pairs)?;
         reserve(&mut self.mesh_cache_keys, pairs)?;
         reserve(&mut self.mesh_cache_scratch, pairs)?;
         Ok(n)
@@ -181,6 +304,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         b.preview.collide(
                             s,
                             ::core::slice::from_ref(key),
+                            None,
                             self.layers.static_tree.committed(),
                             &b.suppressed,
                             filter,
@@ -451,6 +575,9 @@ impl<P: WorldPos3> World3dCore<P> {
             let s = &mut self.s;
             b.sync_suppressed(&s.links);
             let n = b.partition(b.candidates.len())?;
+            b.remap_sat();
+            b.hull_bounds.prepare(s, &b.candidates, scheduler)?;
+            let hull_bounds = &b.hull_bounds;
             if b.has_mesh_cache && b.mesh_cache_keys != b.candidates {
                 // Remap persistent TriMesh candidate caches by PairKey so candidate
                 // insertions/removals never thrash QBVH4 caches on slot shifts.
@@ -503,7 +630,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 2
             };
             let offsets = &b.offsets;
-            for_each_dense_chunk(
+            let collision = for_each_dense_chunk(
                 &mut b.blocks[..n],
                 block_chunk,
                 TaskKind::NarrowPhaseCollide,
@@ -517,6 +644,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             .collide(
                                 s,
                                 &keys[lo..hi],
+                                Some(hull_bounds),
                                 self.layers.static_tree.committed(),
                                 suppressed,
                                 filter,
@@ -533,7 +661,12 @@ impl<P: WorldPos3> World3dCore<P> {
                             );
                     }
                 },
-            )?;
+            );
+            // Register even partially processed blocks so an aborted step clears them.
+            if b.sat_keys.is_empty() && b.blocks[..n].iter().any(|block| !block.axes.is_empty()) {
+                b.sat_keys.clone_from(&b.candidates);
+            }
+            collision?;
             if !b.has_mesh_cache && b.blocks[..n].iter().any(|block| block.has_mesh) {
                 b.has_mesh_cache = true;
                 b.mesh_cache_keys.clone_from(&b.candidates);

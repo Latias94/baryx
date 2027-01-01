@@ -583,6 +583,23 @@ pub(super) struct WakeQueue {
     pub trees: Vec<usize>,
 }
 
+use geom::manifold::AxisHint;
+
+#[derive(Clone, Copy)]
+struct AxisEntry {
+    shapes: [ShapeId; 2],
+    hint: AxisHint,
+}
+
+// Only the shape-to-slot directory follows the high water mark. The expensive
+// f64 scans are dense and shared read-only by all blocks in this pass.
+#[derive(Default)]
+struct HullBounds {
+    epoch: u32,
+    slots: Vec<(u32, u32)>,
+    active: Vec<(u32, [DVec3; 2])>,
+}
+
 pub(super) struct Broad {
     pub link_order: LinkOrder,
     pub contact_index: ContactIndex,
@@ -598,6 +615,9 @@ pub(super) struct Broad {
     pub query_chunks: Box<[Vec<(u32, u32)>]>,
     pub moved: Vec<u32>,
     blocks: Vec<NarrowBlock>,
+    hull_bounds: HullBounds,
+    sat_keys: Vec<PairKey>,
+    right_shifts: Vec<(usize, usize)>,
     has_mesh_cache: bool,
     mesh_cache_keys: Vec<PairKey>,
     mesh_cache_scratch: Vec<(PairKey, [ShapeId; 2], geom::trimesh::MeshCandidateCache3d)>,
@@ -654,6 +674,9 @@ impl Default for Broad {
             query_chunks: query_chunks.into_boxed_slice(),
             moved: Vec::new(),
             blocks: Vec::new(),
+            hull_bounds: Default::default(),
+            sat_keys: Vec::new(),
+            right_shifts: Vec::new(),
             has_mesh_cache: false,
             mesh_cache_keys: Vec::new(),
             mesh_cache_scratch: Vec::new(),
