@@ -2,8 +2,8 @@
 //!
 //! With kinematic containment enabled, first project moving walls at the proposed
 //! poses. Handle simultaneous gap closures in the boundary layer directly, without
-//! building a dynamic sweep tree. Only carries, fast support contacts and actual
-//! wall corrections start propagation. Recheck the walls after each dynamic pass
+//! building a dynamic sweep tree. Carries, fast support contacts and actual
+//! position corrections start propagation. Recheck the walls after each dynamic pass
 //! so a last-iteration push cannot leave the boundary unchecked.
 //!
 //! The bounded projection adjusts positions only. Disabling it leaves ordinary
@@ -22,9 +22,11 @@ pub(super) struct CarriedFrontier {
     next_mask: Vec<bool>,
     next_list: Vec<usize>,
     pub(super) far: Vec<usize>,
-    endpoints: Vec<Aabb2>,
+    endpoints: Vec<Option<Aabb2>>,
+    closure_mask: Vec<bool>,
+    pub(super) closure_visitors: Vec<u32>,
     intervals: Vec<(u32, Aabb2)>,
-    wall_pairs: Vec<(u32, u32)>,
+    pub(super) wall_pairs: Vec<(u32, u32)>,
 }
 
 impl CarriedFrontier {
@@ -40,7 +42,9 @@ impl CarriedFrontier {
         reserve_vec(&mut self.next_list, bodies)?;
         reserve_vec(&mut self.far, bodies)?;
         reserve_vec(&mut self.endpoints, shapes)?;
-        reserve_vec(&mut self.intervals, shapes.max(pairs))?;
+        reserve_vec(&mut self.closure_mask, shapes)?;
+        reserve_vec(&mut self.closure_visitors, shapes)?;
+        reserve_vec(&mut self.intervals, shapes)?;
         reserve_vec(&mut self.wall_pairs, pairs)?;
         Ok(())
     }
@@ -313,7 +317,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     fn gather_frontier_pairs(
         &self,
-        state: &CarriedFrontier,
+        state: &mut CarriedFrontier,
         filter: &dyn PureParallelContactFilter,
         has_hooks: bool,
         out: &mut Vec<(u32, u32)>,
@@ -324,11 +328,12 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             while let Some(sa) = self.shapes.get(a as usize) {
                 let next_shape = sa.next_body_shape;
                 if sa.alive && !sa.is_sensor && sa.one_way.is_none() {
-                    let aabb_a = state.endpoints[a as usize];
+                    let aabb_a =
+                        *state.endpoints[a as usize].get_or_insert_with(|| self.swept_bounds(sa));
                     let search_a = Aabb2::new(aabb_a.min - reach, aabb_a.max + reach);
                     // Dynamic neighbors overlapping this frontier body's end pose.
                     let mut check_dynamic = |b: u32| {
-                        if a == b || !aabb_a.intersects(state.endpoints[b as usize]) {
+                        if a == b {
                             return;
                         }
                         let sb = &self.shapes[b as usize];
@@ -338,6 +343,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             || sb.one_way.is_some()
                             || !is_dynamic_state(self.solver_scratch.body_to_encoded[bi_b])
                             || self.is_bullet(bi_b)
+                            || !aabb_a.intersects(
+                                *state.endpoints[b as usize]
+                                    .get_or_insert_with(|| self.swept_bounds(sb)),
+                            )
                         {
                             return;
                         }
@@ -452,6 +461,49 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
 
+    // Keep direct contacts per wall. A boundary fixture only needs one eligible
+    // wall to participate in the closure join, even for overlapping subshapes.
+    fn gather_wall_visitors(
+        &self,
+        state: &mut CarriedFrontier,
+        filter: &dyn PureParallelContactFilter,
+        hooks: bool,
+        skin: f32,
+    ) -> Result<(), PhysicsError> {
+        for a in state.closure_visitors.drain(..) {
+            state.closure_mask[a as usize] = false;
+        }
+        let shapes = self.shapes.len();
+        reserve_vec(&mut state.closure_mask, shapes)?;
+        state.closure_mask.resize(shapes, false);
+        reserve_vec(&mut state.closure_visitors, shapes)?;
+        let mut result = Ok(());
+        self.visit_moving_walls(skin, &mut state.far, true, |leaf, a, direct| {
+            let marked = &mut state.closure_mask[a as usize];
+            if result.is_err() || (*marked && !direct) {
+                return;
+            }
+            let key = ContactKey2d::new(a, leaf.shape_id);
+            if self.allowed_pair(key, filter).is_none()
+                || (hooks && self.disabled_pairs.binary_search(&key).is_ok())
+            {
+                return;
+            }
+            if !*marked {
+                *marked = true;
+                state.closure_visitors.push(a);
+            }
+            if direct && self.near_kinematic(&self.shapes[a as usize], leaf, None, Vec2::ZERO) {
+                if state.wall_pairs.try_reserve(1).is_err() {
+                    result = Err(PhysicsError::CapacityExceeded);
+                    return;
+                }
+                state.wall_pairs.push((key.shape_a, key.shape_b));
+            }
+        });
+        result
+    }
+
     // Closing speeds can add across a gap larger than the speculative skin.
     // Join end intervals once, without dynamic BVH queries. Only genuinely
     // closing pairs are projected, and none are promoted merely for moving.
@@ -463,48 +515,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         skin: f32,
         pairs: &mut Vec<(u32, u32)>,
     ) {
+        // The union chooses the sweep axis only. Membership comes exclusively
+        // from individual moving walls, regardless of the current frontier.
         let mut region = empty_aabb();
-        for leaf in &self.recasts.extra.kinematic_leaves {
-            if leaf.moving {
-                region = region.union(leaf.swept_aabb);
-            }
-        }
         state.intervals.clear();
-        if state.frontier.is_empty() {
-            // No active carry. Only join visitors already returned by the wall
-            // queries. Do not visit the interior or query the dynamic tree.
-            for &(ki, a) in &self.recasts.extra.wall_visitors {
-                let wall = self.recasts.extra.kinematic_leaves[ki].shape_id;
-                if self.shapes[wall as usize].one_way.is_none()
-                    && self
-                        .allowed_pair(ContactKey2d::new(a, wall), filter)
-                        .is_some()
-                {
-                    state
-                        .intervals
-                        .push((a, self.swept_bounds(&self.shapes[a as usize])));
-                }
-            }
-        } else {
-            state.endpoints.resize(self.shapes.len(), empty_aabb());
-            for &id in &self.solver_scratch.dynamic_awake_bodies {
-                let i = id as usize;
-                if self.is_bullet(i) {
-                    continue;
-                }
-                let mut a = self.bodies[i].first_shape;
-                while let Some(sa) = self.shapes.get(a as usize) {
-                    if sa.alive && !sa.is_sensor && sa.one_way.is_none() {
-                        let end = self.swept_bounds(sa);
-                        state.endpoints[a as usize] = end;
-                        let margin = Vec2::splat(self.bodies[i].max_extent);
-                        if Aabb2::new(end.min - margin, end.max + margin).intersects(region) {
-                            state.intervals.push((a, end));
-                        }
-                    }
-                    a = sa.next_body_shape;
-                }
-            }
+        for &a in &state.closure_visitors {
+            let end = self.swept_bounds(&self.shapes[a as usize]);
+            region = region.union(end);
+            state.intervals.push((a, end));
         }
         let size = region.max - region.min;
         let along = |p: Vec2| if size.x >= size.y { p.x } else { p.y };
@@ -513,7 +531,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 .total_cmp(&along(b.1.min))
                 .then(a.0.cmp(&b.0))
         });
-        state.intervals.dedup_by_key(|e| e.0);
         for (i, &(a, ea)) in state.intervals.iter().enumerate() {
             let sa = &self.shapes[a as usize];
             let ia = sa.body_id.index as usize;
@@ -557,17 +574,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let result = (|| -> Result<(), PhysicsError> {
             let skin = max_f32(self.config.speculative_distance, self.config.linear_slop);
             let scope = hooks.map(PhysicsHooks2d::hook_scope);
-            for &(ki, a) in &self.recasts.extra.wall_visitors {
-                let leaf = &self.recasts.extra.kinematic_leaves[ki];
-                let key = ContactKey2d::new(a, leaf.shape_id);
-                if self.shapes[leaf.shape_id as usize].one_way.is_none()
-                    && self.near_kinematic(&self.shapes[a as usize], leaf, None, Vec2::ZERO)
-                    && self.allowed_pair(key, filter).is_some()
-                    && !(hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok())
-                {
-                    state.wall_pairs.push((key.shape_a, key.shape_b));
-                }
-            }
+            self.gather_wall_visitors(&mut state, filter, hooks.is_some(), skin)?;
+            reserve_vec(&mut state.intervals, state.closure_visitors.len())?;
             // Project walls first. A nearby fixture alone never enters the frontier.
             sort_dedup_pairs(&mut state.wall_pairs, 0);
             if let Some(hooks) = hooks {
@@ -625,17 +633,24 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         &mut state.next_list,
                     );
                 }
-                return Ok(());
+                if state.next_list.is_empty() {
+                    return Ok(());
+                }
+                pairs.truncate(base);
+                state.promote_next_to_frontier();
             }
+            // Both entry paths may already have shifted bodies. Cache endpoints
+            // lazily for the frontier and its neighbors, never the entire world.
+            state.endpoints.clear();
+            reserve_vec(&mut state.endpoints, self.shapes.len())?;
+            state.endpoints.resize(self.shapes.len(), None);
             for iteration in 0..16 {
                 // Only frontier bodies can have left the original reach bound.
                 for &i in &state.frontier {
                     if iteration != 0 {
                         let mut id = self.bodies[i].first_shape;
                         while let Some(shape) = self.shapes.get(id as usize) {
-                            if shape.alive {
-                                state.endpoints[id as usize] = self.swept_bounds(shape);
-                            }
+                            state.endpoints[id as usize] = None;
                             id = shape.next_body_shape;
                         }
                     }
@@ -643,7 +658,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         state.far.push(i);
                     }
                 }
-                self.gather_frontier_pairs(&state, filter, hooks.is_some(), &mut pairs);
+                self.gather_frontier_pairs(&mut state, filter, hooks.is_some(), &mut pairs);
                 sort_dedup_pairs(&mut pairs, base);
                 if let Some(hooks) = hooks {
                     self.run_carried_hooks(&pairs[base..], hooks)?;

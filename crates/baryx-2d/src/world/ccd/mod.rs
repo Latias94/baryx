@@ -100,7 +100,6 @@ impl ActiveRecasts {
 #[derive(Clone, Debug, Default)]
 pub(super) struct CcdExtraScratch {
     near_kinematic: Vec<bool>,
-    wall_visitors: Vec<(usize, u32)>,
     pub kinematic_leaves: Vec<KinematicLeaf>,
     pub kinematic_bvh_leaves: Vec<Bvh4Leaf2d>,
     pub kinematic_bvh: Bvh4Tree2d,
@@ -160,7 +159,6 @@ impl RecastScratch {
         reserve_vec(&mut self.last_slide, bodies)?;
         reserve_vec(&mut self.stopped, bodies)?;
         reserve_vec(&mut self.extra.near_kinematic, bodies)?;
-        reserve_vec(&mut self.extra.wall_visitors, pairs)?;
         reserve_vec(&mut self.extra.kinematic_leaves, shapes)?;
         reserve_vec(&mut self.extra.kinematic_bvh_leaves, shapes)?;
         reserve_vec(&mut self.extra.impacts, pairs)?;
