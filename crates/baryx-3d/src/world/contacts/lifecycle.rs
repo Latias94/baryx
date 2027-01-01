@@ -54,8 +54,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     .iter()
                     .flat_map(|j| [j.desc.body_a, j.desc.body_b]),
             )
-            .map(|id| (key, id));
-        Self::index_supports(&self.s, &mut self.broad.supports, edges);
+            .filter(|&id| Self::is_support(&self.s, id));
+        self.broad.supports.index_root(key, edges);
+    }
+    fn is_support(s: &State<P>, id: BodyId) -> bool {
+        !s.slot(id)
+            .is_ok_and(|s| s.body_type() == BodyType::Dynamic && s.set_index != SET_DISABLED)
     }
     pub(super) fn index_supports(
         s: &State<P>,
@@ -63,12 +67,9 @@ impl<P: WorldPos3> World3dCore<P> {
         edges: impl Iterator<Item = (BodyId, BodyId)>,
     ) {
         for (key, id) in edges {
-            if s.slot(id)
-                .is_ok_and(|s| s.body_type() == BodyType::Dynamic && s.set_index != SET_DISABLED)
-            {
-                continue;
+            if Self::is_support(s, id) {
+                lists.stage_custom(key, id);
             }
-            lists.add(key, id);
         }
     }
     pub(in crate::world) fn plan_static_shape(
@@ -245,7 +246,15 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             return Ok(());
         }
-        self.preflight_wake(id)?;
+        if self.limits.is_some() {
+            // Probe every required page before removing a sleeping slab.
+            // Multi-body edit preflights separately reserve their pages up front.
+            let mut plan = ::core::mem::take(&mut self.pools.plan);
+            plan.clear();
+            let result = plan.wake(&self.s, slot).and_then(|()| plan.check(self));
+            self.pools.plan = plan;
+            result?;
+        }
         if !invalidated {
             self.solver.invalidate_plan();
         }
@@ -460,8 +469,12 @@ impl<P: WorldPos3> World3dCore<P> {
             s.contacts.retired += 1;
         }
     }
-    pub(super) fn ingest(&mut self) -> Res {
+    fn ingest(&mut self) -> Res<bool> {
         let b = &mut self.broad;
+        let limit = self.limits.map_or(usize::MAX, |v| v.2);
+        if b.keys.len().saturating_add(b.found.len()) > limit {
+            b.compact_keys();
+        }
         for (x, y) in b.found.drain(..) {
             let key = PairKey::new(x, y);
             if b.table.find(key).is_some() {
@@ -478,11 +491,14 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 continue;
             }
+            if b.keys.len() >= limit {
+                return Ok(false);
+            }
             b.table.insert_or_touch(key, a.owner.index, c.owner.index)?;
             b.keys.push(key);
             b.dirty_keys = true;
         }
-        Ok(())
+        Ok(true)
     }
     pub(in crate::world) fn publish(&mut self) -> Res {
         self.publish_with(&InlineScheduler)
@@ -582,38 +598,56 @@ impl<P: WorldPos3> World3dCore<P> {
             b.dirty_keys = true;
         }
         b.moved.truncate(awake_moved);
-        b.query_moved(
-            &self.layers.awake,
-            None,
-            mode,
-            scheduler,
-            self.limits.is_some(),
-        )?;
-        self.ingest()?;
+        if !self.cache_moved_pairs(mode, scheduler, sleeping, statics)? {
+            // Fat overlaps are a cache, not the tight candidate budget. Keep
+            // the trees published and retry all awake leaves on the next commit.
+            // Until then detection streams tight overlaps from the live trees.
+            let awake = &mut self.layers.awake;
+            for i in 0..awake.active_count() {
+                awake.mark_proxy_moved(awake.active_proxy(i).ok_or(BAD)?)?;
+            }
+        }
+        self.broad.chunks_changed = false;
+        self.broad.chunk_dirty_bounds.clear();
+        #[cfg(feature = "articulation")]
+        self.s.trees.prepare_ab_caches()?;
+        self.dirty = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(())
+    }
+    fn cache_moved_pairs(
+        &mut self,
+        mode: SimdMode,
+        scheduler: &dyn TaskScheduler,
+        sleeping: bool,
+        statics: bool,
+    ) -> Res<bool> {
+        let mut query = |from, to: Option<ProxyOwner>| -> Res<bool> {
+            let source = self.layers.tree(from);
+            let target = to.map(|owner| self.layers.tree(owner).committed());
+            if !self.broad.query_moved(
+                source,
+                target,
+                mode,
+                scheduler,
+                self.s.body_storage(),
+                self.limits.map(|v| v.2),
+            )? {
+                return Ok(false);
+            }
+            self.ingest()
+        };
+        if !query(ProxyOwner::Awake, None)? {
+            return Ok(false);
+        }
         for (owner, changed) in [
             (ProxyOwner::Sleeping, sleeping),
             (ProxyOwner::Static, statics),
         ] {
-            if self.layers.tree(owner).committed().leaves().is_empty() {
-                continue;
-            }
-            self.broad.query_moved(
-                &self.layers.awake,
-                Some(self.layers.tree(owner).committed()),
-                mode,
-                scheduler,
-                self.limits.is_some(),
-            )?;
-            self.ingest()?;
-            if changed && !self.layers.awake.committed().leaves().is_empty() {
-                self.broad.query_moved(
-                    self.layers.tree(owner),
-                    Some(self.layers.awake.committed()),
-                    mode,
-                    scheduler,
-                    self.limits.is_some(),
-                )?;
-                self.ingest()?;
+            if !query(ProxyOwner::Awake, Some(owner))?
+                || (changed && !query(owner, Some(ProxyOwner::Awake))?)
+            {
+                return Ok(false);
             }
         }
         if !self.s.chunks.entries.is_empty() {
@@ -651,26 +685,34 @@ impl<P: WorldPos3> World3dCore<P> {
                 b.moved.sort_unstable();
                 b.moved.dedup();
             }
+            let limit = self.limits.map_or(usize::MAX, |v| v.2);
             for &i in &b.moved {
                 let id = self.proxies_by_shape[i as usize].ok_or(BAD)?;
                 let p = self.layers.awake.proxy(id).ok_or(BAD)?;
                 b.chunk_awake_queries = b.chunk_awake_queries.wrapping_add(1);
+                let mut overflow = false;
                 self.s.chunks.visit(
                     chunk_search(p.fat_aabb, self.s.config.speculative_distance),
                     p.filter,
                     mode,
-                    |j| b.found.push((i, j)),
+                    |j| {
+                        if self.s.by_index(i).owner != self.s.by_index(j).owner {
+                            if b.found.len() >= limit {
+                                overflow = true;
+                            } else {
+                                b.found.push((i, j));
+                            }
+                        }
+                    },
                 );
+                if overflow {
+                    b.found.clear();
+                    return Ok(false);
+                }
             }
-            self.ingest()?;
+            return self.ingest();
         }
-        self.broad.chunks_changed = false;
-        self.broad.chunk_dirty_bounds.clear();
-        #[cfg(feature = "articulation")]
-        self.s.trees.prepare_ab_caches()?;
-        self.dirty = false;
-        self.epoch = self.epoch.wrapping_add(1);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -904,34 +946,51 @@ impl<P: WorldPos3> World3dCore<P> {
 impl Broad {
     // Match DynamicBvh4's directed cross-layer pairs and undirected self pairs.
     // Only the joined, canonical stream is allowed to touch the pair table.
-    fn query_moved(
+    fn query_moved<P: WorldPos3>(
         &mut self,
         source: &DynamicBvh4_3d,
         target: Option<&Bvh4Tree3d>,
         mode: SimdMode,
         scheduler: &dyn TaskScheduler,
-        bounded: bool,
-    ) -> Res {
+        bodies: BodyStorageView<'_, P>,
+        budget: Option<usize>,
+    ) -> Res<bool> {
         let moved = source.moved_proxies();
+        let bounded = budget.is_some();
+        let limit = budget.unwrap_or(usize::MAX);
+        let distinct = |a, b| a != b && bodies.by_index(a).owner != bodies.by_index(b).owner;
         let other = target.unwrap_or_else(|| source.committed());
         if moved.is_empty()
+            || other.leaf_count() == 0
             || !source
                 .committed()
                 .root_filter()
                 .matches(other.root_filter())
         {
             self.found.clear();
-            return Ok(());
+            return Ok(true);
         }
         // Both schedulers use dual-tree traversal for a full publication. Split
         // the canonical sort, never the traversal into N redundant leaf probes.
         if moved.len() == source.committed().leaf_count() {
             self.found.clear();
-            if target.is_some() {
-                source.committed().query_cross_pairs(other, &mut self.found);
+            let collect = |a, b| {
+                if distinct(a, b) {
+                    if self.found.len() >= limit {
+                        return false;
+                    }
+                    self.found.push((a, b));
+                }
+                true
+            };
+            let complete = if target.is_some() {
+                source.committed().query_cross_pairs_with(other, collect)
             } else {
-                source.committed().query_self_pairs(&mut self.found);
-                self.found.retain(|(a, b)| a != b);
+                source.committed().query_self_pairs_with(collect)
+            };
+            if !complete {
+                self.found.clear();
+                return Ok(false);
             }
             let mid = self.found.len().div_ceil(2);
             let scratch = &mut self.query_chunks[0];
@@ -968,57 +1027,74 @@ impl Broad {
                 self.found.sort_unstable();
             }
             self.found.dedup();
-            return Ok(());
+            return Ok(true);
         }
-        if moved.len() < 128 || scheduler.worker_count() <= 1 {
-            if let Some(other) = target {
-                source.query_moved_vs_tree(other, mode, &mut self.found);
-            } else {
-                source.query_moved_self_pairs(mode, &mut self.found);
-            }
-            return Ok(());
-        }
-        let width = moved.len().div_ceil(self.query_chunks.len()).max(64);
-        let overflow = ::core::sync::atomic::AtomicBool::new(false);
-        let chunks = &mut self.query_chunks[..moved.len().div_ceil(width)];
-        for_each_dense_chunk(chunks, 1, TaskKind::TreeRebuild, scheduler, |base, outs| {
-            for (i, out) in outs.iter_mut().enumerate() {
-                out.clear();
-                let start = (base + i) * width;
-                for &id in &moved[start..(start + width).min(moved.len())] {
-                    let Some(slot) = source.leaf_for_proxy(id) else {
-                        continue;
-                    };
-                    let leaf = &source.committed().leaves()[slot];
-                    let a = leaf.leaf_id;
-                    other.query_aabb_with(leaf.bounds, leaf.filter, mode, |b| {
-                        if bounded && out.len() == out.capacity() {
-                            overflow.store(true, ::core::sync::atomic::Ordering::Relaxed);
-                        } else if target.is_some() {
-                            out.push((a, b));
-                        } else if a != b {
-                            out.push((a.min(b), a.max(b)));
-                        }
-                    });
+        // Sparse self queries can visit a pair twice. Apply exactly the same
+        // owner filter and bounds in each worker and in the pooled retry.
+        let collect = |range: ::core::ops::Range<usize>, out: &mut Vec<(u32, u32)>| {
+            out.clear();
+            let mut complete = true;
+            for &id in &moved[range] {
+                let Some(slot) = source.leaf_for_proxy(id) else {
+                    continue;
+                };
+                let leaf = &source.committed().leaves()[slot];
+                let a = leaf.leaf_id;
+                other.query_aabb_with(leaf.bounds, leaf.filter, mode, |b| {
+                    if !distinct(a, b) {
+                        return;
+                    }
+                    if bounded
+                        && (out.len() >= out.capacity() || out.len() >= limit.saturating_mul(2))
+                    {
+                        complete = false;
+                    } else if target.is_some() || a < b {
+                        out.push((a, b));
+                    } else {
+                        out.push((b, a));
+                    }
+                });
+                if !complete {
+                    break;
                 }
             }
-        })?;
-        // Highly skewed spatial partitions may exceed one worker's share.
-        // Retry against the pooled full-size buffer, without growing worker storage.
-        if overflow.into_inner() {
-            if let Some(other) = target {
-                source.query_moved_vs_tree(other, mode, &mut self.found);
-            } else {
-                source.query_moved_self_pairs(mode, &mut self.found);
-            }
-            return Ok(());
-        }
+            complete
+        };
         self.found.clear();
-        for out in chunks {
-            self.found.append(out);
+        let mut pooled = true;
+        if moved.len() >= 128 && scheduler.worker_count() > 1 {
+            let width = moved.len().div_ceil(self.query_chunks.len()).max(64);
+            let overflow = ::core::sync::atomic::AtomicBool::new(false);
+            let chunks = &mut self.query_chunks[..moved.len().div_ceil(width)];
+            for_each_dense_chunk(chunks, 1, TaskKind::TreeRebuild, scheduler, |base, outs| {
+                for (i, out) in outs.iter_mut().enumerate() {
+                    let start = (base + i) * width;
+                    if !collect(start..(start + width).min(moved.len()), out) {
+                        overflow.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            })?;
+            pooled = overflow.into_inner();
+            if !pooled {
+                for out in chunks {
+                    if bounded && out.len() > self.found.capacity() - self.found.len() {
+                        self.found.clear();
+                        return Ok(false);
+                    }
+                    self.found.append(out);
+                }
+            }
+        }
+        if pooled && !collect(0..moved.len(), &mut self.found) {
+            self.found.clear();
+            return Ok(false);
         }
         self.found.sort_unstable();
         self.found.dedup();
-        Ok(())
+        if self.found.len() > limit {
+            self.found.clear();
+            return Ok(false);
+        }
+        Ok(true)
     }
 }

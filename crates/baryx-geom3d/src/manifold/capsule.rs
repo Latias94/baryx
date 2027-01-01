@@ -231,51 +231,47 @@ pub(super) fn local_poly_sweep(a: Poly<'_>, prepared: LocalSweep, limit: f32) ->
     let [pw, qw] = b.line;
     let is_sphere = pw == qw;
     let max_gap = limit + a.margin() + b.r;
-    // Retry in f64 only inside the inverse-rotation error band.
-    let mut refined_f64 = false;
+    // Inverse rotation and subtraction of a distant plane vertex have
+    // independent error budgets. Preserve both endpoints through the dot.
+    let mut precise = None;
     let mut face = FaceAxis {
         gap: f32::NEG_INFINITY,
         n: Vec3::ZERO,
         index: 0,
     };
-    let mut i = 0usize;
-    while i < a.face_count() {
+    for i in 0..a.face_count() {
         let n = a.local_normal(i);
         let v = a.local_vertex(i, 0);
-        let gap = if is_sphere {
+        let mut gap = if is_sphere {
             (p - v).dot(n)
         } else {
             min_f32((p - v).dot(n), (q - v).dot(n))
         };
+        let scale = (p.abs().max(q.abs()) + v.abs()).dot(n.abs());
+        let err = rot_err + 8. * f32::EPSILON * scale;
+        if abs_f32(gap - max_gap) <= err {
+            let [x, y] = *precise.get_or_insert_with(|| {
+                [pw, qw].map(|point| {
+                    crate::precision::rotate(a.tf.q.conjugate(), wide(point) - wide(a.tf.p))
+                })
+            });
+            let plane = |point: baryx_foundation::math::DVec3| (point - wide(v)).dot(wide(n));
+            gap = baryx_foundation::math::min_f64(plane(x), plane(y)) as f32;
+        }
         if gap > max_gap {
-            if !refined_f64 && gap <= max_gap + rot_err {
-                let inv_q = a.tf.q.conjugate();
-                p = crate::precision::narrow(crate::precision::rotate(
-                    inv_q,
-                    wide(pw) - wide(a.tf.p),
-                ));
-                q = if is_sphere {
-                    p
-                } else {
-                    crate::precision::narrow(crate::precision::rotate(
-                        inv_q,
-                        wide(qw) - wide(a.tf.p),
-                    ))
-                };
-                refined_f64 = true;
-                face.gap = f32::NEG_INFINITY;
-                i = 0;
-                continue;
-            }
             return Manifold3d::default();
         }
         if gap > face.gap {
             face = FaceAxis { gap, n, index: i }
         }
-        i += 1;
     }
+    let u = if let Some(line) = precise {
+        [p, q] = line.map(crate::precision::narrow);
+        q - p
+    } else {
+        axis
+    };
     let local_line = [p, q];
-    let u = if refined_f64 { q - p } else { axis };
     let mut best_gap = face.gap;
     let mut edge_axis = None;
     if !is_sphere {

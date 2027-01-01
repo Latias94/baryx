@@ -72,57 +72,212 @@ fn round_trip(w: &World3d) -> World3d {
 }
 #[test]
 fn chain_and_depth_major_wakes_are_canonical_across_widths_and_workers() {
-    let pool = ResidentThreadPool::new(8);
     for major in [false, true] {
         let mut reference = None;
-        for (variant, mode) in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto]
-            .into_iter()
-            .enumerate()
-        {
-            let (mut w, roots, joints) = chains(31, 6, major);
-            w.set_config(SolverConfig {
-                simd_mode: mode,
-                ..*w.config()
-            })
-            .unwrap();
-            for i in 0..roots.len() {
-                let k = match variant {
-                    0 => i,
-                    1 => roots.len() - 1 - i,
-                    _ => (i * 17 + 4) % roots.len(),
-                };
-                w.apply_impulse(roots[k], Vec3::Y).unwrap();
-                w.validate_invariants().unwrap();
-                if i == 4 {
-                    round_trip(&w);
+        let mut physical = [None, None, None];
+        for workers in 1..=8 {
+            let pool = ResidentThreadPool::new(workers);
+            for mode in [
+                SimdMode::Scalar4,
+                SimdMode::Wide4,
+                SimdMode::Auto,
+                #[cfg(target_arch = "x86_64")]
+                SimdMode::Avx2,
+            ] {
+                for (variant, expected) in physical.iter_mut().enumerate() {
+                    let (mut w, roots, joints) = chains(31, 6, major);
+                    w.set_config(SolverConfig {
+                        simd_mode: mode,
+                        ..*w.config()
+                    })
+                    .unwrap();
+                    for i in 0..roots.len() {
+                        let k = match variant {
+                            0 => i,
+                            1 => roots.len() - 1 - i,
+                            _ => (i * 17 + 4) % roots.len(),
+                        };
+                        w.apply_impulse(roots[k], Vec3::Y).unwrap();
+                        w.validate_invariants().unwrap();
+                        if i == 4 {
+                            round_trip(&w);
+                        }
+                    }
+                    let mut visited = Vec::new();
+                    w.visit_joints(|id, desc| visited.push((id, *desc)));
+                    assert!(visited.iter().map(|v| v.0).eq(joints));
+                    let mut restored = round_trip(&w);
+                    let bytes = wire(&w);
+                    let semantic = w.state_digest(DigestMode::Semantic).unwrap();
+                    if workers == 1 {
+                        w.step(DT).unwrap();
+                    } else {
+                        w.step_with_scheduler(DT, &pool).unwrap();
+                    }
+                    restored.step(DT).unwrap();
+                    w.validate_invariants().unwrap();
+                    assert_eq!(w.layers.awake.committed().leaf_count(), 31 * 6);
+                    assert!(w.broad.candidates.is_empty());
+                    assert_eq!(exact(&w), exact(&restored));
+                    // Publication epochs may differ after rebuilding decoded trees.
+                    assert_eq!(
+                        binary::host_output_bits(&w),
+                        binary::host_output_bits(&restored)
+                    );
+                    assert!(w.moved_bodies().is_sorted_by_key(|m| m.body_id));
+                    let layout = (bytes, exact(&w), wire(&w));
+                    assert!(expected.get_or_insert_with(|| layout.clone()) == &layout);
+                    let result = (
+                        semantic,
+                        w.state_digest(DigestMode::Semantic).unwrap(),
+                        visited,
+                        binary::host_output_bits(&w),
+                    );
+                    assert!(reference.get_or_insert_with(|| result.clone()) == &result);
                 }
-            }
-            let mut visited = Vec::new();
-            w.visit_joints(|id, _| visited.push(id));
-            assert_eq!(visited, joints);
-            let mut restored = round_trip(&w);
-            let bytes = wire(&w);
-            let semantic = w.state_digest(DigestMode::Semantic).unwrap();
-            if variant == 0 {
-                w.step(DT).unwrap();
-            } else {
-                w.step_with_scheduler(DT, &pool).unwrap();
-            }
-            restored.step(DT).unwrap();
-            w.validate_invariants().unwrap();
-            assert_eq!(w.layers.awake.committed().leaf_count(), 31 * 6);
-            assert!(w.broad.candidates.is_empty());
-            assert_eq!(exact(&w), exact(&restored));
-            let moves: Vec<_> = w.moved_bodies().iter().map(|m| m.body_id).collect();
-            assert!(moves.is_sorted());
-            let result = (semantic, bytes, exact(&w), moves);
-            if let Some(expected) = &reference {
-                assert!(expected == &result);
-            } else {
-                reference = Some(result);
             }
         }
     }
+}
+
+fn reverse_wakes() -> (World3d, BodyId, BodyId) {
+    let mut w = World3d::new();
+    let [a, b] = [Vec3::ZERO, Vec3::X].map(|p| w.create_body(BodyDesc3d::dynamic_at(p)).unwrap());
+    for id in [a, b] {
+        w.set_body_sleeping(id, true).unwrap();
+    }
+    for id in [b, a] {
+        w.wake_body(id).unwrap();
+    }
+    (w, a, b)
+}
+
+#[test]
+fn reverse_wakes_preserve_v1_swap_remove_order() {
+    let (mut w, a, b) = reverse_wakes();
+    let c = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+    let mut restored = round_trip(&w);
+    for branch in [&mut w, &mut restored] {
+        branch.destroy_body(a).unwrap();
+        assert!(branch.s.sets.awake_set.sims.iter().map(|s| s.id).eq([b, c]));
+        branch.validate_invariants().unwrap();
+    }
+    assert_eq!(exact(&w), exact(&restored));
+    assert!(wire(&w) == wire(&restored));
+}
+
+#[test]
+fn reverse_wakes_need_no_cow_pages_during_pull_step() {
+    let (mut w, _, _) = reverse_wakes();
+    w.reserve_rollback_capacity(2, 0, 0, 0).unwrap();
+    let mut restored = round_trip(&w);
+    for branch in [&mut w, &mut restored] {
+        branch.reserve_rollback_capacity(2, 0, 0, 0).unwrap();
+        assert_eq!(
+            branch.begin_step(DT).and_then(|step| step.finish_step()),
+            Ok(())
+        );
+    }
+    assert_eq!(exact(&w), exact(&restored));
+    assert!(wire(&w) == wire(&restored));
+}
+
+#[test]
+fn reverse_wakes_decode_df48c09_frame() {
+    // Produced by running reverse_wakes on df48c09 with the default features.
+    let frame = include_bytes!("binary/reverse_df48c09.baryxwld");
+    let mut decoded = World3d::new();
+    decoded.decode_binary_state(frame).unwrap();
+    let (w, _, _) = reverse_wakes();
+    assert_eq!(exact(&w), exact(&decoded));
+    assert_eq!(wire(&decoded), frame);
+}
+
+#[test]
+fn rejected_and_locked_loads_leave_shared_sleeping_island_untouched() {
+    let (mut w, roots, _) = chains(1, 2, false);
+    let id = roots[0];
+    w.set_body_locked_axes(id, LockedAxes3d::ROTATION_LOCKED)
+        .unwrap();
+    w.set_body_mass_properties(id, 0.5, Vec3::ZERO, SymMat3::from_diagonal(Vec3::splat(1.)))
+        .unwrap();
+    w.set_body_sleeping(id, true).unwrap();
+    w.reserve_rollback_capacity(2, 2, 2, 4).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let before = (wire(&w), exact(&w));
+    let pages = |w: &World3d| {
+        (
+            w.pools.cow.body.available_pages(),
+            w.pools.cow.shape.available_pages(),
+            w.s.slots.epoch(),
+            w.s.shapes.epoch(),
+        )
+    };
+    let counts = pages(&w);
+    assert_eq!(
+        w.apply_impulse(id, Vec3::X * f32::MAX),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(w.apply_angular_impulse(id, Vec3::Z), Ok(()));
+    assert_eq!(w.apply_torque(id, Vec3::Y), Ok(()));
+    assert!(w.s.sets.awake_set.sims.is_empty());
+    let island = |w: &State<Vec3>| {
+        w.sets
+            .sleeping_directory()
+            .iter()
+            .flatten()
+            .next()
+            .unwrap()
+            .clone()
+    };
+    assert!(Arc::ptr_eq(&island(&w.s), &island(snap.state())));
+    assert!(w.s.slots.shares_page_with(&snap.state().slots, 0));
+    assert!(w.s.shapes.shares_page_with(&snap.state().shapes, 0));
+    assert_eq!(pages(&w), counts);
+    assert_eq!((wire(&w), exact(&w)), before);
+    w.validate_invariants().unwrap();
+}
+
+#[test]
+fn compound_self_overlaps_do_not_consume_pair_storage() {
+    extern crate std;
+    let isolated = std::env::args().any(|a| a == "--exact");
+    let mut w = World3d::new();
+    let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    for _ in 0..128 {
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    }
+    w.reserve_rollback_capacity(2, 129, 0, 4).unwrap();
+    let capacity = w.broad.found.capacity();
+    w.sync_queries().unwrap();
+    for count in [128, 64, 128] {
+        for i in 0..count {
+            let proxy = w.layers.awake.active_proxy(i).unwrap();
+            w.layers.awake.mark_proxy_moved(proxy).unwrap();
+        }
+        w.dirty = true;
+        let before = COUNTER.counts();
+        w.publish().unwrap();
+        if isolated {
+            assert_eq!(before, COUNTER.counts());
+        }
+        assert_eq!(w.broad.found.capacity(), capacity);
+        assert!(w.broad.keys.is_empty());
+    }
+    let other = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    w.attach_shape(
+        other,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    w.sync_queries().unwrap();
+    assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(w.broad.found.capacity(), capacity);
 }
 
 #[test]
@@ -276,7 +431,12 @@ fn resting_stacks_merge_interleaved_keys_and_warm_loads() {
         restored.step(DT).unwrap();
         w.validate_invariants().unwrap();
         assert_eq!(exact(&w), exact(&restored));
-        let result = (keys, bytes, exact(&w));
+        assert!(wire(&w) == wire(&restored));
+        let result = (
+            keys,
+            w.state_digest(DigestMode::Semantic).unwrap(),
+            w.moved_bodies().to_vec(),
+        );
         if let Some(r) = &reference {
             assert!(r == &result);
         } else {

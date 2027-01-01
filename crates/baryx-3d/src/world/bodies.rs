@@ -730,25 +730,32 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.proxies(s, true)
     }
-    pub(super) fn movable(&mut self, id: BodyId) -> Res<BodySlot> {
-        self.wake_body(id)?;
-        let s = self.s.slot(id)?;
-        check(s.set_index == SET_AWAKE)?;
+    fn movable_slot(&self, id: BodyId) -> Res<BodySlot> {
+        let s = self.s.editable(id)?;
+        check(s.set_index == SET_AWAKE || s.set_index >= FIRST_SLEEPING_SET)?;
         Ok(s)
+    }
+    pub(super) fn movable(&mut self, id: BodyId) -> Res<BodySlot> {
+        self.movable_slot(id)?;
+        self.wake_body(id)?;
+        self.s.slot(id)
     }
     /// Set velocity at the centre of mass.
     pub fn set_body_linear_velocity(&mut self, id: BodyId, v: Vec3) -> Res {
         finite(v.is_finite())?;
-        let s = self.movable(id)?;
-        self.s.sets.awake_set.states[s.local_index as usize].lin_vel = mask(v, s.locked_axes().0);
+        let value = mask(v, self.movable_slot(id)?.locked_axes().0);
+        self.wake_body(id)?;
+        let s = self.s.slot(id)?;
+        self.s.sets.awake_set.states[s.local_index as usize].lin_vel = value;
         Ok(())
     }
     /// Set world angular velocity.
     pub fn set_body_angular_velocity(&mut self, id: BodyId, v: Vec3) -> Res {
         finite(v.is_finite())?;
-        let s = self.movable(id)?;
-        self.s.sets.awake_set.states[s.local_index as usize].ang_vel =
-            mask(v, s.locked_axes().0 >> 3);
+        let value = mask(v, self.movable_slot(id)?.locked_axes().0 >> 3);
+        self.wake_body(id)?;
+        let s = self.s.slot(id)?;
+        self.s.sets.awake_set.states[s.local_index as usize].ang_vel = value;
         Ok(())
     }
     /// Drive a kinematic body toward a pose using persistent velocity over dt seconds.
@@ -817,24 +824,42 @@ impl<P: WorldPos3> World3dCore<P> {
         instant: bool,
     ) -> Res {
         finite(v.is_finite() && t.is_finite() && point.is_none_or(valid_pos))?;
-        let s = self.s.slot(id)?;
+        let s = self.movable_slot(id)?;
         check(s.body_type() == BodyType::Dynamic)?;
-        let torque = point.map_or(t, |p| p.sub_to_f32(self.s.sim(s).com()).cross(v));
+        let b = self.s.sim(s);
+        let torque = point.map_or(t, |p| p.sub_to_f32(b.com()).cross(v));
         finite(torque.is_finite())?;
-        let s = self.movable(id)?;
-        let b = self.sim_mut(s);
-        if instant {
-            let r = b.rigid(s.locked_axes().0);
-            let st = &mut self.s.sets.awake_set.states[s.local_index as usize];
-            let l = st.lin_vel + product(v, r.inv_mass);
-            let a = st.ang_vel + r.inv_i.mul_vec3(torque);
-            finite(l.is_finite() && a.is_finite())?;
-            st.lin_vel = l.flush_subnormal();
-            st.ang_vel = a.flush_subnormal();
+        // Sleeping rows have zero velocity. Validate against that same state
+        // before touching the island directory, persistent pages or move log.
+        let bits = s.locked_axes().0;
+        let (linear, angular) = if instant {
+            let r = b.rigid(bits);
+            let dl = product(v, r.inv_mass);
+            let da = r.inv_i.mul_vec3(torque);
+            if dl == Vec3::ZERO && da == Vec3::ZERO {
+                return Ok(());
+            }
+            let st = self.s.state(s);
+            (st.lin_vel + dl, st.ang_vel + da)
         } else {
-            finite((b.force + v).is_finite() && (b.torque + torque).is_finite())?;
-            b.force += v;
-            b.torque += torque;
+            let force = mask(v, bits);
+            let torque = mask(torque, bits >> 3);
+            if force == Vec3::ZERO && torque == Vec3::ZERO {
+                return Ok(());
+            }
+            (b.force + force, b.torque + torque)
+        };
+        finite(linear.is_finite() && angular.is_finite())?;
+        self.wake_body(id)?;
+        let s = self.s.slot(id)?;
+        if instant {
+            let st = &mut self.s.sets.awake_set.states[s.local_index as usize];
+            st.lin_vel = linear.flush_subnormal();
+            st.ang_vel = angular.flush_subnormal();
+        } else {
+            let b = self.sim_mut(s);
+            b.force = linear.flush_subnormal();
+            b.torque = angular.flush_subnormal();
         }
         Ok(())
     }

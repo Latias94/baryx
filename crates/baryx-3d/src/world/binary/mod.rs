@@ -13,6 +13,26 @@ use baryx_foundation::{
 
 const META: u32 = 0x4154_454d;
 mod outputs;
+
+#[cfg(all(test, feature = "std"))]
+pub(super) fn host_output_bits(world: &World3d) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut writer = BinaryWriter::new(&mut bytes);
+    world.visit_joints(|id, desc| {
+        encode_link(
+            &mut writer,
+            &Link {
+                id,
+                desc: *desc,
+                cache: Default::default(),
+            },
+        )
+        .unwrap();
+    });
+    let moves = world.moved_bodies();
+    outputs::write_moves(&mut writer, moves.len(), moves.iter()).unwrap();
+    bytes
+}
 const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
 const SHAPETABLE: u32 = u32::from_le_bytes(*b"SHAP");
 const STATE: u32 = u32::from_le_bytes(*b"STAT");
@@ -243,10 +263,9 @@ fn encode_state3<P: WorldPos3>(
     pool(w, &s.ids.joint)?;
     pool(w, &s.chunks.ids)?;
     w.u64(s.slots.len() as u64)?;
-    let mut local = s.local_indices();
     for i in 0..s.slots.len() {
         let x = *s.slots.get(i).ok_or(PhysicsError::BinaryMalformed)?;
-        for v in [x.set_index, local(x), x.type_and_flags, x.shape_count] {
+        for v in [x.set_index, x.local_index, x.type_and_flags, x.shape_count] {
             w.u32(v)?;
         }
     }
@@ -687,8 +706,7 @@ impl<P: WorldPos3> World3dCore<P> {
         solver_options::encode(&self.s, &mut payload)?;
         let mut drift = Vec::new();
         let w = &mut BinaryWriter::new(&mut drift);
-        for (i, row) in self.s.awake_rows().enumerate() {
-            let b = &self.s.sets.awake_set.sims[row];
+        for (i, b) in self.s.sets.awake_set.sims.iter().enumerate() {
             if b.sleep_drift != [Vec3::ZERO; 3] {
                 w.u64(i as u64)?;
                 for d in b.sleep_drift {

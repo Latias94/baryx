@@ -50,7 +50,18 @@ pub(super) fn face_axis(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Option<FaceAxis
         } else {
             b.support(-n)
         };
-        let gap = (support - p).dot(n);
+        let mut gap = (support - p).dot(n);
+        if (matches!(a.core, Core::Triangle(..)) || matches!(b.core, Core::Triangle(..)))
+            && abs_f32(gap - limit)
+                <= super::triangle::FACE_EPS * ((support.abs() + p.abs()).dot(n.abs()) + limit)
+        {
+            // Recover the original local plane, not the rounded world corner.
+            let local_n = wide(a.local_normal(i));
+            let axis = crate::precision::rotate(a.tf.q, local_n);
+            gap = ((wide(b.tf.p) - wide(a.tf.p)).dot(axis)
+                - b.support_height(-axis)
+                - wide(a.local_vertex(i, 0)).dot(local_n)) as f32;
+        }
         if gap > limit {
             return None;
         }
@@ -170,6 +181,32 @@ pub(super) fn clip_incident<const N: usize>(
         let gap = n.dot(p - origin);
         let (x, y) = (c.incoming, polygon[(i + 1) % polygon.len()].incoming);
         let id = FeatureId3d::new(2, x.min(y), x.max(y), false);
+        // A shallow contact can be smaller than one ulp of the world
+        // witness. Carry its signed separation independently of both anchors.
+        let max_gap = a.margin() + b.margin() + limit;
+        if (matches!(a.core, Core::Triangle(..)) || matches!(b.core, Core::Triangle(..)))
+            && abs_f32(gap - max_gap)
+                <= super::triangle::FACE_EPS * ((p.abs() + origin.abs()).dot(n.abs()) + max_gap)
+        {
+            let local_n = wide(a.local_normal(index));
+            let axis = crate::precision::rotate(a.tf.q, local_n);
+            let dist = (c.p - wide(a.tf.p)).dot(axis) - wide(a.local_vertex(index, 0)).dot(local_n);
+            let separation = (dist - f64::from(a.margin()) - f64::from(b.margin())) as f32;
+            if separation <= limit && separation.is_finite() && p.is_finite() {
+                let wa = p + n * (a.margin() - dist as f32);
+                let wb = p - n * b.margin();
+                points[count] = ManifoldPoint3d {
+                    local_anchor_a: crate::local(a.tf, wa),
+                    local_anchor_b: crate::local(b.tf, wb),
+                    separation: separation + 0.,
+                    point: wa + (wb - wa) * 0.5,
+                    feature_id: id,
+                    ..Default::default()
+                };
+                count += 1;
+            }
+            continue;
+        }
         m.point_count = 0;
         m.add(
             a.tf,

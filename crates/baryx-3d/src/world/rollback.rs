@@ -242,6 +242,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.layers.sleeping.reserve(shapes)?;
         self.layers.static_tree.reserve(shapes)?;
         b.reserve_finalize(bodies, shapes)?;
+        b.supports.reserve(bodies.max(self.s.slots.len()))?;
         // A self-query can visit each pair from both endpoints.
         reserve(&mut b.found, pairs.saturating_mul(2))?;
         if shapes >= 128 {
@@ -829,7 +830,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 h.push_u32(0);
             }
         }
-        let mut local = s.local_indices();
         for i in 0..s.ids.body.high_water_mark() {
             let slot = *s.slots.get(i).ok_or(BAD)?;
             if !slot.is_alive() {
@@ -846,11 +846,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if exact {
                 h.push_u32(slot.type_and_flags);
                 h.push_u32(slot.set_index);
-                h.push_u32(if pending_moves.is_empty() {
-                    slot.local_index
-                } else {
-                    local(slot)
-                });
+                h.push_u32(slot.local_index);
                 h.push_u32(slot.shape_count);
                 h.push_u64(b.head.unwrap_or_default().raw());
                 h.push_u64(*s.users.get(i).ok_or(BAD)?);

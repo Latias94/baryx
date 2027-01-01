@@ -959,3 +959,155 @@ fn ccd_triangle_entry_matches_on_demand_hull_geometry() {
         assert!(hits > 0);
     }
 }
+
+#[track_caller]
+fn boundary_case(
+    shape: Shape3d,
+    q: baryx_foundation::math::Quat,
+    vertices: [Vec3; 3],
+    offset: Vec3,
+    limit: f32,
+    hit: bool,
+) {
+    let mesh = TriMesh3d::try_new(vertices.to_vec(), alloc::vec![[0, 1, 2]])
+        .unwrap()
+        .with_back_face_mode(BackFaceMode::CollideWithBackFaces);
+    let pose = Transform3 { p: Vec3::ZERO, q };
+    let target = Transform3 {
+        p: offset,
+        ..Transform3::IDENTITY
+    };
+    let mut scratch = MeshContactScratch3d::default();
+    let mut reference = Vec::new();
+    visit_clustered_impl::<false>(
+        &shape,
+        pose,
+        &mesh,
+        target,
+        limit,
+        SimdMode::Scalar4,
+        Default::default(),
+        None,
+        &mut scratch,
+        |patch| reference.push(patch),
+    );
+    assert_eq!(
+        reference.len(),
+        usize::from(hit),
+        "unfiltered scalar {shape:?}"
+    );
+    if hit {
+        assert!(
+            reference[0].points().iter().any(|p| p.separation < 0.),
+            "{shape:?} {reference:?}"
+        );
+    }
+    for mode in [
+        SimdMode::Scalar4,
+        SimdMode::Wide4,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        let mut cache = MeshCandidateCache3d::default();
+        for _ in 0..2 {
+            let mut actual = Vec::new();
+            visit_clustered_impl::<true>(
+                &shape,
+                pose,
+                &mesh,
+                target,
+                limit,
+                mode,
+                Default::default(),
+                Some(&mut cache),
+                &mut scratch,
+                |patch| actual.push(patch),
+            );
+            assert_eq!(actual.len(), reference.len(), "filtered {mode:?} {shape:?}");
+            for (a, b) in actual.iter().zip(&reference) {
+                assert_patch_bits(a, b);
+            }
+        }
+    }
+}
+
+#[test]
+fn boundary_nearly_parallel_long_box_edge() {
+    boundary_case(
+        Shape3d::Box(crate::Box3d::try_new(Vec3::new(0.01, 30., 0.01)).unwrap()),
+        baryx_foundation::math::Quat::from_xyzw(0.2, 0.3, 0.4, 0.84261495),
+        [
+            Vec3::new(-11.081839, 12., 11.54092),
+            Vec3::new(-15.514584, 16.800003, 16.157276),
+            Vec3::new(-11.747409, 12.097045, 10.80092),
+        ],
+        Vec3::ZERO,
+        0.02,
+        true,
+    );
+}
+
+#[test]
+fn boundary_slender_box_and_hull_faces() {
+    let h = Vec3::new(0.01, 1836., 1.);
+    for shape in [
+        Shape3d::Box(crate::Box3d::try_new(h).unwrap()),
+        Shape3d::ConvexHull(alloc::sync::Arc::new(
+            crate::ConvexHull3d::from_box(h).unwrap(),
+        )),
+    ] {
+        boundary_case(
+            shape,
+            baryx_foundation::math::Quat::from_xyzw(0., 0., 0.1583309, 0.9873861),
+            [
+                Vec3::new(-542.78125, 1648.9647, -0.25),
+                Vec3::new(-542.78125, 1648.9647, 0.25),
+                Vec3::new(-541.78125, 1648.9647, 0.),
+            ],
+            Vec3::ZERO,
+            0.,
+            true,
+        );
+    }
+}
+
+#[test]
+fn boundary_capsule_back_plane_with_distant_vertex() {
+    let capsule = crate::Capsule3d::try_from_segment(
+        Vec3::new(-0.012, -0.012, -0.25),
+        Vec3::new(-0.012, -0.012, 0.25),
+        0.018,
+    )
+    .unwrap();
+    boundary_case(
+        Shape3d::Capsule(capsule),
+        Transform3::IDENTITY.q,
+        [
+            Vec3::new(-65536., 65536., -1.),
+            Vec3::new(-65536., 65536., 1.),
+            Vec3::new(65536., -65536., 0.),
+        ],
+        Vec3::ZERO,
+        0.,
+        true,
+    );
+}
+
+#[test]
+fn boundary_translated_sphere_keeps_sub_ulp_witness() {
+    let m = 8192.;
+    for (d, r, hit) in [(15. / 1024., 0.0105, true), (13. / 1024., 0.0085, false)] {
+        boundary_case(
+            Shape3d::Sphere(crate::Sphere3d::try_new(r).unwrap()),
+            Transform3::IDENTITY.q,
+            [
+                Vec3::new(m - 1., m + 1. + d, -1.),
+                Vec3::new(m + 1., m - 1. + d, -1.),
+                Vec3::new(m, m + d, 1.),
+            ],
+            Vec3::new(-m, -m, 0.),
+            0.,
+            hit,
+        );
+    }
+}

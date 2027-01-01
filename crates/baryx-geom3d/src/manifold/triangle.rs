@@ -22,6 +22,11 @@ use baryx_foundation::{
     simd::SimdMode,
 };
 
+// L1 magnitudes dominate each absolute product sum. Allow for the rounded
+// rotation, dot and support subtraction, plus the edge cross and its projection.
+pub(super) const FACE_EPS: f32 = 16. * f32::EPSILON;
+pub(super) const CROSS_EPS: f32 = 64. * f32::EPSILON;
+pub(super) const CROSS_SIN_SQ: f32 = 1e-8;
 const COPLANAR_DOT: f32 = 0.99999;
 const CREASE_DOT: f32 = 0.996;
 
@@ -414,7 +419,9 @@ impl MeshBox {
         // Test the triangle plane against the OBB, retaining the exact support
         // arithmetic for contacts and near ties (including one-sided recovery).
         let radius = d.abs().dot(self.half);
-        let slack = 16. * f32::EPSILON * (radius + origin.abs().dot(n.abs()));
+        let h = coords(self.half);
+        let extent = h[0] + h[1] + h[2];
+        let slack = FACE_EPS * (extent + radius + max_gap + origin.abs().dot(n.abs()));
         if abs_f32(side) > radius + max_gap + slack {
             return empty;
         }
@@ -425,19 +432,30 @@ impl MeshBox {
         } else {
             a.support(n)
         };
-        if one_sided && (support - origin).dot(n) <= 0. {
-            return empty;
+        let plane_offset = || (wide(v[0]) + wide(b.tf.p)).dot(wide(n));
+        if one_sided {
+            let reach = (support - origin).dot(n);
+            if reach < -slack
+                || (abs_f32(reach) <= slack && a.support_height(wide(n)) <= plane_offset())
+            {
+                return empty;
+            }
         }
-        let fb = FaceAxis {
+        let mut fb = FaceAxis {
             index: usize::from(!one_sided && side > 0.),
             n,
             gap: (-support - origin).dot(n),
         };
+        if abs_f32(fb.gap - max_gap) <= slack {
+            fb.gap = (-a.support_height(-wide(n)) - plane_offset()) as f32;
+        }
         if fb.gap > max_gap {
             return empty;
         }
         let p = [origin, v[1] + b.tf.p, v[2] + b.tf.p];
-        let h = coords(self.half);
+        let magnitude = |v: Vec3| abs_f32(v.x) + abs_f32(v.y) + abs_f32(v.z);
+        let scale = p.map(magnitude);
+        let vertex_scale = max_f32(scale[0], max_f32(scale[1], scale[2]));
         let mut fa = FaceAxis {
             index: 0,
             n: Vec3::ZERO,
@@ -445,8 +463,15 @@ impl MeshBox {
         };
         for (i, &axis) in self.axes.iter().enumerate() {
             let [x, y, z] = p.map(|v| v.dot(axis));
-            let low = min_f32(x, min_f32(y, z)) - h[i];
-            let high = -max_f32(x, max_f32(y, z)) - h[i];
+            let mut low = min_f32(x, min_f32(y, z)) - h[i];
+            let mut high = -max_f32(x, max_f32(y, z)) - h[i];
+            let err = FACE_EPS * (vertex_scale + h[i] + max_gap);
+            if abs_f32(max_f32(low, high) - max_gap) <= err {
+                let dir = crate::precision::rotate(a.tf.q, wide(AXES[i]));
+                let offset = wide(b.tf.p).dot(dir);
+                low = (offset - b.support_height(-dir) - f64::from(h[i])) as f32;
+                high = (-offset - b.support_height(dir) - f64::from(h[i])) as f32;
+            }
             if low > max_gap || high > max_gap {
                 return empty;
             }
@@ -466,7 +491,13 @@ impl MeshBox {
             }
         }
         let pushing_down = one_sided && fa.n.dot(normal) > 0.25;
-        let use_fb = pushing_down || fb.gap > fa.gap + 1e-6;
+        // If the center straddles a double-sided plane, two nearly tied
+        // face axes can point in opposite directions. Prefer the triangle
+        // side used by the vertex cone instead of clipping its reverse.
+        let ambiguous_side = !one_sided
+            && fa.n.dot(fb.n) > COPLANAR_DOT
+            && abs_f32(fb.gap - fa.gap) <= FACE_EPS * (vertex_scale + extent);
+        let use_fb = pushing_down || ambiguous_side || fb.gap > fa.gap + 1e-6;
         let gap = if pushing_down {
             fb.gap
         } else {
@@ -481,12 +512,16 @@ impl MeshBox {
             if length == 0. || !length.is_finite() {
                 return polys(a, b, limit);
             }
+            // Bound the *unnormalized* projection. The cross product loses
+            // absolute precision proportional to |edge| even when |n| is tiny.
+            let cross_err = CROSS_EPS * magnitude(edge) * (scale[j] + extent + max_gap);
             let outward = edge.cross(normal);
             for (i, &axis) in self.axes.iter().enumerate() {
                 let mut n = axis.cross(edge);
                 let len2 = n.length_squared();
-                if len2 <= 1e-12 * length {
-                    let cross = wide(axis).cross(wide(p[(j + 1) % 3]) - wide(start));
+                if len2 <= CROSS_SIN_SQ * length {
+                    let cross = crate::precision::rotate(a.tf.q, wide(AXES[i]))
+                        .cross(wide(v[(j + 1) % 3]) - wide(v[j]));
                     if cross == DVec3::ZERO {
                         continue;
                     }
@@ -503,52 +538,37 @@ impl MeshBox {
                     n = -n;
                 }
                 let u = n.dot(self.axes[(i + 1) % 3]);
-                let v = n.dot(self.axes[(i + 2) % 3]);
+                let w = n.dot(self.axes[(i + 2) % 3]);
                 let start_dot = start.dot(n);
-                let raw = start_dot - abs_f32(u) * h[(i + 1) % 3] - abs_f32(v) * h[(i + 2) % 3];
-                let scale = abs_f32(start.x * n.x)
-                    + abs_f32(start.y * n.y)
-                    + abs_f32(start.z * n.z)
-                    + abs_f32(u) * h[(i + 1) % 3]
-                    + abs_f32(v) * h[(i + 2) % 3];
-                let (separation, unit_n) =
-                    if abs_f32(raw) <= scale * 64. * f32::EPSILON || !raw.is_finite() {
-                        // Recompute cancellation-sensitive edge axes in f64 with
-                        // identical outward orientation and single normalization.
-                        let edge64 = wide(p[(j + 1) % 3]) - wide(start);
-                        let mut axis64 = wide(axis).cross(edge64);
-                        if axis64.dot(wide(outward)) > 0. {
-                            axis64 = -axis64;
-                        }
-                        let len64 = crate::precision::sqrt(axis64.length_squared());
-                        if len64.is_finite() && len64 > 0. {
-                            let inv64 = 1. / len64;
-                            let u64 = axis64.dot(wide(self.axes[(i + 1) % 3]));
-                            let v64 = axis64.dot(wide(self.axes[(i + 2) % 3]));
-                            let raw64 = wide(start).dot(axis64)
-                                - u64.abs() * h[(i + 1) % 3] as f64
-                                - v64.abs() * h[(i + 2) % 3] as f64;
-                            let unit = Vec3::new(
-                                (axis64.x * inv64) as f32,
-                                (axis64.y * inv64) as f32,
-                                (axis64.z * inv64) as f32,
-                            );
-                            ((raw64 * inv64) as f32, unit)
-                        } else {
-                            let inv = 1. / baryx_foundation::math::sqrt_f32(len2);
-                            (raw * inv, n * inv)
-                        }
-                    } else {
-                        if raw <= 0. && (highest >= 0. || raw * raw >= highest * highest * len2) {
-                            continue;
-                        }
-                        let inv = 1. / baryx_foundation::math::sqrt_f32(len2);
-                        (raw * inv, n * inv)
-                    };
+                let raw = start_dot - abs_f32(u) * h[(i + 1) % 3] - abs_f32(w) * h[(i + 2) % 3];
+                let uncertain = !raw.is_finite()
+                    || abs_f32(raw) <= cross_err
+                    || (raw > 0.
+                        && (raw - cross_err) * (raw - cross_err) <= max_gap * max_gap * len2
+                        && (raw + cross_err) * (raw + cross_err) >= max_gap * max_gap * len2);
+                let (separation, unit_n) = if uncertain {
+                    let edge64 = wide(v[(j + 1) % 3]) - wide(v[j]);
+                    let mut axis64 = crate::precision::rotate(a.tf.q, wide(AXES[i])).cross(edge64);
+                    if axis64.dot(edge64.cross(wide(normal))) > 0. {
+                        axis64 = -axis64;
+                    }
+                    let len = sqrt(axis64.length_squared());
+                    if len == 0. {
+                        continue;
+                    }
+                    let unit = axis64 * (1. / len);
+                    (a.gap(b, unit) as f32, narrow(unit))
+                } else {
+                    if raw <= 0. && (highest >= 0. || raw * raw >= highest * highest * len2) {
+                        continue;
+                    }
+                    let inv = 1. / baryx_foundation::math::sqrt_f32(len2);
+                    (raw * inv, n * inv)
+                };
                 if separation > max_gap {
                     return empty;
                 }
-                if separation > highest && u != 0. && v != 0. {
+                if separation > highest && u != 0. && w != 0. {
                     highest = separation;
                     winner = Some((i, j, unit_n, separation));
                 }
@@ -779,20 +799,20 @@ fn sphere_triangle_patch(
     }
 
     let (closest64, feat) = sphere_witness(wide(p), [a0, b0, c0].map(wide));
-    let closest = narrow(closest64);
+    // A mesh-local ulp can be larger than the penetration. Keep the entire
+    // Voronoi witness relative to the sphere until after the distance test.
+    let delta = closest64 - wide(p);
     let (is_face, feat_idx) = match feat {
         crate::precision::TriFeature::Face => (true, 0u8),
         crate::precision::TriFeature::Edge(i) => (false, i as u8),
         crate::precision::TriFeature::Vertex(i) => (false, i as u8),
     };
 
-    let delta_local = closest - p;
-    let dist_sq = delta_local.length_squared();
-    let bound = max_dist + 4.0 * f32::EPSILON * max_dist;
-    if dist_sq > bound * bound {
+    let bound = f64::from(r) + f64::from(limit);
+    if delta.length_squared() > bound * bound {
         return Manifold3d::default();
     }
-
+    let delta_local = narrow(delta);
     let backside = !one_sided && signed_dist < 0.0;
     let face_n_local = if backside { normal } else { -normal };
     let n_local = if is_face {
@@ -807,7 +827,14 @@ fn sphere_triangle_patch(
         FeatureId3d::new(5, feat_idx, 0, true)
     };
     let mut m = Manifold3d::with_normal(n);
-    m.add(ta, tb, center_world + n * r, world(tb, closest), fid, limit);
+    m.add(
+        ta,
+        tb,
+        center_world + n * r,
+        center_world + tb.q.rotate(delta_local),
+        fid,
+        limit,
+    );
     m
 }
 /// Stack-only polygon support produced by clipping a huge/needle triangle in `f64`

@@ -33,11 +33,15 @@ pub(super) struct NodeStorage {
 // Node equality is structural. A replayed back buffer may conservatively
 // lack the traversal shortcut even when every node field is identical.
 impl PartialEq for NodeStorage {
-    fn eq(&self, other:&Self)->bool {self.data == other.data}
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
 }
 impl core::ops::Deref for NodeStorage {
     type Target = Vec<Node>;
-    fn deref(&self) -> &Self::Target { &self.data }
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
 }
 impl core::ops::DerefMut for NodeStorage {
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -58,7 +62,9 @@ impl Tree {
         filter: CollisionFilter,
     ) {
         let proven = self.nodes.all_leaves_accept_all_filters
-            && (child == EMPTY_SLOT || child & IS_LEAF_BIT == 0 || filter.matches(CollisionFilter::ALL));
+            && (child == EMPTY_SLOT
+                || child & IS_LEAF_BIT == 0
+                || filter.matches(CollisionFilter::ALL));
         let n = &mut self.nodes[i];
         n.child_id[k] = if child == EMPTY_SLOT {
             EMPTY_SLOT
@@ -643,30 +649,50 @@ impl Tree {
     ///
     /// Emits canonical `(min_leaf_id, max_leaf_id)` pairs passing bilateral filter checks.
     pub fn query_self_pairs(&self, out: &mut Vec<(u32, u32)>) {
-        if self.nodes.is_empty() {
-            return;
-        }
-        self.self_pairs_node(0, out);
+        self.query_self_pairs_with(|a, b| {
+            out.push((a, b));
+            true
+        });
     }
 
-    /// Zero-duplicate cross-tree BVTT between `self` and `other` with bilateral filter pruning.
+    /// Streams canonical self-overlaps. Returning false stops traversal immediately.
+    /// Returns true if the traversal completed.
+    pub fn query_self_pairs_with(&self, mut visit: impl FnMut(u32, u32) -> bool) -> bool {
+        self.nodes.is_empty() || self.self_pairs_node(0, &mut visit).is_some()
+    }
+
+    /// Zero-duplicate cross-tree BVTT between self and other with bilateral filter pruning.
     pub fn query_cross_pairs(&self, other: &Self, out: &mut Vec<(u32, u32)>) {
-        if self.nodes.is_empty()
+        self.query_cross_pairs_with(other, |a, b| {
+            out.push((a, b));
+            true
+        });
+    }
+
+    /// Streams directed cross-tree overlaps until the visitor returns false.
+    /// Returns true if the traversal completed.
+    pub fn query_cross_pairs_with(
+        &self,
+        other: &Self,
+        mut visit: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
+        self.nodes.is_empty()
             || other.nodes.is_empty()
             || !self.root_filter.matches(other.root_filter)
             || !self.root_bounds.intersects(other.root_bounds)
-        {
-            return;
-        }
-        self.cross_nodes(0, other, 0, out);
+            || self.cross_nodes(0, other, 0, &mut visit).is_some()
     }
 
-    fn self_pairs_node(&self, node_idx: usize, out: &mut Vec<(u32, u32)>) {
+    fn self_pairs_node(
+        &self,
+        node_idx: usize,
+        out: &mut impl FnMut(u32, u32) -> bool,
+    ) -> Option<()> {
         let node = &self.nodes[node_idx];
         // Recurse into internal children first.
         for &cid in &node.child_id {
             if cid != EMPTY_SLOT && (cid & IS_LEAF_BIT) == 0 {
-                self.self_pairs_node((cid & CHILD_INDEX_MASK) as usize, out);
+                self.self_pairs_node((cid & CHILD_INDEX_MASK) as usize, out)?;
             }
         }
         // Test the 6 unordered child pairs (i < j) -> strictly zero duplicates.
@@ -689,12 +715,19 @@ impl Tree {
                 if !bi.intersects(bj) {
                     continue;
                 }
-                self.collide_pair_slots(ci, bi, fi, self, cj, bj, fj, true, out);
+                self.collide_pair_slots(ci, bi, fi, self, cj, bj, fj, true, out)?;
             }
         }
+        Some(())
     }
 
-    fn cross_nodes(&self, idx_a: usize, other: &Self, idx_b: usize, out: &mut Vec<(u32, u32)>) {
+    fn cross_nodes(
+        &self,
+        idx_a: usize,
+        other: &Self,
+        idx_b: usize,
+        out: &mut impl FnMut(u32, u32) -> bool,
+    ) -> Option<()> {
         let na = &self.nodes[idx_a];
         let nb = &other.nodes[idx_b];
         for (i, &ci) in na.child_id.iter().enumerate() {
@@ -715,9 +748,10 @@ impl Tree {
                 if !bi.intersects(bj) {
                     continue;
                 }
-                self.collide_pair_slots(ci, bi, fi, other, cj, bj, fj, false, out);
+                self.collide_pair_slots(ci, bi, fi, other, cj, bj, fj, false, out)?;
             }
         }
+        Some(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -731,8 +765,8 @@ impl Tree {
         bj: Area,
         fj: CollisionFilter,
         canonicalize_order: bool,
-        out: &mut Vec<(u32, u32)>,
-    ) {
+        out: &mut impl FnMut(u32, u32) -> bool,
+    ) -> Option<()> {
         let i_leaf = (ci & IS_LEAF_BIT) != 0;
         let j_leaf = (cj & IS_LEAF_BIT) != 0;
         let idx_i = (ci & CHILD_INDEX_MASK) as usize;
@@ -743,9 +777,9 @@ impl Tree {
                 let a = self.leaves[idx_i].leaf_id;
                 let b = other.leaves[idx_j].leaf_id;
                 if canonicalize_order && a > b {
-                    out.push((b, a));
+                    out(b, a).then_some(())?;
                 } else {
-                    out.push((a, b));
+                    out(a, b).then_some(())?;
                 }
             }
             (true, false) => {
@@ -758,7 +792,7 @@ impl Tree {
                     canonicalize_order,
                     false,
                     out,
-                );
+                )?;
             }
             (false, true) => {
                 other.collide_leaf_vs_node(
@@ -770,7 +804,7 @@ impl Tree {
                     canonicalize_order,
                     true,
                     out,
-                );
+                )?;
             }
             (false, false) => {
                 if metric(bi) >= metric(bj) {
@@ -795,7 +829,7 @@ impl Tree {
                                 fj,
                                 canonicalize_order,
                                 out,
-                            );
+                            )?;
                         }
                     }
                 } else {
@@ -820,12 +854,13 @@ impl Tree {
                                 f,
                                 canonicalize_order,
                                 out,
-                            );
+                            )?;
                         }
                     }
                 }
             }
         }
+        Some(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -838,8 +873,8 @@ impl Tree {
         node_idx: usize,
         canonicalize_order: bool,
         swapped: bool,
-        out: &mut Vec<(u32, u32)>,
-    ) {
+        out: &mut impl FnMut(u32, u32) -> bool,
+    ) -> Option<()> {
         let mut stack = TraversalStack::<u32>::new();
         stack.push(node_idx as u32);
         let leaf_id = self.leaves[leaf_slot].leaf_id;
@@ -867,15 +902,16 @@ impl Tree {
                         (leaf_id, other_id)
                     };
                     if canonicalize_order && a > b_id {
-                        out.push((b_id, a));
+                        out(b_id, a).then_some(())?;
                     } else {
-                        out.push((a, b_id));
+                        out(a, b_id).then_some(())?;
                     }
                 } else {
                     stack.push(cid & CHILD_INDEX_MASK);
                 }
             }
         }
+        Some(())
     }
 }
 
