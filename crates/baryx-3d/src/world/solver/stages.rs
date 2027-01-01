@@ -1,5 +1,51 @@
 use super::*;
 
+// Separate the global prefix first, then split the remaining columns in
+// group order. Rank stripe scratch by demand, never by the group identity.
+fn solve_groups<const W: usize>(
+    groups: &mut [IslandGroup<W>],
+    mut extra: ExtraSlices<'_, W>,
+    scratch: &mut [ExtraArena<W>; 16],
+    cfg: SolverConfig,
+    scheduler: &dyn TaskScheduler,
+    solve: impl Fn(&mut IslandGroup<W>, ExtraSlices<'_, W>, &mut ExtraArena<W>) -> Res + Sync,
+) -> Res {
+    let n = groups.len().min(scratch.len());
+    let mut rest = groups;
+    let mut stripes: [_; 16] = from_fn(|i| {
+        let len = rest.len().div_ceil(n.saturating_sub(i).max(1));
+        let (stripe, tail) = ::core::mem::take(&mut rest).split_at_mut(len);
+        rest = tail;
+        let count = stripe.iter().map(|g| g.contacts.arena.count).sum();
+        let demand = stripe
+            .iter()
+            .map(|g| g.fused_capacity(cfg))
+            .max()
+            .unwrap_or(0);
+        (stripe, extra.take(count), demand)
+    });
+    let stripes = &mut stripes[..n];
+    stripes.sort_unstable_by_key(|s| ::core::cmp::Reverse(s.2));
+    for ((_, _, demand), buffer) in stripes.iter().zip(scratch.iter_mut()) {
+        buffer.ensure(*demand)?;
+    }
+    baryx_core::disjoint::for_each_dense_pair(
+        stripes,
+        &mut scratch[..n],
+        1,
+        TaskKind::SolverGang,
+        scheduler,
+        |_, chunk, buffers| {
+            for ((groups, extra, _), buffer) in chunk.iter_mut().zip(buffers) {
+                for group in groups.iter_mut() {
+                    let span = extra.take(group.contacts.arena.count);
+                    group.error = solve(group, span, buffer).err();
+                }
+            }
+        },
+    )
+}
+
 pub(super) struct Context<'a, P> {
     #[cfg(feature = "articulation")]
     pub(super) policy: trees::Policy<'a>,
@@ -69,9 +115,11 @@ impl<P: WorldPos3> Context<'_, P> {
             .spherical
             .mass_chunk(cfg.min_parallel_color_constraints);
         let j_chunk = pack.joints.mass_chunk(cfg.min_parallel_color_constraints);
+        let mut local_extra = pack.extra.slices();
+        let global_extra = local_extra.take(pack.contacts.arena.count);
         let mut contact_list = WorkList::new(
             &mut pack.contact_work,
-            pack.contacts.work(0..pack.contacts.len),
+            pack.contacts.work_in(0..pack.contacts.len, global_extra),
         )?;
         let mut spherical_list = WorkList::new(
             &mut pack.spherical_work,
@@ -93,25 +141,24 @@ impl<P: WorldPos3> Context<'_, P> {
         let groups = &mut plan.groups[..plan.count];
         if !groups.is_empty() {
             self.profile.mark(4);
-            for_each_dense_chunk(
+            solve_groups(
                 groups,
-                1,
-                TaskKind::SolverGang,
+                local_extra,
+                &mut pack.fused_scratch,
+                cfg,
                 self.scheduler,
-                |_, chunk| {
-                    for group in chunk {
-                        group.error = group
-                            .solve(
-                                s,
-                                self.broad,
-                                self.prepared,
-                                self.budget,
-                                self.tracks,
-                                self.combiners,
-                                level,
-                            )
-                            .err();
-                    }
+                |group, extra, scratch| {
+                    group.solve(
+                        s,
+                        self.broad,
+                        self.prepared,
+                        self.budget,
+                        self.tracks,
+                        self.combiners,
+                        level,
+                        extra,
+                        scratch,
+                    )
                 },
             )?;
             if let Some(err) = groups.iter().find_map(|g| g.error) {

@@ -83,8 +83,8 @@ fn flipped_children_keep_warm_vectors_materials_and_events_in_shape_order() {
             assert_eq!(edge.patches, 4);
             let storage = &w.solver.w4.islands.groups[0].contacts;
             let batch = &storage.items[0];
-            let extra = &storage.arena.extra_patches[batch.data.range()];
-            let cold = &storage.arena.extra_cold[batch.data.range()];
+            let extra = &w.solver.w4.extra.extra_patches[batch.data.range()];
+            let cold = &w.solver.w4.extra.extra_cold[batch.data.range()];
             assert_eq!(batch.len, 1);
             assert_eq!(batch.data.first.friction.0[0], 0.25);
             assert_eq!(extra[0].friction.0[0], 0.75);
@@ -194,7 +194,7 @@ fn child_growth_and_shrink_repack_but_reuse_color() {
         assert_eq!(pack.islands.groups[0].contacts.active, 1);
         assert_eq!(
             pack.islands.groups[0].contacts.items[0].data.extra_len,
-            limit as u16 - 1
+            limit - 1
         );
         assert_eq!(pack.islands.contact_order.len(), limit as usize);
         for (index, &k) in pack.islands.contact_order.iter().enumerate() {
@@ -351,7 +351,7 @@ fn global_colors_split_singletons_and_keep_overflow_members_together() {
     assert!(!world.solver.graph.dynamic_overflow().contacts.is_empty());
     for b in &pack.contacts.items[..pack.contacts.len] {
         for &id in &b.ids[..b.len] {
-            assert_eq!(edges[id].patches, 1 + usize::from(b.data.extra_len));
+            assert_eq!(edges[id].patches, 1 + b.data.extra_len as usize);
         }
         if b.data.extra_len == 5 {
             assert_eq!(b.len, 1);
@@ -431,10 +431,47 @@ fn twelve_patch_buffer_and_cold_allocation_failures_are_retryable() {
         w.step(DT).unwrap();
         let data = &w.solver.w4.islands.groups[0].contacts.items[0].data;
         assert_eq!(data.extra_len, 11);
-        let arena = &w.solver.w4.islands.groups[0].contacts.arena;
+        let arena = &w.solver.w4.extra;
         assert_eq!(arena.extra_patches[data.range()].len(), 11);
         assert_eq!(arena.extra_cold[data.range()].len(), 11);
     }
+}
+
+fn mixed_local_world(mode: SimdMode, lanes: usize) -> World3d {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            simd_mode: mode,
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ground = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    for i in 0..lanes {
+        let x = Vec3::X * (5. * i as f32);
+        let a = w.create_body(BodyDesc3d::dynamic_at(x)).unwrap();
+        let b = w.create_body(BodyDesc3d::dynamic_at(x + Vec3::Y)).unwrap();
+        for body in [a, b] {
+            for side in [-1., 1.] {
+                let mut child = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+                child.local_transform.p = Vec3::X * side;
+                w.attach_shape(body, child).unwrap();
+            }
+        }
+        let frame = |p| JointFrame3d {
+            local_anchor_a: p,
+            ..Default::default()
+        };
+        w.create_joint(JointDesc3d::spherical(ground, a, frame(x)))
+            .unwrap();
+        w.create_joint(JointDesc3d::fixed(ground, b, frame(x + Vec3::Y)))
+            .unwrap();
+        w.set_body_velocity(a, Vec3::ZERO, Vec3::new(0.13, 0.25, -0.08))
+            .unwrap();
+        w.set_body_velocity(b, -Vec3::Y, Vec3::X).unwrap();
+    }
+    w
 }
 
 #[test]
@@ -456,41 +493,7 @@ fn failed_full_local_batches_rebuild_once_with_mixed_joints() {
         SimdMode::Avx2,
     ] {
         let wide = SimdLevel::resolve(mode).lanes() == 8;
-        let make = || {
-            let mut w = World3d::try_with_config(
-                Vec3::ZERO,
-                SolverConfig {
-                    simd_mode: mode,
-                    enable_sleeping: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let ground = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
-            for i in 0..if wide { 8 } else { 4 } {
-                let x = Vec3::X * (5. * i as f32);
-                let a = w.create_body(BodyDesc3d::dynamic_at(x)).unwrap();
-                let b = w.create_body(BodyDesc3d::dynamic_at(x + Vec3::Y)).unwrap();
-                for body in [a, b] {
-                    for side in [-1., 1.] {
-                        let mut child =
-                            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
-                        child.local_transform.p = Vec3::X * side;
-                        w.attach_shape(body, child).unwrap();
-                    }
-                }
-                let frame = |p| JointFrame3d {
-                    local_anchor_a: p,
-                    ..Default::default()
-                };
-                w.create_joint(JointDesc3d::spherical(ground, a, frame(x)))
-                    .unwrap();
-                w.create_joint(JointDesc3d::fixed(ground, b, frame(x + Vec3::Y)))
-                    .unwrap();
-                w.set_body_velocity(b, -Vec3::Y, Vec3::X).unwrap();
-            }
-            w
-        };
+        let make = || mixed_local_world(mode, if wide { 8 } else { 4 });
         let mut w = make();
         let mut clean = make();
         clean.step(DT).unwrap();
@@ -560,31 +563,36 @@ fn sliding_compound_reuses_one_extra_buffer_without_allocating() {
         let storage = &mut w.solver.w4.contacts;
         let data = &storage.items[slot].data;
         assert_eq!(data.extra_len, 11);
-        let hot = storage.arena.extra_patches[data.range()].as_ptr();
-        let cold = storage.arena.extra_cold[data.range()].as_ptr();
+        let hot = w.solver.w4.extra.extra_patches[data.range()].as_ptr();
+        let cold = w.solver.w4.extra.extra_cold[data.range()].as_ptr();
         assert_eq!(*address.get_or_insert(hot), hot);
         assert_eq!(*cold_address.get_or_insert(cold), cold);
-        assert!(storage.arena.extra_patches.capacity() <= 22);
-        assert!(storage.arena.extra_cold.capacity() <= 22);
+        assert!(w.solver.w4.extra.extra_patches.capacity() <= 22);
+        assert!(w.solver.w4.extra.extra_cold.capacity() <= 22);
         let before = COUNTER.counts();
         // Isolate the layout cost of moving the compound lane from the
         // unrelated allocations needed to create bodies and new batches.
         if slot > 0 {
             for target in [slot - 1, slot] {
-                let (left, right) = storage.items.split_at_mut(slot);
+                let (left, right) = w.solver.w4.contacts.items.split_at_mut(slot);
                 let (prev, last) = (&mut left[slot - 1], &mut right[0]);
                 ::core::mem::swap(&mut prev.ids, &mut last.ids);
                 ::core::mem::swap(&mut prev.len, &mut last.len);
-                storage
+                w.solver
+                    .w4
                     .layout(&w.solver.prepared.topology.groups.edges)
                     .unwrap();
+                let storage = &w.solver.w4.contacts;
                 assert_eq!(storage.items[target].data.extra_len, 11);
                 let span = storage.items[target].data.range();
                 assert_eq!(
-                    Some(storage.arena.extra_patches[span.clone()].as_ptr()),
+                    Some(w.solver.w4.extra.extra_patches[span.clone()].as_ptr()),
                     address
                 );
-                assert_eq!(Some(storage.arena.extra_cold[span].as_ptr()), cold_address);
+                assert_eq!(
+                    Some(w.solver.w4.extra.extra_cold[span].as_ptr()),
+                    cold_address
+                );
             }
         }
         if isolated {
@@ -813,4 +821,184 @@ fn failed_edge_replacement_restores_islands_and_replays_end() {
         clean.state_digest(DigestMode::ExactInternal).unwrap()
     );
     assert_eq!(w.log.entries(), clean.log.entries());
+}
+
+#[test]
+fn arena_layout_accepts_more_than_u16_patches_and_retries_smaller() {
+    let (mut w, _) = scene(2, false, false);
+    w.step(DT).unwrap();
+    let pack = &mut w.solver.w4;
+    let edges = &mut w.solver.prepared.topology.groups.edges;
+    for fault in [Fault::Buffer, Fault::Cold] {
+        edges[0].capacity = 128;
+        edges[0].patches = 128;
+        fail_next(fault);
+        assert_eq!(pack.layout(edges), Err(PhysicsError::CapacityExceeded));
+        assert_eq!(pack.islands.groups[0].contacts.items[0].data.range(), 0..1);
+        edges[0].capacity = 2;
+        edges[0].patches = 2;
+        pack.layout(edges).unwrap();
+    }
+    // Reserve the largest span once, as for a concave edge with spare columns.
+    edges[0].capacity = 257 * 257;
+    for count in [65_535, 65_536, 65_537, 257 * 257] {
+        edges[0].patches = count;
+        pack.layout(edges).unwrap();
+        let storage = &mut pack.islands.groups[0].contacts;
+        assert_eq!(storage.items[0].data.range(), 0..count - 1);
+        let work = storage.work_in(0..1, pack.extra.slices()).next().unwrap();
+        assert_eq!(work.cols.extra.len(), count - 1);
+        assert_eq!(work.cols.cold.len(), count - 1);
+    }
+    edges[0].capacity = 1;
+    assert_eq!(pack.layout(edges), Err(PhysicsError::CapacityExceeded));
+    edges[0].capacity = usize::MAX;
+    assert_eq!(pack.layout(edges), Err(PhysicsError::CapacityExceeded));
+}
+
+#[test]
+fn arena_fault_then_smaller_step_matches_clean_world() {
+    let make = || {
+        let (mut w, [a, _]) = scene(12, true, false);
+        w.reserve_rollback_capacity(4, 32, 32, 16).unwrap();
+        (w, Edit { a, limit: 3 })
+    };
+    let scheduler = baryx_core::scheduler::InlineScheduler;
+    let (mut clean, edit) = make();
+    clean.step_with_hooks(DT, &scheduler, &edit).unwrap();
+    for fault in [Fault::Buffer, Fault::Cold] {
+        let (mut w, edit) = make();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        fail_next(fault);
+        assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+        w.step_with_hooks(DT, &scheduler, &edit).unwrap();
+        assert_eq!(w.solver.w4.islands.groups[0].contacts.arena.count, 2);
+        assert_eq!(w.events.contacts, clean.events.contacts);
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            clean.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn local_arena_slides_across_sixteen_groups_without_allocating() {
+    extern crate std;
+    const GROUPS: usize = 16;
+    const PATCHES: usize = 12;
+    struct Slide(usize);
+    impl PhysicsHooks3d for Slide {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            let child = c.shapes[0].index as usize / 2;
+            c.enabled = child.is_multiple_of(PATCHES) || child / PATCHES == self.0;
+        }
+    }
+    let isolated = std::env::args().any(|arg| arg == "--exact");
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            simd_mode: SimdMode::Scalar4,
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ground = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    for group in 0..GROUPS {
+        let x = Vec3::X * (group as f32 * 4.);
+        let b = w.create_body(BodyDesc3d::dynamic_at(x + Vec3::Y)).unwrap();
+        for i in 0..PATCHES {
+            let mut child = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+            child.local_transform.p = Vec3::Z * (i as f32 * 1.5);
+            w.attach_shape(b, child.clone()).unwrap();
+            child.local_transform.p += x;
+            w.attach_shape(ground, child).unwrap();
+        }
+        for _ in 1..MAX_ISLAND_GROUP_BODIES {
+            w.create_body(BodyDesc3d::dynamic_at(x)).unwrap();
+        }
+    }
+    let mut slide = |target| {
+        w.step_with_hooks(DT, &baryx_core::scheduler::InlineScheduler, &Slide(target))
+            .unwrap();
+        let pack = &w.solver.w4;
+        assert_eq!(pack.islands.count, GROUPS);
+        for (index, g) in pack.islands.groups[..GROUPS].iter().enumerate() {
+            let arena = &g.contacts.arena;
+            assert_eq!(arena.start, usize::from(index > target) * (PATCHES - 1));
+            assert_eq!(arena.count, usize::from(index == target) * (PATCHES - 1));
+            assert_eq!(
+                (arena.extra_patches.capacity(), arena.extra_cold.capacity()),
+                (0, 0)
+            );
+        }
+        let buffers = ::core::iter::once(&pack.extra).chain(&pack.fused_scratch);
+        let limit = 2 * (PATCHES - 1);
+        assert!(
+            buffers
+                .clone()
+                .map(|b| b.extra_patches.capacity())
+                .sum::<usize>()
+                <= limit
+        );
+        assert!(buffers.map(|b| b.extra_cold.capacity()).sum::<usize>() <= limit);
+    };
+    // Warm both the reused plan and the topology-change path before measuring.
+    for target in [0, 0, 1, 0] {
+        slide(target);
+    }
+    let before = COUNTER.counts();
+    for target in (0..GROUPS).chain((0..GROUPS).rev()) {
+        slide(target);
+    }
+    if isolated {
+        assert_eq!(COUNTER.counts(), before);
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn local_refresh_multi_batch_matches_widths_without_allocating() {
+    extern crate std;
+    fn check<const W: usize>(pack: &Pack<W>) {
+        assert_eq!(pack.islands.count, 1);
+        let g = &pack.islands.groups[0];
+        assert!(g.contacts.len >= 3 && g.spherical.len >= 3 && g.joints.len >= 3);
+        assert!(
+            g.budgets
+                .iter()
+                .filter(|r| r.rot_epoch == r.steps && r.steps > 1)
+                .count()
+                >= 17
+        );
+    }
+    let isolated = std::env::args().any(|arg| arg == "--exact");
+    let run = |mode| {
+        let mut w = mixed_local_world(mode, 19);
+        for _ in 0..3 {
+            w.step(DT).unwrap();
+        }
+        let before = COUNTER.counts();
+        for _ in 0..4 {
+            w.step(DT).unwrap();
+            if SimdLevel::resolve(mode).lanes() == 8 {
+                check(&w.solver.w8);
+            } else {
+                check(&w.solver.w4);
+            }
+        }
+        if isolated {
+            assert_eq!(COUNTER.counts(), before);
+        }
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let expected = run(SimdMode::Scalar4);
+    assert_eq!(run(SimdMode::Wide4), expected);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(run(SimdMode::Avx2), expected);
 }

@@ -553,7 +553,7 @@ impl<const W: usize> MassBase<W> {
 pub(super) struct Patches<const W: usize> {
     pub(super) first: Patch<W>,
     pub(super) extra_start: u32,
-    pub(super) extra_len: u16,
+    pub(super) extra_len: u32,
 }
 pub(super) struct Joints<const W: usize> {
     pub(super) kind: Kind,
