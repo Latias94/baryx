@@ -281,6 +281,73 @@ fn tumbler_rolls_past_eighty_percent_moving_and_matches_scalar_simd_and_workers(
 }
 
 #[test]
+fn rain_free_fall_crosses_speculative_gap_at_tick_36() {
+    let mut world = rain_world(SolverConfig::default());
+    let id = rain_box(&mut world, 0., 1.95, 0.);
+    for tick in 1..=60 {
+        world.step(1. / 60.).unwrap();
+        let bottom = world.body_transform(id).unwrap().p.y - 0.23;
+        if tick == 35 {
+            assert!((bottom - 0.03902).abs() < 0.0001, "bottom {bottom}");
+        }
+        assert!(bottom >= -0.025, "tick {tick}, bottom {bottom}");
+    }
+}
+
+fn rain_world(config: SolverConfig) -> World2d {
+    let mut world = World2d::try_with_config(-Vec2::Y * 9.81, config).unwrap();
+    let floor = world
+        .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+        .unwrap();
+    world
+        .attach_shape(floor, solid(Vec2::new(2048., 0.5)))
+        .unwrap();
+    world
+}
+
+fn rain_box(world: &mut World2d, x: f32, y: f32, vy: f32) -> BodyId {
+    let mut desc = BodyDesc2d::dynamic_at(Vec2::new(x, y));
+    desc.linear_velocity = Vec2::Y * vy;
+    let id = world.create_body(desc).unwrap();
+    let mut shape = solid(Vec2::splat(0.23));
+    shape.density = 1. / (0.46 * 0.46);
+    world.attach_shape(id, shape).unwrap();
+    id
+}
+
+#[test]
+fn rain_churn_contains_all_layers_through_warmup_and_timed_ticks() {
+    // Four central columns of the benchmark, retaining all 32 replacement batches.
+    let mut world = rain_world(SolverConfig {
+        enable_sleeping: false,
+        ..Default::default()
+    });
+    let xs = [-1.2, -0.4, 0.4, 1.2];
+    let mut layers = Vec::new();
+    for row in 0..32 {
+        layers.push(xs.map(|x| rain_box(&mut world, x, 0.3 + 0.55 * row as f32, 0.)));
+    }
+    for tick in 1..=440 {
+        if tick % 10 == 0 {
+            let layer = &mut layers[(tick / 10 - 1) % 32];
+            for id in *layer {
+                world.destroy_body(id).unwrap();
+            }
+            *layer = xs.map(|x| rain_box(&mut world, x, 20., -3.));
+        }
+        world.step(1. / 60.).unwrap();
+        for &id in layers.iter().flatten() {
+            let pose = world.body_transform(id).unwrap();
+            let bottom = pose.p.y - 0.23 * (pose.q.cos.abs() + pose.q.sin.abs());
+            assert!(
+                bottom >= -0.025 && pose.p.y <= 21.,
+                "tick {tick}, bottom {bottom}, {pose:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rain_churn_static_ccd_is_bit_exact_across_simd_and_workers() {
     const DT: f32 = 1.0 / 60.0;
     let run = |simd_mode, scheduler: &dyn TaskScheduler| {

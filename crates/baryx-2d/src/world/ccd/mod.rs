@@ -68,7 +68,6 @@ pub(super) struct KinematicLeaf {
     pub shape_id: u32,
     pub filter: CollisionFilter,
     pub moving: bool,
-    pub pad: f32,
     pub swept_aabb: Aabb2,
     pub end_aabb: Aabb2,
     pub body_center: Vec2,
@@ -100,6 +99,8 @@ impl ActiveRecasts {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CcdExtraScratch {
+    near_kinematic: Vec<bool>,
+    wall_visitors: Vec<(usize, u32)>,
     pub kinematic_leaves: Vec<KinematicLeaf>,
     pub kinematic_bvh_leaves: Vec<Bvh4Leaf2d>,
     pub kinematic_bvh: Bvh4Tree2d,
@@ -158,6 +159,8 @@ impl RecastScratch {
         reserve_vec(&mut self.woken, bodies)?;
         reserve_vec(&mut self.last_slide, bodies)?;
         reserve_vec(&mut self.stopped, bodies)?;
+        reserve_vec(&mut self.extra.near_kinematic, bodies)?;
+        reserve_vec(&mut self.extra.wall_visitors, pairs)?;
         reserve_vec(&mut self.extra.kinematic_leaves, shapes)?;
         reserve_vec(&mut self.extra.kinematic_bvh_leaves, shapes)?;
         reserve_vec(&mut self.extra.impacts, pairs)?;
@@ -165,7 +168,7 @@ impl RecastScratch {
         reserve_vec(&mut self.extra.contact_order, pairs)?;
         reserve_vec(&mut self.extra.blocked_bounds, bodies)?;
         reserve_vec(&mut self.extra.sweep_chunks, bodies.div_ceil(CCD_BLOCK))?;
-        self.extra.carried.try_reserve(bodies, pairs)?;
+        self.extra.carried.try_reserve(bodies, shapes, pairs)?;
         Ok(())
     }
 }
@@ -306,6 +309,7 @@ struct SweepOptions<'a> {
     hooks: Option<&'a dyn PhysicsHooks2d>,
     bullet: bool,
     fast_static: bool,
+    fast_stationary_kinematic: bool,
     angular_travel: f32,
     has_woken: bool,
     query_awake: bool,
@@ -536,6 +540,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             id = s.next_body_shape;
         }
         out
+    }
+
+    // A query budget only. Longer paths are tested separately so they cannot
+    // enlarge unrelated queries or be missed.
+    fn local_sweep_reach(&self) -> f32 {
+        4. * self.config.awake_bvh_margin()
+    }
+
+    fn tip_travel(&self, i: usize) -> f32 {
+        let (st, travel) = self.motion(i);
+        st.delta_pos.length() + min_f32(2., travel) * self.bodies[i].sweep_extent
     }
 
     fn motion(&self, index: usize) -> (BodyState2d, f32) {
