@@ -589,6 +589,7 @@ use geom::manifold::AxisHint;
 struct AxisEntry {
     shapes: [ShapeId; 2],
     hint: AxisHint,
+    pose_tag: Option<u32>,
 }
 
 // Only the shape-to-slot directory follows the high water mark. The expensive
@@ -786,6 +787,131 @@ impl Warm {
             friction: w.slide,
             rolling: w.roll,
             twist: w.spin,
+        }
+    }
+}
+
+#[test]
+fn rotated_compound_stack_cold_and_warm_sat_match_every_tick() {
+    let mut warm = World3d::new();
+    let floor = warm
+        .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
+        .unwrap();
+    warm.attach_shape(
+        floor,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(10., 0.5, 10.)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut desc = MutableCompoundShape3d::new();
+    for x in [-0.19, 0.19] {
+        desc.add_child(
+            Shape3d::Box(Box3d::try_new(Vec3::new(0.18, 0.35, 0.32)).unwrap()),
+            Transform3 {
+                p: Vec3::X * x,
+                ..Transform3::IDENTITY
+            },
+            1.,
+        )
+        .unwrap();
+    }
+    let mut seed = 721u32;
+    for i in 0..20 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let a = (seed >> 8) as f32 / 16777216. - 0.5;
+        let mut b = BodyDesc3d::dynamic_at(Vec3::new(
+            (i % 4) as f32 * 0.81,
+            0.36 + (i / 4) as f32 * 0.74,
+            0.,
+        ));
+        b.rotation = Quat::from_axis_angle(Vec3::new(1., 2., 3.).normalize_or_zero(), a);
+        let id = warm.create_body(b).unwrap();
+        warm.attach_mutable_compound(id, &desc).unwrap();
+    }
+    let mut snapshot = World3dSnapshot::default();
+    warm.capture_snapshot(&mut snapshot);
+    let mut cold = World3d::new();
+    cold.restore_snapshot(&snapshot).unwrap();
+    let dt = 1. / 60.;
+    warm.detect(dt, &InlineScheduler, &AllowAllContactFilter, None)
+        .unwrap();
+    cold.detect(dt, &InlineScheduler, &AllowAllContactFilter, None)
+        .unwrap();
+    for tick in 0..32 {
+        cold.broad.clear_sat_cache();
+        warm.step(dt).unwrap();
+        cold.step(dt).unwrap();
+        if tick == 0 {
+            assert!(warm.step_profile().recycled_boxes > 0);
+        }
+        assert_eq!(cold.step_profile().recycled_boxes, 0);
+        assert_eq!(
+            warm.state_digest(DigestMode::ExactInternal).unwrap(),
+            cold.state_digest(DigestMode::ExactInternal).unwrap(),
+            "tick {tick}"
+        );
+    }
+}
+
+#[test]
+fn moving_boxes_only_populate_axis_slots() {
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+    for i in 0..2 {
+        let mut b = BodyDesc3d::dynamic_at(Vec3::X * (i as f32 * 0.98));
+        b.angular_velocity = Vec3::Z * (i as f32 + 1.);
+        let id = w.create_body(b).unwrap();
+        w.attach_shape(id, shape.clone()).unwrap();
+    }
+    for _ in 0..3 {
+        w.step(1. / 60.).unwrap();
+        let block = &w.broad.blocks[0];
+        assert!(block.axes[0].is_some());
+        assert!(block.boxes.is_empty());
+        assert!(block.patches.is_empty());
+    }
+}
+
+#[test]
+fn offset_box_sweep_matches_corner_oracle_across_thresholds() {
+    let mut w = World3d::new();
+    let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let mut shapes = Vec::new();
+    for p in [Vec3::X * 0.24, -Vec3::Y * 0.12, Vec3::Z * 0.125] {
+        let mut d = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.18, 0.18, 0.23)).unwrap(),
+        ));
+        d.local_transform.p = p;
+        shapes.push(w.attach_shape(id, d).unwrap());
+    }
+    let slot = w.s.slot(id).unwrap();
+    let sim = w.s.sim(slot);
+    for i in 0..128 {
+        let angle = i as f32 / 500.;
+        let axis = Vec3::new(0.1, 0.5 - angle, angle).normalize_or_zero();
+        let rotation = Quat::from_axis_angle(axis, angle);
+        let spin = ccd::turn(Quat::IDENTITY, rotation);
+        let angle = spin.length();
+        for delta in [0., 0.025, 0.089999, 0.09] {
+            let v = BodyState3d {
+                delta_rot: rotation,
+                delta_pos: Vec3::X * delta,
+                ..Default::default()
+            };
+            let expected = shapes.iter().any(|&sh| {
+                let d = w.shape(sh).unwrap();
+                let threshold = ccd::sweep_threshold(&d.shape);
+                let radius = ccd::rotation_radius(sim, d, spin);
+                w.solver
+                    .fast_translation(slot.local_index as usize, v.delta_pos, threshold)
+                    || (radius > 0.
+                        && (angle >= 0.25 || v.delta_pos.length() + angle * radius >= threshold))
+            });
+            assert_eq!(
+                expected,
+                World3d::body_needs_sweep(sim, &v, slot, &w.s.shapes, &w.solver, 1. / 60.)
+            );
         }
     }
 }

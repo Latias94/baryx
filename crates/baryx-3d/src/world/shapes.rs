@@ -134,6 +134,8 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(super) fn refresh_all(&mut self) -> Res {
+        // Binary v1 carries only forward bindings. Snapshots already share the index.
+        compound::Bindings::restore_index(&mut self.s.ids)?;
         self.layers
             .awake
             .set_margin(self.s.config.awake_bvh_margin());
@@ -355,13 +357,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn replace_shape(&mut self, id: ShapeId, shape: Shape3d) -> Res {
         check(
             !matches!(shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_))
-                || !self
-                    .s
-                    .ids
-                    .compounds
-                    .0
-                    .iter()
-                    .any(|b| b.shapes.iter().flatten().any(|&x| x == id)),
+                || self.s.ids.compounds.child(id).is_none(),
         )?;
         let owner = self.s.shape(id)?.owner;
         let automatic = self

@@ -15,11 +15,45 @@ pub(super) struct Binding {
     pub(super) shapes: Vec<Option<ShapeId>>,
 }
 #[derive(Clone, Default)]
-pub(super) struct Bindings(pub(super) Vec<Binding>);
+pub(super) struct Bindings(pub(super) Vec<Binding>, Vec<(u32, u32)>);
 impl Bindings {
+    // Live generations are odd. Zero marks an unbound slot. This index shares
+    // the directory's snapshot Arc but is excluded from the digest and wire.
+    pub(super) fn child(&self, id: ShapeId) -> Option<u32> {
+        let &(generation, child) = self.1.get(id.index as usize)?;
+        (generation != 0 && generation == id.generation).then_some(child)
+    }
+
+    fn bind(&mut self, id: ShapeId, child: u32) -> Res {
+        let slot = id.index as usize;
+        if slot >= self.1.len() {
+            rollback::reserve(&mut self.1, slot + 1)?;
+            self.1.resize(slot + 1, (0, 0));
+        }
+        self.1[slot] = (id.generation, child);
+        Ok(())
+    }
+
+    pub(super) fn restore_index(ids: &mut Arc<Ids>) -> Res {
+        let bindings = &ids.compounds;
+        if !bindings.1.is_empty() || !bindings.0.iter().any(|b| b.ids.live_count() != 0) {
+            return Ok(());
+        }
+        let bindings = &mut Arc::make_mut(ids).compounds;
+        for i in 0..bindings.0.len() {
+            for child in 0..bindings.0[i].shapes.len() {
+                if let Some(id) = bindings.0[i].shapes[child] {
+                    bindings.bind(id, child as u32)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Joint retirement does not change child bindings. Reuse both the
     // directory and each binding's nested allocation on replay.
     pub(super) fn copy_into(&self, dst: &mut Self) {
+        dst.1.clone_from(&self.1);
         dst.0.truncate(self.0.len());
         for (i, src) in self.0.iter().enumerate() {
             if let Some(out) = dst.0.get_mut(i) {
@@ -54,16 +88,27 @@ impl Bindings {
             .map_err(|_| BAD)
     }
     pub(super) fn retire(&mut self, body: BodyId) {
-        self.0.retain(|b| b.handle.body != body)
+        self.0.retain(|b| {
+            if b.handle.body != body {
+                return true;
+            }
+            for id in b.shapes.iter().flatten() {
+                self.1[id.index as usize] = (0, 0);
+            }
+            false
+        })
     }
     // Also handles a direct detach_shape through the ordinary rigid API.
     pub(super) fn detach(&mut self, body: BodyId, id: ShapeId) {
+        let Some(child) = self.child(id) else { return };
+        let i = child as usize;
         for b in self.0.iter_mut().filter(|b| b.handle.body == body) {
-            if let Some(i) = b.shapes.iter().position(|&s| s == Some(id))
+            if b.shapes.get(i) == Some(&Some(id))
                 && let Some(g) = b.ids.generation_of(i as u32)
             {
                 b.ids.free(i as u32, g);
                 b.shapes[i] = None;
+                self.1[id.index as usize] = (0, 0);
                 break;
             }
         }
@@ -105,8 +150,11 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut shapes = alloc::vec![None;ids.high_water_mark()];
         self.transaction(|w| {
             for (id, c) in desc.children() {
-                shapes[id.index as usize] =
-                    Some(w.attach_fixture(body, c.clone().into(), true, true)?);
+                let shape = w.attach_fixture(body, c.clone().into(), true, true)?;
+                Arc::make_mut(&mut w.s.ids)
+                    .compounds
+                    .bind(shape, id.index)?;
+                shapes[id.index as usize] = Some(shape);
             }
             let slot = w.s.slot(body)?;
             if slot.body_type() == BodyType::Dynamic && shapes.iter().any(Option::is_some) {
@@ -164,12 +212,14 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut result = None;
         self.transaction(|w| {
             let id = w.attach_shape(h.body, d)?;
-            let b = &mut Arc::make_mut(&mut w.s.ids).compounds.0[i];
+            let bindings = &mut Arc::make_mut(&mut w.s.ids).compounds;
+            let b = &mut bindings.0[i];
             let (index, generation) = b.ids.try_alloc()?;
             if index as usize == b.shapes.len() {
                 b.shapes.push(None)
             }
             b.shapes[index as usize] = Some(id);
+            bindings.bind(id, index)?;
             result = Some(CompoundChildId { index, generation });
             Ok(())
         })?;
@@ -335,4 +385,62 @@ fn empty_split_has_no_velocity_field() {
         .unwrap();
     assert_eq!(world.body_velocity(child), Some((Vec3::ZERO, Vec3::ZERO)));
     assert_eq!(world.body_velocity(parent), Some((Vec3::X, Vec3::Z)));
+}
+
+#[test]
+fn reverse_index_follows_generations_snapshot_and_v1_decode() {
+    let mut w = World3d::new();
+    let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap());
+    let mut desc = MutableCompoundShape3d::new();
+    let first = desc
+        .add_child(shape.clone(), Transform3::IDENTITY, 1.)
+        .unwrap();
+    let second = desc
+        .add_child(
+            shape.clone(),
+            Transform3 {
+                p: Vec3::X,
+                ..Transform3::IDENTITY
+            },
+            1.,
+        )
+        .unwrap();
+    let h = w.attach_mutable_compound(body, &desc).unwrap();
+    let other = w.attach_mutable_compound(body, &desc).unwrap();
+    let old = w.compound_child_shape_id(h, second).unwrap();
+    let sibling = w.compound_child_shape_id(other, second).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    w.remove_compound_child(h, second).unwrap();
+    assert_eq!(w.s.ids.compounds.child(old), None);
+    assert_eq!(w.s.ids.compounds.child(sibling), Some(second.index));
+    let new = w
+        .add_compound_child(h, ShapeDesc3d::new(shape.clone()))
+        .unwrap();
+    let id = w.compound_child_shape_id(h, new).unwrap();
+    assert_eq!(old.index, id.index);
+    assert_ne!(old.generation, id.generation);
+    assert_eq!(w.s.ids.compounds.child(old), None);
+    assert_eq!(w.s.ids.compounds.child(id), Some(new.index));
+    w.detach_shape(id).unwrap();
+    let plain = w.attach_shape(body, ShapeDesc3d::new(shape)).unwrap();
+    assert_eq!(w.s.ids.compounds.child(plain), None);
+    w.restore_snapshot(&snap).unwrap();
+    assert_eq!(w.s.ids.compounds.child(old), Some(second.index));
+    assert_eq!(w.s.ids.compounds.child(id), None);
+    w.remove_compound_child(other, first).unwrap();
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    let mut restored = World3d::new();
+    restored.decode_binary_state(&bytes).unwrap();
+    restored.validate_invariants().unwrap();
+    assert_eq!(restored.s.ids.compounds.child(old), Some(second.index));
+    assert_eq!(restored.s.ids.compounds.child(sibling), Some(second.index));
+    let mut again = Vec::new();
+    restored.encode_binary_state(&mut again).unwrap();
+    assert_eq!(bytes, again);
+    restored.destroy_body(body).unwrap();
+    assert_eq!(restored.s.ids.compounds.child(old), None);
+    assert_eq!(restored.s.ids.compounds.child(sibling), None);
 }

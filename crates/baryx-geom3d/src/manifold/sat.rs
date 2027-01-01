@@ -486,8 +486,9 @@ fn box_face(
     use super::clip::{ClipVertex, clip_plane};
     // Project into face coordinates. The third coordinate is signed depth,
     // interpolated along with the two tangents by the shared clipper.
-    let mut src = [ClipVertex::default(); 8];
-    let mut dst = src;
+    // Swap slice pointers between planes, not two complete vertex buffers.
+    let mut buffers = [[ClipVertex::default(); 8]; 2];
+    let [mut src, mut dst] = buffers.each_mut();
     for (m, &id) in BOX_FACES[incident].iter().enumerate() {
         let p = coords(t_ab + r_ab.mul_vec3(box_vertex(b.half_extents, id)));
         let incoming = 1 << ((m + 3) % 4);
@@ -504,20 +505,23 @@ fn box_face(
             .enumerate()
     {
         let bound = f64::from(bound);
-        count = clip_plane(
-            &src[..count],
-            &mut dst,
-            16 << side,
-            |p| bound - slope * if axis == 0 { p.x } else { p.y },
-            |mut p| {
-                if axis == 0 {
-                    p.x = slope * bound
-                } else {
-                    p.y = slope * bound
-                }
-                p
-            },
-        )?;
+        // An entirely inside polygon is copied verbatim, including edge tags.
+        let distance =
+            |p: baryx_foundation::math::DVec3| bound - slope * if axis == 0 { p.x } else { p.y };
+        if src[..count].iter().all(|v| distance(v.p) >= 0.) {
+            continue;
+        }
+        count = clip_plane(&src[..count], dst, 16 << side, distance, |mut p| {
+            if axis == 0 {
+                p.x = slope * bound
+            } else {
+                p.y = slope * bound
+            }
+            p
+        })?;
+        if count == 0 {
+            return None;
+        }
         core::mem::swap(&mut src, &mut dst);
     }
     let r_ab_t = r_ab.transpose();
@@ -630,6 +634,32 @@ pub(super) fn collide_boxes_3d(
     boxes_with_hint(a, ta, b, tb, limit, &mut AxisHint::None)
 }
 
+#[inline(always)]
+fn edge_projection(
+    i: usize,
+    j: usize,
+    t: &[f32; 3],
+    ha: &[f32; 3],
+    hb: &[f32; 3],
+    r: &[[f32; 3]; 3],
+) -> (f32, f32) {
+    let (u, v) = ((i + 1) % 3, (i + 2) % 3);
+    let (s, l) = ((j + 1) % 3, (j + 2) % 3);
+    let len2 = r[j][u] * r[j][u] + r[j][v] * r[j][v];
+    let dist = abs_f32(t[v] * r[j][u] - t[u] * r[j][v]);
+    let raw = dist
+        - (ha[u] * abs_f32(r[j][v])
+            + ha[v] * abs_f32(r[j][u])
+            + hb[s] * abs_f32(r[l][i])
+            + hb[l] * abs_f32(r[s][i]));
+    (len2, raw)
+}
+
+#[inline(always)]
+fn rejects_edge(raw: f32, len2: f32, limit_sq: f32) -> bool {
+    raw * raw > limit_sq * len2 * (1.0 + 1.0e-5)
+}
+
 pub(super) fn boxes_with_hint(
     a: Box3d,
     ta: Transform3,
@@ -657,21 +687,41 @@ pub(super) fn boxes_with_hint(
         coords(r_mat.y_axis),
         coords(r_mat.z_axis),
     ];
-    let ar = r.map(|col| col.map(abs_f32));
-    let gap_a =
-        |i: usize| abs_f32(t[i]) - ha[i] - (hb[0] * ar[0][i] + hb[1] * ar[1][i] + hb[2] * ar[2][i]);
+    // Project just the requested row or column before materializing |R|.
+    // A miss never seeds the asymmetric ranking or near-parallel pruning.
+    let gap_a = |i: usize| {
+        abs_f32(t[i])
+            - ha[i]
+            - (hb[0] * abs_f32(r[0][i]) + hb[1] * abs_f32(r[1][i]) + hb[2] * abs_f32(r[2][i]))
+    };
     let gap_b = |j: usize| {
         let d = t[0] * r[j][0] + t[1] * r[j][1] + t[2] * r[j][2];
         (
             d,
-            abs_f32(d) - hb[j] - (ha[0] * ar[j][0] + ha[1] * ar[j][1] + ha[2] * ar[j][2]),
+            abs_f32(d)
+                - hb[j]
+                - (ha[0] * abs_f32(r[j][0]) + ha[1] * abs_f32(r[j][1]) + ha[2] * abs_f32(r[j][2])),
         )
     };
-    // All six axes are unconditional. A strict rejection commutes with earlier
-    // rejections, but a miss must not affect the asymmetric ranking below.
     let cached = match *hint {
         AxisHint::FaceA(i @ 0..=2) => gap_a(i as usize),
         AxisHint::FaceB(j @ 0..=2) => gap_b(j as usize).1,
+        AxisHint::FaceA(k @ 3..=11) => {
+            let k = usize::from(k - 3);
+            let (len2, raw) = edge_projection(k / 3, k % 3, &t, &ha, &hb, &r);
+            // Only the positive, unconditional squared rejection precedes all
+            // ranking-dependent skips. Leave near-parallel f64 axes to the full loop.
+            if len2 >= 1e-3
+                && len2.is_finite()
+                && raw > 0.
+                && raw.is_finite()
+                && rejects_edge(raw, len2, limit * limit)
+            {
+                raw / baryx_foundation::math::sqrt_f32(len2)
+            } else {
+                f32::NEG_INFINITY
+            }
+        }
         _ => f32::NEG_INFINITY,
     };
     if cached.is_finite() && limit.is_finite() && cached > limit {
@@ -720,6 +770,7 @@ pub(super) fn boxes_with_hint(
         mode: SimdMode::Scalar4,
         extra_margin: 0.0,
     };
+    let ar = r.map(|col| col.map(abs_f32));
     let mut edge = None;
     let edge_bias = edge_axis_bias(a.half_extents.length(), b.half_extents.length());
     let strong_edge_threshold = min_f32(best + edge_bias, limit);
@@ -730,16 +781,16 @@ pub(super) fn boxes_with_hint(
     let t_abs = [abs_f32(t[0]), abs_f32(t[1]), abs_f32(t[2])];
     let t_hb_base = t_abs[0] + t_abs[1] + t_abs[2] + hb[0] + hb[1] + hb[2] + 1.0;
     let limit_sq = limit * limit;
-    for i in 0..3 {
+    for (i, &axis_a) in AXES.iter().enumerate() {
         let u = (i + 1) % 3;
         let v = (i + 2) % 3;
         let slack = 2.0e-5 * (t_hb_base + ha[u] + ha[v]);
         let ha_min_uv = min_f32(ha[u], ha[v]);
         let t_uv_sq = t[u] * t[u] + t[v] * t[v];
-        for j in 0..3 {
+        for (j, &axis_b) in AXES.iter().enumerate() {
             let s = (j + 1) % 3;
             let l = (j + 2) % 3;
-            let len2 = r[j][u] * r[j][u] + r[j][v] * r[j][v];
+            let (len2, raw_ar) = edge_projection(i, j, &t, &ha, &hb, &r);
             // Near parallel edges amplify basis roundoff. Reproject those
             // candidate axes in f64 before rejecting or ranking.
             let gap = if len2 < 1e-3 {
@@ -787,8 +838,8 @@ pub(super) fn boxes_with_hint(
                         continue;
                     }
                 }
-                let axis = crate::precision::rotate(ta.q, wide(AXES[i]))
-                    .cross(crate::precision::rotate(tb.q, wide(AXES[j])));
+                let axis = crate::precision::rotate(ta.q, wide(axis_a))
+                    .cross(crate::precision::rotate(tb.q, wide(axis_b)));
                 let norm = sqrt(axis.length_squared());
                 if norm == 0.0 {
                     continue;
@@ -804,9 +855,6 @@ pub(super) fn boxes_with_hint(
                 }
                 gap as f32
             } else {
-                let dist = abs_f32(t[v] * r[j][u] - t[u] * r[j][v]);
-                let raw_ar = dist
-                    - (ha[u] * ar[j][v] + ha[v] * ar[j][u] + hb[s] * ar[l][i] + hb[l] * ar[s][i]);
                 // Defer sqrt_f32 and division unless raw_ar can exceed limit * len or beat highest.
                 if raw_ar <= 0.0 {
                     if highest >= 0.0 || raw_ar * raw_ar > highest * highest * len2 * (1.0 + 1.0e-5)
@@ -815,7 +863,10 @@ pub(super) fn boxes_with_hint(
                     }
                 } else {
                     let raw_sq = raw_ar * raw_ar;
-                    if raw_sq > limit_sq * len2 * (1.0 + 1.0e-5) {
+                    if rejects_edge(raw_ar, len2, limit_sq) {
+                        if raw_ar.is_finite() && len2.is_finite() && limit.is_finite() {
+                            *hint = AxisHint::box_edge(i, j);
+                        }
                         return Manifold3d::default();
                     }
                     if highest > 0.0 && raw_sq < highest * highest * len2 * (1.0 - 1.0e-5) {
@@ -1337,6 +1388,69 @@ fn flush_plank_edge_keeps_the_smaller_box_corner_ids_under_jitter() {
                     point.feature_id,
                     FeatureId3d::box_corner(pair, !reverse, corner)
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_cross_axes_reject_only_like_cold_sat() {
+    let a = Box3d::try_new(Vec3::new(0.7, 0.23, 0.36)).unwrap();
+    let b = Box3d::try_new(Vec3::new(0.2, 0.65, 0.32)).unwrap();
+    let ta = Transform3::IDENTITY;
+    let mut seen = 0u16;
+    let mut seed = 721u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / 8388608. - 1.
+    };
+    for sample in 0..2048 {
+        let axis = Vec3::new(random(), random(), random()).normalize_or_zero();
+        let angle = match sample {
+            0 => 0.,
+            1 => 1e-6,
+            2 => 0.03162,
+            _ => random() * 3.,
+        };
+        let tb = Transform3 {
+            p: Vec3::new(random(), random(), random()) * 1.1,
+            q: Quat::from_axis_angle(axis, angle),
+        };
+        let mut hint = AxisHint::None;
+        let cold = boxes_with_hint(a, ta, b, tb, 0.02, &mut hint);
+        if let AxisHint::FaceA(k @ 3..=11) = hint {
+            seen |= 1 << (k - 3);
+            assert_eq!(cold.point_count, 0);
+        }
+        for k in 0..9 {
+            let mut forced = AxisHint::box_edge(k / 3, k % 3);
+            let warm = boxes_with_hint(a, ta, b, tb, 0.02, &mut forced);
+            assert_eq!(cold, warm);
+            let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+            assert_eq!(bits(cold.normal), bits(warm.normal));
+            for (x, y) in cold.points().iter().zip(warm.points()) {
+                assert_eq!(bits(x.point), bits(y.point));
+                assert_eq!(bits(x.local_anchor_a), bits(y.local_anchor_a));
+                assert_eq!(bits(x.local_anchor_b), bits(y.local_anchor_b));
+                assert_eq!(x.separation.to_bits(), y.separation.to_bits());
+            }
+        }
+    }
+    assert_ne!(seen, 0);
+    for x in [0., 1e30, f32::MAX, f32::NAN] {
+        let tb = Transform3 {
+            p: Vec3::X * x,
+            q: Quat::from_axis_angle(Vec3::Z, 0.0001),
+        };
+        for limit in [0., 0.02, f32::INFINITY, f32::NAN] {
+            let cold = collide_boxes_3d(a, ta, b, tb, limit);
+            for k in 0..9 {
+                let warm =
+                    boxes_with_hint(a, ta, b, tb, limit, &mut AxisHint::box_edge(k / 3, k % 3));
+                assert_eq!(cold.point_count, warm.point_count);
+                if cold.point_count != 0 {
+                    assert_eq!(cold, warm);
+                }
             }
         }
     }
