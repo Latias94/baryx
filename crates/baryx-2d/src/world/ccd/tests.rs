@@ -1,5 +1,110 @@
 use super::*;
 
+const CARRY_DT: f32 = 1. / 60.;
+
+fn wall_at(world: &mut World2d, face: f32, travel: f32, count: usize) -> BodyId {
+    let wall = world
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::X * (travel / CARRY_DT),
+            ..BodyDesc2d::kinematic_at(Vec2::X * (face - 0.1))
+        })
+        .unwrap();
+    let mut slab = ShapeDesc2d::new(Shape2d::Box(
+        baryx_geom2d::Box2d::try_new(Vec2::new(0.1, 5.)).unwrap(),
+    ));
+    slab.filter = CollisionFilter::new(1, 1);
+    for _ in 0..count {
+        world.attach_shape(wall, slab.clone()).unwrap();
+    }
+    wall
+}
+
+fn carry_disc(world: &mut World2d, p: Vec2, travel: f32, layer: u32) -> BodyId {
+    let id = world
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::X * (travel / CARRY_DT),
+            ..BodyDesc2d::dynamic_at(p)
+        })
+        .unwrap();
+    let mut disc = ShapeDesc2d::new(Shape2d::Circle(
+        baryx_geom2d::Circle2d::try_new(0.1).unwrap(),
+    ));
+    disc.filter = CollisionFilter::new(layer, layer);
+    world.attach_shape(id, disc).unwrap();
+    id
+}
+
+#[test]
+fn closing_discs_recheck_receding_wall_without_an_initial_carry() {
+    let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let wall = wall_at(&mut world, 0., -0.001, 1);
+    let a = carry_disc(&mut world, Vec2::X * 0.13, 0., 1);
+    let b = carry_disc(&mut world, Vec2::X * 0.36, -0.18, 1);
+    world.step(CARRY_DT).unwrap();
+    let x = world.body_transform(a).unwrap().p.x;
+    let face = world.body_transform(wall).unwrap().p.x + 0.1;
+    // Compare center clearance directly to avoid cancellation at exactly 5 mm.
+    assert!(x - face >= 0.1 - 0.005, "wall face {face}, disc center {x}");
+    assert!(world.body_transform(b).unwrap().p.x - x >= 0.185);
+}
+
+#[test]
+fn carried_body_between_distant_walls_does_not_project_isolated_discs() {
+    let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    wall_at(&mut world, -10., 0.1, 1);
+    wall_at(&mut world, 10., -0.001, 1);
+    let carried = carry_disc(&mut world, Vec2::X * -9.87, 0., 1);
+    let a = carry_disc(&mut world, Vec2::ZERO, 0., 2);
+    let b = carry_disc(&mut world, Vec2::X * 0.23, -0.18, 2);
+    world.step(CARRY_DT).unwrap();
+    assert!(world.body_transform(carried).unwrap().p.x > -9.81);
+    assert_eq!(world.body_transform(a).unwrap().p, Vec2::ZERO);
+    assert!((world.body_transform(b).unwrap().p.x - 0.05).abs() < 1e-6);
+}
+
+#[test]
+fn carried_compound_wall_stores_boundary_discs_once() {
+    const K: usize = 32;
+    const N: usize = 24;
+    let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    wall_at(&mut world, 0., -0.001, K);
+    let discs = core::array::from_fn::<_, N, _>(|i| {
+        carry_disc(&mut world, Vec2::new(0.13, i as f32 * 0.3 - 3.5), 0., 1)
+    });
+    let mut capacity = None;
+    for _ in 0..2 {
+        world.step(CARRY_DT).unwrap();
+        let state = &world.recasts.extra.carried;
+        assert!(state.wall_pairs.is_empty());
+        assert_eq!(state.closure_visitors.len(), N);
+        let slots = state.closure_visitors.capacity();
+        assert!(slots < K * N);
+        assert_eq!(*capacity.get_or_insert(slots), slots);
+        for id in discs {
+            assert_eq!(world.body_transform(id).unwrap().p.x, 0.13);
+        }
+    }
+
+    struct RejectAll;
+    impl PureParallelContactFilter for RejectAll {
+        fn should_collide(
+            &self,
+            _: ShapeId,
+            _: BodyId,
+            _: u64,
+            _: ShapeId,
+            _: BodyId,
+            _: u64,
+        ) -> bool {
+            false
+        }
+    }
+    world
+        .step_with_filter(CARRY_DT, &crate::InlineScheduler, &RejectAll)
+        .unwrap();
+    assert!(world.recasts.extra.carried.closure_visitors.is_empty());
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn filtered_static_impacts_preserve_threshold_and_worker_replay() {

@@ -217,16 +217,30 @@ fn clears_wall_face(
 }
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    // Query the start-pose tree once per wall. Keep long paths separate so a
-    // single fast visitor cannot enlarge every wall and propagation query.
+    // TOI screening also covers one-way walls and runs without a pair filter.
     pub(super) fn screen_moving_walls(&mut self, skin: f32) {
         let mut near = core::mem::take(&mut self.recasts.extra.near_kinematic);
-        let mut visitors = core::mem::take(&mut self.recasts.extra.wall_visitors);
         near.clear();
         near.resize(self.bodies.len(), false);
-        visitors.clear();
-        let reach = self.local_sweep_reach();
         let mut far = core::mem::take(&mut self.recasts.extra.carried.far);
+        self.visit_moving_walls(skin, &mut far, false, |_, a, _| {
+            near[self.shapes[a as usize].body_id.index as usize] = true;
+        });
+        self.recasts.extra.carried.far = far;
+        self.recasts.extra.near_kinematic = near;
+    }
+
+    // Containment runs on the committed CCD paths, with the pair filter available.
+    // Include the boundary layer only then. Keep long paths separate so a single
+    // fast visitor cannot enlarge every wall and propagation query.
+    pub(super) fn visit_moving_walls(
+        &self,
+        skin: f32,
+        far: &mut Vec<usize>,
+        containment: bool,
+        mut visit: impl FnMut(&KinematicLeaf, u32, bool),
+    ) {
+        let reach = self.local_sweep_reach();
         far.clear();
         let mut neighbor_radius = 0.;
         for &id in &self.solver_scratch.dynamic_awake_bodies {
@@ -234,21 +248,24 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if self.is_bullet(i) {
                 continue;
             }
-            if self.config.enable_kinematic_containment {
+            if containment {
                 neighbor_radius = max_f32(neighbor_radius, self.bodies[i].max_extent);
             }
             if self.tip_travel(i) > reach {
                 far.push(i);
             }
         }
-        for (ki, leaf) in self.recasts.extra.kinematic_leaves.iter().enumerate() {
-            if !leaf.moving {
+        for leaf in &self.recasts.extra.kinematic_leaves {
+            if !leaf.moving
+                || (containment && self.shapes[leaf.shape_id as usize].one_way.is_some())
+            {
                 continue;
             }
-            let mut visit = |a: u32| {
+            let mut check = |a: u32| {
                 let sa = &self.shapes[a as usize];
                 let i = sa.body_id.index as usize;
                 if sa.is_sensor
+                    || (containment && sa.one_way.is_some())
                     || !is_dynamic_state(self.solver_scratch.body_to_encoded[i])
                     || self.is_bullet(i)
                     || !sa.filter.matches(leaf.filter)
@@ -279,14 +296,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                             }))
                 };
                 let direct = can_reach(0.);
-                near[i] |= direct;
-                // Retain the immediate boundary layer for simultaneous closures
-                // at a receding support. It does not participate in TOI search.
-                if self.config.enable_kinematic_containment
-                    && sa.one_way.is_none()
-                    && (direct || can_reach(self.bodies[i].max_extent))
-                {
-                    visitors.push((ki, a));
+                if direct || (containment && can_reach(self.bodies[i].max_extent)) {
+                    visit(leaf, a, direct);
                 }
             };
             let pad = Vec2::splat(reach + skin + neighbor_radius);
@@ -295,23 +306,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 area,
                 leaf.filter,
                 self.config.simd_mode,
-                &mut visit,
+                &mut check,
             );
-            for &i in &far {
+            for &i in far.iter() {
                 let mut id = self.bodies[i].first_shape;
                 while let Some(s) = self.shapes.get(id as usize) {
                     if s.alive {
-                        visit(id);
+                        check(id);
                     }
                     id = s.next_body_shape;
                 }
             }
         }
-        visitors.sort_unstable();
-        visitors.dedup();
-        self.recasts.extra.carried.far = far;
-        self.recasts.extra.near_kinematic = near;
-        self.recasts.extra.wall_visitors = visitors;
     }
 
     // Other bullets may now strike a body that stopped short of its
