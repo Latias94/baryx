@@ -1426,3 +1426,72 @@ fn fast_ordinary_brick_strikes_slow_bullet() {
         assert!(w.events().quarantined.is_empty());
     }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn dynamic_wall_tail_bullets_replay_across_widths_and_workers_without_allocations() {
+    extern crate std;
+    let isolated = std::env::args().any(|arg| arg == "--exact");
+    let mut expected = None;
+    for workers in 1..=16 {
+        let pool = ResidentThreadPool::new(workers);
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            let config = SolverConfig {
+                simd_mode: mode,
+                enable_dynamic_ccd: true,
+                enable_sleeping: false,
+                ..Default::default()
+            };
+            let mut w = World3d::try_with_config(Vec3::ZERO, config).unwrap();
+            for i in 0..564 {
+                let bullet = i >= 500;
+                let (x, y) = if bullet {
+                    (3 * ((i - 500) % 8), 2 * ((i - 500) / 8))
+                } else {
+                    (i % 25, i / 25)
+                };
+                let z = if bullet { -1.5 } else { 0. };
+                let p = Vec3::new(x as f32 * 0.82, y as f32 * 0.45, z);
+                let mut body = BodyDesc3d::dynamic_at(p);
+                body.is_bullet = bullet;
+                body.angular_velocity = Vec3::Y * 2.;
+                let shape = if bullet {
+                    body.linear_velocity = Vec3::Z * 120.;
+                    if i % 2 == 0 {
+                        Shape3d::Sphere(Sphere3d::try_new(0.14).unwrap())
+                    } else {
+                        Shape3d::Box(Box3d::try_new(Vec3::splat(0.14)).unwrap())
+                    }
+                } else {
+                    Shape3d::Box(Box3d::try_new(Vec3::new(0.399, 0.2, 0.22)).unwrap())
+                };
+                let id = w.create_body(body).unwrap();
+                w.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+                assert_eq!(w.s.slot(id).unwrap().local_index, i);
+            }
+            let mut snap = World3dSnapshot::default();
+            w.capture_snapshot(&mut snap);
+            for step in 0..3 {
+                let before = COUNTER.counts();
+                w.restore_snapshot(&snap).unwrap();
+                w.step_with_scheduler(1. / 60., &pool).unwrap();
+                if isolated && step == 2 {
+                    assert_eq!(before, COUNTER.counts());
+                }
+                assert!(w.events().quarantined.is_empty());
+                assert!(
+                    w.broad.ccd.solid_time[500..564]
+                        .iter()
+                        .all(|&t| t > 0. && t < 1.)
+                );
+                let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+                assert_eq!(*expected.get_or_insert(digest), digest);
+            }
+        }
+    }
+}

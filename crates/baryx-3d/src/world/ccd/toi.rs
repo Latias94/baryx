@@ -656,6 +656,56 @@ pub(super) fn first_crossing(
         .or_else(|| first_crossing(at, budget, mid, hi, error * 0.25, depth - 1))
 }
 
+// Only pay for this test when a face would invalidate the neighborhood.
+// Each segment must clear the finite triangle on one fixed axis. Different
+// segments may use different axes, but both endpoints must clear the same side.
+fn outside_box_path(
+    vertices: [Vec3; 3],
+    normal: Vec3,
+    start: Transform3,
+    half: Vec3,
+    path: &[Pose],
+    pad: f32,
+) -> bool {
+    let radius = half.length();
+    let mut prev = (Vec3::ZERO, Quat::IDENTITY);
+    for &(p, q) in path {
+        let angle = turn(prev.1, q).length();
+        let error = pad
+            + angle * angle * radius * 0.125
+            + 64. * f32::EPSILON * (1. + radius + prev.0.length() + p.length());
+        let clear = |axis: Vec3| {
+            let length = axis.length();
+            if !(length > 0. && length.is_finite()) {
+                return false;
+            }
+            let n = axis * (1. / length);
+            let span = |(pos, rot): Pose| {
+                let center = n.dot(pos);
+                let r = (rot * start.q).inv_rotate(n).abs().dot(half);
+                (center - r, center + r)
+            };
+            let (a, b) = span(prev);
+            let (c, d) = span((p, q));
+            let lo = min_f32(a, c) - error;
+            let hi = max_f32(b, d) + error;
+            // A long triangle can have vertices far beyond the swept box.
+            let side = |v: Vec3, sign: f32, limit: f32| {
+                sign * n.dot(v) > limit + 16. * f32::EPSILON * n.abs().dot(v.abs())
+            };
+            vertices.iter().all(|&v| side(v, 1., hi)) || vertices.iter().all(|&v| side(v, -1., -lo))
+        };
+        if !(clear(normal)
+            || [Vec3::X, Vec3::Y, Vec3::Z].into_iter().any(clear)
+            || (0..3).any(|i| clear(normal.cross(vertices[(i + 1) % 3] - vertices[i]))))
+        {
+            return false;
+        }
+        prev = (p, q);
+    }
+    !path.is_empty()
+}
+
 // A triangle's projection on any axis is enclosed by its three vertex
 // projections. Only an interior, consistently oriented planar neighborhood
 // may use the face budget. A lip, edge, fold or material seam keeps the cast.
@@ -691,23 +741,31 @@ pub(super) fn smooth_support_within_budget(
         }
         let i = id as usize;
         let n = mesh.normals()[i];
-        let material = mesh
-            .original_subshape_id(id)
-            .map(|k| mesh.triangle_material(k));
-        if mesh.edge_angles()[i] != [-1; 3] || *plane.get_or_insert((n, material)) != (n, material)
-        {
+        let Some(original) = mesh.original_subshape_id(id) else {
             smooth = false;
             return;
+        };
+        let local = mesh.indices()[i].map(|k| mesh.vertices()[k as usize]);
+        let vertices = local.map(|v| v + (origin - start.p));
+        let heights = local.map(|v| DVec3::from(n).dot(DVec3::from(v)));
+        let face = (n, mesh.triangle_material(original), heights[0]);
+        if mesh.edge_angles()[i] != [-1; 3]
+            || heights[0] != heights[1]
+            || heights[0] != heights[2]
+            || plane.is_some_and(|known| known != face)
+        {
+            smooth = outside_box_path(vertices, n, start, half, path, pad);
+            return;
         }
-        for k in mesh.indices()[i] {
-            let v = mesh.vertices()[k as usize] + origin - start.p;
+        plane = Some(face);
+        for v in vertices {
             let d = n.dot(v);
             let error = 8. * f32::EPSILON * v.abs().dot(n.abs());
             lo = min_f32(lo, d - error);
             hi = max_f32(hi, d + error);
         }
     });
-    let Some((n, _)) = plane else {
+    let Some((n, _, _)) = plane else {
         return false;
     };
     if !smooth || hi - lo > pad || hi >= 0. || !hi.is_finite() || !lo.is_finite() {

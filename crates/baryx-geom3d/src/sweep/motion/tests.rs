@@ -2,6 +2,79 @@ use super::*;
 use crate::{Box3d, Sphere3d};
 
 #[test]
+fn closest_mesh_batch_preserves_ties_and_rejected_front_faces() {
+    let cube = Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap();
+    let mut vertices = alloc::vec::Vec::new();
+    let mut indices = alloc::vec::Vec::new();
+    for layer in 0..12 {
+        let height = layer as f32 * 0.1;
+        let base = vertices.len() as u32;
+        vertices.extend([
+            Vec3::new(-2., height, -2.),
+            Vec3::new(-2., height, 2.),
+            Vec3::new(2., height, -2.),
+            Vec3::new(2., height, 2.),
+        ]);
+        indices.extend([[base, base + 1, base + 2], [base + 2, base + 1, base + 3]]);
+    }
+    let mesh = crate::TriMesh3d::try_new(vertices, indices).unwrap();
+    let start = Transform3 {
+        p: Vec3::Y * 2.,
+        ..Transform3::IDENTITY
+    };
+    let travel = -Vec3::Y * 2.;
+    let mut context = crate::sweep::MeshSweepContext::default();
+    for spin in [Vec3::Y * 0.3, Vec3::X * 0.12] {
+        let mut full = alloc::vec::Vec::new();
+        context.visit(
+            &Shape3d::Box(cube),
+            start,
+            travel,
+            spin,
+            Vec3::ZERO,
+            &mesh,
+            Transform3::IDENTITY,
+            1.,
+            ShapeQueryOptions3d::default(),
+            SimdMode::Scalar4,
+            |hit, _| full.push(hit),
+        );
+        assert!(full.len() > 16);
+        for cutoff in [24, 18, 2] {
+            let key = |hit: &ShapeCastHit3d| (hit.fraction.to_bits(), hit.subshape);
+            let expected = full
+                .iter()
+                .filter(|hit| hit.subshape < cutoff)
+                .min_by_key(|hit| key(hit));
+            let mut best = None;
+            let mut visits = 0;
+            context.visit_closest_box(
+                cube,
+                start,
+                travel,
+                spin,
+                &mesh,
+                Transform3::IDENTITY,
+                1.,
+                SimdMode::Scalar4,
+                |hit, _| {
+                    visits += 1;
+                    if hit.subshape < cutoff && best.as_ref().is_none_or(|old| key(&hit) < key(old))
+                    {
+                        best = Some(hit);
+                    }
+                    best.map_or(1., |hit| hit.fraction)
+                },
+            );
+            assert_eq!(best.as_ref(), expected);
+            if cutoff == 24 {
+                assert!(visits < full.len());
+            }
+        }
+    }
+}
+
+#[test]
 fn initial_norm_defect_cannot_skip_a_finite_triangle() {
     let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.1, 1., 1.)).unwrap());
     let mesh = crate::TriMesh3d::try_new(
@@ -233,4 +306,106 @@ fn rotating_box_prefix_never_skips_a_sampled_penetration() {
         }
     }
     assert!(overlaps > 40);
+}
+
+#[test]
+fn rotating_convex_separator_respects_skin_pivots_and_normalization() {
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+    let mut cast = Motion::new(
+        &shape,
+        Transform3::IDENTITY,
+        Vec3::Z * 12.,
+        Vec3::X * 10.,
+        Transform3 {
+            p: Vec3::X * 1.1,
+            ..Transform3::IDENTITY
+        },
+        1.,
+        128,
+        SimdMode::Scalar4,
+    )
+    .unwrap();
+    cast.target_angular = -Vec3::X * 9.;
+    cast.target_full_radius = Vec3::splat(0.5).length();
+    cast.target_radius = cast.target_full_radius;
+    assert!(cast.convex_separated(&shape));
+    cast.visit(&shape, |hit| {
+        panic!("separated axial spins produced {hit:?}")
+    });
+    cast.options.extra_convex_radius = 0.11;
+    assert!(!cast.convex_separated(&shape));
+    cast.options.extra_convex_radius = 0.;
+    cast.target_arm = Vec3::Y * 2.;
+    cast.target_angular = Vec3::Z * 0.1;
+    assert!(!cast.convex_separated(&shape));
+    cast.target_arm = Vec3::ZERO;
+    cast.target_angular = Vec3::X * 0.001;
+    cast.angular = Vec3::ZERO;
+    cast.d = Vec3::ZERO;
+    cast.target_position = DVec3::X * 0.9999;
+    cast.target.q = Quat::from_xyzw(0., 0., 0.99975, 0.);
+    assert!(!cast.convex_separated(&shape));
+}
+
+#[test]
+fn convex_separator_preserves_exact_grazing_and_reentry_hits() {
+    let ball = Shape3d::Sphere(Sphere3d::try_new(10.).unwrap());
+    let rod = Shape3d::Box(Box3d::try_new(Vec3::new(1., 0.1, 0.1)).unwrap());
+    let plate = Shape3d::Box(Box3d::try_new(Vec3::new(3., 0.1, 2.)).unwrap());
+    for (a, start, d, spin, b, target, interval) in [
+        (
+            &ball,
+            Transform3 {
+                p: Vec3::new(-2., 19.96, 0.),
+                ..Transform3::IDENTITY
+            },
+            Vec3::X * 4.,
+            Vec3::ZERO,
+            &ball,
+            Transform3::IDENTITY,
+            0.18..0.19,
+        ),
+        (
+            &rod,
+            Transform3 {
+                p: Vec3::Y * 0.646176,
+                q: Quat::from_axis_angle(Vec3::Z, -0.6),
+            },
+            -Vec3::Y * 0.53,
+            Vec3::Z * 0.7,
+            &plate,
+            Transform3 {
+                p: Vec3::new(0.9, -0.1, 0.),
+                ..Transform3::IDENTITY
+            },
+            0.86..0.95,
+        ),
+    ] {
+        let mut expected = None;
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            let cast = Motion::new(a, start, d, spin, target, 1., 128, mode).unwrap();
+            assert!(!cast.convex_separated(b));
+            let hit = cast
+                .advance(
+                    &convex(b, mode).unwrap(),
+                    Some(b),
+                    None,
+                    BackFaceMode::DoubleSided,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(hit.status, ShapeCastStatus::Hit);
+            assert!(interval.contains(&hit.fraction), "{hit:?}");
+            let mut actual = None;
+            cast.visit(b, |h| actual = Some(h));
+            assert_eq!(actual, Some(hit));
+            let bits = (hit.fraction.to_bits(), hit.precise_fraction.to_bits());
+            assert_eq!(*expected.get_or_insert(bits), bits);
+        }
+    }
 }

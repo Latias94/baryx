@@ -93,13 +93,101 @@ impl Motion<'_> {
                 }
             }
             _ => {
-                if let Some(target) = convex(b, mode)
+                if !self.convex_separated(b)
+                    && let Some(target) = convex(b, mode)
                     && let Some(hit) = self.advance(&target, Some(b), None, bf_mode, None)
                 {
                     emit(hit)
                 }
             }
         }
+    }
+
+    // A fixed axis is sufficient. Never infer clearance from thickness, the
+    // endpoint distances, or the velocity of just the current support point.
+    fn convex_separated(&self, b: &Shape3d) -> bool {
+        if self.angular == Vec3::ZERO && self.target_angular == Vec3::ZERO {
+            return false;
+        }
+        let a = self.shape;
+        let offset = self.target_position - wide(self.start.p);
+        let velocity = wide(self.d);
+        let end = f64::from(self.end);
+        let ra = f64::from(self.radius); // already includes arm and extra skin
+        let rb = if self.target_angular != Vec3::ZERO {
+            // target_radius can be only the perpendicular lever. Normalization
+            // can move a vertex even along the spin axis, so use the full one.
+            f64::from(self.target_full_radius) + wide(self.target_arm).length()
+        } else {
+            match b {
+                Shape3d::Box(c) => wide(c.half_extents).length(),
+                Shape3d::Sphere(s) => wide(s.center).length() + f64::from(s.radius),
+                Shape3d::Capsule(c) => {
+                    max_f64(wide(c.a).length(), wide(c.b).length()) + f64::from(c.radius)
+                }
+                Shape3d::ConvexHull(_) => {
+                    let bounds = b.compute_aabb(Transform3::IDENTITY);
+                    wide(bounds.min.abs().max(bounds.max.abs())).length()
+                }
+                _ => return false,
+            }
+        };
+        let wa = wide(self.angular);
+        let wb = wide(self.target_angular);
+        let travel = end * (velocity.length() + wa.length() * ra + wb.length() * rb);
+        // Include the raw-to-normalized jump at zero, the contact band and
+        // rounded f32 pose/lever arithmetic, including cancellation at large
+        // offsets. The remaining projections and bounds stay in f64.
+        let scale = 1. + offset.length() + travel + ra + rb;
+        let pad = self.initial_rotation_defect()
+            + Self::rotation_defect(self.target.q, self.target_full_radius)
+            + 128. * f64::from(f32::EPSILON) * scale
+            + f64::from(4. * EPS);
+        if !pad.is_finite() {
+            return false;
+        }
+        let clear = |axis: DVec3| {
+            let n = if offset.dot(axis) < 0. { -axis } else { axis };
+            // (1 + |n|^2)/2 >= |n| even for a non-unit proposal. Project
+            // cores in double precision, dilate spherical margins only once.
+            let len = ((1. + n.length_squared()) * 0.5).next_up();
+            let support = |shape: &Shape3d, q: Quat, dir: DVec3| {
+                let local = rotate(q.conjugate(), dir);
+                match shape {
+                    Shape3d::Box(c) => local.abs().dot(wide(c.half_extents)),
+                    Shape3d::Sphere(s) => local.dot(wide(s.center)) + len * f64::from(s.radius),
+                    Shape3d::Capsule(c) => {
+                        max_f64(local.dot(wide(c.a)), local.dot(wide(c.b)))
+                            + len * f64::from(c.radius)
+                    }
+                    Shape3d::ConvexHull(h) => {
+                        h.vertices()
+                            .iter()
+                            .map(|&v| local.dot(wide(v)))
+                            .fold(f64::NEG_INFINITY, max_f64)
+                            + len * f64::from(h.radius())
+                    }
+                    _ => f64::INFINITY,
+                }
+            };
+            let gap = (offset.dot(n)
+                - support(a, self.start.q, n)
+                - support(b, self.target.q, -n)
+                - len * f64::from(self.options.extra_convex_radius))
+            .next_down();
+            // n . (omega x r) = (n x omega) . r for every material point.
+            let spin = n.cross(wa).length() * ra + n.cross(wb).length() * rb;
+            let close = (end * (max_f64(0., n.dot(velocity)) + spin) + len * pad).next_up();
+            gap.is_finite() && close.is_finite() && gap > close
+        };
+        let faces = |q| {
+            [DVec3::X, DVec3::Y, DVec3::Z]
+                .into_iter()
+                .any(|e| clear(rotate(q, e)))
+        };
+        (matches!(b, Shape3d::Box(_)) && faces(self.target.q))
+            || (matches!(a, Shape3d::Box(_)) && faces(self.start.q))
+            || clear(offset.normalize_or_zero())
     }
 }
 
@@ -692,6 +780,17 @@ impl<'a> Motion<'a> {
         planes: &mut BoxArcPlanes,
         ignore_initial_penetration: bool,
     ) -> Option<ShapeCastHit3d> {
+        let seed = self.face_start(f, back_face_mode, planes, ignore_initial_penetration)?;
+        self.advance_face(f, back_face_mode, seed)
+    }
+
+    pub(super) fn face_start(
+        &self,
+        f: SurfaceTriangle,
+        back_face_mode: BackFaceMode,
+        planes: &mut BoxArcPlanes,
+        ignore_initial_penetration: bool,
+    ) -> Option<Option<(f64, bool)>> {
         if !f.normal.is_finite() || f.normal == Vec3::ZERO {
             return None;
         }
@@ -747,6 +846,15 @@ impl<'a> Motion<'a> {
                 initial_time = Some((t, true));
             }
         }
+        Some(initial_time)
+    }
+
+    pub(super) fn advance_face(
+        &self,
+        f: SurfaceTriangle,
+        back_face_mode: BackFaceMode,
+        initial_time: Option<(f64, bool)>,
+    ) -> Option<ShapeCastHit3d> {
         self.advance(
             &ShapeSupport::Triangle(&f.vertices),
             None,

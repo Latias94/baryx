@@ -49,6 +49,72 @@ impl MeshSweepContext {
         );
     }
 
+    /// Batch unordered closest-hit searches by the exact SAT seed used by
+    /// advancement. The caller returns its accepted cutoff in segment time.
+    /// Keep the original interval for every cast so subdivision and witnesses
+    /// remain identical. Equal rounded fractions always participate in ties.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_closest_box(
+        &mut self,
+        cube: crate::Box3d,
+        start: Transform3,
+        d: Vec3,
+        angular: Vec3,
+        mesh: &crate::TriMesh3d,
+        target: Transform3,
+        end: f32,
+        mode: SimdMode,
+        mut emit: impl FnMut(ShapeCastHit3d, Option<&mut crate::trimesh::MeshCandidateCache3d>) -> f32,
+    ) {
+        let shape = Shape3d::Box(cube);
+        let Some(mut motion) = Motion::new(&shape, start, d, angular, target, end, 128, mode)
+        else {
+            return;
+        };
+        motion.mesh = Some(mesh);
+        let side = mesh.back_face_mode();
+        let mut planes = motion::BoxArcPlanes::default();
+        let mut pending = [(0., 0u32, false); 16];
+        let mut count = 0;
+        let mut limit = end;
+        let mut flush =
+            |batch: &mut [(f64, u32, bool)],
+             mut cache: Option<&mut crate::trimesh::MeshCandidateCache3d>| {
+                batch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                for &(time, id, interior) in batch.iter() {
+                    let lower = baryx_foundation::math::narrow_down_f32(time);
+                    if baryx_foundation::math::flush_subnormal_f32(lower) > limit {
+                        break;
+                    }
+                    let face = mesh.surface_face(id);
+                    if let Some(hit) = motion.advance_face(face, side, Some((time, interior))) {
+                        limit =
+                            baryx_foundation::math::min_f32(limit, emit(hit, cache.as_deref_mut()));
+                    }
+                }
+            };
+        mesh.visit_packets(
+            motion.bounds(),
+            mode,
+            true,
+            Some(&mut self.candidates),
+            |face| {
+                if let Some(Some((time, interior))) =
+                    motion.face_start(face, side, &mut planes, false)
+                {
+                    if count == pending.len() {
+                        flush(&mut pending, None);
+                        count = 0;
+                    }
+                    pending[count] = (time, face.tri_idx, interior);
+                    count += 1;
+                }
+            },
+        );
+        flush(&mut pending[..count], Some(&mut self.candidates));
+    }
+
     /// As in [Self::visit], with optional suppression of certified initial
     /// penetration for a solver that has already budgeted that overlap.
     #[allow(clippy::too_many_arguments)]

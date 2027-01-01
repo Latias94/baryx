@@ -737,3 +737,118 @@ fn axial_spin_skips_sweeps_but_a_clear_endpoint_does_not_hide_a_mid_arc_impact()
         hit.time
     );
 }
+
+#[test]
+fn prior_touching_matches_vertex_crease_cast_even_on_overflow() {
+    for count in [8, 16, 24] {
+        let mut vertices = alloc::vec![Vec3::ZERO];
+        let mut indices = Vec::new();
+        for i in 0..count {
+            let q =
+                Quat::from_axis_angle(Vec3::Y, ::core::f32::consts::TAU * i as f32 / count as f32);
+            vertices.push(q.rotate(Vec3::X) + Vec3::Y * (i % 2) as f32 * 0.03);
+            indices.push([0, i + 1, 1 + (i + 1) % count]);
+        }
+        let mesh = Shape3d::TriMesh(geom::TriMesh3d::try_new(vertices, indices).unwrap().into());
+        let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.2)).unwrap());
+        for y in [0.18, 0.5] {
+            let query = |emit: &mut dyn FnMut(ShapeCastHit3d)| {
+                geom::sweep::visit_cast_hits_3d(
+                    &shape,
+                    Transform3 {
+                        p: Vec3::Y * y,
+                        ..Transform3::IDENTITY
+                    },
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                    &mesh,
+                    Transform3::IDENTITY,
+                    0.,
+                    1,
+                    SimdMode::Scalar4,
+                    emit,
+                );
+            };
+            let mut ids = Vec::new();
+            query(&mut |hit| {
+                if hit.separation <= 0. && hit.status != ShapeCastStatus::IterationCap {
+                    ids.push(hit.subshape);
+                }
+            });
+            assert_eq!(ids.len(), if y < 0.2 { count as usize } else { 0 });
+            let mut cache = search::PriorTouching::Uncomputed;
+            let mut calls = 0;
+            for id in ids.iter().rev().copied().chain(0..=count) {
+                let actual = cache.contains(id, |emit| {
+                    calls += 1;
+                    query(&mut |hit| {
+                        emit(hit);
+                        emit(hit);
+                    });
+                });
+                assert_eq!(actual, ids.contains(&id));
+            }
+            assert_eq!(calls, if ids.len() > 16 { 17 } else { 1 });
+        }
+    }
+}
+
+#[test]
+fn smooth_path_only_discards_unreachable_edges_and_folds() {
+    // At (1,1) the opposite half of the first cell has an exposed edge.
+    // Its AABB overlaps the box but its diagonal strictly separates them.
+    let check = |x: f32, z: f32, fold: f32, seam: bool| {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for j in 0..5 {
+            for i in 0..5 {
+                vertices.push(Vec3::new(
+                    i as f32,
+                    if i == 4 { fold } else { 0. },
+                    j as f32,
+                ));
+                if i < 4 && j < 4 {
+                    let a = j * 5 + i;
+                    if (i + j) % 2 == 0 {
+                        indices.extend([[a, a + 5, a + 1], [a + 1, a + 5, a + 6]]);
+                    } else {
+                        indices.extend([[a, a + 5, a + 6], [a, a + 6, a + 1]]);
+                    }
+                }
+            }
+        }
+        let mut materials = alloc::vec![0; indices.len()];
+        materials[1] = u16::from(seam);
+        let mesh = geom::TriMesh3d::try_new(vertices, indices)
+            .unwrap()
+            .with_triangle_materials(materials)
+            .unwrap();
+        let half = Vec3::splat(0.15);
+        let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
+        let start = Transform3 {
+            p: Vec3::new(x, 0.15, z),
+            q: Quat::IDENTITY,
+        };
+        let path = [
+            (Vec3::X * 0.02, Quat::from_axis_angle(Vec3::Z, 0.01)),
+            (Vec3::ZERO, Quat::IDENTITY),
+        ];
+        let swept = sweep_path::<true>(&shape, start, Vec3::ZERO, path.into_iter(), |_| {
+            half.length()
+        });
+        smooth_support_within_budget(
+            &mesh,
+            swept.bounds,
+            start,
+            Vec3::ZERO,
+            half,
+            &path,
+            0.005,
+            SimdMode::Scalar4,
+        )
+    };
+    assert!(check(1., 1., 0., false));
+    assert!(!check(0.1, 1., 0., false));
+    assert!(!check(3., 1., 0.5, false));
+    assert!(!check(1., 1., 0., true));
+}
