@@ -5,6 +5,7 @@ pub(super) struct Context<'a, P> {
     pub(super) policy: trees::Policy<'a>,
     #[cfg(feature = "articulation")]
     pub(super) layers: &'a SpatialLayers3d,
+    pub(super) started: &'a mut bool,
     pub(super) tracks: &'a mut Tracks,
     pub(super) prepared: &'a mut Preparation,
     pub(super) profile: &'a mut StepProfile3d,
@@ -96,6 +97,8 @@ impl<P: WorldPos3> Context<'_, P> {
             if let Some(err) = groups.iter().find_map(|g| g.error) {
                 return Err(err);
             }
+            // Local solvers only touched group-owned copies until now.
+            *self.started = true;
             if cfg.enable_determinism_log {
                 let states = &mut s.sets.awake_set.states;
                 for g in groups.iter() {
@@ -147,6 +150,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 self.proof,
             )?;
         }
+        *self.started = true;
         let all_indices = pack.verified.indices();
         let verified: [Option<VerifiedColorPairs<'_, W>>; 33] =
             from_fn(|stage| pack.verified.stage_proof(stage));

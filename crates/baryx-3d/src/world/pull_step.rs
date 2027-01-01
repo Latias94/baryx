@@ -369,6 +369,11 @@ impl<P: WorldPos3> World3dCore<P> {
             || self.s.custom.requires_step_journal()
             || self.reserved_step_can_fail_late()
             || self.has_due_operations()
+            // Target velocities are applied while computing motion budgets,
+            // before packing can fail. A wake likewise migrates durable state.
+            || self.s.continuous.iter().any(|&id| self.s.slot(id).is_ok_and(|slot|
+                slot.body_type()==BodyType::Kinematic && self.s.sim(slot).target.is_some()))
+            || (!self.s.sets.awake_set.sims.is_empty() && self.layers.sleeping.active_proxy(0).is_some())
             || self.kinematic_spin_may_exceed_parts(dt)
     }
 

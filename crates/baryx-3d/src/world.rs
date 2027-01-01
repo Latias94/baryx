@@ -578,6 +578,8 @@ pub struct World3dCore<P: WorldPos3> {
     solver: Box<solver::Scratch>,
     combiners: hooks::MaterialCombiners,
     profile: StepProfile3d,
+    solver_started: bool,
+    spare_contacts: Contacts,
     spare_passage: hooks::Passage,
     cold_scans: u64,
     dirty: bool,
@@ -618,6 +620,8 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             solver: solver::Scratch::new_boxed(),
             combiners: Default::default(),
             profile: Default::default(),
+            solver_started: false,
+            spare_contacts: Default::default(),
             spare_passage: Default::default(),
             cold_scans: 0,
             dirty: false,
@@ -715,7 +719,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.next_tick()?;
         let hooks = self.s.effective_hooks(hooks);
         if self.needs_step_journal(dt, hooks) {
-            self.step_transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
+            self.step_transaction(|w| w.step_inner(dt, scheduler, filter, hooks, true))
         } else {
             let publication = (
                 self.epoch,
@@ -725,7 +729,7 @@ impl<P: WorldPos3> World3dCore<P> {
             );
             self.s.passage.copy_to(&mut self.spare_passage);
             self.swap_outputs();
-            let result = self.step_inner(dt, scheduler, filter, hooks);
+            let result = self.step_inner(dt, scheduler, filter, hooks, false);
             if result.is_err() {
                 (self.epoch, self.epoch_kind, self.dirty, self.profile) = publication;
                 ::core::mem::swap(&mut self.s.passage, &mut self.spare_passage);
@@ -739,14 +743,74 @@ impl<P: WorldPos3> World3dCore<P> {
         ::core::mem::swap(&mut self.events, &mut self.spare_events);
         ::core::mem::swap(&mut self.log, &mut self.spare_log);
     }
+    // The in-place narrowphase is possible only when all candidates persist.
+    // If the previous frame had misses, use the ordinary double-buffered merge
+    // for one more tick. This avoids copying the contact table in dense piles.
+    fn prepare_contact_undo(&mut self) -> Res {
+        let n = self.s.contacts.pairs.len();
+        if n == 0 || self.s.contacts.mutated || !self.s.config.enable_warm_starting {
+            return Ok(());
+        }
+        if self.profile.candidates != n {
+            self.s.contacts.mutated = true;
+            return Ok(());
+        }
+        let spare = if let Some(j) = &mut self.journal {
+            &mut j.before.state_mut().contacts
+        } else {
+            &mut self.spare_contacts
+        };
+        // Inline pairs need no slab capacity. Bound the number of slabs by
+        // their actual payload, including holes left by retired pairs.
+        let slab_bytes = self.s.contacts.bytes() - n * size_of::<Pair>();
+        if slab_bytes != 0 {
+            spare.reserve_rows(slab_bytes / size_of::<[Warm; 2]>())?;
+        }
+        reserve(&mut spare.pairs, n)?;
+        self.s.contacts.copy_into(spare);
+        Ok(())
+    }
+
+    #[cold]
+    fn undo_detection(&mut self) {
+        let old = if self.broad.persistent_contacts {
+            if let Some(j) = &mut self.journal {
+                &mut j.before.state_mut().contacts
+            } else {
+                &mut self.spare_contacts
+            }
+        } else {
+            &mut self.broad.next
+        };
+        if !self.broad.persistent_contacts || !self.s.contacts.pairs.is_empty() {
+            ::core::mem::swap(&mut self.s.contacts, old);
+        }
+        self.broad.contact_index.reset();
+        self.broad.persistent_contacts = false;
+        ::core::mem::swap(&mut self.s.sensors.prev, &mut self.s.sensors.next);
+        // Failed topology refresh may have both merged and split components.
+        // Reconstruct from the restored edges, including joints and custom rows.
+        for b in &self.s.sets.awake_set.sims {
+            if let Some(root) = self.islands.island_of(b.id.index) {
+                self.islands.mark_edge_removed(root);
+            }
+        }
+        self.broad.relink = true;
+        let _ = self.refresh_islands();
+    }
+
     fn step_inner(
         &mut self,
         dt: f32,
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
+        journaled: bool,
     ) -> Res {
         self.prepare_step_stages(dt)?;
+        if !journaled {
+            self.prepare_contact_undo()?;
+        }
         let mut session = ::core::mem::take(&mut self.session);
         session.begin_step(
             self.s.tick,
@@ -762,6 +826,14 @@ impl<P: WorldPos3> World3dCore<P> {
         while let StepPoll::Work(work) = session.poll_work() {
             work.execute(|kind, _, _| {
                 result = self.execute_step_stage(kind, dt, scheduler, filter, hooks);
+                // Reaching SolverGang proves detection advanced both tables.
+                if result.is_err()
+                    && !journaled
+                    && kind == TaskKind::SolverGang
+                    && !self.solver_started
+                {
+                    self.undo_detection();
+                }
             });
             if result.is_err() {
                 break;

@@ -86,7 +86,7 @@ fn flipped_children_keep_warm_vectors_materials_and_events_in_shape_order() {
             assert_eq!(batch.data.first.friction.0[0], 0.25);
             assert_eq!(batch.data.extra[0].friction.0[0], 0.75);
             assert_eq!(batch.data.extra[1].friction.0[0], 1.);
-            let edited = batch.data.extra[0].cold.as_ref().unwrap();
+            let edited = batch.data.extra[0].cold.as_deref().unwrap();
             assert_eq!(edited.restitution.0[0], 0.2);
             assert_eq!(edited.mass_scale[0].0[0], 0.75);
             assert_eq!(edited.inertia_scale[1].0[0], 1.);
@@ -358,4 +358,450 @@ fn global_colors_split_singletons_and_keep_overflow_members_together() {
         assert_eq!((x.batch, x.lane), (y.batch, y.lane));
         assert_eq!((x.first_patch, y.first_patch), (0, 1));
     }
+}
+
+#[test]
+fn failed_layout_restores_contacts_sensors_and_begin_on_retry() {
+    for sensor in [false, true] {
+        let make = || {
+            let (mut w, _) = scene(3, false, sensor);
+            if !sensor {
+                w.reserve_rollback_capacity(4, 8, 32, 16).unwrap();
+            }
+            w
+        };
+        let mut w = make();
+        let mut clean = make();
+        clean.step(DT).unwrap();
+        let [a, b] = clean.s.contacts.pairs[0].shapes;
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        assert!(!w.needs_step_journal(DT, None));
+        let mut before = Vec::new();
+        w.encode_binary_state(&mut before).unwrap();
+        assert!(w.contact_impulse(a, b, 0).is_none());
+        fail_next(Fault::Buffer);
+        assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+        assert!(w.contact_impulse(a, b, 0).is_none());
+        assert!(w.events.contacts.is_empty() && w.events.sensors.is_empty());
+        assert!(w.s.sensors.prev.is_empty());
+        let mut after = Vec::new();
+        w.encode_binary_state(&mut after).unwrap();
+        assert_eq!(after, before);
+        w.step(DT).unwrap();
+        assert!(
+            w.events
+                .contacts
+                .iter()
+                .any(|e| e.kind == ContactEventKind::Begin)
+        );
+        assert_eq!(w.events.contacts, clean.events.contacts);
+        assert_eq!(w.events.sensors, clean.events.sensors);
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            clean.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+        assert_eq!(
+            w.last_determinism_log().entries(),
+            clean.last_determinism_log().entries()
+        );
+    }
+}
+
+#[test]
+fn twelve_patch_buffer_and_cold_allocation_failures_are_retryable() {
+    for fault in [Fault::Cold, Fault::Buffer] {
+        let (mut w, _) = scene(12, true, false);
+        fail_next(fault);
+        assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+        let storage = &w.solver.w4.islands.groups[0].contacts;
+        assert!(storage.items.iter().all(|b| b.data.extra_len == 0));
+        w.step(DT).unwrap();
+        let data = &w.solver.w4.islands.groups[0].contacts.items[0].data;
+        assert_eq!(data.extra_len, 11);
+        assert!(data.extra.iter().all(|p| p.cold.is_some()));
+    }
+}
+
+#[test]
+fn failed_full_local_batches_rebuild_once_with_mixed_joints() {
+    fn check<const W: usize>(pack: &Pack<W>, failed: bool) {
+        let g = &pack.islands.groups[0];
+        assert_eq!(
+            (g.contacts.active, g.spherical.active, g.joints.active),
+            (W, W, W)
+        );
+        assert_eq!((g.contacts.len, g.spherical.len, g.joints.len), (1, 1, 1));
+        assert_eq!(g.runs.iter().map(|r| r.count).sum::<usize>(), 3 * W);
+        assert_eq!(pack.planned, !failed);
+        assert_eq!(pack.islands.built, !failed);
+    }
+    for mode in [
+        SimdMode::Scalar4,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        let wide = SimdLevel::resolve(mode).lanes() == 8;
+        let make = || {
+            let mut w = World3d::try_with_config(
+                Vec3::ZERO,
+                SolverConfig {
+                    simd_mode: mode,
+                    enable_sleeping: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ground = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+            for i in 0..if wide { 8 } else { 4 } {
+                let x = Vec3::X * (5. * i as f32);
+                let a = w.create_body(BodyDesc3d::dynamic_at(x)).unwrap();
+                let b = w.create_body(BodyDesc3d::dynamic_at(x + Vec3::Y)).unwrap();
+                for body in [a, b] {
+                    for side in [-1., 1.] {
+                        let mut child =
+                            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+                        child.local_transform.p = Vec3::X * side;
+                        w.attach_shape(body, child).unwrap();
+                    }
+                }
+                let frame = |p| JointFrame3d {
+                    local_anchor_a: p,
+                    ..Default::default()
+                };
+                w.create_joint(JointDesc3d::spherical(ground, a, frame(x)))
+                    .unwrap();
+                w.create_joint(JointDesc3d::fixed(ground, b, frame(x + Vec3::Y)))
+                    .unwrap();
+                w.set_body_velocity(b, -Vec3::Y, Vec3::X).unwrap();
+            }
+            w
+        };
+        let mut w = make();
+        let mut clean = make();
+        clean.step(DT).unwrap();
+        for failed in [true, true, false] {
+            if failed {
+                fail_next(Fault::Buffer);
+            }
+            assert_eq!(
+                w.step(DT),
+                if failed {
+                    Err(PhysicsError::CapacityExceeded)
+                } else {
+                    Ok(())
+                }
+            );
+            assert_eq!(w.solver.prepared.topology.valid, !failed);
+            if wide {
+                check(&w.solver.w8, failed)
+            } else {
+                check(&w.solver.w4, failed)
+            }
+        }
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            clean.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sliding_compound_reuses_one_extra_buffer_without_allocating() {
+    extern crate std;
+    let isolated = std::env::args().any(|arg| arg == "--exact");
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            simd_mode: SimdMode::Scalar4,
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ground = w.create_body(BodyDesc3d::kinematic_at(Vec3::ZERO)).unwrap();
+    let add = |w: &mut World3d, x: f32, count: usize| {
+        let b = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::X * x + Vec3::Y))
+            .unwrap();
+        for i in 0..count {
+            let mut child = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+            child.local_transform.p = Vec3::Z * (i as f32 * 1.5);
+            w.attach_shape(b, child.clone()).unwrap();
+            child.local_transform.p += Vec3::X * x;
+            w.attach_shape(ground, child).unwrap();
+        }
+    };
+    add(&mut w, 0., 12);
+    let mut address = None;
+    for slot in 0..=32 {
+        if slot > 0 {
+            for i in 0..4 {
+                add(&mut w, (4 * slot + i) as f32 * 2., 1);
+            }
+        }
+        w.step(DT).unwrap();
+        let storage = &mut w.solver.w4.contacts;
+        let data = &storage.items[slot].data;
+        assert_eq!(data.extra_len, 11);
+        assert_eq!(
+            *address.get_or_insert(data.extra.as_ptr()),
+            data.extra.as_ptr()
+        );
+        assert!(
+            storage
+                .items
+                .iter()
+                .map(|b| b.data.extra.capacity())
+                .chain(storage.extra_pool.idle.iter().map(Vec::capacity))
+                .sum::<usize>()
+                <= 22
+        );
+        let before = COUNTER.counts();
+        // Isolate the layout cost of moving the compound lane from the
+        // unrelated allocations needed to create bodies and new batches.
+        if slot > 0 {
+            for target in [slot - 1, slot] {
+                let (left, right) = storage.items.split_at_mut(slot);
+                let (prev, last) = (&mut left[slot - 1], &mut right[0]);
+                ::core::mem::swap(&mut prev.ids, &mut last.ids);
+                ::core::mem::swap(&mut prev.len, &mut last.len);
+                storage
+                    .layout(&w.solver.prepared.topology.groups.edges)
+                    .unwrap();
+                assert_eq!(storage.items[target].data.extra_len, 11);
+                assert_eq!(Some(storage.items[target].data.extra.as_ptr()), address);
+            }
+        }
+        if isolated {
+            assert_eq!(COUNTER.counts(), before);
+        }
+    }
+    for _ in 0..3 {
+        w.step(DT).unwrap();
+    }
+    let before = COUNTER.counts();
+    for _ in 0..4 {
+        w.step(DT).unwrap();
+    }
+    if isolated {
+        assert_eq!(COUNTER.counts(), before);
+    }
+}
+
+#[test]
+fn angular_surface_samples_original_anchor_under_flip() {
+    struct Motion {
+        y: f32,
+        linear: Option<f32>,
+    }
+    impl PhysicsHooks3d for Motion {
+        fn hook_scope(&self) -> ContactHookScope {
+            ContactHookScope::All
+        }
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.friction = 1.;
+            c.surface_motion.reference_offset = Vec3::Y * self.y;
+            if let Some(z) = self.linear {
+                c.surface_motion.linear = Vec3::Z * z;
+            } else {
+                c.surface_motion.angular = Vec3::X;
+            }
+        }
+    }
+    fn run<P: WorldPos3>(
+        y: f32,
+        reverse: bool,
+        plane: bool,
+        fixed: bool,
+        right: bool,
+        linear: bool,
+    ) -> Vec<u32> {
+        let mut w = World3dCore::<P>::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 1,
+                enable_sleeping: false,
+                simd_mode: SimdMode::Scalar4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let offset = if fixed && !plane {
+            Vec3::X * 4.
+        } else {
+            Vec3::ZERO
+        };
+        let low = if fixed {
+            BodyDesc3d::static_at(P::default().add_f32(-offset))
+        } else {
+            BodyDesc3d::dynamic_at(P::default())
+        };
+        let high = BodyDesc3d::dynamic_at(P::default().add_f32(Vec3::Y * y));
+        let (a, b) = if reverse {
+            let b = w.create_body(high).unwrap();
+            (w.create_body(low).unwrap(), b)
+        } else {
+            (w.create_body(low).unwrap(), w.create_body(high).unwrap())
+        };
+        let cube = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+        let mut floor = ShapeDesc3d::new(if plane {
+            Shape3d::HalfSpace(HalfSpace3d::try_new(Vec3::Y, 0.5).unwrap())
+        } else {
+            cube.clone()
+        });
+        floor.local_transform.p = offset;
+        let mut order = [(a, floor), (b, ShapeDesc3d::new(cube))];
+        if right {
+            order.reverse();
+        }
+        for (id, shape) in order {
+            w.attach_shape(id, shape).unwrap();
+        }
+        w.set_body_velocity(b, -Vec3::Y * 4., Vec3::ZERO).unwrap();
+        // Equal gaps give four identical weights. Preserve f32 rounding of the
+        // weighted centroid and subtract the pivot before adding the local arm.
+        let weight = 1. / (1. + max_f32(y - 1., 0.) * 1000.);
+        let arm = (0.5 * weight) * (1. / weight);
+        let speed = if fixed || right {
+            y * 0.5 - arm
+        } else {
+            arm - y * 0.5
+        };
+        let hook = Motion {
+            y: y * 0.5,
+            linear: linear.then_some(speed),
+        };
+        w.step_with_hooks(DT, &baryx_core::scheduler::InlineScheduler, &hook)
+            .unwrap();
+        let p = &w.s.contacts.pairs[0];
+        let impulse = w.contact_impulse(p.shapes[0], p.shapes[1], 0).unwrap();
+        assert_ne!(
+            impulse.friction.z, 0.,
+            "{y} {reverse} {plane} {fixed} {right} {linear} {impulse:?}"
+        );
+        let mut bits = Vec::new();
+        let mut record = |v: Vec3| bits.extend([v.x, v.y, v.z].map(f32::to_bits));
+        record(impulse.friction);
+        for id in [a, b] {
+            let (v, r) = w.body_velocity(id).unwrap();
+            record(v);
+            record(r);
+        }
+        bits
+    }
+    for y in [0.875, 1.0078125] {
+        let reference = run::<Vec3>(y, false, false, false, false, true);
+        for reverse in [false, true] {
+            assert_eq!(
+                run::<Vec3>(y, reverse, false, false, false, false),
+                reference,
+                "y={y} reverse={reverse}"
+            );
+            for right in [false, true] {
+                assert_eq!(
+                    run::<Vec3>(y, reverse, true, true, right, false),
+                    run::<Vec3>(y, false, true, true, right, true)
+                );
+                #[cfg(feature = "f64-world")]
+                assert_eq!(
+                    run::<DVec3>(y, reverse, false, true, right, false),
+                    run::<DVec3>(y, false, false, true, right, true)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn persistent_refresh_failure_restores_warm_impulses() {
+    let make = || {
+        let (mut w, _) = scene(3, false, false);
+        w.step(DT).unwrap();
+        assert_eq!(w.profile.candidates, 3);
+        w
+    };
+    let mut w = make();
+    let mut clean = make();
+    clean.step(DT).unwrap();
+    assert!(clean.broad.persistent_contacts);
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    let pair = w.s.contacts.pairs[0];
+    let [a, b] = pair.shapes;
+    let impulse = w.contact_impulse(a, b, 0).unwrap();
+    // Drop just the derived column to force its lazy allocation on a reused plan.
+    w.solver.w4.islands.groups[0].contacts.items[0]
+        .data
+        .first
+        .cold = Default::default();
+    fail_next(Fault::Cold);
+    assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    let restored = w.contact_impulse(a, b, 0).unwrap();
+    assert_eq!(impulse.point_loads, restored.point_loads);
+    assert_eq!(impulse.friction, restored.friction);
+    w.step(DT).unwrap();
+    assert_eq!(
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        clean.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+    assert_eq!(w.events.contacts, clean.events.contacts);
+}
+
+#[test]
+fn failed_edge_replacement_restores_islands_and_replays_end() {
+    struct Skip(BodyId);
+    impl PureParallelContactFilter for Skip {
+        fn should_collide(
+            &self,
+            _: ShapeId,
+            a: BodyId,
+            _: u64,
+            _: ShapeId,
+            b: BodyId,
+            _: u64,
+        ) -> bool {
+            ![a, b].contains(&self.0)
+        }
+    }
+    let make = || {
+        let (mut w, [a, b]) = scene(1, false, false);
+        w.step(DT).unwrap();
+        let mut new = Vec::new();
+        for y in [0., 1.] {
+            let id = w
+                .create_body(BodyDesc3d::dynamic_at(Vec3::new(8., y, 0.)))
+                .unwrap();
+            new.push(id);
+            for x in [-1., 1.] {
+                let mut d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+                d.local_transform.p = Vec3::X * x;
+                w.attach_shape(id, d).unwrap();
+            }
+        }
+        (w, [a, b, new[0], new[1]])
+    };
+    let (mut w, [a, b, c, d]) = make();
+    let (mut clean, _) = make();
+    let step =
+        |w: &mut World3d| w.step_with_filter(DT, &baryx_core::scheduler::InlineScheduler, &Skip(a));
+    step(&mut clean).unwrap();
+    fail_next(Fault::Buffer);
+    assert_eq!(step(&mut w), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(w.islands.island_of(a.index), w.islands.island_of(b.index));
+    assert_ne!(w.islands.island_of(c.index), w.islands.island_of(d.index));
+    step(&mut w).unwrap();
+    assert!(
+        w.events
+            .contacts
+            .iter()
+            .any(|e| e.kind == ContactEventKind::End)
+    );
+    assert_eq!(w.events.contacts, clean.events.contacts);
+    assert_eq!(
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        clean.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+    assert_eq!(w.log.entries(), clean.log.entries());
 }

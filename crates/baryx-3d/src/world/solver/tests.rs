@@ -214,7 +214,7 @@ fn prepare_counts_logical_rows_including_overflow() {
     fn counts<const W: usize>() -> (usize, usize) {
         let mut storage = Storage::<W, Anchors<W>>::default();
         for i in 0..9 {
-            storage.push(i, i % W == 0 || i >= 7);
+            storage.push(i, i % W == 0 || i >= 7).unwrap();
         }
         (storage.active, storage.len)
     }
@@ -230,7 +230,7 @@ mod refresh_tests {
         fn parallel<const W: usize>(active: usize, minimum: usize) -> bool {
             let mut storage = Storage::<W, Anchors<W>>::default();
             for i in 0..active {
-                storage.push(i, i % 3 == 0);
+                storage.push(i, i % 3 == 0).unwrap();
             }
             storage.len > storage.mass_chunk(minimum)
         }
@@ -532,7 +532,7 @@ fn direct_columns_match_general_prepare_bit_for_bit() {
                 col(c);
             }
         }
-        if let Some(cold) = &p.cold {
+        if let Some(cold) = p.cold.as_deref() {
             for c in [
                 cold.balanced,
                 cold.soft_bias_rate,
@@ -571,8 +571,8 @@ fn direct_columns_match_general_prepare_bit_for_bit() {
     let mut direct = Patch::<4>::default();
     let mut reference = Patch::<4>::default();
     for round in 0..128 {
-        direct.reset(4);
-        reference.reset(4);
+        direct.reset(4).unwrap();
+        reference.reset(4).unwrap();
         for i in 0..4 {
             let count = 1 + (i + round) % 4;
             let static_a = round % 2 == 0;
@@ -645,10 +645,12 @@ fn direct_columns_match_general_prepare_bit_for_bit() {
                 c.points[k].lambda = flush_subnormal_f32(lambda[k] * scale);
             }
             let mode = [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto][round % 3];
-            direct.prepare_direct(
-                i, &m, &a, &b, static_a, full_b, soft, c.friction, paired, &lambda, scale,
-                c.tangent, c.spin, mode,
-            );
+            direct
+                .prepare_direct(
+                    i, &m, &a, &b, static_a, full_b, soft, c.friction, paired, &lambda, scale,
+                    c.tangent, c.spin, mode,
+                )
+                .unwrap();
             c.prepare(
                 &a,
                 &b,
@@ -658,7 +660,7 @@ fn direct_columns_match_general_prepare_bit_for_bit() {
                 if full_b { -1. } else { b.inv_i.xx },
                 mode,
             );
-            reference.pack(i, &c);
+            reference.pack(i, &c).unwrap();
         }
         assert_eq!(bits(&direct), bits(&reference), "round {round}");
     }

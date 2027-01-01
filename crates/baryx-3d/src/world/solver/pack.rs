@@ -1,25 +1,134 @@
 use super::*;
 
-impl<const W: usize> Storage<W, Patches<W>> {
-    fn layout(&mut self, edges: &[ContactEdge]) -> Res {
-        for batch in &mut self.items[..self.len] {
-            let p = &mut batch.data;
-            p.extra_len = 0;
-            // Flat arena per SIMD batch, shared by every lane. Retain its high
-            // water mark across repacks and reset live columns exactly once.
+// The previous assignment list is also the sparse list of owners to harvest.
+// Idle buffers and owner slots are reserved before publishing any assignment,
+// so even a failed cold-column allocation can be unwound without allocating.
+#[derive(Default)]
+pub(super) struct ExtraPool<const W: usize> {
+    pub(super) idle: Vec<Vec<Patch<W>>>,
+    requests: Vec<(usize, usize)>,
+    reserved: usize,
+}
+impl<const W: usize> ExtraPool<W> {
+    fn reserve(&mut self, slots: usize) -> Res {
+        reserve(&mut self.requests, slots)?;
+        reserve(&mut self.idle, slots)?;
+        self.reserved = self.reserved.max(slots);
+        Ok(())
+    }
+
+    fn harvest(&mut self, items: &mut [Batch<W, Patches<W>>]) {
+        for (_, i) in self.requests.drain(..) {
+            let data = &mut items[i].data;
+            data.extra_len = 0;
+            if data.extra.capacity() != 0 {
+                self.idle.push(::core::mem::take(&mut data.extra));
+            }
+        }
+    }
+
+    fn grow(buf: &mut Vec<Patch<W>>, need: usize) -> Res {
+        if buf.capacity() < need {
+            let additional = need - buf.len();
+            #[cfg(test)]
+            let additional = requested(Fault::Buffer, additional);
+            buf.try_reserve_exact(additional)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+        }
+        while buf.len() < need {
+            let mut patch = Patch::default();
+            patch.cold.try_get_or_init()?;
+            buf.push(patch);
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, items: &mut [Batch<W, Patches<W>>], edges: &[ContactEdge]) -> Res {
+        let mut total = 0usize;
+        for (i, batch) in items.iter_mut().enumerate() {
             let mut capacity = 0;
+            let mut live = 0;
             for &id in &batch.ids[..batch.len] {
                 let edge = &edges[id];
                 capacity = capacity.max(edge.capacity - 1);
-                p.extra_len = p.extra_len.max(edge.patches - 1);
+                live = live.max(edge.patches - 1);
             }
-            if p.extra.len() < capacity {
-                reserve(&mut p.extra, capacity)?;
-                p.extra.resize_with(capacity, || Patch {
-                    cold: Some(Box::default()),
-                    ..Default::default()
-                });
+            if capacity != 0 {
+                total = total
+                    .checked_add(capacity)
+                    .ok_or(PhysicsError::CapacityExceeded)?;
+                self.requests
+                    .try_reserve(1)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                self.requests.push((capacity, i));
+                batch.data.extra_len = live;
             }
+        }
+        if self.requests.is_empty() && self.idle.is_empty() {
+            return Ok(());
+        }
+        reserve(&mut self.idle, self.requests.len())?;
+        let limit = total.saturating_mul(2).max(self.reserved);
+        let mut spare = limit - total;
+        // A merge of sorted requests and buffers finds the smallest fitting
+        // buffer for each request in a single pass. Keep smaller ones for growth.
+        self.requests.sort_unstable();
+        self.idle.sort_unstable_by_key(Vec::capacity);
+        let mut next = 0;
+        for buf in &mut self.idle {
+            while let Some(&(need, i)) = self.requests.get(next) {
+                if buf.capacity() < need {
+                    break;
+                }
+                next += 1;
+                if buf.capacity() - need <= spare {
+                    spare -= buf.capacity() - need;
+                    items[i].data.extra = ::core::mem::take(buf);
+                    break;
+                }
+            }
+        }
+        self.idle.retain(|v| v.capacity() != 0);
+        // Remaining requests either need growth or rejected an oversized
+        // allocation. Pop before growing so rollback never needs an extra slot.
+        for &(need, i) in self.requests.iter().rev() {
+            let data = &mut items[i].data;
+            if data.extra.len() >= need {
+                continue;
+            }
+            let mut buf = ::core::mem::take(&mut data.extra);
+            if buf.capacity() == 0 {
+                while self.idle.last().is_some_and(|v| v.capacity() >= need) {
+                    self.idle.pop();
+                }
+                buf = self.idle.pop().unwrap_or_default();
+            }
+            if let Err(err) = Self::grow(&mut buf, need) {
+                if buf.capacity() != 0 {
+                    self.idle.push(buf);
+                }
+                return Err(err);
+            }
+            data.extra = buf;
+        }
+        self.idle.retain(|v| {
+            if v.capacity() > spare {
+                return false;
+            }
+            spare -= v.capacity();
+            true
+        });
+        Ok(())
+    }
+}
+
+impl<const W: usize> Storage<W, Patches<W>> {
+    pub(super) fn layout(&mut self, edges: &[ContactEdge]) -> Res {
+        let pool = &mut self.extra_pool;
+        pool.harvest(&mut self.items);
+        if let Err(err) = pool.assign(&mut self.items[..self.len], edges) {
+            pool.harvest(&mut self.items);
+            return Err(err);
         }
         Ok(())
     }
@@ -54,38 +163,41 @@ fn map_contact(
 }
 
 impl<const W: usize, D: Default> Storage<W, D> {
-    fn reserve_batches(&mut self, slots: usize, prepare: impl Fn(&mut D)) -> Res {
+    fn reserve_batches(&mut self, slots: usize, prepare: impl Fn(&mut D) -> Res) -> Res {
         reserve(&mut self.items, slots)?;
         while self.items.len() < slots {
             self.items.push(Batch::default());
         }
         for batch in &mut self.items[..slots] {
-            batch.a.ensure_extra();
-            batch.b.ensure_extra();
-            prepare(&mut batch.data);
+            batch.a.ensure_extra()?;
+            batch.b.ensure_extra()?;
+            prepare(&mut batch.data)?;
         }
         Ok(())
     }
 }
 
 impl<const W: usize> Anchors<W> {
-    fn reserve_columns(&mut self) {
-        self.soft_cols.get_or_insert_with(Box::default);
-        self.peaks.get_or_insert_with(Box::default);
+    fn reserve_columns(&mut self) -> Res {
+        self.soft_cols.try_get_or_init()?;
+        self.peaks.try_get_or_init()?;
+        Ok(())
     }
 }
 
 impl<const W: usize> Patches<W> {
-    fn reserve_columns(&mut self) {
-        self.first.cold.get_or_insert_with(Box::default);
+    fn reserve_columns(&mut self) -> Res {
+        self.first.cold.try_get_or_init()?;
         for patch in &mut self.extra {
-            patch.cold.get_or_insert_with(Box::default);
+            patch.cold.try_get_or_init()?;
         }
+        Ok(())
     }
 }
 
 impl<const W: usize> Pack<W> {
     pub(super) fn reserve(&mut self, pairs: usize) -> Res {
+        self.contacts.extra_pool.reserve(pairs)?;
         reserve(&mut self.bucket_order, pairs)?;
         reserve(&mut self.reverse, pairs)?;
         reserve(&mut self.reverse_links, pairs)?;
@@ -127,6 +239,7 @@ impl<const W: usize> Pack<W> {
             reserve(&mut group.warm, 128)?;
             reserve(&mut group.samples, 128 * 16)?;
             reserve(&mut group.runs, 33 * 7)?;
+            group.contacts.extra_pool.reserve(rows)?;
             let slots = rows.div_ceil(W);
             group
                 .contacts
@@ -211,6 +324,17 @@ impl<const W: usize> Pack<W> {
     ) -> Res {
         let rebuild = !self.planned;
         if rebuild {
+            // A partition can survive an abandoned build. Its constraint
+            // lists belong to this build, independently of body ownership.
+            for group in &mut self.islands.groups[..self.islands.count] {
+                group.runs.clear();
+                group.contacts.len = 0;
+                group.contacts.active = 0;
+                group.spherical.len = 0;
+                group.spherical.active = 0;
+                group.joints.len = 0;
+                group.joints.active = 0;
+            }
             let groups = &prep.topology.groups;
             let edges = &groups.edges;
             reserve(&mut self.bucket_order, edges.len())?;
@@ -229,6 +353,8 @@ impl<const W: usize> Pack<W> {
                     valid: None,
                 },
             );
+            reserve(&mut self.reverse_links, s.links.len())?;
+            reserve(&mut self.islands.link_order, s.links.len())?;
             self.reverse_links.clear();
             self.reverse_links.resize(
                 s.links.len(),
@@ -279,7 +405,7 @@ impl<const W: usize> Pack<W> {
                     };
                     if self.islands.count != 0
                         && let Some((group, batch, lane)) =
-                            self.islands.push(kind, k, idx, slots, edges)
+                            self.islands.push(kind, k, idx, slots, edges)?
                     {
                         if kind == Kind::Contact {
                             map_contact(
@@ -310,9 +436,9 @@ impl<const W: usize> Pack<W> {
                             self.runs.last().is_some_and(|r| r.count.is_multiple_of(W))
                         };
                     let end = match kind {
-                        Kind::Contact => self.contacts.push(k, new),
-                        Kind::Spherical => self.spherical.push(k, new),
-                        _ => self.joints.push(k, new),
+                        Kind::Contact => self.contacts.push(k, new)?,
+                        Kind::Spherical => self.spherical.push(k, new)?,
+                        _ => self.joints.push(k, new)?,
                     };
                     let batch = end - 1;
                     let group = usize::MAX;
@@ -341,6 +467,9 @@ impl<const W: usize> Pack<W> {
                         };
                     }
                     if next {
+                        self.runs
+                            .try_reserve(1)
+                            .map_err(|_| PhysicsError::CapacityExceeded)?;
                         self.runs.push(Run {
                             kind,
                             first: end - 1,
@@ -379,12 +508,14 @@ impl<const W: usize> Pack<W> {
             for g in &mut self.islands.groups[..self.islands.count] {
                 g.contacts.layout(edges)?;
             }
+            reserve(&mut self.run_bad, self.runs.len())?;
             while self.run_bad.len() < self.runs.len() {
                 self.run_bad.push(::core::sync::atomic::AtomicU8::new(0));
             }
             self.run_bad.truncate(self.runs.len());
             self.verified.rebuild(|indices| {
                 indices.clear();
+                reserve(indices, total_indices)?;
                 indices.resize(total_indices, ([0; W], [0; W]));
                 Ok(())
             })?;
@@ -678,4 +809,29 @@ impl CanonicalColors {
         self.valid = cacheable;
         Ok(start)
     }
+}
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Fault {
+    Buffer,
+    Cold,
+}
+#[cfg(test)]
+pub(super) fn fail_next(f: Fault) {
+    injection::NEXT.set(Some(f));
+}
+#[cfg(test)]
+pub(super) fn requested(f: Fault, amount: usize) -> usize {
+    if injection::NEXT.get() == Some(f) {
+        injection::NEXT.set(None);
+        usize::MAX
+    } else {
+        amount
+    }
+}
+#[cfg(test)]
+mod injection {
+    extern crate std;
+    use super::Fault;
+    std::thread_local! { pub(super) static NEXT: ::core::cell::Cell<Option<Fault>> = const { ::core::cell::Cell::new(None) }; }
 }

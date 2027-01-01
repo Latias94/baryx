@@ -404,7 +404,7 @@ fn finish_projection_keeps_separated_warm_lane_out_of_events_and_digest() {
             let c = &mut patches.first;
             c.max_points = 2;
             c.any_measure = true;
-            let cold = c.cold.get_or_insert_with(Box::default);
+            let cold = c.cold.try_get_or_init().unwrap();
             for i in 0..W {
                 let k = start + i;
                 c.count.0[i] = if k == 5 { 2. } else { 1. };

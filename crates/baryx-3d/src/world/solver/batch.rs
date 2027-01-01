@@ -67,6 +67,7 @@ pub(super) struct Run {
 }
 #[derive(Default)]
 pub(super) struct Storage<const W: usize, D> {
+    pub(super) extra_pool: ExtraPool<W>,
     pub(super) active: usize,
     pub(super) items: Vec<Batch<W, D>>,
     pub(super) len: usize,
@@ -178,29 +179,39 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
             128 / W
         }
     }
-    pub(super) fn push_local(&mut self, id: usize, new: bool, a: u32, b: u32, dummy: u32) -> usize {
-        let end = self.push(id, new);
+    pub(super) fn push_local(
+        &mut self,
+        id: usize,
+        new: bool,
+        a: u32,
+        b: u32,
+        dummy: u32,
+    ) -> Res<usize> {
+        let end = self.push(id, new)?;
         let batch = &mut self.items[end - 1];
         if new {
             batch.states = ([dummy; W], [dummy; W]);
         }
         batch.states.0[batch.len - 1] = a;
         batch.states.1[batch.len - 1] = b;
-        end
+        Ok(end)
     }
-    pub(super) fn push(&mut self, id: usize, new: bool) -> usize {
-        self.active += 1;
+    pub(super) fn push(&mut self, id: usize, new: bool) -> Res<usize> {
         if new {
             if self.len == self.items.len() {
+                self.items
+                    .try_reserve(1)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
                 self.items.push(Default::default());
             }
             self.items[self.len].len = 0;
             self.len += 1;
         }
+        self.active += 1;
         let b = &mut self.items[self.len - 1];
         b.ids[b.len] = id;
         b.len += 1;
-        self.len
+        Ok(self.len)
     }
 }
 #[derive(Clone, Copy)]
