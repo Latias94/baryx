@@ -631,6 +631,8 @@ impl<S: Simd, C: ContactMass<S>> ContactBody<S, C> {
 }
 pub(super) trait SideA<S: Simd, C: ContactMass<S>> {
     fn set_mass(&mut self, mass: C);
+    fn velocities(&self, _s: S) -> (V<S>, V<S>);
+    fn merge_refinement(&mut self, mask: S::Mask, saved: (V<S>, V<S>));
     fn gather<const W: usize, IO: StateIo<W>>(s: S, r: &Mass<W>, io: &IO, pose: bool) -> Self;
     fn scatter<const W: usize, IO: StateIo<W>>(
         &self,
@@ -680,6 +682,13 @@ pub(super) trait SideA<S: Simd, C: ContactMass<S>> {
 }
 pub(super) struct StaticSideA;
 impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
+    #[inline(always)]
+    fn velocities(&self, s: S) -> (V<S>, V<S>) {
+        let z = X::splat(s, 0.);
+        (V(z, z, z), V(z, z, z))
+    }
+    #[inline(always)]
+    fn merge_refinement(&mut self, _mask: S::Mask, _saved: (V<S>, V<S>)) {}
     fn set_mass(&mut self, _: C) {}
     #[inline(always)]
     fn gather<const W: usize, IO: StateIo<W>>(_s: S, _r: &Mass<W>, _io: &IO, _pose: bool) -> Self {
@@ -810,6 +819,15 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
 }
 pub(super) struct DynSideA<S: Simd, C: ContactMass<S>>(pub(super) ContactBody<S, C>);
 impl<S: Simd, C: ContactMass<S>> SideA<S, C> for DynSideA<S, C> {
+    #[inline(always)]
+    fn velocities(&self, _s: S) -> (V<S>, V<S>) {
+        (self.0.v, self.0.w)
+    }
+    #[inline(always)]
+    fn merge_refinement(&mut self, mask: S::Mask, saved: (V<S>, V<S>)) {
+        self.0.v = self.0.v.when(mask, saved.0);
+        self.0.w = self.0.w.when(mask, saved.1);
+    }
     #[inline(always)]
     fn set_mass(&mut self, mass: C) {
         self.0.m = mass;

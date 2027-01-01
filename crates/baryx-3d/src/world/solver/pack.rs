@@ -1,5 +1,58 @@
 use super::*;
 
+impl<const W: usize> Storage<W, Patches<W>> {
+    fn layout(&mut self, edges: &[ContactEdge]) -> Res {
+        for batch in &mut self.items[..self.len] {
+            let p = &mut batch.data;
+            p.extra_len = 0;
+            // Flat arena per SIMD batch, shared by every lane. Retain its high
+            // water mark across repacks and reset live columns exactly once.
+            let mut capacity = 0;
+            for &id in &batch.ids[..batch.len] {
+                let edge = &edges[id];
+                capacity = capacity.max(edge.capacity - 1);
+                p.extra_len = p.extra_len.max(edge.patches - 1);
+            }
+            if p.extra.len() < capacity {
+                reserve(&mut p.extra, capacity)?;
+                p.extra.resize_with(capacity, || Patch {
+                    cold: Some(Box::default()),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn needs_batch(&self, k: usize, edges: &[ContactEdge]) -> bool {
+        let last = &self.items[self.len - 1];
+        last.len == W || edges[last.ids[0]].bucket() != edges[k].bucket()
+    }
+}
+
+fn map_contact(
+    reverse: &mut [Writeback],
+    order: &mut Vec<usize>,
+    t: &Topology,
+    k: usize,
+    group: usize,
+    batch: usize,
+    lane: usize,
+) {
+    for m in t.groups.members(&t.groups.edges[k]) {
+        order.push(m.pair);
+        reverse[m.pair] = Writeback {
+            group,
+            batch,
+            lane,
+            first_patch: m.first_patch,
+            patch_count: t.contacts[m.pair].count,
+            flipped: m.flipped,
+            valid: None,
+        };
+    }
+}
+
 impl<const W: usize, D: Default> Storage<W, D> {
     fn reserve_batches(&mut self, slots: usize, prepare: impl Fn(&mut D)) -> Res {
         reserve(&mut self.items, slots)?;
@@ -33,6 +86,7 @@ impl<const W: usize> Patches<W> {
 
 impl<const W: usize> Pack<W> {
     pub(super) fn reserve(&mut self, pairs: usize) -> Res {
+        reserve(&mut self.bucket_order, pairs)?;
         reserve(&mut self.reverse, pairs)?;
         reserve(&mut self.reverse_links, pairs)?;
         // Overflow colors preserve insertion order and can require one batch
@@ -106,6 +160,7 @@ impl Scratch {
 
 pub(super) struct Pack<const W: usize> {
     pub(super) islands: PartitionedIslandPlan<W>,
+    bucket_order: Vec<u32>,
     pub(super) reverse: Vec<Writeback>,
     pub(super) reverse_links: Vec<LinkWriteback>,
     pub(super) run_bad: Vec<::core::sync::atomic::AtomicU8>,
@@ -127,6 +182,7 @@ impl<const W: usize> Default for Pack<W> {
             planned: false,
             any_bounce: false,
             breakable_count: 0,
+            bucket_order: Vec::new(),
             reverse: Vec::new(),
             reverse_links: Vec::new(),
             run_bad: Vec::new(),
@@ -155,6 +211,11 @@ impl<const W: usize> Pack<W> {
     ) -> Res {
         let rebuild = !self.planned;
         if rebuild {
+            let groups = &prep.topology.groups;
+            let edges = &groups.edges;
+            reserve(&mut self.bucket_order, edges.len())?;
+            reserve(&mut self.reverse, s.contacts.pairs.len())?;
+            reserve(&mut self.islands.contact_order, s.contacts.pairs.len())?;
             self.reverse.clear();
             self.reverse.resize(
                 s.contacts.pairs.len(),
@@ -162,6 +223,9 @@ impl<const W: usize> Pack<W> {
                     group: usize::MAX,
                     batch: usize::MAX,
                     lane: 0,
+                    first_patch: 0,
+                    patch_count: 0,
+                    flipped: false,
                     valid: None,
                 },
             );
@@ -193,30 +257,40 @@ impl<const W: usize> Pack<W> {
                 let start = total_indices;
                 let mut fresh = true;
                 let joint_rows = Kind::partition(&bucket.joints, &prep.topology, overflow);
-                for (kind, k) in bucket
-                    .contacts
+                // Only disjoint colors may be permuted. Overflow stays serial.
+                let order = |&id: &u32| (edges[id as usize].bucket(), id);
+                let ids = if overflow || bucket.contacts.is_sorted_by_key(order) {
+                    &bucket.contacts
+                } else {
+                    self.bucket_order.clone_from(&bucket.contacts);
+                    self.bucket_order.sort_unstable_by_key(order);
+                    &self.bucket_order
+                };
+                for (kind, k) in ids
                     .iter()
-                    .chain(bucket.mesh_contacts.iter().map(|p| &p.0))
                     .map(|&i| (Kind::Contact, i as usize))
                     .chain(joint_rows)
                 {
                     let slots = if kind == Kind::Contact {
-                        self.islands.contact_order.push(k);
-                        prep.topology.contacts[k].slots
+                        edges[k].slots
                     } else {
                         self.islands.link_order.push(k);
                         prep.topology.joints[k].slots
                     };
                     if self.islands.count != 0
-                        && let Some((group, batch, lane)) = self.islands.push(kind, k, idx, slots)
+                        && let Some((group, batch, lane)) =
+                            self.islands.push(kind, k, idx, slots, edges)
                     {
                         if kind == Kind::Contact {
-                            self.reverse[k] = Writeback {
+                            map_contact(
+                                &mut self.reverse,
+                                &mut self.islands.contact_order,
+                                &prep.topology,
+                                k,
                                 group,
                                 batch,
                                 lane,
-                                valid: None,
-                            };
+                            );
                         } else {
                             self.reverse_links[k] = LinkWriteback {
                                 group,
@@ -230,7 +304,11 @@ impl<const W: usize> Pack<W> {
                     let next = fresh || self.runs.last().is_none_or(|r| r.kind != kind);
                     let new = next
                         || overflow
-                        || self.runs.last().is_some_and(|r| r.count.is_multiple_of(W));
+                        || if kind == Kind::Contact {
+                            self.contacts.needs_batch(k, edges)
+                        } else {
+                            self.runs.last().is_some_and(|r| r.count.is_multiple_of(W))
+                        };
                     let end = match kind {
                         Kind::Contact => self.contacts.push(k, new),
                         Kind::Spherical => self.spherical.push(k, new),
@@ -239,12 +317,15 @@ impl<const W: usize> Pack<W> {
                     let batch = end - 1;
                     let group = usize::MAX;
                     if kind == Kind::Contact {
-                        self.reverse[k] = Writeback {
+                        map_contact(
+                            &mut self.reverse,
+                            &mut self.islands.contact_order,
+                            &prep.topology,
+                            k,
                             group,
                             batch,
-                            lane: self.contacts.items[batch].len - 1,
-                            valid: None,
-                        };
+                            self.contacts.items[batch].len - 1,
+                        );
                     } else {
                         let spherical = kind == Kind::Spherical;
                         let lane = if spherical {
@@ -293,6 +374,10 @@ impl<const W: usize> Pack<W> {
                     end: total_indices,
                     overflow,
                 };
+            }
+            self.contacts.layout(edges)?;
+            for g in &mut self.islands.groups[..self.islands.count] {
+                g.contacts.layout(edges)?;
             }
             while self.run_bad.len() < self.runs.len() {
                 self.run_bad.push(::core::sync::atomic::AtomicU8::new(0));
@@ -488,7 +573,7 @@ fn reserved_batches_include_cold_columns_and_local_plans() {
 }
 
 // A prefix is reusable iff every input to the greedy algorithm up to its
-// boundary is identical, including dense indices, row type and mesh count.
+// boundary is identical, including dense indices and generational endpoint identities.
 // A checkpoint contains both the masks and all ordered buckets. Never patch
 // a color in isolation: its first free bit may affect every subsequent row.
 #[derive(Clone, Copy, PartialEq)]
@@ -497,7 +582,8 @@ struct ColorInput {
     count: usize,
     kind: Kind,
     index: u32,
-    mesh: u8,
+    bodies: [BodyId; 2],
+    slots: [BodySlot; 2],
 }
 #[derive(Default)]
 pub(super) struct CanonicalColors {
@@ -522,6 +608,10 @@ impl CanonicalColors {
         t: &Topology,
         cacheable: bool,
     ) -> Res<usize> {
+        reserve(
+            &mut self.inputs,
+            t.groups.edges.len().saturating_add(t.joints.len()),
+        )?;
         let old = self.inputs.len();
         let mut prefix = if ::core::mem::take(&mut self.valid) && cacheable {
             old
@@ -529,7 +619,7 @@ impl CanonicalColors {
             0
         };
         let mut len = 0;
-        let mut add = |kind, index, slots: [BodySlot; 2], mesh| {
+        let mut add = |kind, index, slots: [BodySlot; 2], bodies| {
             let (owners, count) = owners(slots[0], slots[1]);
             if count != 0 {
                 let row = ColorInput {
@@ -537,7 +627,8 @@ impl CanonicalColors {
                     count,
                     kind,
                     index: index as u32,
-                    mesh,
+                    bodies,
+                    slots,
                 };
                 if !match_entry(&mut self.inputs, len, row) {
                     prefix = prefix.min(len);
@@ -545,23 +636,12 @@ impl CanonicalColors {
                 len += 1;
             }
         };
-        for (i, p) in t.contacts.iter().enumerate() {
-            if p.sensor.is_none() {
-                add(
-                    Kind::Contact,
-                    i,
-                    p.slots,
-                    if p.count > 1 || p.concave.contains(&true) {
-                        p.count
-                    } else {
-                        0
-                    },
-                );
-            }
+        for (i, edge) in t.groups.edges.iter().enumerate() {
+            add(Kind::Contact, i, edge.slots, edge.bodies);
         }
         for (i, p) in t.joints.iter().enumerate() {
             if p.slots.iter().all(|slot| slot.set_index < SET_DISABLED) {
-                add(Kind::Joint, i, p.slots, 0);
+                add(Kind::Joint, i, p.slots, p.bodies);
             }
         }
         self.inputs.truncate(len);
@@ -591,8 +671,6 @@ impl CanonicalColors {
             let ids = &row.owners[..row.count];
             if row.kind == Kind::Joint {
                 graph.try_add_joint(row.index, ids)?;
-            } else if row.mesh != 0 {
-                graph.try_add_rigid_mesh_contact(row.index, row.mesh, ids)?;
             } else {
                 graph.try_add_contact(row.index, ids)?;
             }
