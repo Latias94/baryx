@@ -1010,3 +1010,49 @@ fn sleeping_aggregate_matches_single_target_toi_and_shape_key() {
     };
     assert_eq!(run(false), run(true));
 }
+
+#[test]
+fn grazing_pivot_on_static_box_floor_does_not_pin_rotation_or_pump_energy() {
+    let mut w = World3d::new();
+    let floor = w
+        .create_body(BodyDesc3d::static_at(Vec3::new(0., -0.5, 0.)))
+        .unwrap();
+    w.attach_shape(
+        floor,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(15., 0.5, 15.)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let box_id = w
+        .create_body(BodyDesc3d {
+            rotation: Quat::from_xyzw(0.011974623, -0.032858763, 0.00041305707, 0.9993883)
+                .normalize(),
+            linear_velocity: Vec3::new(0.16357881, -1.367321, -1.3707825),
+            angular_velocity: Vec3::new(-3.0502748, -0.13756847, -0.22214681),
+            ..BodyDesc3d::dynamic_at(Vec3::new(-0.16909806, 0.4606723, -0.11762372))
+        })
+        .unwrap();
+    w.attach_shape(
+        box_id,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.45)).unwrap())),
+    )
+    .unwrap();
+    let mut max_speed = 0.0f32;
+    for _ in 0..360 {
+        w.step(1. / 60.).unwrap();
+        let (v, _) = w.body_velocity(box_id).unwrap();
+        max_speed = max_f32(max_speed, v.length());
+    }
+    let pose = w.body_transform(box_id).unwrap();
+    assert_eq!(
+        w.is_body_awake(box_id),
+        Some(false),
+        "pose={pose:?} max_speed={max_speed}"
+    );
+    assert!(
+        pose.p.y > 0.4 && pose.p.z.abs() < 5.0,
+        "box drifted/fell: {pose:?}"
+    );
+    assert!(max_speed < 3.0, "energy pumped: max_speed={max_speed}");
+}

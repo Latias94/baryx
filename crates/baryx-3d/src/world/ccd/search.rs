@@ -639,6 +639,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             {
                                 hit.fraction
                             } else {
+                                // Against an infinite HalfSpace every corner sees the plane,
+                                // and `half_space_entry` advances past a lifting/grazing start.
+                                // Against finite flat targets (`Box`, `TriMesh`, `HeightField`),
+                                // only track full support height when the witness `ra` itself
+                                // is approaching (`dot < 0`); a grazing/pivoting witness at
+                                // `sep = +1e-6` must behave continuously with `sep = -1e-6`
+                                // rather than pinning rotation at `t ~ 0`.
                                 let plane_query = (matches!(
                                     dc.shape.baked(),
                                     Shape3d::HalfSpace(_)
@@ -647,7 +654,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         | Shape3d::HeightField(_)
                                 ) && target_spin == Vec3::ZERO
                                     && (matches!(dc.shape.baked(), Shape3d::HalfSpace(_))
-                                        || !hit.initial_overlap
                                         || hit.normal.dot(relative + angular.cross(ra)) < 0.))
                                     .then_some(Support {
                                         shape: &da.shape,
@@ -697,6 +703,26 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     budget,
                                 );
                                 if allow >= 1. {
+                                    return;
+                                }
+                                // On a finite target, if this witness `ra` itself never crosses
+                                // `budget` and even the full convex support stays safe through
+                                // the end of this substep (`allow > t1`), do not pin rotation
+                                // at `toi` on a grazing pivot; let the later substep sweep
+                                // discover the actual entering corner and its true lever.
+                                if plane_query.is_some()
+                                    && !matches!(dc.shape.baked(), Shape3d::HalfSpace(_))
+                                    && allow > t1
+                                    && fraction_plus_slop(
+                                        (toi, a_hit, b_hit),
+                                        ::core::iter::once(sample).chain(grid.clone()),
+                                        hit.normal,
+                                        ra,
+                                        rb,
+                                        None,
+                                        budget,
+                                    ) >= 1.
+                                {
                                     return;
                                 }
                                 if !hit.capped
