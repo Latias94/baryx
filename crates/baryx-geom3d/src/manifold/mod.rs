@@ -43,6 +43,16 @@ use baryx_foundation::{
     simd::SimdMode,
 };
 
+/// Transient rejection hint. A box index selects one of its three unsigned face axes.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AxisHint {
+    #[default]
+    None,
+    FaceA(u8),
+    FaceB(u8),
+}
+
 /// Direct analytic OBB contact query for pre-validated boxes and transforms.
 ///
 /// Skips redundant shape/transform validation and skips post-translation when
@@ -54,12 +64,25 @@ pub fn collide_boxes_3d_direct(
     tf_b: Transform3,
     speculative_distance: f32,
 ) -> Manifold3d {
+    collide_boxes_with_hint(a, tf_a, b, tf_b, speculative_distance, &mut AxisHint::None)
+}
+
+/// Same contract as the direct box query. The hint never selects a contact axis.
+#[doc(hidden)]
+pub fn collide_boxes_with_hint(
+    a: Box3d,
+    tf_a: Transform3,
+    b: Box3d,
+    tf_b: Transform3,
+    speculative_distance: f32,
+    hint: &mut AxisHint,
+) -> Manifold3d {
     let origin = tf_a.p;
     if origin == Vec3::ZERO {
-        collide_boxes_3d(a, tf_a, b, tf_b, speculative_distance)
+        sat::boxes_with_hint(a, tf_a, b, tf_b, speculative_distance, hint)
     } else {
         let (ta, tb) = crate::relative_pair(tf_a, tf_b);
-        collide_boxes_3d(a, ta, b, tb, speculative_distance).translated(origin)
+        sat::boxes_with_hint(a, ta, b, tb, speculative_distance, hint).translated(origin)
     }
 }
 
@@ -94,6 +117,53 @@ pub fn collide_shapes_3d_with_options(
     options: ShapeQueryOptions3d,
     simd_mode: SimdMode,
 ) -> Manifold3d {
+    collide_with_hint(
+        shape_a,
+        tf_a,
+        shape_b,
+        tf_b,
+        speculative_distance,
+        options,
+        simd_mode,
+        &mut AxisHint::None,
+    )
+}
+
+/// Hull pair query with an optional previous separating face. Other shapes use ordinary dispatch.
+#[doc(hidden)]
+pub fn collide_hulls_with_hint(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    hint: &mut AxisHint,
+) -> Manifold3d {
+    collide_with_hint(
+        a,
+        ta,
+        b,
+        tb,
+        limit,
+        ShapeQueryOptions3d::default(),
+        mode,
+        hint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collide_with_hint(
+    shape_a: &Shape3d,
+    tf_a: Transform3,
+    shape_b: &Shape3d,
+    tf_b: Transform3,
+    speculative_distance: f32,
+    options: ShapeQueryOptions3d,
+    simd_mode: SimdMode,
+    hint: &mut AxisHint,
+) -> Manifold3d {
+    let previous = core::mem::take(hint);
     let (a, b, ta, tb, limit, mode) = (
         shape_a.baked(),
         shape_b.baked(),
@@ -179,6 +249,15 @@ pub fn collide_shapes_3d_with_options(
         (Some(x), Some(y), _, _) => sweeps(x, y, limit),
         (_, Some(y), Some(x), _) => poly_sweep(x, y, limit),
         (Some(x), _, _, Some(y)) => poly_sweep(y, x, limit).flip(),
+        (_, _, Some(x), Some(y))
+            if matches!(
+                (x.core, y.core),
+                (poly::Core::Hull(..), poly::Core::Hull(..))
+            ) =>
+        {
+            *hint = previous;
+            hull_sat::collide_with_hint(x, y, limit, hint)
+        }
         (_, _, Some(x), Some(y)) => polys(x, y, limit),
         _ => {
             let (Some(x), Some(y)) = (convex(a, mode), convex(b, mode)) else {

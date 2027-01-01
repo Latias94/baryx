@@ -613,23 +613,33 @@ fn axial_mass(
 }
 impl ConvexHull3d {
     fn compute_aabb(&self, tf: Transform3) -> Aabb3 {
+        self.finish_aabb(tf, self.rotated_bounds(tf.q))
+    }
+
+    /// Finish padded rotation-only bounds in the current pair's translation frame.
+    /// The bounds must come from this hull and the same rotation.
+    #[doc(hidden)]
+    #[inline]
+    pub fn finish_aabb(&self, tf: Transform3, [lo, hi]: [DVec3; 2]) -> Aabb3 {
+        if !valid_tf(tf) {
+            return Aabb3::EMPTY;
+        }
+        let p = wide(tf.p);
+        let r = DVec3::splat(f64::from(self.radius()));
+        // Enclose both orders of rounding the translated center and adding the margin.
+        let lo = p + lo;
+        let hi = p + hi;
+        let rounded = |v: DVec3| wide(v.sub_to_f32(DVec3::ZERO));
+        outward(lo.min(rounded(lo)) - r, hi.max(rounded(hi)) + r)
+    }
+
+    /// Rotation-only extrema including local error padding, before translation or rounding.
+    #[doc(hidden)]
+    pub fn rotated_bounds(&self, q: baryx_foundation::math::Quat) -> [DVec3; 2] {
         let local = self.aabb;
         let r = f64::from(self.radius());
-        let p = wide(tf.p);
-        let q = tf.q;
-        // Translation can round a center outwards before the collision
-        // radius is added. Enclose both evaluation orders at the extrema.
-        let finish = |lo: DVec3, hi: DVec3| {
-            let lo = p + lo;
-            let hi = p + hi;
-            let rounded = |v: DVec3| wide(v.sub_to_f32(DVec3::ZERO));
-            outward(
-                lo.min(rounded(lo)) - DVec3::splat(r),
-                hi.max(rounded(hi)) + DVec3::splat(r),
-            )
-        };
         if q.x == 0. && q.y == 0. && q.z == 0. {
-            return finish(wide(local.min), wide(local.max));
+            return [wide(local.min), wide(local.max)];
         }
         let [rx, ry, rz] = [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| rotate(q, axis));
         let mut lo = DVec3::splat(f64::INFINITY);
@@ -644,7 +654,7 @@ impl ConvexHull3d {
         let s = wide(local.min.abs().max(local.max.abs()));
         let pad = 16. * f64::from(f32::EPSILON) * (s.x + s.y + s.z + r);
         let extent = DVec3::splat(pad);
-        finish(lo - extent, hi + extent)
+        [lo - extent, hi + extent]
     }
 }
 

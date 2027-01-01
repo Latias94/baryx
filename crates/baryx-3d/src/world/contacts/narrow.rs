@@ -10,6 +10,7 @@ pub(in crate::world) struct NarrowBlock {
     pub(super) persistent: bool,
     pub(super) recycled_boxes: usize,
     pub(super) boxes: Vec<Option<BoxMemo>>,
+    pub(super) axes: Vec<Option<AxisEntry>>,
     pub(super) has_mesh: bool,
     pub(super) has_sensor: bool,
     pub(super) has_sleep: bool,
@@ -52,6 +53,18 @@ pub(super) fn is_touching(m: &Manifold3d, persisted: bool) -> bool {
     m.points().iter().any(|p| p.separation <= limit)
 }
 impl NarrowBlock {
+    pub(super) fn axis(&self, slot: usize, shapes: [ShapeId; 2]) -> AxisEntry {
+        self.axes
+            .get(slot)
+            .copied()
+            .flatten()
+            .filter(|e| e.shapes == shapes)
+            .unwrap_or(AxisEntry {
+                shapes,
+                hint: AxisHint::None,
+            })
+    }
+
     // Validate *all* slots before mutating any warm state. For a slab the
     // canonical transfer greedily consumes the best aligned unused normal,
     // preferring the LAST tied slot. Prove that this permutation is identity.
@@ -166,6 +179,7 @@ impl NarrowBlock {
         &mut self,
         s: &State<P>,
         keys: &[PairKey],
+        hull_bounds: Option<&HullBounds>,
         static_tree: &Bvh4Tree3d,
         suppressed: &[(BodyId, BodyId)],
         filter: &dyn PureParallelContactFilter,
@@ -237,9 +251,19 @@ impl NarrowBlock {
                 && !matches!(right, Shape3d::HalfSpace(_) | Shape3d::TriMesh(_))
             {
                 // Work in the same rebased coordinates as geometry (including f64 worlds).
-                let aabb = left.compute_aabb(ta);
+                let bounds = |shape: &Shape3d, tf, id: u32| {
+                    if let (Some(cache), Shape3d::ConvexHull(h)) = (hull_bounds, shape) {
+                        let (epoch, slot) = cache.slots[id as usize];
+                        let (owner, bounds) = cache.active[slot as usize];
+                        debug_assert_eq!((epoch, owner), (cache.epoch, id));
+                        h.finish_aabb(tf, bounds)
+                    } else {
+                        shape.compute_aabb(tf)
+                    }
+                };
+                let aabb = bounds(left, ta, x);
                 let pad = Vec3::splat(limit);
-                if !Aabb3::new(aabb.min - pad, aabb.max + pad).intersects(right.compute_aabb(tc)) {
+                if !Aabb3::new(aabb.min - pad, aabb.max + pad).intersects(bounds(right, tc, y)) {
                     continue;
                 }
             }
@@ -254,6 +278,10 @@ impl NarrowBlock {
                     ..Default::default()
                 }
             };
+            // The single-pair preflight block has no pass scratch and must
+            // neither consume nor publish SAT hints or raw box patches.
+            let ids = [a.id, c.id];
+            let cached = hull_bounds.is_some();
             match (left, right) {
                 (Shape3d::HalfSpace(_), _) | (_, Shape3d::HalfSpace(_)) => {
                     let flip = matches!(left, Shape3d::HalfSpace(_));
@@ -398,18 +426,22 @@ impl NarrowBlock {
                         limit: limit.to_bits(),
                         mode,
                     };
-                    if self.boxes.len() <= slot {
-                        self.boxes.resize(BLOCK, None);
-                    }
-                    let m = if let Some(saved) = &self.boxes[slot]
+                    let mut axis = self.axis(slot, ids);
+                    let m = if cached
+                        && let Some(saved) = self.boxes.get(slot).and_then(Option::as_ref)
+                        && saved.ids == ids
                         && saved.key == key
                     {
                         self.recycled_boxes += 1;
                         saved.manifold
                     } else {
-                        let m = aligned_faces(left, ta, right, tc, limit).unwrap_or_else(|| {
+                        let m = if let Some(patch) = aligned_faces(left, ta, right, tc, limit) {
+                            axis.hint = AxisHint::None;
+                            patch
+                        } else {
                             let begin = clock.map_or(0, |now| now());
-                            let mut m = general_contact(left, ta, right, tc, limit, mode);
+                            let mut m =
+                                general_contact(left, ta, right, tc, limit, mode, &mut axis.hint);
                             if let Some(now) = clock {
                                 self.box_nanos += now().saturating_sub(begin);
                                 self.box_pairs += 1;
@@ -418,17 +450,44 @@ impl NarrowBlock {
                                 sort4_points(&mut m.points);
                             }
                             m
-                        });
-                        self.boxes[slot] = Some(BoxMemo { key, manifold: m });
+                        };
+                        if cached {
+                            self.axes.resize(BLOCK, None);
+                            self.axes[slot] = Some(axis);
+                            self.boxes.resize(BLOCK, None);
+                            self.boxes[slot] = Some(BoxMemo {
+                                ids,
+                                key,
+                                manifold: m,
+                            });
+                        }
                         m
                     };
                     if m.point_count != 0 {
                         self.manifolds.push(m);
                     }
                 }
+                (Shape3d::ConvexHull(_), Shape3d::ConvexHull(_)) => {
+                    let mut axis = self.axis(slot, ids);
+                    let m = geom::manifold::collide_hulls_with_hint(
+                        left,
+                        ta,
+                        right,
+                        tc,
+                        limit,
+                        mode,
+                        &mut axis.hint,
+                    );
+                    if cached {
+                        self.axes.resize(BLOCK, None);
+                        self.axes[slot] = Some(axis);
+                    }
+                    if m.point_count != 0 {
+                        self.manifolds.push(m);
+                    }
+                }
                 _ => {
-                    let mut m = aligned_faces(left, ta, right, tc, limit)
-                        .unwrap_or_else(|| general_contact(left, ta, right, tc, limit, mode));
+                    let mut m = geom::collide_shapes_3d(left, ta, right, tc, limit, mode);
                     if m.point_count == 4
                         && (matches!(left, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
                             || matches!(right, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_)))
@@ -638,9 +697,10 @@ pub(super) fn general_contact(
     tb: Transform3,
     limit: f32,
     mode: SimdMode,
+    hint: &mut AxisHint,
 ) -> Manifold3d {
     if let (Shape3d::Box(x), Shape3d::Box(y)) = (a, b) {
-        let m = geom::manifold::collide_boxes_3d_direct(*x, ta, *y, tb, limit);
+        let m = geom::manifold::collide_boxes_with_hint(*x, ta, *y, tb, limit, hint);
         // For coplanar co-rotated boxes, clipping can round a boundary witness
         // away in one reference frame. Check the opposite face before rejecting it.
         if m.point_count == 0 && ta.q == tb.q && ta.q != Quat::IDENTITY {
@@ -1292,6 +1352,7 @@ struct BoxKey {
 }
 #[derive(Clone, Copy)]
 pub(super) struct BoxMemo {
+    ids: [ShapeId; 2],
     key: BoxKey,
     manifold: Manifold3d,
 }

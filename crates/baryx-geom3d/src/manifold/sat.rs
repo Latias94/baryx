@@ -1,4 +1,5 @@
 use super::{
+    AxisHint,
     capsule::closest_segments,
     poly::{AXES, Core, Edge, Poly},
     types::{FeatureId3d, Manifold3d, ManifoldPoint3d, PARALLEL_EDGE_SIN_SQ, edge_axis_bias},
@@ -167,6 +168,9 @@ pub(super) fn clip_incident<const N: usize>(
             }
         },
     ) else {
+        if N == 8 && ref_sides == 3 && sub_sides == 3 {
+            return clip_incident::<16>(a, b, face, limit, corners, defer_reduce, incident);
+        }
         if N < 256 {
             return clip_prepared_large(a, b, face, limit, corners, defer_reduce, incident);
         }
@@ -333,11 +337,22 @@ impl<const CAP: usize> Directions<CAP> {
         self.0[2][i] = d.z
     }
     #[inline(always)]
+    pub(super) fn get(&self, i: usize) -> Vec3 {
+        Vec3::new(self.0[0][i], self.0[1][i], self.0[2][i])
+    }
+    #[inline(always)]
+    pub(super) fn packet<S: Simd>(&self, s: S, i: usize) -> impl Fn(Vec3) -> S::F32s {
+        let x = s.load_f32s(&self.0[0][i..]);
+        let y = s.load_f32s(&self.0[1][i..]);
+        let z = s.load_f32s(&self.0[2][i..]);
+        move |d| {
+            let xy = s.add(s.mul(x, s.splat_f32(d.x)), s.mul(y, s.splat_f32(d.y)));
+            s.add(xy, s.mul(z, s.splat_f32(d.z)))
+        }
+    }
+    #[inline(always)]
     pub(super) fn dot<S: Simd>(&self, s: S, i: usize, d: Vec3) -> S::F32s {
-        let x = s.mul(s.load_f32s(&self.0[0][i..]), s.splat_f32(d.x));
-        let y = s.mul(s.load_f32s(&self.0[1][i..]), s.splat_f32(d.y));
-        let z = s.mul(s.load_f32s(&self.0[2][i..]), s.splat_f32(d.z));
-        s.add(s.add(x, y), z)
+        self.packet(s, i)(d)
     }
 }
 impl<const CAP: usize> SimdDispatch for EdgeQuery<'_, CAP> {
@@ -599,6 +614,17 @@ pub(super) fn collide_boxes_3d(
     tb: Transform3,
     limit: f32,
 ) -> Manifold3d {
+    boxes_with_hint(a, ta, b, tb, limit, &mut AxisHint::None)
+}
+
+pub(super) fn boxes_with_hint(
+    a: Box3d,
+    ta: Transform3,
+    b: Box3d,
+    tb: Transform3,
+    limit: f32,
+    hint: &mut AxisHint,
+) -> Manifold3d {
     let ha = coords(a.half_extents);
     let hb = coords(b.half_extents);
     let delta = tb.p - ta.p;
@@ -619,24 +645,49 @@ pub(super) fn collide_boxes_3d(
         coords(r_mat.z_axis),
     ];
     let ar = r.map(|col| col.map(abs_f32));
+    let gap_a =
+        |i: usize| abs_f32(t[i]) - ha[i] - (hb[0] * ar[0][i] + hb[1] * ar[1][i] + hb[2] * ar[2][i]);
+    let gap_b = |j: usize| {
+        let d = t[0] * r[j][0] + t[1] * r[j][1] + t[2] * r[j][2];
+        (
+            d,
+            abs_f32(d) - hb[j] - (ha[0] * ar[j][0] + ha[1] * ar[j][1] + ha[2] * ar[j][2]),
+        )
+    };
+    // All six axes are unconditional. A strict rejection commutes with earlier
+    // rejections, but a miss must not affect the asymmetric ranking below.
+    let cached = match *hint {
+        AxisHint::FaceA(i @ 0..=2) => gap_a(i as usize),
+        AxisHint::FaceB(j @ 0..=2) => gap_b(j as usize).1,
+        _ => f32::NEG_INFINITY,
+    };
+    if cached.is_finite() && limit.is_finite() && cached > limit {
+        return Manifold3d::default();
+    }
+    *hint = AxisHint::None;
     let mut best = f32::NEG_INFINITY;
     let mut face = 0;
-    for i in 0..3 {
-        let gap = abs_f32(t[i]) - ha[i] - (hb[0] * ar[0][i] + hb[1] * ar[1][i] + hb[2] * ar[2][i]);
+    for (i, &distance) in t.iter().enumerate() {
+        let gap = gap_a(i);
         if gap > limit {
+            if gap.is_finite() {
+                *hint = AxisHint::FaceA(i as u8);
+            }
             return Manifold3d::default();
         }
         if gap > best {
             best = gap;
-            face = 2 * i + usize::from(t[i] > 0.);
+            face = 2 * i + usize::from(distance > 0.);
         }
     }
     let mut d_b = [0.0_f32; 3];
-    for j in 0..3 {
-        let d = t[0] * r[j][0] + t[1] * r[j][1] + t[2] * r[j][2];
-        d_b[j] = d;
-        let gap = abs_f32(d) - hb[j] - (ha[0] * ar[j][0] + ha[1] * ar[j][1] + ha[2] * ar[j][2]);
+    for (j, distance) in d_b.iter_mut().enumerate() {
+        let (d, gap) = gap_b(j);
+        *distance = d;
         if gap > limit {
+            if gap.is_finite() {
+                *hint = AxisHint::FaceB(j as u8);
+            }
             return Manifold3d::default();
         }
         if gap > best + 1e-6 {
@@ -1055,7 +1106,13 @@ pub(super) fn finish_sat<const N: usize>(
         ),
         _ => (inc_p.find_incident_face(ref_axis.n), None),
     };
-    let mut patch = clip_incident::<N>(ref_p, inc_p, ref_axis, limit, None, false, incident);
+    // A triangle gains at most one vertex per side plane. Retry at the
+    // original capacity if floating-point clipping ever exceeds eight.
+    let mut patch = if N == 16 && ref_p.sides(ref_axis.index) == 3 && inc_p.sides(incident) == 3 {
+        clip_incident::<8>(ref_p, inc_p, ref_axis, limit, None, false, incident)
+    } else {
+        clip_incident::<N>(ref_p, inc_p, ref_axis, limit, None, false, incident)
+    };
     if use_fb {
         patch = patch.flip();
     }

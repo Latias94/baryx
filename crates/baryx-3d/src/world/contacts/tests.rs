@@ -12,7 +12,15 @@ fn near_boundary_eccentric_faces_defer_to_sat() {
     for (a, ta, b, tb) in [(a, ta, b, tb), (b, tb, a, ta)] {
         assert!(extruded_faces(a, ta, b, tb, 0.).is_none());
         let shape = |h| Shape3d::Box(Box3d::try_new(h).unwrap());
-        let m = general_contact(&shape(a), ta, &shape(b), tb, 0., SimdMode::Scalar4);
+        let m = general_contact(
+            &shape(a),
+            ta,
+            &shape(b),
+            tb,
+            0.,
+            SimdMode::Scalar4,
+            &mut AxisHint::None,
+        );
         assert!(m.point_count > 0);
         assert!(m.points().iter().all(|p| p.separation <= 0.));
     }
@@ -300,4 +308,343 @@ fn swept_wake_resolves_offset_fixture_before_narrowing() {
     w.wake_swept(1. / 16., &AllowAllContactFilter, None)
         .unwrap();
     assert_eq!(w.is_body_awake(other), Some(true));
+}
+
+fn pile_hull() -> Shape3d {
+    let points: [Vec3; 32] = ::core::array::from_fn(|i| {
+        let x = 2. * i as f32 / 31. - 1.;
+        let r = sqrt_f32(1. - x * x);
+        let (s, c) = sin_cos(2.399_963_1 * i as f32);
+        Vec3::new(x, 0.73 * r * s, 0.86 * r * c) * 0.52
+    });
+    let hull = ConvexHull3d::try_from_points(&points, 0.006).unwrap();
+    assert_eq!(hull.vertices().len(), 32);
+    Shape3d::ConvexHull(hull.into())
+}
+
+#[cfg(feature = "std")]
+fn sat_piles(mode: SimdMode) -> World3d {
+    let mut world = World3d::try_with_config(
+        -Vec3::Y,
+        SolverConfig {
+            simd_mode: mode,
+            min_parallel_color_constraints: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hull = pile_hull();
+    let bar = Shape3d::Box(Box3d::try_new(Vec3::new(0.17, 0.4, 0.32)).unwrap());
+    for compound in [false, true] {
+        for i in 0..16 {
+            let x = (i % 4) as f32 * 0.94 + if compound { 8. } else { 0. };
+            let p = Vec3::new(x, (i / 4) as f32 * 0.8, 0.);
+            let body = world
+                .create_body(BodyDesc3d {
+                    rotation: Quat::from_axis_angle(
+                        Vec3::new(1., 2., 3.).normalize_or_zero(),
+                        0.13 + 0.04 * (i % 5) as f32,
+                    ),
+                    angular_velocity: Vec3::X * 0.07,
+                    ..BodyDesc3d::dynamic_at(p)
+                })
+                .unwrap();
+            if compound {
+                for offset in [-0.34, 0., 0.34] {
+                    let mut d = ShapeDesc3d::new(bar.clone());
+                    d.local_transform.p = Vec3::X * offset;
+                    world.attach_shape(body, d).unwrap();
+                }
+            } else {
+                world
+                    .attach_shape(body, ShapeDesc3d::new(hull.clone()))
+                    .unwrap();
+            }
+        }
+    }
+    world.reserve_rollback_capacity(40, 80, 512, 256).unwrap();
+    world
+}
+
+#[cfg(feature = "std")]
+fn sat_state(w: &World3d) -> ([u8; 32], Vec<u8>) {
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    (w.state_digest(DigestMode::ExactInternal).unwrap(), bytes)
+}
+
+#[cfg(feature = "std")]
+#[track_caller]
+fn assert_sat_state(w: &World3d, expected: &([u8; 32], Vec<u8>)) {
+    let (digest, bytes) = sat_state(w);
+    assert_eq!(digest, expected.0);
+    assert_eq!(bytes.len(), expected.1.len());
+    let first = bytes.iter().zip(&expected.1).position(|(x, y)| x != y);
+    assert_eq!(first, None, "wire mismatch at query epoch {}", w.epoch);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sat_piles_across_widths_and_workers() {
+    extern crate std;
+    const DT: f32 = 1. / 60.;
+    let mut warm = sat_piles(SimdMode::Scalar4);
+    let mut cold = sat_piles(SimdMode::Scalar4);
+    // A snapshot restore publishes once. Start each replay at the same
+    // publication epoch, since BARYXWLD also serializes the query clock.
+    warm.sync_queries().unwrap();
+    cold.sync_queries().unwrap();
+    let mut initial = World3dSnapshot::default();
+    warm.capture_snapshot(&mut initial);
+    let start = sat_state(&warm);
+    let mut snap = World3dSnapshot::default();
+    let mut states = Vec::new();
+    for tick in 0..4 {
+        warm.step(DT).unwrap();
+        cold.broad.clear_sat_cache();
+        cold.step(DT).unwrap();
+        let state = sat_state(&warm);
+        assert_sat_state(&cold, &state);
+        states.push(state);
+        if tick == 1 {
+            warm.capture_snapshot(&mut snap);
+            assert_eq!(warm.broad.hull_bounds.active.len(), 16);
+            assert!(warm.broad.sat_keys.len() > BLOCK * 2);
+            assert!(
+                warm.broad
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.axes.iter().flatten())
+                    .any(|a| a.hint != AxisHint::None)
+            );
+        }
+    }
+    // Captured before introducing the transient caches and compact clipping.
+    assert_eq!(
+        states[3].0,
+        [
+            154, 186, 137, 206, 12, 10, 72, 161, 38, 128, 132, 27, 104, 237, 11, 23, 251, 4, 123,
+            82, 174, 107, 185, 219, 196, 27, 22, 65, 203, 126, 2, 80
+        ]
+    );
+    let mut receiver = World3d::new();
+    receiver.restore_snapshot(&initial).unwrap();
+    for state in &states {
+        receiver.step(DT).unwrap();
+        assert_sat_state(&receiver, state);
+    }
+    let isolated = std::env::args().any(|arg| arg == "--exact");
+    for pass in 0..3 {
+        let before = COUNTER.counts();
+        warm.restore_snapshot(&snap).unwrap();
+        assert!(warm.broad.sat_keys.is_empty());
+        for _ in 0..2 {
+            warm.step(DT).unwrap();
+        }
+        if isolated && pass > 0 {
+            assert_eq!(before, COUNTER.counts());
+        }
+        cold.restore_snapshot(&snap).unwrap();
+        for _ in 0..2 {
+            cold.broad.clear_sat_cache();
+            cold.step(DT).unwrap();
+        }
+        assert_eq!(
+            warm.state_digest(DigestMode::ExactInternal).unwrap(),
+            states[3].0
+        );
+        assert_sat_state(&cold, &sat_state(&warm));
+    }
+    for workers in 1..=16 {
+        let pool = ResidentThreadPool::new(workers);
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            let mut decoded = World3d::try_with_config(
+                Vec3::ZERO,
+                SolverConfig {
+                    simd_mode: mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            decoded.decode_binary_state(&start.1).unwrap();
+            assert_sat_state(&decoded, &start);
+            for state in &states {
+                decoded.step_with_scheduler(DT, &pool).unwrap();
+                assert_sat_state(&decoded, state);
+            }
+        }
+    }
+}
+
+fn assert_bounds_bits(a: Aabb3, b: Aabb3) {
+    let bits = |v: Vec3| [v.x, v.y, v.z].map(f32::to_bits);
+    assert_eq!(bits(a.min), bits(b.min));
+    assert_eq!(bits(a.max), bits(b.max));
+}
+
+#[test]
+fn rotated_hull_bounds_preserve_rebased_rounding() {
+    let shape = pile_hull();
+    let Shape3d::ConvexHull(h) = &shape else {
+        unreachable!()
+    };
+    for q in [
+        Quat::IDENTITY,
+        Quat::from_axis_angle(Vec3::Y, 1e-7),
+        Quat::from_axis_angle(Vec3::X, 0.37),
+    ] {
+        let bounds = h.rotated_bounds(q);
+        for p in [
+            Vec3::ZERO,
+            -Vec3::ZERO,
+            Vec3::new(-0.52, 0.73, 1.25),
+            Vec3::new(1e8, -1e12, 0.5),
+        ] {
+            let tf = Transform3 { p, q };
+            assert_bounds_bits(h.finish_aabb(tf, bounds), shape.compute_aabb(tf));
+        }
+    }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn large_world_hull_cache_keeps_pair_local_translations() {
+    let mut world = World3dF64::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let shape = pile_hull();
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let p = DVec3::new(1e12 + i as f64 * 0.25, -1e10, 1e9);
+        let id = world
+            .create_body(BodyDesc3d {
+                rotation: Quat::from_axis_angle(Vec3::Y, 0.4),
+                ..BodyDesc3d::dynamic_at(p)
+            })
+            .unwrap();
+        let mut d = ShapeDesc3d::new(shape.clone());
+        d.local_transform = Transform3 {
+            p: Vec3::X * 0.125,
+            q: Quat::from_axis_angle(Vec3::X, 0.22),
+        };
+        d.is_sensor = true;
+        ids.push(world.attach_shape(id, d).unwrap());
+    }
+    world.step(1. / 60.).unwrap();
+    let cache = &world.broad.hull_bounds;
+    assert_eq!(cache.active.len(), 3);
+    let Shape3d::ConvexHull(h) = &shape else {
+        unreachable!()
+    };
+    for &id in &ids {
+        let sh = world.s.shape(id).unwrap();
+        let body = world.s.sim(world.s.slot(sh.owner).unwrap());
+        let (epoch, slot) = cache.slots[id.index as usize];
+        assert_eq!(epoch, cache.epoch);
+        for &other in &ids {
+            let a = world.s.shape(other).unwrap();
+            let origin = fixture_origin(world.s.sim(world.s.slot(a.owner).unwrap()), a.data());
+            let tf = pose(body, origin, sh.data());
+            assert_bounds_bits(
+                h.finish_aabb(tf, cache.active[slot as usize].1),
+                shape.compute_aabb(tf),
+            );
+        }
+    }
+}
+
+fn diagonal_pair(world: &mut World3d, shape: Shape3d, x: f32) -> (BodyId, ShapeId, ShapeId) {
+    let p = Vec3::X * x;
+    let q = Quat::from_axis_angle(Vec3::Y, 0.785);
+    let a = world
+        .create_body(BodyDesc3d {
+            rotation: q,
+            ..BodyDesc3d::static_at(p)
+        })
+        .unwrap();
+    let b = world
+        .create_body(BodyDesc3d {
+            rotation: q,
+            ..BodyDesc3d::dynamic_at(p + Vec3::new(0.81, 0., 0.81))
+        })
+        .unwrap();
+    let d = ShapeDesc3d::new(shape);
+    let left = world.attach_shape(a, d.clone()).unwrap();
+    let right = world.attach_shape(b, d).unwrap();
+    (b, left, right)
+}
+
+#[test]
+fn sat_caches_forget_edits_and_recycled_shape_generations() {
+    for is_box in [true, false] {
+        let cube = |size| {
+            if is_box {
+                Shape3d::Box(Box3d::try_new(Vec3::splat(size)).unwrap())
+            } else {
+                Shape3d::ConvexHull(ConvexHull3d::from_box(Vec3::splat(size)).unwrap().into())
+            }
+        };
+        let mut world = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let (body, a, b) = diagonal_pair(&mut world, cube(0.5), 0.);
+        world.step(1. / 60.).unwrap();
+        let saved = world.broad.blocks[0].axes[0].unwrap();
+        assert_eq!(saved.shapes, [a, b]);
+        assert_ne!(saved.hint, AxisHint::None);
+        assert_eq!(world.manifold_count(a, b), 0);
+        world.replace_shape(b, cube(0.72)).unwrap();
+        assert!(world.broad.sat_keys.is_empty());
+        assert!(world.broad.blocks[0].boxes.is_empty());
+        assert!(world.broad.blocks[0].axes.is_empty());
+        world.step(1. / 60.).unwrap();
+        assert!(world.manifold_count(a, b) > 0);
+        world.detach_shape(b).unwrap();
+        assert!(world.broad.sat_keys.is_empty());
+        let new = world
+            .attach_shape(body, ShapeDesc3d::new(cube(0.5)))
+            .unwrap();
+        assert_eq!(new.index, b.index);
+        assert_ne!(new.generation, b.generation);
+        world.step(1. / 60.).unwrap();
+        let block = &mut world.broad.blocks[0];
+        assert_eq!(block.axes[0].unwrap().shapes, [a, new]);
+        block.axes[0] = Some(saved);
+        assert_eq!(block.axis(0, [a, new]).hint, AxisHint::None);
+        world.broad.discard_step_scratch();
+        assert!(world.broad.sat_keys.is_empty());
+        assert!(world.broad.blocks[0].axes.is_empty());
+        assert!(world.broad.blocks[0].boxes.is_empty());
+    }
+}
+
+#[test]
+fn box_memos_and_separators_follow_keys_across_block_boundaries() {
+    let mut world = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+    for i in 0..BLOCK + 3 {
+        diagonal_pair(&mut world, shape.clone(), i as f32 * 4.);
+    }
+    world
+        .detect(1. / 60., &InlineScheduler, &AllowAllContactFilter, None)
+        .unwrap();
+    let broad = &mut world.broad;
+    assert_eq!(broad.sat_keys.len(), BLOCK + 3);
+    let saved = broad.blocks[1].axes[0].unwrap();
+    assert_ne!(saved.hint, AxisHint::None);
+    let first = broad.candidates.remove(0);
+    broad.remap_sat();
+    assert_eq!(
+        broad.blocks[0].axes[BLOCK - 1].unwrap().shapes,
+        saved.shapes
+    );
+    broad.candidates.insert(0, first);
+    broad.remap_sat();
+    assert_eq!(broad.blocks[1].axes[0].unwrap().shapes, saved.shapes);
+    assert!(broad.blocks[0].boxes[0].is_none());
+    world
+        .detect(1. / 60., &InlineScheduler, &AllowAllContactFilter, None)
+        .unwrap();
+    assert_eq!(world.step_profile().recycled_boxes, BLOCK + 2);
 }

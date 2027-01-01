@@ -306,6 +306,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     pub(super) fn forget(&mut self, i: u32, sh: Option<ShapeId>) {
         let b = &mut self.broad;
+        b.clear_sat_cache();
         b.candidates.clear();
         b.table.visit_body_pairs(i, |k| {
             let (x, y) = k.shapes();
