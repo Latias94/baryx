@@ -1,4 +1,4 @@
-//! Body bindings for mutable compounds. No aggregate proxy or alternate contact key.
+//! Body bindings for mutable compounds. Child handles remain independent of spatial grouping.
 use super::*;
 
 /// Identifies one compound on a generational body. Valid across snapshot restore.
@@ -157,7 +157,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 shapes[id.index as usize] = Some(shape);
             }
             let slot = w.s.slot(body)?;
-            if slot.body_type() == BodyType::Dynamic && shapes.iter().any(Option::is_some) {
+            let added = shapes.iter().any(Option::is_some);
+            if slot.body_type() == BodyType::Dynamic && added {
                 let mass = w.proposed_mass(slot, BodyType::Dynamic, None, None)?;
                 w.clear_mass_override(body);
                 if slot.set_index >= FIRST_SLEEPING_SET {
@@ -169,6 +170,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 } else {
                     w.commit_mass(slot, mass);
                 }
+            }
+            if added && slot.body_type() != BodyType::Static {
+                w.proxies(slot, true)?;
             }
             Arc::make_mut(&mut w.s.ids).compounds.0.insert(
                 i,

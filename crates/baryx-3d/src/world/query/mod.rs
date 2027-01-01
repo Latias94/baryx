@@ -231,13 +231,12 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         {
             for tree in self.trees(f) {
                 tree.query_aabb_with(a, f.collision, mode, |i| {
-                    let Some(sh) = self.committed_shape(i) else {
-                        return;
-                    };
-                    // Committed rigid proxies belong to live shape and body slots.
-                    if let Some(&slot) = self.s.slots.get(sh.owner.index as usize) {
-                        refine(sh, slot, true);
-                    }
+                    self.committed_members(i, |sh| {
+                        // Committed rigid proxies belong to live shape and body slots.
+                        if let Some(&slot) = self.s.slots.get(sh.owner.index as usize) {
+                            refine(sh, slot, true);
+                        }
+                    });
                 });
             }
         }

@@ -20,6 +20,7 @@ mod v04_parity_full;
 #[cfg(not(feature = "std"))]
 #[path = "../alloc/analytic_shapes_and_compounds.rs"]
 mod analytic_shapes_and_compounds;
+mod body_proxy;
 #[cfg(not(feature = "std"))]
 #[path = "../alloc/buoyancy.rs"]
 mod buoyancy;

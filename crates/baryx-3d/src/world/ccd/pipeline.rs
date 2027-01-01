@@ -349,15 +349,23 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                     };
                     for tree in [&self.layers.sleeping, &self.layers.static_tree] {
-                        tree.committed()
-                            .query_aabb_with(area, da.filter, mode, &mut add);
+                        tree.committed().query_shapes(
+                            &self.s.shapes,
+                            area,
+                            da.filter,
+                            mode,
+                            &mut add,
+                        );
                     }
                     if da.is_sensor {
                         self.s.chunks.visit(area, da.filter, mode, &mut add);
-                        self.layers
-                            .awake
-                            .committed()
-                            .query_aabb_with(area, da.filter, mode, &mut add);
+                        self.layers.awake.committed().query_shapes(
+                            &self.s.shapes,
+                            area,
+                            da.filter,
+                            mode,
+                            &mut add,
+                        );
                     }
                     for plane in &self.s.ids.planes {
                         add(plane.index);
@@ -493,7 +501,7 @@ impl<P: WorldPos3> World3dCore<P> {
         c.recasts.clear();
         let mut collect = |bounds, shape_filter| {
             c.moving.visit(
-                self.layers.awake.committed(),
+                (self.layers.awake.committed(), &self.s.shapes),
                 bounds,
                 shape_filter,
                 self.s.config.simd_mode,

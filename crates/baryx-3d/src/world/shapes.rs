@@ -49,21 +49,20 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     pub(super) fn proxy(&mut self, id: ShapeId, insert: bool) -> Res {
-        self.set_proxy(id, |state, shape| insert.then(|| state.bounds(shape)))
+        self.set_proxy(id, insert, None)
     }
-    pub(super) fn set_proxy(
-        &mut self,
-        id: ShapeId,
-        bounds: impl FnOnce(&State<P>, &ShapeSlot3d) -> Option<Aabb3>,
-    ) -> Res {
+    fn set_proxy(&mut self, id: ShapeId, insert: bool, precomputed: Option<Aabb3>) -> Res {
         let sh = self.s.shape(id)?;
         let slot = self.s.slot(sh.owner)?;
+        if slot.shape_count > 1 && slot.body_type() != BodyType::Static {
+            return self.moving_proxies(slot, insert);
+        }
         let filter = sh.data().filter;
         let p = self.proxies_by_shape[id.index as usize];
         let old_owner = sh.proxy_owner;
         let plane = matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_));
         let empty = sh.data().shape.is_empty();
-        let bounds = bounds(&self.s, sh);
+        let bounds = insert.then(|| precomputed.unwrap_or_else(|| self.s.bounds(sh)));
         let register = plane && bounds.is_some() && slot.set_index == SET_STATIC;
         let bounds = bounds.filter(|_| !plane && !empty);
         let disabled = slot.set_index == SET_DISABLED;
@@ -125,7 +124,18 @@ impl<P: WorldPos3> World3dCore<P> {
         self.dirty = true;
         Ok(())
     }
+    fn moving_proxies(&mut self, slot: BodySlot, insert: bool) -> Res {
+        let sim = *self.s.sim(slot);
+        if insert {
+            self.rebuild_moving(&sim, ProxyOwner::from_set(slot.set_index))
+        } else {
+            self.remove_moving(&sim)
+        }
+    }
     pub(super) fn proxies(&mut self, slot: BodySlot, insert: bool) -> Res {
+        if slot.shape_count > 1 && slot.body_type() != BodyType::Static {
+            return self.moving_proxies(slot, insert);
+        }
         let mut next = self.s.sim(slot).head;
         while let Some(id) = next {
             next = self.s.shape(id)?.next;
@@ -150,9 +160,13 @@ impl<P: WorldPos3> World3dCore<P> {
         self.cold_scans += 1;
         for i in 0..self.s.shapes.len() {
             let id = self.s.by_index(i as u32).id;
-            if !id.is_null() && self.s.slot(self.s.by_index(i as u32).owner)?.flags() & MOUNTED == 0
-            {
-                self.proxy(id, true)?;
+            if !id.is_null() {
+                let slot = self.s.slot(self.s.by_index(i as u32).owner)?;
+                if slot.flags() & MOUNTED == 0
+                    && (slot.body_type() == BodyType::Static || self.s.sim(slot).head == Some(id))
+                {
+                    self.proxy(id, true)?;
+                }
             }
         }
         Ok(())
@@ -175,7 +189,7 @@ impl<P: WorldPos3> World3dCore<P> {
         owner: BodyId,
         mut d: ShapeDesc3d,
         standalone: bool,
-        defer_mass: bool,
+        batch_compound: bool,
     ) -> Res<ShapeId> {
         let s = self.s.editable(owner)?;
         validate_shape(&mut d, s.body_type())?;
@@ -186,7 +200,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.ids.shape.next_slot(),
         )?;
         let bounds = self.validate_bounds(self.s.sim(s), &d)?;
-        let mass = (!defer_mass && !d.is_sensor)
+        let mass = (!batch_compound && !d.is_sensor)
             .then(|| self.proposed_mass(s, s.body_type(), None, Some(&d)))
             .transpose()?;
         if standalone && s.set_index == SET_STATIC {
@@ -258,7 +272,11 @@ impl<P: WorldPos3> World3dCore<P> {
             if !parked && let Some(mass) = mass {
                 self.commit_mass(s, mass);
             }
-            self.set_proxy(id, |_, _| Some(bounds))?;
+            // Compound attachment publishes one moving root after the chain
+            // and its mass properties are complete. Statics stay independent.
+            if !batch_compound || s.body_type() == BodyType::Static {
+                self.set_proxy(id, true, Some(bounds))?;
+            }
         }
         Ok(id)
     }
@@ -276,7 +294,14 @@ impl<P: WorldPos3> World3dCore<P> {
         self.invalidate_shape(owner, id, mass.is_some())?;
         self.prepare_shape_edit_ids();
         let s = self.s.slot(owner)?;
-        self.proxy(id, false)?;
+        let regroup = s.shape_count > 1 && s.body_type() != BodyType::Static;
+        if regroup {
+            let sim = *self.s.sim(s);
+            self.forget(owner.index, None);
+            self.remove_moving(&sim)?;
+        } else {
+            self.proxy(id, false)?;
+        }
         let next = self.s.shape(id)?.next;
         let mut cursor = self.s.sim(s).head;
         if cursor == Some(id) {
@@ -298,6 +323,9 @@ impl<P: WorldPos3> World3dCore<P> {
             .shape
             .free(id.index, id.generation);
         self.slot_mut(owner.index)?.shape_count -= 1;
+        if regroup {
+            self.proxies(self.s.slot(owner)?, true)?;
+        }
         if let Some(mass) = mass {
             self.clear_mass_override(owner);
             self.commit_mass(s, mass);
@@ -788,7 +816,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     |bounds| bounds.intersects(world_box),
                 );
                 if has_sleeping {
-                    self.layers.sleeping.snapshot().query_aabb_with(
+                    self.layers.sleeping.snapshot().query_shapes(
+                        &self.s.shapes,
                         world_box,
                         filter,
                         self.s.config.simd_mode,

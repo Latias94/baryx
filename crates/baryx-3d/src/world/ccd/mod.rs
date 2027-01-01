@@ -466,6 +466,9 @@ impl MovingShapes {
                 // entries at usize::MAX so committed-tree reuse never double-visits them.
                 self.by_shape[p.id.index as usize] = self.targets.len();
                 if committed.is_some() {
+                    // Include each child's full rotational path. Expanding the
+                    // search by the maximum excursion covers every child of a
+                    // shared start proxy, including a closed orbit.
                     inflation.include(s.bounds(s.by_index(p.id.index)), p.bounds);
                 }
             }
@@ -605,7 +608,7 @@ impl MovingShapes {
 
     fn visit(
         &self,
-        awake: &Bvh4Tree3d,
+        (awake, shapes): (&Bvh4Tree3d, &PagedCowVec<ShapeSlot3d, 256>),
         area: Aabb3,
         filter: CollisionFilter,
         mode: SimdMode,
@@ -629,7 +632,7 @@ impl MovingShapes {
             }
         }
         if let Some(query) = query {
-            awake.query_aabb_with(query, filter, mode, |shape| {
+            awake.query_shapes(shapes, query, filter, mode, |shape| {
                 let i = self.by_shape[shape as usize];
                 if let Some(leaf) = self.leaves.get(i)
                     && leaf.bounds.intersects(area)

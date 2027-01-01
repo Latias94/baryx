@@ -192,9 +192,27 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     .pending_leaf_ids()
                     .chain(l.sleeping.pending_leaf_ids())
                     .chain(l.static_tree.pending_leaf_ids())
+                    .flat_map(|root| SpatialLeaf::members(self.s.shapes, root))
             }))
     }
-    pub(super) fn committed_shape(&self, i: u32) -> Option<&ShapeSlot3d> {
+    pub(super) fn committed_members(&self, root: u32, mut visit: impl FnMut(&ShapeSlot3d)) {
+        let Some(sh) = self.committed_shape(root) else {
+            return;
+        };
+        if sh.next.is_none() || sh.proxy_owner == ProxyOwner::Static {
+            visit(sh);
+            return;
+        }
+        for i in SpatialLeaf::members(self.s.shapes, root) {
+            let child = self.s.by_index(i);
+            // The unrestricted fast path trusts the BVH filter. Its OR mask
+            // can pass even when this member cannot match any query.
+            if CollisionFilter::ALL.matches(child.data().filter) {
+                visit(child);
+            }
+        }
+    }
+    fn committed_shape(&self, i: u32) -> Option<&ShapeSlot3d> {
         let sh = self.s.shapes.get(i as usize)?;
         if self.dirty {
             if sh.proxy_owner == ProxyOwner::Disabled {

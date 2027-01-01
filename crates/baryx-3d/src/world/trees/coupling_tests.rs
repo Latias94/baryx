@@ -1348,3 +1348,19 @@ fn quarantined_tree_rejects_external_wrench_atomically() {
 }
 #[path = "coupling_tests/link_regressions.rs"]
 mod link_regressions;
+
+#[test]
+fn floating_link_pushes_non_root_child_of_aggregate() {
+    let mut w = moving_sphere_world();
+    let rigid = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::X * 0.9))
+        .unwrap();
+    w.attach_shape(rigid, ball(0.5)).unwrap();
+    let mut far = ball(0.2);
+    far.local_transform.p = Vec3::X * 2.;
+    w.attach_shape(rigid, far).unwrap();
+    w.step(0.01).unwrap();
+    assert_eq!(w.layers.awake.active_count(), 1);
+    assert!(w.body_velocity(rigid).unwrap().0.x > 0.);
+    w.validate_invariants().unwrap();
+}

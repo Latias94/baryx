@@ -547,7 +547,11 @@ impl<P: WorldPos3> Trees<P> {
                 let Ok(slot) = s.slot(sh.owner) else {
                     return;
                 };
-                if slot.set_index == SET_DISABLED {
+                if slot.set_index == SET_DISABLED
+                    || (slot.shape_count > 1
+                        && slot.set_index != SET_STATIC
+                        && !s.bounds(sh).intersects(leaf.bounds))
+                {
                     return;
                 }
                 if broad.candidates.try_reserve(1).is_err() {
@@ -580,9 +584,21 @@ impl<P: WorldPos3> Trees<P> {
                     mode,
                     &mut visit_rigid,
                 );
-                sleeping_tree.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
+                sleeping_tree.query_shapes(
+                    s.shapes,
+                    leaf.bounds,
+                    leaf.filter,
+                    mode,
+                    &mut visit_rigid,
+                );
                 if step_zero {
-                    awake_snap.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
+                    awake_snap.query_shapes(
+                        s.shapes,
+                        leaf.bounds,
+                        leaf.filter,
+                        mode,
+                        &mut visit_rigid,
+                    );
                 }
             }
             if !s.chunks.entries.is_empty() {
@@ -1142,14 +1158,20 @@ impl<P: WorldPos3> World3dCore<P> {
                         let (a, b) = if a.0 < b.0 { (a, b) } else { (b, a) };
                         filter.should_collide(a.0, a.1, a.2, b.0, b.1, b.2)
                     };
-                    awake_snap.query_aabb_with(area, collider.desc.filter, mode, |sh_idx| {
-                        if !touched {
-                            let sh = self.s.by_index(sh_idx);
-                            touched = !sh.id.is_null()
-                                && self.s.bounds(sh).intersects(area)
-                                && accepts(sh.id, sh.owner, sh.data());
-                        }
-                    });
+                    awake_snap.query_shapes(
+                        &self.s.shapes,
+                        area,
+                        collider.desc.filter,
+                        mode,
+                        |sh_idx| {
+                            if !touched {
+                                let sh = self.s.by_index(sh_idx);
+                                touched = !sh.id.is_null()
+                                    && self.s.bounds(sh).intersects(area)
+                                    && accepts(sh.id, sh.owner, sh.data());
+                            }
+                        },
+                    );
                     touched = touched
                         || self.s.trees.entries.iter().any(|other| {
                             !other.sleeping
@@ -1242,7 +1264,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         .get_or_insert_with(Default::default)
                         .edits,
                 );
-                sleeping_tree.query_aabb_with(swept, c.desc.filter, mode, |sh_idx| {
+                sleeping_tree.query_shapes(&self.s.shapes, swept, c.desc.filter, mode, |sh_idx| {
                     if error.is_some() {
                         return;
                     }
@@ -1254,6 +1276,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         return;
                     };
                     if slot.set_index < FIRST_SLEEPING_SET
+                        || (slot.shape_count > 1 && !self.s.bounds(other).intersects(swept))
                         || !c.desc.filter.matches(other.data().filter)
                     {
                         return;

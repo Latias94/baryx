@@ -962,3 +962,51 @@ fn smooth_path_only_discards_unreachable_edges_and_folds() {
     assert!(!check(3., 1., 0.5, false));
     assert!(!check(1., 1., 0., true));
 }
+
+#[test]
+fn sleeping_aggregate_matches_single_target_toi_and_shape_key() {
+    let run = |aggregate| {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_dynamic_ccd: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let target = w
+            .create_body(BodyDesc3d {
+                start_asleep: true,
+                ..BodyDesc3d::dynamic_at(Vec3::ZERO)
+            })
+            .unwrap();
+        let ball = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.2).unwrap()));
+        let near = w.attach_shape(target, ball.clone()).unwrap();
+        let source = w
+            .create_body(BodyDesc3d::dynamic_at(-Vec3::X * 2.))
+            .unwrap();
+        let bullet = w.attach_shape(source, ball.clone()).unwrap();
+        w.set_body_bullet(source, true).unwrap();
+        if aggregate {
+            let mut far = ball;
+            far.local_transform.p = Vec3::Y * 3.;
+            w.attach_shape(target, far).unwrap();
+        }
+        w.publish().unwrap();
+        assert_eq!(w.layers.sleeping.active_count(), 1);
+        w.solver.tracks.bullets = true;
+        let sim = *w.s.sim(w.s.slot(source).unwrap());
+        let state = BodyState3d {
+            delta_pos: Vec3::X * 4.,
+            ..Default::default()
+        };
+        let hit = w
+            .search_ordered(&sim, &state, &AllowAllContactFilter, None, None)
+            .unwrap()
+            .unwrap();
+        assert!([hit.key.0, hit.key.1].contains(&near) && [hit.key.0, hit.key.1].contains(&bullet));
+        assert!((0.35..0.45).contains(&hit.time));
+        (hit.time.to_bits(), hit.key)
+    };
+    assert_eq!(run(false), run(true));
+}

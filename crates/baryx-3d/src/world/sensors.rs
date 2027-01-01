@@ -244,12 +244,12 @@ impl<P: WorldPos3> World3dCore<P> {
             self.layers
                 .sleeping
                 .committed()
-                .query_aabb_with(area, mask, mode, &mut add);
+                .query_shapes(&s.shapes, area, mask, mode, &mut add);
             if sh.proxy_owner == ProxyOwner::Sleeping {
                 self.layers
                     .static_tree
                     .committed()
-                    .query_aabb_with(area, mask, mode, &mut add);
+                    .query_shapes(&s.shapes, area, mask, mode, &mut add);
                 s.chunks.visit(
                     chunk_search(area, s.config.speculative_distance),
                     mask,
@@ -263,7 +263,7 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         if planes || b.chunks_changed {
             for leaf in self.layers.sleeping.committed().leaves() {
-                discover(leaf.leaf_id);
+                SpatialLeaf::members(&s.shapes, leaf.leaf_id).for_each(&mut discover);
             }
         } else {
             for (dirty, tree) in [
@@ -273,13 +273,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 if dirty {
                     for &p in tree.moved_proxies() {
                         if let Some(leaf) = tree.proxy(p) {
-                            discover(leaf.leaf_id);
+                            SpatialLeaf::members(&s.shapes, leaf.leaf_id).for_each(&mut discover);
                         }
                     }
                 }
             }
             for &area in &b.chunk_dirty_bounds {
-                self.layers.sleeping.committed().query_aabb_with(
+                self.layers.sleeping.committed().query_shapes(
+                    &s.shapes,
                     chunk_search(area, s.config.speculative_distance),
                     CollisionFilter::ALL,
                     mode,

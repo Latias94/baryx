@@ -373,7 +373,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     _ => None,
                 };
                 moving.visit(
-                    self.layers.awake.committed(),
+                    (self.layers.awake.committed(), &self.s.shapes),
                     wall_area,
                     kleaf.filter,
                     mode,
@@ -456,7 +456,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let area = proxy_bounds(&body, d, slop);
                 moving.visit(
-                    self.layers.awake.committed(),
+                    (self.layers.awake.committed(), &self.s.shapes),
                     area,
                     d.filter,
                     mode,
@@ -566,7 +566,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let area = proxy_bounds(&body, d, gather_pad);
                 moving.visit(
-                    self.layers.awake.committed(),
+                    (self.layers.awake.committed(), &self.s.shapes),
                     area,
                     d.filter,
                     mode,
@@ -905,7 +905,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     );
                 };
                 self.broad.ccd.moving.visit(
-                    self.layers.awake.committed(),
+                    (self.layers.awake.committed(), &self.s.shapes),
                     area,
                     d.filter,
                     mode,

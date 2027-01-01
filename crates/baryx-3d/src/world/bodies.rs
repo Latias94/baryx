@@ -496,6 +496,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if slot.set_index == SET_STATIC {
             self.static_query.invalidate();
         }
+        self.layers.aggregates.clear(id.index);
         // No intermediate compound mass needs to be invertible during teardown.
         let mut cursor = self.s.sim(slot).head;
         while let Some(sh) = cursor {
@@ -504,7 +505,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 let tree = self
                     .layers
                     .edit(ProxyOwner::from_set(slot.set_index), &mut self.broad);
-                tree.remove_proxy(proxy);
+                if tree.proxy(proxy).is_some() {
+                    tree.remove_proxy(proxy);
+                }
             }
             self.dirty = true;
             let ids = Arc::get_mut(&mut self.s.ids).ok_or(BAD)?;
