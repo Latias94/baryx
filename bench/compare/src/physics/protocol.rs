@@ -270,6 +270,33 @@ mod tests {
         fn compare_fixtures() -> i32;
         fn compare_queries() -> i32;
         fn compare_quality() -> i32;
+        fn compare_tumbler_window(warmup: u32, ticks: u32, x: *const f32) -> i32;
+    }
+    #[test]
+    fn tumbler_grades_one_rotation_after_sixty_warmup_ticks() {
+        let grade = |warmup, x: &[f32]| {
+            // SAFETY: C reads exactly one coordinate per tick synchronously.
+            unsafe { compare_tumbler_window(warmup, x.len() as u32, x.as_ptr()) }
+        };
+        let mut x = [0.; 60 + 720];
+        // A single timed metre counts even if the last 60 ticks are still.
+        x[60..].fill(1.);
+        assert_eq!(grade(60, &x), 1);
+        // The same motion one tick earlier is entirely warmup.
+        x[59] = 1.;
+        assert_eq!(grade(60, &x), 0);
+        x[0] = 7.;
+        x[120] = 0.;
+        assert_eq!(grade(60, &x), 0, "warmup escape");
+
+        let mut quick = [0.; 2 + 12];
+        quick[2..].fill(0.11);
+        assert_eq!(grade(2, &quick), 1);
+        let mut soak = [0.; 300 + 1800];
+        soak[300..1020].fill(1.);
+        assert_eq!(grade(300, &soak), 0, "still final half-rotation");
+        soak[1740..].fill(1.);
+        assert_eq!(grade(300, &soak), 1);
     }
     #[test]
     fn c_layout_matches_rust() {

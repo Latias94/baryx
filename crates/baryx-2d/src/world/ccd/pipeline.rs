@@ -307,6 +307,73 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(())
     }
 
+    // A compressed stack can accumulate penetration over many individually
+    // sub-threshold steps. Keep existing, load-bearing static contacts inside
+    // the same band without another broadphase pass. Only remove *additional*
+    // intrusion, never depenetrate a pre-existing spawn overlap in one step.
+    fn limit_static_compression(&mut self, skin: f32) {
+        for c in &self.contacts {
+            if c.is_sensor || !c.has_manifold || c.total_normal_impulse <= 0. {
+                continue;
+            }
+            let a = c.body_a.index as usize;
+            let b = c.body_b.index as usize;
+            let enc = &self.solver_scratch.body_to_encoded;
+            let (i, k, sign, scale) = if is_dynamic_state(enc[a]) {
+                (a, b, -1., c.mass_scale.inv_mass[0])
+            } else {
+                (b, a, 1., c.mass_scale.inv_mass[1])
+            };
+            if !is_dynamic_state(enc[i])
+                || enc[k] != STATIC_DUMMY_ENCODED
+                || scale == 0.
+                || self.is_bullet(i)
+                || self
+                    .body_slots
+                    .get(k)
+                    .is_none_or(|slot| slot.body_type() != BodyType::Static)
+            {
+                continue;
+            }
+            let sa = &self.shapes[c.key.shape_a as usize];
+            let sb = &self.shapes[c.key.shape_b as usize];
+            if sa.one_way.is_some() || sb.one_way.is_some() {
+                continue;
+            }
+            let depth = c
+                .manifold
+                .points()
+                .iter()
+                .map(|p| -p.separation)
+                .fold(0., max_f32);
+            let travel = self.tip_travel(i);
+            if travel > skin || depth + travel <= skin {
+                continue;
+            }
+            let (_, ta, tb) = self.swept_fixture_pair(sa, sb);
+            let patch = collide_validated_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
+            let end = patch
+                .points()
+                .iter()
+                .map(|p| -p.separation)
+                .fold(0., max_f32);
+            let excess = end - max_f32(depth, skin);
+            if excess > 0. {
+                let mobility = self.bodies[i].mobility();
+                let mass = crate::body::projected_mass(mobility, patch.normal);
+                if mass > 0. {
+                    let slot = decode_state_index(enc[i]);
+                    let shift = patch.normal * (sign * excess / mass);
+                    let correction = crate::body::response(shift, mobility);
+                    // A nearly locked axis must not amplify a small normal error.
+                    if correction.length() <= skin {
+                        self.solver_scratch.awake_states[slot].delta_pos += correction;
+                    }
+                }
+            }
+        }
+    }
+
     pub(in crate::world) fn resolve_sweeps(
         &mut self,
         dt: f32,
@@ -326,32 +393,44 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Ok(());
         }
         let fine_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
-        let fine_static = hooks.is_some() && self.hooked_shape_count > 0;
+        let has_static = self.static_bvh.committed().leaf_count() != 0;
+        if has_static {
+            self.limit_static_compression(fine_thresh);
+        }
+        let fine_hooks = hooks.is_some() && self.hooked_shape_count > 0;
+        let motion_bound = |body: &BodyData2d, st: &BodyState2d, travel: f32| {
+            max_f32(
+                st.delta_pos.length() + min_f32(2., travel) * body.sweep_extent,
+                (body.lin_vel * dt).length(),
+            )
+        };
         let scratch = &self.solver_scratch;
         let bullets = scratch.need_sweep && scratch.awake_allow_fast_rot.contains(&true);
         // A transient overlap can be much shorter than the solid CCD slop.
         // Only solid-only worlds may use the solver's cached threshold gate.
         let sensor_pass = self.sensor_count != 0 || hooks.is_some();
         if !sensor_pass && !scratch.need_sweep && scratch.readonly_states.len() == 1 {
-            let fast = scratch.fast_static.unwrap_or_else(|| {
-                scratch.dynamic_awake_bodies.iter().any(|&id| {
-                    let i = id as usize;
-                    let (st, angle) = self.motion(i);
-                    let body = &self.bodies[i];
-                    st.delta_pos.is_finite()
-                        && max_f32(
-                            st.delta_pos.length() + min_f32(2., angle) * body.sweep_extent,
-                            (body.lin_vel * dt).length(),
-                        ) > body.sweep_threshold
-                })
-            });
+            // The solver caches only the width test. A negative cache entry
+            // cannot rule out a crossing of the narrower speculative band.
+            let fast = scratch.fast_static == Some(true)
+                || ((has_static || scratch.fast_static.is_none())
+                    && scratch.dynamic_awake_bodies.iter().any(|&id| {
+                        let i = id as usize;
+                        let (st, angle) = self.motion(i);
+                        let body = &self.bodies[i];
+                        let limit = if has_static {
+                            min_f32(body.sweep_threshold, fine_thresh)
+                        } else {
+                            body.sweep_threshold
+                        };
+                        st.delta_pos.is_finite() && motion_bound(body, &st, angle) > limit
+                    }));
             if !fast {
                 return Ok(());
             }
         }
         // Build compact kinematic leaf table (and optional kinematic BVH when > 16 shapes).
-        let mut region: Option<Aabb2> = None;
-        let mut kin_pad = 0.0_f32;
+        let mut has_stationary_kinematic = false;
         let mut has_moving_kinematic = false;
         self.recasts.extra.kinematic_leaves.clear();
         if self.solver_scratch.readonly_states.len() > 1 {
@@ -372,14 +451,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         let pad = st.delta_pos.length()
                             + min_f32(travel, 2.) * radius(start_aabb, body_com);
                         let area = bounds(start_aabb, body_com, st.delta_pos, travel);
-                        if pad > 0. {
-                            kin_pad = max_f32(kin_pad, pad);
-                        }
                         if !s.is_sensor {
-                            if pad > 0. {
-                                has_moving_kinematic = true;
-                                region = Some(region.map_or(area, |r| r.union(area)));
-                            }
+                            has_moving_kinematic |= pad > 0.;
+                            has_stationary_kinematic |= pad == 0.;
                             let (end_pose, end_position) = self.swept_fixture(s);
                             let end_aabb = if pad > 0. {
                                 swept::fixture_bounds::<Pos>(
@@ -402,7 +476,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 shape_id: id,
                                 filter: s.filter,
                                 moving: pad > 0.,
-                                pad,
                                 swept_aabb: area,
                                 end_aabb,
                                 body_center: local_com,
@@ -440,6 +513,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     &mut self.sweep_scratch,
                 );
             }
+        }
+        if has_moving_kinematic {
+            self.screen_moving_walls(fine_thresh);
         }
         // Only build `sweep_bvh` when bullets (with dynamic CCD) or sensors need it;
         // fast slides and recasts build it lazily inside the TOI loop if triggered.
@@ -480,17 +556,20 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             let body = &world.bodies[i];
 
-            let solid_thresh = if fine_static {
-                min_f32(body.sweep_threshold, fine_thresh)
-            } else {
-                body.sweep_threshold
-            };
-            let fast_static = !bullet
-                && max_f32(
-                    st.delta_pos.length() + min_f32(2.0, angular_travel) * body.sweep_extent,
-                    (body.lin_vel * dt).length(),
-                ) > solid_thresh;
-            if !bullet && !fast_static && world.one_way_count == 0 && !has_moving_kinematic {
+            // The speculative-band extension only applies to static geometry.
+            // Stationary kinematics keep their original width and hook gates.
+            let bound = motion_bound(body, &st, angular_travel);
+            let fast_stationary_kinematic =
+                !bullet && (bound > body.sweep_threshold || (fine_hooks && bound > fine_thresh));
+            let fast_static =
+                fast_stationary_kinematic || (!bullet && has_static && bound > fine_thresh);
+            let near_wall = has_moving_kinematic && world.recasts.extra.near_kinematic[i];
+            if !bullet
+                && !near_wall
+                && world.one_way_count == 0
+                && !(fast_static && has_static)
+                && !(fast_stationary_kinematic && has_stationary_kinematic)
+            {
                 return None;
             }
 
@@ -502,7 +581,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 elapsed: 0.,
                 last: None,
             };
-            Some((path, bullet, fast_static, angular_travel))
+            Some((
+                path,
+                bullet,
+                fast_static,
+                fast_stationary_kinematic,
+                angular_travel,
+            ))
         };
         let parallel = hooks.is_none()
             && dyn_count >= self.config.min_parallel_color_constraints.max(CCD_BLOCK)
@@ -518,12 +603,20 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         {
             for ordinal in 0..dyn_count {
                 let id = self.solver_scratch.dynamic_awake_bodies[ordinal];
-                if let Some((path, bullet, fast_static, angular_travel)) = initial(self, id) {
+                if let Some((
+                    path,
+                    bullet,
+                    fast_static,
+                    fast_stationary_kinematic,
+                    angular_travel,
+                )) = initial(self, id)
+                {
                     let opt = SweepOptions {
                         filter,
                         hooks: None,
                         bullet,
                         fast_static,
+                        fast_stationary_kinematic,
                         angular_travel,
                         has_woken: false,
                         query_awake: false,
@@ -542,7 +635,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         hits.clear();
         let run_body =
             |world: &Self, id: u32, out: &mut Vec<Impact>, hooks: Option<&dyn PhysicsHooks2d>| {
-                let Some((path, bullet, fast_static, angular_travel)) = initial(world, id) else {
+                let Some((path, bullet, fast_static, fast_stationary_kinematic, angular_travel)) =
+                    initial(world, id)
+                else {
                     return;
                 };
                 let opt = SweepOptions {
@@ -550,6 +645,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     hooks,
                     bullet,
                     fast_static,
+                    fast_stationary_kinematic,
                     angular_travel,
                     has_woken: false,
                     query_awake,
@@ -690,6 +786,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     hooks,
                     bullet,
                     fast_static: true,
+                    fast_stationary_kinematic: true,
                     angular_travel: 0.,
                     has_woken: !recasts.woken.is_empty(),
                     query_awake: true,
@@ -708,6 +805,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     hooks,
                     bullet: true,
                     fast_static: false,
+                    fast_stationary_kinematic: false,
                     angular_travel: 0.,
                     has_woken: !recasts.woken.is_empty(),
                     query_awake: true,
@@ -765,13 +863,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             self.hook_cache.sort_unstable_by_key(|e| e.0);
         }
         self.recasts.restore_active(recasts);
-        if self.config.enable_kinematic_containment
-            && let Some(region) = region
-        {
-            self.limit_carried_pairs(region, kin_pad, filter, hooks)?;
+        if self.config.enable_kinematic_containment && has_moving_kinematic {
+            self.limit_carried_pairs(filter, hooks)?;
         }
         let mut sensor_hits = core::mem::take(&mut self.sweep_sensor_hits);
-        self.collect_committed_sensors(filter, &mut sensor_hits, region.is_some(), hooks);
+        self.collect_committed_sensors(filter, &mut sensor_hits, has_moving_kinematic, hooks);
         if !sensor_hits.is_empty() {
             sensor_hits.sort_unstable_by(|a, b| {
                 a.sensor_shape
@@ -1135,4 +1231,37 @@ fn pure_spin_of_a_centered_disk_skips_static_sweeps() {
     w.step(1. / 60.).unwrap();
     assert!(w.bodies[id.index as usize].sweep_extent > 1.);
     assert!(!w.sweep_segments.is_empty());
+}
+
+#[test]
+fn moving_wall_screen_rejects_interior_and_keeps_long_incoming_paths() {
+    let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let mut k = BodyDesc2d::kinematic_at(Vec2::ZERO);
+    k.rotation = Rot2::from_radians(core::f32::consts::FRAC_PI_4);
+    k.angular_velocity = 0.5;
+    let wall = world.create_body(k).unwrap();
+    world
+        .attach_shape(
+            wall,
+            ShapeDesc2d::new(Shape2d::Box(
+                baryx_geom2d::Box2d::try_new(Vec2::new(8., 0.1)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let disk = ShapeDesc2d::new(Shape2d::Circle(
+        baryx_geom2d::Circle2d::try_new(0.1).unwrap(),
+    ));
+    let interior = world
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(-2., 2.)))
+        .unwrap();
+    world.attach_shape(interior, disk.clone()).unwrap();
+    let mut incoming = BodyDesc2d::dynamic_at(Vec2::new(-1., 1.));
+    incoming.linear_velocity = Vec2::new(60., -60.);
+    let fast = world.create_body(incoming).unwrap();
+    world.attach_shape(fast, disk).unwrap();
+    world.step(1. / 60.).unwrap();
+    let mask = &world.recasts.extra.near_kinematic;
+    assert!(!mask[interior.index as usize]);
+    assert!(mask[fast.index as usize]);
+    assert!(world.body_transform(fast).unwrap().p.length() > 0.18);
 }

@@ -190,12 +190,14 @@ struct Oracle {
     double *travel, *world_travel;
     double (*previous)[3];
     unsigned *still;
+    unsigned warmup;
     int settled;
 };
-Oracle *oracle_create(const Scene *s) {
+Oracle *oracle_create_timed(const Scene *s, unsigned warmup) {
     size_t n = s->fixture.body_count;
     Oracle *o = calloc(1, sizeof *o);
     if (o) {
+        o->warmup = warmup;
         if (s->work == SmallScene || s->work == ConvexPolyPile) {
             o->polygons = calloc(n, sizeof *o->polygons);
             if (!o->polygons) {
@@ -215,6 +217,9 @@ Oracle *oracle_create(const Scene *s) {
         }
     }
     return o;
+}
+Oracle *oracle_create(const Scene *s) {
+    return oracle_create_timed(s, 0);
 }
 void oracle_free(Oracle *o) {
     if (o) {
@@ -317,6 +322,8 @@ double terrain_depth(const Scene *s, const State *state, const ShapeDesc *g) {
 }
 static void container(Oracle *o, const Scene *s, Quality *q, unsigned tick, int last) {
     const OrientedBox *wall = o->ob;
+    unsigned rel = tick > o->warmup ? tick - o->warmup : 0;
+    int grade = rel && (rel % 720 == 0 || last);
     unsigned moving = 0, n = s->fixture.body_count - 1;
     double a = tick * 3.141592653589793 / 360;
     if (wall->axis[0][0] * cos(a) + wall->axis[0][1] * sin(a) < cos(.5 * 3.141592653589793 / 180) ||
@@ -341,22 +348,48 @@ static void container(Oracle *o, const Scene *s, Quality *q, unsigned tick, int 
                 sq(b->center[k] - (tick == 1 ? s->bodies[i].pose.position[k] : o->previous[i][k]));
             o->previous[i][k] = b->center[k];
         }
+        /* Keep both pose baselines current through the final warmup tick. */
+        if (!rel) {
+            o->travel[i] = o->world_travel[i] = 0;
+            continue;
+        }
         /* A frozen body moves in the wall frame. A body welded to the wall moves
            in the world frame. Require motion in both frames. */
         o->travel[i] += sqrt(d);
         o->world_travel[i] += sqrt(world_distance);
-        if (fmin(o->travel[i], o->world_travel[i]) > .5 * fmin(1, ((tick - 1) % 720 + 1) / 60.0))
-            moving++;
-        if (tick % 720 == 0)
+        if (grade) {
+            if (fmin(o->travel[i], o->world_travel[i]) > .5 * fmin(1, ((rel - 1) % 720 + 1) / 60.0))
+                moving++;
             o->travel[i] = o->world_travel[i] = 0;
+        }
     }
-    if (tick % 720 == 0 || last) {
+    if (grade) {
         q->moving = fmin(q->moving, (double)moving / n);
         if (q->moving < .8)
             q->failure = "moving fraction < 80%";
     }
     if (q->peak_mm > 25 || q->escapes)
         q->failure = "wall penetration > 25 mm or escape";
+}
+/* Replay a one-box world-space trace through the same oracle as the driver. */
+int compare_tumbler_window(unsigned warmup, unsigned ticks, const float *x) {
+    Scene s;
+    Scenario scenario = {"window", Tumbler, 2, 2, 1};
+    Oracle *o = generate(&s, &scenario) ? oracle_create_timed(&s, warmup) : NULL;
+    Quality q = {.moving = 1};
+    if (o) {
+        State states[2] = {{.id = 1}, {.id = 2, .pose.rotation = {1}}};
+        for (unsigned tick = 1; tick <= ticks; tick++) {
+            commands(&s, tick);
+            states[0].pose = s.commands[0].target;
+            states[1].pose.position[0] = x[tick - 1];
+            observe(o, &s, states, &q, tick, 0, tick == ticks);
+        }
+    }
+    int passed = o ? !q.failure : -1;
+    oracle_free(o);
+    dispose(&s);
+    return passed;
 }
 /* Cull by distance to the infinite line, then transform each finite ray into
    the normalized post-step OBB frame. Static walls and floor participate too. */
@@ -526,6 +559,8 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
                 q->failure = "impact energy increased";
         }
         if (s->work == Rain) {
+            if (o->ob[i].min[1] < 0)
+                q->peak_mm = fmax(q->peak_mm, -o->ob[i].min[1] * 1000.0);
             if (o->ob[i].min[1] < -.025 || p[1] > 21)
                 q->failure = "rain body crossed floor or escaped";
             if (tick % 10 == 0 && i >= s->commands[1].first &&

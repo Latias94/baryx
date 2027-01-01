@@ -82,6 +82,7 @@ done:
 static unsigned tick_rate(Work work) {
     return work == JointChain || work == ArticulationChain ? 240 : 60;
 }
+Oracle *oracle_create_timed(const Scene *, unsigned warmup);
 static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, int soak) {
     const float dt = 1.f / tick_rate(s->work);
     unsigned warm = soak ? 300 : quick ? 2 : 60;
@@ -118,7 +119,7 @@ static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, 
         tail = quick ? 15 : 60;
     }
     const Fixture *f = &s->fixture;
-    Oracle *o = oracle_create(s);
+    Oracle *o = oracle_create_timed(s, warm);
     Hit *hits = f->queries.count ? calloc(f->queries.count, sizeof *hits) : NULL;
     State *states = calloc(f->body_count, sizeof *states);
     int ok = 0;

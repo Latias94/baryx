@@ -166,7 +166,154 @@ pub(super) fn moving_disjoint_from_kinematic_box(
     hi.x < -half.x || lo.x > half.x || hi.y < -half.y || lo.y > half.y
 }
 
+// In wall coordinates the COM follows R(-w t)(p + t d). A fixture point
+// adds R((v-w)t)r. Bound each coordinate's departure from its chord by
+// max |x''| / 8, then take the support envelope over the whole fixture.
+// This also covers switching corners and off-centre compound fixtures.
+fn clears_wall_face(
+    leaf: &KinematicLeaf,
+    half: Vec2,
+    shape: &ShapeRecord2d,
+    sweep: FixtureSweep,
+    radius: f32,
+    allowance: f32,
+) -> bool {
+    let wall = leaf.signed_angle;
+    let spin = sweep.angle - wall;
+    let p = sweep.pivot.p - leaf.body_center;
+    let d = sweep.delta - leaf.delta;
+    let dist = max_f32(p.length(), (p + d).length());
+    let speed = d.length();
+    let error = 0.125 * (wall * wall * dist + 2. * abs_f32(wall) * speed + spin * spin * radius)
+        + 32.
+            * f32::EPSILON
+            * (1.
+                + dist
+                + speed
+                + radius
+                + leaf.arm_len
+                + leaf.body_center.length()
+                + sweep.pivot.p.length());
+    let envelope = |q: Rot2, center: Vec2, body_q: Rot2| {
+        let rotation = q.inv_mul(body_q);
+        let position = q.inv_rotate(center) - leaf.local_offset + rotation.rotate(sweep.offset);
+        baryx_geom2d::compute_validated_aabb_2d(
+            &shape.shape,
+            Transform2 {
+                p: position,
+                q: rotation,
+            },
+        )
+    };
+    let start = envelope(leaf.start_pose.q, p, sweep.pivot.q);
+    let end = envelope(
+        leaf.end_pose.q,
+        p + d,
+        Rot2::from_radians(sweep.angle) * sweep.pivot.q,
+    );
+    let area = start.union(end);
+    let limit = half + Vec2::splat(error - allowance);
+    area.min.x > limit.x || area.min.y > limit.y || area.max.x < -limit.x || area.max.y < -limit.y
+}
+
 impl<Pos: WorldPos2> storage::World2d<Pos> {
+    // Query the start-pose tree once per wall. Keep long paths separate so a
+    // single fast visitor cannot enlarge every wall and propagation query.
+    pub(super) fn screen_moving_walls(&mut self, skin: f32) {
+        let mut near = core::mem::take(&mut self.recasts.extra.near_kinematic);
+        let mut visitors = core::mem::take(&mut self.recasts.extra.wall_visitors);
+        near.clear();
+        near.resize(self.bodies.len(), false);
+        visitors.clear();
+        let reach = self.local_sweep_reach();
+        let mut far = core::mem::take(&mut self.recasts.extra.carried.far);
+        far.clear();
+        let mut neighbor_radius = 0.;
+        for &id in &self.solver_scratch.dynamic_awake_bodies {
+            let i = id as usize;
+            if self.is_bullet(i) {
+                continue;
+            }
+            if self.config.enable_kinematic_containment {
+                neighbor_radius = max_f32(neighbor_radius, self.bodies[i].max_extent);
+            }
+            if self.tip_travel(i) > reach {
+                far.push(i);
+            }
+        }
+        for (ki, leaf) in self.recasts.extra.kinematic_leaves.iter().enumerate() {
+            if !leaf.moving {
+                continue;
+            }
+            let mut visit = |a: u32| {
+                let sa = &self.shapes[a as usize];
+                let i = sa.body_id.index as usize;
+                if sa.is_sensor
+                    || !is_dynamic_state(self.solver_scratch.body_to_encoded[i])
+                    || self.is_bullet(i)
+                    || !sa.filter.matches(leaf.filter)
+                {
+                    return;
+                }
+                let (st, travel) = self.motion(i);
+                let center = self.bodies[i].world_center;
+                let r = radius(sa.aabb, center);
+                let pad = Vec2::splat(min_f32(travel, 2.) * r);
+                let swept = Aabb2::new(
+                    sa.aabb.min + st.delta_pos.min(Vec2::ZERO) - pad,
+                    sa.aabb.max + st.delta_pos.max(Vec2::ZERO) + pad,
+                );
+                let can_reach = |margin: f32| {
+                    let pad = Vec2::splat(margin);
+                    Aabb2::new(swept.min - pad, swept.max + pad).intersects(leaf.swept_aabb)
+                        && (Pos::DOUBLE
+                            || leaf.box_half_extents.is_none_or(|half| {
+                                !moving_disjoint_from_kinematic_box(
+                                    leaf,
+                                    half,
+                                    center,
+                                    st.delta_pos,
+                                    r,
+                                    margin,
+                                )
+                            }))
+                };
+                let direct = can_reach(0.);
+                near[i] |= direct;
+                // Retain the immediate boundary layer for simultaneous closures
+                // at a receding support. It does not participate in TOI search.
+                if self.config.enable_kinematic_containment
+                    && sa.one_way.is_none()
+                    && (direct || can_reach(self.bodies[i].max_extent))
+                {
+                    visitors.push((ki, a));
+                }
+            };
+            let pad = Vec2::splat(reach + skin + neighbor_radius);
+            let area = Aabb2::new(leaf.swept_aabb.min - pad, leaf.swept_aabb.max + pad);
+            self.awake_bvh.committed().query_aabb_with(
+                area,
+                leaf.filter,
+                self.config.simd_mode,
+                &mut visit,
+            );
+            for &i in &far {
+                let mut id = self.bodies[i].first_shape;
+                while let Some(s) = self.shapes.get(id as usize) {
+                    if s.alive {
+                        visit(id);
+                    }
+                    id = s.next_body_shape;
+                }
+            }
+        }
+        visitors.sort_unstable();
+        visitors.dedup();
+        self.recasts.extra.carried.far = far;
+        self.recasts.extra.near_kinematic = near;
+        self.recasts.extra.wall_visitors = visitors;
+    }
+
     // Other bullets may now strike a body that stopped short of its
     // predicted path. Recast just the unconsumed interval against its TOI pose.
     pub(super) fn recast_clamped(
@@ -320,6 +467,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if !moving.is_sensor && !self.recasts.extra.kinematic_leaves.is_empty() {
                 let r_m = radius(start_aabb, sweep.pivot.p);
                 let mut check_kinematic = |leaf: &KinematicLeaf| {
+                    if leaf.moving
+                        && !opt.bullet
+                        && !slide_dynamic
+                        && !self.recasts.extra.near_kinematic[idx]
+                    {
+                        return;
+                    }
                     if !moving.filter.matches(leaf.filter) || !swept.intersects(leaf.swept_aabb) {
                         return;
                     }
@@ -335,6 +489,30 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         )
                     {
                         return;
+                    }
+                    if leaf.moving
+                        && !Pos::DOUBLE
+                        && !slide_dynamic
+                        && !opt.bullet
+                        && let Some(half) = leaf.box_half_extents
+                    {
+                        let target = &self.shapes[leaf.shape_id as usize];
+                        let allowance = if self.config.enable_kinematic_containment
+                            && opt.hooks.is_none()
+                            && target.one_way.is_none()
+                            && moving.one_way.is_none()
+                        {
+                            penetration_budget(
+                                &moving.shape,
+                                &target.shape,
+                                self.config.linear_slop,
+                            )
+                        } else {
+                            0.
+                        };
+                        if clears_wall_face(leaf, half, moving, sweep, r_m, allowance) {
+                            return;
+                        }
                     }
                     query(leaf.shape_id);
                 };
@@ -784,7 +962,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let (motion, travel) = self.motion(ti);
         if last.is_none()
             && !opt.bullet
-            && !opt.fast_static
+            && !(if slot.body_type() == BodyType::Static {
+                opt.fast_static
+            } else {
+                opt.fast_stationary_kinematic
+            })
             && target.one_way.is_none()
             && motion.delta_pos == Vec2::ZERO
             && travel == 0.
@@ -996,13 +1178,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 angle,
             });
             let budget = penetration_budget(&moving.shape, shape, self.config.linear_slop);
-            // Stage 1 (Core Gate): non-bullet InitialOverlap uses Box2D v3's `0.25 * min_width`
-            // core tolerance to distinguish benign TGS Soft resting/rolling compression (skip CCD)
-            // from genuine core-crossing violent, thin-wall, or high-spin corner-switch impacts.
+            // Kinematic supports have a separate end-pose projection. Static
+            // boundaries do not. Once a fast static sweep is needed, use the
+            // skin even for an initial overlap. Otherwise a rolling corner can
+            // spend a fresh width-based compression allowance on each tick.
             if hit.status == ShapeCastStatus2d::InitialOverlap
                 && !opt.bullet
                 && last.is_none()
-                && slot.body_type() != BodyType::Dynamic
+                && slot.body_type() == BodyType::Kinematic
             {
                 let core_budget =
                     swept::initial_overlap_budget(&moving.shape, shape, budget, -hit.separation);
@@ -1019,8 +1202,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     return None;
                 }
             }
-            // Stage 2 (Skin Resolve): once CCD engages, resolve cleanly at `linear_slop` so
-            // switching corners, thin walls, and ballistic impacts stay tightly clamped.
             let allow = fraction_plus_slop(
                 &hit,
                 rel,
@@ -1186,6 +1367,7 @@ fn check_switching_corner(width: f32, min_arm: f32, speed: f32) {
         hooks: None,
         bullet: true,
         fast_static: false,
+        fast_stationary_kinematic: false,
         angular_travel: travel,
         has_woken: false,
         query_awake: true,
