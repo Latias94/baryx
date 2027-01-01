@@ -330,10 +330,7 @@ impl<P: WorldPos3> World3dCore<P> {
             && self.s.passage.surfaces.is_empty();
         #[cfg(feature = "articulation")]
         let in_place_base = in_place_base && self.s.trees.is_empty();
-        let has_static =
-            !self.s.cold.static_set.sims.is_empty() || !self.s.chunks.entries.is_empty();
-        self.solver.tracks.static_limit =
-            has_static.then_some(max_f32(c.speculative_distance, c.linear_slop));
+        let has_static = self.solver.tracks.static_limit.is_some();
         let static_only = in_place_base
             && self.s.continuous.is_empty()
             && !self.solver.tracks.kinematic

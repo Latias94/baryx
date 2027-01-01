@@ -146,11 +146,29 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.seed_fast_carried_contacts();
         let scratch = &mut self.broad.ccd;
+        // The index still describes the pre-CCD trajectories. Measure escaped
+        // endpoints per fixture, including off-center shapes after a recast.
+        // Later projection translations are relative to these endpoints.
+        let mut carry = SweepInflation::default();
+        for (i, &clamped) in scratch.clamped.iter().enumerate() {
+            if !clamped {
+                continue;
+            }
+            let mut body = self.s.sets.awake_set.sims[i];
+            (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
+            let mut cursor = body.head;
+            while let Some(id) = cursor {
+                let sh = self.s.shape(id)?;
+                cursor = sh.next;
+                let index = scratch.moving.by_shape[sh.id.index as usize];
+                if let Some(leaf) = scratch.moving.leaves.get(index) {
+                    carry.include(leaf.bounds, proxy_bounds(&body, sh.data(), 0.));
+                }
+            }
+        }
         scratch.carried.begin_projection(&scratch.states);
         let tol = max_f32(1e-4, self.s.config.linear_slop * 0.25);
         let mut any_projected = false;
-        let mut frame = None;
-        let mut rigid_rotation = true;
         for iter in 0..16 {
             let mut worst = 0.;
             self.broad.ccd.carried.begin_iteration();
@@ -160,18 +178,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.gather_carried_walls(iter == 0, filter)?;
             for k in 0..self.broad.ccd.carried.wall_pairs.len() {
                 let pair = self.broad.ccd.carried.wall_pairs[k];
-                if rigid_rotation {
-                    let a = self.s.by_index(pair.0.index).owner;
-                    let wall = if self.s.slot(a)?.body_type() == BodyType::Kinematic {
-                        a
-                    } else {
-                        self.s.by_index(pair.1.index).owner
-                    };
-                    let i = self.s.slot(wall)?.local_index as usize;
-                    rigid_rotation = *frame.get_or_insert(wall) == wall
-                        && self.broad.ccd.states[i].delta_rot != Quat::IDENTITY;
-                }
-                let ex = self.project_carried_pair(pair, hooks)?;
+                let ex = self.project_carried_pair(pair, tol, hooks)?;
                 if ex > 0. {
                     any_projected = true;
                     worst = max_f32(worst, ex);
@@ -183,16 +190,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 self.include_carried_supports();
             }
-            // Fixtures on a single rotating frame cannot close on each other.
-            // Propagate through the support layer and its neighbors, then finish
-            // on the walls. Independent drivers and pistons retain the full
-            // convergence budget for compression across longer chains.
-            if iter >= 2 && rigid_rotation && frame.is_some() {
-                break;
-            }
             // The first gather includes the far side of local supports. Later
             // passes visit only pairs incident to a real endpoint correction.
-            self.gather_carried_dynamics(iter == 0, filter)?;
+            self.gather_carried_dynamics(iter == 0, &carry, filter)?;
             for k in 0..self.broad.ccd.carried.dyn_pairs.len() {
                 let pair = self.broad.ccd.carried.dyn_pairs[k];
                 if iter != 0 {
@@ -205,7 +205,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         continue;
                     }
                 }
-                let ex = self.project_carried_pair(pair, hooks)?;
+                let ex = self.project_carried_pair(pair, tol, hooks)?;
                 if ex > 0. {
                     any_projected = true;
                     worst = max_f32(worst, ex);
@@ -251,12 +251,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 let a = leaf.bounds;
                 let span = a.max - a.min;
                 let area = Aabb3::new(a.min - span, a.max + span);
-                moving.visit(
+                moving.visit_targets(
                     (self.layers.awake.committed(), &self.s.shapes),
                     area,
                     leaf.filter,
                     self.s.config.simd_mode,
-                    true,
+                    MovingTargets::Dynamic,
                     |j, travel| {
                         if travel <= spec {
                             return;
@@ -378,12 +378,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     _ => None,
                 };
-                moving.visit(
+                moving.visit_targets(
                     (self.layers.awake.committed(), &self.s.shapes),
                     wall_area,
                     kleaf.filter,
                     mode,
-                    true,
+                    MovingTargets::Dynamic,
                     |j, _| {
                         let sh = self.s.by_index(j);
                         let Ok(slot) = self.s.slot(sh.owner) else {
@@ -528,6 +528,7 @@ impl<P: WorldPos3> World3dCore<P> {
     fn gather_carried_dynamics(
         &mut self,
         first: bool,
+        carry: &SweepInflation,
         filter: &dyn PureParallelContactFilter,
     ) -> Res {
         let mode = self.s.config.simd_mode;
@@ -576,14 +577,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 if d.is_sensor || d.shape.is_empty() {
                     continue;
                 }
-                let area = proxy_bounds(&body, d, gather_pad);
+                let area = carry.search_area(proxy_bounds(&body, d, gather_pad));
                 let neighborhood = proxy_bounds(&body, d, 2. * spec);
-                moving.visit(
+                moving.visit_targets(
                     (self.layers.awake.committed(), &self.s.shapes),
                     area,
                     d.filter,
                     mode,
-                    true,
+                    MovingTargets::Dynamic,
                     |j, _| {
                         let other = self.s.by_index(j);
                         let Ok(target) = self.s.slot(other.owner) else {
@@ -592,13 +593,6 @@ impl<P: WorldPos3> World3dCore<P> {
                         if sh.owner == other.owner
                             || target.body_type() != BodyType::Dynamic
                             || target.flags() & body_flags::IS_BULLET != 0
-                        {
-                            return;
-                        }
-                        // Endpoints are frozen during the gather. An earlier
-                        // first-pass query already covered the reverse pair.
-                        if first
-                            && scratch.carried.gather_pos[target.local_index as usize].is_some()
                         {
                             return;
                         }
@@ -646,6 +640,7 @@ impl<P: WorldPos3> World3dCore<P> {
     fn project_carried_pair(
         &mut self,
         (a, b): (ShapeId, ShapeId),
+        tol: f32,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res<f32> {
         let mode = self.s.config.simd_mode;
@@ -760,7 +755,10 @@ impl<P: WorldPos3> World3dCore<P> {
             let mass = n.dot(product(ma + mb, n));
             if excess > worst && mass > 0. {
                 worst = excess;
-                best = Some((ma, mb, n, excess / mass));
+                // Leave room for the last sub-tolerance correction by a neighbor.
+                // Only actual excess activates a pair or prolongs the iteration.
+                let correction = excess + min_f32(tol, budget);
+                best = Some((ma, mb, n, correction / mass));
             }
             Ok(())
         };
@@ -1175,7 +1173,7 @@ fn kinematic_mesh_projection_selects_the_solving_face() {
         w.broad.ccd.states[1].delta_pos = Vec3::Y;
         w.broad.ccd.carried.reset_ccd_marks(2);
         w.broad.ccd.carried.begin_projection(&w.broad.ccd.states);
-        w.project_carried_pair((child, wall), Some(&h)).unwrap();
+        w.project_carried_pair((child, wall), 0., Some(&h)).unwrap();
         h.1.borrow_mut().sort_unstable();
         assert_eq!(*h.1.borrow(), [0, 1]);
         w.broad.ccd.states[0].delta_pos.x

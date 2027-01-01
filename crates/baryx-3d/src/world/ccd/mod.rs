@@ -136,12 +136,20 @@ struct PreparedBody {
     multi: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MovingTargets {
+    Dynamic,
+    Kinematic,
+    Both,
+}
+
 #[derive(Default)]
 struct MovingShapes {
     bullet_filter: CollisionFilter,
     moving_kinematic_bounds: Option<Aabb3>,
     near_kinematic: Vec<bool>,
     kinematic_leaves: Vec<Bvh4Leaf3d>,
+    linear_dynamics: Vec<u32>,
     leaves: Vec<Bvh4Leaf3d>,
     local_bounds: Vec<Aabb3>,
     targets: Vec<(u32, f32)>,
@@ -493,6 +501,7 @@ impl CcdScratch {
         reserve(&mut self.recast_count, bodies)?;
         reserve(&mut self.moving.near_kinematic, bodies)?;
         reserve(&mut self.moving.kinematic_leaves, shapes)?;
+        reserve(&mut self.moving.linear_dynamics, shapes)?;
         reserve(&mut self.pushes, bodies)?;
         self.carried.reserve(bodies, shapes)?;
         reserve(&mut self.moving_sensors, shapes)?;
@@ -522,6 +531,7 @@ impl MovingShapes {
         self.local_bounds.clear();
         self.near_kinematic.clear();
         self.kinematic_leaves.clear();
+        self.linear_dynamics.clear();
         self.targets.clear();
         self.moving_kinematic_bounds = None;
         self.reuse = None;
@@ -722,6 +732,15 @@ impl MovingShapes {
                 self.tree_ready = true;
             }
         }
+        // Even a large compound can have too few committed roots for reuse.
+        // Collect dynamic indices once instead of crossing every wall with every wall.
+        if self.reuse.is_none() && !self.tree_ready {
+            for (i, &(shape, _)) in self.targets.iter().enumerate() {
+                if self.by_shape[shape as usize] != usize::MAX {
+                    self.linear_dynamics.push(i as u32);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -744,12 +763,12 @@ impl MovingShapes {
             let d = target.data();
             let arm = sim.rotation.rotate(d.local_transform.p - sim.center);
             let single_arc = solver.path(slot.local_index as usize).is_empty();
-            self.visit(
+            self.visit_targets(
                 (awake, &s.shapes),
                 leaf.bounds,
                 leaf.filter,
                 s.config.simd_mode,
-                true,
+                MovingTargets::Dynamic,
                 |id, _| {
                     let index = self.by_shape[id as usize];
                     let Some(&bounds) = self.local_bounds.get(index) else {
@@ -787,11 +806,28 @@ impl MovingShapes {
 
     fn visit(
         &self,
-        (awake, shapes): (&Bvh4Tree3d, &PagedCowVec<ShapeSlot3d, 256>),
+        index: (&Bvh4Tree3d, &PagedCowVec<ShapeSlot3d, 256>),
         area: Aabb3,
         filter: CollisionFilter,
         mode: SimdMode,
         dynamic: bool,
+        visit: impl FnMut(u32, f32),
+    ) {
+        let targets = if dynamic {
+            MovingTargets::Both
+        } else {
+            MovingTargets::Kinematic
+        };
+        self.visit_targets(index, area, filter, mode, targets, visit);
+    }
+
+    fn visit_targets(
+        &self,
+        (awake, shapes): (&Bvh4Tree3d, &PagedCowVec<ShapeSlot3d, 256>),
+        area: Aabb3,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        targets: MovingTargets,
         mut visit: impl FnMut(u32, f32),
     ) {
         let query = self
@@ -799,17 +835,23 @@ impl MovingShapes {
             .as_ref()
             .map(|r| r.search_area(area))
             .filter(|a| a.min.is_finite() && a.max.is_finite());
-        if !dynamic || query.is_some() {
+        // The committed query resolves only dynamic entries through by_shape.
+        // Reverse wall queries must never scan the prescribed list again.
+        if targets == MovingTargets::Kinematic || targets == MovingTargets::Both && query.is_some()
+        {
             for leaf in &self.kinematic_leaves {
                 if leaf.bounds.intersects(area) && leaf.filter.matches(filter) {
                     let (shape, travel) = self.targets[leaf.leaf_id as usize];
                     visit(shape, travel);
                 }
             }
-            if !dynamic {
+            if targets == MovingTargets::Kinematic {
                 return;
             }
         }
+        let accept = |shape: u32| {
+            targets == MovingTargets::Both || self.by_shape[shape as usize] != usize::MAX
+        };
         if let Some(query) = query {
             awake.query_shapes(shapes, query, filter, mode, |shape| {
                 let i = self.by_shape[shape as usize];
@@ -822,11 +864,21 @@ impl MovingShapes {
         } else if self.tree_ready {
             self.tree.query_aabb_with(area, filter, mode, |i| {
                 let (shape, travel) = self.targets[i as usize];
-                visit(shape, travel);
+                if accept(shape) {
+                    visit(shape, travel);
+                }
             });
+        } else if targets == MovingTargets::Dynamic && self.reuse.is_none() {
+            for &i in &self.linear_dynamics {
+                let leaf = &self.leaves[i as usize];
+                if leaf.bounds.intersects(area) && leaf.filter.matches(filter) {
+                    let (shape, travel) = self.targets[i as usize];
+                    visit(shape, travel);
+                }
+            }
         } else {
             for (leaf, &(shape, travel)) in self.leaves.iter().zip(&self.targets) {
-                if leaf.bounds.intersects(area) && leaf.filter.matches(filter) {
+                if accept(shape) && leaf.bounds.intersects(area) && leaf.filter.matches(filter) {
                     visit(shape, travel);
                 }
             }

@@ -315,15 +315,21 @@ impl<P: WorldPos3> World3dCore<P> {
         tracks.kinematic = false;
         // A one-way surface decides eligibility from the starting side.
         // Missing first contact can turn a landing into a pass-through.
-        tracks.passage_limit = (!s.passage.surfaces.is_empty())
-            .then_some(max_f32(cfg.linear_slop, cfg.speculative_distance));
+        let shell = max_f32(cfg.linear_slop, cfg.speculative_distance);
+        tracks.passage_limit = (!s.passage.surfaces.is_empty()).then_some(shell);
+        // A reversal can cross the static shell and return to its starting pose.
+        // Sampling and final sweep admission must use the same shell width.
+        let has_static = !s.cold.static_set.sims.is_empty() || !s.chunks.entries.is_empty();
+        tracks.static_limit = has_static.then_some(shell);
 
         let gravity = s.gravity;
         let sims = &s.sets.awake_set.sims;
         let shapes = &s.shapes;
         let awake_slots = &prep.topology.awake;
-        let fine_paths =
-            !s.sensors.ids.is_empty() || !s.continuous.is_empty() || tracks.passage_limit.is_some();
+        let fine_paths = !s.sensors.ids.is_empty()
+            || !s.continuous.is_empty()
+            || tracks.passage_limit.is_some()
+            || tracks.static_limit.is_some();
         let any_rot = ::core::sync::atomic::AtomicBool::new(false);
         let any_sample = ::core::sync::atomic::AtomicBool::new(false);
         let max_steps = ::core::sync::atomic::AtomicU32::new(cfg.substeps);
