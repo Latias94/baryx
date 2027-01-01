@@ -1,5 +1,13 @@
 use super::*;
 
+// Box SAT starts with the relative face tests. Meshes use their local QBVH
+// and infinite planes have no finite bounds to compare against a hull.
+pub(super) fn uses_local_hull_aabb(a: &Shape3d, b: &Shape3d) -> bool {
+    !matches!((a, b), (Shape3d::Box(_), Shape3d::Box(_)))
+        && !matches!(a, Shape3d::HalfSpace(_) | Shape3d::TriMesh(_))
+        && !matches!(b, Shape3d::HalfSpace(_) | Shape3d::TriMesh(_))
+}
+
 // Each block owns a contiguous run of canonical keys, independent of SIMD
 // width and worker count. Persistent warm starts can refresh independently.
 // Only the ordered merge touches the island graph or publishes events.
@@ -238,18 +246,11 @@ impl NarrowBlock {
             } else {
                 s.config.speculative_distance
             };
-            // The box SAT starts with three face tests in the relative frame.
-            // A mesh also tests the tighter mesh-local bounds in its QBVH.
-            // Recomputing both world AABBs first duplicates the candidate test.
             let (left, right) = (da.shape.baked(), dc.shape.baked());
             if left.is_empty() || right.is_empty() {
                 continue;
             }
-            let local_bounds = matches!((left, right), (Shape3d::Box(_), Shape3d::Box(_)));
-            if !local_bounds
-                && !matches!(left, Shape3d::HalfSpace(_) | Shape3d::TriMesh(_))
-                && !matches!(right, Shape3d::HalfSpace(_) | Shape3d::TriMesh(_))
-            {
+            if uses_local_hull_aabb(left, right) {
                 // Work in the same rebased coordinates as geometry (including f64 worlds).
                 let bounds = |shape: &Shape3d, tf, id: u32| {
                     if let (Some(cache), Shape3d::ConvexHull(h)) = (hull_bounds, shape) {

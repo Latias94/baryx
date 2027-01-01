@@ -1,9 +1,9 @@
 use super::*;
 
 impl HullBounds {
-    fn reserve(&mut self, shapes: usize) -> Res {
-        reserve(&mut self.slots, shapes)?;
-        reserve(&mut self.active, shapes)
+    fn reserve(&mut self, slots: usize, live: usize) -> Res {
+        reserve(&mut self.slots, slots)?;
+        reserve(&mut self.active, live)
     }
 
     fn prepare<P: WorldPos3>(
@@ -21,22 +21,31 @@ impl HullBounds {
         if keys.is_empty() {
             return Ok(());
         }
+        self.reserve(
+            s.shapes.len(),
+            s.ids.shape.live_count().min(keys.len().saturating_mul(2)),
+        )?;
         if self.slots.len() < s.shapes.len() {
-            self.reserve(s.shapes.len())?;
             self.slots.resize(s.shapes.len(), (0, 0));
         }
         for key in keys {
             let (x, y) = key.shapes();
-            for id in [x, y] {
+            let a = s.by_index(x).data().shape.baked();
+            let b = s.by_index(y).data().shape.baked();
+            if !uses_local_hull_aabb(a, b) {
+                continue;
+            }
+            for (id, shape) in [(x, a), (y, b)] {
+                if !matches!(shape, Shape3d::ConvexHull(_)) {
+                    continue;
+                }
                 let (epoch, slot) = &mut self.slots[id as usize];
                 if *epoch == self.epoch {
                     continue;
                 }
                 *epoch = self.epoch;
-                if matches!(s.by_index(id).data().shape.baked(), Shape3d::ConvexHull(_)) {
-                    *slot = self.active.len() as u32;
-                    self.active.push((id, [DVec3::ZERO; 2]));
-                }
+                *slot = self.active.len() as u32;
+                self.active.push((id, [DVec3::ZERO; 2]));
             }
         }
         for_each_dense_chunk(
@@ -60,6 +69,10 @@ impl HullBounds {
 }
 
 impl Broad {
+    pub(in crate::world) fn reserve_hull_bounds(&mut self, slots: usize, live: usize) -> Res {
+        self.hull_bounds.reserve(slots, live)
+    }
+
     pub(in crate::world) fn clear_sat_cache(&mut self) {
         self.hull_bounds.active.clear();
         for block in &mut self.blocks[..self.sat_keys.len().div_ceil(BLOCK)] {
@@ -230,8 +243,6 @@ impl Broad {
         reserve(&mut self.retiring, pairs)?;
         reserve(&mut self.transitions, pairs)?;
         reserve(&mut self.wakes.sets, pairs.min(256))?;
-        // The moved-proxy list is reserved to the world's shape budget.
-        self.hull_bounds.reserve(self.moved.capacity())?;
         reserve(&mut self.sat_keys, pairs)?;
         reserve(&mut self.right_shifts, pairs)?;
         reserve(&mut self.mesh_cache_keys, pairs)?;

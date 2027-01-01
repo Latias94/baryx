@@ -650,29 +650,30 @@ pub(crate) fn cast_index(
 
 // Intersect the time slabs of all 13 Minkowski face normals. The padded
 // interval is only for rejection near a grazing tie, never for an early TOI.
-pub(super) fn linear_box_triangle_time(
+fn linear_box_triangle_time(
     start_q: Quat,
     d: Vec3,
     end: f32,
     eps: f32,
     half: Vec3,
-    tri: [DVec3; 3],
+    tri: &motion::BoxTriangle,
 ) -> Option<f64> {
     use crate::precision::{rotate, wide};
     use baryx_foundation::math::{max_f64, min_f64};
     let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|v| rotate(start_q, wide(v)));
-    let edges = [tri[1] - tri[0], tri[2] - tri[1], tri[0] - tri[2]];
+    let [a, b, c] = tri.vertices;
+    let edges = [b - a, c - b, a - c];
     let end = f64::from(end);
     let (mut enter, mut exit) = (0., end);
     let (mut padded_enter, mut padded_exit) = (0., end);
     let velocity = wide(d);
     let mut clip = |n: DVec3| {
-        let [x, y, z] = tri.map(|v| v.dot(n));
+        let (min, max) = tri.project(n);
         let r = axes[0].dot(n).abs() * f64::from(half.x)
             + axes[1].dot(n).abs() * f64::from(half.y)
             + axes[2].dot(n).abs() * f64::from(half.z);
-        let lo = min_f64(x, min_f64(y, z)) - r;
-        let hi = max_f64(x, max_f64(y, z)) + r;
+        let lo = min - r;
+        let hi = max + r;
         let speed = velocity.dot(n);
         let pad = f64::from(eps) * (n.x.abs() + n.y.abs() + n.z.abs());
         if speed == 0. {

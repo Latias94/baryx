@@ -191,6 +191,40 @@ impl Motion<'_> {
     }
 }
 
+// Keep the relative origin out of both edge differences and vertex dots.
+// A small translation can be less than one ulp of a mesh vertex.
+pub(super) struct BoxTriangle {
+    pub(super) vertices: [DVec3; 3],
+    offset: DVec3,
+    error: f64,
+}
+
+impl BoxTriangle {
+    fn new(vertices: [DVec3; 3], offset: DVec3, travel: Vec3) -> Self {
+        // Bound absolute roundoff in the rotation, projection and relative
+        // translation even when the final dot cancels to zero. All axes in
+        // the SAT are proposals, so scale this bound by their actual length.
+        let magnitude = |v: DVec3| v.x.abs() + v.y.abs() + v.z.abs();
+        let extent = vertices.map(magnitude).into_iter().fold(0., max_f64);
+        let error = 64. * f64::EPSILON * (extent + magnitude(offset) + magnitude(wide(travel)));
+        Self {
+            vertices,
+            offset,
+            error,
+        }
+    }
+
+    #[inline]
+    pub(super) fn project(&self, n: DVec3) -> (f64, f64) {
+        let [x, y, z] = self.vertices.map(|v| v.dot(n));
+        let shift = self.offset.dot(n);
+        (
+            min_f64(x, min_f64(y, z)) + shift,
+            max_f64(x, max_f64(y, z)) + shift,
+        )
+    }
+}
+
 // A swept interval belongs to an axis, not to a triangle. Keep it local
 // to this substep, and project all three vertices even on rounded planes.
 #[derive(Default)]
@@ -222,7 +256,7 @@ impl BoxArcPlanes {
         motion: &Motion<'_>,
         half: Vec3,
         normal: Vec3,
-        tri: [DVec3; 3],
+        tri: &BoxTriangle,
     ) -> bool {
         let (_, axis, lo, hi) =
             if let Some(&span) = self.spans.iter().flatten().find(|s| s.0 == normal) {
@@ -251,8 +285,9 @@ impl BoxArcPlanes {
                 self.next = (self.next + 1) % self.spans.len();
                 span
             };
-        let [x, y, z] = tri.map(|v| v.dot(axis));
-        (x < lo && y < lo && z < lo) || (x > hi && y > hi && z > hi)
+        let (min, max) = tri.project(axis);
+        let pad = tri.error * axis.length();
+        max + pad < lo || min - pad > hi
     }
 }
 
@@ -383,6 +418,11 @@ impl<'a> Motion<'a> {
             return Aabb3::new(-r, r);
         }
         let q = self.target.q.conjugate();
+        // For the raw rotation M, conjugation gives M^T. On the plane
+        // perpendicular to q.xyz, M^T M = I + 4 (|q|² - 1) |q.xyz|² I.
+        // valid_tf keeps the smallest singular value above 0.997. Allow
+        // 8 times the norm defect for inversion and endpoint composition.
+        let inverse_error = 4. * Self::rotation_defect(q, 1.);
         let start = (wide(self.start.p) - self.target_position) - wide(self.arm);
         let end = start + (wide(self.d) * (self.end as f64));
         let angle = self.angular.length();
@@ -424,7 +464,7 @@ impl<'a> Motion<'a> {
         for (v, bounds) in [(start, first), (end, last)] {
             let center = rotate(q, v);
             let scale = v.x.abs() + v.y.abs() + v.z.abs() + self.radius as f64;
-            let pad = sagitta + EPS as f64 + 16. * f32::EPSILON as f64 * scale;
+            let pad = sagitta + EPS as f64 + (16. * f32::EPSILON as f64 + inverse_error) * scale;
             let e = DVec3::new(pad, pad, pad);
             swept = swept.union(crate::precision::outward(
                 (center + wide(bounds.min)) - e,
@@ -589,7 +629,7 @@ impl<'a> Motion<'a> {
         }
         last
     }
-    fn linear_box_time(&self, half: Vec3, tri: [DVec3; 3]) -> Option<f64> {
+    fn linear_box_time(&self, half: Vec3, tri: &BoxTriangle) -> Option<f64> {
         super::linear_box_triangle_time(self.start.q, self.d, self.end, EPS, half, tri)
     }
 
@@ -618,16 +658,15 @@ impl<'a> Motion<'a> {
     // the current box frame so the nine cross axes each have one zero
     // component. The direction is only a proposal. Advancement uses a fresh
     // world support-plane query and keeps GJK for numerical ties.
-    fn box_separator(half: Vec3, q: Quat, tri: [DVec3; 3]) -> Option<Vec3> {
+    fn box_separator(half: Vec3, q: Quat, tri: [DVec3; 3], offset: DVec3) -> Option<Vec3> {
         let p = tri.map(|v| rotate(q.conjugate(), v));
+        let local = BoxTriangle::new(p, rotate(q.conjugate(), offset), Vec3::ZERO);
         let h = wide(half);
         let edges = [p[1] - p[0], p[2] - p[1], p[0] - p[2]];
         let mut best = f64::from(4. * EPS) * f64::from(4. * EPS);
         let mut axis = DVec3::ZERO;
         let mut test = |n: DVec3| {
-            let [a, b, c] = p.map(|v| v.dot(n));
-            let lo = min_f64(a, min_f64(b, c));
-            let hi = max_f64(a, max_f64(b, c));
+            let (lo, hi) = local.project(n);
             let gap = max_f64(lo, -hi) - (h.x * n.x.abs() + h.y * n.y.abs() + h.z * n.z.abs());
             if gap > 0. && gap * gap > best * n.length_squared() {
                 best = gap * gap / n.length_squared();
@@ -649,13 +688,14 @@ impl<'a> Motion<'a> {
     // returned time is a safe lower bound, never an assumed contact.
     #[cfg(test)]
     fn box_arc_prefix(&self, half: Vec3, tri: &[DVec3; 3], normal: Vec3) -> Option<(f64, bool)> {
-        self.box_arc_prefix_cached(half, tri, normal, &mut BoxArcPlanes::default())
+        let tri = BoxTriangle::new(*tri, DVec3::ZERO, self.d);
+        self.box_arc_prefix_cached(half, &tri, normal, &mut BoxArcPlanes::default())
     }
 
     fn box_arc_prefix_cached(
         &self,
         half: Vec3,
-        tri: &[DVec3; 3],
+        tri: &BoxTriangle,
         normal: Vec3,
         planes: &mut BoxArcPlanes,
     ) -> Option<(f64, bool)> {
@@ -669,9 +709,10 @@ impl<'a> Motion<'a> {
         let spin_axis = omega * (1. / omega.length());
         let radius = f64::from(self.radius);
         let defect = self.initial_rotation_defect();
-        let error = 16. * f64::from(f32::EPSILON) * (radius + 1.) + defect;
+        let error = 16. * f64::from(f32::EPSILON) * (radius + 1.) + defect + tri.error;
         let plane = rotate(self.target.q, wide(normal));
-        let edges = [tri[1] - tri[0], tri[2] - tri[1], tri[0] - tri[2]];
+        let [a, b, c] = tri.vertices;
+        let edges = [b - a, c - b, a - c];
         const STEPS: u32 = 64;
         let mut index = 0;
         let mut width = STEPS;
@@ -697,9 +738,7 @@ impl<'a> Motion<'a> {
                 && self.options.extra_convex_radius == 0.
                 && defect <= f64::from(f32::EPSILON) * 8. * radius;
             let mut clear = |n: DVec3| {
-                let [x, y, z] = tri.map(|v| v.dot(n));
-                let lo = min_f64(x, min_f64(y, z));
-                let hi = max_f64(x, max_f64(y, z));
+                let (lo, hi) = tri.project(n);
                 let (a, b) = self.box_span_with_axes(half, n, left, first.1, &first_axes);
                 let gap = max_f64(a - hi, lo - b);
                 if interior && n != DVec3::ZERO && gap >= -error * n.length() {
@@ -756,9 +795,9 @@ impl<'a> Motion<'a> {
                 if interior {
                     let n = edges[0].cross(edges[1]);
                     let (lo, hi) = self.box_span_with_axes(half, n, 0., first.1, &first_axes);
-                    let d = tri[0].dot(n);
+                    let (min, max) = tri.project(n);
                     let pad = error * n.length();
-                    interior = lo + pad < d && d < hi - pad;
+                    interior = lo + pad < min && max < hi - pad;
                 }
                 return Some((prefix, interior));
             }
@@ -804,11 +843,19 @@ impl<'a> Motion<'a> {
         if self.target_angular == Vec3::ZERO {
             if let Shape3d::Box(cube) = self.shape {
                 let offset = self.target_position - wide(self.start.p);
-                let tri = f.vertices.map(|v| offset + rotate(self.target.q, wide(v)));
+                let vertices = f.vertices.map(|v| rotate(self.target.q, wide(v)));
+                let tri = BoxTriangle::new(vertices, offset, self.d);
                 if self.angular == Vec3::ZERO && self.options.extra_convex_radius == 0. {
-                    initial_time = Some((self.linear_box_time(cube.half_extents, tri)?, true));
+                    // The linear slab solver goes directly to a contact patch.
+                    // If its rejection band cannot cover projection roundoff,
+                    // require conservative advancement from the original pose.
+                    initial_time = Some(if tri.error <= f64::from(EPS) {
+                        (self.linear_box_time(cube.half_extents, &tri)?, true)
+                    } else {
+                        (0., false)
+                    });
                 } else if self.angular != Vec3::ZERO {
-                    if planes.separated(self, cube.half_extents, f.normal, tri) {
+                    if planes.separated(self, cube.half_extents, f.normal, &tri) {
                         return None;
                     }
                     let (t, interior) =
@@ -896,11 +943,13 @@ impl<'a> Motion<'a> {
         let start = wide(self.start.p);
         let offset = self.target_position - start;
         let end = self.end as f64;
-        let linear_toi = initial_time.is_some() && self.angular == Vec3::ZERO;
         let (mut time, direct_patch) = initial_time.unwrap_or((0., false));
+        let linear_toi = direct_patch && self.angular == Vec3::ZERO;
         let box_face = match (self.shape, face) {
             (Shape3d::Box(cube), Some(f))
-                if angle > 0. && target_angle == 0. && self.options.extra_convex_radius == 0. =>
+                if (angle > 0. || (initial_time.is_some() && !linear_toi))
+                    && target_angle == 0.
+                    && self.options.extra_convex_radius == 0. =>
             {
                 let tri = f.vertices.map(|v| rotate(self.target.q, wide(v)));
                 let axis = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
@@ -955,15 +1004,15 @@ impl<'a> Motion<'a> {
                     let local = rotate(q.conjugate(), axis);
                     let h = wide(cube.half_extents);
                     let radius = local.abs().dot(h);
-                    let mut far = tri[0] + relative;
+                    let mut far = tri[0];
                     for v in &tri[1..] {
-                        let candidate = *v + relative;
-                        if candidate.dot(axis) > far.dot(axis) {
-                            far = candidate;
+                        if v.dot(axis) > far.dot(axis) {
+                            far = *v;
                         }
                     }
                     let near = rotate(q, wide(cube.support(narrow(-local))));
-                    return (-radius - far.dot(axis), narrow(near), narrow(far));
+                    let projection = far.dot(axis) + relative.dot(axis);
+                    return (-radius - projection, narrow(near), narrow(far + relative));
                 }
                 let axis = wide(n);
                 let near = wide(q.rotate(a.support(q.inv_rotate(-n))));
@@ -985,7 +1034,7 @@ impl<'a> Motion<'a> {
                 // the exact closest pair. Edge and vertex regions can still
                 // provide a separating axis before falling back to GJK.
                 let witness = box_face.and_then(|(cube, tri, axis)| {
-                    let dist = -(tri[0] + relative).dot(axis);
+                    let dist = -(tri[0].dot(axis) + relative.dot(axis));
                     let dir = if dist < 0. { -axis } else { axis };
                     let local = rotate(q.conjugate(), -dir);
                     let corner = cube.support(narrow(local));
@@ -1011,7 +1060,7 @@ impl<'a> Motion<'a> {
                         return None;
                     }
                     let (cube, tri, _) = box_face?;
-                    let n = Self::box_separator(cube.half_extents, q, tri.map(|p| p + relative))?;
+                    let n = Self::box_separator(cube.half_extents, q, tri, relative)?;
                     let (distance, near, far) = plane(n);
                     (distance > f64::from(4. * EPS)).then_some((n * (distance as f32), near, far))
                 });

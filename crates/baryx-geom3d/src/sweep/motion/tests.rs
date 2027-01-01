@@ -2,6 +2,109 @@ use super::*;
 use crate::{Box3d, Sphere3d};
 
 #[test]
+fn translated_huge_triangle_never_seeds_past_first_contact() {
+    let half = Vec3::splat(0.25);
+    let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
+    let target = Transform3 {
+        p: Vec3::Y * 1.125,
+        ..Transform3::IDENTITY
+    };
+    for power in [52, 53, 60, 51, 48, 32, 12] {
+        let l = 3. * (1_u64 << power) as f32;
+        let mesh = crate::TriMesh3d::try_new(
+            alloc::vec![
+                Vec3::new(l, -l, -l),
+                Vec3::new(-l, l, 0.),
+                Vec3::new(l, -l, l)
+            ],
+            alloc::vec![[0, 1, 2]],
+        )
+        .unwrap();
+        let face = mesh.surface_face(0);
+        for speed in [3., 2.] {
+            let cast = Motion::new(
+                &shape,
+                Transform3::IDENTITY,
+                Vec3::Y * speed,
+                Vec3::Z * 0.01,
+                target,
+                1.,
+                128,
+                SimdMode::Scalar4,
+            )
+            .unwrap();
+            let (seed, interior) = cast
+                .face_start(
+                    face,
+                    BackFaceMode::DoubleSided,
+                    &mut BoxArcPlanes::default(),
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+            // The plane is x + y = 1.125. Box support along x + y is
+            // 0.5 cos(0.01 t), bounded above by 0.5 throughout the cast.
+            let earliest = 0.625 / f64::from(speed);
+            assert!(!interior && seed <= earliest, "{power} {speed} {seed}");
+            if power >= 52 {
+                assert_eq!(seed, 0.);
+            }
+            let hit = cast.cast_face(face, BackFaceMode::DoubleSided).unwrap();
+            assert!(
+                (hit.precise_fraction - earliest).abs() < 1e-5,
+                "{power} {speed} {hit:?}"
+            );
+            let linear = Motion {
+                angular: Vec3::ZERO,
+                ..cast
+            };
+            let hit = linear.cast_face(face, BackFaceMode::DoubleSided).unwrap();
+            assert!(
+                (hit.precise_fraction - earliest).abs() < 1e-5,
+                "{power} {speed} {hit:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_unit_target_bounds_include_distant_triangle() {
+    let mesh = crate::TriMesh3d::try_new(
+        alloc::vec![
+            Vec3::new(-100., -2., -2.),
+            Vec3::new(-100., 2., -2.),
+            Vec3::new(-100., 0., 2.)
+        ],
+        alloc::vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let target = Transform3 {
+        p: Vec3::ZERO,
+        q: Quat::from_xyzw(0., 0., 0.99975, 0.),
+    };
+    let hit = crate::sweep::cast_shape_nonlinear_3d(
+        &Shape3d::Box(Box3d::try_new(Vec3::splat(0.05)).unwrap()),
+        Transform3 {
+            p: Vec3::X * 99.75,
+            ..Transform3::IDENTITY
+        },
+        Vec3::X * 0.28,
+        Vec3::X * 0.01,
+        &Shape3d::TriMesh(mesh.into()),
+        target,
+        1.,
+        128,
+        SimdMode::Scalar4,
+    )
+    .unwrap();
+    let x = 100. * (2. * f64::from(target.q.z) * f64::from(target.q.z) - 1.);
+    assert!(
+        (hit.precise_fraction - (x - 99.8) / 0.28).abs() < 1e-4,
+        "{hit:?}"
+    );
+}
+
+#[test]
 fn closest_mesh_batch_preserves_ties_and_rejected_front_faces() {
     let cube = Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap();
     let mut vertices = alloc::vec::Vec::new();
@@ -293,7 +396,10 @@ fn rotating_box_prefix_never_skips_a_sampled_penetration() {
                 ..arc
             };
             if sample
-                .linear_box_time(half - Vec3::splat(1e-4), tri.map(|v| v - shift))
+                .linear_box_time(
+                    half - Vec3::splat(1e-4),
+                    &BoxTriangle::new(tri, -shift, Vec3::ZERO),
+                )
                 .is_some()
             {
                 overlaps += 1;
