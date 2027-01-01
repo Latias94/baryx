@@ -473,7 +473,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
         self.bodies.restore_from(&snapshot.bodies);
         self.config = snapshot.config;
-        self.awake_bvh.set_margin(self.config.awake_bvh_margin());
         self.limits = snapshot.limits;
         self.body_slots
             .restore_from_pooled(&snapshot.body_slots, &mut self.slot_pool);

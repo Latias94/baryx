@@ -261,14 +261,18 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             }
         }
-        if self.moved_mask[i] == Movement::Still {
-            self.moved_mask[i] = Movement::Moved;
-            self.changed_shapes.push(id);
-        }
+        self.mark_shape_moved(i);
         // A removal followed by slot reuse before publication must still unlink
         // both old body edges, even when the replacement has identical bounds.
         if old.is_some_and(|p| self.shape_proxies[i].is_none_or(|q| p.owner != q.owner)) {
             self.moved_mask[i] = Movement::Rebound;
+        }
+    }
+
+    fn mark_shape_moved(&mut self, i: usize) {
+        if self.moved_mask[i] == Movement::Still {
+            self.moved_mask[i] = Movement::Moved;
+            self.changed_shapes.push(i as u32);
         }
     }
 
@@ -292,10 +296,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
     pub(super) fn refresh_all_proxies(&mut self) {
-        self.awake_bvh.set_margin(self.config.awake_bvh_margin());
+        let margin = self.config.awake_bvh_margin();
+        let margin_changed = self.awake_bvh.margin() != margin;
+        self.awake_bvh.set_margin(margin);
         self.has_unplaced_awake_proxies = false;
         for i in 0..self.shape_proxies.len().max(self.shapes.len()) {
             self.stage_shape(i as u32);
+            // set_margin refattens existing leaves before stage_shape, so a
+            // contained tight update can still have new or lost fat overlaps.
+            if margin_changed && self.shape_proxies[i].is_some_and(|p| p.layer == Layer::Awake) {
+                self.mark_shape_moved(i);
+            }
         }
         self.publish_edits();
     }
@@ -739,10 +750,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         for id in self.changed_shapes.drain(..) {
             self.moved_mask[id as usize] = Movement::Still;
         }
-        if incremental {
-            stream.merge(self.pair_table.len())?;
-            self.islands.complete_pairs = true;
-        }
+        // A scratch allocation failure leaves the table authoritative. gather_pairs
+        // can rebuild the sorted stream in the existing raw buffer.
+        self.islands.complete_pairs = incremental && stream.try_merge(self.pair_table.len());
         Ok(())
     }
 
