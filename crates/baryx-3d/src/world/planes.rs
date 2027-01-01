@@ -150,16 +150,19 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         // Infinite planes have no finite query box. Inspect only live sleeping proxies.
         for leaf in self.layers.sleeping.committed().leaves() {
-            let sh = self.s.by_index(leaf.leaf_id);
-            if leaf.filter.matches(desc.filter)
-                && intersects(
-                    &body,
-                    desc,
-                    leaf.bounds,
-                    self.s.config.speculative_distance * 0.5,
-                )
-            {
-                self.broad.wakes.bodies.push(sh.owner);
+            for i in SpatialLeaf::members(&self.s.shapes, leaf.leaf_id) {
+                let sh = self.s.by_index(i);
+                if sh.data().filter.matches(desc.filter)
+                    && intersects(
+                        &body,
+                        desc,
+                        self.s.bounds(sh),
+                        self.s.config.speculative_distance * 0.5,
+                    )
+                {
+                    self.broad.wakes.bodies.push(sh.owner);
+                    break;
+                }
             }
         }
     }

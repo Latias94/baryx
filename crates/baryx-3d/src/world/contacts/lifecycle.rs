@@ -139,7 +139,8 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.broad.sleeping_changed {
             self.layers.sleeping.flush_sparse_bounds();
         }
-        self.layers.sleeping.snapshot().query_aabb_with(
+        self.layers.sleeping.snapshot().query_shapes(
+            &self.s.shapes,
             area,
             filter,
             self.s.config.simd_mode,
@@ -264,9 +265,9 @@ impl<P: WorldPos3> World3dCore<P> {
         for &b in &slab.bodies {
             self.note_move(&b, false, true, false);
             let mut s = self.s.slot(b.id)?;
-            let mut cur = b.head;
-            while let Some(id) = cur {
-                cur = self.s.shape(id)?.next;
+            if s.shape_count > 1 {
+                self.remove_moving(&b)?;
+            } else if let Some(id) = b.head {
                 self.proxy(id, false)?;
             }
             s.set_index = SET_AWAKE;
@@ -304,7 +305,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.islands.mark_edge_removed(i);
         }
     }
-    pub(super) fn forget(&mut self, i: u32, sh: Option<ShapeId>) {
+    pub(in crate::world) fn forget(&mut self, i: u32, sh: Option<ShapeId>) {
         let b = &mut self.broad;
         b.clear_sat_cache();
         b.candidates.clear();
@@ -792,16 +793,19 @@ impl<P: WorldPos3> World3dCore<P> {
                     ))
                 };
                 let mut error = None;
-                self.layers
-                    .sleeping
-                    .snapshot()
-                    .query_aabb_with(area, a.filter, mode, |i| {
+                self.layers.sleeping.snapshot().query_shapes(
+                    &self.s.shapes,
+                    area,
+                    a.filter,
+                    mode,
+                    |i| {
                         let other = self.s.by_index(i);
                         let Ok(slot) = self.s.slot(other.owner) else {
                             return;
                         };
                         let c = other.data();
                         if slot.set_index < FIRST_SLEEPING_SET
+                            || (slot.shape_count > 1 && !self.s.bounds(other).intersects(area))
                             || c.is_sensor
                             || self.s.ignored.contains(sh.owner, other.owner)
                             || !a.filter.matches(c.filter)
@@ -933,7 +937,8 @@ impl<P: WorldPos3> World3dCore<P> {
                                 ccd::SensorLeg::Wake(body),
                             ));
                         }
-                    });
+                    },
+                );
                 if let Some(e) = error {
                     return Err(e);
                 }

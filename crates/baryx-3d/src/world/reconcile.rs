@@ -181,7 +181,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     overlaps(&next) && !overlaps(&old)
                 };
             };
-            self.layers.sleeping.committed().query_aabb_with(
+            self.layers.sleeping.committed().query_shapes(
+                &self.s.shapes,
                 area,
                 a.filter,
                 self.s.config.simd_mode,
@@ -351,30 +352,8 @@ impl<P: WorldPos3> World3dCore<P> {
             self.dirty = true;
             // Unlike a teleport, a contained edit has not retired any pair
             // edges. Keep its proxy and let the tree queue only escaped bounds.
-            let awake = slot.set_index == SET_AWAKE;
-            let tree = if awake {
-                &mut self.layers.awake
-            } else {
-                &mut self.layers.sleeping
-            };
-            let mut next = old.head;
-            while let Some(id) = next {
-                let sh = self.s.shape(id)?;
-                next = sh.next;
-                if sh.data().shape.is_empty()
-                    || matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_))
-                {
-                    continue;
-                }
-                let proxy = self.proxies_by_shape[id.index as usize].ok_or(BAD)?;
-                if tree.try_update_proxy(proxy, self.s.bounds(sh), Vec3::ZERO)? {
-                    self.dirty = true;
-                    self.broad.sleeping_changed |= !awake;
-                } else {
-                    tree.mark_proxy_moved(proxy)?;
-                    self.broad.sleeping_changed |= !awake;
-                }
-            }
+            let sim = *self.s.sim(slot);
+            self.refit_moving(&sim, ProxyOwner::from_set(slot.set_index), Vec3::ZERO, true)?;
         }
         Ok(ReconcileOutcome::SoftReconciled)
     }

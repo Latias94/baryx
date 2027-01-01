@@ -486,6 +486,7 @@ impl<P: WorldPos3> World3dCore<P> {
             || !snap_s.ids.planes.is_empty())
             && (!self.s.cold.ptr_eq(&snap_s.cold) || !same);
         self.broad.chunks_changed |= !Arc::ptr_eq(&self.s.chunks, &snap_s.chunks);
+        self.broad.members.clear();
         self.broad.moved.clear();
         self.broad.candidates.clear();
         if !same {
@@ -505,6 +506,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         Some((
                             sh.proxy_owner,
                             sh.id,
+                            sh.owner,
+                            sh.next,
                             s.bounds(sh),
                             sh.data().filter,
                             sh.data().is_sensor,
@@ -515,22 +518,62 @@ impl<P: WorldPos3> World3dCore<P> {
                     if from == to {
                         continue;
                     }
-                    if let Some((owner, ..)) = from {
-                        self.layers
-                            .edit(owner, &mut self.broad)
-                            .remove_proxy(self.proxies_by_shape[i].take().ok_or(BAD)?);
+                    // A change on one page can move a sleeping root whose other
+                    // children are on shared pages. Rebuild that entire body once.
+                    for (_, _, body, ..) in [from, to]
+                        .into_iter()
+                        .flatten()
+                        .filter(|x| x.0 == ProxyOwner::Sleeping)
+                    {
+                        self.broad.members.push(body.index);
                     }
-                    if to.is_some() {
+                    if matches!(from, Some((ProxyOwner::Static, ..)))
+                        && let Some(p) = self.proxies_by_shape[i].take()
+                    {
+                        self.layers
+                            .edit(ProxyOwner::Static, &mut self.broad)
+                            .remove_proxy(p);
+                    }
+                    if matches!(to, Some((ProxyOwner::Static, ..))) {
                         self.broad.moved.push(i as u32);
                     }
+                }
+            }
+            self.broad.members.sort_unstable();
+            self.broad.members.dedup();
+            for k in 0..self.broad.members.len() {
+                let i = self.broad.members[k];
+                if let Some(&slot) = current.slots.get(i as usize)
+                    && slot.is_alive()
+                    && slot.set_index >= FIRST_SLEEPING_SET
+                {
+                    let mut next = current.sim(slot).head;
+                    let mut old = None;
+                    while let Some(id) = next {
+                        next = current.shape(id)?.next;
+                        if let Some(p) = self.proxies_by_shape[id.index as usize].take() {
+                            old = Some(p);
+                        }
+                    }
+                    if let Some(p) = old {
+                        self.layers
+                            .edit(ProxyOwner::Sleeping, &mut self.broad)
+                            .remove_proxy(p);
+                    }
+                    self.layers.aggregates.clear(i);
                 }
             }
             for k in self.broad.keys.drain(..) {
                 self.broad.table.remove_pair(k);
             }
+            for sim in &current.sets.awake_set.sims {
+                self.layers.aggregates.clear(sim.id.index);
+            }
             while let Some(p) = self.layers.awake.active_proxy(0) {
                 if let Some(sh) = self.layers.awake.proxy(p) {
-                    self.proxies_by_shape[sh.leaf_id as usize] = None;
+                    for index in SpatialLeaf::members(&current.shapes, sh.leaf_id) {
+                        self.proxies_by_shape[index as usize] = None;
+                    }
                 }
                 self.layers.awake.remove_proxy(p);
             }
@@ -605,35 +648,25 @@ impl<P: WorldPos3> World3dCore<P> {
                 .insert_proxy(self.s.bounds(sh), Vec3::ZERO, sh.data().filter, i, id.raw())?;
             self.proxies_by_shape[i as usize] = Some(proxy);
         }
+        for k in 0..self.broad.members.len() {
+            let i = self.broad.members[k];
+            if let Some(&slot) = self.s.slots.get(i as usize)
+                && slot.is_alive()
+                && slot.set_index >= FIRST_SLEEPING_SET
+            {
+                let sim = *self.s.sim(slot);
+                self.insert_moving(&sim, ProxyOwner::Sleeping)?;
+            }
+        }
         for i in 0..self.s.sets.awake_set.sims.len() {
             let b = self.s.sets.awake_set.sims[i];
             if self.s.slot(b.id)?.body_type() == BodyType::Dynamic {
                 self.islands.try_add_body(b.id.index, true)?;
             }
-            let mut next = b.head;
-            while let Some(id) = next {
-                let sh = self.s.shape(id)?;
-                next = sh.next;
-                if sh.data().shape.is_empty() {
-                    continue;
-                }
-                let bounds = self.s.bounds(sh);
-                if same {
-                    self.layers.awake.try_update_proxy(
-                        self.proxies_by_shape[id.index as usize].ok_or(BAD)?,
-                        bounds,
-                        Vec3::ZERO,
-                    )?;
-                } else {
-                    let p = self.layers.awake.insert_proxy(
-                        bounds,
-                        Vec3::ZERO,
-                        sh.data().filter,
-                        id.index,
-                        id.raw(),
-                    )?;
-                    self.proxies_by_shape[id.index as usize] = Some(p);
-                }
+            if same {
+                self.refit_moving(&b, ProxyOwner::Awake, Vec3::ZERO, false)?;
+            } else {
+                self.insert_moving(&b, ProxyOwner::Awake)?;
             }
         }
         self.refresh_islands()?;

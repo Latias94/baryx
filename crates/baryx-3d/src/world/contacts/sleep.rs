@@ -105,7 +105,7 @@ const FIN_SERIAL: u8 = 1 << 0;
 const FIN_TIGHT_ONLY: u8 = 1 << 1;
 const FIN_ESCAPED: u8 = 1 << 2;
 const FIN_QUARANTINED: u8 = 1 << 3;
-const FIN_MULTI_PROXY: u8 = 1 << 4;
+const FIN_MULTI_CHILD: u8 = 1 << 4;
 
 fn children<'a, P>(
     shapes: &'a PagedCowVec<ShapeSlot3d, 256>,
@@ -504,27 +504,40 @@ impl<P: WorldPos3> World3dCore<P> {
                         let mut flags = if sh.next.is_some() {
                             // No pose or BVH publication until the entire chain passes.
                             // A failed prefix is discarded before ordered CCD fallback.
+                            let mut union = Aabb3::EMPTY;
                             let mut out = output.iter_mut();
                             for child in children(shapes, sim) {
                                 let child = child.ok()?;
-                                let d = child.data();
-                                if d.shape.is_empty() {
+                                if child.data().shape.is_empty() {
                                     continue;
                                 }
                                 let proxy = (*proxies.get(child.id.index as usize)?)?;
-                                let bounds = proxy_bounds(&next, d, c.speculative_distance);
-                                if awake_tree.proxy(proxy)?.leaf_id != child.id.index
-                                    || !valid_bounds(bounds)
-                                {
+                                let bounds =
+                                    proxy_bounds(&next, child.data(), c.speculative_distance);
+                                if !valid_bounds(bounds) {
                                     return None;
                                 }
-                                let dst = out.next()?;
-                                debug_assert_eq!(dst.shape, child.id.index);
-                                dst.proxy = proxy;
-                                dst.bounds = bounds;
-                                dst.flags = proxy_flags(awake_tree, proxy, bounds);
+                                let item = out.next()?;
+                                if item.shape != child.id.index {
+                                    return None;
+                                }
+                                item.bounds = bounds;
+                                if union == Aabb3::EMPTY {
+                                    if awake_tree.proxy(proxy)?.leaf_id != child.id.index {
+                                        return None;
+                                    }
+                                    dst.proxy = proxy;
+                                } else if dst.proxy != proxy {
+                                    return None;
+                                }
+                                union = union.union(bounds);
                             }
-                            FIN_MULTI_PROXY
+                            if union == Aabb3::EMPTY || out.next().is_some() {
+                                return None;
+                            }
+                            dst.bounds = union;
+                            let root_flags = proxy_flags(awake_tree, dst.proxy, union);
+                            FIN_MULTI_CHILD | root_flags
                         } else {
                             let proxy = (*proxies.get(sh.id.index as usize)?)?;
                             let bounds = proxy_bounds(&next, sh.data(), c.speculative_distance);
@@ -618,7 +631,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let pending = pending.into_inner();
             if pending & FIN_SERIAL != 0 {
                 self.broad.finalize_children.retain(|child| {
-                    self.broad.finalize_proxy[child.body].flags & FIN_MULTI_PROXY != 0
+                    self.broad.finalize_proxy[child.body].flags & FIN_MULTI_CHILD != 0
                 });
                 let prev_contacts = self.s.contacts.pairs.len();
                 for i in 0..len {
@@ -667,34 +680,27 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     if f.flags & FIN_SERIAL != 0 {
                         let sim = self.s.sets.awake_set.sims[i];
-                        let mut next = sim.head;
-                        while let Some(id) = next {
-                            let sh = self.s.shape(id)?;
-                            next = sh.next;
-                            if sh.data().shape.is_empty() {
-                                continue;
-                            }
-                            dirty |= self.layers.awake.try_update_proxy(
-                                self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
-                                proxy_bounds(&sim, sh.data(), c.speculative_distance),
-                                f.movement,
-                            )?;
-                        }
-                    } else if f.flags & FIN_MULTI_PROXY != 0 {
-                        while let Some(child) = self.broad.finalize_children.get(child_index) {
-                            if child.body != i {
-                                break;
-                            }
-                            dirty |= commit_proxy(
-                                &mut self.layers.awake,
-                                child.proxy,
-                                child.bounds,
-                                f.movement,
-                                child.flags,
-                            )?;
-                            child_index += 1;
-                        }
+                        dirty |= self.refit_moving(&sim, ProxyOwner::Awake, f.movement, false)?;
                     } else {
+                        if f.flags & FIN_MULTI_CHILD != 0 {
+                            let start = child_index;
+                            let body = self.s.sets.awake_set.sims[i].id.index;
+                            let aggregate = self.layers.aggregates.has(body);
+                            while let Some(child) = self.broad.finalize_children.get(child_index) {
+                                if child.body != i {
+                                    break;
+                                }
+                                if aggregate {
+                                    self.layers.aggregates.put(
+                                        body,
+                                        child_index - start,
+                                        child.shape,
+                                        child.bounds,
+                                    );
+                                }
+                                child_index += 1;
+                            }
+                        }
                         dirty |= commit_proxy(
                             &mut self.layers.awake,
                             f.proxy,
@@ -898,19 +904,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         .awake
                         .try_update_proxy(proxy, bounds, movement)?;
                 } else {
-                    let mut next = sim.head;
-                    while let Some(id) = next {
-                        let sh = self.s.shape(id)?;
-                        next = sh.next;
-                        if sh.data().shape.is_empty() {
-                            continue;
-                        }
-                        dirty |= self.layers.awake.try_update_proxy(
-                            self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
-                            proxy_bounds(&sim, sh.data(), c.speculative_distance),
-                            movement,
-                        )?;
-                    }
+                    dirty |= self.refit_moving(&sim, ProxyOwner::Awake, movement, false)?;
                 }
                 if sim.sleep > 0. && self.solver.prevents_sleep(i, state.lin_vel, state.ang_vel) {
                     sim.reset_sleep();
@@ -960,9 +954,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     out.push(FinalizeChild {
                         body,
                         shape: sh.id.index,
-                        proxy: DynamicProxyId(0),
                         bounds: Aabb3::EMPTY,
-                        flags: 0,
                     });
                 }
             }
@@ -1230,15 +1222,11 @@ mod h1_tests {
                 .broad
                 .finalize_proxy
                 .iter()
-                .all(|f| f.flags == FIN_MULTI_PROXY)
+                .all(|f| f.flags == FIN_MULTI_CHILD | FIN_TIGHT_ONLY)
         );
         assert_eq!(world.broad.finalize_children.len(), 960);
         for child in &world.broad.finalize_children {
-            assert_eq!(child.flags, FIN_TIGHT_ONLY);
-            assert_eq!(
-                world.layers.awake.proxy(child.proxy).unwrap().tight_aabb,
-                child.bounds
-            );
+            assert_eq!(world.slab_bounds(child.shape), child.bounds);
         }
     }
 
@@ -1281,11 +1269,15 @@ mod h1_tests {
             let children = &world.broad.finalize_children;
             assert_eq!(children.len(), expected.len());
             for (child, &entry) in children.iter().zip(&expected) {
-                assert_eq!((child.body, child.shape, child.flags), entry);
                 assert_eq!(
-                    world.layers.awake.proxy(child.proxy).unwrap().tight_aabb,
-                    child.bounds
+                    (
+                        child.body,
+                        child.shape,
+                        world.broad.finalize_proxy[child.body].flags & !FIN_MULTI_CHILD
+                    ),
+                    entry
                 );
+                assert_eq!(world.slab_bounds(child.shape), child.bounds);
             }
             world.validate_invariants().unwrap();
             let digest = world.state_digest(DigestMode::ExactInternal).unwrap();
@@ -1470,10 +1462,7 @@ fn compound_finalize_agrees_with_serial_pose_quarantine_and_sleep() {
             let shape = world.s.by_index(child.shape).data();
             let bounds = proxy_bounds(&expected.sim, shape, world.s.config.speculative_distance);
             assert_eq!(child.bounds, bounds);
-            assert_eq!(
-                world.layers.awake.proxy(child.proxy).unwrap().tight_aabb,
-                bounds
-            );
+            assert_eq!(world.slab_bounds(child.shape), bounds);
         }
     }
 }

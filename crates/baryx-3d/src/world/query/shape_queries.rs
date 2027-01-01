@@ -413,16 +413,16 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 continue;
             }
             tree.visit_aabb_sweep_closest(q0, d, acc.limit_f32, f.collision, simd_mode, |i| {
-                let sh = self.s.by_index(i);
-                let slot = *self.s.slots.get(sh.owner.index as usize)?;
-                if fast_all {
-                    if slot.set_index == SET_DISABLED {
-                        return None;
+                let mut limit = None;
+                self.committed_members(i, |sh| {
+                    if let Some(&slot) = self.s.slots.get(sh.owner.index as usize)
+                        && f.accepts_candidate(sh, slot, fast_all)
+                        && let Some(t) = test_leaf(&mut acc, sh, self.s.sim(slot))
+                    {
+                        limit = Some(t);
                     }
-                } else if !f.accepts(sh, slot) {
-                    return None;
-                }
-                test_leaf(&mut acc, sh, self.s.sim(slot))
+                });
+                limit
             });
         }
         if f.body_types & 1 != 0 && !self.s.chunks.entries.is_empty() && !acc.need_seam_pass {
@@ -688,12 +688,16 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             }
             for tree in self.trees(f) {
                 tree.visit_aabb_sweep_closest(q0, d, acc.limit_f32, f.collision, simd_mode, |i| {
-                    let sh = self.s.by_index(i);
-                    let slot = *self.s.slots.get(sh.owner.index as usize)?;
-                    if !f.accepts(sh, slot) {
-                        return None;
-                    }
-                    test_shape(&mut acc, sh, self.s.sim(slot))
+                    let mut limit = None;
+                    self.committed_members(i, |sh| {
+                        if let Some(&slot) = self.s.slots.get(sh.owner.index as usize)
+                            && f.accepts(sh, slot)
+                            && let Some(t) = test_shape(&mut acc, sh, self.s.sim(slot))
+                        {
+                            limit = Some(t);
+                        }
+                    });
+                    limit
                 });
             }
             if f.body_types & 1 != 0 && !self.s.chunks.entries.is_empty() {
@@ -1090,14 +1094,13 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         {
             for tree in self.trees(f) {
                 visit_bvh4_closest_point(tree, p_dvec, f.collision, &mut best_dist, |leaf, lim| {
-                    let Some(sh) = self.committed_shape(leaf.leaf_id) else {
-                        return;
-                    };
-                    if let Some(&slot) = self.s.slots.get(sh.owner.index as usize)
-                        && f.accepts(sh, slot)
-                    {
-                        test_shape(sh, self.s.sim(slot), lim);
-                    }
+                    self.committed_members(leaf.leaf_id, |sh| {
+                        if let Some(&slot) = self.s.slots.get(sh.owner.index as usize)
+                            && f.accepts(sh, slot)
+                        {
+                            test_shape(sh, self.s.sim(slot), lim);
+                        }
+                    });
                 });
             }
         }

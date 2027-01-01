@@ -798,15 +798,17 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 return Ok(());
             }
             let mut test = |i, limit: &mut f64, stop: &mut bool| {
-                let Some(sh) = self.committed_shape(i) else {
-                    return;
-                };
-                let Some(&slot) = self.s.slots.get(sh.owner.index as usize) else {
-                    return;
-                };
-                if f.accepts_candidate(sh, slot, all) {
-                    refine(&mut on_hit, sh, self.s.sim(slot), true, limit, stop);
-                }
+                self.committed_members(i, |sh| {
+                    if *stop {
+                        return;
+                    }
+                    let Some(&slot) = self.s.slots.get(sh.owner.index as usize) else {
+                        return;
+                    };
+                    if f.accepts_candidate(sh, slot, all) {
+                        refine(&mut on_hit, sh, self.s.sim(slot), true, limit, stop);
+                    }
+                });
             };
             if CLOSEST && axial.is_some() {
                 // A point for exactly representable origins, otherwise the

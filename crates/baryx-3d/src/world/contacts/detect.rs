@@ -315,7 +315,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             }
                         }
                     };
-                    tree.query_aabb_with(area, mask, mode, visit);
+                    tree.query_shapes(&s.shapes, area, mask, mode, visit);
                     if b.candidates.len() + b.wakes.pairs.len() > limit {
                         return Err(PhysicsError::CapacityExceeded);
                     }
@@ -364,20 +364,16 @@ impl<P: WorldPos3> World3dCore<P> {
         let mode = s.config.simd_mode;
         let candidates = &mut self.broad.candidates;
         candidates.clear();
-        let tight = |i: u32| {
-            let sh = s.by_index(i);
-            self.proxies_by_shape[i as usize]
-                .and_then(|p| layers.tree(sh.proxy_owner).proxy(p))
-                .map_or_else(|| s.bounds(sh), |p| p.tight_aabb)
+        let roots = spatial::Roots {
+            state: s,
+            layers,
+            proxies: &self.proxies_by_shape,
         };
         let mut accept = |a: u32, b: u32| {
-            if s.by_index(a).owner != s.by_index(b).owner && tight(a).intersects(tight(b)) {
-                if candidates.len() >= limit {
-                    return false;
-                }
-                candidates.push(PairKey::new(a, b));
-            }
-            true
+            s.by_index(a).owner == s.by_index(b).owner
+                || roots
+                    .collect(&[PairKey::new(a, b)], candidates, limit)
+                    .is_ok()
         };
         let awake = layers.awake.committed();
         if !awake.query_self_pairs_with(&mut accept)
@@ -475,6 +471,8 @@ impl<P: WorldPos3> World3dCore<P> {
             // can remain pending. Tight tests also cover stationary proxies.
             if self.layers.awake.has_pending() {
                 self.collect_tight_pairs(limit)?;
+            } else if self.layers.aggregates.any() {
+                self.refine_roots(limit, scheduler)?;
             } else {
                 let b = &mut self.broad;
                 b.compact_keys();

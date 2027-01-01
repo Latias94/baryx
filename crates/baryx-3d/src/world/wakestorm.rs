@@ -255,9 +255,11 @@ fn compound_self_overlaps_do_not_consume_pair_storage() {
     w.reserve_rollback_capacity(2, 129, 0, 4).unwrap();
     let capacity = w.broad.found.capacity();
     w.sync_queries().unwrap();
+    assert_eq!(w.layers.awake.active_count(), 1);
+    assert_eq!(w.layers.aggregates.children(id.index).count(), 128);
     for count in [128, 64, 128] {
-        for i in 0..count {
-            let proxy = w.layers.awake.active_proxy(i).unwrap();
+        for _ in 0..count {
+            let proxy = w.layers.awake.active_proxy(0).unwrap();
             w.layers.awake.mark_proxy_moved(proxy).unwrap();
         }
         w.dirty = true;

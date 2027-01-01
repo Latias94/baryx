@@ -472,42 +472,92 @@ fn live_bindings_and_proxies<P: WorldPos3>(w: &World3dCore<P>) -> Res {
     }
     check(s.chunks.tree.leaf_count() == non_empty_chunks)?;
 
-    // Validate shape -> proxy bijection and active counts across all 3 spatial layers.
-    let mut awake_count = 0usize;
-    let mut sleeping_count = 0usize;
-    let mut static_count = 0usize;
-    let span = s.shapes.len().max(w.proxies_by_shape.len());
-    for i in 0..span {
-        let sh = s.shapes.get(i);
+    // Derive expected roots independently of runtime handles. Each unique
+    // root key must cover exactly its finite children, including slab order.
+    let mut counts = [0usize; 3];
+    let mut aggregates = 0;
+    let mut covered = 0;
+    let mut finite_count = 0;
+    for i in 0..s.shapes.len().max(w.proxies_by_shape.len()) {
         let proxy = w.proxies_by_shape.get(i).copied().flatten();
-        let owner = sh
-            .filter(|sh| !sh.id.is_null())
-            .map_or(ProxyOwner::Disabled, |sh| sh.proxy_owner);
-        match (owner, proxy) {
-            (ProxyOwner::Disabled, None) => {}
-            (ProxyOwner::Awake | ProxyOwner::Sleeping | ProxyOwner::Static, Some(pid)) => {
-                let sh = sh.ok_or(BAD)?;
-                let tree = w.layers.tree(owner);
-                let p = tree.proxy(pid).ok_or(BAD)?;
-                check(
-                    p.leaf_id == i as u32
-                        && p.filter == sh.data().filter
-                        && p.tight_aabb == s.bounds(sh),
-                )?;
-                match owner {
-                    ProxyOwner::Awake => awake_count += 1,
-                    ProxyOwner::Sleeping => sleeping_count += 1,
-                    ProxyOwner::Static => static_count += 1,
-                    ProxyOwner::Disabled => {}
-                }
-            }
-            _ => return Err(BAD),
+        let Some(sh) = s
+            .shapes
+            .get(i)
+            .filter(|sh| sh.proxy_owner != ProxyOwner::Disabled)
+        else {
+            check(proxy.is_none())?;
+            continue;
+        };
+        finite_count += 1;
+        let owner = sh.proxy_owner;
+        let p = w.layers.tree(owner).proxy(proxy.ok_or(BAD)?).ok_or(BAD)?;
+        if p.leaf_id != i as u32 {
+            continue;
         }
+        counts[match owner {
+            ProxyOwner::Awake => 0,
+            ProxyOwner::Sleeping => 1,
+            ProxyOwner::Static => 2,
+            _ => return Err(BAD),
+        }] += 1;
+        let mut bounds = Aabb3::EMPTY;
+        let mut filter = CollisionFilter::NONE;
+        let mut count = 0;
+        let mut lanes = w.layers.aggregates.children(sh.owner.index);
+        let mut cursor = if owner == ProxyOwner::Static {
+            Some(sh.id)
+        } else {
+            s.sim(s.slot(sh.owner)?).head
+        };
+        while let Some(id) = cursor {
+            let child = s.shape(id)?;
+            cursor = if owner == ProxyOwner::Static {
+                None
+            } else {
+                child.next
+            };
+            if child.proxy_owner == ProxyOwner::Disabled {
+                continue;
+            }
+            check(
+                (count != 0 || child.id == sh.id)
+                    && child.proxy_owner == owner
+                    && w.proxies_by_shape.get(id.index as usize) == Some(&proxy),
+            )?;
+            let a = s.bounds(child);
+            bounds = bounds.union(a);
+            filter.memberships |= child.data().filter.memberships;
+            filter.filters |= child.data().filter.filters;
+            if w.layers.aggregates.has(sh.owner.index) {
+                check(lanes.next() == Some((id.index, a)))?;
+            }
+            count += 1;
+        }
+        let expected = if count > 1 {
+            aggregates += 1;
+            SpatialLeaf::Body(sh.owner.index)
+        } else {
+            SpatialLeaf::Shape(i as u32)
+        };
+        check(
+            count != 0
+                && (count > 1) == w.layers.aggregates.has(sh.owner.index)
+                && lanes.next().is_none()
+                && SpatialLeaf::resolve(&s.shapes, p.leaf_id) == expected
+                && p.filter == filter
+                && p.tight_aabb == bounds,
+        )?;
+        covered += count;
     }
     check(
-        awake_count == w.layers.awake.active_count()
-            && sleeping_count == w.layers.sleeping.active_count()
-            && static_count == w.layers.static_tree.active_count(),
+        covered == finite_count
+            && aggregates == w.layers.aggregates.count()
+            && counts
+                == [
+                    w.layers.awake.active_count(),
+                    w.layers.sleeping.active_count(),
+                    w.layers.static_tree.active_count(),
+                ],
     )?;
 
     // Validate ignored body pairs, mass overrides, compounds, passage tables, and sensor cache.

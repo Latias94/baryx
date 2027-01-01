@@ -354,7 +354,10 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 };
                 let target = self.s.state(s);
                 let stopped = (version != 0).then(|| (self.cutoffs[j], self.finals[j]));
-                if (!sweep_dynamics && s.body_type() == BodyType::Dynamic)
+                if (s.set_index >= FIRST_SLEEPING_SET
+                    && s.shape_count > 1
+                    && !self.s.bounds(sh).intersects(area))
+                    || (!sweep_dynamics && s.body_type() == BodyType::Dynamic)
                     || (s.body_type() == BodyType::Dynamic
                         && push.is_some_and(|h| {
                             self.s.shape(h.key.1).is_ok_and(|p| p.owner == sh.owner)
@@ -1139,7 +1142,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 // target. It is never a static wall.
                 if sweep_dynamics {
                     self.sleeping
-                        .query_aabb_with(area, da.filter, mode, |i| test(i, None));
+                        .query_shapes(&self.s.shapes, area, da.filter, mode, |i| test(i, None));
                 }
                 self.static_tree
                     .query_aabb_with(area, da.filter, mode, |i| test(i, None));
@@ -1151,7 +1154,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     .is_some_and(|a| a.intersects(area))
             {
                 self.moving.visit(
-                    self.awake,
+                    (self.awake, &self.s.shapes),
                     area,
                     da.filter,
                     mode,

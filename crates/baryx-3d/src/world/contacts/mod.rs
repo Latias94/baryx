@@ -550,9 +550,7 @@ impl Default for FinalizeProxy {
 struct FinalizeChild {
     body: usize,
     shape: u32,
-    proxy: DynamicProxyId,
     bounds: Aabb3,
-    flags: u8,
 }
 
 pub(super) struct LinkOrder {
@@ -612,6 +610,7 @@ pub(super) struct Broad {
     pub keys: Vec<PairKey>,
     pub candidates: Vec<PairKey>,
     candidate_mask: Vec<u8>,
+    pub root_runs: Vec<spatial::Run>,
     pub found: Vec<(u32, u32)>,
     pub query_chunks: Box<[Vec<(u32, u32)>]>,
     pub moved: Vec<u32>,
@@ -671,6 +670,7 @@ impl Default for Broad {
             keys: Vec::new(),
             candidates: Vec::new(),
             candidate_mask: Vec::new(),
+            root_runs: Vec::new(),
             found: Vec::new(),
             query_chunks: query_chunks.into_boxed_slice(),
             moved: Vec::new(),

@@ -80,6 +80,8 @@ pub use ingestion::BodyBatchItem3d;
 mod joints;
 mod lifecycle;
 mod shapes;
+mod spatial;
+use spatial::{SpatialLeaf, SpatialQuery};
 #[cfg(test)]
 mod tests;
 use bodies::{finite_tensor, next_indices, pooled, valid_inertia, valid_pos, validate_body};
@@ -145,6 +147,7 @@ impl ProxyOwner {
     }
 }
 pub(super) struct SpatialLayers3d {
+    aggregates: spatial::Aggregates,
     pub(super) awake: DynamicBvh4_3d,
     pub(super) sleeping: DynamicBvh4_3d,
     pub(super) static_tree: DynamicBvh4_3d,
@@ -152,6 +155,7 @@ pub(super) struct SpatialLayers3d {
 impl Default for SpatialLayers3d {
     fn default() -> Self {
         Self {
+            aggregates: Default::default(),
             awake: DynamicBvh4_3d::new(SolverConfig::default().awake_bvh_margin()),
             sleeping: DynamicBvh4_3d::new(0.),
             static_tree: DynamicBvh4_3d::new(0.),
