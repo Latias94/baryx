@@ -28,7 +28,7 @@ pub(super) fn eligible<const W: usize>(g: &IslandGroup<W>, cfg: SolverConfig) ->
             && !b.has_invalid
             && !b.bounce
             && ::core::iter::once(&b.data.first)
-                .chain(&b.data.extra[..b.data.extra_len])
+                .chain(&g.contacts.arena.extra_patches[b.data.range()])
                 .all(|p| !p.scaled && !p.has_paired && !p.has_rolling);
         let ids = if b.static_a { &b.states.1 } else { &b.states.0 };
         let mut mask = 0;
@@ -85,7 +85,9 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
         {
             g.fused = true;
         }
-        for batch in &mut g.contacts.items[..g.contacts.len] {
+        for mut work in g.contacts.work(0..g.contacts.len) {
+            let batch = &*work.batch;
+            let len = batch.len;
             if !selected(batch, g.fused_states) {
                 continue;
             }
@@ -105,7 +107,7 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
                 solve::<S, IsoMass<S>, W>(
                     s,
                     cfg,
-                    batch,
+                    &mut work,
                     &mut lanes,
                     &indices,
                     &mut g.budgets,
@@ -115,14 +117,14 @@ impl<const W: usize> SimdDispatch for IndependentStaticBatch<'_, W> {
                 solve::<S, FullMass<S>, W>(
                     s,
                     cfg,
-                    batch,
+                    &mut work,
                     &mut lanes,
                     &indices,
                     &mut g.budgets,
                     &mut g.free,
                 );
             }
-            for (v, &i) in lanes.iter_mut().zip(&indices[..batch.len]) {
+            for (v, &i) in lanes.iter_mut().zip(&indices[..len]) {
                 g.budgets[i].finish_motion(v);
                 g.states[i] = *v;
             }
@@ -156,7 +158,7 @@ fn vec_finite<S: Simd>(s: S, v: V<S>, z: X<S>) -> S::Mask {
 #[allow(clippy::too_many_arguments)]
 fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
     s: S,
-    batch: &mut Batch<W, Patches<W>>,
+    work: &mut Work<'_, W, Patches<W>>,
     state: &mut IndependentStaticState<S, C>,
     fixed: &mut ContactBody<S, C>,
     zero: V<S>,
@@ -166,12 +168,8 @@ fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
     active: &[bool; W],
     all: bool,
 ) {
-    for idx in 0..=batch.data.extra_len {
-        let c = if idx == 0 {
-            &mut batch.data.first
-        } else {
-            &mut batch.data.extra[idx - 1]
-        };
+    let batch = &mut *work.batch;
+    for (c, cold) in work.cols.patches(&mut batch.data.first) {
         if !batch.static_a {
             fixed.v = zero;
             fixed.w = zero;
@@ -182,6 +180,7 @@ fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
                     patch_warm(
                         s,
                         c,
+                        cold,
                         &mut StaticSideA,
                         &mut state.body.0,
                         step,
@@ -190,7 +189,17 @@ fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
                         step != 0,
                     );
                 } else {
-                    patch_warm(s, c, &mut state.body, fixed, step, h, active, step != 0);
+                    patch_warm(
+                        s,
+                        c,
+                        cold,
+                        &mut state.body,
+                        fixed,
+                        step,
+                        h,
+                        active,
+                        step != 0,
+                    );
                 }
             }
             Pass::Push => {
@@ -198,6 +207,7 @@ fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
                     patch_push(
                         s,
                         c,
+                        cold,
                         &mut StaticSideA,
                         &mut state.body.0,
                         h,
@@ -207,7 +217,18 @@ fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
                         step != 0,
                     );
                 } else {
-                    patch_push(s, c, &mut state.body, fixed, h, cfg, active, all, step != 0);
+                    patch_push(
+                        s,
+                        c,
+                        cold,
+                        &mut state.body,
+                        fixed,
+                        h,
+                        cfg,
+                        active,
+                        all,
+                        step != 0,
+                    );
                 }
             }
             Pass::Relax => {
@@ -215,6 +236,7 @@ fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
                     patch_relax(
                         s,
                         c,
+                        cold,
                         &mut StaticSideA,
                         &mut state.body.0,
                         h,
@@ -224,7 +246,18 @@ fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
                         true,
                     );
                 } else {
-                    patch_relax(s, c, &mut state.body, fixed, h, cfg, active, all, true);
+                    patch_relax(
+                        s,
+                        c,
+                        cold,
+                        &mut state.body,
+                        fixed,
+                        h,
+                        cfg,
+                        active,
+                        all,
+                        true,
+                    );
                 }
             }
             Pass::Finish => {
@@ -232,6 +265,7 @@ fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
                     patch_finish(
                         s,
                         c,
+                        cold,
                         &mut StaticSideA,
                         &mut state.body.0,
                         1,
@@ -240,7 +274,7 @@ fn run_contact_pass<S: Simd, C: ContactMass<S>, const W: usize, const PASS: u8>(
                         true,
                     );
                 } else {
-                    patch_finish(s, c, &mut state.body, fixed, 1, cfg, active, true);
+                    patch_finish(s, c, cold, &mut state.body, fixed, 1, cfg, active, true);
                 }
             }
             Pass::Propagate => {}
@@ -263,13 +297,18 @@ fn integrate_and_refresh_step<S: Simd, C: ContactMass<S>, const W: usize>(
     indices: &[usize; W],
     initial: Option<(V<S>, X<S>, M<S>)>,
     current: &mut M<S>,
-    batch: &mut Batch<W, Patches<W>>,
+    work: &mut Work<'_, W, Patches<W>>,
     state: &mut IndependentStaticState<S, C>,
     lanes: &mut [BodyState3d; W],
     budgets: &mut [Budget],
 ) {
     let z = X::splat(s, 0.);
-    let mass = if batch.static_a { &batch.b } else { &batch.a };
+    let batch = &mut *work.batch;
+    let mass = if batch.static_a {
+        batch.b.with_extra(&work.masses[1])
+    } else {
+        batch.a.with_extra(&work.masses[0])
+    };
     let body = &mut state.body.0;
     let mut changed = [false; W];
     // This bound lies strictly inside every default linear and rigid
@@ -300,7 +339,7 @@ fn integrate_and_refresh_step<S: Simd, C: ContactMass<S>, const W: usize>(
             changed[k] = budgets[i].integrate_position(&mut lanes[k]);
         }
         let previous = body.m;
-        *body = ContactBody::gather(s, mass, lanes, true);
+        *body = ContactBody::gather(s, &mass, lanes, true);
         body.m = previous;
         X::load::<W>(s, |k| u8::from(changed[k]) as f32).gt(z)
     };
@@ -345,7 +384,7 @@ fn integrate_and_refresh_step<S: Simd, C: ContactMass<S>, const W: usize>(
             .data
             .first
             .refresh_static(s, response, mask, &changed, &state.basis);
-        for extra in &mut batch.data.extra[..batch.data.extra_len] {
+        for extra in &mut *work.cols.extra {
             let extra_basis = extra.static_basis(s, batch.static_a);
             extra.refresh_static(s, response, mask, &changed, &extra_basis);
         }
@@ -356,20 +395,25 @@ fn integrate_and_refresh_step<S: Simd, C: ContactMass<S>, const W: usize>(
 fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
     s: S,
     cfg: SolverConfig,
-    batch: &mut Batch<W, Patches<W>>,
+    work: &mut Work<'_, W, Patches<W>>,
     lanes: &mut [BodyState3d; W],
     indices: &[usize; W],
     budgets: &mut [Budget],
     free: &mut [(Vec3, Vec3)],
 ) {
+    let batch = &*work.batch;
     let live = &indices[..batch.len];
     let active = from_fn(|i| i < batch.len);
     let all = batch.len == W;
     let h = batch.h.read(s);
     let one = X::splat(s, 1.);
-    let mass = if batch.static_a { &batch.b } else { &batch.a };
+    let mass = if batch.static_a {
+        batch.b.with_extra(&work.masses[1])
+    } else {
+        batch.a.with_extra(&work.masses[0])
+    };
     let mut state = IndependentStaticState {
-        body: DynSideA(ContactBody::<S, C>::gather(s, mass, lanes, true)),
+        body: DynSideA(ContactBody::<S, C>::gather(s, &mass, lanes, true)),
         dv: V::load::<W>(s, |i| budgets[indices[i]].linear) * h,
         damping: one / (one + h * X::load::<W>(s, |i| budgets[indices[i]].linear_damping)),
         basis: batch.data.first.static_basis(s, batch.static_a),
@@ -382,7 +426,10 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
         p: zero,
         q: zero,
         qw: one,
-        m: C::read(s, &Mass::<W>::default()),
+        m: C::read(
+            s,
+            &MassBase::<W>::default().with_extra(&MassExtra::default()),
+        ),
     };
     let Rate { steps, iters } = batch.rate[0];
     let cap = X::splat(s, ::core::f32::consts::FRAC_PI_2) / h;
@@ -433,7 +480,7 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
         // Move the vector value through the existing side policy. The static
         // endpoint has zero inverse mass and an identity rotation throughout.
         run_contact_pass::<S, C, W, { Pass::Warm as u8 }>(
-            s, batch, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
+            s, work, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
         );
         // Preserve the same exceptional-lane quarantine as the shared path.
         if step == 0
@@ -443,13 +490,18 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
             )))
         {
             state.body.0.scatter(lanes, &active, all);
-            sanitize(&mut lanes[..batch.len]);
-            let mass = if batch.static_a { &batch.b } else { &batch.a };
-            state.body.0 = ContactBody::gather(s, mass, lanes, true);
+            sanitize(&mut lanes[..work.batch.len]);
+            let batch = &*work.batch;
+            let mass = if batch.static_a {
+                batch.b.with_extra(&work.masses[1])
+            } else {
+                batch.a.with_extra(&work.masses[0])
+            };
+            state.body.0 = ContactBody::gather(s, &mass, lanes, true);
         }
         for _ in 0..iters {
             run_contact_pass::<S, C, W, { Pass::Push as u8 }>(
-                s, batch, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
+                s, work, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
             );
         }
         integrate_and_refresh_step(
@@ -465,18 +517,18 @@ fn solve<S: Simd, C: ContactMass<S>, const W: usize>(
             indices,
             initial,
             &mut current,
-            batch,
+            work,
             &mut state,
             lanes,
             budgets,
         );
         for _ in 0..iters {
             run_contact_pass::<S, C, W, { Pass::Relax as u8 }>(
-                s, batch, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
+                s, work, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
             );
         }
         run_contact_pass::<S, C, W, { Pass::Finish as u8 }>(
-            s, batch, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
+            s, work, &mut state, &mut fixed, zero, step, h, cfg, &active, all,
         );
     }
     state.body.0.scatter(lanes, &active, all);

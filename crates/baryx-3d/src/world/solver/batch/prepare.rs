@@ -1,6 +1,6 @@
 use super::*;
 
-impl<const W: usize, D: Rows<W>> Batch<W, D> {
+impl<const W: usize, D: Rows<W>> Work<'_, W, D> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::world::solver) fn prepare<P: WorldPos3, const CUSTOM: bool>(
         &mut self,
@@ -13,7 +13,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         endpoint: &mut impl FnMut(BodySlot, &BodySim3d<P>) -> (SlimBody, Rigid),
     ) -> Res<bool> {
         let mut modified = false;
-        let batch = self;
+        let batch = &mut *self.batch;
         let kind = D::KIND;
         if rebuild {
             batch.states = ([0; W], [0; W]);
@@ -25,20 +25,26 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         batch.static_a = batch.len > 0;
         batch.static_b = batch.len > 0;
         batch.isotropic = batch.len > 0;
-        match batch.data.view() {
-            View::Contact(p) => {
-                p.first.reset(batch.len)?;
-                for patch in &mut p.extra[..p.extra_len] {
-                    patch.reset(0)?;
+        match batch.data.view(&mut self.cols) {
+            View::Contact(p, cols) => {
+                p.first.reset(cols.first, batch.len)?;
+                for (patch, cold) in cols.extra.iter_mut().zip(cols.cold) {
+                    patch.reset(cold, 0)?;
                 }
             }
-            View::Spherical(j) => j.reset(batch.len),
-            View::Joint(j) => j.anchors.reset(batch.len),
+            View::Spherical(j, cols) => {
+                cols.peaks.any = false;
+                j.reset(cols.soft, batch.len);
+            }
+            View::Joint(j, cols) => {
+                cols.peaks.any = false;
+                j.anchors.reset(cols.soft, batch.len);
+            }
         }
         if batch.len < W {
             for i in batch.len..W {
-                batch.a.set_zero(i);
-                batch.b.set_zero(i);
+                batch.a.set(&mut self.masses[0], i, &Rigid::default());
+                batch.b.set(&mut self.masses[1], i, &Rigid::default());
                 batch.h.0[i] = 1.;
                 batch.rate[i] = Rate::default();
             }
@@ -63,22 +69,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             batch.static_a &= pa.is_static;
             batch.static_b &= pb.is_static;
             batch.isotropic &= pa.isotropic && pb.isotropic;
-            batch.a.try_set_fast(
-                i,
-                &a,
-                pa.isotropic
-                    && !(prep.has_rotating
-                        && sa.set_index == SET_AWAKE
-                        && budget[sa.local_index as usize].rotating),
-            )?;
-            batch.b.try_set_fast(
-                i,
-                &b,
-                pb.isotropic
-                    && !(prep.has_rotating
-                        && sb.set_index == SET_AWAKE
-                        && budget[sb.local_index as usize].rotating),
-            )?;
+            batch.a.set(&mut self.masses[0], i, &a);
+            batch.b.set(&mut self.masses[1], i, &b);
             let rate = budget[owners(sa, sb).0[0] as usize];
             batch.h.0[i] = rate.h;
             batch.rate[i] = Rate {
@@ -94,7 +86,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 frame.local_anchor_a -= ba.center;
                 frame.local_anchor_b -= bb.center;
                 let warm_scale = policy::warm_scale(rate.h, l.cache.last_h);
-                if let View::Spherical(j) = batch.data.view() {
+                if let View::Spherical(j, cols) = batch.data.view(&mut self.cols) {
                     let linear = if !s.config.enable_warm_starting || l.cache.linear == Vec3::ZERO {
                         Vec3::ZERO
                     } else if warm_scale == 1.0 {
@@ -104,11 +96,11 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     };
                     j.isotropic =
                         (i == 0 || j.isotropic) && pa.iso_inv_i >= 0. && pb.iso_inv_i >= 0.;
-                    j.set_peak(i, breakage::Peak::new(d))?;
-                    if !j.prepare_spherical(i, &a, &b, base, frame, linear, d, rate.h)? {
+                    cols.peaks.set(i, breakage::Peak::new(d));
+                    if !j.prepare_spherical(cols.soft, i, &a, &b, base, frame, linear, d, rate.h)? {
                         batch.invalid[i] = true;
                         batch.has_invalid = true;
-                        j.try_set(i, &Joint::default())?;
+                        j.try_set(cols.soft, i, &Joint::default())?;
                     }
                     continue;
                 }
@@ -167,11 +159,11 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     batch.has_invalid = true;
                     joint = Joint::default();
                 }
-                match batch.data.view() {
-                    View::Joint(j) => {
+                match batch.data.view(&mut self.cols) {
+                    View::Joint(j, cols) => {
                         j.kind = Kind::joint(*d);
-                        j.anchors.set_peak(i, peak)?;
-                        j.anchors.try_set(i, &joint)?;
+                        cols.peaks.set(i, peak);
+                        j.anchors.try_set(cols.soft, i, &joint)?;
                         j.joint[i] = joint;
                         j.a[i] = a.rotation;
                         j.b[i] = b.rotation;
@@ -335,13 +327,14 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                             }
                         }
                     }
-                    let apply_edit = |patch: &mut Patch<W>| -> Res {
+                    let apply_edit = |patch: &mut Patch<W>, cold: &mut PatchCold<W>| -> Res {
                         if let Some(edit) = edit
                             && (disabled != 0
                                 || edit.surface_motion != SurfaceMotion3d::default()
                                 || !edit.mass_scale.is_identity())
                         {
                             patch.apply_edit(
+                                cold,
                                 i,
                                 edit,
                                 if sample_second { bb } else { ba },
@@ -398,10 +391,11 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                             shapes,
                             (Shape3d::HalfSpace(_), _) | (_, Shape3d::HalfSpace(_))
                         )
-                        && let View::Contact(data) = batch.data.view()
+                        && let View::Contact(data, cols) = batch.data.view(&mut self.cols)
                     {
                         finite(friction.is_finite())?;
                         data.first.prepare_direct(
+                            cols.first,
                             i,
                             m,
                             &a,
@@ -417,7 +411,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                             w_spin,
                             s.config.simd_mode,
                         )?;
-                        apply_edit(&mut data.first)?;
+                        apply_edit(&mut data.first, cols.first)?;
                         continue;
                     }
                     let mut c = Contact {
@@ -505,14 +499,14 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         }
                     }
                     batch.bounce |= c.restitution > 0.;
-                    if let View::Contact(p) = batch.data.view() {
-                        let patch = if column == 0 {
-                            &mut p.first
+                    if let View::Contact(p, cols) = batch.data.view(&mut self.cols) {
+                        let (patch, cold) = if column == 0 {
+                            (&mut p.first, cols.first)
                         } else {
-                            &mut p.extra[column - 1]
+                            (&mut cols.extra[column - 1], &mut cols.cold[column - 1])
                         };
-                        patch.pack(i, &c)?;
-                        apply_edit(patch)?;
+                        patch.pack(cold, i, &c)?;
+                        apply_edit(patch, cold)?;
                     }
                 }
             }

@@ -553,8 +553,8 @@ where
         }
         let mut endpoint = prep.batch_endpoints();
         macro_rules! prepare {
-            ($storage:ident) => {
-                for batch in &mut self.$storage.items[..self.$storage.len] {
+            ($storage:ident,$bind:ident) => {
+                for mut batch in self.$storage.$bind(0..self.$storage.len) {
                     if !broad.override_pool.is_empty() {
                         self.modified |= batch.prepare::<P, true>(
                             s,
@@ -585,9 +585,9 @@ where
         }
         // Only groups that consume an override must opt out of the fused solver.
         self.modified = false;
-        prepare!(contacts);
-        prepare!(spherical);
-        prepare!(joints);
+        prepare!(contacts, work);
+        prepare!(spherical, anchor_work);
+        prepare!(joints, anchor_work);
         <Width<W> as LaneDispatch<W>>::solve_island_group(level, self, cfg, paths, sample);
         Ok(())
     }
@@ -658,24 +658,30 @@ fn solve_prepared<const W: usize>(
             }
         }
         if rotated {
-            <Width<W> as LaneDispatch<W>>::refresh_contacts(
-                level,
-                &group.budgets,
-                &mut group.contacts.items[..group.contacts.len],
-                step + 1,
-            );
-            <Width<W> as LaneDispatch<W>>::refresh_spherical(
-                level,
-                &group.budgets,
-                &mut group.spherical.items[..group.spherical.len],
-                step + 1,
-            );
-            <Width<W> as LaneDispatch<W>>::refresh_joints(
-                level,
-                &group.budgets,
-                &mut group.joints.items[..group.joints.len],
-                step + 1,
-            );
+            for mut work in group.contacts.work(0..group.contacts.len) {
+                <Width<W> as LaneDispatch<W>>::refresh_contacts(
+                    level,
+                    &group.budgets,
+                    ::core::slice::from_mut(&mut work),
+                    step + 1,
+                );
+            }
+            for mut work in group.spherical.anchor_work(0..group.spherical.len) {
+                <Width<W> as LaneDispatch<W>>::refresh_spherical(
+                    level,
+                    &group.budgets,
+                    ::core::slice::from_mut(&mut work),
+                    step + 1,
+                );
+            }
+            for mut work in group.joints.anchor_work(0..group.joints.len) {
+                <Width<W> as LaneDispatch<W>>::refresh_joints(
+                    level,
+                    &group.budgets,
+                    ::core::slice::from_mut(&mut work),
+                    step + 1,
+                );
+            }
         }
         for i in 0..iters {
             run_pass(level, group, Pass::Relax, step, i, cfg, paths);
@@ -719,14 +725,14 @@ impl<const W: usize, const PASS: u8> SimdDispatch for LocalPass<'_, W, PASS> {
         for r in &g.runs {
             let range = r.first..r.end;
             if r.kind == Kind::Contact {
-                for b in &mut g.contacts.items[range] {
-                    if independent_static::selected(b, g.fused_states) {
+                for mut b in g.contacts.work(range) {
+                    if independent_static::selected(b.batch, g.fused_states) {
                         continue;
                     }
-                    let (mut x, mut y) = (io(b.states.0), io(b.states.1));
+                    let (mut x, mut y) = (io(b.batch.states.0), io(b.batch.states.1));
                     macro_rules! contact {
                         ($mass:ty) => {
-                            if b.static_a {
+                            if b.batch.static_a {
                                 b.run_contact::<S, $mass, StaticSideA, PASS, _, _>(
                                     s,
                                     &mut DummyIo,
@@ -742,7 +748,7 @@ impl<const W: usize, const PASS: u8> SimdDispatch for LocalPass<'_, W, PASS> {
                             }
                         };
                     }
-                    if b.isotropic {
+                    if b.batch.isotropic {
                         contact!(IsoMass<S>);
                     } else {
                         contact!(FullMass<S>);
@@ -751,11 +757,11 @@ impl<const W: usize, const PASS: u8> SimdDispatch for LocalPass<'_, W, PASS> {
             } else if PASS != Pass::Finish as u8 && PASS != Pass::Propagate as u8 {
                 macro_rules! joints {
                     ($storage:ident) => {
-                        for b in &mut g.$storage.items[range] {
+                        for mut b in g.$storage.anchor_work(range) {
                             b.run(
                                 s,
-                                &mut io(b.states.0),
-                                &mut io(b.states.1),
+                                &mut io(b.batch.states.0),
+                                &mut io(b.batch.states.1),
                                 pass,
                                 step,
                                 iter,

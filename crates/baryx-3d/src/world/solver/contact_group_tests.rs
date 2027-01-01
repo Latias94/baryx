@@ -81,16 +81,19 @@ fn flipped_children_keep_warm_vectors_materials_and_events_in_shape_order() {
             assert_eq!(groups.edges.len(), 1);
             let edge = &groups.edges[0];
             assert_eq!(edge.patches, 4);
-            let batch = &w.solver.w4.islands.groups[0].contacts.items[0];
+            let storage = &w.solver.w4.islands.groups[0].contacts;
+            let batch = &storage.items[0];
+            let extra = &storage.arena.extra_patches[batch.data.range()];
+            let cold = &storage.arena.extra_cold[batch.data.range()];
             assert_eq!(batch.len, 1);
             assert_eq!(batch.data.first.friction.0[0], 0.25);
-            assert_eq!(batch.data.extra[0].friction.0[0], 0.75);
-            assert_eq!(batch.data.extra[1].friction.0[0], 1.);
-            let edited = batch.data.extra[0].cold.as_deref().unwrap();
+            assert_eq!(extra[0].friction.0[0], 0.75);
+            assert_eq!(extra[1].friction.0[0], 1.);
+            let edited = &cold[0];
             assert_eq!(edited.restitution.0[0], 0.2);
             assert_eq!(edited.mass_scale[0].0[0], 0.75);
             assert_eq!(edited.inertia_scale[1].0[0], 1.);
-            assert!(!batch.data.extra[1].scaled);
+            assert!(!extra[1].scaled);
             if step == 0 {
                 assert!(
                     w.events
@@ -112,10 +115,19 @@ fn flipped_children_keep_warm_vectors_materials_and_events_in_shape_order() {
                 let patch = if m.first_patch == 0 {
                     &batch.data.first
                 } else {
-                    &batch.data.extra[m.first_patch - 1]
+                    &extra[m.first_patch - 1]
                 };
                 let mut expected = Warm::default();
-                assert!(patch.write_warm(0, batch.h.0[0], &mut expected));
+                assert!(patch.write_warm(
+                    if m.first_patch == 0 {
+                        &storage.arena.first_cold[0]
+                    } else {
+                        &cold[m.first_patch - 1]
+                    },
+                    0,
+                    batch.h.0[0],
+                    &mut expected
+                ));
                 assert_eq!(cache.lambda, expected.lambda);
                 assert_eq!(cache.spin, expected.spin);
                 let sign = if m.flipped { -1. } else { 1. };
@@ -182,7 +194,7 @@ fn child_growth_and_shrink_repack_but_reuse_color() {
         assert_eq!(pack.islands.groups[0].contacts.active, 1);
         assert_eq!(
             pack.islands.groups[0].contacts.items[0].data.extra_len,
-            limit as usize - 1
+            limit as u16 - 1
         );
         assert_eq!(pack.islands.contact_order.len(), limit as usize);
         for (index, &k) in pack.islands.contact_order.iter().enumerate() {
@@ -339,7 +351,7 @@ fn global_colors_split_singletons_and_keep_overflow_members_together() {
     assert!(!world.solver.graph.dynamic_overflow().contacts.is_empty());
     for b in &pack.contacts.items[..pack.contacts.len] {
         for &id in &b.ids[..b.len] {
-            assert_eq!(edges[id].patches, 1 + b.data.extra_len);
+            assert_eq!(edges[id].patches, 1 + usize::from(b.data.extra_len));
         }
         if b.data.extra_len == 5 {
             assert_eq!(b.len, 1);
@@ -419,7 +431,9 @@ fn twelve_patch_buffer_and_cold_allocation_failures_are_retryable() {
         w.step(DT).unwrap();
         let data = &w.solver.w4.islands.groups[0].contacts.items[0].data;
         assert_eq!(data.extra_len, 11);
-        assert!(data.extra.iter().all(|p| p.cold.is_some()));
+        let arena = &w.solver.w4.islands.groups[0].contacts.arena;
+        assert_eq!(arena.extra_patches[data.range()].len(), 11);
+        assert_eq!(arena.extra_cold[data.range()].len(), 11);
     }
 }
 
@@ -535,6 +549,7 @@ fn sliding_compound_reuses_one_extra_buffer_without_allocating() {
     };
     add(&mut w, 0., 12);
     let mut address = None;
+    let mut cold_address = None;
     for slot in 0..=32 {
         if slot > 0 {
             for i in 0..4 {
@@ -545,19 +560,12 @@ fn sliding_compound_reuses_one_extra_buffer_without_allocating() {
         let storage = &mut w.solver.w4.contacts;
         let data = &storage.items[slot].data;
         assert_eq!(data.extra_len, 11);
-        assert_eq!(
-            *address.get_or_insert(data.extra.as_ptr()),
-            data.extra.as_ptr()
-        );
-        assert!(
-            storage
-                .items
-                .iter()
-                .map(|b| b.data.extra.capacity())
-                .chain(storage.extra_pool.idle.iter().map(Vec::capacity))
-                .sum::<usize>()
-                <= 22
-        );
+        let hot = storage.arena.extra_patches[data.range()].as_ptr();
+        let cold = storage.arena.extra_cold[data.range()].as_ptr();
+        assert_eq!(*address.get_or_insert(hot), hot);
+        assert_eq!(*cold_address.get_or_insert(cold), cold);
+        assert!(storage.arena.extra_patches.capacity() <= 22);
+        assert!(storage.arena.extra_cold.capacity() <= 22);
         let before = COUNTER.counts();
         // Isolate the layout cost of moving the compound lane from the
         // unrelated allocations needed to create bodies and new batches.
@@ -571,7 +579,12 @@ fn sliding_compound_reuses_one_extra_buffer_without_allocating() {
                     .layout(&w.solver.prepared.topology.groups.edges)
                     .unwrap();
                 assert_eq!(storage.items[target].data.extra_len, 11);
-                assert_eq!(Some(storage.items[target].data.extra.as_ptr()), address);
+                let span = storage.items[target].data.range();
+                assert_eq!(
+                    Some(storage.arena.extra_patches[span.clone()].as_ptr()),
+                    address
+                );
+                assert_eq!(Some(storage.arena.extra_cold[span].as_ptr()), cold_address);
             }
         }
         if isolated {
@@ -730,11 +743,7 @@ fn persistent_refresh_failure_restores_warm_impulses() {
     let pair = w.s.contacts.pairs[0];
     let [a, b] = pair.shapes;
     let impulse = w.contact_impulse(a, b, 0).unwrap();
-    // Drop just the derived column to force its lazy allocation on a reused plan.
-    w.solver.w4.islands.groups[0].contacts.items[0]
-        .data
-        .first
-        .cold = Default::default();
+    w.solver.w4.islands.groups[0].contacts.arena.first_cold = Vec::new();
     fail_next(Fault::Cold);
     assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
     assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);

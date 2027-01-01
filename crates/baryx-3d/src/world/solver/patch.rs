@@ -1,37 +1,4 @@
 use super::*;
-// One out-of-line column. Never publish an element until its backing store exists.
-#[derive(Default)]
-pub(super) struct FallibleSlot<T>(Vec<T>);
-impl<T: Default> FallibleSlot<T> {
-    #[inline]
-    pub(super) fn try_get_or_init(&mut self) -> Res<&mut T> {
-        if self.0.is_empty() {
-            self.allocate()?;
-        }
-        self.0.first_mut().ok_or(BAD)
-    }
-    #[cold]
-    fn allocate(&mut self) -> Res {
-        let count = 1;
-        #[cfg(test)]
-        let count = requested(Fault::Cold, count);
-        self.0
-            .try_reserve_exact(count)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        self.0.push(T::default());
-        Ok(())
-    }
-    pub(super) fn as_deref(&self) -> Option<&T> {
-        self.0.first()
-    }
-    pub(super) fn as_deref_mut(&mut self) -> Option<&mut T> {
-        self.0.first_mut()
-    }
-    pub(super) fn is_some(&self) -> bool {
-        !self.0.is_empty()
-    }
-}
-
 // Batch storage is backend-independent SoA. Only the dispatch-local values
 // below contain native vector types. Tails have zero inverse mass and load.
 #[derive(Clone, Copy)]
@@ -152,14 +119,12 @@ pub(super) struct Patch<const W: usize> {
     pub(super) has_speed: bool,
     pub(super) scaled: bool,
     pub(super) disabled: [u8; MAX_SIMD_LANES],
-    // Cold columns kept out-of-line so hot contact batches stay compact in L2/L3.
-    // Lazily allocated once and retained across ticks for zero steady-state allocs.
-    pub(super) cold: FallibleSlot<PatchCold<W>>,
 }
 impl<const W: usize> Patch<W> {
     // Both prepare paths use the same packed basis and weighted contact centre.
     pub(super) fn apply_edit<P: WorldPos3>(
         &mut self,
+        cold: &mut PatchCold<W>,
         i: usize,
         edit: &SolverContact3d,
         body: &BodySim3d<P>,
@@ -167,7 +132,6 @@ impl<const W: usize> Patch<W> {
     ) -> Res {
         let scale = edit.mass_scale;
         if !scale.is_identity() {
-            let cold = self.cold.try_get_or_init()?;
             if !self.scaled {
                 cold.mass_scale = [Column([1.; W]); 2];
                 cold.inertia_scale = cold.mass_scale;
@@ -192,7 +156,6 @@ impl<const W: usize> Patch<W> {
             )?;
             let u = self.u.get(i);
             let v = self.normal.get(i).cross(u).flush_subnormal();
-            let cold = self.cold.try_get_or_init()?;
             cold.speed.0[i] = flush_subnormal_f32(edit.tangent_velocity + u.dot(velocity));
             cold.speed_v.0[i] = flush_subnormal_f32(v.dot(velocity));
             cold.spin_speed.0[i] = spin;
@@ -294,6 +257,7 @@ impl<const W: usize> Patch<W> {
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(super) fn refresh_mass<S: Simd>(
         &mut self,
+        cold: &mut PatchCold<W>,
         s: S,
         mut a: Option<FullMass<S>>,
         mut b: Option<FullMass<S>>,
@@ -314,9 +278,7 @@ impl<const W: usize> Patch<W> {
                 _ => {}
             }
         }
-        if self.scaled
-            && let Some(cold) = self.cold.as_deref()
-        {
+        if self.scaled {
             if let Some(m) = a {
                 a = Some(m.scaled(cold.mass_scale[0].read(s), cold.inertia_scale[0].read(s)));
             }
@@ -439,7 +401,6 @@ impl<const W: usize> Patch<W> {
             self.tangent_mass_xy.0[i] = tm.xy;
             self.tangent_mass_yy.0[i] = tm.yy;
             if let Some(roll) = &rolling
-                && let Some(cold) = self.cold.as_deref_mut()
                 && (cold.rolling.0[i] > 0. || cold.roll.get(i) != Vec3::ZERO)
             {
                 let rm = roll(i);
@@ -463,21 +424,19 @@ impl<const W: usize> Patch<W> {
             }
             if self.has_balanced || s.any_true(s.mask_and(live, balanced)) {
                 // Paired lanes reserve this column before integration.
-                let col = &mut self
-                    .cold
-                    .as_deref_mut()
-                    .expect("prepared paired column")
-                    .balanced;
+                let col = &mut cold.balanced;
                 col.store(s, one.when(balanced, z).when(live, col.read(s)));
                 self.has_balanced = true;
             }
         }
     }
     #[inline(always)]
-    pub(super) fn record_point_speeds<S: Simd>(&mut self, speeds: &[X<S>; 4], active: &[bool; W]) {
-        let Some(cold) = self.cold.as_deref_mut() else {
-            return;
-        };
+    pub(super) fn record_point_speeds<S: Simd>(
+        &mut self,
+        cold: &mut PatchCold<W>,
+        speeds: &[X<S>; 4],
+        active: &[bool; W],
+    ) {
         let count = self.max_points;
         for (k, sp) in speeds.iter().enumerate().take(count) {
             let inc = policy::impact_speed(*sp, cold.force_delta[k].read(sp.0)).lanes::<W>();
@@ -489,8 +448,8 @@ impl<const W: usize> Patch<W> {
             }
         }
     }
-    pub(super) fn reset(&mut self, len: usize) -> Res {
-        if let Some(cold) = self.cold.as_deref_mut() {
+    pub(super) fn reset(&mut self, cold: &mut PatchCold<W>, len: usize) -> Res {
+        {
             if self.has_balanced {
                 cold.balanced = Default::default();
             }
@@ -555,19 +514,24 @@ impl<const W: usize> Patch<W> {
         // pack writes every hot column, including unused points. Only inactive
         // lanes lack a new contact. Clear them before any wide predicate.
         for i in len..W {
-            self.pack(i, &Contact::default())?;
+            self.pack(cold, i, &Contact::default())?;
         }
         Ok(())
     }
     #[inline]
-    fn pack_soft(&mut self, i: usize, count: usize, soft: Softness) -> Res {
+    fn pack_soft(
+        &mut self,
+        cold: &mut PatchCold<W>,
+        i: usize,
+        count: usize,
+        soft: Softness,
+    ) -> Res {
         if count > 0 {
             let soft_arr = [soft.bias_rate, soft.mass_scale, soft.impulse_scale];
             if !self.has_soft {
                 self.soft_scalar = soft_arr;
                 self.has_soft = true;
             } else if self.uniform_soft && soft_arr != self.soft_scalar {
-                let cold = self.cold.try_get_or_init()?;
                 cold.soft_bias_rate = Column([self.soft_scalar[0]; W]);
                 cold.soft_mass_scale = Column([self.soft_scalar[1]; W]);
                 cold.soft_impulse_scale = Column([self.soft_scalar[2]; W]);
@@ -576,14 +540,11 @@ impl<const W: usize> Patch<W> {
                 cold.soft_impulse_scale.0[i] = soft_arr[2];
                 self.uniform_soft = false;
             } else if !self.uniform_soft {
-                let cold = self.cold.try_get_or_init()?;
                 cold.soft_bias_rate.0[i] = soft_arr[0];
                 cold.soft_mass_scale.0[i] = soft_arr[1];
                 cold.soft_impulse_scale.0[i] = soft_arr[2];
             }
-        } else if !self.uniform_soft
-            && let Some(cold) = self.cold.as_deref_mut()
-        {
+        } else if !self.uniform_soft {
             cold.soft_bias_rate.0[i] = 0.;
             cold.soft_mass_scale.0[i] = 0.;
             cold.soft_impulse_scale.0[i] = 0.;
@@ -596,6 +557,7 @@ impl<const W: usize> Patch<W> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_direct(
         &mut self,
+        cold: &mut PatchCold<W>,
         i: usize,
         m: &Manifold3d,
         a: &Rigid,
@@ -729,9 +691,8 @@ impl<const W: usize> Patch<W> {
         self.tangent_mass_yy.0[i] = tm.yy;
         self.center_ra.set(i, ra);
         self.center_rb.set(i, rb);
-        self.pack_soft(i, count, soft)?;
+        self.pack_soft(cold, i, count, soft)?;
         if paired {
-            let cold = self.cold.try_get_or_init()?;
             self.has_paired = true;
             self.paired.0[i] = 1.;
             if linear > 0.
@@ -744,7 +705,7 @@ impl<const W: usize> Patch<W> {
         }
         Ok(())
     }
-    pub(super) fn pack(&mut self, i: usize, c: &Contact) -> Res {
+    pub(super) fn pack(&mut self, cold: &mut PatchCold<W>, i: usize, c: &Contact) -> Res {
         self.peak.0[i] = 0.;
         self.substep_peak.0[i] = 0.;
         self.friction.0[i] = c.friction;
@@ -756,7 +717,6 @@ impl<const W: usize> Patch<W> {
         let rolling = c.rolling != 0. || c.roll != Vec3::ZERO;
         let skin = c.rad_a > 0. || c.rad_b > 0.;
         if measure || c.restitution > 0. || c.speed != 0. || c.twist != 0. || rolling || skin {
-            let cold = self.cold.try_get_or_init()?;
             if measure {
                 let mut max_inc = 0.0;
                 for k in 0..4 {
@@ -804,8 +764,8 @@ impl<const W: usize> Patch<W> {
         }
         let patch_twist = c.count > 1 && c.friction > 0.;
         self.resistance |= rolling || c.twist != 0. || c.spin != 0. || patch_twist;
-        self.pack_mass(i, c)?;
-        self.pack_soft(i, c.count, c.soft)?;
+        self.pack_mass(cold, i, c)?;
+        self.pack_soft(cold, i, c.count, c.soft)?;
         self.normal.set(i, c.normal);
         self.u.set(i, c.u);
         self.tangent_u.0[i] = flush_subnormal_f32(c.u.dot(c.tangent));
@@ -821,19 +781,15 @@ impl<const W: usize> Patch<W> {
         }
         Ok(())
     }
-    pub(super) fn pack_mass(&mut self, i: usize, c: &Contact) -> Res {
+    pub(super) fn pack_mass(&mut self, cold: &mut PatchCold<W>, i: usize, c: &Contact) -> Res {
         self.spin_mass.0[i] = c.spin_mass;
         if c.balanced {
-            let cold = self.cold.try_get_or_init()?;
             cold.balanced.0[i] = 1.;
             self.has_balanced = true;
-        } else if self.has_balanced
-            && let Some(cold) = self.cold.as_deref_mut()
-        {
+        } else if self.has_balanced {
             cold.balanced.0[i] = 0.;
         }
         if c.paired {
-            self.cold.try_get_or_init()?;
             self.has_paired = true;
             self.paired.0[i] = 1.;
             for (dst, &val) in self.coupling.iter_mut().zip(&c.coupling) {
@@ -848,9 +804,7 @@ impl<const W: usize> Patch<W> {
         self.tangent_mass_xx.0[i] = c.tangent_mass.xx;
         self.tangent_mass_xy.0[i] = c.tangent_mass.xy;
         self.tangent_mass_yy.0[i] = c.tangent_mass.yy;
-        if self.has_rolling
-            && let Some(cold) = self.cold.as_deref_mut()
-        {
+        if self.has_rolling {
             cold.roll_mass_xx.0[i] = c.roll_mass.xx;
             cold.roll_mass_xy.0[i] = c.roll_mass.xy;
             cold.roll_mass_yy.0[i] = c.roll_mass.yy;
@@ -871,9 +825,8 @@ impl<const W: usize> PointColumns<W> {
 }
 
 impl<const W: usize> Patch<W> {
-    pub(super) fn write_warm(&self, i: usize, h: f32, w: &mut Warm) -> bool {
-        w.bounced =
-            self.has_restitution && self.cold.as_deref().is_some_and(|cold| cold.bounced[i]);
+    pub(super) fn write_warm(&self, cold: &PatchCold<W>, i: usize, h: f32, w: &mut Warm) -> bool {
+        w.bounced = self.has_restitution && cold.bounced[i];
         let mask = self.disabled[i];
         let mut src = 0;
         for k in 0..4 {
@@ -893,18 +846,17 @@ impl<const W: usize> Patch<W> {
         w.slide = (u * self.tangent_u.0[i] + v * self.tangent_v.0[i]).flush_subnormal();
         w.spin = self.spin.0[i];
         w.roll = if self.has_rolling {
-            self.cold.as_deref().map_or(Vec3::ZERO, |c| c.roll.get(i))
+            cold.roll.get(i)
         } else {
             Vec3::ZERO
         };
         // A SIMD batch can mix scaled and ordinary contacts. Invalidate only this lane.
         let scaled = self.scaled
-            && self.cold.as_deref().is_some_and(|c| {
-                c.mass_scale
-                    .iter()
-                    .chain(&c.inertia_scale)
-                    .any(|scale| scale.0[i] != 1.)
-            });
+            && cold
+                .mass_scale
+                .iter()
+                .chain(&cold.inertia_scale)
+                .any(|scale| scale.0[i] != 1.);
         w.last_h = baryx_core::hooks::contact_cache_step(h, scaled);
         w.lambda.iter().chain(&w.reported).all(|v| v.is_finite())
             && w.slide.is_finite()
