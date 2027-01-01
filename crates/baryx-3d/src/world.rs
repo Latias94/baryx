@@ -760,15 +760,7 @@ impl<P: WorldPos3> World3dCore<P> {
         } else {
             &mut self.spare_contacts
         };
-        // Inline pairs need no slab capacity. Bound the number of slabs by
-        // their actual payload, including holes left by retired pairs.
-        let slab_bytes = self.s.contacts.bytes() - n * size_of::<Pair>();
-        if slab_bytes != 0 {
-            spare.reserve_rows(slab_bytes / size_of::<[Warm; 2]>())?;
-        }
-        reserve(&mut spare.pairs, n)?;
-        self.s.contacts.copy_into(spare);
-        Ok(())
+        self.s.contacts.try_copy_into(spare)
     }
 
     #[cold]

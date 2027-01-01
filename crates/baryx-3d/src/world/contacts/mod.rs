@@ -370,6 +370,15 @@ impl Contacts {
         }
     }
 
+    pub(super) fn try_copy_into(&self, d: &mut Self) -> Res {
+        reserve(&mut d.pairs, self.pairs.len())?;
+        reserve(&mut d.two, self.two.len())?;
+        reserve(&mut d.four, self.four.len())?;
+        reserve(&mut d.eight, self.eight.len())?;
+        self.copy_into(d);
+        Ok(())
+    }
+
     pub fn copy_into(&self, d: &mut Self) {
         d.delta.clear();
         if self.retired == 0 && self.delta.is_empty() {
