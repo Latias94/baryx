@@ -418,6 +418,12 @@ def _find_matching(code: str, open_idx: int, open_ch: str, close_ch: str) -> int
     n = len(code)
     while i < n and depth > 0:
         c = code[i]
+        if open_ch == "<":
+            if c == ";":
+                return n
+            if c in "([{":
+                i = _find_matching(code, i, c, {"(": ")", "[": "]", "{": "}"}[c]) + 1
+                continue
         if c == open_ch:
             depth += 1
         elif c == close_ch and (close_ch != ">" or code[i - 1] != "-"):
@@ -471,17 +477,24 @@ def _strip_cfg_test_items(code: str) -> str:
         # A comma in a where clause is not a field/variant separator.
         item = re.match(r"(?:(?:pub(?:\([^)]*\))?|unsafe|async|const)\s+)*"
                         r"(?:fn|struct|enum|trait|impl|type)\b", code[i:])
+        initializer = False
         while i < n:
             ch = code[i]
+            if ch == "=":
+                initializer = True
             if ch in "})" or (ch == "," and not item):
                 break
             if ch == "{":
                 i = _find_matching(code, i, "{", "}") + 1
+                if initializer:
+                    continue
                 break
             if ch == ";":
                 i += 1
                 break
-            if ch in "([" or (ch == "<" and (item or ":" in code[start:i])):
+            generic = ch == "<" and (code[start:i].rstrip().endswith("::") or
+                                     (not initializer and (item or ":" in code[start:i])))
+            if ch in "([" or generic:
                 close = {"(": ")", "[": "]", "<": ">"}[ch]
                 match = _find_matching(code, i, ch, close)
                 i = match + 1 if match < n else i + 1
@@ -604,14 +617,18 @@ class _SimdScan:
                 if "|" in t[start:end]:
                     self.closures(start, end, header, impl, bodies)
 
-    def caller(self, before: int) -> int:
-        """Find the callee for an argument, also for fold(init, ...) and turbofish."""
+    def unwrap_prefix(self, i: int) -> tuple[int, set[str]]:
+        """Collect attributes on both the borrow and its operand."""
+        attrs = set()
+        while True:
+            i, found = self.attributes(i)
+            attrs.update(found)
+            if not i or self.t[i - 1] not in ("&", "mut"):
+                return i, attrs
+            i -= 1
+
+    def callee(self, opening: int) -> int:
         t = self.t
-        opening = self.parent[before]
-        while opening > 0 and t[opening] == "(" and t[opening - 1] in ("(", ","):
-            opening = self.parent[opening]
-        if opening < 1 or t[opening] != "(" or t[before - 1] not in ("(", ","):
-            return -1
         i = opening - 1
         if t[i] == ">":
             depth = 1
@@ -620,6 +637,59 @@ class _SimdScan:
                 depth += (t[i] == ">") - (t[i] == "<")
             i -= 2  # name :: < ... >
         return i
+
+    def caller(self, before: int) -> int:
+        """Walk outward through borrowed and parenthesized arguments."""
+        t = self.t
+        while True:
+            before, _ = self.unwrap_prefix(before)
+            opening = self.parent[before]
+            if opening < 1 or t[opening] != "(" or t[before - 1] not in ("(", ","):
+                return -1
+            call = self.callee(opening)
+            if call >= 0 and t[call].isidentifier() and t[call] != "mut":
+                return call
+            before = opening
+
+    def receiver_start(self, end: int) -> int:
+        """Consume a postfix chain backwards, jumping over balanced arguments."""
+        t = self.t
+        i = end - 1
+        while i > 0:
+            if t[i] in (")", "]") and i in self.pair:
+                i = self.pair[i]
+                name = self.callee(i)
+                if name >= 0 and t[name].isidentifier():
+                    i = name
+            if t[i - 1] != ".":
+                break
+            i -= 2
+        return max(i, 0)
+
+    def produces_vector(self, start: int, end: int, wide: set[str], backends: set[str]) -> bool:
+        t = self.t
+        i = end - 1
+        while i >= start:
+            if t[i] == ")" and i in self.pair:
+                opening = self.pair[i]
+                call = self.callee(opening)
+                if call >= start and t[call] in _SCALAR_RESULT:
+                    # Discard only this conversion, including its receiver and arguments.
+                    i = self.receiver_start(i + 1) - 1
+                    continue
+                if call >= start and (t[call] in self.vector_functions or (
+                        t[call] == "read" and t[opening + 1] in backends)):
+                    return True
+            if ((t[i] in wide and t[i - 1] not in (".", "::"))
+                    or (t[i] in backends and t[i + 1] == ".")
+                    or (t[i] in ("X", "V", "M") and t[i + 1] in ("::", "("))):
+                return True
+            i -= 1
+        return bool(_VECTOR_TYPE.search(" ".join(t[start:end])))
+
+    def vector_receiver(self, call: int, wide: set[str], backends: set[str]) -> bool:
+        end = call - 1
+        return self.t[end] == "." and self.produces_vector(self.receiver_start(end), end, wide, backends)
 
     def carries(self, start: int, end: int, wide: set[str]) -> bool:
         t = self.t
@@ -630,50 +700,73 @@ class _SimdScan:
                 return True
         return bool(_VECTOR_TYPE.search(" ".join(t[start:end])))
 
-    def binding(self, i: int, end: int, wide: set[str], callbacks: dict[str, bool]) -> None:
-        """Follow local vector aliases, including destructuring and named closures."""
+    def elements(self, start: int, end: int) -> list[tuple[int, int]]:
+        if self.t[start] not in ("(", "[") or self.pair.get(start) != end - 1:
+            return []
+        parts = []
+        i = start + 1
+        while i < end - 1:
+            stop = self.until(i, end - 1, {","})
+            parts.append((i, stop))
+            i = stop + 1
+        return parts
+
+    def binding(self, i: int, end: int, wide: set[str], backends: set[str], callbacks: dict[str, bool]) -> None:
+        """Classify every initializer before introducing any shadowing bindings."""
         t = self.t
         eq = self.until(i + 1, end, {"=", ";", "}"}, header=True)
         if eq >= end or t[eq] != "=":
             return
-        lhs = t[i + 1:eq]
-        pattern = lhs[:lhs.index(":")] if ":" in lhs else lhs
-        names = {n for n in pattern if n.isidentifier() and n not in ("mut", "ref", "_", "Some", "Ok")}
         stop = self.until(eq + 1, end, {";", "}"})
-        rhs = t[eq + 1:stop]
-        first = eq + 1
-        while t[first] == "#" and t[first + 1] == "[":
-            first = self.pair[first + 1] + 1
-        closure = t[first] == "|" or t[first:first + 2] == ["move", "|"]
-        if closure:
-            vector = self.carries(first, stop, wide)
-        else:
-            # A helper accepting a dispatch token can still return a scalar.
-            # Propagate known vector producers, not arbitrary calls taking s.
-            vector = _SCALAR_RESULT.isdisjoint(rhs) and (
-                bool(_VECTOR_TYPE.search(" ".join(rhs))) or any(
-                    (t[j] in wide and t[j] not in ("s", "simd") and t[j - 1] not in (".", "::"))
-                    or (t[j] in ("s", "simd") and t[j + 1] == ".")
-                    or (t[j] in ("X", "V", "M") and t[j + 1] in ("::", "("))
-                    or (t[j] == "read" and t[j + 1] == "(" and t[j + 2] in ("s", "simd"))
-                    or (t[j] in self.vector_functions and t[j + 1] in ("(", "::"))
-                    for j in range(first, stop)
-                )
-            )
-        wide.difference_update(names)
-        for name in names:
-            callbacks.pop(name, None)
-        if vector or _VECTOR_TYPE.search(" ".join(lhs)):
-            wide.update(names)
-        if closure:
-            _, attrs = self.attributes(first)
-            for name in names:
-                callbacks[name] = "inline(always)" in attrs
+        colon = self.until(i + 1, eq, {":"})
+        pending = []
 
-    def check_closure(self, i: int, end: int, wide: set[str]) -> int:
+        def classify(lo, hi, first, last):
+            lhs, rhs = self.elements(lo, hi), self.elements(first, last)
+            if lhs and len(lhs) == len(rhs):
+                for pattern, value in zip(lhs, rhs):
+                    classify(*pattern, *value)
+                return
+            names = {n for n in t[lo:hi] if n.isidentifier() and n not in ("mut", "ref", "_", "Some", "Ok")}
+            while first < last:
+                if t[first:first + 2] == ["#", "["]:
+                    first = self.pair[first + 1] + 1
+                elif t[first] in ("&", "mut", "move"):
+                    first += 1
+                elif t[first] == "(" and self.pair.get(first) == last - 1:
+                    first, last = first + 1, last - 1
+                else:
+                    break
+            closure = first < last and t[first] == "|"
+            backend = first + 1 == last and t[first] in backends
+            if closure:
+                close = self.until(first + 1, last, {"|"}, header=True)
+                params = set(t[first + 1:close])
+                vector = self.carries(first + 1, last, (wide | backends) - params)
+            else:
+                vector = self.produces_vector(first, last, wide, backends)
+            if lo == i + 1 and _VECTOR_TYPE.search(" ".join(t[colon:eq])):
+                vector = True
+            inline = "inline(always)" in self.unwrap_prefix(first)[1] if closure else None
+            pending.append((names, vector, backend, inline))
+
+        classify(i + 1, colon, eq + 1, stop)
+        for names, vector, backend, inline in pending:
+            wide.difference_update(names)
+            backends.difference_update(names)
+            if vector:
+                wide.update(names)
+            if backend:
+                backends.update(names)
+            for name in names:
+                callbacks.pop(name, None)
+                if inline is not None:
+                    callbacks[name] = inline
+
+    def check_closure(self, i: int, end: int, wide: set[str], backends: set[str]) -> int:
         """Return the closing pipe so the scan continues inside the closure."""
         t = self.t
-        before, attrs = self.attributes(i)
+        before, attrs = self.unwrap_prefix(i)
         if t[before - 1] not in ("=", "(", "[", "{", ",", ";", "=>", "return", ":"):
             return i  # bitwise or logical OR
         close = self.until(i + 1, end, {"|", ";", "}"}, header=True)
@@ -688,11 +781,11 @@ class _SimdScan:
         callee = t[call] if call >= 0 else ""
         inline = "inline(always)" in attrs
         params = set(t[i + 1:close])
-        vector = self.carries(i + 1, stop, wide - params)
+        vector = self.carries(i + 1, stop, (wide | backends) - params)
         if callee in _TRAVERSALS:
             if not inline:
                 self.report(i, "SIMD004", f"{callee} callback requires #[inline(always)]")
-        elif callee in _ADAPTERS and (vector or (t[call - 1] == "." and t[call - 2] in wide)):
+        elif callee in _ADAPTERS and (vector or self.vector_receiver(call, wide, backends)):
             self.report(i, "SIMD003", f"{callee} may outline SIMD operations even with #[inline(always)]")
         elif vector and not inline:
             self.report(i, "SIMD002", "SIMD closure may escape dispatch. Use an #[inline(always)] helper")
@@ -700,13 +793,19 @@ class _SimdScan:
 
     def closures(self, start: int, end: int, header: str, impl: str, bodies: dict) -> None:
         t = self.t
-        wide = {"s", "simd"}
+        wide = set()
         if _VECTOR_TYPE.search(impl.partition(" where ")[0]):
             wide.add("self")
-        backends = set(re.findall(r"(\w+) : (?:\w+ :: )*Simd(?:64)?\b", impl + " " + header))
+        # Look at each bound list independently, including qualified traits
+        # before the SIMD bound and bounds in a trailing where clause.
+        types = {name for name, bounds in re.findall(r"(\w+) : ([^,()]+)", impl + " " + header)
+                 if _WIDE_BOUND.search(" : " + bounds)}
+        backends = {"s", "simd"}
         for name, ty in re.findall(r"(\w+) : ([^,()]+)", header):
-            if _VECTOR_TYPE.search(ty) or ty.strip() in backends:
+            if _VECTOR_TYPE.search(ty):
                 wide.add(name)
+            elif ty.strip() in types:
+                backends.add(name)
         # Track shadowing across blocks. Nested functions have independent
         # bounds and cannot capture locals. Nested closures can and must be checked.
         blocks = []
@@ -718,19 +817,20 @@ class _SimdScan:
                 i = self.pair[bodies[i][0]] + 1
                 continue
             if tok == "{":
-                blocks.append((wide.copy(), callbacks.copy()))
+                blocks.append((wide.copy(), backends.copy(), callbacks.copy()))
             elif tok == "}":
-                wide, callbacks = blocks.pop()
+                wide, backends, callbacks = blocks.pop()
             elif tok == "let":
-                self.binding(i, end, wide, callbacks)
+                self.binding(i, end, wide, backends, callbacks)
             elif tok in callbacks and t[i + 1] in (")", ","):
                 call = self.caller(i)
                 if call >= 0 and t[call] in _TRAVERSALS and not callbacks[tok]:
                     self.report(i, "SIMD004", f"{t[call]} callback {tok} requires #[inline(always)]")
-                elif call >= 0 and t[call] in _ADAPTERS and tok in wide:
+                elif call >= 0 and t[call] in _ADAPTERS and (
+                        tok in wide or self.vector_receiver(call, wide, backends)):
                     self.report(i, "SIMD003", f"{t[call]} receives SIMD closure {tok}")
             elif tok == "|":
-                i = self.check_closure(i, end, wide)
+                i = self.check_closure(i, end, wide, backends)
             i += 1
 
 

@@ -116,6 +116,29 @@ impl<P: WorldPos3> World3dCore<P> {
         scheduler: &dyn TaskScheduler,
         #[cfg(feature = "articulation")] policy: trees::Policy<'_>,
     ) -> Res {
+        self.solver_started = false;
+        let result = self.solve_inner(
+            dt,
+            scheduler,
+            #[cfg(feature = "articulation")]
+            policy,
+        );
+        if result.is_err() {
+            // Covers every early return from topology, partitioning, packing,
+            // local preparation and the stage executor, including pull steps.
+            self.solver.invalidate_colors();
+            self.solver.w4.islands.built = false;
+            self.solver.w8.islands.built = false;
+        }
+        result
+    }
+
+    fn solve_inner(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        #[cfg(feature = "articulation")] policy: trees::Policy<'_>,
+    ) -> Res {
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
             self.preflight_trees(dt, false)?;
@@ -599,6 +622,7 @@ impl<P: WorldPos3> World3dCore<P> {
             read.clear();
             read.resize(awake_len + 1, Default::default());
             self.profile.mark(4);
+            self.solver_started = true;
             // Fuse the empty graph's substeps per body. Sampled paths own
             // variable-length slices, so keep their publication in dense order.
             if tracks.samples.is_empty() {
@@ -651,6 +675,7 @@ impl<P: WorldPos3> World3dCore<P> {
             .zip(&*budget)
             .any(|(&parts, b)| parts > 1 && !b.kinematic);
         let ctx = Context {
+            started: &mut self.solver_started,
             #[cfg(feature = "articulation")]
             policy,
             #[cfg(feature = "articulation")]

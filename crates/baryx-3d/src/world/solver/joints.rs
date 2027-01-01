@@ -295,8 +295,8 @@ pub(super) struct Anchors<const W: usize> {
     pub(super) ra: Triplet<W>,
     pub(super) rb: Triplet<W>,
     pub(super) base: Triplet<W>,
-    pub(super) soft_cols: Option<Box<AnchorSoftCols<W>>>,
-    pub(super) peaks: Option<Box<Peaks<W>>>,
+    pub(super) soft_cols: FallibleSlot<AnchorSoftCols<W>>,
+    pub(super) peaks: FallibleSlot<Peaks<W>>,
 }
 impl<const W: usize> Default for Anchors<W> {
     fn default() -> Self {
@@ -317,8 +317,8 @@ impl<const W: usize> Default for Anchors<W> {
             ra: Triplet::default(),
             rb: Triplet::default(),
             base: Triplet::default(),
-            soft_cols: None,
-            peaks: None,
+            soft_cols: Default::default(),
+            peaks: Default::default(),
         }
     }
 }
@@ -353,9 +353,9 @@ impl<const W: usize> Anchors<W> {
         }
     }
     #[inline(always)]
-    pub(super) fn set_peak(&mut self, i: usize, peak: breakage::Peak) {
+    pub(super) fn set_peak(&mut self, i: usize, peak: breakage::Peak) -> Res {
         if peak.enabled {
-            let peaks = self.peaks.get_or_insert_with(Box::default);
+            let peaks = self.peaks.try_get_or_init()?;
             if !peaks.any {
                 peaks.lanes = [breakage::Peak::default(); W];
             }
@@ -364,6 +364,7 @@ impl<const W: usize> Anchors<W> {
         } else if let Some(peaks) = self.peaks.as_deref_mut() {
             peaks.lanes[i] = peak;
         }
+        Ok(())
     }
     #[inline(always)]
     pub(super) fn peak_lane(&self, i: usize) -> breakage::Peak {
@@ -384,7 +385,7 @@ impl<const W: usize> Anchors<W> {
         linear: Vec3,
         d: &JointDesc3d,
         h: f32,
-    ) -> bool {
+    ) -> Res<bool> {
         let ra = a.rotation.rotate(frame.local_anchor_a);
         let rb = b.rotation.rotate(frame.local_anchor_b);
         let m = a.inv_mass + b.inv_mass;
@@ -416,19 +417,24 @@ impl<const W: usize> Anchors<W> {
             || !soft.bias_rate.is_finite()
             || !soft.impulse_scale.is_finite()
         {
-            return false;
+            return Ok(false);
         }
-        self.set_row(i, ra, rb, base, linear, soft, d.hertz > 0.0);
-        true
+        self.set_row(i, ra, rb, base, linear, soft, d.hertz > 0.0)?;
+        Ok(true)
     }
-    pub(super) fn set(&mut self, i: usize, j: &Joint) {
-        self.set_row(i, j.ra, j.rb, j.base, j.linear, j.soft, j.is_soft());
+    pub(super) fn try_set(&mut self, i: usize, j: &Joint) -> Res {
+        self.set_row(i, j.ra, j.rb, j.base, j.linear, j.soft, j.is_soft())?;
         if matches!(j.kind, JointKind3d::Fixed)
             || matches!(j.kind, JointKind3d::Revolute(r) if r.is_plain())
         {
             self.set_inverse(i, j.mass);
             self.k_epoch = 0;
         }
+        Ok(())
+    }
+    #[cfg(test)]
+    fn set(&mut self, i: usize, j: &Joint) {
+        self.try_set(i, j).unwrap();
     }
     fn set_inverse(&mut self, i: usize, m: SymMat3) {
         for (col, x) in self
@@ -449,7 +455,7 @@ impl<const W: usize> Anchors<W> {
         linear: Vec3,
         soft: Softness,
         is_soft: bool,
-    ) {
+    ) -> Res {
         self.ra.set(i, ra);
         self.rb.set(i, rb);
         self.base.set(i, base);
@@ -467,7 +473,7 @@ impl<const W: usize> Anchors<W> {
             self.has_soft_relax |= is_soft;
             if self.uniform_soft && (soft_arr != self.soft_scalar || is_soft != self.all_soft) {
                 let prev_soft = if self.all_soft { 1.0 } else { 0.0 };
-                let cols = self.soft_cols.get_or_insert_with(Box::default);
+                let cols = self.soft_cols.try_get_or_init()?;
                 cols.rate = Column([self.soft_scalar[0]; W]);
                 cols.scale = Column([self.soft_scalar[1]; W]);
                 cols.decay = Column([self.soft_scalar[2]; W]);
@@ -479,13 +485,14 @@ impl<const W: usize> Anchors<W> {
                 self.uniform_soft = false;
                 self.all_soft = false;
             } else if !self.uniform_soft {
-                let cols = self.soft_cols.get_or_insert_with(Box::default);
+                let cols = self.soft_cols.try_get_or_init()?;
                 cols.rate.0[i] = soft_arr[0];
                 cols.scale.0[i] = soft_arr[1];
                 cols.decay.0[i] = soft_arr[2];
                 cols.soft_relax.0[i] = if is_soft { 1.0 } else { 0.0 };
             }
         }
+        Ok(())
     }
 }
 #[derive(Default)]
@@ -498,25 +505,19 @@ pub(super) struct Mass<const W: usize> {
     pub(super) linear_x: Column<W>,
     pub(super) angular_xx: Column<W>,
     // Lazily allocated only when a lane has anisotropic mass or inertia (-216 B/side inline).
-    pub(super) extra: Option<Box<MassExtra<W>>>,
+    pub(super) extra: FallibleSlot<MassExtra<W>>,
 }
 impl<const W: usize> Mass<W> {
     #[inline(always)]
-    pub(super) fn ensure_extra(&mut self) -> &mut MassExtra<W> {
-        let lx = self.linear_x;
-        let xx = self.angular_xx;
-        self.extra.get_or_insert_with(|| {
-            Box::new(MassExtra {
-                linear_yz: [lx, lx],
-                angular_rest: [
-                    Column::default(),
-                    Column::default(),
-                    xx,
-                    Column::default(),
-                    xx,
-                ],
-            })
-        })
+    pub(super) fn ensure_extra(&mut self) -> Res<&mut MassExtra<W>> {
+        let fresh = !self.extra.is_some();
+        let extra = self.extra.try_get_or_init()?;
+        if fresh {
+            extra.linear_yz = [self.linear_x; 2];
+            extra.angular_rest[2] = self.angular_xx;
+            extra.angular_rest[4] = self.angular_xx;
+        }
+        Ok(extra)
     }
     #[inline(always)]
     pub(super) fn read_linear<S: Simd>(&self, s: S) -> V<S> {
@@ -578,8 +579,10 @@ impl<const W: usize> Mass<W> {
     #[inline(always)]
     pub(super) fn set_inv_i(&mut self, i: usize, m: SymMat3) {
         self.angular_xx.0[i] = m.xx;
-        if self.extra.is_some() || !isotropic(m) {
-            let ex = self.ensure_extra();
+        // Rotating lanes acquire storage in prepare, even when the initial
+        // world-space tensor happens to be isotropic.
+        debug_assert!(self.extra.is_some() || isotropic(m));
+        if let Some(ex) = self.extra.as_deref_mut() {
             ex.angular_rest[0].0[i] = m.xy;
             ex.angular_rest[1].0[i] = m.xz;
             ex.angular_rest[2].0[i] = m.yy;
@@ -588,11 +591,16 @@ impl<const W: usize> Mass<W> {
         }
     }
     #[inline(always)]
-    pub(super) fn set_fast(&mut self, i: usize, r: &Rigid, iso: bool) {
+    #[cfg(test)]
+    fn set_fast(&mut self, i: usize, r: &Rigid, iso: bool) {
+        self.try_set_fast(i, r, iso).unwrap();
+    }
+    #[inline(always)]
+    pub(super) fn try_set_fast(&mut self, i: usize, r: &Rigid, iso: bool) -> Res {
         self.linear_x.0[i] = r.inv_mass.x;
         self.angular_xx.0[i] = r.inv_i.xx;
         if self.extra.is_some() || !iso {
-            let ex = self.ensure_extra();
+            let ex = self.ensure_extra()?;
             ex.linear_yz[0].0[i] = r.inv_mass.y;
             ex.linear_yz[1].0[i] = r.inv_mass.z;
             ex.angular_rest[0].0[i] = r.inv_i.xy;
@@ -601,6 +609,7 @@ impl<const W: usize> Mass<W> {
             ex.angular_rest[3].0[i] = r.inv_i.yz;
             ex.angular_rest[4].0[i] = r.inv_i.zz;
         }
+        Ok(())
     }
     #[inline(always)]
     pub(super) fn set_zero(&mut self, i: usize) {

@@ -299,6 +299,8 @@ impl<const W: usize> PartitionedIslandPlan<W> {
         self.large = false;
         let sims = &s.sets.awake_set.sims;
         self.global_count = sims.len();
+        reserve(&mut self.body_owner, sims.len())?;
+        reserve(&mut self.order, sims.len())?;
         self.body_owner.clear();
         self.body_owner.resize(sims.len(), (UNASSIGNED, 0));
         // Mark individual endpoints first. A single marked member excludes
@@ -387,20 +389,20 @@ impl<const W: usize> PartitionedIslandPlan<W> {
                 || self.groups[self.count - 1].global.len() + n > MAX_ISLAND_GROUP_BODIES
             {
                 if self.groups.len() == self.count {
+                    self.groups
+                        .try_reserve(1)
+                        .map_err(|_| PhysicsError::CapacityExceeded)?;
                     self.groups.push(Default::default());
                 }
                 let group = &mut self.groups[self.count];
                 group.global.clear();
-                group.runs.clear();
-                group.contacts.len = 0;
-                group.contacts.active = 0;
-                group.spherical.len = 0;
-                group.spherical.active = 0;
-                group.joints.len = 0;
-                group.joints.active = 0;
                 self.count += 1;
             }
             let group = &mut self.groups[self.count - 1];
+            group
+                .global
+                .try_reserve(len)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
             for &j in &members[..len] {
                 self.body_owner[j] = (self.count - 1, group.global.len());
                 group.global.push(j);
@@ -418,11 +420,11 @@ impl<const W: usize> PartitionedIslandPlan<W> {
         stage: usize,
         [a, b]: [BodySlot; 2],
         edges: &[ContactEdge],
-    ) -> Option<(usize, usize, usize)> {
+    ) -> Res<Option<(usize, usize, usize)>> {
         let (ids, n) = owners(a, b);
         let index = self.body_owner[ids[0] as usize].0;
         if index >= self.count {
-            return None;
+            return Ok(None);
         }
         debug_assert!(n == 1 || self.body_owner[ids[1] as usize].0 == index);
         let encode = |slot: BodySlot| {
@@ -447,7 +449,7 @@ impl<const W: usize> PartitionedIslandPlan<W> {
             ($storage:ident) => {{
                 let end =
                     g.$storage
-                        .push_local(id, new, encode(a), encode(b), STATIC_DUMMY_ENCODED);
+                        .push_local(id, new, encode(a), encode(b), STATIC_DUMMY_ENCODED)?;
                 (end, g.$storage.items[end - 1].len - 1)
             }};
         }
@@ -457,6 +459,9 @@ impl<const W: usize> PartitionedIslandPlan<W> {
             _ => push!(joints),
         };
         if fresh {
+            g.runs
+                .try_reserve(1)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
             g.runs.push(Run {
                 kind,
                 stage,
@@ -473,7 +478,7 @@ impl<const W: usize> PartitionedIslandPlan<W> {
             r.count += 1;
             r.end = end;
         }
-        Some((index, end - 1, lane))
+        Ok(Some((index, end - 1, lane)))
     }
 }
 

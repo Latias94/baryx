@@ -27,9 +27,9 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         batch.isotropic = batch.len > 0;
         match batch.data.view() {
             View::Contact(p) => {
-                p.first.reset(batch.len);
+                p.first.reset(batch.len)?;
                 for patch in &mut p.extra[..p.extra_len] {
-                    patch.reset(0);
+                    patch.reset(0)?;
                 }
             }
             View::Spherical(j) => j.reset(batch.len),
@@ -63,8 +63,22 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             batch.static_a &= pa.is_static;
             batch.static_b &= pb.is_static;
             batch.isotropic &= pa.isotropic && pb.isotropic;
-            batch.a.set_fast(i, &a, pa.isotropic);
-            batch.b.set_fast(i, &b, pb.isotropic);
+            batch.a.try_set_fast(
+                i,
+                &a,
+                pa.isotropic
+                    && !(prep.has_rotating
+                        && sa.set_index == SET_AWAKE
+                        && budget[sa.local_index as usize].rotating),
+            )?;
+            batch.b.try_set_fast(
+                i,
+                &b,
+                pb.isotropic
+                    && !(prep.has_rotating
+                        && sb.set_index == SET_AWAKE
+                        && budget[sb.local_index as usize].rotating),
+            )?;
             let rate = budget[owners(sa, sb).0[0] as usize];
             batch.h.0[i] = rate.h;
             batch.rate[i] = Rate {
@@ -90,11 +104,11 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     };
                     j.isotropic =
                         (i == 0 || j.isotropic) && pa.iso_inv_i >= 0. && pb.iso_inv_i >= 0.;
-                    j.set_peak(i, breakage::Peak::new(d));
-                    if !j.prepare_spherical(i, &a, &b, base, frame, linear, d, rate.h) {
+                    j.set_peak(i, breakage::Peak::new(d))?;
+                    if !j.prepare_spherical(i, &a, &b, base, frame, linear, d, rate.h)? {
                         batch.invalid[i] = true;
                         batch.has_invalid = true;
-                        j.set(i, &Joint::default());
+                        j.try_set(i, &Joint::default())?;
                     }
                     continue;
                 }
@@ -156,8 +170,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 match batch.data.view() {
                     View::Joint(j) => {
                         j.kind = Kind::joint(*d);
-                        j.anchors.set_peak(i, peak);
-                        j.anchors.set(i, &joint);
+                        j.anchors.set_peak(i, peak)?;
+                        j.anchors.try_set(i, &joint)?;
                         j.joint[i] = joint;
                         j.a[i] = a.rotation;
                         j.b[i] = b.rotation;
@@ -182,6 +196,16 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 let flipped = member.flipped;
                 let left = s.shape(p.shapes[0])?;
                 let right = s.shape(p.shapes[1])?;
+                // Hook coordinates follow shape order. Only the index of the
+                // chosen anchor changes when the solver exchanges sides.
+                let orig_sa = if flipped { sb } else { sa };
+                let orig_static_a = P::DOUBLE
+                    && orig_sa.body_type() == BodyType::Static
+                    && left.data().local_transform.p != Vec3::ZERO;
+                let orig_second = CUSTOM
+                    && (orig_static_a
+                        || matches!(left.data().shape.baked(), Shape3d::HalfSpace(_)));
+                let sample_second = orig_second ^ flipped;
                 let (da, db) = if flipped {
                     (right.data(), left.data())
                 } else {
@@ -209,7 +233,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 let static_b = P::DOUBLE
                     && sb.body_type() == BodyType::Static
                     && db.local_transform.p != Vec3::ZERO;
-                let second = CUSTOM && (static_a || matches!(shapes.0, Shape3d::HalfSpace(_)));
                 let box_pair = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)));
                 for (t, w) in s.contacts.warm(p).iter().enumerate() {
                     let column = member.first_patch + t;
@@ -318,7 +341,12 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                                 || edit.surface_motion != SurfaceMotion3d::default()
                                 || !edit.mass_scale.is_identity())
                         {
-                            patch.apply_edit(i, edit, if second { bb } else { ba }, second)?;
+                            patch.apply_edit(
+                                i,
+                                edit,
+                                if sample_second { bb } else { ba },
+                                sample_second,
+                            )?;
                         }
                         Ok(())
                     };
@@ -388,7 +416,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                             w_slide,
                             w_spin,
                             s.config.simd_mode,
-                        );
+                        )?;
                         apply_edit(&mut data.first)?;
                         continue;
                     }
@@ -483,7 +511,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         } else {
                             &mut p.extra[column - 1]
                         };
-                        patch.pack(i, &c);
+                        patch.pack(i, &c)?;
                         apply_edit(patch)?;
                     }
                 }

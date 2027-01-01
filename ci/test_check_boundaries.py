@@ -51,6 +51,88 @@ class TestSimdClosures(unittest.TestCase):
         for err, (line, rule) in zip(errors, expected):
             self.assertTrue(err.startswith(f"[SIMD_CLOSURE] {path}:{line}: SIMD{rule:03d} "), err)
 
+    def test_initializer_comparison_stops_at_item_boundary(self):
+        self.check("""
+            #[cfg(test)] const SMALL: bool = SIZE < 8;
+            impl SimdDispatch for Live {
+                fn call<S: Simd>(self, s: S) {
+                    let f = || s.neg(x);
+                }
+            }
+            const BIG: bool = SIZE > 16;
+        """, (3, 1), (4, 2))
+
+    def test_static_initializer_with_turbofish_and_comparison(self):
+        self.check("""
+            #[cfg(test)] static CHECK: bool = cmp::<A, B>() < LIMIT;
+            impl SimdDispatch for Next { fn call() {} }
+            const END: bool = SIZE > 16;
+        """, (2, 1))
+
+    def test_qualified_bounds_and_shadowed_callback_parameters(self):
+        self.check("""
+            fn math<T>(device: T) where T: core::marker::Copy + Send + verim::simd::Simd {
+                let engine = &device;
+                let x = engine.splat_f32(0.);
+                let op = |x| -x;
+                scalars.map(op);
+                let (x, (k, z)) = (0, (device.bitmask(mask), x));
+                let a = || z;
+                let b = || (x, k);
+                { let engine = 2; let e = || engine; }
+                let c = || engine;
+            }
+        """, (7, 2), (10, 2))
+
+    def test_adapter_receivers_and_named_callbacks(self):
+        self.check("""
+            fn read_lambdas<S: Simd>(&self, s: S) -> [X<S>; 4] { todo!() }
+            fn f<S: Simd>(s: S) {
+                let xs = c.read_lambdas(s);
+                let op = |x| -x;
+                c.read_lambdas(s).map(|x| -x);
+                (xs).map(|x| -x);
+                xs.map(op);
+                c.read_lambdas(s).each_ref().map(op);
+                (numbers).map(op);
+                c.read_scalars(s).map(|x| -x);
+                xs.to_array().map(op);
+            }
+        """, (5, 3), (6, 3), (7, 3), (8, 3))
+
+    def test_backend_aliases_and_positional_bindings(self):
+        self.check("""
+            fn f<T>(s: T, token: T) where T: Copy + verim::simd::Simd {
+                let backend = s;
+                let f = || backend.splat_f32(0.);
+                let g = || token;
+                let (x, k) = (s.splat_f32(0.), s.bitmask(mask));
+                let a = || x;
+                let b = || k;
+                let (x, k) = (s.splat_f32(0.), 1u32);
+                let c = || k;
+                let [v, n] = [backend.splat_f32(0.), 1u32];
+                let d = || v;
+                let e = || n;
+                { let backend = 1; let x = 0; let f = || backend + x; }
+                let h = || backend;
+                let y = s.splat_f32(s.bitmask(mask) as f32);
+                let j = || y;
+            }
+        """, (3, 2), (4, 2), (6, 2), (11, 2), (14, 2), (16, 2))
+
+    def test_borrowed_callbacks(self):
+        self.check("""
+            fn wide<S: Simd>(s: S) {
+                let mut cb = |_,_,_| {};
+                visit_contacts(a, &mut |_,_,_| {});
+                visit_contacts(a, &mut cb);
+                visit_contacts(a, (&mut (cb)));
+                visit_contacts(a, &mut #[inline(always)] |_,_,_| {});
+                unrelated(a, &mut |_,_,_| {});
+            }
+        """, (3, 4), (4, 4), (5, 4))
+
     def test_test_functions_and_modules_are_ignored(self):
         self.check("""
             #[test] #[should_panic]
