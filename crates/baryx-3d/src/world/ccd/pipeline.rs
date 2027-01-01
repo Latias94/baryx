@@ -713,10 +713,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 combiners: self.combiners,
             };
             let awake = &self.s.sets.awake_set;
+            // Bullets can occupy a short contiguous tail of the awake set.
+            // Only split the independent searches. Publication stays ordered.
+            const SEARCH_CHUNK: usize = 8;
             for_each_dense_pair(
                 &mut b.ccd.states,
                 &mut b.ccd.hits,
-                CCD_BLOCK,
+                SEARCH_CHUNK,
                 TaskKind::ContinuousCcd,
                 scheduler,
                 |start, states, hits| {

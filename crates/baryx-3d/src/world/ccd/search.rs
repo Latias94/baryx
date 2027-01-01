@@ -1,5 +1,68 @@
 use super::*;
 
+// A single source, target and preceding grid pose. Overflow only invalidates
+// negative lookups. The filling traversal also answers its own lookup exactly.
+pub(super) enum PriorTouching {
+    Uncomputed,
+    Ready {
+        ids: [u32; 16],
+        len: u8,
+        overflowed: bool,
+    },
+}
+
+impl PriorTouching {
+    pub(super) fn contains(
+        &mut self,
+        id: u32,
+        query: impl FnOnce(&mut dyn FnMut(ShapeCastHit3d)),
+    ) -> bool {
+        let touching = |old: ShapeCastHit3d| {
+            old.separation <= 0. && old.status != ShapeCastStatus::IterationCap
+        };
+        let mut found = false;
+        match self {
+            Self::Ready {
+                ids,
+                len,
+                overflowed,
+            } => {
+                if ids[..usize::from(*len)].contains(&id) {
+                    return true;
+                }
+                if *overflowed {
+                    query(&mut |old| found |= old.subshape == id && touching(old));
+                }
+            }
+            Self::Uncomputed => {
+                let mut ids = [0; 16];
+                let mut len = 0u8;
+                let mut overflowed = false;
+                query(&mut |old| {
+                    if touching(old) {
+                        found |= old.subshape == id;
+                        let n = usize::from(len);
+                        if !overflowed && !ids[..n].contains(&old.subshape) {
+                            if let Some(slot) = ids.get_mut(n) {
+                                *slot = old.subshape;
+                                len += 1;
+                            } else {
+                                overflowed = true;
+                            }
+                        }
+                    }
+                });
+                *self = Self::Ready {
+                    ids,
+                    len,
+                    overflowed,
+                };
+            }
+        }
+        found
+    }
+}
+
 impl<P: WorldPos3> SweepScene<'_, P> {
     // A grazing sweep may never emit the resting support as a TOI. Probe only
     // its seam neighborhood at the candidate pose, independent of BVH visit order.
@@ -481,6 +544,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         q: tq * tb.q,
                     };
                     let bound = min_f32(1., ((fraction - t0) / (t1 - t0)).next_up());
+                    let mut prior_touching = PriorTouching::Uncomputed;
+                    let accepted = ::core::cell::Cell::new(bound);
                     let mut accept = |mut hit: SweepContact,
                                       effects: Option<&mut SerialEffects>,
                                       mut edge: Option<ShapeCastHit3d>,
@@ -506,24 +571,20 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     p: base.p + p + (q.rotate(arm) - arm),
                                     q: q * base.q,
                                 };
-                                let mut touching = false;
-                                geom::sweep::visit_cast_hits_3d(
-                                    &da.shape,
-                                    pose(ta, arm, a),
-                                    Vec3::ZERO,
-                                    Vec3::ZERO,
-                                    frame.shape(dc),
-                                    pose(tb, target_arm, b),
-                                    0.,
-                                    1,
-                                    mode,
-                                    |old| {
-                                        touching |= old.subshape == hit.subshape
-                                            && old.separation <= 0.
-                                            && old.status != ShapeCastStatus::IterationCap;
-                                    },
-                                );
-                                touching
+                                prior_touching.contains(hit.subshape, |emit| {
+                                    geom::sweep::visit_cast_hits_3d(
+                                        &da.shape,
+                                        pose(ta, arm, a),
+                                        Vec3::ZERO,
+                                        Vec3::ZERO,
+                                        frame.shape(dc),
+                                        pose(tb, target_arm, b),
+                                        0.,
+                                        1,
+                                        mode,
+                                        emit,
+                                    )
+                                })
                             });
                         // A new deep overlap at a grid boundary means the prior
                         // arc did not return its entry. Retain its start without
@@ -763,6 +824,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 && best.as_ref().is_none_or(|old: &SweepHit| key < old.key))
                         {
                             fraction = time;
+                            accepted.set(time);
                             let (motion, target_motion) =
                                 rewind.map_or_else(|| at(advance), |x| (x.1, x.2));
                             // A prescribed target keeps moving. Sweep the remaining
@@ -998,10 +1060,34 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             };
                             // Mesh triangles can change between substeps. A new
                             // overlap must be examined even at a grid boundary.
-                            context.visit(
-                                &da.shape, start, relative, angular, arm0, mesh, other, bound,
-                                options, mode, visit,
-                            );
+                            if !ordered
+                                && !enhanced
+                                && t0 == 0.
+                                && t1 == 1.
+                                && arm0 == Vec3::ZERO
+                                && angular != Vec3::ZERO
+                                && let Shape3d::Box(cube) = da.shape.baked()
+                            {
+                                context.visit_closest_box(
+                                    *cube,
+                                    start,
+                                    relative,
+                                    angular,
+                                    mesh,
+                                    other,
+                                    bound,
+                                    mode,
+                                    |hit, candidates| {
+                                        visit(hit, candidates);
+                                        accepted.get()
+                                    },
+                                );
+                            } else {
+                                context.visit(
+                                    &da.shape, start, relative, angular, arm0, mesh, other, bound,
+                                    options, mode, visit,
+                                );
+                            }
                         } else if enhanced
                             && target_spin == Vec3::ZERO
                             && (angular == Vec3::ZERO || arm0 == Vec3::ZERO)
