@@ -1,6 +1,5 @@
 use super::Link;
 use baryx_foundation::{error::PhysicsError, math::*};
-use core::array;
 
 pub(super) type Checked<T> = Result<T, PhysicsError>;
 pub(super) const INVALID: PhysicsError = PhysicsError::InvalidParameter;
@@ -92,13 +91,18 @@ pub(super) fn narrow(x: Six) -> Checked<SpatialVec6> {
     }
     .checked()
 }
+#[inline(always)]
 pub(super) fn dot(a: Six, b: Six) -> f64 {
-    a.into_iter().zip(b).map(|(x, y)| x * y).sum()
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] + a[4] * b[4] + a[5] * b[5]
 }
+#[inline(always)]
 pub(super) fn add_scaled(a: &mut Six, b: Six, scale: f64) {
-    for (x, y) in a.iter_mut().zip(b) {
-        *x += scale * y;
-    }
+    a[0] += scale * b[0];
+    a[1] += scale * b[1];
+    a[2] += scale * b[2];
+    a[3] += scale * b[3];
+    a[4] += scale * b[4];
+    a[5] += scale * b[5];
 }
 
 /// Row-major spatial matrix. Inertias are symmetric, motion maps generally are not.
@@ -135,8 +139,87 @@ impl SpatialMat6 {
     pub fn force_to_parent(&self, f: SpatialVec6) -> Checked<SpatialVec6> {
         narrow(self.transpose_mul(f.wide()))
     }
+    #[inline(always)]
     pub(super) fn mul(&self, v: Six) -> Six {
         self.0.map(|row| dot(row, v))
+    }
+    /// Multiplies by a vector whose linear components `v[3..6]` are zero (e.g. revolute joint axis).
+    #[inline(always)]
+    pub(super) fn mul_angular(&self, ang: [f64; 3]) -> Six {
+        [
+            self.0[0][0] * ang[0] + self.0[0][1] * ang[1] + self.0[0][2] * ang[2],
+            self.0[1][0] * ang[0] + self.0[1][1] * ang[1] + self.0[1][2] * ang[2],
+            self.0[2][0] * ang[0] + self.0[2][1] * ang[1] + self.0[2][2] * ang[2],
+            self.0[3][0] * ang[0] + self.0[3][1] * ang[1] + self.0[3][2] * ang[2],
+            self.0[4][0] * ang[0] + self.0[4][1] * ang[1] + self.0[4][2] * ang[2],
+            self.0[5][0] * ang[0] + self.0[5][1] * ang[1] + self.0[5][2] * ang[2],
+        ]
+    }
+    /// Multiplies by a vector whose angular components `v[0..3]` are zero (e.g. gravity or prismatic axis).
+    #[inline(always)]
+    pub(super) fn mul_linear(&self, lin: [f64; 3]) -> Six {
+        [
+            self.0[0][3] * lin[0] + self.0[0][4] * lin[1] + self.0[0][5] * lin[2],
+            self.0[1][3] * lin[0] + self.0[1][4] * lin[1] + self.0[1][5] * lin[2],
+            self.0[2][3] * lin[0] + self.0[2][4] * lin[1] + self.0[2][5] * lin[2],
+            self.0[3][3] * lin[0] + self.0[3][4] * lin[1] + self.0[3][5] * lin[2],
+            self.0[4][3] * lin[0] + self.0[4][4] * lin[1] + self.0[4][5] * lin[2],
+            self.0[5][3] * lin[0] + self.0[5][4] * lin[1] + self.0[5][5] * lin[2],
+        ]
+    }
+    /// Multiplies a Plücker motion map `X = [E 0; F E]` by a motion vector `v`.
+    #[inline(always)]
+    pub(super) fn mul_plucker(&self, v: Six) -> Six {
+        let m = &self.0;
+        let a0 = m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2];
+        let a1 = m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2];
+        let a2 = m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2];
+        let l0 = m[3][0] * v[0]
+            + m[3][1] * v[1]
+            + m[3][2] * v[2]
+            + m[0][0] * v[3]
+            + m[0][1] * v[4]
+            + m[0][2] * v[5];
+        let l1 = m[4][0] * v[0]
+            + m[4][1] * v[1]
+            + m[4][2] * v[2]
+            + m[1][0] * v[3]
+            + m[1][1] * v[4]
+            + m[1][2] * v[5];
+        let l2 = m[5][0] * v[0]
+            + m[5][1] * v[1]
+            + m[5][2] * v[2]
+            + m[2][0] * v[3]
+            + m[2][1] * v[4]
+            + m[2][2] * v[5];
+        [a0, a1, a2, l0, l1, l2]
+    }
+    /// Multiplies the transpose of a Plücker motion map `Xᵀ = [Eᵀ Fᵀ; 0 Eᵀ]` by a wrench `f`.
+    #[inline(always)]
+    pub(super) fn transpose_mul_plucker(&self, f: Six) -> Six {
+        let m = &self.0;
+        let a0 = m[0][0] * f[0]
+            + m[1][0] * f[1]
+            + m[2][0] * f[2]
+            + m[3][0] * f[3]
+            + m[4][0] * f[4]
+            + m[5][0] * f[5];
+        let a1 = m[0][1] * f[0]
+            + m[1][1] * f[1]
+            + m[2][1] * f[2]
+            + m[3][1] * f[3]
+            + m[4][1] * f[4]
+            + m[5][1] * f[5];
+        let a2 = m[0][2] * f[0]
+            + m[1][2] * f[1]
+            + m[2][2] * f[2]
+            + m[3][2] * f[3]
+            + m[4][2] * f[4]
+            + m[5][2] * f[5];
+        let l0 = m[0][0] * f[3] + m[1][0] * f[4] + m[2][0] * f[5];
+        let l1 = m[0][1] * f[3] + m[1][1] * f[4] + m[2][1] * f[5];
+        let l2 = m[0][2] * f[3] + m[1][2] * f[4] + m[2][2] * f[5];
+        [a0, a1, a2, l0, l1, l2]
     }
     pub(super) fn transpose_mul(&self, v: Six) -> Six {
         let mut y = ZERO;
@@ -145,12 +228,68 @@ impl SpatialMat6 {
         }
         y
     }
-    // Accumulate Xᵀ I X without forming another pair of full matrices.
+    // Accumulate Xᵀ I X exploiting block-lower-triangular Plücker X = [E 0; F E]
+    // and symmetric 6x6 inertia I = [A B; Bᵀ C].
+    // M_00 = A E + B F, M_10 = Bᵀ E + C F, M_11 = C E;
+    // R_00 = Eᵀ M_00 + Fᵀ M_10 (sym), R_10 = Eᵀ M_10, R_01 = R_10ᵀ, R_11 = Eᵀ M_11 (sym).
+    #[inline(always)]
     pub(super) fn accumulate(&mut self, x: &Self, inertia: &Self) {
-        for i in 0..6 {
-            let col = array::from_fn(|j| x.0[j][i]);
-            let row = x.transpose_mul(inertia.mul(col));
-            add_scaled(&mut self.0[i], row, 1.);
+        let xm = &x.0;
+        let im = &inertia.0;
+        let mut m00 = [[0.0f64; 3]; 3];
+        let mut m10 = [[0.0f64; 3]; 3];
+        let mut m11 = [[0.0f64; 3]; 3];
+        for r in 0..3 {
+            let ia = &im[r];
+            let ic = &im[r + 3];
+            for c in 0..3 {
+                let e0 = xm[0][c];
+                let e1 = xm[1][c];
+                let e2 = xm[2][c];
+                let f0 = xm[3][c];
+                let f1 = xm[4][c];
+                let f2 = xm[5][c];
+                m00[r][c] =
+                    ia[0] * e0 + ia[1] * e1 + ia[2] * e2 + ia[3] * f0 + ia[4] * f1 + ia[5] * f2;
+                m10[r][c] =
+                    ic[0] * e0 + ic[1] * e1 + ic[2] * e2 + ic[3] * f0 + ic[4] * f1 + ic[5] * f2;
+                m11[r][c] = ic[3] * e0 + ic[4] * e1 + ic[5] * e2;
+            }
+        }
+        for i in 0..3 {
+            let e0 = xm[0][i];
+            let e1 = xm[1][i];
+            let e2 = xm[2][i];
+            let f0 = xm[3][i];
+            let f1 = xm[4][i];
+            let f2 = xm[5][i];
+            // Top-left symmetric block R_00 = Eᵀ M_00 + Fᵀ M_10
+            for j in i..3 {
+                let val = e0 * m00[0][j]
+                    + e1 * m00[1][j]
+                    + e2 * m00[2][j]
+                    + f0 * m10[0][j]
+                    + f1 * m10[1][j]
+                    + f2 * m10[2][j];
+                self.0[i][j] += val;
+                if j != i {
+                    self.0[j][i] += val;
+                }
+            }
+            // Off-diagonal block R_10 = Eᵀ M_10, mirrored to R_01 = R_10ᵀ
+            for j in 0..3 {
+                let val = e0 * m10[0][j] + e1 * m10[1][j] + e2 * m10[2][j];
+                self.0[i + 3][j] += val;
+                self.0[j][i + 3] += val;
+            }
+            // Bottom-right symmetric block R_11 = Eᵀ M_11
+            for j in i..3 {
+                let val = e0 * m11[0][j] + e1 * m11[1][j] + e2 * m11[2][j];
+                self.0[i + 3][j + 3] += val;
+                if j != i {
+                    self.0[j + 3][i + 3] += val;
+                }
+            }
         }
     }
     // Equilibrate the active SPD block with exact powers of two. A small
@@ -302,6 +441,7 @@ pub(super) fn about(world: Transform3, origin: Vec3) -> SpatialMat6 {
     })
 }
 
+#[inline(always)]
 pub(super) fn cross_vec3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -310,6 +450,7 @@ pub(super) fn cross_vec3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+#[inline(always)]
 pub(super) fn cross_motion_6(v: Six, m: Six) -> Six {
     let va = [v[0], v[1], v[2]];
     let vl = [v[3], v[4], v[5]];
@@ -328,6 +469,7 @@ pub(super) fn cross_motion_6(v: Six, m: Six) -> Six {
     ]
 }
 
+#[inline(always)]
 pub(super) fn cross_force_6(v: Six, f: Six) -> Six {
     let va = [v[0], v[1], v[2]];
     let vl = [v[3], v[4], v[5]];

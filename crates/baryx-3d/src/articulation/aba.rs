@@ -18,20 +18,29 @@ impl ArticulationTree {
         Self::solve_at(&self.links, &self.states, &mut self.work)
     }
     pub(super) fn solve_at(links: &[Link], states: &[State], work: &mut [Work]) -> Checked<()> {
+        let fixed_base = links[0].n == 0;
         for i in (0..links.len()).rev() {
             let link = &links[i];
+            if i == 0 && fixed_base {
+                continue;
+            }
             let (parents, children) = work.split_at_mut(i);
             let w = &mut children[0];
             w.factor(link)?;
-            if i > 0 {
+            if i > 0 && !(fixed_base && link.parent == 0) {
                 w.propagate(link.n, &states[i].x, &mut parents[link.parent]);
             }
         }
         for (i, link) in links.iter().enumerate() {
-            let a = if i == 0 {
+            if i == 0 && fixed_base {
+                work[0].qdd = ZERO;
+                work[0].a = ZERO;
+                continue;
+            }
+            let a = if i == 0 || (fixed_base && link.parent == 0) {
                 ZERO
             } else {
-                states[i].x.mul(work[link.parent].a)
+                states[i].x.mul_plucker(work[link.parent].a)
             };
             work[i].recover(link, a)?;
         }
@@ -44,13 +53,57 @@ impl ArticulationTree {
         states: &[State],
         cache: &mut [CachedAbLink],
     ) -> Checked<()> {
+        let fixed_base = links[0].n == 0;
         for (c, l) in cache.iter_mut().zip(links) {
             c.ia = l.inertia;
         }
         for i in (0..links.len()).rev() {
             let link = &links[i];
+            if i == 0 && fixed_base {
+                continue;
+            }
             let (parents, children) = cache.split_at_mut(i);
             let c = &mut children[0];
+            let propagate_parent = i > 0 && !(fixed_base && link.parent == 0);
+            if link.n == 1 {
+                let s = link.st.0[0];
+                let ut0 = c.ia.mul(s);
+                c.ut.0[0] = ut0;
+                let d00 = dot(ut0, s) + link.armature as f64;
+                if !d00.is_finite() || d00 < f64::MIN_POSITIVE {
+                    return Err(INVALID);
+                }
+                let locked = locks(link.joint, states[i].joint) != [Vec3::ZERO; 3];
+                let inv00 = if locked {
+                    0.0
+                } else {
+                    let inv = 1.0 / d00;
+                    if !inv.is_finite() {
+                        return Err(INVALID);
+                    }
+                    inv
+                };
+                c.inv = SpatialMat6::default();
+                c.inv.0[0][0] = inv00;
+                let column = ut0.map(|v| v * inv00);
+                c.u_inv[0] = column;
+                if propagate_parent {
+                    let mut reduced = c.ia;
+                    if inv00 != 0.0 {
+                        for r in 0..6 {
+                            let wr = column[r];
+                            reduced.0[r][r] -= wr * ut0[r];
+                            for col in (r + 1)..6 {
+                                let val = reduced.0[r][col] - wr * ut0[col];
+                                reduced.0[r][col] = val;
+                                reduced.0[col][r] = val;
+                            }
+                        }
+                    }
+                    parents[link.parent].ia.accumulate(&states[i].x, &reduced);
+                }
+                continue;
+            }
             let mut d = SpatialMat6::default();
             let armature = link.armature as f64;
             for r in 0..link.n {
@@ -67,13 +120,13 @@ impl ArticulationTree {
             for r in 0..link.n {
                 let column = c.ut.transpose_mul(c.inv.0[r]);
                 c.u_inv[r] = column;
-                if i > 0 {
+                if propagate_parent {
                     for (row, w) in reduced.0.iter_mut().zip(column) {
                         add_scaled(row, c.ut.0[r], -w);
                     }
                 }
             }
-            if i > 0 {
+            if propagate_parent {
                 parents[link.parent].ia.accumulate(&states[i].x, &reduced);
             }
         }
@@ -96,41 +149,60 @@ impl ArticulationTree {
         cache: &[CachedAbLink],
         work: &mut [Work],
     ) -> Checked<()> {
+        let fixed_base = links[0].n == 0;
         for i in (0..links.len()).rev() {
             let link = &links[i];
+            if i == 0 && fixed_base {
+                continue;
+            }
             let c = &cache[i];
             let (parents, children) = work.split_at_mut(i);
             let w = &mut children[0];
+            let propagate_parent = i > 0 && !(fixed_base && link.parent == 0);
             let mut pa = w.p;
             for r in 0..link.n {
                 let u = w.passive_tau[r] - dot(link.st.0[r], w.p);
                 w.u[r] = u;
-                if i > 0 {
+                if propagate_parent {
                     add_scaled(&mut pa, c.u_inv[r], u);
                 }
             }
-            if i > 0 {
+            if propagate_parent {
                 add_scaled(
                     &mut parents[link.parent].p,
-                    states[i].x.transpose_mul(pa),
+                    states[i].x.transpose_mul_plucker(pa),
                     1.,
                 );
             }
         }
         for (i, link) in links.iter().enumerate() {
+            if i == 0 && fixed_base {
+                work[0].qdd = ZERO;
+                work[0].a = ZERO;
+                continue;
+            }
             let c = &cache[i];
-            let mut a = if i == 0 {
+            let mut a = if i == 0 || (fixed_base && link.parent == 0) {
                 ZERO
             } else {
-                states[i].x.mul(work[link.parent].a)
+                states[i].x.mul_plucker(work[link.parent].a)
             };
             let w = &mut work[i];
-            let mut rhs = w.u;
-            add_scaled(&mut rhs, c.ut.mul(a), -1.);
-            w.qdd = c.inv.mul(rhs);
-            w.u_scale = sqrt_f64(dot(rhs, rhs));
-            add_scaled(&mut a, link.st.transpose_mul(w.qdd), 1.);
-            w.a = a;
+            if link.n == 1 {
+                let rhs0 = w.u[0] - dot(c.ut.0[0], a);
+                let qdd0 = c.inv.0[0][0] * rhs0;
+                w.qdd = [qdd0, 0., 0., 0., 0., 0.];
+                add_scaled(&mut a, link.st.0[0], qdd0);
+                w.a = a;
+            } else {
+                let mut rhs = ZERO;
+                for r in 0..link.n {
+                    rhs[r] = w.u[r] - dot(c.ut.0[r], a);
+                }
+                w.qdd = c.inv.mul(rhs);
+                add_scaled(&mut a, link.st.transpose_mul(w.qdd), 1.);
+                w.a = a;
+            }
             if !a.iter().all(|x| x.is_finite()) {
                 return Err(PhysicsError::NonFinite);
             }
@@ -143,49 +215,69 @@ impl ArticulationTree {
     pub(super) fn prepare(&mut self, h: f32, gravity: Vec3, midpoint: bool) -> Checked<Six> {
         let mut momentum = ZERO;
         let use_grav_comp = self.gravity_compensation > 0. && gravity != Vec3::ZERO;
+        let fixed_base = self.links[0].n == 0;
         if use_grav_comp {
             for (i, (&link, &s)) in self.links.iter().zip(&self.states).enumerate() {
-                let g = SpatialVec6 {
-                    angular: Vec3::ZERO,
-                    linear: s.world.q.conjugate().rotate(gravity),
-                };
-                self.rnea_f[i] = link.inertia.mul(g.wide()).map(|x| -x);
+                if i == 0 && fixed_base {
+                    self.rnea_f[0] = ZERO;
+                    continue;
+                }
+                let g = s.world.q.conjugate().rotate(gravity);
+                let g_arr = [g.x as f64, g.y as f64, g.z as f64];
+                self.rnea_f[i] = link.inertia.mul_linear(g_arr).map(|x| -x);
             }
             for i in (1..self.links.len()).rev() {
                 let parent = self.links[i].parent;
+                if fixed_base && parent == 0 {
+                    continue;
+                }
                 let f_child = self.rnea_f[i];
                 add_scaled(
                     &mut self.rnea_f[parent],
-                    self.states[i].x.transpose_mul(f_child),
+                    self.states[i].x.transpose_mul_plucker(f_child),
                     1.,
                 );
             }
         }
         let g_scale = self.gravity_compensation as f64;
+        let has_gravity = gravity != Vec3::ZERO;
         for (i, (&link, &s)) in self.links.iter().zip(&self.states).enumerate() {
-            let mut w = Work {
-                ia: link.inertia,
-                ..Work::default()
-            };
-            let inv = s.world.q.conjugate();
-            let g = SpatialVec6 {
-                angular: Vec3::ZERO,
-                linear: inv.rotate(gravity),
-            };
-            let mut load = link.inertia.mul(g.wide());
-            add_scaled(&mut load, self.wrenches[i].rotate(inv).wide(), 1.);
-            let mut mv = link.inertia.mul(s.v.wide());
-            w.p = cross_force_6(s.v.wide(), mv);
-            add_scaled(&mut w.p, load, -1.);
-            if i > 0 {
-                w.c = cross_motion_6(s.v.wide(), s.joint_motion(&link)?.wide());
+            let w = &mut self.work[i];
+            if i == 0 && fixed_base {
+                w.c = ZERO;
+                w.a = ZERO;
+                w.qdd = ZERO;
+                continue;
             }
-            if !midpoint && self.links[0].n == 6 {
+            w.ia = link.inertia;
+            let inv = s.world.q.conjugate();
+            let mut load = if has_gravity {
+                let g = inv.rotate(gravity);
+                link.inertia
+                    .mul_linear([g.x as f64, g.y as f64, g.z as f64])
+            } else {
+                ZERO
+            };
+            let wrench = self.wrenches[i];
+            if wrench.linear != Vec3::ZERO || wrench.angular != Vec3::ZERO {
+                add_scaled(&mut load, wrench.rotate(inv).wide(), 1.);
+            }
+            let v_wide = s.v.wide();
+            let mut mv = link.inertia.mul(v_wide);
+            w.p = cross_force_6(v_wide, mv);
+            add_scaled(&mut w.p, load, -1.);
+            w.c = if i > 0 {
+                cross_motion_6(v_wide, s.joint_motion(&link)?.wide())
+            } else {
+                ZERO
+            };
+            if !midpoint && !fixed_base {
                 add_scaled(&mut mv, load, h as f64);
                 let x = about(s.world, self.states[0].world.p);
-                add_scaled(&mut momentum, x.transpose_mul(mv), 1.);
+                add_scaled(&mut momentum, x.transpose_mul_plucker(mv), 1.);
             }
             w.stops = locks(link.joint, s.joint);
+            w.passive_tau = ZERO;
             w.passive(&link, s.joint, h);
             if i > 0 {
                 if use_grav_comp {
@@ -201,7 +293,6 @@ impl ArticulationTree {
                     }
                 }
             }
-            self.work[i] = w;
         }
         Ok(momentum)
     }
@@ -226,7 +317,7 @@ impl ArticulationTree {
                 continue;
             }
             let speed2 = finite(s.v.angular.length_squared())? as f64;
-            let inertia = link_min_inertia_at_com(l)? + l.armature as f64;
+            let inertia = l.min_com_inertia + l.armature as f64;
             let peak = (0..3).fold(0., |v, j| max_f64(v, l.inertia.0[j][j]));
             let mass = l.inertia.0[3][3];
             let condition = max_f64(peak / inertia, self.max_mass / mass);
@@ -268,7 +359,72 @@ impl ArticulationTree {
         let count = self.subdivisions(h, gravity)?;
         self.advance_interval(h, gravity, count)
     }
-    pub(crate) fn advance_interval(
+    pub(crate) fn advance_interval(&mut self, h: f32, gravity: Vec3, count: usize) -> Checked<()> {
+        self.checkpoint_step();
+        self.advance_interval_from_checkpoint(h, gravity, count)
+    }
+
+    pub(crate) fn step_independent_batch(
+        &mut self,
+        h: f32,
+        gravity: Vec3,
+        steps: u32,
+        track_moved: bool,
+        moved: &mut bool,
+    ) -> Checked<()> {
+        let fast_fixed = !self.is_floating() && gravity != Vec3::ZERO && {
+            let (has_pre, has_limits) = self.scan_joint_constraints(h);
+            !has_pre && !has_limits
+        };
+        if fast_fixed {
+            self.has_midpoint = false;
+            for _ in 0..steps {
+                self.checkpoint_step();
+                let res = (|| {
+                    self.prepare(h, gravity, false)?;
+                    self.solve()?;
+                    self.integrate_fixed_in_place(h)?;
+                    self.ab_cache_valid = false;
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    self.restore_step_checkpoint();
+                    return Err(err);
+                }
+                if track_moved && !*moved {
+                    *moved = self.poses_changed_since_checkpoint();
+                }
+            }
+            return Ok(());
+        }
+        for _ in 0..steps {
+            self.step_independent(h, gravity)?;
+            if track_moved && !*moved {
+                *moved = self.poses_changed_since_checkpoint();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn step_independent(&mut self, h: f32, gravity: Vec3) -> Checked<()> {
+        self.checkpoint_step();
+        self.step_independent_no_checkpoint(h, gravity)
+    }
+
+    pub(crate) fn step_independent_no_checkpoint(&mut self, h: f32, gravity: Vec3) -> Checked<()> {
+        let guard =
+            self.free_motion(gravity) && self.states.iter().any(|s| s.v.angular != Vec3::ZERO);
+        if guard {
+            return self.advance_interval_from_checkpoint(h, gravity, 1);
+        }
+        let result = self.step_independent_core(h, gravity);
+        if result.is_err() {
+            self.restore_step_checkpoint();
+        }
+        result
+    }
+
+    fn advance_interval_from_checkpoint(
         &mut self,
         h: f32,
         gravity: Vec3,
@@ -281,14 +437,13 @@ impl ArticulationTree {
         } else {
             0.
         };
-        self.checkpoint_step();
         loop {
             let dt = h / count as f32;
             let result = (|| {
                 for _ in 0..count {
-                    let target = self.begin_contacts(dt, gravity)?;
-                    self.finish(dt, target)?;
                     if guard {
+                        let target = self.begin_contacts(dt, gravity)?;
+                        self.finish(dt, target)?;
                         let next = self.total_mechanical_energy(Vec3::ZERO)?;
                         if next > energy * (1. + 2e-5) {
                             if count < MAX_SUBDIVISIONS {
@@ -296,6 +451,8 @@ impl ArticulationTree {
                             }
                             self.scale_velocities(sqrt_f64(energy / next) as f32)?;
                         }
+                    } else {
+                        self.step_independent_core(dt, gravity)?;
                     }
                 }
                 Ok(true)
@@ -309,6 +466,114 @@ impl ArticulationTree {
             }
             count *= 2;
         }
+    }
+
+    fn scan_joint_constraints(&self, h: f32) -> (bool, bool) {
+        let mut has_pre = false;
+        let mut has_limits = false;
+        for (i, link) in self.links.iter().enumerate().skip(1) {
+            if link.n == 0 {
+                continue;
+            }
+            let joint_has_limits = match link.joint {
+                Fixed => false,
+                Revolute { limits, .. } | Prismatic { limits, .. } => limits.is_some(),
+                Spherical {
+                    swing_limit,
+                    twist_limit,
+                    ..
+                } => swing_limit.is_some() || twist_limit.is_some(),
+            };
+            if joint_has_limits {
+                has_limits = true;
+                if !has_pre
+                    && (self.soft_limits[i].is_soft()
+                        || locks(link.joint, self.states[i].joint) != [Vec3::ZERO; 3]
+                        || stop_normals(link.joint, self.states[i].joint) != [Vec3::ZERO; 3])
+                {
+                    has_pre = true;
+                }
+            }
+            if !has_pre {
+                if link.friction > 0. {
+                    has_pre = true;
+                } else if let Some(d) = self.drives[i]
+                    && d.max_force > 0.
+                    && d.damping as f64 + h as f64 * d.stiffness as f64 > 0.
+                {
+                    has_pre = true;
+                }
+            }
+        }
+        (has_pre, has_limits)
+    }
+
+    // Fused non-midpoint independent substep: cuts State copies from 4x -> 0x (fixed base)
+    // or 1x (floating base) and FK velocity sweeps from 4x -> 1x when no pre-pose
+    // constraints (drives, friction, soft limits, locks, or active stops) are present.
+    fn step_independent_core(&mut self, h: f32, gravity: Vec3) -> Checked<()> {
+        let target = self.prepare(h, gravity, false)?;
+        self.solve()?;
+        self.has_midpoint = false;
+        if self.is_floating() {
+            let v = self.states[0].v;
+            let transport = cross_vec3_f64(
+                [v.angular.x as f64, v.angular.y as f64, v.angular.z as f64],
+                [v.linear.x as f64, v.linear.y as f64, v.linear.z as f64],
+            );
+            for (component, x) in self.work[0].qdd[3..].iter_mut().zip(transport) {
+                *component += x;
+            }
+        }
+        let (has_pre_constraints, has_any_limits) = self.scan_joint_constraints(h);
+        if !has_pre_constraints {
+            if !self.is_floating() && !has_any_limits {
+                self.integrate_fixed_in_place(h)?;
+                self.ab_cache_valid = false;
+                return Ok(());
+            }
+            self.integrate(h, true)?;
+            let cache_ready = if has_any_limits {
+                self.resolve_limits(0., false)?
+            } else {
+                false
+            };
+            if self.is_floating() {
+                self.translate_com(target, h)?;
+                self.balance(target, h)?;
+            }
+            core::mem::swap(&mut self.states, &mut self.next);
+            core::mem::swap(
+                &mut self.soft_twist_branch,
+                &mut self.next_soft_twist_branch,
+            );
+            self.ab_cache_valid = cache_ready;
+            return Ok(());
+        }
+        self.integrate(h, false)?;
+        self.ab_cache_valid = self.resolve_limits(h, false)?;
+        self.rnea_f.fill(ZERO);
+        core::mem::swap(&mut self.states, &mut self.next);
+        self.finish(h, target)
+    }
+
+    fn integrate_fixed_in_place(&mut self, scale: f32) -> Checked<()> {
+        let angular_cap = core::f32::consts::FRAC_PI_2 / scale;
+        for (i, link) in self.links.iter().enumerate().skip(1) {
+            let parent = self.states[link.parent];
+            let s = &mut self.states[i];
+            let dv = narrow(self.work[i].qdd)?.angular;
+            s.joint.velocity = vector(s.joint.velocity + dv * scale)?;
+            let cap = if matches!(link.joint, Prismatic { .. }) {
+                MAX_LINEAR_SPEED_3D
+            } else {
+                angular_cap
+            };
+            s.joint.velocity = bounded_speed(s.joint.velocity, cap)?;
+            link.joint.advance(&mut s.joint, scale, false)?;
+            s.refresh(link, parent)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn poses_changed_since_checkpoint(&self) -> bool {
@@ -345,10 +610,10 @@ impl ArticulationTree {
     pub(crate) fn begin_contacts(&mut self, h: f32, gravity: Vec3) -> Checked<Six> {
         let target = self.prepare(h, gravity, false)?;
         self.solve()?;
-        self.rnea_a.fill(ZERO);
         let midpoint = self.free_motion(gravity)
             && !self.at_unilateral_stop()
             && self.states.iter().any(|s| s.v.angular != Vec3::ZERO);
+        self.has_midpoint = false;
         if midpoint {
             // Fixed point for q_mid=q0+h/2 v_mid, v_mid=v0+h/2 a_mid.
             for _ in 0..10 {
@@ -371,6 +636,7 @@ impl ArticulationTree {
             for (dst, w) in self.rnea_a.iter_mut().zip(&self.work) {
                 *dst = w.qdd.map(|x| -0.5 * h as f64 * x);
             }
+            self.has_midpoint = true;
         }
         if self.is_floating() {
             // ABA differentiates body components. Contacts use a frozen
@@ -442,10 +708,12 @@ impl ArticulationTree {
                 root.v.linear = bounded_speed(root.v.linear, MAX_LINEAR_SPEED_3D)?;
                 root.v.angular = bounded_speed(root.v.angular, angular_cap)?;
                 // ABA gives the time derivative of body-frame components.
-                let delta = exp(clamp_vec3_speed(
-                    root.v.angular + narrow(self.rnea_a[0])?.angular,
-                    angular_cap,
-                ) * scale)?;
+                let ang_rate = if self.has_midpoint {
+                    root.v.angular + narrow(self.rnea_a[0])?.angular
+                } else {
+                    root.v.angular
+                };
+                let delta = exp(clamp_vec3_speed(ang_rate, angular_cap) * scale)?;
                 root.world.q = rotation(root.world.q * delta)?;
                 // Translation follows total linear momentum after updating all joint poses.
             }
@@ -464,8 +732,10 @@ impl ArticulationTree {
                 s.joint.velocity = bounded_speed(s.joint.velocity, cap)?;
                 let soft = self.soft_limits[i].is_soft();
                 let rate = s.joint.velocity;
-                s.joint.velocity =
-                    clamp_vec3_speed(vector(rate + narrow(self.rnea_a[i])?.angular)?, cap);
+                if self.has_midpoint {
+                    s.joint.velocity =
+                        clamp_vec3_speed(vector(rate + narrow(self.rnea_a[i])?.angular)?, cap);
+                }
                 link.joint.advance(&mut s.joint, scale, soft)?;
                 s.joint.velocity = rate;
                 if soft

@@ -295,6 +295,7 @@ pub(crate) struct Link {
     pub(crate) armature: f32,
     pub(crate) damping: f32,
     pub(crate) friction: f32,
+    pub(crate) min_com_inertia: f64,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct State {

@@ -29,6 +29,7 @@ use kinematics::*;
 use kinematics::{exp, log};
 pub(crate) use kinematics::{init_soft_twist_branch, verify_soft_twist_branch_matches};
 use limits::*;
+pub(crate) use spatial::link_min_inertia_at_com;
 use spatial::*;
 pub use spatial::{LinkBody, SpatialMat6, SpatialVec6};
 pub use state::ArticulationPredictScratch;
@@ -52,6 +53,7 @@ pub struct ArticulationTree {
     work: Vec<Work>,
     ab_cache: Vec<CachedAbLink>,
     ab_cache_valid: bool,
+    has_midpoint: bool,
     limit_rows: Vec<LimitRow>,
     limit_scratch: LimitSolverScratch,
     targets: Vec<Option<Drive>>,
@@ -83,6 +85,7 @@ impl ArticulationTree {
         self.work.resize_with(n, Work::default);
         self.ab_cache.resize_with(n, CachedAbLink::default);
         self.ab_cache_valid = false;
+        self.has_midpoint = false;
         self.limit_rows.clear();
         self.limit_rows.reserve(n.saturating_sub(1) * 5);
         self.limit_scratch.reserve_for(&self.links);
@@ -128,6 +131,7 @@ impl ArticulationTree {
             root.inertia = inertia;
             root.com = vector(body.com)?;
             root.n = 6;
+            root.min_com_inertia = link_min_inertia_at_com(&root)?;
             for (i, row) in root.st.0.iter_mut().enumerate() {
                 row[i] = 1.;
             }
@@ -147,6 +151,7 @@ impl ArticulationTree {
             work: vec![Work::default()],
             ab_cache: vec![CachedAbLink::default()],
             ab_cache_valid: false,
+            has_midpoint: false,
             limit_rows: Vec::new(),
             limit_scratch: LimitSolverScratch::default(),
             targets: Vec::new(),
@@ -224,6 +229,7 @@ impl ArticulationTree {
             friction: dynamics.friction,
             ..Link::default()
         };
+        link.min_com_inertia = link_min_inertia_at_com(&link)?;
         link.configure_motion();
         let mut state = State {
             joint: initial,
@@ -305,7 +311,7 @@ impl ArticulationTree {
         let mut min_mass_moment = f64::MAX;
         for l in self.links.iter().skip(1) {
             let m = l.inertia.0[3][3];
-            let min_i = link_min_inertia_at_com(l)?;
+            let min_i = l.min_com_inertia;
             let eff_min_i = if matches!(l.joint, Revolute { .. } | Spherical { .. }) {
                 min_i + l.armature as f64
             } else {

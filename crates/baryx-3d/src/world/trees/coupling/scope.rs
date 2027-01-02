@@ -24,7 +24,7 @@ impl<P: WorldPos3> Trees<P> {
         out.clear();
         reserve(out, self.entries.len())?;
         for e in &self.entries {
-            if e.sleeping || e.quarantined || !e.shapes.iter().any(Collider::is_solid) {
+            if e.sleeping || e.quarantined || !e.shapes.iter().any(Collider::is_collidable) {
                 continue;
             }
             // translate_com and each prismatic advance independently bound

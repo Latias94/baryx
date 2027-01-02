@@ -20,12 +20,41 @@ impl<P: WorldPos3> Trees<P> {
         self.finish_origins.clear();
         self.finish_origins
             .extend(self.entries.iter().map(|e| e.origin));
+        let pre_dirty = self.links_dirty;
+        if pre_dirty {
+            self.link_leaves.clear();
+            self.link_indices.resize(self.shape_owners.len(), (0, 0));
+        }
         for (tree, e) in self.entries.iter_mut().enumerate() {
+            if pre_dirty {
+                for (j, c) in e.shapes.iter().enumerate() {
+                    self.link_indices[c.id.index as usize] = (tree, j);
+                }
+            }
             if e.sleeping || e.quarantined || self.transaction.blocked(tree) {
+                if pre_dirty && !e.shapes.is_empty() {
+                    Entry::bounds_and_leaves(
+                        &e.tree,
+                        &e.shapes,
+                        e.origin,
+                        0.,
+                        Some(&mut self.link_leaves),
+                    )?;
+                }
                 continue;
             }
-            let validated_bounds = Entry::bounds(&e.tree, &e.shapes, e.origin, pad);
+            let leaf_start = self.link_leaves.len();
+            let validated_bounds = Entry::bounds_and_leaves(
+                &e.tree,
+                &e.shapes,
+                e.origin,
+                pad,
+                pre_dirty.then_some(&mut self.link_leaves),
+            );
             if let Err(error) = validated_bounds {
+                if pre_dirty {
+                    self.link_leaves.truncate(leaf_start);
+                }
                 if !numerical_tree_error(error) {
                     return Err(error);
                 }
@@ -58,11 +87,23 @@ impl<P: WorldPos3> Trees<P> {
             let bounds = if e.origin == old_origin {
                 validated_bounds
             } else {
-                Entry::bounds(&e.tree, &e.shapes, e.origin, pad)
+                if pre_dirty {
+                    self.link_leaves.truncate(leaf_start);
+                }
+                Entry::bounds_and_leaves(
+                    &e.tree,
+                    &e.shapes,
+                    e.origin,
+                    pad,
+                    pre_dirty.then_some(&mut self.link_leaves),
+                )
             };
             match bounds {
                 Ok(bounds) => e.cached_aabb = bounds,
                 Err(error) if numerical_tree_error(error) => {
+                    if pre_dirty {
+                        self.link_leaves.truncate(leaf_start);
+                    }
                     e.origin = old_origin;
                     e.quarantine(events);
                     continue;
@@ -117,7 +158,11 @@ impl<P: WorldPos3> Trees<P> {
             }
         }
         if self.links_dirty {
-            self.rebuild_links()?;
+            if pre_dirty && events.quarantined.len() == first_failure {
+                self.publish_link_bvh()?;
+            } else {
+                self.rebuild_links()?;
+            }
         }
         Ok(())
     }

@@ -2,7 +2,7 @@
 
 use super::{
     DisjointColorSlice, VerifiedColorPairs,
-    color::{color, dense, triple},
+    color::{color, dense, pair, triple},
 };
 use crate::scheduler::{TaskKind, TaskScheduler};
 use baryx_foundation::{error::PhysicsError, fp_guard::DeterministicFpGuard};
@@ -79,6 +79,21 @@ impl SolverGang<'_> {
     {
         self.runner
             .stage(|scheduler| dense(items, chunk, TaskKind::SolverGang, scheduler, f))
+    }
+
+    /// Processes matching chunks of two equally sized slices, rejecting unequal lengths before dispatch.
+    pub fn for_each_dense_pair<T: Send, U: Send, F>(
+        &mut self,
+        a: &mut [T],
+        b: &mut [U],
+        chunk: usize,
+        f: F,
+    ) -> Result<(), PhysicsError>
+    where
+        F: Fn(usize, &mut [T], &mut [U]) + Sync,
+    {
+        self.runner
+            .stage(|scheduler| pair(a, b, chunk, TaskKind::SolverGang, scheduler, f))
     }
 
     /// Processes matching chunks, rejecting unequal lengths before dispatch.

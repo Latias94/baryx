@@ -259,6 +259,7 @@ fn read_tree(r: &mut BinaryReader<'_>, budget: &mut BinaryBudget) -> Res<Articul
             armature: dynamics.armature,
             damping: dynamics.damping,
             friction: dynamics.friction,
+            min_com_inertia: 0.,
         });
         t.states.push(art::State {
             joint: coords,
@@ -276,6 +277,12 @@ fn read_tree(r: &mut BinaryReader<'_>, budget: &mut BinaryBudget) -> Res<Articul
         &t.feedforward_tau,
         &t.soft_twist_branch,
     )?;
+
+    for (i, link) in links.iter_mut().enumerate() {
+        if i > 0 || link.n == 6 {
+            link.min_com_inertia = art::link_min_inertia_at_com(link)?;
+        }
+    }
 
     t.links = Arc::new(links);
     let bounds = (t.max_mass, t.min_mass_moment);

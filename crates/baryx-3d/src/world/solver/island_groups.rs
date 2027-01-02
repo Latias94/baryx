@@ -181,7 +181,7 @@ impl SolveComponents {
         for node in &mut self.nodes {
             node.coupled = false;
         }
-        if awake {
+        if awake && !s.sets.awake_set.sims.is_empty() {
             s.trees.solver_envelopes(
                 s.config.speculative_distance,
                 &mut scope.reach,

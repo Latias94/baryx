@@ -436,11 +436,32 @@ impl State {
         vector(w.linear + w.angular.cross(p - self.world.p))
     }
     pub(super) fn joint_motion(self, link: &Link) -> Checked<SpatialVec6> {
-        let rate = SpatialVec6 {
-            angular: self.joint.velocity,
-            linear: Vec3::ZERO,
-        };
-        narrow(link.st.transpose_mul(rate.wide()))
+        match link.joint {
+            Fixed => Ok(SpatialVec6::default()),
+            Revolute { .. } => {
+                let s = link.st.0[0];
+                let v = self.joint.velocity.x as f64;
+                SpatialVec6 {
+                    angular: Vec3::new((s[0] * v) as f32, (s[1] * v) as f32, (s[2] * v) as f32),
+                    linear: Vec3::ZERO,
+                }
+                .checked()
+            }
+            Prismatic { .. } => {
+                let s = link.st.0[0];
+                let v = self.joint.velocity.x as f64;
+                SpatialVec6 {
+                    angular: Vec3::ZERO,
+                    linear: Vec3::new((s[3] * v) as f32, (s[4] * v) as f32, (s[5] * v) as f32),
+                }
+                .checked()
+            }
+            Spherical { .. } => SpatialVec6 {
+                angular: self.joint.velocity,
+                linear: Vec3::ZERO,
+            }
+            .checked(),
+        }
     }
     pub(super) fn local_pose(&self, link: &Link) -> Checked<Transform3> {
         let mut local = link.rest;
@@ -463,7 +484,7 @@ impl State {
         self.refresh_velocity(link, parent.v)
     }
     pub(super) fn refresh_velocity(&mut self, link: &Link, parent: SpatialVec6) -> Checked<()> {
-        let mut v = self.x.mul(parent.wide());
+        let mut v = self.x.mul_plucker(parent.wide());
         add_scaled(&mut v, self.joint_motion(link)?.wide(), 1.);
         self.v = narrow(v)?;
         Ok(())

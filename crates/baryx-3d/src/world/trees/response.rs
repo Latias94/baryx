@@ -41,6 +41,9 @@ impl ResponseScratch {
     }
     pub(in crate::world::trees) fn invalidate_and_refresh<P>(&mut self, entries: &[Entry<P>]) {
         self.invalidate();
+        if self.modes.is_empty() {
+            return;
+        }
         for (mode, e) in self.modes.iter_mut().zip(entries) {
             *mode = e.tree.response_mode(e.h);
         }
@@ -51,10 +54,15 @@ impl ResponseScratch {
         entries: &[Entry<P>],
         budgets: &[solver::Budget],
         base: u32,
+        has_loops: bool,
     ) -> Res {
         self.columns.clear();
         self.rows.clear();
         self.modes.clear();
+        if rows.is_empty() && !has_loops {
+            self.column_count = 0;
+            return Ok(());
+        }
         reserve(&mut self.modes, entries.len())?;
         self.modes
             .extend(entries.iter().map(|e| e.tree.response_mode(e.h)));

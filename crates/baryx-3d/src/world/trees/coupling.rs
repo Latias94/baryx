@@ -412,13 +412,15 @@ impl<P: WorldPos3> World3dCore<P> {
         let t = &mut self.s.trees;
         t.dt = dt;
         if !ready {
-            t.sampling = cfg.enable_dynamic_ccd || !self.s.passage.surfaces.is_empty();
+            t.sampling = (cfg.enable_dynamic_ccd && !self.s.continuous.is_empty())
+                || !self.s.passage.surfaces.is_empty();
             if t.sampling {
                 t.sample_sweeps(None)?;
             }
         }
         t.steps = max_steps;
         reserve(&mut t.targets, t.entries.len())?;
+        reserve(&mut t.step_errors, t.entries.len())?;
         Ok(())
     }
     pub(in crate::world) fn wake_tree_contacts(&mut self) -> Res {
@@ -488,8 +490,190 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 }
 impl<P: WorldPos3> Trees<P> {
+    pub(in crate::world) fn can_run_fused_independent(&self) -> bool {
+        !self.any_collidable_links
+            && self.rows.is_empty()
+            && self.loops.joints_len() == 0
+            && !self.sampling
+            && self.late.is_empty()
+    }
+
+    pub(in crate::world) fn run_fused_independent(
+        &mut self,
+        scheduler: &dyn TaskScheduler,
+        gravity: Vec3,
+        events: &mut StepEvents,
+    ) -> Res {
+        self.hit_start = events.contacts.len();
+        self.completed.clear();
+        self.cache.clear();
+        self.any_bounced = false;
+        self.transaction.clear();
+        self.keep_awake.resize(self.entries.len(), false);
+        self.keep_awake.fill(false);
+        let len = self.entries.len();
+        if len == 0 || self.steps == 0 {
+            return Ok(());
+        }
+        self.step_errors.resize(len, (None, false));
+        let chunk = if len >= 32 { 2 } else { 1 };
+        let entries = &mut self.entries;
+        let outcomes = &mut self.step_errors;
+        baryx_core::disjoint::run_solver_gang(scheduler, |gang| {
+            gang.for_each_dense_pair(entries, outcomes, chunk, |_, ents, errs| {
+                for (e, outcome) in ents.iter_mut().zip(errs.iter_mut()) {
+                    *outcome = (None, false);
+                    if e.sleeping || e.quarantined || e.steps == 0 {
+                        continue;
+                    }
+                    let has_shapes = !e.shapes.is_empty();
+                    if let Err(err) = e.tree.step_independent_batch(
+                        e.h,
+                        gravity,
+                        e.steps,
+                        has_shapes,
+                        &mut outcome.1,
+                    ) {
+                        outcome.0 = Some(err);
+                    }
+                }
+            })
+        })?;
+        for (e, &(err, moved)) in self.entries.iter_mut().zip(&self.step_errors) {
+            if moved {
+                self.links_dirty = true;
+            }
+            if let Some(error) = err {
+                if numerical_tree_error(error) {
+                    e.quarantine(events);
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::world) fn prepare_trees(
+    pub(in crate::world) fn prepare_trees_with_gang(
+        &mut self,
+        gang: &mut baryx_core::disjoint::SolverGang<'_>,
+        step: u32,
+        graph: &ConstraintGraph,
+        custom: &Custom,
+        rigid: &RigidBodies<'_, P>,
+        awake_states: &[BodyState3d],
+        budgets: &[solver::Budget],
+        rigid_edges: impl Iterator<Item = (usize, usize)>,
+        gravity: Vec3,
+        events: &mut StepEvents,
+    ) -> Res {
+        if self.entries.len() >= 16 {
+            let entries = &mut self.entries;
+            gang.for_each_dense(entries, 4, |_, ents| {
+                for e in ents {
+                    if !e.sleeping && !e.quarantined && step < e.steps {
+                        e.tree.checkpoint_step();
+                    }
+                }
+            })?;
+        }
+        let mut coupled_count = 0usize;
+        gang.serial(|| {
+            if self.entries.len() < 16 {
+                for e in &mut self.entries {
+                    if !e.sleeping && !e.quarantined && step < e.steps {
+                        e.tree.checkpoint_step();
+                    }
+                }
+            }
+            self.prepare_trees_rows(
+                step,
+                graph,
+                custom,
+                rigid,
+                awake_states,
+                budgets,
+                rigid_edges,
+                gravity,
+                events,
+            )?;
+            coupled_count = self
+                .entries
+                .iter()
+                .zip(&self.targets)
+                .filter(|(e, tgt)| !e.quarantined && matches!(tgt, TreeStep::Coupled(_)))
+                .count();
+            Ok(())
+        })?;
+        if coupled_count >= 2 {
+            let len = self.entries.len();
+            self.step_errors.resize(len, (None, false));
+            let entries = &mut self.entries;
+            let targets = &mut self.targets;
+            let outcomes = &mut self.step_errors;
+            gang.for_each_dense_triple(entries, targets, outcomes, 1, |_, ents, tgts, errs| {
+                for ((e, target), outcome) in ents.iter_mut().zip(tgts).zip(errs) {
+                    *outcome = (None, false);
+                    if !e.quarantined
+                        && let TreeStep::Coupled(momentum) = target
+                    {
+                        match e.tree.begin_contacts(e.h, gravity) {
+                            Ok(value) => *momentum = value,
+                            Err(error) => outcome.0 = Some(error),
+                        }
+                    }
+                }
+            })?;
+            gang.serial(|| {
+                for (e, &(err, _)) in self.entries.iter_mut().zip(&self.step_errors) {
+                    if let Some(error) = err {
+                        if numerical_tree_error(error) {
+                            e.quarantine(events);
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                }
+                for i in 0..self.entries.len() {
+                    if self.entries[i].quarantined
+                        && matches!(self.targets[i], TreeStep::Coupled(_))
+                    {
+                        self.transaction
+                            .rollback(i, &mut self.entries, &mut [], &mut self.late);
+                    }
+                }
+                Ok(())
+            })?;
+        } else if coupled_count == 1 {
+            gang.serial(|| self.begin_coupled_contacts_serial(gravity, events))?;
+        }
+        Ok(())
+    }
+
+    fn begin_coupled_contacts_serial(&mut self, gravity: Vec3, events: &mut StepEvents) -> Res {
+        for (e, target) in self.entries.iter_mut().zip(&mut self.targets) {
+            if !e.quarantined
+                && let TreeStep::Coupled(momentum) = target
+            {
+                match e.tree.begin_contacts(e.h, gravity) {
+                    Ok(value) => *momentum = value,
+                    Err(error) if numerical_tree_error(error) => e.quarantine(events),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        for i in 0..self.entries.len() {
+            if self.entries[i].quarantined && matches!(self.targets[i], TreeStep::Coupled(_)) {
+                self.transaction
+                    .rollback(i, &mut self.entries, &mut [], &mut self.late);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_trees_rows(
         &mut self,
         step: u32,
         graph: &ConstraintGraph,
@@ -505,11 +689,6 @@ impl<P: WorldPos3> Trees<P> {
         if step == 0 {
             t.hit_start = events.contacts.len();
             t.completed.clear();
-        }
-        for e in &mut t.entries {
-            if !e.sleeping && !e.quarantined && step < e.steps {
-                e.tree.checkpoint_step();
-            }
         }
         t.order.clear();
         t.targets.clear();
@@ -653,6 +832,7 @@ impl<P: WorldPos3> Trees<P> {
             &t.entries,
             budgets,
             1 + rigid.config.extra_solver_iterations,
+            t.loops.joints_len() != 0,
         )?;
         t.prepare_loops(step, rigid, awake_states, budgets)?;
         t.transaction.begin(
@@ -670,23 +850,6 @@ impl<P: WorldPos3> Trees<P> {
             step,
         );
         t.order.sort_unstable();
-        for (e, target) in t.entries.iter_mut().zip(&mut t.targets) {
-            if !e.quarantined
-                && let TreeStep::Coupled(momentum) = target
-            {
-                match e.tree.begin_contacts(e.h, gravity) {
-                    Ok(value) => *momentum = value,
-                    Err(error) if numerical_tree_error(error) => e.quarantine(events),
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        for i in 0..t.entries.len() {
-            if t.entries[i].quarantined && matches!(t.targets[i], TreeStep::Coupled(_)) {
-                t.transaction
-                    .rollback(i, &mut t.entries, &mut [], &mut t.late);
-            }
-        }
         Ok(())
     }
     // Sample before the first propagation pass, once both ABA and rigid forces
@@ -864,32 +1027,111 @@ impl<P: WorldPos3> Trees<P> {
     }
     // Integrates articulation poses + FK + coupled joint limits at the rigid Integrate
     // boundary (BEFORE Pass::Relax), then updates row gaps and contact lever arms.
-    pub(in crate::world) fn integrate_poses(
+    pub(in crate::world) fn integrate_poses_with_gang(
         &mut self,
+        gang: &mut baryx_core::disjoint::SolverGang<'_>,
         step: u32,
         states: &mut [BodyState3d],
         events: &mut StepEvents,
         rigid: &RigidBodies<'_, P>,
     ) -> Res {
-        for (tree, (e, &target)) in self.entries.iter_mut().zip(&self.targets).enumerate() {
-            if !e.sleeping && !e.quarantined && step < e.steps && !self.transaction.blocked(tree) {
-                let result = match target {
-                    TreeStep::Independent(gravity) => e.tree.advance_interval(e.h, gravity, 1),
-                    TreeStep::Coupled(momentum) => e.tree.integrate_poses(e.h, momentum),
-                };
-                match result {
-                    Ok(()) => {
-                        if !self.links_dirty && !e.shapes.is_empty() {
-                            self.links_dirty = e.tree.poses_changed_since_checkpoint();
+        let len = self.entries.len();
+        if len >= 2 {
+            self.step_errors.resize(len, (None, false));
+            let chunk = if len >= 32 { 2 } else { 1 };
+            let entries = &mut self.entries;
+            let targets = &mut self.targets;
+            let outcomes = &mut self.step_errors;
+            let failed = self.transaction.failed_slice();
+            gang.for_each_dense_triple(
+                entries,
+                targets,
+                outcomes,
+                chunk,
+                |base, ents, tgts, errs| {
+                    for (local_i, ((e, &target), outcome)) in ents
+                        .iter_mut()
+                        .zip(tgts.iter())
+                        .zip(errs.iter_mut())
+                        .enumerate()
+                    {
+                        *outcome = (None, false);
+                        let tree = base + local_i;
+                        let blocked = failed.get(tree).copied().unwrap_or(false);
+                        if !e.sleeping && !e.quarantined && step < e.steps && !blocked {
+                            let result = match target {
+                                TreeStep::Independent(gravity) => {
+                                    e.tree.step_independent_no_checkpoint(e.h, gravity)
+                                }
+                                TreeStep::Coupled(momentum) => {
+                                    e.tree.integrate_poses(e.h, momentum)
+                                }
+                            };
+                            match result {
+                                Ok(()) => {
+                                    if !e.shapes.is_empty() {
+                                        outcome.1 = e.tree.poses_changed_since_checkpoint();
+                                    }
+                                }
+                                Err(error) => outcome.0 = Some(error),
+                            }
                         }
                     }
-                    Err(error) if numerical_tree_error(error) => {
-                        e.quarantine(events);
+                },
+            )?;
+            gang.serial(|| {
+                for (e, &(err, moved)) in self.entries.iter_mut().zip(&self.step_errors) {
+                    if moved {
+                        self.links_dirty = true;
                     }
-                    Err(error) => return Err(error),
+                    if let Some(error) = err {
+                        if numerical_tree_error(error) {
+                            e.quarantine(events);
+                        } else {
+                            return Err(error);
+                        }
+                    }
                 }
-            }
+                self.finish_integrate_poses(step, states, rigid)
+            })
+        } else {
+            gang.serial(|| {
+                for (tree, (e, &target)) in self.entries.iter_mut().zip(&self.targets).enumerate() {
+                    if !e.sleeping
+                        && !e.quarantined
+                        && step < e.steps
+                        && !self.transaction.blocked(tree)
+                    {
+                        let result = match target {
+                            TreeStep::Independent(gravity) => {
+                                e.tree.step_independent_no_checkpoint(e.h, gravity)
+                            }
+                            TreeStep::Coupled(momentum) => e.tree.integrate_poses(e.h, momentum),
+                        };
+                        match result {
+                            Ok(()) => {
+                                if !self.links_dirty && !e.shapes.is_empty() {
+                                    self.links_dirty = e.tree.poses_changed_since_checkpoint();
+                                }
+                            }
+                            Err(error) if numerical_tree_error(error) => {
+                                e.quarantine(events);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                self.finish_integrate_poses(step, states, rigid)
+            })
         }
+    }
+
+    fn finish_integrate_poses(
+        &mut self,
+        step: u32,
+        states: &mut [BodyState3d],
+        rigid: &RigidBodies<'_, P>,
+    ) -> Res {
         for tree in 0..self.entries.len() {
             if self.entries[tree].quarantined && !self.transaction.blocked(tree) {
                 self.transaction

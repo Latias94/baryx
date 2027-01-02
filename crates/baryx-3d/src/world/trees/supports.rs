@@ -137,6 +137,9 @@ impl CouplingTransaction {
     pub(super) fn blocked(&self, tree: usize) -> bool {
         self.failed.get(tree).copied().unwrap_or(false)
     }
+    pub(super) fn failed_slice(&self) -> &[bool] {
+        &self.failed
+    }
     pub(super) fn rollback<P: WorldPos3>(
         &mut self,
         tree: usize,

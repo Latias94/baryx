@@ -465,7 +465,7 @@ impl<P: WorldPos3> Trees<P> {
         let step_zero = !matches!(phase, GatherPhase::Substep);
         let check_support = matches!(phase, GatherPhase::SleepingSupports);
         let count = self.shape_ids.live_count();
-        if count == 0 {
+        if count == 0 || !self.any_collidable_links {
             return Ok(());
         }
         if count > CHILD_INDEX_MASK as usize / 2 {
@@ -481,16 +481,20 @@ impl<P: WorldPos3> Trees<P> {
         rollback::reserve(&mut broad.hits, count)?;
         let mut awake_trees = 0usize;
         let mut any_self_collision = false;
+        let mut union_memberships = 0u32;
+        let mut union_filters = 0u32;
         for (i, e) in self.entries.iter().enumerate() {
             if e.quarantined || e.sleeping != check_support || e.shapes.is_empty() {
                 continue;
             }
-            awake_trees += 1;
-            any_self_collision |= e.tree.self_collision();
+            let mut tree_has_collidable = false;
             for (j, c) in e.shapes.iter().enumerate() {
-                if !c.is_solid() {
+                if !c.is_collidable() {
                     continue;
                 }
+                tree_has_collidable = true;
+                union_memberships |= c.desc.filter.memberships;
+                union_filters |= c.desc.filter.filters;
                 let bounds = e.collider_bounds(c, pad.x)?;
                 finite(bounds.min.is_finite() && bounds.max.is_finite())?;
                 broad.leaves.push(Bvh4Leaf3d {
@@ -501,19 +505,24 @@ impl<P: WorldPos3> Trees<P> {
                 });
                 broad.indices.push((i, j));
             }
+            if tree_has_collidable {
+                awake_trees += 1;
+                any_self_collision |= e.tree.self_collision();
+            }
         }
         let active_leaves = broad.leaves.len();
         if active_leaves == 0 {
             return Ok(());
         }
-        let need_link_bvh =
-            awake_trees > 1 || any_self_collision || (!step_zero && !s.sims.is_empty());
+        let can_link_collide =
+            (awake_trees > 1 || any_self_collision) && (union_memberships & union_filters) != 0;
+        let need_link_bvh = can_link_collide || (!step_zero && !s.sims.is_empty());
         if need_link_bvh {
             broad
                 .bvh
                 .try_rebuild_sah_with_scratch(&broad.leaves, &mut broad.scratch)?;
         }
-        if awake_trees > 1 || any_self_collision {
+        if can_link_collide {
             for j in 0..active_leaves {
                 let (tree, shape) = broad.indices[j];
                 let c = &self.entries[tree].shapes[shape];
@@ -529,88 +538,105 @@ impl<P: WorldPos3> Trees<P> {
         }
         // Query static & sleeping rigid shapes via O(log N) BVH4 and the mounted chunk TLAS
         // instead of scanning 0..high_water_mark().
-        let sleeping_tree = layers.sleeping.committed();
-        let awake_snap = layers.awake.committed();
-        let mut cap_err: Option<PhysicsError> = None;
-        for (i, leaf) in broad.leaves.iter().enumerate() {
-            let (tree, shape) = broad.indices[i];
-            let link_id = self.entries[tree].shapes[shape].id;
-            let mut visit_rigid = |sh_idx: u32| {
-                if cap_err.is_some() {
-                    return;
-                }
-                let sh = s.shapes.get(sh_idx as usize).expect("live proxy");
-                if sh.id.is_null() || sh.data().is_sensor || !leaf.filter.matches(sh.data().filter)
-                {
-                    return;
-                }
-                let Ok(slot) = s.slot(sh.owner) else {
-                    return;
+        let has_static = layers.static_tree.active_count() > 0;
+        let has_sleeping = layers.sleeping.active_count() > 0;
+        let has_awake = step_zero && layers.awake.active_count() > 0;
+        let has_chunks = !s.chunks.entries.is_empty();
+        if matches!(phase, GatherPhase::Capacity(_))
+            || has_static
+            || has_sleeping
+            || has_awake
+            || has_chunks
+        {
+            let sleeping_tree = layers.sleeping.committed();
+            let awake_snap = layers.awake.committed();
+            let mut cap_err: Option<PhysicsError> = None;
+            for (i, leaf) in broad.leaves.iter().enumerate() {
+                let (tree, shape) = broad.indices[i];
+                let link_id = self.entries[tree].shapes[shape].id;
+                let mut visit_rigid = |sh_idx: u32| {
+                    if cap_err.is_some() {
+                        return;
+                    }
+                    let sh = s.shapes.get(sh_idx as usize).expect("live proxy");
+                    if sh.id.is_null()
+                        || sh.data().is_sensor
+                        || !leaf.filter.matches(sh.data().filter)
+                    {
+                        return;
+                    }
+                    let Ok(slot) = s.slot(sh.owner) else {
+                        return;
+                    };
+                    if slot.set_index == SET_DISABLED
+                        || (slot.shape_count > 1
+                            && slot.set_index != SET_STATIC
+                            && !s.bounds(sh).intersects(leaf.bounds))
+                    {
+                        return;
+                    }
+                    if broad.candidates.try_reserve(1).is_err() {
+                        cap_err = Some(PhysicsError::CapacityExceeded);
+                        return;
+                    }
+                    broad.candidates.push((
+                        [sh.id.min(link_id), sh.id.max(link_id)],
+                        i,
+                        Other::Body(sh.id),
+                    ));
                 };
-                if slot.set_index == SET_DISABLED
-                    || (slot.shape_count > 1
-                        && slot.set_index != SET_STATIC
-                        && !s.bounds(sh).intersects(leaf.bounds))
-                {
-                    return;
+                if let GatherPhase::Capacity(world) = phase {
+                    // Pending proxies have not reached the committed BVHs yet.
+                    let filter = QueryFilter3d {
+                        collision: leaf.filter,
+                        ..QueryFilter3d::ALL
+                    };
+                    world
+                        .query_context()
+                        .visit(leaf.bounds, filter, false, |sh, _| {
+                            if !matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_)) {
+                                visit_rigid(sh.id.index);
+                            }
+                        });
+                } else {
+                    if has_static {
+                        layers.static_tree.committed().query_aabb_with(
+                            leaf.bounds,
+                            leaf.filter,
+                            mode,
+                            &mut visit_rigid,
+                        );
+                    }
+                    if has_sleeping {
+                        sleeping_tree.query_shapes(
+                            s.shapes,
+                            leaf.bounds,
+                            leaf.filter,
+                            mode,
+                            &mut visit_rigid,
+                        );
+                    }
+                    if has_awake {
+                        awake_snap.query_shapes(
+                            s.shapes,
+                            leaf.bounds,
+                            leaf.filter,
+                            mode,
+                            &mut visit_rigid,
+                        );
+                    }
                 }
-                if broad.candidates.try_reserve(1).is_err() {
-                    cap_err = Some(PhysicsError::CapacityExceeded);
-                    return;
-                }
-                broad.candidates.push((
-                    [sh.id.min(link_id), sh.id.max(link_id)],
-                    i,
-                    Other::Body(sh.id),
-                ));
-            };
-            if let GatherPhase::Capacity(world) = phase {
-                // Pending proxies have not reached the committed BVHs yet.
-                let filter = QueryFilter3d {
-                    collision: leaf.filter,
-                    ..QueryFilter3d::ALL
-                };
-                world
-                    .query_context()
-                    .visit(leaf.bounds, filter, false, |sh, _| {
-                        if !matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_)) {
-                            visit_rigid(sh.id.index);
-                        }
-                    });
-            } else {
-                layers.static_tree.committed().query_aabb_with(
-                    leaf.bounds,
-                    leaf.filter,
-                    mode,
-                    &mut visit_rigid,
-                );
-                sleeping_tree.query_shapes(
-                    s.shapes,
-                    leaf.bounds,
-                    leaf.filter,
-                    mode,
-                    &mut visit_rigid,
-                );
-                if step_zero {
-                    awake_snap.query_shapes(
-                        s.shapes,
-                        leaf.bounds,
+                if has_chunks {
+                    s.chunks.visit(
+                        chunk_search(leaf.bounds, s.config.speculative_distance),
                         leaf.filter,
                         mode,
                         &mut visit_rigid,
                     );
                 }
-            }
-            if !s.chunks.entries.is_empty() {
-                s.chunks.visit(
-                    chunk_search(leaf.bounds, s.config.speculative_distance),
-                    leaf.filter,
-                    mode,
-                    &mut visit_rigid,
-                );
-            }
-            if let Some(e) = cap_err {
-                return Err(e);
+                if let Some(e) = cap_err {
+                    return Err(e);
+                }
             }
         }
         // Mid-tick (step > 0): awake rigid bodies have solver deltas relative to tick-start BVH.
@@ -905,6 +931,12 @@ impl<P: WorldPos3> Trees<P> {
         time: f32,
     ) -> Res {
         let step_zero = time == 0.;
+        if !self.any_collidable_links {
+            self.rows.clear();
+            self.rows_ready = step_zero;
+            self.pairs_emitted = 0;
+            return Ok(());
+        }
         let mut rows = ::core::mem::take(&mut self.rows);
         rows.clear();
         let mut bounds = self.bounds.take().unwrap_or_default();
@@ -1108,7 +1140,7 @@ impl<P: WorldPos3> World3dCore<P> {
         //    or an awake rigid body / awake tree overlaps its cached AABB.
         if !self.s.config.enable_sleeping {
             self.wake_all()?;
-        } else {
+        } else if self.s.trees.has_sleepers() {
             self.check_sleeping_supports(Policy {
                 filter,
                 hooks,
@@ -1195,7 +1227,10 @@ impl<P: WorldPos3> World3dCore<P> {
             self.commit_wakes()?;
         }
         // 2. Sweep moving awake tree links against sleeping rigid bodies BEFORE rigid narrowphase.
-        if !self.s.config.enable_dynamic_ccd || self.layers.sleeping.active_proxy(0).is_none() {
+        if !self.s.config.enable_dynamic_ccd
+            || !self.s.trees.any_collidable_links
+            || self.layers.sleeping.active_proxy(0).is_none()
+        {
             return Ok(());
         }
         self.broad.wakes.clear();

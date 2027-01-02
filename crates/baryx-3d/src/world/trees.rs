@@ -51,6 +51,9 @@ impl Collider {
     fn is_solid(&self) -> bool {
         !self.desc.is_sensor && !self.desc.shape.is_empty()
     }
+    fn is_collidable(&self) -> bool {
+        self.is_solid() && self.desc.filter.memberships != 0 && self.desc.filter.filters != 0
+    }
 }
 #[derive(Clone, Copy)]
 pub(super) struct Policy<'a> {
@@ -112,6 +115,15 @@ impl<P: WorldPos3> Entry<P> {
         Ok(())
     }
     fn bounds(tree: &ArticulationTree, shapes: &[Collider], origin: P, pad: f32) -> Res<Aabb3> {
+        Self::bounds_and_leaves(tree, shapes, origin, pad, None)
+    }
+    fn bounds_and_leaves(
+        tree: &ArticulationTree,
+        shapes: &[Collider],
+        origin: P,
+        pad: f32,
+        mut leaves: Option<&mut Vec<Bvh4Leaf3d>>,
+    ) -> Res<Aabb3> {
         let expand = Vec3::splat(pad);
         let mut total = Aabb3::EMPTY;
         for c in shapes {
@@ -132,6 +144,19 @@ impl<P: WorldPos3> Entry<P> {
             });
             let bounds = Aabb3::from_f64_offset(Aabb3::new(b.min - expand, b.max + expand), center);
             finite(bounds.min.is_finite() && bounds.max.is_finite())?;
+            if let Some(out) = leaves.as_deref_mut() {
+                let unpadded = if pad == 0. {
+                    bounds
+                } else {
+                    Aabb3::from_f64_offset(b, center)
+                };
+                out.push(Bvh4Leaf3d {
+                    leaf_id: c.id.index,
+                    bounds: unpadded,
+                    tie_key: c.id.raw(),
+                    filter: c.desc.filter,
+                });
+            }
             total = total.union(bounds);
         }
         Ok(total)
@@ -234,35 +259,6 @@ enum TreeStep {
     Independent(Vec3),
     Coupled([f64; 6]),
 }
-#[derive(Default)]
-struct LinkSweep {
-    parts: usize,
-    start: DVec3,
-    last: DVec3,
-    rotation: Quat,
-    bounds: Aabb3,
-}
-pub(super) struct LinkPath<'a> {
-    tree: &'a ArticulationTree,
-    motion: &'a ArticulationSweep,
-    link: usize,
-    parts: usize,
-}
-impl LinkPath<'_> {
-    pub(super) fn stop(&self) -> Option<f32> {
-        self.motion.stop
-    }
-    pub(super) fn len(&self) -> usize {
-        self.motion.steps().max(1) * self.parts
-    }
-    pub(super) fn origin(&self) -> DVec3 {
-        self.motion.origin
-    }
-    // Keep the pivot local until the sweep's query origin is known.
-    pub(super) fn at(&self, time: f32) -> Res<Transform3> {
-        self.motion.pivot(self.tree, self.link, time)
-    }
-}
 
 #[derive(Default)]
 pub(super) struct Trees<P> {
@@ -273,6 +269,10 @@ pub(super) struct Trees<P> {
     link_bvh: Arc<Bvh4Tree3d>,
     // Topology edits publish immediately. Substeps coalesce pose edits until finish_tick.
     links_dirty: bool,
+    // Cached indicator of whether any live collider has non-zero collision masks.
+    any_collidable_links: bool,
+    // Transient per-tree parallel step outcomes (error, poses_changed). Excluded from snapshots/digests.
+    step_errors: Vec<(Option<PhysicsError>, bool)>,
     // Snapshots copy the publisher identity, never the writer's private pool.
     writer: Arc<()>,
     publisher: Option<Arc<()>>,
@@ -369,12 +369,14 @@ impl<P: WorldPos3> Trees<P> {
         self.links_dirty = true;
         self.link_leaves.clear();
         self.link_indices.resize(self.shape_owners.len(), (0, 0));
+        let mut any_collidable = false;
         for (i, e) in self.entries.iter().enumerate() {
             for (j, c) in e.shapes.iter().enumerate() {
                 self.link_indices[c.id.index as usize] = (i, j);
                 if c.desc.shape.is_empty() {
                     continue;
                 }
+                any_collidable |= c.is_collidable();
                 self.link_leaves.push(Bvh4Leaf3d {
                     leaf_id: c.id.index,
                     bounds: e.collider_bounds(c, 0.)?,
@@ -383,6 +385,11 @@ impl<P: WorldPos3> Trees<P> {
                 });
             }
         }
+        self.any_collidable_links = any_collidable;
+        self.publish_link_bvh()
+    }
+
+    fn publish_link_bvh(&mut self) -> Res {
         if Arc::strong_count(&self.link_bvh) > 1 {
             let next = self
                 .link_buffers
@@ -466,100 +473,12 @@ impl<P: WorldPos3> Trees<P> {
         self.keep_awake.clear();
         self.order.clear();
         self.targets.clear();
+        self.step_errors.clear();
         self.late.clear();
         self.steps = 0;
         self.pairs_emitted = 0;
         self.any_bounced = false;
         self.rows_ready = false;
-    }
-    // Record collider frames before the first push. All samples contribute to
-    // the broad phase, including motion around an offset link pivot.
-    fn sample_sweeps(&mut self, step: Option<u32>) -> Res {
-        if step.is_none() {
-            let n = self.shape_ids.high_water_mark();
-            rollback::reserve(&mut self.sweeps, n)?;
-            self.sweeps.resize_with(n, Default::default);
-            rollback::reserve(&mut self.motions, self.entries.len())?;
-            if self.entries.len() > self.motions.len() {
-                self.motions
-                    .resize_with(self.entries.len(), Default::default);
-            }
-        }
-        for (e, motion) in self.entries.iter().zip(&mut self.motions) {
-            if e.quarantined || e.shapes.is_empty() || step.is_some_and(|s| s >= e.steps) {
-                continue;
-            }
-            motion.record(&e.tree, e.origin.to_dvec3(), step.is_none())?;
-            let mut parts = 1;
-            for c in e.shapes.iter() {
-                if c.desc.shape.is_empty() {
-                    continue;
-                }
-                let frame = e.tree.link_world_pose(c.link)?;
-                let pivot = e.origin.to_dvec3().offset(frame.p);
-                let b = c.desc.shape.compute_aabb(c.desc.local_transform);
-                let radius = b.min.abs().max(b.max.abs()).length();
-                let error = motion.chord_error(c.link, radius)?;
-                let extent = Vec3::splat(radius + error);
-                let bounds = |center| Aabb3::from_f64_offset(Aabb3::new(-extent, extent), center);
-                let sweep = self.sweeps.get_mut(c.id.index as usize).ok_or(BAD)?;
-                if step.is_some() {
-                    sweep.bounds = sweep.bounds.union(bounds(pivot)).union(bounds(sweep.last));
-                    // Halving a time interval quarters the chord error. Keep
-                    // work bounded even for very long chains and tiny fixtures.
-                    let size = b.max - b.min;
-                    let tolerance = max_f32(1e-6, min_f32(size.x, min_f32(size.y, size.z)) * 0.01);
-                    while sweep.parts < 256
-                        && error > tolerance * (sweep.parts * sweep.parts) as f32
-                    {
-                        sweep.parts *= 2;
-                    }
-                } else {
-                    sweep.parts = 1;
-                    sweep.start = pivot;
-                    sweep.rotation = frame.q;
-                    sweep.bounds = bounds(pivot);
-                }
-                sweep.last = pivot;
-                parts = parts.max(sweep.parts);
-            }
-            if step.is_some_and(|k| k + 1 == e.steps) {
-                motion.prepare_grid(&e.tree, parts)?;
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn ccd_link_sweeps(
-        &self,
-        area: Aabb3,
-        mut visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, LinkPath<'_>) -> Res,
-    ) -> Res {
-        if !self.sampling {
-            return Ok(());
-        }
-        for (e, motion) in self.entries.iter().zip(&self.motions) {
-            for c in e.shapes.iter() {
-                if !c.is_solid() {
-                    continue;
-                }
-                let sample = self.sweeps.get(c.id.index as usize).ok_or(BAD)?;
-                if e.quarantined || !sample.bounds.intersects(area) {
-                    continue;
-                }
-                visit(
-                    ArticulationLinkId(e.id, c.link),
-                    c.id,
-                    &c.desc,
-                    LinkPath {
-                        tree: &e.tree,
-                        motion,
-                        link: c.link,
-                        parts: sample.parts,
-                    },
-                )?;
-            }
-        }
-        Ok(())
     }
     pub(super) fn release_checkpoint_roots(&mut self, empty: &EmptyTopology) {
         for entry in &mut self.entries {
@@ -687,21 +606,6 @@ impl<P: WorldPos3> Trees<P> {
         e.tree.commit_impulses();
         e.wake();
     }
-    pub(super) fn sweep_stop(&self, index: usize) -> Option<f32> {
-        self.motions.get(index)?.stop
-    }
-    pub(super) fn visit_stopped_shapes(
-        &self,
-        index: usize,
-        pad: f32,
-        mut visit: impl FnMut(Aabb3, CollisionFilter),
-    ) -> Res {
-        let e = &self.entries[index];
-        for c in e.shapes.iter().filter(|c| c.is_solid()) {
-            visit(e.collider_bounds(c, pad)?, c.desc.filter);
-        }
-        Ok(())
-    }
     pub(super) fn index(&self, id: ArticulationId) -> Res<usize> {
         self.entries
             .binary_search_by_key(&id, |e| e.id)
@@ -785,6 +689,7 @@ impl<P: WorldPos3> Trees<P> {
         self.loops.copy_to(&mut d.loops);
         d.cache.clone_from(&self.cache);
         d.links_dirty = self.links_dirty;
+        d.any_collidable_links = self.any_collidable_links;
         d.link_indices.clone_from(&self.link_indices);
         d.link_leaves.clone_from(&self.link_leaves);
         if !Arc::ptr_eq(&d.link_bvh, &self.link_bvh) {
@@ -1486,7 +1391,9 @@ mod loops;
 pub use loops::*;
 mod queries;
 mod supports;
+mod sweeps;
 pub(super) use queries::{LinkSnapshot, LinkView};
+use sweeps::LinkSweep;
 
 pub use queries::{QueryTarget3d, UnifiedRayHit3d, UnifiedShapeCastHit3d};
 

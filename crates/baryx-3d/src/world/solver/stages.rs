@@ -93,6 +93,35 @@ impl<P: WorldPos3> Context<'_, P> {
     {
         let s = self.s;
         let cfg = s.config;
+        #[cfg(feature = "articulation")]
+        if TREES
+            && s.sets.awake_set.sims.is_empty()
+            && s.contacts.pairs.is_empty()
+            && s.links.is_empty()
+            && !s.custom.has_prepared_rows()
+            && s.trees.can_run_fused_independent()
+        {
+            self.profile.island_groups = 0;
+            self.profile.reused_solver_plan = pack.planned;
+            self.profile.mark(4);
+            *self.started = true;
+            let epoch = s.next_tick()?;
+            s.trees
+                .run_fused_independent(self.scheduler, s.gravity, self.events)?;
+            self.profile.mark(5);
+            if cfg.enable_determinism_log {
+                log_rigid_state(self.log, epoch, DeterminismStage::PostWarmStart, &[])?;
+                log_state(
+                    Some(&s.trees),
+                    self.log,
+                    epoch,
+                    DeterminismStage::PostIntegration,
+                    &[],
+                )?;
+            }
+            self.profile.mark(6);
+            return Ok(());
+        }
         if !pack.islands.built {
             pack.islands.build(s, &self.prepared.topology, self.graph)?;
         }
@@ -483,8 +512,8 @@ impl<P: WorldPos3> Context<'_, P> {
                 let mut tree_bounce = false;
                 #[cfg(feature = "articulation")]
                 if TREES {
-                    gang.serial(|| {
-                        if step != 0 {
+                    if step != 0 {
+                        gang.serial(|| {
                             trees.refresh_link_passage(&rigid, states, passage)?;
                             trees.tree_rows_with_bvh(
                                 &rigid,
@@ -493,30 +522,33 @@ impl<P: WorldPos3> Context<'_, P> {
                                 self.layers,
                                 self.policy,
                                 step as f32 / steps as f32,
-                            )?;
-                        }
-                        // Contact and native loop owners must both remain global.
-                        // A local group already owns its entire tick. Verify
-                        // the envelope invariant before any global scatter.
-                        debug_assert!(trees.coupled_bodies().all(|id| {
-                            rigid.slot(id).is_ok_and(|slot| {
-                                slot.set_index != SET_AWAKE || !local(slot.local_index as usize)
-                            })
-                        }));
-                        let rigid_edges = dynamic_batch_edges(contacts)
-                            .chain(dynamic_batch_edges(spherical))
-                            .chain(dynamic_batch_edges(joints));
-                        trees.prepare_trees(
-                            step,
-                            self.graph,
-                            custom,
-                            &rigid,
-                            states,
-                            budgets,
-                            rigid_edges,
-                            gravity,
-                            events,
-                        )?;
+                            )
+                        })?;
+                    }
+                    // Contact and native loop owners must both remain global.
+                    // A local group already owns its entire tick. Verify
+                    // the envelope invariant before any global scatter.
+                    debug_assert!(trees.coupled_bodies().all(|id| {
+                        rigid.slot(id).is_ok_and(|slot| {
+                            slot.set_index != SET_AWAKE || !local(slot.local_index as usize)
+                        })
+                    }));
+                    let rigid_edges = dynamic_batch_edges(contacts)
+                        .chain(dynamic_batch_edges(spherical))
+                        .chain(dynamic_batch_edges(joints));
+                    trees.prepare_trees_with_gang(
+                        gang,
+                        step,
+                        self.graph,
+                        custom,
+                        &rigid,
+                        states,
+                        budgets,
+                        rigid_edges,
+                        gravity,
+                        events,
+                    )?;
+                    gang.serial(|| {
                         trees.prepare_loop_responses(states, events)?;
                         tree_bounce = trees.has_bounce();
                         Ok(())
@@ -661,8 +693,8 @@ impl<P: WorldPos3> Context<'_, P> {
                 }
                 #[cfg(feature = "articulation")]
                 if TREES {
+                    trees.integrate_poses_with_gang(gang, step, states, events, &rigid)?;
                     gang.serial(|| {
-                        trees.integrate_poses(step, states, events, &rigid)?;
                         if trees.any_body_failed() {
                             clear_rolled_back_rigid_batches(contacts, spherical, joints, |idx| {
                                 trees.body_failed(idx)

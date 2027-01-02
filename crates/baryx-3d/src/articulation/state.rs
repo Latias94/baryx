@@ -17,6 +17,7 @@ impl Clone for ArticulationTree {
             work: vec![Work::default(); n],
             ab_cache: vec![CachedAbLink::default(); n],
             ab_cache_valid: false,
+            has_midpoint: false,
             limit_rows: Vec::with_capacity(n.saturating_sub(1) * 5),
             limit_scratch: {
                 let mut scratch = LimitSolverScratch::default();
@@ -53,6 +54,7 @@ impl Clone for ArticulationTree {
         self.work.resize(n, Work::default());
         self.ab_cache.resize(n, CachedAbLink::default());
         self.ab_cache_valid = false;
+        self.has_midpoint = false;
         self.limit_rows.clear();
         self.limit_rows.reserve(n.saturating_sub(1) * 5);
         self.limit_scratch.reserve_for(&self.links);
@@ -218,6 +220,7 @@ impl ArticulationTree {
         self.work.resize(n, Work::default());
         self.ab_cache.resize(n, CachedAbLink::default());
         self.ab_cache_valid = false;
+        self.has_midpoint = false;
         self.limit_rows.clear();
         self.limit_rows.reserve(n.saturating_sub(1) * 5);
         self.limit_scratch.reserve_for(&self.links);

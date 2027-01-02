@@ -73,6 +73,8 @@ fn cross_world_snapshot_reuse_keeps_link_buffers_bounded() {
 #[test]
 fn alternating_link_ccd_exposes_only_current_samples() {
     let mut w = moving_sphere_world();
+    // Register a distant bullet so dynamic CCD sweep recording is active when enabled.
+    let _ = bullet(&mut w, Vec3::splat(1000.), Vec3::ZERO, 0.1);
     let link = w.articulation_link(w.s.trees.entries[0].id, 0).unwrap();
     for enabled in [true, false, true] {
         w.set_config(SolverConfig {
@@ -349,6 +351,8 @@ fn tree_synchronization_propagates_only_substeps() {
 fn p2_6_ccd_link_sweeps_include_crossing_and_offset_rotation() {
     for rotating in [false, true] {
         let mut w = world();
+        // Register a distant bullet so dynamic CCD sweep recording is active.
+        let _ = bullet(&mut w, Vec3::splat(1000.), Vec3::ZERO, 0.1);
         let start = Transform3 {
             p: if rotating { Vec3::ZERO } else { -Vec3::Y },
             q: Quat::IDENTITY,
@@ -1363,4 +1367,169 @@ fn floating_link_pushes_non_root_child_of_aggregate() {
     assert_eq!(w.layers.awake.active_count(), 1);
     assert!(w.body_velocity(rigid).unwrap().0.x > 0.);
     w.validate_invariants().unwrap();
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn independent_articulation_chains_parallel_digest_parity() {
+    let run = |workers: usize, simd_mode: SimdMode| {
+        let mut w = World3d::try_with_config(
+            Vec3::new(0., -9.81, 0.),
+            SolverConfig {
+                substeps: 4,
+                simd_mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let body = LinkBody::from_diagonal(1.0, Vec3::new(0.5, 0., 0.), Vec3::splat(0.1));
+        let mut desc = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.5, 0.1, 0.1)).unwrap(),
+        ));
+        desc.filter = CollisionFilter::new(0, 0);
+        desc.local_transform.p = Vec3::new(0.5, 0., 0.);
+        for c in 0..20usize {
+            let root = Transform3 {
+                p: Vec3::new((c % 5) as f32 * 3., 10., (c / 5) as f32 * 3.),
+                q: Quat::IDENTITY,
+            };
+            let mut tree = ArticulationTree::new(Base::Fixed, root).unwrap();
+            let mut parent = 0usize;
+            for k in 0..10usize {
+                let rest = Transform3 {
+                    p: if k == 0 { Vec3::ZERO } else { Vec3::X },
+                    q: Quat::IDENTITY,
+                };
+                parent = tree
+                    .add_link(
+                        parent,
+                        rest,
+                        body,
+                        ArticulationJoint::Revolute {
+                            axis: Vec3::Z,
+                            limits: None,
+                            drive: None,
+                        },
+                        JointState {
+                            position: if k == 0 { 0.05 * (c as f32 - 10.) } else { 0. },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            let id = w.create_articulation(tree).unwrap();
+            for k in 1..=10 {
+                let link = w.articulation_link(id, k).unwrap();
+                w.attach_articulation_shape(link, desc.clone()).unwrap();
+            }
+        }
+        assert!(w.s.trees.can_run_fused_independent());
+        let pool = ResidentThreadPool::new(workers);
+        for _ in 0..20 {
+            w.step_with_scheduler(1. / 240., &pool).unwrap();
+        }
+        w.validate_invariants().unwrap();
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let d1 = run(1, SimdMode::Auto);
+    let d4 = run(4, SimdMode::Auto);
+    let d8 = run(8, SimdMode::Auto);
+    let d_scalar = run(1, SimdMode::Scalar4);
+    assert_eq!(d1, d4, "1T vs 4T mismatch on independent chains");
+    assert_eq!(d1, d8, "1T vs 8T mismatch on independent chains");
+    assert_eq!(
+        d1, d_scalar,
+        "Auto vs Scalar mismatch on independent chains"
+    );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn mixed_rigid_and_articulation_parallel_digest_parity() {
+    let run = |workers: usize| {
+        let mut w = World3d::try_with_config(
+            Vec3::new(0., -9.81, 0.),
+            SolverConfig {
+                substeps: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let floor = w
+            .create_body(BodyDesc3d::static_at(Vec3::new(0., -0.5, 0.)))
+            .unwrap();
+        w.attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(40., 0.5, 40.)).unwrap(),
+            )),
+        )
+        .unwrap();
+        let body = LinkBody::from_diagonal(1.0, Vec3::new(0.4, 0., 0.), Vec3::splat(0.1));
+        for c in 0..20usize {
+            let x = (c % 5) as f32 * 3.5 - 7.;
+            let z = (c / 5) as f32 * 3.5 - 5.;
+            let base = if c % 3 == 0 {
+                Base::Floating(LinkBody::from_diagonal(2.0, Vec3::ZERO, Vec3::splat(0.5)))
+            } else {
+                Base::Fixed
+            };
+            let root = Transform3 {
+                p: Vec3::new(x, if c % 3 == 0 { 1.2 } else { 2.0 }, z),
+                q: Quat::IDENTITY,
+            };
+            let mut tree = ArticulationTree::new(base, root).unwrap();
+            let mut parent = 0usize;
+            for k in 0..4usize {
+                parent = tree
+                    .add_link(
+                        parent,
+                        Transform3 {
+                            p: if k == 0 { Vec3::ZERO } else { Vec3::X * 0.8 },
+                            q: Quat::IDENTITY,
+                        },
+                        body,
+                        ArticulationJoint::Revolute {
+                            axis: Vec3::Z,
+                            limits: if c % 2 == 0 { Some((-1.2, 1.2)) } else { None },
+                            drive: None,
+                        },
+                        JointState::default(),
+                    )
+                    .unwrap();
+            }
+            let id = w.create_articulation(tree).unwrap();
+            for k in 0..=4 {
+                let link = w.articulation_link(id, k).unwrap();
+                let mut d = ball(0.25);
+                if c >= 12 {
+                    d.filter = CollisionFilter::new(0, 0);
+                }
+                w.attach_articulation_shape(link, d).unwrap();
+            }
+            if c < 10 {
+                let rb = w
+                    .create_body(BodyDesc3d::dynamic_at(Vec3::new(x + 0.8, 2.5, z)))
+                    .unwrap();
+                w.attach_shape(rb, ball(0.3)).unwrap();
+            }
+        }
+        let pool = ResidentThreadPool::new(workers);
+        for _ in 0..20 {
+            w.step_with_scheduler(1. / 60., &pool).unwrap();
+        }
+        w.validate_invariants().unwrap();
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let d1 = run(1);
+    let d4 = run(4);
+    let d8 = run(8);
+    assert_eq!(
+        d1, d4,
+        "1T vs 4T mismatch on mixed rigid+articulation scene"
+    );
+    assert_eq!(
+        d1, d8,
+        "1T vs 8T mismatch on mixed rigid+articulation scene"
+    );
 }

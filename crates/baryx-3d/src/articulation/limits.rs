@@ -471,8 +471,54 @@ impl Work {
         Ok(Some(row))
     }
     pub(super) fn factor(&mut self, link: &Link) -> Checked<()> {
-        let mut d = SpatialMat6::default();
         let gamma = self.passive_gamma;
+        if link.n == 0 {
+            self.inv = SpatialMat6::default();
+            return Ok(());
+        }
+        if link.n == 1 {
+            let s = link.st.0[0];
+            let (ut0, sp, d00) = match link.joint {
+                Revolute { .. } => {
+                    let ut0 = self.ia.mul_angular([s[0], s[1], s[2]]);
+                    let sp = s[0] * self.p[0] + s[1] * self.p[1] + s[2] * self.p[2];
+                    let d00 = ut0[0] * s[0] + ut0[1] * s[1] + ut0[2] * s[2] + gamma;
+                    (ut0, sp, d00)
+                }
+                Prismatic { .. } => {
+                    let ut0 = self.ia.mul_linear([s[3], s[4], s[5]]);
+                    let sp = s[3] * self.p[3] + s[4] * self.p[4] + s[5] * self.p[5];
+                    let d00 = ut0[3] * s[3] + ut0[4] * s[4] + ut0[5] * s[5] + gamma;
+                    (ut0, sp, d00)
+                }
+                _ => {
+                    let ut0 = self.ia.mul(s);
+                    let sp = dot(s, self.p);
+                    let d00 = dot(ut0, s) + gamma;
+                    (ut0, sp, d00)
+                }
+            };
+            self.ut.0[0] = ut0;
+            self.u[0] = self.passive_tau[0] - sp;
+            // Match equilibrated SpatialMat6::inverse(1): reject non-finite, non-positive,
+            // and subnormal pivots. Normal positive f64 has exact power-of-2 equilibration,
+            // so 1.0 / d00 is bit-identical to inverse(1).
+            if !d00.is_finite() || d00 < f64::MIN_POSITIVE {
+                return Err(INVALID);
+            }
+            let inv00 = if self.stops != [Vec3::ZERO; 3] {
+                0.0
+            } else {
+                let inv = 1.0 / d00;
+                if !inv.is_finite() {
+                    return Err(INVALID);
+                }
+                inv
+            };
+            self.inv.0[0][0] = inv00;
+            return Ok(());
+        }
+        let mut d = SpatialMat6::default();
         for i in 0..link.n {
             let s = link.st.0[i];
             self.ut.0[i] = self.ia.mul(s);
@@ -522,33 +568,84 @@ impl Work {
         // Ia = IA - U D^-1 Uᵀ, pa = pA + Ia c + U D^-1 u.
         let mut reduced = self.ia;
         let mut pa = self.p;
-        for i in 0..n {
-            let column = self.ut.transpose_mul(self.inv.0[i]);
-            for (row, w) in reduced.0.iter_mut().zip(column) {
-                add_scaled(row, self.ut.0[i], -w);
+        if n == 1 {
+            let inv00 = self.inv.0[0][0];
+            if inv00 != 0.0 {
+                let ut0 = self.ut.0[0];
+                let column = ut0.map(|v| v * inv00);
+                for r in 0..6 {
+                    let wr = column[r];
+                    reduced.0[r][r] -= wr * ut0[r];
+                    for c in (r + 1)..6 {
+                        let val = reduced.0[r][c] - wr * ut0[c];
+                        reduced.0[r][c] = val;
+                        reduced.0[c][r] = val;
+                    }
+                }
+                add_scaled(&mut pa, column, self.u[0]);
             }
-            add_scaled(&mut pa, column, self.u[i]);
+        } else {
+            for i in 0..n {
+                let column = self.ut.transpose_mul(self.inv.0[i]);
+                for (row, w) in reduced.0.iter_mut().zip(column) {
+                    add_scaled(row, self.ut.0[i], -w);
+                }
+                add_scaled(&mut pa, column, self.u[i]);
+            }
         }
-        add_scaled(&mut pa, reduced.mul(self.c), 1.);
+        if self.c != ZERO {
+            add_scaled(&mut pa, reduced.mul(self.c), 1.);
+        }
         parent.ia.accumulate(x, &reduced);
-        add_scaled(&mut parent.p, x.transpose_mul(pa), 1.);
+        add_scaled(&mut parent.p, x.transpose_mul_plucker(pa), 1.);
     }
     pub(super) fn recover(&mut self, link: &Link, mut a: Six) -> Checked<()> {
         add_scaled(&mut a, self.c, 1.);
-        let mut rhs = self.u;
-        add_scaled(&mut rhs, self.ut.mul(a), -1.);
+        if link.n == 0 {
+            self.qdd = ZERO;
+            self.a = a;
+            if !a.iter().all(|x| x.is_finite()) {
+                return Err(PhysicsError::NonFinite);
+            }
+            return Ok(());
+        }
+        if link.n == 1 {
+            let ut0 = self.ut.0[0];
+            let s0 = link.st.0[0];
+            let rhs0 = self.u[0] - dot(ut0, a);
+            let qdd0 = self.inv.0[0][0] * rhs0;
+            self.qdd = [qdd0, 0., 0., 0., 0., 0.];
+            if self.stops != [Vec3::ZERO; 3] {
+                self.u_scale = abs_f64(rhs0);
+                self.u = [
+                    rhs0 - dot(ut0, s0) * qdd0 - self.passive_gamma * qdd0,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                ];
+            }
+            add_scaled(&mut a, s0, qdd0);
+            self.a = a;
+            if !a.iter().all(|x| x.is_finite()) {
+                return Err(PhysicsError::NonFinite);
+            }
+            return Ok(());
+        }
+        let mut rhs = ZERO;
+        for r in 0..link.n {
+            rhs[r] = self.u[r] - dot(self.ut.0[r], a);
+        }
         self.qdd = self.inv.mul(rhs);
-        self.u_scale = sqrt_f64(dot(rhs, rhs));
-        // Save D qdd residual for the impulse active set (only armature
-        // contributes to the joint-space diagonal in an impulse solve).
+        // Save D qdd residual and rhs scale for the impulse active set only when stops are active.
         if self.stops != [Vec3::ZERO; 3] {
+            self.u_scale = sqrt_f64(dot(rhs, rhs));
             self.u = rhs;
-            add_scaled(
-                &mut self.u,
-                self.ut.mul(link.st.transpose_mul(self.qdd)),
-                -1.,
-            );
-            add_scaled(&mut self.u, self.qdd, -self.passive_gamma);
+            let st_qdd = link.st.transpose_mul(self.qdd);
+            for r in 0..link.n {
+                self.u[r] -= dot(self.ut.0[r], st_qdd) + self.passive_gamma * self.qdd[r];
+            }
         }
         add_scaled(&mut a, link.st.transpose_mul(self.qdd), 1.);
         self.a = a;
@@ -619,15 +716,22 @@ impl ArticulationTree {
     }
     pub(super) fn resolve_limits(&mut self, h: f32, resume: bool) -> Checked<bool> {
         // Reproject moving twist locks onto their new tangent before FK.
+        let mut any_lock = false;
         for (i, l) in self.links.iter().enumerate().skip(1) {
-            let q = &mut self.next[i].joint;
-            for axis in locks(l.joint, *q) {
-                if axis != Vec3::ZERO {
-                    q.velocity = vector(q.velocity - axis * q.velocity.dot(axis))?;
+            let locked = locks(l.joint, self.next[i].joint);
+            if locked != [Vec3::ZERO; 3] {
+                any_lock = true;
+                let q = &mut self.next[i].joint;
+                for axis in locked {
+                    if axis != Vec3::ZERO {
+                        q.velocity = vector(q.velocity - axis * q.velocity.dot(axis))?;
+                    }
                 }
             }
-            let parent = self.next[l.parent].v;
-            self.next[i].refresh_velocity(l, parent)?;
+            if any_lock {
+                let parent = self.next[l.parent].v;
+                self.next[i].refresh_velocity(l, parent)?;
+            }
         }
         if !resume {
             self.build_rows(h)?;
