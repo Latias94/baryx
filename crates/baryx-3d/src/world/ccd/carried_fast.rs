@@ -146,14 +146,14 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         scheduler: &dyn TaskScheduler,
     ) -> Res {
-        const MAX_OUTER_ITERS: usize = 4;
+        const MAX_OUTER_ITERS: usize = 8;
         const MAX_INNER_ITERS: usize = 8;
         const PAIR_CHUNK: usize = 32;
 
         let mode = self.s.config.simd_mode;
         let slop = self.s.config.linear_slop;
         let spec = max_f32(slop, self.s.config.speculative_distance);
-        let pair_spec = min_f32(spec, max_f32(slop * 2.0, 0.005));
+        let pair_spec = spec;
         let tol = max_f32(1e-4, slop * 0.25);
         let len = self.s.sets.awake_set.sims.len();
         let shape_len = self.s.shapes.len();

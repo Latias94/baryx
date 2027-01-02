@@ -348,9 +348,9 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     // Seed awake dynamic bodies already in discrete contact with a moving kinematic
-    // ONLY when the wall advances inward along the contact normal or the dynamic body
-    // was driven inward past speculative_distance (avoiding tangential slide false seeds
-    // on rotating tumblers while preserving pistons and eccentric paddles).
+    // when the dynamic body's displacement exceeds speculative_distance (catching
+    // both normal-crushing pistons and tangentially-swept rotating tumbler walls
+    // driving bodies into corners without pulling slow resting shells into the frontier).
     fn seed_fast_carried_contacts(&mut self) {
         let scratch = &mut self.broad.ccd;
         let spec = max_f32(
@@ -377,10 +377,10 @@ impl<P: WorldPos3> World3dCore<P> {
                                 st.delta_pos != Vec3::ZERO || st.delta_rot != Quat::IDENTITY
                             }))
             };
-            let (kin_slot, kin_side, dyn_slot) = if is_moving_kin(sa) {
-                (sa, 0usize, sb)
+            let dyn_slot = if is_moving_kin(sa) {
+                sb
             } else if is_moving_kin(sb) {
-                (sb, 1usize, sa)
+                sa
             } else {
                 continue;
             };
@@ -388,49 +388,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 continue;
             }
             let dyn_idx = dyn_slot.local_index as usize;
-            let Some(dyn_state) = scratch.states.get(dyn_idx) else {
-                continue;
-            };
-            let dyn_delta = dyn_state.delta_pos;
-            let warm = self.s.contacts.warm(pair);
-            if warm.is_empty() {
-                if dyn_delta.length_squared() > spec_sq {
-                    scratch.carried.mark_ccd_carried(dyn_idx);
-                }
-                continue;
-            }
-            let kin_sim = self.s.sim(kin_slot);
-            let (kin_end_pos, kin_end_rot) = kin_sim.target.unwrap_or_else(|| {
-                kin_sim.integrated_pose(scratch.states[kin_slot.local_index as usize])
-            });
-            let kin_sh = self.s.by_index(pair.shapes[kin_side].index);
-            let kin_d = kin_sh.data();
-            let kin_pos_delta = kin_end_pos.sub_to_f32(kin_sim.position);
-            let mut inward = false;
-            for w in warm {
-                if w.count == 0 {
-                    continue;
-                }
-                let n_to_dyn = if kin_side == 0 { w.normal } else { -w.normal };
-                if n_to_dyn.dot(dyn_delta) > spec {
-                    inward = true;
-                    break;
-                }
-                for anchors in &w.anchors[..w.count] {
-                    let anchor = anchors[kin_side];
-                    let p_body = kin_d.local_transform.p + kin_d.local_transform.q.rotate(anchor);
-                    let kin_contact_delta = kin_pos_delta
-                        + (kin_end_rot.rotate(p_body) - kin_sim.rotation.rotate(p_body));
-                    if n_to_dyn.dot(kin_contact_delta) > spec * 0.5 {
-                        inward = true;
-                        break;
-                    }
-                }
-                if inward {
-                    break;
-                }
-            }
-            if inward {
+            if scratch
+                .states
+                .get(dyn_idx)
+                .is_some_and(|st| st.delta_pos.length_squared() > spec_sq)
+            {
                 scratch.carried.mark_ccd_carried(dyn_idx);
             }
         }
