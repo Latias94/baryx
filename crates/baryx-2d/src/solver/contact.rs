@@ -42,6 +42,60 @@ fn accumulate<S: Simd>(
     next
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn solve_friction_point<S: Simd>(
+    s: S,
+    pt: &mut SimdContactPoint2d,
+    off: usize,
+    n_imp: S::F32s,
+    tx: S::F32s,
+    ty: S::F32s,
+    friction: S::F32s,
+    tangent_speed: S::F32s,
+    m_a: S::F32s,
+    m_ay: S::F32s,
+    i_a: S::F32s,
+    m_b: S::F32s,
+    m_by: S::F32s,
+    i_b: S::F32s,
+    v_ax: &mut S::F32s,
+    v_ay: &mut S::F32s,
+    w_a: &mut S::F32s,
+    v_bx: &mut S::F32s,
+    v_by: &mut S::F32s,
+    w_b: &mut S::F32s,
+) {
+    let rax = s.load_f32s(&pt.r_ax[off..]);
+    let ray = s.load_f32s(&pt.r_ay[off..]);
+    let rbx = s.load_f32s(&pt.r_bx[off..]);
+    let rby = s.load_f32s(&pt.r_by[off..]);
+    let rt_a = s.sub(s.mul(rax, ty), s.mul(ray, tx));
+    let rt_b = s.sub(s.mul(rbx, ty), s.mul(rby, tx));
+
+    let dvx = s.sub(*v_bx, *v_ax);
+    let dvy = s.sub(*v_by, *v_ay);
+    let vtc = s.sub(s.add(s.mul(dvx, tx), s.mul(dvy, ty)), tangent_speed);
+    let vt = s.sub(s.add(vtc, s.mul(*w_b, rt_b)), s.mul(*w_a, rt_a));
+
+    let t_mass = s.load_f32s(&pt.tangent_mass[off..]);
+    let old_t = s.load_f32s(&pt.tangent_impulse[off..]);
+    let max_f = s.mul(friction, n_imp);
+    let cand_t = s.sub(old_t, s.mul(t_mass, vt));
+    let next_t = s.min(s.max(cand_t, s.neg(max_f)), max_f);
+    let d_t = s.sub(next_t, old_t);
+    s.store_f32s(next_t, &mut pt.tangent_impulse[off..]);
+
+    let px = s.mul(d_t, tx);
+    let py = s.mul(d_t, ty);
+    *v_ax = s.sub(*v_ax, s.mul(m_a, px));
+    *v_ay = s.sub(*v_ay, s.mul(m_ay, py));
+    *w_a = s.sub(*w_a, s.mul(i_a, s.mul(d_t, rt_a)));
+    *v_bx = s.add(*v_bx, s.mul(m_b, px));
+    *v_by = s.add(*v_by, s.mul(m_by, py));
+    *w_b = s.add(*w_b, s.mul(i_b, s.mul(d_t, rt_b)));
+}
+
 /// Apply the previous substep's normal, tangent and rolling impulses together.
 pub(super) struct WarmStart2dKernel<'a> {
     pub(super) static_a: bool,
@@ -238,6 +292,7 @@ pub(super) fn solve_block_lcp_2x2_scalar(
 }
 
 pub(super) struct PushContacts2dKernel<'a> {
+    pub(super) cold: &'a [ColdContactBatch2d],
     pub(super) static_a: bool,
     pub(super) static_b: bool,
     pub(super) slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
@@ -290,9 +345,20 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
                     };
                     let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
-                    let bias_rate = s.load_f32s(&batch.bias_rate[off..]);
-                    let soft_ms = s.load_f32s(&batch.mass_scale[off..]);
-                    let soft_is = s.load_f32s(&batch.impulse_scale[off..]);
+                    let (bias_rate, soft_ms, soft_is) = if batch.uniform_softness {
+                        (
+                            s.splat_f32(batch.uniform_bias_rate),
+                            s.splat_f32(batch.uniform_mass_scale),
+                            s.splat_f32(batch.uniform_impulse_scale),
+                        )
+                    } else {
+                        let soft = &self.cold[batch.index];
+                        (
+                            s.load_f32s(&soft.bias_rate[off..]),
+                            s.load_f32s(&soft.mass_scale[off..]),
+                            s.load_f32s(&soft.impulse_scale[off..]),
+                        )
+                    };
 
                     let rax0 = s.load_f32s(&batch.points[0].r_ax[off..]);
                     let ray0 = s.load_f32s(&batch.points[0].r_ay[off..]);
@@ -487,8 +553,6 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
 
                     let nx = s.load_f32s(&batch.normal_x[off..]);
                     let ny = s.load_f32s(&batch.normal_y[off..]);
-                    let tx = ny;
-                    let ty = s.neg(nx);
 
                     let m_a = s.load_f32s(&batch.inv_mass_ax[off..]);
                     let m_ay = if batch.isotropic {
@@ -504,8 +568,6 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                         s.load_f32s(&batch.inv_mass_by[off..])
                     };
                     let i_b = s.load_f32s(&batch.inv_i_b[off..]);
-                    let friction = s.load_f32s(&batch.friction[off..]);
-                    let tangent_speed = s.load_f32s(&batch.tangent_speed[off..]);
 
                     // Unbiased 2×2 Block LCP normal relaxation pass (speculative bias only if `sep > 0`).
                     let rax0 = s.load_f32s(&batch.points[0].r_ax[off..]);
@@ -646,40 +708,56 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                         w_a = s.sub(w_a, s.mul(i_a, d_roll));
                         w_b = s.add(w_b, s.mul(i_b, d_roll));
                     }
-                    // Coulomb tangent friction per contact point.
-                    let count = batch.point_count();
-                    for pt in &mut batch.points[..count] {
-                        let rax = s.load_f32s(&pt.r_ax[off..]);
-                        let ray = s.load_f32s(&pt.r_ay[off..]);
-                        let rbx = s.load_f32s(&pt.r_bx[off..]);
-                        let rby = s.load_f32s(&pt.r_by[off..]);
-
-                        let rt_a = s.sub(s.mul(rax, ty), s.mul(ray, tx));
-                        let rt_b = s.sub(s.mul(rbx, ty), s.mul(rby, tx));
-
-                        let dvx = s.sub(v_bx, v_ax);
-                        let dvy = s.sub(v_by, v_ay);
-                        let vtc = s.sub(s.add(s.mul(dvx, tx), s.mul(dvy, ty)), tangent_speed);
-                        let vt = s.sub(s.add(vtc, s.mul(w_b, rt_b)), s.mul(w_a, rt_a));
-
-                        let t_mass = s.load_f32s(&pt.tangent_mass[off..]);
-                        let n_imp = s.load_f32s(&pt.normal_impulse[off..]);
-                        let old_t = s.load_f32s(&pt.tangent_impulse[off..]);
-                        let max_f = s.mul(friction, n_imp);
-                        let cand_t = s.sub(old_t, s.mul(t_mass, vt));
-                        let next_t = s.min(s.max(cand_t, s.neg(max_f)), max_f);
-                        let d_t = s.sub(next_t, old_t);
-                        s.store_f32s(next_t, &mut pt.tangent_impulse[off..]);
-
-                        let px = s.mul(d_t, tx);
-                        let py = s.mul(d_t, ty);
-                        v_ax = s.sub(v_ax, s.mul(m_a, px));
-                        v_ay = s.sub(v_ay, s.mul(m_ay, py));
-                        w_a = s.sub(w_a, s.mul(i_a, s.mul(d_t, rt_a)));
-
-                        v_bx = s.add(v_bx, s.mul(m_b, px));
-                        v_by = s.add(v_by, s.mul(m_by, py));
-                        w_b = s.add(w_b, s.mul(i_b, s.mul(d_t, rt_b)));
+                    // Coulomb tangent friction reusing updated normal impulses.
+                    let tx = ny;
+                    let ty = s.neg(nx);
+                    let friction = s.load_f32s(&batch.friction[off..]);
+                    let tangent_speed = s.load_f32s(&batch.tangent_speed[off..]);
+                    solve_friction_point(
+                        s,
+                        &mut batch.points[0],
+                        off,
+                        next0,
+                        tx,
+                        ty,
+                        friction,
+                        tangent_speed,
+                        m_a,
+                        m_ay,
+                        i_a,
+                        m_b,
+                        m_by,
+                        i_b,
+                        &mut v_ax,
+                        &mut v_ay,
+                        &mut w_a,
+                        &mut v_bx,
+                        &mut v_by,
+                        &mut w_b,
+                    );
+                    if !batch.single {
+                        solve_friction_point(
+                            s,
+                            &mut batch.points[1],
+                            off,
+                            next1,
+                            tx,
+                            ty,
+                            friction,
+                            tangent_speed,
+                            m_a,
+                            m_ay,
+                            i_a,
+                            m_b,
+                            m_by,
+                            i_b,
+                            &mut v_ax,
+                            &mut v_ay,
+                            &mut w_a,
+                            &mut v_bx,
+                            &mut v_by,
+                            &mut w_b,
+                        );
                     }
 
                     if sa.is_some() {

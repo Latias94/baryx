@@ -118,32 +118,44 @@ impl Components {
     }
 }
 
-/// Translation-free so a fixture can appear on either side of any rebased pair.
+/// Translation-free rotated polygon core with precomputed plane offsets.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct PreparedPolygon2d {
-    poly: ConvexPolygon2d,
-    q: Rot2,
     vertices: Components,
     normals: Components,
+    plane_offsets: [f32; crate::MAX_POLYGON_VERTICES_2D],
+    q: Rot2,
+    radius: f32,
+    count: core::num::NonZeroU8,
 }
 impl PreparedPolygon2d {
+    #[inline(always)]
+    pub(super) fn count(&self) -> usize {
+        self.count.get() as usize
+    }
     fn new(poly: &ConvexPolygon2d, q: Rot2) -> Self {
+        let count = (poly.count as usize).clamp(1, crate::MAX_POLYGON_VERTICES_2D);
         let mut result = Self {
-            poly: *poly,
-            q,
             vertices: Components::default(),
             normals: Components::default(),
+            plane_offsets: [0.0; crate::MAX_POLYGON_VERTICES_2D],
+            q,
+            radius: poly.radius,
+            count: core::num::NonZeroU8::new(count as u8).unwrap_or(core::num::NonZeroU8::MIN),
         };
-        for (i, (&v, &n)) in poly.vertices().iter().zip(poly.normals()).enumerate() {
-            result.vertices.set(i, q.rotate(v));
-            result.normals.set(i, q.rotate(n));
+        for i in 0..count {
+            let rv = q.rotate(poly.vertices[i]);
+            let rn = q.rotate(poly.normals[i]);
+            result.vertices.set(i, rv);
+            result.normals.set(i, rn);
+            result.plane_offsets[i] = rn.dot(rv);
         }
         result
     }
+    #[inline(always)]
     fn place(&self, p: Vec2) -> Placed<'_> {
         Placed {
-            poly: &self.poly,
             tf: Transform2 { p, q: self.q },
             rotated: self,
         }
@@ -201,8 +213,83 @@ pub fn collide_prepared_cached_2d(
     m
 }
 
+/// Pure-SIMD SAT check on prepared polygons for chunk-level `dispatch_simd` callers.
+#[doc(hidden)]
+#[inline(always)]
+pub fn sat_prepared_simd_2d<S: baryx_foundation::simd::Simd>(
+    s: S,
+    a: &PreparedPolygon2d,
+    pa: Vec2,
+    b: &PreparedPolygon2d,
+    pb: Vec2,
+    margin: f32,
+    hint: &mut u8,
+) -> Option<[(usize, f32); 2]> {
+    let (x, y) = if pa == Vec2::ZERO {
+        (pa, pb)
+    } else {
+        (Vec2::ZERO, pb - pa)
+    };
+    if !pa.is_finite() || !y.is_finite() || !margin.is_finite() || margin < 0. {
+        *hint = 0;
+        return None;
+    }
+    let placed_a = a.place(x);
+    let placed_b = b.place(y);
+    let max_sep = a.radius + b.radius + margin;
+    sat::faces_simd(s, &placed_a, &placed_b, max_sep, hint)
+}
+
+/// Scalar clipping for a prepared polygon pair that already passed [`sat_prepared_simd_2d`].
+#[doc(hidden)]
+#[inline]
+pub fn clip_prepared_2d(
+    a: &PreparedPolygon2d,
+    pa: Vec2,
+    b: &PreparedPolygon2d,
+    pb: Vec2,
+    margin: f32,
+    faces: [(usize, f32); 2],
+) -> Manifold2d {
+    let (x, y) = if pa == Vec2::ZERO {
+        (pa, pb)
+    } else {
+        (Vec2::ZERO, pb - pa)
+    };
+    let mut m = clip_placed(
+        a.place(x),
+        b.place(y),
+        margin,
+        faces[0].0,
+        faces[0].1,
+        faces[1].0,
+        faces[1].1,
+    );
+    for pt in m.points_mut() {
+        pt.point = (pt.point + pa).flush_subnormal();
+    }
+    m
+}
+
+/// SIMD-specialized prepared polygon collision for chunk-level `dispatch_simd` callers.
+#[doc(hidden)]
+#[inline(always)]
+pub fn collide_prepared_cached_simd_2d<S: baryx_foundation::simd::Simd>(
+    s: S,
+    a: &PreparedPolygon2d,
+    pa: Vec2,
+    b: &PreparedPolygon2d,
+    pb: Vec2,
+    margin: f32,
+    hint: &mut u8,
+) -> Manifold2d {
+    let Some(faces) = sat_prepared_simd_2d(s, a, pa, b, pb, margin, hint) else {
+        return Manifold2d::default();
+    };
+    clip_prepared_2d(a, pa, b, pb, margin, faces)
+}
+
 struct Placed<'a> {
-    poly: &'a ConvexPolygon2d,
     tf: Transform2,
     rotated: &'a PreparedPolygon2d,
 }
@@ -221,6 +308,7 @@ pub(super) struct ClipVertex2d {
 
 pub(super) const SIDE_CLIP_TOL: f32 = 1.0e-5;
 
+#[inline(always)]
 pub(super) fn clip_segment_to_line(
     input: [ClipVertex2d; 2],
     normal: Vec2,
@@ -290,13 +378,26 @@ fn collide_placed(
     level: Option<SimdLevel>,
     hint: &mut u8,
 ) -> Manifold2d {
-    let (poly_a, poly_b, tf_a, tf_b) = (a.poly, b.poly, a.tf, b.tf);
-    let total_radius = poly_a.radius + poly_b.radius;
+    let total_radius = a.rotated.radius + b.rotated.radius;
     let max_sep = total_radius + speculative;
 
     let Some([(face_a, sep_a), (face_b, sep_b)]) = sat::faces(&a, &b, max_sep, level, hint) else {
         return Manifold2d::default();
     };
+    clip_placed(a, b, speculative, face_a, sep_a, face_b, sep_b)
+}
+
+fn clip_placed(
+    a: Placed<'_>,
+    b: Placed<'_>,
+    speculative: f32,
+    face_a: usize,
+    sep_a: f32,
+    face_b: usize,
+    sep_b: f32,
+) -> Manifold2d {
+    let total_radius = a.rotated.radius + b.rotated.radius;
+    let max_sep = total_radius + speculative;
 
     // Hysteresis bias prevents reference-face flicker on parallel box stacks (Box2D standard).
     let flip = sep_b > (0.98 * sep_a + 0.001);
@@ -305,18 +406,19 @@ fn collide_placed(
     } else {
         (&a, &b, face_a)
     };
-    let (ref_poly, ref_tf, inc_poly, inc_tf) =
-        (reference.poly, reference.tf, incident.poly, incident.tf);
-    let ref_verts = ref_poly.vertices();
+    let (ref_tf, inc_tf) = (reference.tf, incident.tf);
+    let ref_count = reference.rotated.count();
+    let ref_radius = reference.rotated.radius;
+    let inc_count = incident.rotated.count();
+    let inc_radius = incident.rotated.radius;
     let ref_n = reference.rotated.normals.get(ref_face);
     let v1 = reference.vertex(ref_face);
-    let v2 = reference.vertex((ref_face + 1) % ref_verts.len());
+    let v2 = reference.vertex((ref_face + 1) % ref_count);
 
-    // Find most anti-parallel incident edge on `inc_poly`.
-    let inc_verts = inc_poly.vertices();
+    // Find most anti-parallel incident edge on `incident`.
     let mut inc_face = 0usize;
     let mut min_dot = f32::INFINITY;
-    for i in 0..inc_verts.len() {
+    for i in 0..inc_count {
         let n_loc = incident.rotated.normals.get(i);
         let d = ref_n.dot(n_loc);
         if d < min_dot {
@@ -325,7 +427,7 @@ fn collide_placed(
         }
     }
     let i0 = inc_face;
-    let i1 = (inc_face + 1) % inc_verts.len();
+    let i1 = (inc_face + 1) % inc_count;
     let inc_seg = [
         ClipVertex2d {
             v: incident.vertex(i0),
@@ -363,13 +465,24 @@ fn collide_placed(
         point_count: 0,
         ..Manifold2d::default()
     };
-    for cv in &clip2[..n2] {
-        let sep = ref_n.dot(cv.v) - ref_offset - total_radius;
-        if sep <= speculative {
-            let p_inc = cv.v - ref_n * inc_poly.radius;
-            let p_ref = cv.v - ref_n * (sep + inc_poly.radius);
-            let fid = FeatureId::new(ref_face as u8, cv.id, false);
-            add_clipped(&mut m, make_point(ref_tf, inc_tf, p_ref, p_inc, sep, fid));
+    if total_radius == 0.0 {
+        for cv in &clip2[..n2] {
+            let sep = ref_n.dot(cv.v) - ref_offset;
+            if sep <= speculative {
+                let p_ref = cv.v - ref_n * sep;
+                let fid = FeatureId::new(ref_face as u8, cv.id, false);
+                add_clipped(&mut m, make_point(ref_tf, inc_tf, p_ref, cv.v, sep, fid));
+            }
+        }
+    } else {
+        for cv in &clip2[..n2] {
+            let sep = ref_n.dot(cv.v) - ref_offset - total_radius;
+            if sep <= speculative {
+                let p_inc = cv.v - ref_n * inc_radius;
+                let p_ref = cv.v - ref_n * (sep + inc_radius);
+                let fid = FeatureId::new(ref_face as u8, cv.id, false);
+                add_clipped(&mut m, make_point(ref_tf, inc_tf, p_ref, p_inc, sep, fid));
+            }
         }
     }
 
@@ -377,13 +490,16 @@ fn collide_placed(
     // 1-ULP-shifted aligned boxes keep their 2-point face manifold, overriding ONLY when true
     // disjoint corner distance beats clipped face separation (or clipping produced 0 points).
     const SPECULATIVE_VV_SLOP: f32 = 0.0005;
-    if max_f32(sep_a, sep_b) > SPECULATIVE_VV_SLOP {
+    let sep_max = max_f32(sep_a, sep_b);
+    let mut edge_closest: Option<(Vec2, Vec2, f32)> = None;
+    if sep_max > SPECULATIVE_VV_SLOP {
         let (pa, pb, t1, t2) =
             closest_points_segments_2d_params(v1, v2, inc_seg[0].v, inc_seg[1].v);
         let dist_sq = (pb - pa).length_squared();
         if dist_sq > max_sep * max_sep {
             return Manifold2d::default();
         }
+        edge_closest = Some((pa, pb, dist_sq));
         let dist = sqrt_f32(dist_sq);
         let vv_sep = dist - total_radius;
         let mut min_clip_sep = f32::INFINITY;
@@ -402,7 +518,7 @@ fn collide_placed(
             let ref_vid = if t1 == 0.0 {
                 ref_face as u8
             } else {
-                ((ref_face + 1) % ref_verts.len()) as u8
+                ((ref_face + 1) % ref_count) as u8
             };
             let inc_vid = if t2 == 0.0 {
                 inc_seg[0].id
@@ -417,8 +533,8 @@ fn collide_placed(
             rm.points[0] = make_point(
                 ref_tf,
                 inc_tf,
-                pa + normal * ref_poly.radius,
-                pb - normal * inc_poly.radius,
+                pa + normal * ref_radius,
+                pb - normal * inc_radius,
                 vv_sep,
                 FeatureId::new(ref_vid, inc_vid, false),
             );
@@ -430,38 +546,37 @@ fn collide_placed(
         return if flip { m.flip() } else { m };
     }
 
-    // Side clipping can miss diagonally separated sharp corners as well.
-    if total_radius > 0.0 || (speculative > 0.0 && max_f32(sep_a, sep_b) > 0.0) {
-        let verts_a = poly_a.vertices();
-        let verts_b = poly_b.vertices();
-        let mut best_dist_sq = f32::INFINITY;
-        let mut best_pa = Vec2::ZERO;
-        let mut best_pb = Vec2::ZERO;
-        let mut best_ea = 0u8;
-        let mut best_eb = 0u8;
-        for ia in 0..verts_a.len() {
-            let ea0 = a.vertex(ia);
-            let ea1 = a.vertex((ia + 1) % verts_a.len());
-            for ib in 0..verts_b.len() {
-                let eb0 = b.vertex(ib);
-                let eb1 = b.vertex((ib + 1) % verts_b.len());
-                let (pa, pb) = closest_points_segments_2d(ea0, ea1, eb0, eb1);
-                let dsq = (pb - pa).length_squared();
-                if dsq < best_dist_sq {
-                    best_dist_sq = dsq;
-                    best_pa = pa;
-                    best_pb = pb;
-                    best_ea = ia as u8;
-                    best_eb = ib as u8;
-                }
+    // O(1) fallback for rounded or diagonally separated corners where side clipping produced 0 points.
+    if total_radius > 0.0 || (speculative > 0.0 && sep_max > 0.0) {
+        let (mut best_pa, mut best_pb, mut best_dist_sq) = if let Some(closest) = edge_closest {
+            closest
+        } else {
+            let (pa, pb) = closest_points_segments_2d(v1, v2, inc_seg[0].v, inc_seg[1].v);
+            (pa, pb, (pb - pa).length_squared())
+        };
+        let mut best_inc_edge = inc_face as u8;
+        // Also check the two incident edges adjacent to `inc_face` (at most 2 extra segment checks).
+        let prev_inc = (inc_face + inc_count - 1) % inc_count;
+        let next_inc = (inc_face + 1) % inc_count;
+        for adj in [prev_inc, next_inc] {
+            if adj == inc_face {
+                continue;
+            }
+            let e0 = incident.vertex(adj);
+            let e1 = incident.vertex((adj + 1) % inc_count);
+            let (pa, pb) = closest_points_segments_2d(v1, v2, e0, e1);
+            let dsq = (pb - pa).length_squared();
+            if dsq < best_dist_sq {
+                best_dist_sq = dsq;
+                best_pa = pa;
+                best_pb = pb;
+                best_inc_edge = adj as u8;
             }
         }
         if best_dist_sq <= max_sep * max_sep {
             let dist = sqrt_f32(best_dist_sq);
             let normal = if dist > 1.0e-7 {
                 (best_pb - best_pa) * (1.0 / dist)
-            } else if flip {
-                -ref_n
             } else {
                 ref_n
             };
@@ -471,14 +586,14 @@ fn collide_placed(
                 ..Manifold2d::default()
             };
             rm.points[0] = make_point(
-                tf_a,
-                tf_b,
-                best_pa + normal * poly_a.radius,
-                best_pb - normal * poly_b.radius,
+                ref_tf,
+                inc_tf,
+                best_pa + normal * ref_radius,
+                best_pb - normal * inc_radius,
                 dist - total_radius,
-                FeatureId::new(best_ea, best_eb, false),
+                FeatureId::new(ref_face as u8, best_inc_edge, false),
             );
-            return rm;
+            return if flip { rm.flip() } else { rm };
         }
     }
     Manifold2d::default()

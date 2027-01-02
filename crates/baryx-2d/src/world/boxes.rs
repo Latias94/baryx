@@ -86,23 +86,49 @@ impl AxisCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PreparedFixtures {
+    pub repeated: usize,
+    pub has_box_pairs: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct NarrowSpans(pub Vec<core::sync::atomic::AtomicU64>);
+
+impl Clone for NarrowSpans {
+    fn clone(&self) -> Self {
+        Self(Vec::new())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Cache {
     pub axes: AxisCache,
     stamps: Vec<u32>,
     generation: u32,
+    active_shapes: Vec<u32>,
+    staged_fixtures: Vec<Option<Fixture>>,
+    pub pending_latches: Vec<(BodyId, ShapeId, ShapeId)>,
+    pub narrow_spans: NarrowSpans,
+    pub has_rotations: bool,
     pub patches: Vec<CachedPatch>,
-    pub rotations: Vec<baryx_geom2d::PreparedPolygon2d>,
+    pub rotations: Vec<Option<baryx_geom2d::PreparedPolygon2d>>,
 }
 impl Cache {
     pub fn reset(&mut self) {
         self.axes.clear();
         self.stamps.clear();
+        self.active_shapes.clear();
+        self.staged_fixtures.clear();
+        self.pending_latches.clear();
+        self.narrow_spans.0.clear();
+        self.has_rotations = false;
         self.patches.clear();
         self.rotations.clear();
     }
     pub fn begin(&mut self, len: usize) {
         self.rotations.clear();
+        self.has_rotations = false;
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.stamps.fill(0);
@@ -116,104 +142,229 @@ impl Cache {
 }
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
+    #[inline]
+    fn build_fixture(
+        &self,
+        id: u32,
+        previous: Option<[u32; 6]>,
+        prepare_poly: bool,
+        rotation_slot: usize,
+    ) -> Option<(Fixture, Option<baryx_geom2d::PreparedPolygon2d>)> {
+        let index = id as usize;
+        let shape = &self.shapes[index];
+        if !shape.alive {
+            return None;
+        }
+        let rect = if let Shape2d::Box(rect) = shape.shape.shape() {
+            Some(rect)
+        } else {
+            None
+        };
+        let owner = shape.body_id;
+        let body = &self.bodies[owner.index as usize];
+        if body.disabled || body.quarantined {
+            return None;
+        }
+        let slot = self.body_slots.get(owner.index as usize)?;
+        let generation = self.shape_ids.generation_of(id)?;
+        let simple_filter =
+            shape.one_way.is_none() && !shape.is_sensor && body.non_colliding_joint_count == 0;
+        let box_kernel = rect.is_some() && simple_filter;
+        let tf = self.fixture_transform(shape);
+        let rotated = if prepare_poly || !box_kernel {
+            baryx_geom2d::prepare_polygon_2d(&shape.shape, tf.q)
+        } else {
+            None
+        };
+        let rotation = if rotated.is_some() {
+            rotation_slot
+        } else {
+            usize::MAX
+        };
+        let mut fixture = Fixture {
+            tf,
+            rotation,
+            friction_root: shape.sqrt_friction,
+            box_kernel,
+            simple_filter,
+            half: rect.map_or(Vec2::ZERO, |r| r.half_extents),
+            id: ShapeId::from_raw(id, generation),
+            owner,
+            filter: shape.filter,
+            dynamic: slot.body_type() == BodyType::Dynamic,
+            teleported: body.teleported,
+            repeated: false,
+        };
+        fixture.repeated = box_kernel && previous.is_some_and(|p| p == fixture.bits());
+        Some((fixture, rotated))
+    }
+
     // The f64 world subtracts fixture positions before narrowing each pair.
     pub(super) fn prepare_fixtures(
         &mut self,
         fixtures: &mut Vec<Option<Fixture>>,
-    ) -> (usize, usize) {
+        scheduler: &dyn TaskScheduler,
+    ) -> Result<PreparedFixtures, PhysicsError> {
         let mut box_fixtures = 0usize;
+        let mut dynamic_box_fixtures = 0usize;
         let mut repeated = 0usize;
         if self.candidate_pairs.is_empty() {
-            return (0, 0);
+            self.islands.box_cache.rotations.clear();
+            self.islands.box_cache.has_rotations = false;
+            return Ok(PreparedFixtures::default());
         }
         fixtures.resize(self.shapes.len(), None);
         self.islands.box_cache.begin(self.shapes.len());
+
+        let parallel = scheduler.worker_count() > 1
+            && self.candidate_pairs.len() >= self.config.min_parallel_color_constraints.max(512);
+        if !parallel {
+            for &(a, b) in &self.candidate_pairs {
+                for id in [a, b] {
+                    let index = id as usize;
+                    if !self.islands.box_cache.first_visit(index) {
+                        continue;
+                    }
+                    let previous = fixtures[index]
+                        .as_ref()
+                        .filter(|f| f.box_kernel)
+                        .map(Fixture::bits);
+                    fixtures[index] = None;
+                    let slot = self.islands.box_cache.rotations.len();
+                    if let Some((fixture, rotated)) = self.build_fixture(id, previous, false, slot)
+                    {
+                        if let Some(r) = rotated {
+                            self.islands.box_cache.rotations.push(Some(r));
+                            self.islands.box_cache.has_rotations = true;
+                        }
+                        box_fixtures += usize::from(fixture.box_kernel);
+                        dynamic_box_fixtures += usize::from(fixture.box_kernel && fixture.dynamic);
+                        repeated += usize::from(fixture.repeated);
+                        fixtures[index] = Some(fixture);
+                    }
+                }
+                // Prepare raw box corners lazily on the first mixed pair. Box-only
+                // batches use the existing rebased SIMD kernel and need no rotations.
+                let rotations = &mut self.islands.box_cache.rotations;
+                if box_fixtures != 0 && self.islands.box_cache.has_rotations {
+                    let (a, b) = (a as usize, b as usize);
+                    let (Some(left), Some(right)) = (&fixtures[a], &fixtures[b]) else {
+                        continue;
+                    };
+                    let index = match (left.box_kernel, right.box_kernel) {
+                        (true, false) if right.rotation != usize::MAX => a,
+                        (false, true) if left.rotation != usize::MAX => b,
+                        _ => continue,
+                    };
+                    if let Some(f) = &mut fixtures[index]
+                        && f.rotation == usize::MAX
+                        && let Some(r) =
+                            baryx_geom2d::prepare_polygon_2d(&self.shapes[index].shape, f.tf.q)
+                    {
+                        f.rotation = rotations.len();
+                        rotations.push(Some(r));
+                    }
+                }
+            }
+            return Ok(PreparedFixtures {
+                repeated,
+                has_box_pairs: box_fixtures >= 2 && dynamic_box_fixtures >= 1,
+            });
+        }
+
+        // Parallel fixture & polygon rotation preparation for large multi-threaded scenes.
+        let mut active_shapes = core::mem::take(&mut self.islands.box_cache.active_shapes);
+        let mut staged_fixtures = core::mem::take(&mut self.islands.box_cache.staged_fixtures);
+        let mut rotations = core::mem::take(&mut self.islands.box_cache.rotations);
+        active_shapes.clear();
+        let mut has_polygons = false;
         for &(a, b) in &self.candidate_pairs {
             for id in [a, b] {
                 let index = id as usize;
-                if !self.islands.box_cache.first_visit(index) {
-                    continue;
-                }
-                let previous = fixtures[index]
-                    .as_ref()
-                    .filter(|f| f.box_kernel)
-                    .map(Fixture::bits);
-                fixtures[index] = None;
-                let shape = &self.shapes[index];
-                let rect = if let Shape2d::Box(rect) = shape.shape.shape() {
-                    Some(rect)
-                } else {
-                    None
-                };
-                if !shape.alive {
-                    continue;
-                }
-                let owner = shape.body_id;
-                let body = &self.bodies[owner.index as usize];
-                if body.disabled || body.quarantined {
-                    continue;
-                }
-                let Some(slot) = self.body_slots.get(owner.index as usize) else {
-                    continue;
-                };
-                let Some(generation) = self.shape_ids.generation_of(id) else {
-                    continue;
-                };
-                let simple_filter = shape.one_way.is_none()
-                    && !shape.is_sensor
-                    && body.non_colliding_joint_count == 0;
-                let box_kernel = rect.is_some() && simple_filter;
-                let tf = self.fixture_transform(shape);
-                let mut rotation = usize::MAX;
-                if !box_kernel
-                    && let Some(rotated) = baryx_geom2d::prepare_polygon_2d(&shape.shape, tf.q)
-                {
-                    rotation = self.islands.box_cache.rotations.len();
-                    self.islands.box_cache.rotations.push(rotated);
-                }
-                let mut fixture = Fixture {
-                    tf,
-                    rotation,
-                    friction_root: baryx_foundation::math::sqrt_f32(shape.friction),
-                    box_kernel,
-                    simple_filter,
-                    half: rect.map_or(Vec2::ZERO, |r| r.half_extents),
-                    id: ShapeId::from_raw(id, generation),
-                    owner,
-                    filter: shape.filter,
-                    dynamic: slot.body_type() == BodyType::Dynamic,
-                    teleported: body.teleported,
-                    repeated: false,
-                };
-                box_fixtures += usize::from(box_kernel);
-                fixture.repeated = box_kernel && previous.is_some_and(|p| p == fixture.bits());
-                repeated += usize::from(fixture.repeated);
-                fixtures[index] = Some(fixture);
-            }
-            // Prepare raw box corners lazily on the first mixed pair. Box-only
-            // batches use the existing rebased SIMD kernel and need no rotations.
-            let rotations = &mut self.islands.box_cache.rotations;
-            if box_fixtures != 0 && !rotations.is_empty() {
-                let (a, b) = (a as usize, b as usize);
-                let (Some(left), Some(right)) = (&fixtures[a], &fixtures[b]) else {
-                    continue;
-                };
-                let index = match (left.box_kernel, right.box_kernel) {
-                    (true, false) if right.rotation != usize::MAX => a,
-                    (false, true) if left.rotation != usize::MAX => b,
-                    _ => continue,
-                };
-                if let Some(f) = &mut fixtures[index]
-                    && f.rotation == usize::MAX
-                    && let Some(r) =
-                        baryx_geom2d::prepare_polygon_2d(&self.shapes[index].shape, f.tf.q)
-                {
-                    f.rotation = rotations.len();
-                    rotations.push(r);
+                if self.islands.box_cache.first_visit(index) {
+                    active_shapes.push(id);
+                    has_polygons |=
+                        matches!(self.shapes[index].shape.primitive(), Shape2d::Polygon(_));
                 }
             }
         }
-        (box_fixtures, repeated)
+        let count = active_shapes.len();
+        if staged_fixtures.len() < count {
+            staged_fixtures.resize(count, None);
+        }
+        if has_polygons && rotations.len() < count {
+            rotations.resize(count, None);
+        }
+        let grain = if !has_polygons || count < self.config.min_parallel_color_constraints.max(256)
+        {
+            count.max(1)
+        } else {
+            64
+        };
+        let status = if !has_polygons {
+            for (&id, fix_slot) in active_shapes
+                .iter()
+                .zip(staged_fixtures[..count].iter_mut())
+            {
+                let prev = fixtures[id as usize]
+                    .as_ref()
+                    .filter(|f| f.box_kernel)
+                    .map(Fixture::bits);
+                *fix_slot = self
+                    .build_fixture(id, prev, false, usize::MAX)
+                    .map(|(f, _)| f);
+            }
+            Ok(())
+        } else {
+            baryx_core::disjoint::for_each_dense_pair(
+                &mut staged_fixtures[..count],
+                &mut rotations[..count],
+                grain,
+                baryx_core::scheduler::TaskKind::NarrowPhaseCollide,
+                scheduler,
+                |base, out_fix, out_rot| {
+                    for (off, (fix_slot, rot_slot)) in
+                        out_fix.iter_mut().zip(out_rot.iter_mut()).enumerate()
+                    {
+                        let k = base + off;
+                        let id = active_shapes[k];
+                        let prev = fixtures[id as usize]
+                            .as_ref()
+                            .filter(|f| f.box_kernel)
+                            .map(Fixture::bits);
+                        if let Some((fixture, rotated)) = self.build_fixture(id, prev, true, k) {
+                            *fix_slot = Some(fixture);
+                            *rot_slot = rotated;
+                        } else {
+                            *fix_slot = None;
+                            *rot_slot = None;
+                        }
+                    }
+                },
+            )
+        };
+        let mut has_rotations = false;
+        if status.is_ok() {
+            for (k, &id) in active_shapes.iter().enumerate() {
+                let f = staged_fixtures[k];
+                if let Some(fix) = f {
+                    box_fixtures += usize::from(fix.box_kernel);
+                    dynamic_box_fixtures += usize::from(fix.box_kernel && fix.dynamic);
+                    repeated += usize::from(fix.repeated);
+                    has_rotations |= fix.rotation != usize::MAX;
+                }
+                fixtures[id as usize] = f;
+            }
+        }
+        self.islands.box_cache.active_shapes = active_shapes;
+        self.islands.box_cache.staged_fixtures = staged_fixtures;
+        self.islands.box_cache.rotations = rotations;
+        self.islands.box_cache.has_rotations = has_rotations;
+        status?;
+        Ok(PreparedFixtures {
+            repeated,
+            has_box_pairs: box_fixtures >= 2 && dynamic_box_fixtures >= 1,
+        })
     }
 }
 
@@ -419,6 +570,20 @@ pub(super) fn collide(
     }
     m
 }
+#[inline(always)]
+pub(super) fn any_box_pair(fixtures: &[Option<Fixture>], pairs: &[(u32, u32)]) -> bool {
+    let end = pairs.len().min(8);
+    for &(a, b) in &pairs[..end] {
+        if matches!(
+            (&fixtures[a as usize], &fixtures[b as usize]),
+            (Some(l), Some(r)) if l.box_kernel && r.box_kernel
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 // Only a complete group of ordinary boxes reaches the wide kernel. Other
 // shapes and speculative or degenerate lanes retain the scalar oracle.
 pub(super) fn batch(
@@ -431,6 +596,55 @@ pub(super) fn batch(
     out: &mut [Option<Manifold2d>; 8],
 ) {
     out.fill(None);
+    dispatch_simd(
+        level,
+        BatchDispatch {
+            shapes,
+            fixtures,
+            pairs,
+            cache,
+            margin,
+            out,
+        },
+    );
+}
+
+struct BatchDispatch<'a> {
+    shapes: &'a [ShapeRecord2d],
+    fixtures: &'a [Option<Fixture>],
+    pairs: &'a [(u32, u32)],
+    cache: &'a mut [CachedPatch],
+    margin: f32,
+    out: &'a mut [Option<Manifold2d>; 8],
+}
+impl SimdDispatch for BatchDispatch<'_> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        batch_simd(
+            s,
+            self.shapes,
+            self.fixtures,
+            self.pairs,
+            self.cache,
+            self.margin,
+            self.out,
+        );
+    }
+}
+
+/// SIMD-specialized box-box batch kernel for chunk-level `dispatch_simd` callers.
+/// Expects `out` to be `[None; 8]` on entry (every lane consumed via `.take()`).
+#[inline(always)]
+pub(super) fn batch_simd<S: Simd>(
+    s: S,
+    shapes: &[ShapeRecord2d],
+    fixtures: &[Option<Fixture>],
+    pairs: &[(u32, u32)],
+    cache: &mut [CachedPatch],
+    margin: f32,
+    out: &mut [Option<Manifold2d>; 8],
+) {
     let pairs = &pairs[..pairs.len().min(8)];
     let wide = pairs.len() == 8;
     // Keep the cold algorithm on a miss, even in mixed batches. No cached
@@ -477,16 +691,14 @@ pub(super) fn batch(
         return;
     }
     if wide {
-        dispatch_simd(
-            level,
-            BoxKernel {
-                hits,
-                a: &a,
-                b: &b,
-                margin,
-                out,
-            },
-        );
+        BoxKernel {
+            hits,
+            a: &a,
+            b: &b,
+            margin,
+            out,
+        }
+        .call(s);
     }
     if refresh != 0 {
         for (i, (&(l, r), entry)) in pairs.iter().zip(cache).enumerate() {
@@ -494,15 +706,19 @@ pub(super) fn batch(
                 continue;
             }
             if let (Some(left), Some(right)) = (&fixtures[l as usize], &fixtures[r as usize]) {
-                let patch = *out[i].get_or_insert_with(|| {
-                    collide(
+                let patch = if let Some(p) = out[i] {
+                    p
+                } else {
+                    let p = collide(
                         &shapes[l as usize].shape,
                         left.tf,
                         &shapes[r as usize].shape,
                         right.tf,
                         margin,
-                    )
-                });
+                    );
+                    out[i] = Some(p);
+                    p
+                };
                 *entry = CachedPatch {
                     inputs: [left.bits(), right.bits()],
                     margin: margin.to_bits(),

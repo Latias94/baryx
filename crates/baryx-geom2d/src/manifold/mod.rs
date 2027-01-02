@@ -172,7 +172,9 @@ pub fn collide_shapes_2d(
 
 #[doc(hidden)]
 pub use polygon::{
-    PreparedPolygon2d, collide_prepared_cached_2d, collide_prepared_shapes_2d, prepare_polygon_2d,
+    PreparedPolygon2d, clip_prepared_2d, collide_prepared_cached_2d,
+    collide_prepared_cached_simd_2d, collide_prepared_shapes_2d, prepare_polygon_2d,
+    sat_prepared_simd_2d,
 };
 
 /// Internal boundary for immutable, already validated world fixtures.

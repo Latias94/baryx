@@ -48,6 +48,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             local_transform: local_tf,
             density: desc.density,
             friction: desc.friction,
+            sqrt_friction: baryx_foundation::math::sqrt_f32(desc.friction),
             restitution: desc.restitution,
             friction_combine_rule: desc.friction_combine_rule,
             restitution_combine_rule: desc.restitution_combine_rule,

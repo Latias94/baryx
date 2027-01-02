@@ -55,6 +55,8 @@ use joints::{JointColor, JointPairs, JointStage, Pass};
 const WIDE: usize = 8;
 // Counts are logical constraints, independent of ISA and pool width.
 const COLOR_INLINE: usize = 32;
+// Tail colors in large multi-color scenes run inline to avoid thread-pool barrier tax.
+const COLOR_TAIL_INLINE: usize = 80;
 const CONTACT_GRAIN: usize = 32;
 
 /// 8-wide SoA contact point arrays inside [`SimdContactBatch2d`].
@@ -88,6 +90,9 @@ struct ColdContactBatch2d {
     indices: [u32; WIDE],
     rolling_resistance: [f32; WIDE],
     rolling_mass: [f32; WIDE],
+    bias_rate: [f32; WIDE],
+    mass_scale: [f32; WIDE],
+    impulse_scale: [f32; WIDE],
     arms: [SeparationArms; 2],
 }
 
@@ -124,15 +129,15 @@ pub(crate) struct SimdContactBatch2d {
     pub friction: [f32; WIDE],
     pub rolling_impulse: [f32; WIDE],
     pub tangent_speed: [f32; WIDE],
-    pub bias_rate: [f32; WIDE],
-    pub mass_scale: [f32; WIDE],
-    pub impulse_scale: [f32; WIDE],
     k00: [f32; WIDE],
     k01: [f32; WIDE],
     k11: [f32; WIDE],
     inv_det: [f32; WIDE],
     pub points: [SimdContactPoint2d; 2],
     index: usize,
+    uniform_bias_rate: f32,
+    uniform_mass_scale: f32,
+    uniform_impulse_scale: f32,
     shared_arms: bool,
     isotropic: bool,
     dynamic: bool,
@@ -140,6 +145,7 @@ pub(crate) struct SimdContactBatch2d {
     needs_rolling: bool,
     simple_block: bool,
     single: bool,
+    uniform_softness: bool,
 }
 
 impl SimdContactBatch2d {
@@ -152,6 +158,9 @@ impl Default for SimdContactBatch2d {
     fn default() -> Self {
         Self {
             index: 0,
+            uniform_bias_rate: 0.0,
+            uniform_mass_scale: 1.0,
+            uniform_impulse_scale: 0.0,
             shared_arms: false,
             isotropic: false,
             dynamic: false,
@@ -159,6 +168,7 @@ impl Default for SimdContactBatch2d {
             needs_rolling: false,
             simple_block: false,
             single: false,
+            uniform_softness: true,
             normal_x: [0.0; WIDE],
             normal_y: [0.0; WIDE],
             inv_mass_ax: [0.0; WIDE],
@@ -170,9 +180,6 @@ impl Default for SimdContactBatch2d {
             friction: [0.0; WIDE],
             rolling_impulse: [0.0; WIDE],
             tangent_speed: [0.0; WIDE],
-            bias_rate: [0.0; WIDE],
-            mass_scale: [1.0; WIDE],
-            impulse_scale: [0.0; WIDE],
             k00: [0.; WIDE],
             k01: [0.; WIDE],
             k11: [0.; WIDE],

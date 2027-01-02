@@ -110,8 +110,9 @@ pub mod sweep;
 pub use manifold::{FeatureId, Manifold2d, ManifoldPoint2d, collide_shapes_2d};
 #[doc(hidden)]
 pub use manifold::{
-    PreparedPolygon2d, collide_prepared_cached_2d, collide_prepared_shapes_2d,
-    collide_validated_shapes_2d, prepare_polygon_2d,
+    PreparedPolygon2d, clip_prepared_2d, collide_prepared_cached_2d,
+    collide_prepared_cached_simd_2d, collide_prepared_shapes_2d, collide_validated_shapes_2d,
+    prepare_polygon_2d, sat_prepared_simd_2d,
 };
 pub use query::{ShapeRayHit2d, point_in_shape_2d, raycast_shape_2d};
 pub use scaled::*;

@@ -220,6 +220,7 @@ fn mass_kernel_matches_normal_block_prepare_bit_for_bit() {
         lane_count: WIDE as u8,
         ..Default::default()
     };
+    let mut base_cold = ColdContactBatch2d::default();
     let mut expected_ms = [0.0_f32; WIDE];
     let mut expected_is = [0.0_f32; WIDE];
     let mut expected_inv_det = [0.0_f32; WIDE];
@@ -233,9 +234,9 @@ fn mass_kernel_matches_normal_block_prepare_bit_for_bit() {
         base.inv_mass_by[lane] = mb;
         base.inv_i_a[lane] = ma * 6.0;
         base.inv_i_b[lane] = mb * 6.0;
-        base.bias_rate[lane] = soft.bias_rate;
-        base.mass_scale[lane] = soft.mass_scale;
-        base.impulse_scale[lane] = soft.impulse_scale;
+        base_cold.bias_rate[lane] = soft.bias_rate;
+        base_cold.mass_scale[lane] = soft.mass_scale;
+        base_cold.impulse_scale[lane] = soft.impulse_scale;
         base.points[0].r_ax[lane] = -arm;
         base.points[0].r_bx[lane] = -arm;
         base.points[1].r_ax[lane] = arm;
@@ -249,15 +250,19 @@ fn mass_kernel_matches_normal_block_prepare_bit_for_bit() {
     }
     for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
         let mut batch = base;
-        dispatch_simd(SimdLevel::resolve(mode), prepare::MassKernel(&mut batch, h));
+        let mut cold = base_cold;
+        dispatch_simd(
+            SimdLevel::resolve(mode),
+            prepare::MassKernel(&mut batch, &mut cold, h),
+        );
         for lane in 0..WIDE {
             assert_eq!(
-                batch.mass_scale[lane].to_bits(),
+                cold.mass_scale[lane].to_bits(),
                 expected_ms[lane].to_bits(),
                 "mode {mode:?} lane {lane} mass_scale mismatch"
             );
             assert_eq!(
-                batch.impulse_scale[lane].to_bits(),
+                cold.impulse_scale[lane].to_bits(),
                 expected_is[lane].to_bits(),
                 "mode {mode:?} lane {lane} impulse_scale mismatch"
             );

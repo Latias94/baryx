@@ -44,7 +44,12 @@ impl ContactStages<'_> {
         }
         let chunk = if serial { 1 } else { end - start };
         let total = if serial { 1 } else { contacts };
-        let cutoff = self.config.min_parallel_color_constraints.max(COLOR_INLINE);
+        let inline_floor = if scratch.batches.len() * WIDE >= 128 {
+            COLOR_TAIL_INLINE
+        } else {
+            COLOR_INLINE
+        };
+        let cutoff = self.config.min_parallel_color_constraints.max(inline_floor);
         // The block solves carry more arithmetic than a warm start. Express
         // both grains in logical rows, independent of pool width and ISA.
         let grain = match pass {
@@ -100,6 +105,7 @@ impl ContactStages<'_> {
                         Pass::Push => dispatch_simd(
                             prep.simd_level,
                             PushContacts2dKernel {
+                                cold: &scratch.cold,
                                 slice,
                                 static_a,
                                 static_b,

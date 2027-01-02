@@ -21,6 +21,7 @@ mod boxes;
 mod bvh;
 mod ccd;
 mod commands;
+mod narrow;
 pub use commands::*;
 pub(crate) mod custom;
 pub use custom::{

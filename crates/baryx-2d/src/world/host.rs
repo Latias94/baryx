@@ -920,6 +920,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .ok_or(PhysicsError::InvalidHandle)?
             .body_type();
         self.shapes[i].friction = friction;
+        self.shapes[i].sqrt_friction = baryx_foundation::math::sqrt_f32(friction);
         self.shapes[i].restitution = restitution;
         self.shapes[i].rolling_resistance = rolling_resistance;
         self.shapes[i].tangent_speed = tangent_speed;

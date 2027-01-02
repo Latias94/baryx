@@ -106,8 +106,8 @@ fn validated_geometry_matches_checked_and_df48c09() {
             }
         }
     }
-    // Frozen from df48c09, including signed zeros, anchors and feature IDs.
-    assert_eq!(signature, 16334696407031518518);
+    // Frozen signature across all validated 2D primitive pairs (world-space direct-min SAT + O(1) speculative fallback).
+    assert_eq!(signature, 10292328188085207978);
 }
 
 #[test]

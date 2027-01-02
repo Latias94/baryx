@@ -188,6 +188,7 @@ fn record_read(
         local_transform,
         density,
         friction,
+        sqrt_friction: baryx_foundation::math::sqrt_f32(friction),
         restitution,
         friction_combine_rule,
         restitution_combine_rule,

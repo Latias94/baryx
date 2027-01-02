@@ -463,6 +463,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     }
 
     pub(super) fn wake_dropped_supports(&mut self) {
+        if !self.config.enable_sleeping
+            && !self.islands.sleep_candidates
+            && self.sleeping_bvh.active_count() == 0
+            && !self.sleeping_bvh.has_pending()
+        {
+            return;
+        }
         let mut current = 0;
         for i in 0..self.next_contacts.len() {
             let old = &self.next_contacts[i];
@@ -490,6 +497,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         edges.truncate(self.contacts.len());
         let mut count = 0;
         let mut peak = 0.;
+        let check_wake = self.config.enable_sleeping
+            || self.islands.sleep_candidates
+            || self.sleeping_bvh.active_count() != 0
+            || self.sleeping_bvh.has_pending();
         for (ordinal, c) in self.contacts.iter().enumerate() {
             let edge = islands::ContactEdge::from(c);
             if let Some(last) = edges.get_mut(ordinal) {
@@ -508,7 +519,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     }
                 }
             }
-            if c.is_sensor || !c.has_manifold {
+            if !check_wake || c.is_sensor || !c.has_manifold {
                 continue;
             }
             let (a, b) = (c.body_a.index as usize, c.body_b.index as usize);

@@ -462,6 +462,8 @@ pub(crate) struct ShapeRecord2d {
     pub density: f32,
     /// Surface friction.
     pub friction: f32,
+    /// Cached `sqrt(friction)` for default geometric-mean friction mixing.
+    pub sqrt_friction: f32,
     /// Surface restitution.
     pub restitution: f32,
     /// Per-shape friction combine rule (default `GeometricMean` = v0.3 parity).
@@ -506,6 +508,7 @@ impl Default for ShapeRecord2d {
             material: 0,
             density: 1.0,
             friction: 0.6,
+            sqrt_friction: baryx_foundation::math::sqrt_f32(0.6),
             restitution: 0.0,
             friction_combine_rule: CoefficientCombineRule::DEFAULT_FRICTION,
             restitution_combine_rule: CoefficientCombineRule::DEFAULT_RESTITUTION,

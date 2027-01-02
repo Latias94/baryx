@@ -48,9 +48,17 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if c.is_sensor || !c.has_manifold {
                 continue;
             }
-            let (moving, tile, patch) = if self.body_type(c.body_a) == Some(BodyType::Static) {
+            let (moving, tile, patch) = if self
+                .body_slots
+                .get(c.body_a.index as usize)
+                .is_some_and(|s| s.body_type() == BodyType::Static)
+            {
                 (c.key.shape_b, c.key.shape_a, c.manifold.flip())
-            } else if self.body_type(c.body_b) == Some(BodyType::Static) {
+            } else if self
+                .body_slots
+                .get(c.body_b.index as usize)
+                .is_some_and(|s| s.body_type() == BodyType::Static)
+            {
                 (c.key.shape_a, c.key.shape_b, c.manifold)
             } else {
                 continue;

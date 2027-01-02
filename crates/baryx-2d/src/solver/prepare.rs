@@ -124,23 +124,28 @@ pub(crate) fn prepare_2d_step(
         1.0
     };
 
-    // A manifold can gain or lose a point without changing the graph.
-    // Repack only the contact lanes in that case, leaving joint colors intact.
+    // Reuse the verified color table whenever every existing batch remains homogeneous
+    // (all 1-pt or all 2-pt), flipping `batch.single` in place without re-verifying.
     let plan = &mut scratch.plan;
-    if !scratch.reuse_joint_graph
-        || !pairs_by_color
+    let can_reuse_batches = scratch.reuse_joint_graph
+        && pairs_by_color
             .contacts
             .is_valid_for(scratch.awake_states.len(), scratch.readonly_states.len())
-        || scratch
+        && scratch
             .batches
             .iter()
             .zip(&scratch.cold)
-            .any(|(batch, cold)| {
-                cold.indices[..batch.lane_count as usize]
+            .all(|(batch, cold)| {
+                let n = batch.lane_count as usize;
+                if n <= 1 {
+                    return true;
+                }
+                let first = contacts[cold.indices[0] as usize].manifold.point_count == 1;
+                cold.indices[1..n]
                     .iter()
-                    .any(|&i| (contacts[i as usize].manifold.point_count == 1) != batch.single)
-            })
-    {
+                    .all(|&i| (contacts[i as usize].manifold.point_count == 1) == first)
+            });
+    if !can_reuse_batches {
         plan.stages.clear();
         plan.has_joints = false;
         plan.reverse.clear();
@@ -283,7 +288,10 @@ pub(crate) fn prepare_2d_step(
             batch.shared_arms = false;
             batch.isotropic = true;
             batch.needs_rolling = false;
-            let wide = batch.lane_count as usize == WIDE;
+            let lane_count = batch.lane_count as usize;
+            batch.single =
+                lane_count > 0 && contacts[cold.indices[0] as usize].manifold.point_count == 1;
+            let wide = lane_count == WIDE;
             let count = batch.point_count();
             // Full dynamic batches have no dummy or read-only gathers. Keep
             // their fixed-trip loop separate from scalar point and spill work.
@@ -323,7 +331,7 @@ pub(crate) fn prepare_2d_step(
                 batch.rolling_impulse[lane] = old_roll;
                 batch.needs_rolling |= contact.rolling_resistance != 0.0 || old_roll != 0.0;
                 batch.tangent_speed[lane] = contact.tangent_speed;
-                batch.bias_rate[lane] = soft.bias_rate;
+                cold.bias_rate[lane] = soft.bias_rate;
 
                 let rad_a = shape_skin_radius(&shapes[contact.shape_a.index as usize].shape);
                 let rad_b = shape_skin_radius(&shapes[contact.shape_b.index as usize].shape);
@@ -345,8 +353,8 @@ pub(crate) fn prepare_2d_step(
                         pt.normal_impulse[lane] = warm_scale * mp.normal_impulse;
                         pt.tangent_impulse[lane] = warm_scale * mp.tangent_impulse;
                     }
-                    batch.mass_scale[lane] = soft.mass_scale;
-                    batch.impulse_scale[lane] = soft.impulse_scale;
+                    cold.mass_scale[lane] = soft.mass_scale;
+                    cold.impulse_scale[lane] = soft.impulse_scale;
                     return;
                 }
                 let t = Vec2::new(n.y, -n.x);
@@ -424,8 +432,8 @@ pub(crate) fn prepare_2d_step(
                     batch.inv_det[lane] = block.inv_det;
                 }
                 // Single-point batches never read the second row or block matrix.
-                batch.mass_scale[lane] = soft.mass_scale;
-                batch.impulse_scale[lane] = soft.impulse_scale;
+                cold.mass_scale[lane] = soft.mass_scale;
+                cold.impulse_scale[lane] = soft.impulse_scale;
             };
             if wide && batch.dynamic {
                 for lane in 0..WIDE {
@@ -487,6 +495,21 @@ pub(crate) fn prepare_2d_step(
             // Prove the common path once for all passes. The determinant
             // guard remains mandatory even on a full two-point manifold.
             batch.simple_block = !batch.single && wide && batch.inv_det.iter().all(|&d| d > 0.);
+            let (br0, ms0, is0) = (cold.bias_rate[0], cold.mass_scale[0], cold.impulse_scale[0]);
+            let mut uniform = lane_count > 0;
+            for lane in 1..lane_count {
+                if cold.bias_rate[lane].to_bits() != br0.to_bits()
+                    || cold.mass_scale[lane].to_bits() != ms0.to_bits()
+                    || cold.impulse_scale[lane].to_bits() != is0.to_bits()
+                {
+                    uniform = false;
+                    break;
+                }
+            }
+            batch.uniform_softness = uniform;
+            batch.uniform_bias_rate = br0;
+            batch.uniform_mass_scale = ms0;
+            batch.uniform_impulse_scale = is0;
         }
         if local_bounce {
             bounce.store(true, Ordering::Relaxed);
@@ -681,7 +704,7 @@ impl SimdDispatch for AnchorKernel<'_> {
                 }
             }
         }
-        MassKernel(batch, self.h).call(s);
+        MassKernel(batch, self.cold, self.h).call(s);
     }
 }
 
@@ -733,13 +756,18 @@ fn block_entry<S: Simd>(
     )
 }
 
-pub(super) struct MassKernel<'a>(pub(super) &'a mut SimdContactBatch2d, pub(super) f32);
+pub(super) struct MassKernel<'a>(
+    pub(super) &'a mut SimdContactBatch2d,
+    pub(super) &'a mut ColdContactBatch2d,
+    pub(super) f32,
+);
 impl SimdDispatch for MassKernel<'_> {
     type Output = ();
     #[inline(always)]
     fn call<S: Simd>(self, s: S) {
         let batch = self.0;
-        let c_h = s.splat_f32(Softness::PASSIVE_MIN_INV_HW2 * self.1);
+        let cold = self.1;
+        let c_h = s.splat_f32(Softness::PASSIVE_MIN_INV_HW2 * self.2);
         let zero = s.splat_f32(0.);
         let one = s.splat_f32(1.);
         let eps = s.splat_f32(1.0e-20);
@@ -823,9 +851,9 @@ impl SimdDispatch for MassKernel<'_> {
             );
             let ratio = s.mul(s.mul(s.splat_f32(2.), s.div(ma, mn)), s.div(mb, mn));
             let target = s.select(unequal, s.min(half, s.max(eighth, ratio)), half);
-            let br = s.load_f32s(&batch.bias_rate[off..]);
-            let ms = s.load_f32s(&batch.mass_scale[off..]);
-            let is = s.load_f32s(&batch.impulse_scale[off..]);
+            let br = s.load_f32s(&cold.bias_rate[off..]);
+            let ms = s.load_f32s(&cold.mass_scale[off..]);
+            let is = s.load_f32s(&cold.impulse_scale[off..]);
             let has_soft = s.mask_and(
                 s.cmp_gt(ms, zero),
                 s.mask_and(s.cmp_gt(is, zero), s.cmp_gt(br, zero)),
@@ -849,8 +877,8 @@ impl SimdDispatch for MassKernel<'_> {
             let new_ms = s.flush_subnormal(s.mul(ms, scale));
             let new_is = s.flush_subnormal(s.mul(is, s.mul(compliance, scale)));
             let apply = s.mask_and(cand_apply, s.cmp_gt(new_is, zero));
-            s.store_f32s(s.select(apply, new_ms, ms), &mut batch.mass_scale[off..]);
-            s.store_f32s(s.select(apply, new_is, is), &mut batch.impulse_scale[off..]);
+            s.store_f32s(s.select(apply, new_ms, ms), &mut cold.mass_scale[off..]);
+            s.store_f32s(s.select(apply, new_is, is), &mut cold.impulse_scale[off..]);
             s.store_f32s(k00, &mut batch.k00[off..]);
             s.store_f32s(k01, &mut batch.k01[off..]);
             s.store_f32s(k11, &mut batch.k11[off..]);
