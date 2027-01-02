@@ -482,3 +482,145 @@ fn high_speed_bullets_never_tunnel_thin_walls_or_floors_under_gravity_2d_and_3d(
         }
     }
 }
+
+#[test]
+fn bvh_topology_change_ccd_rollback_replay_is_bit_exact_2d_and_3d() {
+    use baryx::d2::{DigestMode, World2dSnapshot};
+    use baryx::d3::World3dSnapshot;
+
+    // 3D: >16 rotating dynamic targets force MovingShapes::reuse (committed awake BVH),
+    // while spawning a bullet after capture makes restore_snapshot tear down and rebuild
+    // the awake BVH with a fresh topology. Replaying the bullet must stay 0-bit identical.
+    let mut w3 = World3d::new();
+    w3.set_determinism_log_enabled(true);
+    let floor3 = w3
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))
+        .unwrap();
+    w3.attach_shape(
+        floor3,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(20.0, 0.5, 20.0)).unwrap(),
+        )),
+    )
+    .unwrap();
+    for row in 0..7usize {
+        for col in 0..(7 - row) {
+            let x = (col as f32 - 0.5 * (6 - row) as f32) * 1.04;
+            let y = 0.52 + row as f32 * 1.02;
+            let mut bd = BodyDesc3d::dynamic_at(Vec3::new(x, y, 0.0));
+            bd.angular_velocity = Vec3::new(0.15, 0.35, -0.2);
+            let id = w3.create_body(bd).unwrap();
+            w3.attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        }
+    }
+    for _ in 0..12 {
+        w3.step(DT).unwrap();
+    }
+    let mut snap3 = World3dSnapshot::default();
+    w3.capture_snapshot(&mut snap3);
+    let spawn_bullet_3d = |w: &mut World3d| {
+        let mut bd = BodyDesc3d::dynamic_at(Vec3::new(0.3, 3.0, 5.5));
+        bd.is_bullet = true;
+        bd.linear_velocity = Vec3::new(-1.8, -0.5, -26.0);
+        let id = w.create_body(bd).unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.45).unwrap())),
+        )
+        .unwrap();
+    };
+    spawn_bullet_3d(&mut w3);
+    let mut run1_3d = Vec::new();
+    for _ in 0..30 {
+        w3.step(DT).unwrap();
+        run1_3d.push((
+            w3.state_digest(DigestMode::ExactInternal).unwrap(),
+            w3.last_determinism_log().entries().to_vec(),
+        ));
+    }
+    w3.restore_snapshot(&snap3).unwrap();
+    spawn_bullet_3d(&mut w3);
+    for (step, (expected_digest, expected_log)) in run1_3d.iter().enumerate() {
+        w3.step(DT).unwrap();
+        assert_eq!(
+            w3.last_determinism_log().entries(),
+            expected_log.as_slice(),
+            "3D BVH-rebuild CCD rollback stage log diverged at step {step}"
+        );
+        assert_eq!(
+            w3.state_digest(DigestMode::ExactInternal).unwrap(),
+            *expected_digest,
+            "3D BVH-rebuild CCD rollback digest diverged at step {step}"
+        );
+    }
+
+    // 2D symmetric contract with >16 rotating dynamic boxes + bullet after restore.
+    let mut w2 = World2d::new();
+    w2.set_determinism_log_enabled(true);
+    let floor2 = w2
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+        .unwrap();
+    w2.attach_shape(
+        floor2,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(20.0, 0.5)).unwrap())),
+    )
+    .unwrap();
+    for row in 0..6usize {
+        for col in 0..(6 - row) {
+            let x = (col as f32 - 0.5 * (5 - row) as f32) * 1.04;
+            let y = 0.52 + row as f32 * 1.02;
+            let mut bd = BodyDesc2d::dynamic_at(Vec2::new(x, y));
+            bd.angular_velocity = 0.4;
+            let id = w2.create_body(bd).unwrap();
+            w2.attach_shape(
+                id,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        }
+    }
+    for _ in 0..12 {
+        w2.step(DT).unwrap();
+    }
+    let mut snap2 = World2dSnapshot::default();
+    w2.capture_snapshot(&mut snap2);
+    let spawn_bullet_2d = |w: &mut World2d| {
+        let mut bd = BodyDesc2d::dynamic_at(Vec2::new(-5.5, 2.5));
+        bd.is_bullet = true;
+        bd.linear_velocity = Vec2::new(26.0, -0.4);
+        let id = w.create_body(bd).unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.45).unwrap())),
+        )
+        .unwrap();
+    };
+    spawn_bullet_2d(&mut w2);
+    let mut run1_2d = Vec::new();
+    for _ in 0..30 {
+        w2.step(DT).unwrap();
+        run1_2d.push((
+            w2.state_digest(DigestMode::ExactInternal).unwrap(),
+            w2.last_determinism_log().entries().to_vec(),
+        ));
+    }
+    w2.restore_snapshot(&snap2).unwrap();
+    spawn_bullet_2d(&mut w2);
+    for (step, (expected_digest, expected_log)) in run1_2d.iter().enumerate() {
+        w2.step(DT).unwrap();
+        assert_eq!(
+            w2.last_determinism_log().entries(),
+            expected_log.as_slice(),
+            "2D BVH-rebuild CCD rollback stage log diverged at step {step}"
+        );
+        assert_eq!(
+            w2.state_digest(DigestMode::ExactInternal).unwrap(),
+            *expected_digest,
+            "2D BVH-rebuild CCD rollback digest diverged at step {step}"
+        );
+    }
+}

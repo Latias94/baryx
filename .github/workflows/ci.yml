@@ -311,11 +311,6 @@ jobs:
       - name: Nextest workspace
         run: cargo nextest run --locked --workspace --profile ci --all-features
 
-      - name: Release determinism and stateful contract gate
-        run: |
-          cargo test --locked --release -p verim --test contracts
-          cargo test --locked --release --all-features --test contracts
-
       - name: Smoke-run workspace examples
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -348,6 +343,41 @@ jobs:
             cargo run --locked --all-features --example "$ex"
           done
           cargo run --locked -p verim --example verim_simd_parity
+
+  release-contracts:
+    name: Release Contracts (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            pool: ci-linux-release-contracts
+          - os: windows-latest
+            pool: ci-windows-release-contracts
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *toolchain
+      - *lld
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-rust
+          shared-key: ${{ matrix.pool }}
+          cache-workspace-crates: false
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Release determinism and stateful contract gate
+        run: |
+          cargo nextest run --locked --release --profile ci -p verim --test contracts
+          cargo nextest run --locked --release --profile ci --all-features --test contracts
 
   miri:
     name: Miri UB Audit
