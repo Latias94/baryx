@@ -445,6 +445,7 @@ pub(super) fn coords(v: Vec3) -> [f32; 3] {
     [v.x, v.y, v.z]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn box_face(
     a: Box3d,
     ta: Transform3,
@@ -453,19 +454,21 @@ fn box_face(
     limit: f32,
     t_ab: Vec3,
     r_ab: Mat3,
+    ta_mat: Option<Mat3>,
 ) -> Option<(Manifold3d, usize)> {
     let k = face / 2;
     let i = (k + 1) % 3;
     let j = (k + 2) % 3;
     let sign = if face & 1 == 0 { -1. } else { 1. };
     let h = coords(a.half_extents);
-    let ta_mat = if ta.q == Quat::IDENTITY {
-        Mat3::IDENTITY
-    } else {
-        Mat3::from_quat(ta.q)
-    };
-    let ta_cols = [ta_mat.x_axis, ta_mat.y_axis, ta_mat.z_axis];
-    let n = ta_cols[k] * sign;
+    let ta_mat = ta_mat.unwrap_or_else(|| {
+        if ta.q == Quat::IDENTITY {
+            Mat3::IDENTITY
+        } else {
+            Mat3::from_quat(ta.q)
+        }
+    });
+    let n = [ta_mat.x_axis, ta_mat.y_axis, ta_mat.z_axis][k] * sign;
     let r_cols = [
         coords(r_ab.x_axis),
         coords(r_ab.y_axis),
@@ -636,22 +639,17 @@ pub(super) fn collide_boxes_3d(
 
 #[inline(always)]
 fn edge_projection(
-    i: usize,
-    j: usize,
-    t: &[f32; 3],
-    ha: &[f32; 3],
-    hb: &[f32; 3],
+    (i, j): (usize, usize),
+    (t, ha, hb): (&[f32; 3], &[f32; 3], &[f32; 3]),
     r: &[[f32; 3]; 3],
+    ar: Option<&[[f32; 3]; 3]>,
 ) -> (f32, f32) {
-    let (u, v) = ((i + 1) % 3, (i + 2) % 3);
-    let (s, l) = ((j + 1) % 3, (j + 2) % 3);
+    let (u, v, s, l) = ((i + 1) % 3, (i + 2) % 3, (j + 1) % 3, (j + 2) % 3);
     let len2 = r[j][u] * r[j][u] + r[j][v] * r[j][v];
     let dist = abs_f32(t[v] * r[j][u] - t[u] * r[j][v]);
+    let abs_r = |c: usize, row: usize| ar.map_or_else(|| abs_f32(r[c][row]), |m| m[c][row]);
     let raw = dist
-        - (ha[u] * abs_f32(r[j][v])
-            + ha[v] * abs_f32(r[j][u])
-            + hb[s] * abs_f32(r[l][i])
-            + hb[l] * abs_f32(r[s][i]));
+        - (ha[u] * abs_r(j, v) + ha[v] * abs_r(j, u) + hb[s] * abs_r(l, i) + hb[l] * abs_r(s, i));
     (len2, raw)
 }
 
@@ -673,25 +671,46 @@ pub(super) fn boxes_with_hint(
 
 /// Last pair of box orientations and their relative SAT basis.
 #[derive(Default)]
-pub struct BoxRotation(Option<([u32; 8], Mat3)>);
+pub struct BoxRotation {
+    cached: Option<([u32; 8], Mat3)>,
+    precomputed: Option<(Mat3, Mat3)>,
+}
 
 impl BoxRotation {
-    fn relative(&mut self, left: Quat, right: Quat) -> Mat3 {
+    /// Supply precomputed world rotation matrices for the next `collide_boxes_cached` call.
+    #[inline(always)]
+    pub fn set_matrices(&mut self, rot_a: Mat3, rot_b: Mat3) {
+        self.precomputed = Some((rot_a, rot_b));
+    }
+
+    fn relative(&mut self, left: Quat, right: Quat) -> (Mat3, Option<(Mat3, Mat3)>) {
+        if let Some((ra, rb)) = self.precomputed.take() {
+            if left == right {
+                return (Mat3::IDENTITY, Some((ra, rb)));
+            }
+            let rt = ra.transpose();
+            let m = Mat3 {
+                x_axis: rt.mul_vec3(rb.x_axis),
+                y_axis: rt.mul_vec3(rb.y_axis),
+                z_axis: rt.mul_vec3(rb.z_axis),
+            };
+            return (m, Some((ra, rb)));
+        }
         if left == right {
-            return Mat3::IDENTITY;
+            return (Mat3::IDENTITY, None);
         }
         let key = [
             left.x, left.y, left.z, left.w, right.x, right.y, right.z, right.w,
         ]
         .map(f32::to_bits);
-        if let Some((saved, matrix)) = self.0
+        if let Some((saved, m)) = self.cached
             && key == saved
         {
-            return matrix;
+            return (m, None);
         }
-        let matrix = Mat3::from_quat(left.conjugate() * right);
-        self.0 = Some((key, matrix));
-        matrix
+        let m = Mat3::from_quat(left.conjugate() * right);
+        self.cached = Some((key, m));
+        (m, None)
     }
 }
 
@@ -704,16 +723,16 @@ pub(super) fn boxes_cached(
     hint: &mut AxisHint,
     rotation: &mut BoxRotation,
 ) -> Manifold3d {
-    let ha = coords(a.half_extents);
-    let hb = coords(b.half_extents);
-    let delta = tb.p - ta.p;
+    let (ha, hb, delta) = (coords(a.half_extents), coords(b.half_extents), tb.p - ta.p);
+    let (r_mat, precomputed_mats) = rotation.relative(ta.q, tb.q);
     let t_vec = if ta.q == Quat::IDENTITY {
         delta
+    } else if let Some((ra, _)) = precomputed_mats {
+        ra.transpose().mul_vec3(delta)
     } else {
         ta.q.inv_rotate(delta)
     };
     let t = coords(t_vec);
-    let r_mat = rotation.relative(ta.q, tb.q);
     let r = [
         coords(r_mat.x_axis),
         coords(r_mat.y_axis),
@@ -721,26 +740,23 @@ pub(super) fn boxes_cached(
     ];
     // Project just the requested row or column before materializing |R|.
     // A miss never seeds the asymmetric ranking or near-parallel pruning.
-    let gap_a = |i: usize| {
-        abs_f32(t[i])
-            - ha[i]
-            - (hb[0] * abs_f32(r[0][i]) + hb[1] * abs_f32(r[1][i]) + hb[2] * abs_f32(r[2][i]))
-    };
-    let gap_b = |j: usize| {
-        let d = t[0] * r[j][0] + t[1] * r[j][1] + t[2] * r[j][2];
-        (
-            d,
+    let cached = match *hint {
+        AxisHint::FaceA(i @ 0..=2) => {
+            let i = i as usize;
+            abs_f32(t[i])
+                - ha[i]
+                - (hb[0] * abs_f32(r[0][i]) + hb[1] * abs_f32(r[1][i]) + hb[2] * abs_f32(r[2][i]))
+        }
+        AxisHint::FaceB(j @ 0..=2) => {
+            let j = j as usize;
+            let d = t[0] * r[j][0] + t[1] * r[j][1] + t[2] * r[j][2];
             abs_f32(d)
                 - hb[j]
-                - (ha[0] * abs_f32(r[j][0]) + ha[1] * abs_f32(r[j][1]) + ha[2] * abs_f32(r[j][2])),
-        )
-    };
-    let cached = match *hint {
-        AxisHint::FaceA(i @ 0..=2) => gap_a(i as usize),
-        AxisHint::FaceB(j @ 0..=2) => gap_b(j as usize).1,
+                - (ha[0] * abs_f32(r[j][0]) + ha[1] * abs_f32(r[j][1]) + ha[2] * abs_f32(r[j][2]))
+        }
         AxisHint::FaceA(k @ 3..=11) => {
             let k = usize::from(k - 3);
-            let (len2, raw) = edge_projection(k / 3, k % 3, &t, &ha, &hb, &r);
+            let (len2, raw) = edge_projection((k / 3, k % 3), (&t, &ha, &hb), &r, None);
             // Only the positive, unconditional squared rejection precedes all
             // ranking-dependent skips. Leave near-parallel f64 axes to the full loop.
             if len2 >= 1e-3
@@ -760,10 +776,12 @@ pub(super) fn boxes_cached(
         return Manifold3d::default();
     }
     *hint = AxisHint::None;
-    let mut best = f32::NEG_INFINITY;
-    let mut face = 0;
+    // Materialize |R| once and reuse across all face and edge SAT projections.
+    let ar = r.map(|col| col.map(abs_f32));
+    let (mut best, mut face) = (f32::NEG_INFINITY, 0);
     for (i, &distance) in t.iter().enumerate() {
-        let gap = gap_a(i);
+        let gap =
+            abs_f32(distance) - ha[i] - (hb[0] * ar[0][i] + hb[1] * ar[1][i] + hb[2] * ar[2][i]);
         if gap > limit {
             if gap.is_finite() {
                 *hint = AxisHint::FaceA(i as u8);
@@ -771,13 +789,13 @@ pub(super) fn boxes_cached(
             return Manifold3d::default();
         }
         if gap > best {
-            best = gap;
-            face = 2 * i + usize::from(distance > 0.);
+            (best, face) = (gap, 2 * i + usize::from(distance > 0.));
         }
     }
     let mut d_b = [0.0_f32; 3];
     for (j, distance) in d_b.iter_mut().enumerate() {
-        let (d, gap) = gap_b(j);
+        let d = t[0] * r[j][0] + t[1] * r[j][1] + t[2] * r[j][2];
+        let gap = abs_f32(d) - hb[j] - (ha[0] * ar[j][0] + ha[1] * ar[j][1] + ha[2] * ar[j][2]);
         *distance = d;
         if gap > limit {
             if gap.is_finite() {
@@ -786,54 +804,40 @@ pub(super) fn boxes_cached(
             return Manifold3d::default();
         }
         if gap > best + 1e-6 {
-            best = gap;
-            face = 6 + 2 * j + usize::from(d < 0.);
+            (best, face) = (gap, 6 + 2 * j + usize::from(d < 0.));
         }
     }
-    let pa = Poly {
-        core: Core::Box(a),
-        tf: ta,
+    let mk_poly = |core, tf| Poly {
+        core,
+        tf,
         mode: SimdMode::Scalar4,
         extra_margin: 0.0,
     };
-    let pb = Poly {
-        core: Core::Box(b),
-        tf: tb,
-        mode: SimdMode::Scalar4,
-        extra_margin: 0.0,
-    };
-    let ar = r.map(|col| col.map(abs_f32));
+    let (pa, pb) = (mk_poly(Core::Box(a), ta), mk_poly(Core::Box(b), tb));
     let mut edge = None;
-    let edge_bias = edge_axis_bias(a.half_extents.length(), b.half_extents.length());
-    let strong_edge_threshold = min_f32(best + edge_bias, limit);
+    let strong_edge_threshold = min_f32(
+        best + edge_axis_bias(a.half_extents.length(), b.half_extents.length()),
+        limit,
+    );
     let mut highest = min_f32(best + 1e-5, limit);
     let q_norm_sq = |q: Quat| q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
     let unit_quats =
         abs_f32(q_norm_sq(ta.q) - 1.0) <= 1e-5 && abs_f32(q_norm_sq(tb.q) - 1.0) <= 1e-5;
-    let t_abs = [abs_f32(t[0]), abs_f32(t[1]), abs_f32(t[2])];
+    let t_abs = t.map(abs_f32);
     let t_hb_base = t_abs[0] + t_abs[1] + t_abs[2] + hb[0] + hb[1] + hb[2] + 1.0;
     let limit_sq = limit * limit;
     for (i, &axis_a) in AXES.iter().enumerate() {
-        let u = (i + 1) % 3;
-        let v = (i + 2) % 3;
+        let (u, v) = ((i + 1) % 3, (i + 2) % 3);
         let slack = 2.0e-5 * (t_hb_base + ha[u] + ha[v]);
-        let ha_min_uv = min_f32(ha[u], ha[v]);
-        let t_uv_sq = t[u] * t[u] + t[v] * t[v];
+        let (ha_min_uv, t_uv_sq) = (min_f32(ha[u], ha[v]), t[u] * t[u] + t[v] * t[v]);
         for (j, &axis_b) in AXES.iter().enumerate() {
-            let s = (j + 1) % 3;
-            let l = (j + 2) % 3;
-            let (len2, raw_ar) = edge_projection(i, j, &t, &ha, &hb, &r);
+            let (s, l) = ((j + 1) % 3, (j + 2) % 3);
+            let (len2, raw_ar) = edge_projection((i, j), (&t, &ha, &hb), &r, Some(&ar));
             // Near parallel edges amplify basis roundoff. Reproject those
             // candidate axes in f64 before rejecting or ranking.
             let gap = if len2 < 1e-3 {
-                // When len2 <= PARALLEL_EDGE_SIN_SQ, the f64 path can only return
-                // Empty if gap > limit (otherwise it always skips contact ranking).
-                // For PARALLEL_EDGE_SIN_SQ < len2 < 1e-3, it only affects the result
-                // if gap > highest (since highest <= limit).
                 // Prove gap(n) <= cap for all unit n perpendicular to A's axis i
-                // via two complementary lower bounds on support_B(n):
-                //  1. Inscribed-circle bound (handles arbitrary rotations around axis i),
-                //  2. Axis-dominant reverse-triangle bound (handles high-aspect slabs/floors).
+                // via inscribed-circle and axis-dominant reverse-triangle lower bounds.
                 if unit_quats {
                     let cap = if len2 <= PARALLEL_EDGE_SIN_SQ {
                         limit
@@ -844,24 +848,19 @@ pub(super) fn boxes_cached(
                     if rad >= 0.0 && t_uv_sq <= rad * rad {
                         continue;
                     }
-                    let mut bu = 0.0_f32;
-                    let mut bv = 0.0_f32;
+                    let (mut bu, mut bv) = (0.0_f32, 0.0_f32);
                     for m in [s, l] {
-                        let a_m = ar[m][u];
-                        let b_m = ar[m][v];
+                        let (a_m, b_m) = (ar[m][u], ar[m][v]);
                         if a_m > b_m {
-                            bu += hb[m] * a_m;
-                            bv -= hb[m] * b_m;
+                            (bu, bv) = (bu + hb[m] * a_m, bv - hb[m] * b_m);
                         } else if b_m > a_m {
-                            bu -= hb[m] * a_m;
-                            bv += hb[m] * b_m;
+                            (bu, bv) = (bu - hb[m] * a_m, bv + hb[m] * b_m);
                         }
                     }
-                    let gu_raw = t_abs[u] - ha[u] - bu + slack;
-                    let gv_raw = t_abs[v] - ha[v] - bv + slack;
+                    let (gu_raw, gv_raw) =
+                        (t_abs[u] - ha[u] - bu + slack, t_abs[v] - ha[v] - bv + slack);
                     let proven = if cap >= 0.0 {
-                        let gu = max_f32(0.0, gu_raw);
-                        let gv = max_f32(0.0, gv_raw);
+                        let (gu, gv) = (max_f32(0.0, gu_raw), max_f32(0.0, gv_raw));
                         gu * gu + gv * gv <= cap * cap
                     } else {
                         gu_raw <= cap && gv_raw <= cap
@@ -949,16 +948,27 @@ pub(super) fn boxes_cached(
         return patch;
     }
     let patch = if face < 6 {
-        box_face(a, ta, b, face, limit, t_vec, r_mat)
+        box_face(
+            a,
+            ta,
+            b,
+            face,
+            limit,
+            t_vec,
+            r_mat,
+            precomputed_mats.map(|m| m.0),
+        )
     } else {
+        let tb_t = Vec3::new(-d_b[0], -d_b[1], -d_b[2]);
         box_face(
             b,
             tb,
             a,
             face - 6,
             limit,
-            Vec3::new(-d_b[0], -d_b[1], -d_b[2]),
+            tb_t,
             r_mat.transpose(),
+            precomputed_mats.map(|m| m.1),
         )
     };
     // Degenerate clips and speculative corner distances retain the edge witness
@@ -1374,6 +1384,7 @@ fn coincident_box_corners_survive_reference_reversal() {
             0.,
             delta,
             Mat3::IDENTITY,
+            None,
         )
         .unwrap();
         if i == 1 {
@@ -1382,8 +1393,9 @@ fn coincident_box_corners_survive_reference_reversal() {
         box_corners(&mut patch, 3, 2, [0.5; 3], [0.5; 3]);
         assert_eq!(patch.point_count, 4);
         for p in patch.points() {
-            let c = usize::from(p.local_anchor_b.z > 0.) + 2 * usize::from(p.local_anchor_b.x > 0.);
-            keys[i][c] = p.feature_id.0;
+            keys[i]
+                [usize::from(p.local_anchor_b.z > 0.) + 2 * usize::from(p.local_anchor_b.x > 0.)] =
+                p.feature_id.0;
         }
     }
     assert_eq!(keys[0], keys[1]);

@@ -372,12 +372,7 @@ impl<const W: usize, D: Rows<W>> Work<'_, W, D> {
                     };
                     let paired = m.point_count == 4 && (cap || corners && paired_corners(m));
                     if disabled == 0
-                        && edge.patches == 1
                         && (1..=4).contains(&m.point_count)
-                        && id_a
-                        && id_b
-                        && pa.iso_inv_i >= 0.
-                        && (pb.iso_inv_i >= 0. || pa.is_static)
                         && restitution == 0.
                         && !da.enable_hit_events
                         && !db.enable_hit_events
@@ -394,14 +389,34 @@ impl<const W: usize, D: Rows<W>> Work<'_, W, D> {
                         && let View::Contact(data, cols) = batch.data.view(&mut self.cols)
                     {
                         finite(friction.is_finite())?;
-                        data.first.prepare_direct(
-                            cols.first,
+                        let frame_a = LocalFrame {
+                            identity: id_a && !static_a,
+                            static_off: static_a,
+                            offset: da.local_transform.p - ba.center,
+                            rot: da.local_transform.q,
+                        };
+                        let frame_b = LocalFrame {
+                            identity: id_b && !static_b,
+                            static_off: static_b,
+                            offset: db.local_transform.p - bb.center,
+                            rot: db.local_transform.q,
+                        };
+                        let (patch, cold) = if column == 0 {
+                            (&mut data.first, cols.first)
+                        } else {
+                            (&mut cols.extra[column - 1], &mut cols.cold[column - 1])
+                        };
+                        patch.prepare_direct_general(
+                            cold,
                             i,
                             m,
                             &a,
                             &b,
+                            frame_a,
+                            frame_b,
                             pa.is_static,
-                            pb.iso_inv_i < 0.,
+                            iso_a,
+                            iso_b,
                             policy::patch_softness(soft, paired, rate.h),
                             friction,
                             paired,
@@ -411,7 +426,7 @@ impl<const W: usize, D: Rows<W>> Work<'_, W, D> {
                             w_spin,
                             s.config.simd_mode,
                         )?;
-                        apply_edit(&mut data.first, cols.first)?;
+                        apply_edit(patch, cold)?;
                         continue;
                     }
                     let mut c = Contact {

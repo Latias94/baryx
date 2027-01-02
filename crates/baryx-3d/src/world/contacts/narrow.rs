@@ -62,6 +62,14 @@ pub(super) fn is_touching(m: &Manifold3d, persisted: bool) -> bool {
     m.points().iter().any(|p| p.separation <= limit)
 }
 impl NarrowBlock {
+    #[inline(always)]
+    fn store_axis(&mut self, slot: usize, axis: AxisEntry) {
+        if self.axes.len() < BLOCK {
+            self.axes.resize(BLOCK, None);
+        }
+        self.axes[slot] = Some(axis);
+    }
+
     pub(super) fn axis(&self, slot: usize, shapes: [ShapeId; 2]) -> AxisEntry {
         self.axes
             .get(slot)
@@ -191,6 +199,8 @@ impl NarrowBlock {
         s: &State<P>,
         keys: &[PairKey],
         hull_bounds: Option<&HullBounds>,
+        cached: bool,
+        awake_rots: &[Mat3],
         static_tree: &Bvh4Tree3d,
         suppressed: &[(BodyId, BodyId)],
         prefiltered: bool,
@@ -219,29 +229,20 @@ impl NarrowBlock {
         let mut rotation = geom::manifold::BoxRotation::default();
         for (slot, &key) in keys.iter().enumerate() {
             let (x, y) = key.shapes();
-            let a = s.by_index(x);
-            let c = s.by_index(y);
-            let da = a.data();
-            let dc = c.data();
+            let (a, c) = (s.by_index(x), s.by_index(y));
+            let (da, dc) = (a.data(), c.data());
             let owners = (a.owner, c.owner);
             let (sa, sc, ba, bc, excluded) = match previous {
                 Some((saved, pair)) if saved == owners => pair,
                 _ => {
-                    let sa = s.slot(a.owner)?;
-                    let sc = s.slot(c.owner)?;
+                    let (sa, sc) = (s.slot(a.owner)?, s.slot(c.owner)?);
                     let excluded = !prefiltered && s.excludes_pair(a.owner, c.owner, suppressed);
                     let pair = (sa, sc, s.sim(sa), s.sim(sc), excluded);
                     previous = Some((owners, pair));
                     pair
                 }
             };
-            let sensor = if da.is_sensor {
-                Some(0)
-            } else if dc.is_sensor {
-                Some(1)
-            } else {
-                None
-            };
+            let sensor = da.is_sensor.then_some(0).or(dc.is_sensor.then_some(1));
             if (sensor.is_none()
                 && sa.body_type() != BodyType::Dynamic
                 && sc.body_type() != BodyType::Dynamic)
@@ -272,7 +273,10 @@ impl NarrowBlock {
             if left.is_empty() || right.is_empty() {
                 continue;
             }
-            if uses_local_hull_aabb(left, right) {
+            let skip_hull_aabb = !P::DOUBLE
+                && (matches!(left, Shape3d::ConvexHull(_))
+                    || matches!(right, Shape3d::ConvexHull(_)));
+            if !skip_hull_aabb && uses_local_hull_aabb(left, right) {
                 // Work in the same rebased coordinates as geometry (including f64 worlds).
                 let bounds = |shape: &Shape3d, tf, id: u32| {
                     if let (Some(cache), Shape3d::ConvexHull(h)) = (hull_bounds, shape) {
@@ -304,7 +308,6 @@ impl NarrowBlock {
             // The single-pair preflight block has no pass scratch and must
             // neither consume nor publish SAT hints or raw box patches.
             let ids = [a.id, c.id];
-            let cached = hull_bounds.is_some();
             match (left, right) {
                 (Shape3d::HalfSpace(_), _) | (_, Shape3d::HalfSpace(_)) => {
                     let flip = matches!(left, Shape3d::HalfSpace(_));
@@ -442,18 +445,22 @@ impl NarrowBlock {
                 }
                 (Shape3d::Box(a), Shape3d::Box(b)) => {
                     let mut axis = self.axis(slot, ids);
-                    // A tag only predicts reuse. A collision can cost one extra
-                    // memo write, never a false hit: compare every input bit below.
-                    let tag = pose_tag(ta, tc);
-                    let repeated = axis.pose_tag == Some(tag);
-                    let admit = cached
-                        && (repeated
-                            || (axis.pose_tag.is_none() && stationary(s, sa) && stationary(s, sc)));
-                    let key = admit.then(|| BoxKey {
-                        shapes: [box_bits(a.half_extents, ta), box_bits(b.half_extents, tc)],
-                        limit: limit.to_bits(),
-                        mode,
-                    });
+                    let has_memo =
+                        cached && self.boxes.get(slot).and_then(Option::as_ref).is_some();
+                    let both_stationary = cached && stationary(s, sa) && stationary(s, sc);
+                    let (tag, repeated, key) = if has_memo || both_stationary {
+                        let tag = pose_tag(ta, tc);
+                        let repeated = axis.pose_tag == Some(tag);
+                        let admit = repeated || (axis.pose_tag.is_none() && both_stationary);
+                        let key = admit.then(|| BoxKey {
+                            shapes: [box_bits(a.half_extents, ta), box_bits(b.half_extents, tc)],
+                            limit: limit.to_bits(),
+                            mode,
+                        });
+                        (Some(tag), repeated, key)
+                    } else {
+                        (None, false, None)
+                    };
                     let m = if repeated
                         && let Some(key) = key
                         && let Some(saved) = self.boxes.get(slot).and_then(Option::as_ref)
@@ -475,6 +482,10 @@ impl NarrowBlock {
                             axis.hint = AxisHint::None;
                             patch
                         } else {
+                            rotation.set_matrices(
+                                cached_mat3(sa, da, ta.q, awake_rots),
+                                cached_mat3(sc, dc, tc.q, awake_rots),
+                            );
                             let begin = clock.map_or(0, |now| now());
                             let mut m = general_contact(
                                 left,
@@ -496,17 +507,18 @@ impl NarrowBlock {
                             m
                         };
                         if cached {
-                            axis.pose_tag = Some(tag);
-                            self.axes.resize(BLOCK, None);
-                            self.axes[slot] = Some(axis);
+                            axis.pose_tag = tag;
+                            self.store_axis(slot, axis);
                             if let Some(key) = key {
-                                self.boxes.resize(BLOCK, None);
+                                if self.boxes.len() < BLOCK {
+                                    self.boxes.resize(BLOCK, None);
+                                }
                                 let has_patch = m.point_count != 0;
                                 self.boxes[slot] = Some(BoxMemo { key, has_patch });
                                 if has_patch {
                                     self.save_patch(slot, m);
                                 }
-                            } else if let Some(old) = self.boxes.get_mut(slot) {
+                            } else if has_memo && let Some(old) = self.boxes.get_mut(slot) {
                                 *old = None;
                             }
                         }
@@ -519,19 +531,32 @@ impl NarrowBlock {
                 (Shape3d::ConvexHull(_), Shape3d::ConvexHull(_) | Shape3d::Box(_))
                 | (Shape3d::Box(_), Shape3d::ConvexHull(_)) => {
                     let mut axis = self.axis(slot, ids);
-                    let m = geom::manifold::collide_hulls_cached(
-                        left,
-                        ta,
-                        right,
-                        tc,
-                        limit,
-                        mode,
-                        &mut axis.hint,
-                        &mut axis.feature,
-                    );
+                    let m =
+                        if let (Shape3d::ConvexHull(ha), Shape3d::ConvexHull(hb)) = (left, right) {
+                            geom::manifold::collide_hulls_direct(
+                                ha,
+                                ta,
+                                hb,
+                                tc,
+                                limit,
+                                mode,
+                                &mut axis.hint,
+                                &mut axis.feature,
+                            )
+                        } else {
+                            geom::manifold::collide_hulls_cached(
+                                left,
+                                ta,
+                                right,
+                                tc,
+                                limit,
+                                mode,
+                                &mut axis.hint,
+                                &mut axis.feature,
+                            )
+                        };
                     if cached {
-                        self.axes.resize(BLOCK, None);
-                        self.axes[slot] = Some(axis);
+                        self.store_axis(slot, axis);
                     }
                     if m.point_count != 0 {
                         self.manifolds.push(m);
@@ -559,6 +584,10 @@ impl NarrowBlock {
                 && sc.body_type() == BodyType::Dynamic
                 && (static_tree.leaf_count() != 0 || !s.chunks.entries.is_empty())
             {
+                let (has_static, static_root) =
+                    (static_tree.leaf_count() != 0, static_tree.root_bounds());
+                let (has_chunks, chunks_root) =
+                    (!s.chunks.entries.is_empty(), s.chunks.tree.root_bounds());
                 for m in &mut self.manifolds[start..] {
                     let count = m.point_count as usize;
                     let mut segs = [None; 4];
@@ -577,9 +606,14 @@ impl NarrowBlock {
                     if !any_spec {
                         continue;
                     }
+                    let area = Aabb3::from_f64_offset(combined, anchor);
+                    let query_static = has_static && area.intersects(static_root);
+                    let query_chunks = has_chunks && area.intersects(chunks_root);
+                    if !query_static && !query_chunks {
+                        continue;
+                    }
                     let mut blocked = [false; 4];
                     let mut remaining = segs.iter().filter(|s| s.is_some()).count();
-                    let area = Aabb3::from_f64_offset(combined, anchor);
                     let mut test_wall = |j: u32| {
                         if remaining == 0 {
                             return;
@@ -597,7 +631,6 @@ impl NarrowBlock {
                         }
                         let wall_pose = pose(s.sim(slot), anchor, d);
                         if let Shape3d::TriMesh(mesh) = d.shape.baked() {
-                            // Compute tight mesh-local AABB of all unblocked speculative segments once.
                             let inv_q = wall_pose.q.conjugate();
                             let mut local_box = Aabb3::EMPTY;
                             for (i, seg) in segs.iter().enumerate().take(count) {
@@ -611,31 +644,39 @@ impl NarrowBlock {
                             }
                             let scale = local_box.min.abs().max(local_box.max.abs()).length();
                             let pad = Vec3::splat(16. * f32::EPSILON * (1. + scale));
-                            let local_area = Aabb3::new(local_box.min - pad, local_box.max + pad);
-                            if !mesh.overlaps_local_aabb(local_area, mode) {
+                            if !mesh.overlaps_local_aabb(
+                                Aabb3::new(local_box.min - pad, local_box.max + pad),
+                                mode,
+                            ) {
                                 return;
                             }
                         }
                         for (i, seg) in segs.iter().enumerate().take(count) {
                             if !blocked[i]
                                 && let Some((x, y)) = *seg
+                                && geom::raycast_shape_3d(
+                                    &d.shape,
+                                    wall_pose,
+                                    Ray3d {
+                                        origin: x,
+                                        dir: y - x,
+                                        max_t: 1.,
+                                    },
+                                    mode,
+                                )
+                                .is_some_and(|h| h.t > 0. && h.t < 1.)
                             {
-                                let ray = Ray3d {
-                                    origin: x,
-                                    dir: y - x,
-                                    max_t: 1.,
-                                };
-                                if geom::raycast_shape_3d(&d.shape, wall_pose, ray, mode)
-                                    .is_some_and(|h| h.t > 0. && h.t < 1.)
-                                {
-                                    blocked[i] = true;
-                                    remaining -= 1;
-                                }
+                                blocked[i] = true;
+                                remaining -= 1;
                             }
                         }
                     };
-                    static_tree.query_aabb_with(area, da.filter, mode, &mut test_wall);
-                    s.chunks.visit(area, da.filter, mode, &mut test_wall);
+                    if query_static {
+                        static_tree.query_aabb_with(area, da.filter, mode, &mut test_wall);
+                    }
+                    if query_chunks {
+                        s.chunks.visit(area, da.filter, mode, &mut test_wall);
+                    }
                     let mut n = 0;
                     for i in 0..count {
                         if !blocked[i] {
@@ -731,6 +772,19 @@ impl NarrowBlock {
             }
         }
         Ok(())
+    }
+}
+
+fn cached_mat3(slot: BodySlot, desc: &ShapeDesc3d, q: Quat, awake_rots: &[Mat3]) -> Mat3 {
+    if q == Quat::IDENTITY {
+        Mat3::IDENTITY
+    } else if desc.local_transform.q == Quat::IDENTITY && slot.set_index == SET_AWAKE {
+        awake_rots
+            .get(slot.local_index as usize)
+            .copied()
+            .unwrap_or_else(|| Mat3::from_quat(q))
+    } else {
+        Mat3::from_quat(q)
     }
 }
 
@@ -1437,39 +1491,4 @@ fn box_bits(h: Vec3, t: Transform3) -> [u32; 10] {
         h.x, h.y, h.z, t.p.x, t.p.y, t.p.z, t.q.x, t.q.y, t.q.z, t.q.w,
     ]
     .map(f32::to_bits)
-}
-
-#[test]
-fn grid_anchor_prediction() {
-    for shape in [
-        Shape3d::Voxels(
-            VoxelGrid3d::try_new([1; 3], Vec3::ONE, alloc::vec![1], None)
-                .unwrap()
-                .into(),
-        ),
-        Shape3d::HeightField(
-            HeightField3d::try_new(2, 2, Vec3::ONE, alloc::vec![0.;4], None, None)
-                .unwrap()
-                .into(),
-        ),
-    ] {
-        let mut w = World3d::new();
-        let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
-        let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
-        let x = w.attach_shape(a, ShapeDesc3d::new(shape)).unwrap();
-        let y = w
-            .attach_shape(
-                b,
-                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
-            )
-            .unwrap();
-        w.set_body_linear_velocity(b, Vec3::X).unwrap();
-        let mut block = NarrowBlock {
-            has_mesh: true,
-            ..Default::default()
-        };
-        block.hits.push((PairKey::new(x.index, y.index), 1));
-        block.predict_anchors(&w.s, 0.25).unwrap();
-        assert_eq!(block.prediction(0)[0], Vec3::X * 0.25);
-    }
 }

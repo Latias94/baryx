@@ -344,6 +344,7 @@ pub(super) fn solve_contact_patches<
     let mut b = ContactBody::<S, C>::gather(s, body_b, y, pose);
     let h = h_col.read(s);
     let mut prev_scaled = false;
+    let mut dirty = false;
     for (c, column) in cols.patches(&mut p.first) {
         // Patches of the same pair can have independent response scales.
         if c.scaled {
@@ -417,22 +418,33 @@ pub(super) fn solve_contact_patches<
                     b.w = b.w.when(mask, w);
                 }
             }
+            dirty = true;
         } else {
             match pass {
-                Pass::Warm => patch_warm(s, c, column, &mut a, &mut b, step, h, active, pose),
-                Pass::Propagate => {
-                    patch_propagate(s, c, column, &mut a, &mut b, iter, h, cfg, active, pose)
+                Pass::Warm => {
+                    dirty |= patch_warm(s, c, column, &mut a, &mut b, step, h, active, pose);
                 }
-                Pass::Finish => patch_finish(s, c, column, &mut a, &mut b, iter, cfg, active, pose),
-                Pass::Push => patch_push(
-                    s, c, column, &mut a, &mut b, h, cfg, active, all_active, pose,
-                ),
+                Pass::Propagate => {
+                    dirty |=
+                        patch_propagate(s, c, column, &mut a, &mut b, iter, h, cfg, active, pose);
+                }
+                Pass::Finish => {
+                    dirty |= patch_finish(s, c, column, &mut a, &mut b, iter, cfg, active, pose);
+                }
+                Pass::Push => {
+                    patch_push(
+                        s, c, column, &mut a, &mut b, h, cfg, active, all_active, pose,
+                    );
+                    dirty = true;
+                }
                 Pass::Relax => {}
             }
         }
     }
-    a.scatter(x, active, all_active);
-    b.scatter(y, active, all_active);
+    if dirty {
+        a.scatter(x, active, all_active);
+        b.scatter(y, active, all_active);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

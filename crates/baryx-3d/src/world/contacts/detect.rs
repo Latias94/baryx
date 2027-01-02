@@ -70,6 +70,7 @@ impl HullBounds {
 
 impl Broad {
     pub(in crate::world) fn reserve_hull_bounds(&mut self, slots: usize, live: usize) -> Res {
+        reserve(&mut self.awake_rots, slots.max(live))?;
         self.hull_bounds.reserve(slots, live)
     }
 
@@ -137,6 +138,7 @@ impl Broad {
     // Keep the persistent pair table and dirty proxy lists for the retry.
     pub(in crate::world) fn discard_step_scratch(&mut self) {
         self.clear_sat_cache();
+        self.awake_rots.clear();
         self.candidates.clear();
         self.candidate_mask.clear();
         self.moved.clear();
@@ -337,6 +339,8 @@ impl<P: WorldPos3> World3dCore<P> {
                             s,
                             ::core::slice::from_ref(key),
                             None,
+                            false,
+                            &[],
                             self.layers.static_tree.committed(),
                             &b.suppressed,
                             false,
@@ -611,8 +615,49 @@ impl<P: WorldPos3> World3dCore<P> {
             let prefiltered = self.limits.is_none() && refined && refined_len == b.candidates.len();
             let n = b.partition(b.candidates.len())?;
             b.remap_sat();
-            b.hull_bounds.prepare(s, &b.candidates, scheduler)?;
-            let hull_bounds = &b.hull_bounds;
+            if P::DOUBLE {
+                b.hull_bounds.prepare(s, &b.candidates, scheduler)?;
+            } else {
+                b.hull_bounds.active.clear();
+            }
+            let awake_sims = &s.sets.awake_set.sims;
+            let rot_len = if b.candidates.is_empty() {
+                0
+            } else if self.limits.is_some() {
+                awake_sims.len().min(b.awake_rots.capacity())
+            } else {
+                if b.awake_rots.capacity() < awake_sims.len() {
+                    reserve(&mut b.awake_rots, awake_sims.len())?;
+                }
+                awake_sims.len()
+            };
+            b.awake_rots.resize(rot_len, Mat3::IDENTITY);
+            let to_mat = |q: Quat| {
+                if q == Quat::IDENTITY {
+                    Mat3::IDENTITY
+                } else {
+                    Mat3::from_quat(q)
+                }
+            };
+            if rot_len >= 256 && scheduler.worker_count() > 1 {
+                for_each_dense_chunk(
+                    &mut b.awake_rots,
+                    128,
+                    TaskKind::NarrowPhaseCollide,
+                    scheduler,
+                    |base, chunk| {
+                        for (j, dst) in chunk.iter_mut().enumerate() {
+                            *dst = to_mat(awake_sims[base + j].rotation);
+                        }
+                    },
+                )?;
+            } else {
+                for (dst, sim) in b.awake_rots.iter_mut().zip(awake_sims) {
+                    *dst = to_mat(sim.rotation);
+                }
+            }
+            let hull_bounds = P::DOUBLE.then_some(&b.hull_bounds);
+            let awake_rots = &b.awake_rots[..];
             if b.has_mesh_cache && b.mesh_cache_keys != b.candidates {
                 // Remap persistent TriMesh candidate caches by PairKey so candidate
                 // insertions/removals never thrash QBVH4 caches on slot shifts.
@@ -679,7 +724,9 @@ impl<P: WorldPos3> World3dCore<P> {
                             .collide(
                                 s,
                                 &keys[lo..hi],
-                                Some(hull_bounds),
+                                hull_bounds,
+                                true,
+                                awake_rots,
                                 self.layers.static_tree.committed(),
                                 suppressed,
                                 prefiltered,

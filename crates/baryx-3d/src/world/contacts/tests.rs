@@ -69,8 +69,37 @@ fn sparse_hull_directory_first_contact_is_allocation_free() {
         assert_eq!(COUNTER.counts(), before);
     }
     assert_eq!(w.s.contacts.len(), 1);
-    assert_eq!(w.broad.hull_bounds.slots.len(), 1024);
-    assert!(w.broad.hull_bounds.active.capacity() < 1024);
+    assert!(w.broad.hull_bounds.active.is_empty());
+    assert!(w.broad.hull_bounds.slots.is_empty());
+    #[cfg(feature = "f64-world")]
+    {
+        let mut wf = World3dF64::new();
+        let g = wf.create_body(BodyDesc3d::static_at(DVec3::ZERO)).unwrap();
+        let b = wf
+            .create_body(BodyDesc3d::dynamic_at(DVec3::Y * 0.99))
+            .unwrap();
+        let c = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+        wf.attach_shape(g, c.clone()).unwrap();
+        let spare: Vec<_> = (0..1022)
+            .map(|_| wf.attach_shape(g, c.clone()).unwrap())
+            .collect();
+        let last = wf.attach_shape(b, c).unwrap();
+        for id in spare.into_iter().rev() {
+            wf.detach_shape(id).unwrap();
+        }
+        assert_eq!(last.index, 1023);
+        wf.reserve_rollback_capacity(2, 2, 1, 4).unwrap();
+        wf.sync_queries().unwrap();
+        let before = COUNTER.counts();
+        wf.detect(1. / 60., &InlineScheduler, &AllowAllContactFilter, None)
+            .unwrap();
+        if isolated {
+            assert_eq!(COUNTER.counts(), before);
+        }
+        assert_eq!(wf.s.contacts.len(), 1);
+        assert_eq!(wf.broad.hull_bounds.slots.len(), 1024);
+        assert!(wf.broad.hull_bounds.active.capacity() < 1024);
+    }
 }
 
 #[test]
@@ -522,7 +551,7 @@ fn sat_piles_across_widths_and_workers() {
         states.push(state);
         if tick == 1 {
             warm.capture_snapshot(&mut snap);
-            assert_eq!(warm.broad.hull_bounds.active.len(), 16);
+            assert!(warm.broad.hull_bounds.active.is_empty());
             assert!(warm.broad.sat_keys.len() > BLOCK * 2);
             assert!(
                 warm.broad
@@ -545,8 +574,8 @@ fn sat_piles_across_widths_and_workers() {
     assert_eq!(
         states[3].0,
         [
-            73, 63, 82, 18, 99, 188, 174, 154, 215, 135, 30, 8, 41, 0, 55, 64, 162, 254, 19, 5,
-            153, 255, 159, 85, 176, 72, 223, 128, 133, 37, 248, 102
+            198, 11, 243, 156, 141, 227, 197, 139, 24, 226, 174, 107, 160, 153, 90, 231, 17, 14,
+            210, 164, 205, 94, 97, 37, 83, 180, 55, 179, 254, 198, 51, 40
         ]
     );
     let mut receiver = World3d::new();
@@ -675,6 +704,147 @@ fn large_world_hull_cache_keeps_pair_local_translations() {
                 shape.compute_aabb(tf),
             );
         }
+    }
+}
+
+#[test]
+fn grid_anchor_prediction() {
+    for shape in [
+        Shape3d::Voxels(
+            VoxelGrid3d::try_new([1; 3], Vec3::ONE, alloc::vec![1], None)
+                .unwrap()
+                .into(),
+        ),
+        Shape3d::HeightField(
+            HeightField3d::try_new(2, 2, Vec3::ONE, alloc::vec![0.; 4], None, None)
+                .unwrap()
+                .into(),
+        ),
+    ] {
+        let mut w = World3d::new();
+        let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+        let x = w.attach_shape(a, ShapeDesc3d::new(shape)).unwrap();
+        let y = w
+            .attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+            )
+            .unwrap();
+        w.set_body_linear_velocity(b, Vec3::X).unwrap();
+        let mut block = NarrowBlock {
+            has_mesh: true,
+            ..Default::default()
+        };
+        block.hits.push((PairKey::new(x.index, y.index), 1));
+        block.predict_anchors(&w.s, 0.25).unwrap();
+        assert_eq!(block.prediction(0)[0], Vec3::X * 0.25);
+    }
+}
+
+#[test]
+fn rotated_box_raycast_matches_geom_oracle_across_cases() {
+    let half = Vec3::new(0.6, 0.35, 0.9);
+    let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
+    let rot = Quat::from_axis_angle(Vec3::new(1., 2., -1.5).normalize_or_zero(), 0.73);
+    let lrot = Quat::from_axis_angle(Vec3::new(-0.5, 1., 0.8).normalize_or_zero(), 0.41);
+    let mut w = World3d::new();
+    let p = Vec3::new(2., -1., 3.);
+    let b = w
+        .create_body(BodyDesc3d {
+            rotation: rot,
+            ..BodyDesc3d::static_at(p)
+        })
+        .unwrap();
+    let mut desc = ShapeDesc3d::new(shape.clone());
+    desc.local_transform = Transform3 {
+        p: Vec3::new(0.25, -0.15, 0.1),
+        q: lrot,
+    };
+    w.attach_shape(b, desc.clone()).unwrap();
+    w.sync_queries().unwrap();
+    let tf = Transform3 {
+        p: p + rot.rotate(desc.local_transform.p),
+        q: rot * lrot,
+    };
+    let graze = tf.q.rotate(Vec3::Y);
+    for (o, dir, max_t) in [
+        (
+            tf.p + Vec3::new(-3., 0.2, 0.1),
+            Vec3::new(1., -0.05, -0.02),
+            10.,
+        ),
+        (
+            tf.p + tf.q.rotate(Vec3::new(0.1, -0.05, 0.2)),
+            Vec3::new(0.4, 0.9, -0.2),
+            10.,
+        ),
+        (
+            tf.transform_point(Vec3::new(half.x - 1e-4, 0.1, -0.2)) - graze * 2.,
+            graze,
+            5.,
+        ),
+        (
+            tf.transform_point(Vec3::new(half.x + 1e-4, -2., 0.)),
+            graze,
+            5.,
+        ),
+    ] {
+        for solid in [true, false] {
+            for bfm in [
+                BackFaceMode::CollideWithBackFaces,
+                BackFaceMode::IgnoreBackFaces,
+            ] {
+                let qf = QueryFilter3d {
+                    treat_convex_as_solid: solid,
+                    back_face_mode: bfm,
+                    ..QueryFilter3d::ALL
+                };
+                let ray = Ray3d {
+                    origin: o,
+                    dir,
+                    max_t,
+                };
+                let opts = RayCastOptions3d {
+                    back_face_mode: bfm,
+                    treat_convex_as_solid: solid,
+                };
+                let oracle =
+                    geom::raycast_shape_3d_with_options(&shape, tf, ray, opts, SimdMode::Scalar4)
+                        .filter(|h| !h.back_face || bfm == BackFaceMode::CollideWithBackFaces);
+                match (w.cast_ray(ray, qf).unwrap(), oracle) {
+                    (Some(g), Some(o)) => {
+                        assert!(
+                            (g.t - f64::from(o.t)).abs() <= 1e-5
+                                && (g.normal - o.normal).length() <= 1e-4
+                        );
+                        assert_eq!(g.back_face, o.back_face);
+                    }
+                    (None, None) => {}
+                    (g, o) => panic!("hit/miss mismatch: got={g:?} oracle={o:?}"),
+                }
+            }
+        }
+    }
+    #[cfg(feature = "f64-world")]
+    {
+        let mut wf = World3dF64::new();
+        let base = DVec3::new(100_000., -50_000., 25_000.);
+        let b = wf
+            .create_body(BodyDesc3d {
+                rotation: rot,
+                ..BodyDesc3d::static_at(base)
+            })
+            .unwrap();
+        wf.attach_shape(b, ShapeDesc3d::new(shape)).unwrap();
+        wf.sync_queries().unwrap();
+        let o = base + rot.rotate(Vec3::new(half.x + 2.5, 0.1, -0.2)).to_dvec3();
+        let h = wf
+            .cast_ray_f64(o, rot.rotate(-Vec3::X), 10., QueryFilter3d::ALL)
+            .unwrap()
+            .unwrap();
+        assert!((h.t - 2.5).abs() <= 1e-6 && (h.normal - rot.rotate(Vec3::X)).length() <= 1e-5);
+        assert!(!h.started_inside && !h.back_face);
     }
 }
 

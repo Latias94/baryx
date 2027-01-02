@@ -162,8 +162,8 @@ fn pile(mode: SimdMode, scheduler: &dyn TaskScheduler) -> [u8; 32] {
 // Frozen under canonical body-pair solver grouping + aggregate body broadphase
 // (must stay bit-identical across Scalar4/Wide4/Avx2 and 1..=16 workers).
 const BASELINE: [u8; 32] = [
-    184, 54, 248, 255, 242, 104, 105, 254, 27, 231, 163, 16, 48, 186, 216, 198, 255, 80, 133, 228,
-    34, 239, 229, 63, 188, 200, 166, 155, 231, 87, 49, 222,
+    174, 116, 21, 6, 99, 74, 243, 223, 93, 81, 0, 110, 144, 240, 47, 111, 183, 28, 31, 98, 191,
+    184, 124, 160, 108, 131, 129, 250, 122, 217, 184, 17,
 ];
 #[test]
 fn compound_pile_matches_per_shape_baseline() {

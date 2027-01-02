@@ -45,6 +45,48 @@ impl RaySample {
     }
 }
 #[inline(always)]
+fn rotate_dvec3(q: Quat, v: DVec3) -> DVec3 {
+    let u = DVec3::new(f64::from(q.x), f64::from(q.y), f64::from(q.z));
+    let t = u.cross(v) * 2.0;
+    v + t * f64::from(q.w) + u.cross(t)
+}
+
+#[inline(always)]
+fn box_ray_hit_rotated(
+    local: DVec3,
+    q: Quat,
+    half: Vec3,
+    dir: Vec3,
+    limit: f64,
+    treat_convex_as_solid: bool,
+) -> Option<(f64, Vec3, bool, bool)> {
+    let inv_q = q.conjugate();
+    let local_o = rotate_dvec3(inv_q, local);
+    let local_d = rotate_dvec3(inv_q, dir.to_dvec3());
+    let (enter, enter_n, exit, exit_n, inside) =
+        slab_interval_dvec3(local_o, local_d, limit, Aabb3::new(-half, half))?;
+    let world_normal = |local_n: Vec3| {
+        let n = if local_n == Vec3::ZERO {
+            Vec3::ZERO
+        } else {
+            q.rotate(local_n).normalize_or_zero()
+        };
+        if n == Vec3::ZERO { -dir_unit(dir) } else { n }
+    };
+    if inside {
+        if treat_convex_as_solid {
+            Some((0.0, world_normal(enter_n), false, true))
+        } else if exit <= limit {
+            Some((exit, world_normal(exit_n), true, true))
+        } else {
+            None
+        }
+    } else {
+        Some((enter, world_normal(enter_n), false, false))
+    }
+}
+
+#[inline(always)]
 fn box_ray_hit(
     local: DVec3,
     half: Vec3,
@@ -618,17 +660,27 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             }
             return;
         }
-        if let Shape3d::Box(cube) = shape
-            && tf.q == Quat::IDENTITY
-        {
-            if let Some((t, n, back_face, started_inside)) = box_ray_hit(
-                local,
-                cube.half_extents,
-                dir,
-                axial,
-                *limit,
-                f.treat_convex_as_solid,
-            ) {
+        if let Shape3d::Box(cube) = shape {
+            let hit = if tf.q == Quat::IDENTITY {
+                box_ray_hit(
+                    local,
+                    cube.half_extents,
+                    dir,
+                    axial,
+                    *limit,
+                    f.treat_convex_as_solid,
+                )
+            } else {
+                box_ray_hit_rotated(
+                    local,
+                    tf.q,
+                    cube.half_extents,
+                    dir,
+                    *limit,
+                    f.treat_convex_as_solid,
+                )
+            };
+            if let Some((t, n, back_face, started_inside)) = hit {
                 emit(on_hit, sh, t, n, 0, back_face, started_inside, limit, stop);
             }
             return;
@@ -1187,11 +1239,11 @@ fn round_ray(
     best.is_finite().then_some((best, normal, inside))
 }
 
-pub(in crate::world) fn slab_interval(
+#[inline(always)]
+fn slab_interval_dvec3(
     o: DVec3,
-    d: Vec3,
+    d: DVec3,
     limit: f64,
-    origin: DVec3,
     a: Aabb3,
 ) -> Option<(f64, Vec3, f64, Vec3, bool)> {
     let mut enter = 0.0_f64;
@@ -1200,12 +1252,10 @@ pub(in crate::world) fn slab_interval(
     let mut exit_n = Vec3::ZERO;
     let mut inside = true;
     for (offset, speed, lo, hi, axis) in [
-        (o.x - origin.x, d.x, a.min.x, a.max.x, Vec3::X),
-        (o.y - origin.y, d.y, a.min.y, a.max.y, Vec3::Y),
-        (o.z - origin.z, d.z, a.min.z, a.max.z, Vec3::Z),
+        (o.x, d.x, a.min.x as f64, a.max.x as f64, Vec3::X),
+        (o.y, d.y, a.min.y as f64, a.max.y as f64, Vec3::Y),
+        (o.z, d.z, a.min.z as f64, a.max.z as f64, Vec3::Z),
     ] {
-        let lo = lo as f64;
-        let hi = hi as f64;
         if offset < lo || offset > hi {
             inside = false;
         }
@@ -1215,9 +1265,8 @@ pub(in crate::world) fn slab_interval(
             }
             continue;
         }
-        let inv_d = speed as f64;
-        let l = (lo - offset) / inv_d;
-        let h = (hi - offset) / inv_d;
+        let l = (lo - offset) / speed;
+        let h = (hi - offset) / speed;
         let (t0, n0, t1, n1) = if speed > 0.0 {
             (l, -axis, h, axis)
         } else {
@@ -1235,10 +1284,17 @@ pub(in crate::world) fn slab_interval(
             return None;
         }
     }
-    if enter > limit || exit < 0.0 {
-        return None;
-    }
-    Some((enter, enter_n, exit, exit_n, inside))
+    (enter <= limit && exit >= 0.0).then_some((enter, enter_n, exit, exit_n, inside))
+}
+
+pub(in crate::world) fn slab_interval(
+    o: DVec3,
+    d: Vec3,
+    limit: f64,
+    origin: DVec3,
+    a: Aabb3,
+) -> Option<(f64, Vec3, f64, Vec3, bool)> {
+    slab_interval_dvec3(o - origin, d.to_dvec3(), limit, a)
 }
 
 #[cfg(all(test, feature = "f64-world"))]

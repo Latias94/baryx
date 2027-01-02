@@ -371,9 +371,9 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
     cfg: SolverConfig,
     active: &[bool; W],
     pose: bool,
-) {
+) -> bool {
     if !c.has_restitution {
-        return;
+        return false;
     }
     if iter == 0 {
         for (i, &is_active) in active.iter().enumerate() {
@@ -428,7 +428,7 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
         max_speed = max_speed.max(impact.when(closing, z));
     }
     if !s.any_true(any_hit) {
-        return;
+        return false;
     }
     let inv_n = one / hit_count.when(any_hit, one);
     let avg_ra = sum_ra * inv_n;
@@ -438,7 +438,7 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
     let k_eff = a.point_normal_inv_mass(b, n, avg_ra, avg_rb);
     let valid = s.mask_and(any_hit, k_eff.gt(z));
     if !s.any_true(valid) {
-        return;
+        return false;
     }
     let dp = (avg_speed / k_eff.when(valid, one)).when(valid, z).flush();
     a.impulse_pair_masked(b, avg_ra, avg_rb, n * dp, valid);
@@ -476,6 +476,7 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
             cold.roll.set(i, Vec3::ZERO);
         }
     }
+    true
 }
 
 impl<const W: usize> Patch<W> {
@@ -492,6 +493,7 @@ impl<const W: usize> Patch<W> {
 }
 
 /// Restitution (`iter == 0`) and final inelastic projection + reporting (`iter != 0`, `Pass::Finish`).
+/// Returns `true` if any velocity impulse was applied to either body.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
@@ -504,7 +506,7 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
     cfg: SolverConfig,
     active: &[bool; W],
     pose: bool,
-) {
+) -> bool {
     let z = X::splat(s, 0.);
     let one = X::splat(s, 1.);
     let zero = V(z, z, z);
@@ -515,7 +517,7 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
     let lambda = c.read_lambdas(s);
     if iter == 0 {
         if cfg.enable_restitution_propagation || !c.has_restitution {
-            return;
+            return false;
         }
 
         let mut sum = z;
@@ -531,11 +533,12 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
             any_eligible = s.mask_or(any_eligible, s.mask_and(eligible, lk.gt(z)));
         }
         if !s.any_true(any_eligible) {
-            return;
+            return false;
         }
         let e = one + cold.restitution.read(s);
         let (bounced, delta) = a.finish_impulse(b, n, sum, ta, tb, e, any_eligible);
-        if s.any_true(bounced) {
+        let any_bounced = s.any_true(bounced);
+        if any_bounced {
             let bounced_l = one.when(bounced, z).lanes::<W>();
             let multipliers = (one + delta).lanes::<W>();
             let loads = (sum + sum * delta).lanes::<W>();
@@ -565,7 +568,7 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
                 }
             }
         }
-        return;
+        return any_bounced;
     }
     // Pass 1 (iter == 1): pure inelastic non-penetration propagation so resting
     // lower contacts pushed down by an upper rebound never end the substep with v_n < 0.
@@ -743,9 +746,11 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
             cold.propagate_twist_load.0[i] = 0.0;
         }
     }
+    any_projected
 }
 
 /// Warm-start contact kernel (`Pass::Warm`).
+/// Returns `true` if any velocity impulse was applied to either body.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn patch_warm<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
@@ -758,7 +763,7 @@ pub(super) fn patch_warm<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: us
     h: X<S>,
     active: &[bool; W],
     pose: bool,
-) {
+) -> bool {
     let z = X::splat(s, 0.);
     let one = X::splat(s, 1.);
     let four = X::splat(s, 4.);
@@ -776,7 +781,7 @@ pub(super) fn patch_warm<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: us
             empty = s.mask_and(empty, l.eq(z));
         }
         if !s.any_true(s.mask_not(empty)) {
-            return;
+            return false;
         }
     }
     // Warming a pair uses its combined linear and angular impulses, just as
@@ -807,8 +812,13 @@ pub(super) fn patch_warm<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: us
     }
     let all_uniform =
         c.has_balanced && !s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(uniform)));
+    let mut dirty = false;
     if c.has_balanced {
-        a.impulse_pair(b, ra, rb, n * ((four * lambda[0]).when(uniform, z)));
+        let bal = (four * lambda[0]).when(uniform, z);
+        if s.any_true(s.mask_not(bal.eq(z))) {
+            a.impulse_pair(b, ra, rb, n * bal);
+            dirty = true;
+        }
     }
     if !all_uniform {
         let paired = if c.has_paired {
@@ -828,14 +838,20 @@ pub(super) fn patch_warm<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: us
                     moment_a = moment_a + x * l;
                     moment_b = moment_b + y * l;
                 }
-                a.impulse_block(b, n * sum, moment_a, moment_b, n);
+                if s.any_true(s.mask_not(sum.eq(z))) {
+                    a.impulse_block(b, n * sum, moment_a, moment_b, n);
+                    dirty = true;
+                }
             }
         }
         if !c.has_paired || s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(paired))) {
             for (k, &l) in lambda.iter().enumerate().take(count) {
-                let (x, y) = c.points[k].arms(s);
                 let w = if c.has_paired { z.when(paired, l) } else { l };
-                a.impulse_pair(b, x, y, n * w);
+                if s.any_true(s.mask_not(w.eq(z))) {
+                    let (x, y) = c.points[k].arms(s);
+                    a.impulse_pair(b, x, y, n * w);
+                    dirty = true;
+                }
             }
         }
     }
@@ -848,22 +864,32 @@ pub(super) fn patch_warm<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: us
         let v = n.cross(u).flush();
         let tangent = (u * tx + v * ty).flush();
         a.impulse_pair_masked(b, ra, rb, tangent, has_t);
+        dirty = true;
     }
     if c.resistance {
         let spin = c.spin.read(s);
         if c.has_rolling {
             let p = cold.roll.read(s) + n * spin;
-            a.impulse_torque(b, p);
+            let has_p = s.mask_or(
+                s.mask_not(p.0.eq(z)),
+                s.mask_or(s.mask_not(p.1.eq(z)), s.mask_not(p.2.eq(z))),
+            );
+            if s.any_true(has_p) {
+                a.impulse_torque(b, p);
+                dirty = true;
+            }
         } else {
             let has_spin = s.mask_not(spin.eq(z));
             if s.any_true(has_spin) {
                 a.impulse_torque_masked(b, n * spin, has_spin);
+                dirty = true;
             }
         }
     }
     if c.any_measure && step > 0 {
         c.record_point_speeds(cold, &speeds, active);
     }
+    dirty
 }
 
 /// Shared normal-impulse sweep for `Push` (`RELAX = false`) and `Relax` (`RELAX = true`).

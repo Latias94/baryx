@@ -79,6 +79,109 @@ pub(super) struct PatchCold<const W: usize> {
     pub(super) rad_a: Column<W>,
     pub(super) rad_b: Column<W>,
 }
+/// Local-to-body fixture transform for direct solver patch preparation.
+#[derive(Clone, Copy)]
+pub(super) struct LocalFrame {
+    pub(super) identity: bool,
+    pub(super) static_off: bool,
+    pub(super) offset: Vec3,
+    pub(super) rot: Quat,
+}
+impl LocalFrame {
+    #[cfg(test)]
+    pub(super) const IDENTITY: Self = Self {
+        identity: true,
+        static_off: false,
+        offset: Vec3::ZERO,
+        rot: Quat::IDENTITY,
+    };
+    #[inline(always)]
+    fn apply(self, x: Vec3) -> Vec3 {
+        if self.identity {
+            x
+        } else if self.static_off {
+            self.rot.rotate(x)
+        } else {
+            self.offset + self.rot.rotate(x)
+        }
+    }
+}
+
+/// Vectorized 2x2 SPD inverse with exact f64 minors on well-conditioned lanes
+/// (auto-vectorized to f64x4/f64x2 inside the AVX2/SSE2 target-feature boundary)
+/// and per-lane scalar fallback on diagonal/singular/extreme lanes.
+/// Preserves 0-bit parity with `crate::mass::solve_spd2` and `W8 == W4 == Scalar`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn solve_spd2_simd<S: Simd, const W: usize>(
+    s: S,
+    a: X<S>,
+    b: X<S>,
+    d: X<S>,
+    live: S::Mask,
+    dst_xx: &mut Column<W>,
+    dst_xy: &mut Column<W>,
+    dst_yy: &mut Column<W>,
+) {
+    let z = X::splat(s, 0.);
+    let one = X::splat(s, 1.);
+    let ad = a * d;
+    let det = ad - b * b;
+    let min_diag = X::splat(s, 1e-12);
+    let well_cond = s.mask_and(
+        s.mask_and(a.gt(min_diag), d.gt(min_diag)),
+        s.mask_and(
+            s.mask_not(b.eq(z)),
+            s.mask_and(
+                s.mask_and(ad.gt(X::splat(s, 1e-18)), X::splat(s, 1e30).gt(ad)),
+                det.gt(X::splat(s, 1e-4) * ad),
+            ),
+        ),
+    );
+    let fast_write = s.mask_and(live, well_cond);
+    let a_l = a.lanes::<W>();
+    let b_l = b.lanes::<W>();
+    let d_l = d.lanes::<W>();
+    if s.any_true(fast_write) {
+        let mut out_xx = [0.0f32; W];
+        let mut out_xy = [0.0f32; W];
+        let mut out_yy = [0.0f32; W];
+        for i in 0..W {
+            let af = f64::from(a_l[i]);
+            let bf = f64::from(b_l[i]);
+            let df = f64::from(d_l[i]);
+            let det_f = af * df - bf * bf;
+            let safe = if det_f > 0.0 { det_f } else { 1.0 };
+            let inv = 1.0 / safe;
+            out_xx[i] = flush_subnormal_f32((df * inv) as f32);
+            out_xy[i] = flush_subnormal_f32((-bf * inv) as f32);
+            out_yy[i] = flush_subnormal_f32((af * inv) as f32);
+        }
+        let xx = Column(out_xx).read(s);
+        let xy = Column(out_xy).read(s);
+        let yy = Column(out_yy).read(s);
+        dst_xx.store(s, xx.when(fast_write, dst_xx.read(s)));
+        dst_xy.store(s, xy.when(fast_write, dst_xy.read(s)));
+        dst_yy.store(s, yy.when(fast_write, dst_yy.read(s)));
+    }
+    let fallback = s.mask_and(live, s.mask_not(well_cond));
+    if s.any_true(fallback) {
+        let fb = one.when(fallback, z).lanes::<W>();
+        for i in 0..W {
+            if fb[i] != 0.0 {
+                let tm = crate::mass::solve_spd2(SymMat2 {
+                    xx: a_l[i],
+                    xy: b_l[i],
+                    yy: d_l[i],
+                });
+                dst_xx.0[i] = tm.xx;
+                dst_xy.0[i] = tm.xy;
+                dst_yy.0[i] = tm.yy;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Patch<const W: usize> {
     // Hot normal + sliding + twist columns accessed every Push/Relax pass.
@@ -236,21 +339,18 @@ impl<const W: usize> Patch<W> {
         }
         let x = u.had(body.mass) + body.inertia.mul(ru).cross(arm);
         let y = v.had(body.mass) + body.inertia.mul(rv).cross(arm);
-        let xx = u.dot(x).lanes::<W>();
-        let xy = v.dot(x).lanes::<W>();
-        let yy = v.dot(y).lanes::<W>();
-        for (i, &update) in changed.iter().enumerate() {
-            if update && self.count.0[i] != 0. {
-                let tm = crate::mass::solve_spd2(SymMat2 {
-                    xx: xx[i],
-                    xy: xy[i],
-                    yy: yy[i],
-                });
-                self.tangent_mass_xx.0[i] = tm.xx;
-                self.tangent_mass_xy.0[i] = tm.xy;
-                self.tangent_mass_yy.0[i] = tm.yy;
-            }
-        }
+        let live = s.mask_and(mask, count.gt(z));
+        let _ = changed;
+        solve_spd2_simd::<S, W>(
+            s,
+            u.dot(x),
+            v.dot(x),
+            v.dot(y),
+            live,
+            &mut self.tangent_mass_xx,
+            &mut self.tangent_mass_xy,
+            &mut self.tangent_mass_yy,
+        );
     }
     // Keep the scalar response order (linear, A, B). Only the final SPD2
     // factorization needs the shared double-precision singularity policy.
@@ -368,48 +468,45 @@ impl<const W: usize> Patch<W> {
             }
             r
         }
-        #[inline(always)]
-        fn plane<S: Simd, const W: usize>(
-            u: V<S>,
-            v: V<S>,
-            x: V<S>,
-            y: V<S>,
-        ) -> impl Fn(usize) -> SymMat2 {
-            let xx = u.dot(x).lanes::<W>();
-            let xy = v.dot(x).lanes::<W>();
-            let yy = v.dot(y).lanes::<W>();
-            move |i: usize| {
-                crate::mass::solve_spd2(SymMat2 {
-                    xx: xx[i],
-                    xy: xy[i],
-                    yy: yy[i],
-                })
-            }
-        }
-        let tangent = plane::<S, W>(u, v, response(u, mass, ra, rb), response(v, mass, ra, rb));
-        let rolling = if self.has_rolling {
-            Some(plane::<S, W>(u, v, tensor.mul(u), tensor.mul(v)))
-        } else {
-            None
-        };
-        for (i, &update) in changed.iter().enumerate() {
-            if !update || self.count.0[i] == 0. {
-                continue;
-            }
-            let tm = tangent(i);
-            self.tangent_mass_xx.0[i] = tm.xx;
-            self.tangent_mass_xy.0[i] = tm.xy;
-            self.tangent_mass_yy.0[i] = tm.yy;
-            if let Some(roll) = &rolling
-                && (cold.rolling.0[i] > 0. || cold.roll.get(i) != Vec3::ZERO)
-            {
-                let rm = roll(i);
-                cold.roll_mass_xx.0[i] = rm.xx;
-                cold.roll_mass_xy.0[i] = rm.xy;
-                cold.roll_mass_yy.0[i] = rm.yy;
-            }
-        }
         let live = s.mask_and(mask, count.gt(z));
+        let tx = response(u, mass, ra, rb);
+        let ty = response(v, mass, ra, rb);
+        solve_spd2_simd::<S, W>(
+            s,
+            u.dot(tx),
+            v.dot(tx),
+            v.dot(ty),
+            live,
+            &mut self.tangent_mass_xx,
+            &mut self.tangent_mass_xy,
+            &mut self.tangent_mass_yy,
+        );
+        if self.has_rolling {
+            let rx = tensor.mul(u);
+            let ry = tensor.mul(v);
+            let roll = cold.roll.read(s);
+            let has_roll = s.mask_or(
+                cold.rolling.read(s).gt(z),
+                s.mask_or(
+                    s.mask_not(roll.0.eq(z)),
+                    s.mask_or(s.mask_not(roll.1.eq(z)), s.mask_not(roll.2.eq(z))),
+                ),
+            );
+            let roll_live = s.mask_and(live, has_roll);
+            if s.any_true(roll_live) {
+                solve_spd2_simd::<S, W>(
+                    s,
+                    u.dot(rx),
+                    v.dot(rx),
+                    v.dot(ry),
+                    roll_live,
+                    &mut cold.roll_mass_xx,
+                    &mut cold.roll_mass_xy,
+                    &mut cold.roll_mass_yy,
+                );
+            }
+        }
+        let _ = changed;
         let spin = positive_inverse(n.dot(tensor.mul(n)), z, one);
         self.spin_mass
             .store(s, spin.when(live, self.spin_mass.read(s)));
@@ -552,8 +649,10 @@ impl<const W: usize> Patch<W> {
         Ok(())
     }
 
-    // No rolling, restitution, hit sampling, point masking or local frame
-    // conversion. Emit normal rows directly and keep only arms for the centroid.
+    // No rolling, restitution, hit sampling, or point masking. Emit normal rows
+    // directly into SoA columns for isotropic or anisotropic bodies and arbitrary
+    // local/COM fixture transforms, keeping 0-bit parity with `Contact::prepare` + `pack`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_direct(
         &mut self,
@@ -571,12 +670,54 @@ impl<const W: usize> Patch<W> {
         scale: f32,
         slide: Vec3,
         spin: f32,
+        mode: SimdMode,
+    ) -> Res {
+        self.prepare_direct_general(
+            cold,
+            i,
+            m,
+            a,
+            b,
+            LocalFrame::IDENTITY,
+            LocalFrame::IDENTITY,
+            static_a,
+            a.inv_i.xx,
+            if full_b { -1. } else { b.inv_i.xx },
+            soft,
+            friction,
+            paired,
+            lambda,
+            scale,
+            slide,
+            spin,
+            mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_direct_general(
+        &mut self,
+        cold: &mut PatchCold<W>,
+        i: usize,
+        m: &Manifold3d,
+        a: &Rigid,
+        b: &Rigid,
+        frame_a: LocalFrame,
+        frame_b: LocalFrame,
+        static_a: bool,
+        iso_a: f32,
+        iso_b: f32,
+        soft: Softness,
+        friction: f32,
+        paired: bool,
+        lambda: &[f32; 4],
+        scale: f32,
+        slide: Vec3,
+        spin: f32,
         _mode: SimdMode,
     ) -> Res {
         let n = m.normal;
         let count = m.point_count as usize;
-        let (ia, ib) = (a.inv_i.xx, b.inv_i.xx);
-        let apply_b = |x: Vec3| if full_b { b.inv_i.mul_vec3(x) } else { x * ib };
         let linear_mass = if static_a {
             b.inv_mass
         } else {
@@ -589,16 +730,10 @@ impl<const W: usize> Patch<W> {
         let rot_a = a.rotation != Quat::IDENTITY;
         let rot_b = b.rotation != Quat::IDENTITY;
         for (k, p) in m.points().iter().enumerate() {
-            let x = if rot_a {
-                a.rotation.rotate(p.local_anchor_a)
-            } else {
-                p.local_anchor_a
-            };
-            let y = if rot_b {
-                b.rotation.rotate(p.local_anchor_b)
-            } else {
-                p.local_anchor_b
-            };
+            let la = frame_a.apply(p.local_anchor_a);
+            let lb = frame_b.apply(p.local_anchor_b);
+            let x = if rot_a { a.rotation.rotate(la) } else { la };
+            let y = if rot_b { b.rotation.rotate(lb) } else { lb };
             arms[k] = (x, y);
             let gap = p.separation;
             let weight = if gap > 0. {
@@ -609,21 +744,32 @@ impl<const W: usize> Patch<W> {
             sum += weight;
             ra += x * weight;
             rb += y * weight;
-            let u = if static_a { Vec3::ZERO } else { x.cross(n) };
-            let v = y.cross(n);
-            let response = |ua: Vec3, vb: Vec3| {
-                if static_a {
-                    linear + vb.dot(apply_b(v))
-                } else {
-                    linear + ua.dot(u * ia) + vb.dot(v * ib)
-                }
+            let rbxn = y.cross(n);
+            let ib = if iso_b >= 0.0 {
+                rbxn * iso_b
+            } else {
+                b.inv_i.mul_vec3(rbxn)
             };
-            let diag = response(u, v);
+            let (diag, raxn, ia) = if static_a {
+                (linear + rbxn.dot(ib), Vec3::ZERO, Vec3::ZERO)
+            } else {
+                let raxn = x.cross(n);
+                let ia = if iso_a >= 0.0 {
+                    raxn * iso_a
+                } else {
+                    a.inv_i.mul_vec3(raxn)
+                };
+                (linear + raxn.dot(ia) + rbxn.dot(ib), raxn, ia)
+            };
             let mass = if paired {
                 if k % 2 == 0 {
-                    previous = (u, v);
+                    previous = (raxn, rbxn);
                 } else {
-                    self.coupling[k / 2].0[i] = response(previous.0, previous.1);
+                    self.coupling[k / 2].0[i] = if static_a {
+                        linear + previous.1.dot(ib)
+                    } else {
+                        linear + previous.0.dot(ia) + previous.1.dot(ib)
+                    };
                 }
                 if diag > 0. && diag.is_finite() {
                     diag
@@ -664,15 +810,56 @@ impl<const W: usize> Patch<W> {
             build_orthonormal_basis(n).0
         };
         let v = n.cross(u).flush_subnormal();
-        let tm = plane_mass(u, v, |x| {
-            let mut t = product(x, linear_mass);
-            if !static_a {
-                t += (ra.cross(x) * ia).cross(ra);
-            }
-            t + apply_b(rb.cross(x)).cross(rb)
-        });
+        let tm = if static_a {
+            plane_mass(u, v, |x| {
+                let rbx = rb.cross(x);
+                let ib = if iso_b >= 0.0 {
+                    rbx * iso_b
+                } else {
+                    b.inv_i.mul_vec3(rbx)
+                };
+                product(x, b.inv_mass) + ib.cross(rb)
+            })
+        } else if iso_a >= 0.0 && iso_b >= 0.0 {
+            plane_mass(u, v, |x| {
+                product(x, linear_mass)
+                    + (ra.cross(x) * iso_a).cross(ra)
+                    + (rb.cross(x) * iso_b).cross(rb)
+            })
+        } else {
+            plane_mass(u, v, |x| response(a, b, ra, rb, x))
+        };
         let tangent = project_range(slide, tm, n, u, v);
-        let spin_mass = inv(n.dot(if static_a { apply_b(n) } else { n * (ia + ib) }));
+        let (spin_mass, is_balanced) = if static_a {
+            let sm = if iso_b >= 0.0 {
+                inv(n.dot(n * iso_b))
+            } else {
+                inv(n.dot(b.inv_i.mul_vec3(n)))
+            };
+            let bal = paired
+                && linear > 0.0
+                && if iso_b >= 0.0 {
+                    rb.cross(n) * iso_b == Vec3::ZERO
+                } else {
+                    b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO
+                };
+            (sm, bal)
+        } else if iso_a >= 0.0 && iso_b >= 0.0 {
+            let sm = inv(n.dot(n * (iso_a + iso_b)));
+            let bal = paired
+                && linear > 0.0
+                && ra.cross(n) * iso_a == Vec3::ZERO
+                && rb.cross(n) * iso_b == Vec3::ZERO;
+            (sm, bal)
+        } else {
+            let k = a.inv_i + b.inv_i;
+            let sm = inv(n.dot(k.mul_vec3(n)));
+            let bal = paired
+                && linear > 0.0
+                && a.inv_i.mul_vec3(ra.cross(n)) == Vec3::ZERO
+                && b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO;
+            (sm, bal)
+        };
         let spin = if spin_mass == 0. { 0. } else { spin };
         self.spin_mass.0[i] = spin_mass;
         self.spin.0[i] = spin;
@@ -695,12 +882,21 @@ impl<const W: usize> Patch<W> {
         if paired {
             self.has_paired = true;
             self.paired.0[i] = 1.;
-            if linear > 0.
-                && (static_a || ra.cross(n) * ia == Vec3::ZERO)
-                && apply_b(rb.cross(n)) == Vec3::ZERO
-            {
+            if is_balanced {
                 self.has_balanced = true;
                 cold.balanced.0[i] = 1.;
+            } else if self.has_balanced {
+                cold.balanced.0[i] = 0.;
+            }
+        } else {
+            if self.has_paired {
+                self.paired.0[i] = 0.;
+                for dst in &mut self.coupling {
+                    dst.0[i] = 0.;
+                }
+            }
+            if self.has_balanced {
+                cold.balanced.0[i] = 0.;
             }
         }
         Ok(())
@@ -874,4 +1070,238 @@ pub(super) struct StaticBasis<S: Simd> {
     moments: [V<S>; 4],
     ru: V<S>,
     rv: V<S>,
+}
+
+#[cfg(test)]
+mod direct_and_spd2_tests {
+    use super::*;
+
+    #[test]
+    fn prepare_direct_general_matches_scalar_contact_pack_bit_exact() {
+        let mut seed = 0x51a7_9b31_u32;
+        let next_f = |s: &mut u32| {
+            *s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (*s >> 8) as f32 / 16_777_216.0 - 0.5
+        };
+        let next_v = |s: &mut u32| Vec3::new(next_f(s), next_f(s), next_f(s));
+        let base_soft = contact_softness(SolverConfig::default(), 1.0 / 240.0)[0];
+
+        for round in 0..32 {
+            let mut direct = Patch::<4>::default();
+            let mut direct_cold = PatchCold::<4>::default();
+            let mut reference = Patch::<4>::default();
+            let mut reference_cold = PatchCold::<4>::default();
+            direct.reset(&mut direct_cold, 4).unwrap();
+            reference.reset(&mut reference_cold, 4).unwrap();
+
+            for i in 0..4 {
+                let static_a = (round + i) % 3 == 0;
+                let aniso_a = !static_a && ((round + i) % 2 == 0);
+                let aniso_b = (round + i) % 2 == 1;
+                let paired = (round + i) % 2 == 0;
+                let count = if paired { 4 } else { ((round + i) % 4) + 1 };
+                let qa = Quat::from_axis_angle(
+                    next_v(&mut seed).normalize_or_zero(),
+                    next_f(&mut seed) * 3.0,
+                );
+                let qb = Quat::from_axis_angle(
+                    next_v(&mut seed).normalize_or_zero(),
+                    next_f(&mut seed) * 3.0,
+                );
+                let inv_ia = if static_a {
+                    SymMat3::ZERO
+                } else if aniso_a {
+                    SymMat3 {
+                        xx: 1.2,
+                        xy: 0.15,
+                        xz: -0.08,
+                        yy: 2.3,
+                        yz: 0.11,
+                        zz: 0.75,
+                    }
+                } else {
+                    SymMat3::from_diagonal(Vec3::splat(1.4))
+                };
+                let inv_ib = if aniso_b {
+                    SymMat3 {
+                        xx: 0.9,
+                        xy: -0.12,
+                        xz: 0.05,
+                        yy: 1.8,
+                        yz: -0.07,
+                        zz: 2.6,
+                    }
+                } else {
+                    SymMat3::from_diagonal(Vec3::splat(0.8))
+                };
+                let a = Rigid {
+                    inv_mass: if static_a {
+                        Vec3::ZERO
+                    } else {
+                        Vec3::splat(0.5)
+                    },
+                    inv_i: inv_ia,
+                    rotation: qa,
+                    ..Default::default()
+                };
+                let b = Rigid {
+                    inv_mass: Vec3::splat(0.75),
+                    inv_i: inv_ib,
+                    rotation: qb,
+                    ..Default::default()
+                };
+                let iso_a = if static_a {
+                    0.0
+                } else if aniso_a {
+                    -1.0
+                } else {
+                    inv_ia.xx
+                };
+                let iso_b = if aniso_b { -1.0 } else { inv_ib.xx };
+                let frame_a = LocalFrame {
+                    identity: (round + i) % 4 == 0,
+                    static_off: static_a && (round + i) % 4 == 1,
+                    offset: next_v(&mut seed) * 0.4,
+                    rot: Quat::from_axis_angle(
+                        next_v(&mut seed).normalize_or_zero(),
+                        next_f(&mut seed) * 2.0,
+                    ),
+                };
+                let frame_b = LocalFrame {
+                    identity: (round + i) % 4 == 2,
+                    static_off: false,
+                    offset: next_v(&mut seed) * 0.4,
+                    rot: Quat::from_axis_angle(
+                        next_v(&mut seed).normalize_or_zero(),
+                        next_f(&mut seed) * 2.0,
+                    ),
+                };
+                let normal = next_v(&mut seed).normalize_or_zero();
+                let mut m = Manifold3d {
+                    normal,
+                    point_count: count as u8,
+                    ..Default::default()
+                };
+                let lambda = [0.15, 0.25, 0.05, 0.4];
+                let scale = if (round + i) % 3 == 0 { 1.0 } else { 0.85 };
+                let slide = next_v(&mut seed);
+                let spin = next_f(&mut seed);
+                let friction = 0.65;
+                let soft = policy::patch_softness(base_soft, paired, 1.0 / 240.0);
+                let mut c = Contact {
+                    count,
+                    normal,
+                    paired,
+                    tangent: slide,
+                    spin,
+                    friction,
+                    ..Default::default()
+                };
+                for (k, p) in m.points_mut().iter_mut().enumerate() {
+                    p.local_anchor_a = next_v(&mut seed);
+                    p.local_anchor_b = next_v(&mut seed);
+                    p.separation = next_f(&mut seed) * 0.05;
+                    c.points[k].separation = p.separation;
+                    c.points[k].local = [
+                        frame_a.apply(p.local_anchor_a),
+                        frame_b.apply(p.local_anchor_b),
+                    ];
+                    c.points[k].lambda = if scale == 1.0 {
+                        lambda[k]
+                    } else {
+                        flush_subnormal_f32(lambda[k] * scale)
+                    };
+                }
+                direct
+                    .prepare_direct_general(
+                        &mut direct_cold,
+                        i,
+                        &m,
+                        &a,
+                        &b,
+                        frame_a,
+                        frame_b,
+                        static_a,
+                        iso_a,
+                        iso_b,
+                        soft,
+                        friction,
+                        paired,
+                        &lambda,
+                        scale,
+                        slide,
+                        spin,
+                        SimdMode::Scalar4,
+                    )
+                    .unwrap();
+                c.prepare(&a, &b, soft, static_a, iso_a, iso_b, SimdMode::Scalar4);
+                reference.pack(&mut reference_cold, i, &c).unwrap();
+            }
+
+            assert_eq!(direct.max_points, reference.max_points);
+            assert_eq!(direct.has_paired, reference.has_paired);
+            assert_eq!(direct.has_balanced, reference.has_balanced);
+            assert_eq!(direct.resistance, reference.resistance);
+            assert_eq!(
+                direct.count.0.map(f32::to_bits),
+                reference.count.0.map(f32::to_bits)
+            );
+            assert_eq!(
+                direct.paired.0.map(f32::to_bits),
+                reference.paired.0.map(f32::to_bits)
+            );
+            assert_eq!(
+                direct_cold.balanced.0.map(f32::to_bits),
+                reference_cold.balanced.0.map(f32::to_bits)
+            );
+            assert_eq!(
+                direct.tangent_mass_xx.0.map(f32::to_bits),
+                reference.tangent_mass_xx.0.map(f32::to_bits)
+            );
+            assert_eq!(
+                direct.tangent_mass_xy.0.map(f32::to_bits),
+                reference.tangent_mass_xy.0.map(f32::to_bits)
+            );
+            assert_eq!(
+                direct.tangent_mass_yy.0.map(f32::to_bits),
+                reference.tangent_mass_yy.0.map(f32::to_bits)
+            );
+            assert_eq!(
+                direct.spin_mass.0.map(f32::to_bits),
+                reference.spin_mass.0.map(f32::to_bits)
+            );
+            assert_eq!(
+                direct.tangent_u.0.map(f32::to_bits),
+                reference.tangent_u.0.map(f32::to_bits)
+            );
+            assert_eq!(
+                direct.tangent_v.0.map(f32::to_bits),
+                reference.tangent_v.0.map(f32::to_bits)
+            );
+            for k in 0..4 {
+                assert_eq!(
+                    direct.points[k].mass.0.map(f32::to_bits),
+                    reference.points[k].mass.0.map(f32::to_bits),
+                    "round {round} pt {k} mass"
+                );
+                assert_eq!(
+                    direct.points[k].lambda.0.map(f32::to_bits),
+                    reference.points[k].lambda.0.map(f32::to_bits),
+                    "round {round} pt {k} lambda"
+                );
+                assert_eq!(
+                    direct.points[k].arm.0.map(f32::to_bits),
+                    reference.points[k].arm.0.map(f32::to_bits),
+                    "round {round} pt {k} arm"
+                );
+            }
+            for k in 0..2 {
+                assert_eq!(
+                    direct.coupling[k].0.map(f32::to_bits),
+                    reference.coupling[k].0.map(f32::to_bits),
+                    "round {round} coupling {k}"
+                );
+            }
+        }
+    }
 }
