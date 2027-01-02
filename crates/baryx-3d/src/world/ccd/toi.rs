@@ -551,7 +551,6 @@ pub(super) fn switched_corner_entry(
     normal: Vec3,
     hit_fraction: f32,
     u_allow: f32,
-    bound: f32,
     separation: f32,
     mode: SimdMode,
 ) -> SwitchedEntry {
@@ -566,7 +565,9 @@ pub(super) fn switched_corner_entry(
         let curvature = normal.cross(spin).length() * spin.length() * query.radius();
         // Find a clear sample on the opening branch. The chord bound certifies
         // that no point can have plunged and returned before this sample.
-        let mut lo = bound;
+        // Always bracket over the fixed substep `[0, 1]` so incumbent pruning
+        // bounds from other targets never alter the bisected root.
+        let mut lo = 1.;
         for _ in 0..24 {
             if depth(lo) + 0.5 * curvature * lo * lo < -separation {
                 break;
@@ -576,15 +577,9 @@ pub(super) fn switched_corner_entry(
         // If the initial overlap never clears, transfer when the new corner
         // takes over the original depth, without spending another skin budget.
         let level = max_f32(0., depth(lo));
-        let error = 0.125 * curvature * (bound - lo) * (bound - lo);
-        let Some(u) = first_crossing(
-            &depth,
-            level,
-            (lo, depth(lo)),
-            (bound, depth(bound)),
-            error,
-            20,
-        ) else {
+        let error = 0.125 * curvature * (1. - lo) * (1. - lo);
+        let Some(u) = first_crossing(&depth, level, (lo, depth(lo)), (1., depth(1.)), error, 20)
+        else {
             return SwitchedEntry::Skip;
         };
         return match sample_approaching_hit(

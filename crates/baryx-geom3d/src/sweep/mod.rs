@@ -49,11 +49,36 @@ impl MeshSweepContext {
         );
     }
 
+    /// Cast about the query pivot with an incumbent early-exit `cutoff <= end`
+    /// while preserving the fixed motion interval `end` for subdivision and chord bounds.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_with_cutoff(
+        &mut self,
+        a: &Shape3d,
+        start: Transform3,
+        d: Vec3,
+        angular: Vec3,
+        arm: Vec3,
+        mesh: &crate::TriMesh3d,
+        target: Transform3,
+        end: f32,
+        cutoff: f32,
+        options: ShapeQueryOptions3d,
+        mode: SimdMode,
+        emit: impl FnMut(ShapeCastHit3d, Option<&mut crate::trimesh::MeshCandidateCache3d>),
+    ) {
+        self.visit_filtered_with_cutoff(
+            a, start, d, angular, arm, mesh, target, end, cutoff, options, mode, false, emit,
+        );
+    }
+
     /// Batch unordered closest-hit searches across all convex shapes by the
-    /// exact prefilter lower bound used by advancement. The caller returns its
-    /// accepted cutoff in segment time. Keep the original interval for every
-    /// cast so subdivision and witnesses remain identical while terminating
-    /// advancement as soon as time exceeds the accepted cutoff.
+    /// exact prefilter lower bound used by advancement. The caller supplies its
+    /// initial `cutoff` and returns the updated accepted cutoff in segment time.
+    /// Keep the original interval `end` for every cast so subdivision, chord
+    /// steps and witnesses remain identical while terminating advancement as
+    /// soon as time exceeds the accepted cutoff.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn visit_closest(
@@ -66,12 +91,18 @@ impl MeshSweepContext {
         mesh: &crate::TriMesh3d,
         target: Transform3,
         end: f32,
+        cutoff: f32,
         mode: SimdMode,
         mut emit: impl FnMut(ShapeCastHit3d, Option<&mut crate::trimesh::MeshCandidateCache3d>) -> f32,
     ) {
+        if !cutoff.is_finite() || cutoff < 0.0 {
+            return;
+        }
         let Some(mut motion) = Motion::new(a, start, d, angular, target, end, 128, mode) else {
             return;
         };
+        let mut limit = baryx_foundation::math::min_f32(end, cutoff);
+        motion.cutoff = limit;
         if angular != Vec3::ZERO {
             motion.arm = arm;
             motion.radius += arm.length();
@@ -84,7 +115,6 @@ impl MeshSweepContext {
         let mut planes = motion::ArcFaceCache::default();
         let mut pending = [(0., 0u32, false); 32];
         let mut count = 0;
-        let mut limit = end;
         let mut flush =
             |batch: &mut [(f64, u32, bool)],
              limit: &mut f32,
@@ -150,13 +180,51 @@ impl MeshSweepContext {
         options: ShapeQueryOptions3d,
         mode: SimdMode,
         ignore_initial_penetration: bool,
+        emit: impl FnMut(ShapeCastHit3d, Option<&mut crate::trimesh::MeshCandidateCache3d>),
+    ) {
+        self.visit_filtered_with_cutoff(
+            a,
+            start,
+            d,
+            angular,
+            arm,
+            mesh,
+            target,
+            end,
+            end,
+            options,
+            mode,
+            ignore_initial_penetration,
+            emit,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_filtered_with_cutoff(
+        &mut self,
+        a: &Shape3d,
+        start: Transform3,
+        d: Vec3,
+        angular: Vec3,
+        arm: Vec3,
+        mesh: &crate::TriMesh3d,
+        target: Transform3,
+        end: f32,
+        cutoff: f32,
+        options: ShapeQueryOptions3d,
+        mode: SimdMode,
+        ignore_initial_penetration: bool,
         mut emit: impl FnMut(ShapeCastHit3d, Option<&mut crate::trimesh::MeshCandidateCache3d>),
     ) {
+        if !cutoff.is_finite() || cutoff < 0.0 {
+            return;
+        }
         let Some(mut motion) =
             Motion::new_with_options(a, start, d, angular, target, end, 128, options, mode)
         else {
             return;
         };
+        motion.cutoff = baryx_foundation::math::min_f32(end, cutoff);
         if angular != Vec3::ZERO {
             motion.arm = arm;
             motion.radius += arm.length();
@@ -362,11 +430,46 @@ pub fn visit_cast_hits_3d_with_options(
     mode: SimdMode,
     emit: impl FnMut(ShapeCastHit3d),
 ) {
+    visit_cast_hits_3d_with_cutoff(
+        a,
+        ta,
+        d,
+        angular,
+        b,
+        tb,
+        max_fraction,
+        max_fraction,
+        max_iterations,
+        options,
+        mode,
+        emit,
+    );
+}
+
+/// Like [visit_cast_hits_3d_with_options], keeping the fixed motion interval
+/// `max_fraction` for chord/subdivision invariance while terminating early once
+/// time exceeds `cutoff`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn visit_cast_hits_3d_with_cutoff(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    max_fraction: f32,
+    cutoff: f32,
+    max_iterations: u32,
+    options: ShapeQueryOptions3d,
+    mode: SimdMode,
+    emit: impl FnMut(ShapeCastHit3d),
+) {
     let b = b.baked();
-    if b.validate().is_err() {
+    if b.validate().is_err() || !cutoff.is_finite() || cutoff < 0.0 {
         return;
     }
-    let Some(motion) = Motion::new_with_options(
+    let Some(mut motion) = Motion::new_with_options(
         a,
         ta,
         d,
@@ -379,6 +482,7 @@ pub fn visit_cast_hits_3d_with_options(
     ) else {
         return;
     };
+    motion.cutoff = baryx_foundation::math::min_f32(max_fraction, cutoff);
     motion.visit(b, emit)
 }
 /// Sweep a compound child about a moving center of mass. The arm runs from the
@@ -496,13 +600,50 @@ pub fn visit_pivot_hits_3d(
     mode: SimdMode,
     emit: impl FnMut(ShapeCastHit3d),
 ) {
+    visit_pivot_hits_3d_with_cutoff(
+        a,
+        ta,
+        d,
+        angular,
+        arm,
+        b,
+        tb,
+        target_angular,
+        target_arm,
+        end,
+        end,
+        mode,
+        emit,
+    );
+}
+
+/// Like [visit_pivot_hits_3d], preserving the fixed motion interval `end` for
+/// chord/subdivision invariance while terminating early once time exceeds `cutoff`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn visit_pivot_hits_3d_with_cutoff(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    arm: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    target_angular: Vec3,
+    target_arm: Vec3,
+    end: f32,
+    cutoff: f32,
+    mode: SimdMode,
+    emit: impl FnMut(ShapeCastHit3d),
+) {
     let b = b.baked();
-    if b.validate().is_err() {
+    if b.validate().is_err() || !cutoff.is_finite() || cutoff < 0.0 {
         return;
     }
     let Some(mut motion) = Motion::new(a, ta, d, angular, tb, end, 128, mode) else {
         return;
     };
+    motion.cutoff = baryx_foundation::math::min_f32(end, cutoff);
     if angular != Vec3::ZERO {
         motion.arm = arm;
         motion.radius += arm.length();

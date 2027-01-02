@@ -179,6 +179,7 @@ fn closest_mesh_batch_preserves_ties_and_rejected_front_faces() {
                     &mesh,
                     Transform3::IDENTITY,
                     1.,
+                    1.,
                     SimdMode::Scalar4,
                     |hit, _| {
                         visits += 1;
@@ -559,4 +560,95 @@ fn concave_overlaps_local_aabb_matches_surface_visit() {
             assert!(!vx_hit || grid.overlaps_local_aabb(area, mode));
         }
     }
+}
+
+#[test]
+fn rotating_pivot_sweep_is_bit_invariant_to_incumbent_cutoff() {
+    let bullet = Shape3d::Sphere(crate::Sphere3d::try_new(0.46).unwrap());
+    let target = Shape3d::Box(crate::Box3d::try_new(Vec3::splat(0.5)).unwrap());
+    let ta = Transform3 {
+        p: Vec3::new(0.0, 3.5, 4.0),
+        q: Quat::IDENTITY,
+    };
+    let tb = Transform3 {
+        p: Vec3::new(0.25, 3.5, 0.0),
+        q: Quat::from_axis_angle(Vec3::new(0.2, 0.9, 0.3).normalize_or_zero(), 0.35),
+    };
+    let d = Vec3::new(0.0, 0.0, -8.0);
+    let target_spin = Vec3::new(0.4, -0.7, 0.25);
+
+    let mut full = None;
+    crate::sweep::visit_pivot_hits_3d_with_cutoff(
+        &bullet,
+        ta,
+        d,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        &target,
+        tb,
+        target_spin,
+        Vec3::ZERO,
+        1.0,
+        1.0,
+        SimdMode::Scalar4,
+        |h| full = Some(h),
+    );
+    let full = full.expect("expected rotating box hit");
+    assert_eq!(full.status, ShapeCastStatus::Hit);
+    assert!(full.fraction > 0.1 && full.fraction < 0.8);
+
+    for cutoff in [
+        full.fraction.next_up(),
+        full.fraction + 0.05,
+        full.fraction + 0.2,
+        0.95,
+    ] {
+        let mut pruned = None;
+        crate::sweep::visit_pivot_hits_3d_with_cutoff(
+            &bullet,
+            ta,
+            d,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &target,
+            tb,
+            target_spin,
+            Vec3::ZERO,
+            1.0,
+            cutoff,
+            SimdMode::Scalar4,
+            |h| pruned = Some(h),
+        );
+        let pruned = pruned.expect("earlier hit must survive incumbent cutoff");
+        assert_eq!(
+            pruned.fraction.to_bits(),
+            full.fraction.to_bits(),
+            "cutoff {cutoff} shifted TOI bits"
+        );
+        assert_eq!(
+            pruned.precise_fraction.to_bits(),
+            full.precise_fraction.to_bits()
+        );
+        let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        assert_eq!(bits(pruned.contact_normal), bits(full.contact_normal));
+    }
+
+    // A tighter cutoff strictly before the hit must prune it cleanly.
+    let mut missed = None;
+    crate::sweep::visit_pivot_hits_3d_with_cutoff(
+        &bullet,
+        ta,
+        d,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        &target,
+        tb,
+        target_spin,
+        Vec3::ZERO,
+        1.0,
+        full.fraction * 0.5,
+        SimdMode::Scalar4,
+        |h| missed = Some(h),
+    );
+    assert!(missed.is_none());
 }

@@ -745,7 +745,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         }
                                         query.arm = arm0;
                                         query.base = start.q;
-                                        let u_allow = min_f32(bound, (allow - t0) / (t1 - t0));
+                                        let u_allow = min_f32(1., (allow - t0) / (t1 - t0));
                                         match switched_corner_entry(
                                             query,
                                             start,
@@ -756,7 +756,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             hit.normal,
                                             hit.fraction,
                                             u_allow,
-                                            bound,
                                             hit.separation,
                                             mode,
                                         ) {
@@ -1145,6 +1144,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     arm0,
                                     mesh,
                                     other,
+                                    1.,
                                     bound,
                                     mode,
                                     |hit, candidates| {
@@ -1153,9 +1153,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     },
                                 );
                             } else {
-                                context.visit(
-                                    &da.shape, start, relative, angular, arm0, mesh, other, bound,
-                                    options, mode, visit,
+                                context.visit_with_cutoff(
+                                    &da.shape, start, relative, angular, arm0, mesh, other, 1.,
+                                    bound, options, mode, visit,
                                 );
                             }
                         } else if enhanced
@@ -1166,13 +1166,14 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 active_edge_movement_direction: Some(relative),
                                 ..Default::default()
                             };
-                            geom::sweep::visit_cast_hits_3d_with_options(
+                            geom::sweep::visit_cast_hits_3d_with_cutoff(
                                 &da.shape,
                                 start,
                                 relative,
                                 angular,
                                 frame.shape(dc),
                                 other,
+                                1.,
                                 bound,
                                 128,
                                 options,
@@ -1180,7 +1181,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 |hit| visit(hit, None),
                             );
                         } else {
-                            geom::visit_pivot_hits_3d(
+                            geom::sweep::visit_pivot_hits_3d_with_cutoff(
                                 &da.shape,
                                 start,
                                 relative,
@@ -1190,6 +1191,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 other,
                                 target_spin,
                                 target_arm0,
+                                1.,
                                 bound,
                                 mode,
                                 |hit| visit(hit, None),
@@ -1300,7 +1302,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 q: pivot.q * desc.local_transform.q,
                             };
                             let mut result = None;
-                            geom::visit_pivot_hits_3d(
+                            geom::sweep::visit_pivot_hits_3d_with_cutoff(
                                 &da.shape,
                                 start,
                                 relative,
@@ -1310,7 +1312,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 other,
                                 target_spin,
                                 target_arm,
-                                min_f32(1., (fraction - t) / (next - t)),
+                                1.,
+                                min_f32(1., ((fraction - t) / (next - t)).next_up()),
                                 mode,
                                 |h| {
                                     if matches!(

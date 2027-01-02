@@ -2086,4 +2086,52 @@ mod tests {
             "car stuck at 90-degree vertical bumper stand failed to self-right within 90 ticks"
         );
     }
+
+    #[test]
+    fn playground_scene_0_rollback_replay_bit_exact() {
+        let mut space = Space::new(SceneId::Pyramid).unwrap();
+        space.world.set_determinism_log_enabled(true);
+        for t in 0..20 {
+            space.step(t).unwrap();
+        }
+        space.capture();
+        let (sy, cy) = sin_cos(0.35);
+        let (sp, cp) = sin_cos(0.22);
+        let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
+        let target = Vec3::Y * SceneId::Pyramid.target_height();
+
+        let mut run1_snaps = Vec::new();
+        space.launch(target, dir, 20).unwrap();
+        for t in 0..45 {
+            space.step(20 + t).unwrap();
+            let mut s = baryx_3d::World3dSnapshot::default();
+            space.world.capture_snapshot(&mut s);
+            run1_snaps.push((
+                space.world.state_digest(DigestMode::ExactInternal).unwrap(),
+                space.world.last_determinism_log().entries().to_vec(),
+                s,
+            ));
+        }
+        space.restore().unwrap();
+        space.launch(target, dir, 20).unwrap();
+        for t in 0..45 {
+            space.step(20 + t).unwrap();
+            let d2 = space.world.state_digest(DigestMode::ExactInternal).unwrap();
+            let log2 = space.world.last_determinism_log().entries();
+            if d2 != run1_snaps[t as usize].0 || log2 != run1_snaps[t as usize].1.as_slice() {
+                for (a, b) in run1_snaps[t as usize].1.iter().zip(log2.iter()) {
+                    if a != b {
+                        eprintln!("STAGE MISMATCH at step {}: {:?} vs {:?}", t + 1, a, b);
+                        break;
+                    }
+                }
+                let mut ref_world = baryx_3d::World3d::new();
+                ref_world
+                    .restore_snapshot(&run1_snaps[t as usize].2)
+                    .unwrap();
+                let diff = baryx_3d::diff_world_state_3d(&ref_world, &space.world).unwrap();
+                panic!("diverged at step {}: {:#?}", t + 1, diff);
+            }
+        }
+    }
 }

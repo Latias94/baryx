@@ -81,9 +81,12 @@ impl Motion<'_> {
                     self.start,
                     self.d,
                     self.options.extra_convex_radius,
-                ) && let Some(hit) =
-                    sweep.cast_box(*cube, self.target_position, self.target.q, self.end as f64)
-                {
+                ) && let Some(hit) = sweep.cast_box(
+                    *cube,
+                    self.target_position,
+                    self.target.q,
+                    self.cutoff as f64,
+                ) {
                     if let Some(hit) = hit {
                         emit(hit);
                     }
@@ -208,6 +211,7 @@ pub(super) struct Motion<'a> {
     pub(super) target_radius: f32,
     pub(super) target_full_radius: f32,
     end: f32,
+    pub(super) cutoff: f32,
     iterations: u32,
     mode: SimdMode,
     pub(super) radius: f32,
@@ -284,6 +288,7 @@ impl<'a> Motion<'a> {
             target_radius: 0.,
             target_full_radius: 0.,
             end,
+            cutoff: end,
             iterations: iterations.min(4096),
             mode,
             radius,
@@ -446,6 +451,9 @@ impl<'a> Motion<'a> {
         let mut t = 0.;
         let mut last = None;
         for _ in 0..self.iterations {
+            if flush_subnormal_f32(narrow_down_f32(t)) > self.cutoff {
+                return None;
+            }
             let (q, arm) = if t == 0. {
                 (start_q, self.arm)
             } else {
@@ -479,6 +487,9 @@ impl<'a> Motion<'a> {
                 // Match the conservative one-ulp rounding used by convex and axial casts.
                 let time = gap / speed;
                 t = max_f64(time.next_down(), 0.);
+                if flush_subnormal_f32(narrow_down_f32(t)) > self.cutoff {
+                    return None;
+                }
                 if spin > 0. {
                     // Parallel-axis spin preserves height but moves the witness.
                     let rotation = Quat::from_axis_angle(
@@ -552,7 +563,7 @@ impl<'a> Motion<'a> {
         ignore_initial_penetration: bool,
     ) -> Option<ShapeCastHit3d> {
         let seed = self.face_start(f, back_face_mode, planes, ignore_initial_penetration)?;
-        self.advance_face_bounded(f, back_face_mode, seed, self.end)
+        self.advance_face_bounded(f, back_face_mode, seed, self.cutoff)
     }
 
     pub(super) fn advance_face_bounded(
@@ -580,7 +591,7 @@ impl<'a> Motion<'a> {
         back_face_mode: BackFaceMode,
         initial_time: Option<(f64, bool)>,
     ) -> Option<ShapeCastHit3d> {
-        self.advance_bounded(b, solid, face, back_face_mode, initial_time, self.end)
+        self.advance_bounded(b, solid, face, back_face_mode, initial_time, self.cutoff)
     }
 
     fn advance_bounded(

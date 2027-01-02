@@ -880,7 +880,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         return;
                     };
                     let dc = other.data();
-                    geom::visit_pivot_hits_3d(
+                    geom::sweep::visit_pivot_hits_3d_with_cutoff(
                         &d.shape,
                         ta,
                         delta,
@@ -890,6 +890,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         wall.pose,
                         Vec3::ZERO,
                         Vec3::ZERO,
+                        1.,
                         fraction,
                         mode,
                         |h| {
