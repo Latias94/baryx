@@ -6,11 +6,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
-Baryx v0.8 reaches **34/34 PASS** on core simulation stability while adding opt-in contact hooks, passive joint friction, native world-owned articulation closed loops, and multi-ray / rounded-cylinder wheel probes. Hosts implementing `PhysicsHooks` should review the two silent behavioral defaults below before upgrading.
+## [0.8.0] - 2027-01-02
+
+Baryx v0.8 reaches **34/34 PASS** on core simulation stability (**55/57** across all 40 scenarios) and **7/7** #1 on core spatial queries on the 7-engine Windows i7-11700 benchmark, while adding opt-in contact hooks, passive joint friction, native world-owned articulation closed loops, and multi-ray / rounded-cylinder wheel probes. Hosts implementing `PhysicsHooks` should review the two silent behavioral defaults below before upgrading.
 
 ### Highlights
 
-- **100% core stability (`34/34 PASS`)**: Closed the remaining tumbler and rain-churn stability gates across both Windows and `ubuntu-latest` CI, while accelerating `3D-RayMesh-128k` to `210.3 ns/query` (`2.38×` faster than Rapier3D) and `3D-CapsuleSweep-50k` to `505.1 ns/query` (`3.52×` faster than Rapier3D) on `ubuntu-latest` CI.
+- **100% core stability & #1 spatial queries (`34/34` core PASS, `7/7` core queries #1)**: Reached `34/34` core simulation PASS (`55/57` across all 40 scenarios) and `7/7` core (`8/9` total) #1 spatial queries on Windows i7-11700—beating PhysX on `3D-RayMesh-128k` (`224.1 ns`, `-56.7%`) and `3D-CapsuleSweep-50k` (`577.8 ns`, `-27.8%`), while cutting `3D-CCD-Wall` to `15.02 ms` (`-52.0%`) and `2D-CCD-Wall` to `13.78 ms` (`-58.4%`).
 - **Opt-in contact hooks with 2D/3D symmetry**: Contact hooks now opt in per shape (`ShapeDesc::with_contact_hooks(true)`) and gate post-solve callbacks per manifold, bringing `ContactResponseMode`, `ContactMassScale2d`, and 2D `on_contact_solved` to parity with 3D.
 - **Passive joint friction**: Added configurable `max_friction_torque` on 2D/3D revolute joints, `SwingTwistJoint3d`, and ragdolls for naturally damped pivots without active motors.
 - **Native articulation closed loops**: Added world-owned spherical and weld closed-loop constraints (`create_articulation_loop`, `ClosedLoopJoint3d::attach_native`) that step and roll back natively inside `World3dCore`.
@@ -34,7 +36,7 @@ Baryx v0.8 reaches **34/34 PASS** on core simulation stability while adding opt-
 
 ### Changed
 
-- **Core stability & throughput (`baryx-foundation`, `baryx-core`, `baryx-geom2d`, `baryx-geom3d`, `baryx-2d`, `baryx-3d`)**: Raised `physics-compare --suite core` stability from `28/34` to `34/34` (100% PASS) across both Windows i7-11700 and `ubuntu-latest` CI; on `ubuntu-latest` CI `3D-RayMesh-128k` hit `210.3 ns/query` (`2.38×` faster than Rapier3D), `3D-CapsuleSweep-50k` hit `505.1 ns/query` (`3.52×` faster than Rapier3D), `3D-CCD-Wall` ran in `13.39 ms`, `2D-CCD-Wall` ran in `12.71 ms`, and `E1–E15, V1` passed `16/16` with `0` steady-state allocations; deterministic `3D-MixedMesh-2k` tail penetration improved from `12.19 mm` to `6.80 mm`, and `2D-SmallScene-100` ran in `0.069 ms` on Windows i7-11700.
+- **Core stability & throughput (`baryx-foundation`, `baryx-core`, `baryx-geom2d`, `baryx-geom3d`, `baryx-2d`, `baryx-3d`)**: On Intel Core i7-11700 8C/16T AVX2 (Windows 11 x64, Rust 1.100.0 MSVC Release, 7-engine suite), raised core simulation stability from `28/34` to `34/34` (100% PASS; `55/57` across all 40 scenarios) and led `7/7` core (`8/9` total) spatial queries—beating PhysX on `3D-RayMesh-128k` (`224.1 ns`, `-56.7%`) and `3D-CapsuleSweep-50k` (`577.8 ns`, `-27.8%`) with `3D-BoxOverlap-50k` at `170.0 ns` (`-32.2%`); accelerated `3D-CCD-Wall` to `15.02 ms` (`-52.0%`), `2D-CCD-Wall` to `13.78 ms` (`-58.4%`), `3D-MixedMesh-2k` to `18.47 / 5.85 ms` (`tail_pen 6.80 mm`, down from `12.19 mm`), `3D-ManyIslands-4k` 8T to `1.11 ms` (#1), `2D-JointGrid-10k` to `2.74 / 0.96 ms` (#1), and `2D-SmallScene-100` to `0.041 ms`; passed `E1–E15, V1` `16/16` (`0` steady-state allocations across all 13 runtime workloads) and `b1`/`b5`/`b6` soak `3/3`.
 - **5k cloth self-collision, VHACD caching & 3D hook ergonomics (`baryx-softbody`, `baryx-vhacd`, `baryx-3d`)**: Added 5k colored cloth self-collision with dynamic split-seam CSR, cached `VHACD` `MeshCut` intermediates, and added a default empty `PhysicsHooks3d::modify_solver_contacts` implementation.
 - **Standalone `verim` dependency (`Cargo.toml`)**: Updated the workspace dependency on `verim` to `0.4.4` (`verim-v0.4.4`).
 
@@ -214,7 +216,8 @@ Initial release of the `#![no_std]` deterministic 2D/3D Baryx physics workspace 
 - **Gameplay extensions (`baryx-character`, `baryx-vehicle`, `baryx-ragdoll`)**: Added `CharacterVirtual2d`/`3d`, `VehicleController3d`, and `RagdollPool3d` / `ArticulatedRagdoll3d`.
 - **Standalone deterministic math (`verim`)**: Added `#![no_std]` zero-allocation, zero-dependency `f32`/`f64` linear algebra, 5-backend `Simd` with transcendentals, `DeterministicFpGuard`, and smallest-three quaternion quantization (`MSRV 1.85`; workspace `MSRV 1.88`).
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/Latias94/baryx/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Latias94/baryx/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Latias94/baryx/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Latias94/baryx/compare/v0.5.0...v0.5.1

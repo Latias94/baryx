@@ -3,108 +3,116 @@ title: "Benchmark methodology"
 description: "Compare timings alongside stability gates across seven physics engines and reproduce the same fixtures from the repository root."
 ---
 
-Every Baryx benchmark pairs wall-clock speed with an independent `f64` stability oracle. The [comparison harness](https://github.com/Latias94/baryx/tree/main/bench/compare) runs default solver settings and shared C17 fixtures. Lower times are faster, and `FAIL` excludes runs that miss a stability gate.
+Every Baryx benchmark pairs wall-clock speed with an independent `f64` stability oracle. The [comparison harness](https://github.com/Latias94/baryx/tree/main/bench/compare) runs default solver settings and shared C17 fixtures on an idle Intel Core i7-11700 (8C/16T AVX2, Windows 11 x64, Rust 1.100.0, MSVC Release). Lower times are faster, and `FAIL` excludes runs that miss a stability gate.
 
-The core profile runs 60 warm-up ticks, 120 timed ticks, 60 tail verification ticks, and nine batches of 10,000 spatial queries at 60 Hz in `f32` (friction 0.6, zero restitution, zero damping, gravity −9.81 m/s², zero gravity for CCD). Tumbler times 720 ticks for a full turn, RainChurn warms up for 320 ticks, and CCD measures one step with 10,000 simultaneous projectiles.
+The suite covers 40 shared workloads (`26` `core` and `14` `extended`) at 60 Hz in `f32` (240 Hz for cantilever chains; friction 0.6, zero restitution, zero damping, gravity −9.81 m/s², zero gravity for CCD). Standard runs use 60 warm-up ticks, 120 timed ticks, 60 tail verification ticks, and nine batches of 10,000 spatial queries. Tumbler times 720 ticks for a full rotation, RainChurn warms up for 320 ticks, and CCD measures one step with 10,000 simultaneous projectiles.
 
-## Stability results for v0.8
+## Stability & pass rates (v0.8, Windows i7-11700)
 
-| Suite | Baryx PASS | Coverage |
+Comparisons cover **Baryx 0.8**, **PhysX 5.1.3** (TGS), **Rapier 0.36.1** (simd8), **Jolt 5.7.0** (`CROSS_PLATFORM_DETERMINISTIC=ON`), **Box3D 0.2.0**, and **Box2D 3.3.0**.
+
+| Suite | Baryx 0.8 | Peer pass rates & notes |
 | --- | ---: | --- |
-| Core simulation | **34 / 34** | 22 in 3D (1T + 8T) and 12 in 2D (1T + 8T) |
-| Spatial queries | **7 / 7** | 4 in 3D and 3 in 2D |
-| Extensions, persistence & VHACD | **16 / 16** | `E1–E15` and `V1`, **0** steady-state heap allocations on all runtime workloads |
+| Core spatial queries (`7`, 1T) | **7 / 7 (7/7 fastest)** | Rapier `7/7`, Box3D+Box2D `7/7`, PhysX `4/4` (3D), Jolt `4/4` (3D) |
+| Full spatial queries (`9`, 1T) | **9 / 9 (8/9 fastest)** | Rapier `9/9`, Box3D+Box2D `9/9`, Jolt `6/6` (3D), PhysX `5/6` (3D) |
+| Core simulation (`34` runs) | **34 / 34 (100% PASS)** | Box3D+Box2D `16/34`, Rapier `10/34`, PhysX `8/22` (3D), Jolt `6/22` (3D) |
+| Full 40-scenario simulation (`57` runs) | **55 / 57** | Box3D+Box2D `31/57`, Rapier `29/57`, PhysX `18/42` (3D), Jolt `16/42` (3D) |
+| Extensions, persistence & VHACD (`16`, 1T) | **16 / 16** | `E1–E15` and `V1`, **0** steady-state heap allocations on all 13 runtime workloads |
+| Long-horizon soak (`b1`, `b5`, `b6`) | **3 / 3** | Physical and performance gates PASS on all three soak workloads |
 
-Baryx passes all 34 core simulation runs, all 7 spatial query workloads, and all 16 extension gates in v0.8. Default `SolverConfig::enable_kinematic_containment = true` keeps moving walls, crushers, and tumblers escape-free via bounded post-CCD projection. On open platforms without compressing walls, setting it to `false` skips that pass for higher throughput.
+Baryx passes all 34 `core` simulation runs, all 9 spatial queries, all 16 extension gates, and all 3 soak gates. On the full 40-scenario simulation matrix (`55 / 57`), `3D-ConvexHullPile-2k` (1T & 8T) failed all five 3D engines on the `2 m/s` rolling speed gate, with Baryx recording the lowest final pile height (`2.96 m` vs `3.02–3.08 m`). Default `SolverConfig::enable_kinematic_containment = true` keeps moving walls and tumblers escape-free via bounded post-CCD projection; setting it to `false` on open scenes skips that pass for higher throughput.
 
-## v0.8 verified CI highlights (`ubuntu-latest`)
+## Spatial queries (1T, ns/query)
 
-Verified release runs on GitHub Actions `ubuntu-latest` (`x86_64`, Rust 1.100.0):
+Baryx takes **7 / 7 #1** on the `core` query suite and **8 / 9 #1** overall, overtaking PhysX on both `3D-RayMesh-128k` (`224.1 ns` vs `290.9 ns`) and `3D-CapsuleSweep-50k` (`577.8 ns` vs `696.3 ns`). Bold marks the fastest passing time in each row.
 
-| Workload | Baryx v0.8 | Gate | Notes |
-| --- | ---: | :---: | --- |
-| `3D-RayMesh-128k` (1T) | **210.3 ns/q** | PASS | 2.38× faster than Rapier3D (`500.6 ns/q`) |
-| `3D-CapsuleSweep-50k` (1T) | **505.1 ns/q** | PASS | 3.52× faster than Rapier3D (`1,777.3 ns/q`) |
-| `3D-CCD-Wall` (1T) | **13.39 ms** | PASS | 10,000 projectiles, zero tunneling (Rapier3D FAIL) |
-| `2D-CCD-Wall` (1T) | **12.71 ms** | PASS | 10,000 projectiles, zero tunneling (Rapier2D FAIL) |
-| `3D-MixedMesh-2k` (1T / 8T) | **21.74 / 15.86 ms** | PASS | `tail_pen 6.80 mm`, zero escapes (Rapier3D FAIL) |
-| `2D-SmallScene-100` (1T) | **0.069 ms** | PASS | Lightweight 2D rigid-body reference scene |
-| `E1–E15, V1` (1T, full) | **16 / 16** | PASS | **0** steady-state allocs across `E1–E8`, `E11–E15` |
+| Workload | Suite | Baryx 0.8 | PhysX 5.1.3 | Rapier 0.36.1 | Jolt 5.7.0 | Box3D / Box2D |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `3D-Raycast-50k` | `core` | **231.3** | 423.7 | 301.1 | 410.9 | 722.1 |
+| `3D-RayMesh-128k` | `core` | **224.1** | 290.9 | 344.2 | 419.6 | 552.9 |
+| `3D-CapsuleSweep-50k` | `core` | **577.8** | 696.3 | 1,426.5 | 794.5 | 1,016.0 |
+| `3D-BoxOverlap-50k` | `core` | **170.0** | 412.2 | 428.6 | 1,236.5 | 905.3 |
+| `2D-Raycast-10k` | `core` | **207.0** | — | 404.8 | — | 532.1 |
+| `2D-CapsuleSweep-10k` | `core` | **221.9** | — | 741.8 | — | 659.0 |
+| `2D-BoxOverlap-10k` | `core` | **146.3** | — | 229.0 | — | 351.1 |
+| `3D-RayDiagonal-50k` | `extended` | **292.7** | FAIL | 360.5 | 328.1 | 917.9 |
+| `3D-RayMeshDiag-128k` | `extended` | 455.7 | **333.6** | 642.4 | 426.4 | 488.2 |
 
-## 7-engine reference run (Windows i7-11700)
+## 3D simulation (p50 ms/step, 1T / 8T)
 
-The seven-engine reference comparison ran sequentially on an idle Intel Core i7-11700 (8C/16T, AVX2), Windows 11 x64, Rust 1.100.0, and MSVC Release. Comparisons cover Rapier 0.36.1 simd8, PhysX 5.1.3 TGS, Jolt 5.7.0 (`CROSS_PLATFORM_DETERMINISTIC=ON`), Box3D 0.2.0, and Box2D 3.3.0.
+Pairs show 1T / 8T median step times; `3D-Sleeping-50k` and `3D-CCD-Wall` run at 1T only. `MISSING` indicates no reduced-coordinate articulation adapter in that engine, and bold marks the fastest passing time at each thread count.
 
-### Spatial queries (1T, ns/query)
+| Workload | Suite | Baryx 0.8 | PhysX 5.1.3 | Rapier3D 0.36.1 | Jolt 5.7.0 | Box3D 0.2.0 |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `3D-OneIsland-4k` | `core` | **4.92 / 1.35** | FAIL | 18.25 / 2.83 | FAIL | 15.98 / 3.04 |
+| `3D-JointGrid-10k` | `core` | **11.12 / 3.82** | FAIL | FAIL | FAIL | 15.93 / 4.08 |
+| `3D-Pyramid-5k` | `core` | 14.32 / 4.15 | 9.90 / 2.44 | 14.05 / 3.96 | 14.85 / 3.56 | **5.18 / 1.95** |
+| `3D-Stacks-5k` | `core` | **7.48 / 2.42** | FAIL | FAIL | FAIL | FAIL |
+| `3D-Sleeping-50k` | `core` | 0.335 | 0.508 | FAIL | 0.524 | **0.104** |
+| `3D-ManyIslands-4k` | `core` | 5.34 / **1.11** | 4.26 / 1.33 | 4.90 / 1.78 | **4.25** / 1.15 | 4.71 / 1.37 |
+| `3D-MeshDrop-4k` | `core` | 10.38 / 2.83 | 4.83 / 1.90 | 5.92 / 2.22 | FAIL | **2.45 / 0.82** |
+| `3D-MixedMesh-2k` | `core` | **18.47 / 5.85** | FAIL | FAIL | FAIL | FAIL |
+| `3D-RainChurn-2k` | `core` | **3.19 / 1.15** | FAIL | FAIL | FAIL | FAIL |
+| `3D-HeavyOnLight-100` | `core` | **0.622 / 0.324** | FAIL | FAIL | FAIL | FAIL |
+| `3D-Tumbler-2k` | `core` | **59.02 / 36.76** | FAIL | FAIL | FAIL | FAIL |
+| `3D-CCD-Wall` | `core` | 15.02 | 26.48 | FAIL | **11.41** | FAIL |
+| `3D-ArticulationChain-100` | `extended` | 6.59 / 6.58 | MISSING | **6.07 / 6.25** | MISSING | MISSING |
+| `3D-BroadphaseChurn-10k` | `extended` | 5.07 / 2.28 | **2.10** / 1.45 | 5.50 / 3.85 | 4.01 / 2.19 | 2.43 / **1.34** |
+| `3D-CompoundPile-2k` | `extended` | 20.69 / 7.31 | 9.53 / 2.66 | 12.40 / 4.02 | 9.32 / 2.62 | **9.01 / 2.37** |
+| `3D-ConvexHullPile-2k` | `extended` | FAIL | FAIL | FAIL | FAIL | FAIL |
+| `3D-HighSpeed-DynamicWall` | `extended` | 5.07 / 2.36 | 1.29 / 0.86 | 1.38 / 0.95 | FAIL | **0.71 / 0.46** |
+| `3D-IrregularTerrain-2k` | `extended` | 18.48 / 4.76 | FAIL | 11.05 / 3.68 | **5.66 / 1.47** | FAIL |
+| `3D-JointChain-100` | `extended` | 2.32 / 0.55 | **0.92** / 0.40 | 1.05 / 0.40 | 1.02 / **0.33** | 1.25 / 0.43 |
+| `3D-QueryChurn-2k` | `extended` | 18.12 / 6.55 | FAIL | 7.55 / 2.96 | 8.49 / 3.58 | **3.53 / 2.36** |
+| `3D-RagdollPile-100` | `extended` | **7.99 / 3.74** | FAIL | FAIL | FAIL | FAIL |
+| `3D-WakeStorm-20k`† | `extended` | 23.21 / 7.42 | 19.64 / 7.35 | 20.32 / 6.96 | FAIL | **18.25 / 5.52** |
 
-| Workload | Baryx | PhysX | Rapier | Jolt | Box3D / Box2D |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-Raycast-50k` | **255.3** | 489.5 | 592.9 | 728.0 | 818.8 |
-| `3D-RayMesh-128k` | 517.8 | **299.9** | 599.9 | 454.3 | 615.2 |
-| `3D-CapsuleSweep-50k` | 800.7 | **717.9** | 1605.3 | 1006.8 | 1026.3 |
-| `3D-BoxOverlap-50k` | **250.7** | 520.0 | 506.7 | 1625.6 | 918.4 |
-| `2D-Raycast-10k` | **201.5** | — | 340.8 | — | 402.0 |
-| `2D-CapsuleSweep-10k` | **305.2** | — | 678.6 | — | 694.3 |
-| `2D-BoxOverlap-10k` | **129.2** | — | 184.4 | — | 473.9 |
+† `3D-WakeStorm-20k` first wake step (1T / 8T): Baryx `52.07 / 35.18 ms`, PhysX `50.04 / 49.26 ms`, Rapier3D `61.78 / 48.73 ms`, Box3D `37.09 / 20.73 ms`. On `3D-Sleeping-50k`, Baryx runs 1.51× faster than PhysX and 1.56× faster than Jolt; on `3D-CCD-Wall`, Baryx runs 1.76× faster than PhysX with zero tunneling.
 
-### 3D simulation (p50 ms/step, 1T / 8T)
+## 2D simulation (p50 ms/step, 1T / 8T)
 
-Pairs show 1T / 8T; sleeping and CCD rows show 1T only. A dash means no figure is reported, and bold marks the fastest passing time shown.
+Pairs show 1T / 8T median step times; `2D-Sleeping-10k`, `2D-CCD-Wall`, and `2D-SmallScene-100` run at 1T only.
 
-| Workload | Baryx | PhysX | Rapier | Jolt | Box3D |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-OneIsland-4k` | **4.49 / 1.50** | FAIL | 19.55 / 4.00 | FAIL | 20.72 / 3.85 |
-| `3D-JointGrid-10k` | **12.22 / 4.25** | FAIL | FAIL | FAIL | 47.55 / 119.81 |
-| `3D-Pyramid-5k` | 13.90 / 4.00 | **10.51** / 3.30 | — / 4.86 | — / 4.07 | 10.59 / **2.65** |
-| `3D-Stacks-5k` | **7.75 / 2.16** | FAIL | FAIL | FAIL | FAIL |
-| `3D-Sleeping-50k` | 0.330 | 0.55 | FAIL | 0.87 | **0.21** |
-| `3D-ManyIslands-4k` | 5.15 / 1.54 | — / 1.36 | — / 1.96 | — / **1.29** | — / 34.91 |
-| `3D-MeshDrop-4k` | 13.81 / 3.07 | 8.32 / 2.50 | 8.17 / 3.04 | FAIL | **3.22 / 0.84** |
-| `3D-MixedMesh-2k` | **27.14 / 7.80** | FAIL | FAIL | FAIL | FAIL |
-| `3D-RainChurn-2k` | **3.27 / 1.32** | FAIL | FAIL | FAIL | 4.69 / 1.50 |
-| `3D-HeavyOnLight-100` | **0.579 / 0.412** | FAIL | FAIL | FAIL | FAIL |
-| `3D-CCD-Wall` | 31.31 | 31.27 | FAIL | **10.71** | 17.48 |
-
-On `3D-Sleeping-50k`, Baryx ran 1.67× faster than PhysX and 2.64× faster than Jolt. In v0.8 CI runs, `3D-CCD-Wall`, `3D-RayMesh-128k`, and `3D-CapsuleSweep-50k` improved further as shown in the v0.8 highlights above.
-
-### 2D simulation (p50 ms/step, 1T / 8T)
-
-| Workload | Baryx | Rapier | Box2D |
-| --- | ---: | ---: | ---: |
-| `2D-JointGrid-10k` | **3.24 / 1.32** | FAIL | 6.18 / 1.48 |
-| `2D-Pyramid-500` | 0.355 / 0.247 | 0.37 / 0.41 | **0.13 / 0.09** |
-| `2D-Sleeping-10k` | 0.083 | FAIL | **0.04** |
-| `2D-HeavyOnLight-100` | **0.184 / 0.225** | FAIL | FAIL |
-| `2D-CCD-Wall` | 33.14 | FAIL | **6.68** |
+| Workload | Suite | Baryx 0.8 | Rapier2D 0.36.1 | Box2D 3.3.0 |
+| --- | :---: | ---: | ---: | ---: |
+| `2D-JointGrid-10k` | `core` | **2.74 / 0.96** | FAIL | 5.54 / 1.55 |
+| `2D-Pyramid-500` | `core` | 0.294 / 0.267 | 0.341 / 0.318 | **0.173 / 0.077** |
+| `2D-Sleeping-10k` | `core` | 0.069 | FAIL | **0.050** |
+| `2D-HeavyOnLight-100` | `core` | **0.167 / 0.192** | FAIL | FAIL |
+| `2D-RainChurn-1k` | `core` | **1.69 / 1.53** | FAIL | FAIL |
+| `2D-Tumbler-1k` | `core` | **4.13 / 3.79** | FAIL | FAIL |
+| `2D-CCD-Wall` | `core` | **13.78** | FAIL | FAIL |
+| `2D-ConvexPolyPile-2k` | `extended` | 2.18 / 1.49 | 1.71 / 1.05 | **0.57 / 0.37** |
+| `2D-SmallScene-100` | `extended` | 0.041 | 0.055 | **0.015** |
 
 ## Gameplay extensions, persistence & soak (`E1–E15`, `V1`, 1T)
 
-Full-scale `World3d` + extension workloads (`--suite extensions --scale full` on `ubuntu-latest`) pass **16 / 16** with **0 steady-state heap allocations** across every runtime workload (`E1–E8`, `E11–E15`) and 0-bit exact rollback replay:
+Full-scale `World3d` extension workloads (`--suite extensions --scale full` on Windows i7-11700) pass **16 / 16** with **0 steady-state heap allocations** across all 13 runtime workloads (`E1–E8`, `E11–E15`) and bit-exact rollback replay:
 
 | ID | Workload | Gate | p50 / p99 ms | Steady allocs | Highlights |
 | --- | --- | :---: | ---: | ---: | --- |
-| `E1` | 256 `CharacterVirtual3d` climbing stairs & ramps | PASS | 2.56 / 3.69 | **0** | Host-owned `RollbackParticipant`, 0.000 mm penetration |
-| `E2` | 24 vehicles (wheeled, motorcycle & tracked from rest) | PASS | 4.45 / 4.75 | **0** | World-owned `VEH3` v1 `UserConstraint3d`, all 3 types pass |
-| `E3` | 24 pooled ragdolls (passive fall vs `ActiveDrive`) | PASS | 5.80 / 6.26 | **0** | Zero shadow trees, host-owned `RollbackParticipant` |
-| `E4` | 900-particle XPBD cloth curtain (`baryx-softbody`) | PASS | 1.22 / 1.26 | **0** | AVX2 cloth kernels, 0 steady allocs |
-| `E5` | 1,296-tetrahedron Neo-Hookean FEM soft body | PASS | 3.57 / 3.67 | **0** | `0` inversions, exact swept OBB face CCD |
-| `E6` | Two-way 4-sheet cloth + sphere drop + CoW rollback | PASS | 0.853 / 1.15 | **0** | Offset-aware Sphere-vs-Triangle fast path, `0` replay mismatches |
-| `E7` | 64 floating rigid bodies (`BuoyancySurface3d`) | PASS | 1.51 / 4.99 | **0** | Draft error `2.64e-7`, passive drag gain `0.0 J` |
-| `E8` | 18-plank breakable bridge (24 breaks + rollback) | PASS | 0.140 / 0.293 | **0** | Exact deterministic break tick replay |
-| `E9` | Offline pure-Rust `baryx-vhacd` (arch/U/chair/torus) | PASS | 3.46 / 79.92 | offline | 100% arch/U/chair concavity reduction, SAT-ready hulls |
-| `E10` | `BARYXWLD` v1 binary save/load (256 bodies + cloth) | PASS | 0.976 / 1.65 | load/save | **314.5 MiB/s** encode, **240.5 MiB/s** decode (`185.8 KiB`), `0` diff / replay mismatch |
-| `E11` | Anime 2-layer skirt & Cosserat twin-tails | PASS | 1.76 / 2.11 | **0** | `0` body/layer penetrations, `0` replay mismatches |
-| `E12` | Vehicle Pacejka / Aero / ABS + rubble path | PASS | 0.452 / 0.592 | **0** | Full rollback & surface table parity |
-| `E13` | Active `PhysicsControl` articulated ragdolls + RNEA/IK | PASS | 3.40 / 3.47 | **0** | Native articulation loops (`loop_sep 9.28 mm`), `0` replay mismatches |
-| `E14` | Deep 36-slot rollback ring (`RollbackRing`) | PASS | 1.39 / 1.40 | **0** | `0` `CapacityExceeded`, `0` replay mismatches |
-| `E15` | Core feature showcase | PASS | 0.073 / 0.124 | **0** | Pull-step, combiners, explosions, hit events |
-| `V1` | `baryx-vhacd` `MeshCut` vs `Voxel` quality gate | PASS | 5.45 / 369.93 | offline | `0` false through-hole hits, `BARYXVHC` blob round-trip |
+| `E1` | 256 `CharacterVirtual3d` climbing stairs & ramps | PASS | 3.68 / 6.03 | **0** | `0.000 mm` penetration & drift, `0.997 m` climb |
+| `E2` | 24 vehicles (wheeled, motorcycle & tracked from rest) | PASS | 5.46 / 6.60 | **0** | World-owned `UserConstraint3d` vehicles, `min_up 0.999`, all 3 types pass |
+| `E3` | 24 pooled ragdolls (passive fall vs `ActiveDrive`) | PASS | 5.61 / 7.41 | **0** | `14.0 mm` anchor error, `0.037 rad` active drive error |
+| `E4` | 900-particle XPBD cloth curtain (`baryx-softbody`) | PASS | 1.13 / 1.65 | **0** | AVX2 cloth kernels, `1.12%` max strain |
+| `E5` | 1,296-tetrahedron Neo-Hookean FEM soft body | PASS | 3.42 / 4.33 | **0** | `0` inversions, `0.078%` max volume drift |
+| `E6` | Two-way 4-sheet cloth + sphere drop + CoW rollback | PASS | 0.814 / 1.78 | **0** | `0.000 mm` penetration, `0` replay mismatches |
+| `E7` | 64 floating rigid bodies (`BuoyancySurface3d`) | PASS | 1.34 / 4.22 | **0** | Draft error `2.64e-7`, passive drag gain `0.0 J` |
+| `E8` | 18-plank breakable bridge (24 breaks + rollback) | PASS | 0.186 / 0.371 | **0** | Exact deterministic break tick (`tick 24`) replay |
+| `E9` | Offline pure-Rust `baryx-vhacd` (arch/U/chair/torus) | PASS | 3.71 / 84.49 | offline | `100%` arch/U/chair & `99.3%` torus concavity reduction |
+| `E10` | `BARYXWLD` binary save/load (256 bodies + cloth) | PASS | 1.17 / 1.68 | load/save | **330.0 MiB/s** encode, **255.1 MiB/s** decode (`185,788 B`), `0` diff / replay mismatch |
+| `E11` | Anime 2-layer skirt & Cosserat twin-tails | PASS | 1.82 / 2.51 | **0** | `0` body/layer penetrations, `0` replay mismatches |
+| `E12` | Vehicle Pacejka / Aero / ABS + rubble path | PASS | 0.412 / 0.791 | **0** | `160` rubble contacts, `18` ABS activations, `0` replay mismatches |
+| `E13` | Active `PhysicsControl` articulated ragdolls + RNEA/IK | PASS | 2.68 / 4.25 | **0** | `9.28 mm` loop sep, `0.045 mm` IK error, `0` replay mismatches |
+| `E14` | Deep 36-slot rollback ring (`RollbackRing`) | PASS | 1.41 / 2.05 | **0** | `0` capacity errors, `256` verified ticks, `0` replay mismatches |
+| `E15` | Core feature showcase | PASS | 0.081 / 0.168 | **0** | `0.13 mm` path error, deterministic blast & hit events, `0` replay mismatches |
+| `V1` | `baryx-vhacd` `MeshCut` vs `Voxel` quality gate | PASS | 6.05 / 364.90 | offline | `0` false through-hole hits, `14` solid probes, `BARYXVHC` round-trip ok |
 
-Long-horizon soak gates (`--soak b1 b5 b6`) pass **3 / 3**: `b1` 3,600-tick 5k pyramid (`3.65 ms` p50 / `5.25 ms` p99, `1.00 mm` pen, `0.0000000 m` Z spread), `b5` 50k sleep/wake (`0.350 ms` p50, **0 awake and 0 inactive full BVH rebuilds**), and `b6` 3,600-tick 10k joint grid (`7.03 ms` p50 / `9.24 ms` p99, `3.56 mm` RMS / `8.67 mm` max anchor error).
+Long-horizon soak gates (`--soak b1 b5 b6`) pass **3 / 3** on both physical and performance checks: `b1` 3,600-tick 5k pyramid at 8T (`4.55 ms` p50 / `5.85 ms` p99, `2.00 mm` final penetration, `0.16 mm` tail drift, `0.0000000 m` Z spread), `b5` 50k sleeping + 200 awake at 1T (`0.386 ms` p50 / `0.843 ms` p99, **0 awake and 0 inactive full BVH rebuilds**), and `b6` 3,600-tick 10k joint grid at 8T (`5.76 ms` p50 / `7.52 ms` p99, `3.56 mm` RMS / `8.67 mm` max anchor error).
 
 ## Verim math (`verim-bench`)
 
-Median **ns per item** in batch mode (3-run medians of 11 rounds × 32 batches × 16,384 items on Intel Core i7-11700 Windows x86-64 AVX2, Rust 1.100.0, release + thin LTO, matching [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance)). Cross-ISA bit parity (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`) is verified on Windows x86-64, Apple Silicon `aarch64`, and `wasm32-wasip1 +simd128` hardware (`parity_f32 = 0x3c70ddd09aecfda7`, `parity_f64 = 0xaa2e6373e1605cbe`).
+Median **ns per item** in batch mode (11 rounds × 32 batches × 16,384 items on Intel Core i7-11700 Windows x86-64 AVX2, Rust 1.100.0, MSVC Release). Cross-ISA bit parity (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`) is verified across `f32` and `f64` corpora (`parity = true`).
 
 ### Linear algebra (`f32`, batch)
 
@@ -112,49 +120,51 @@ Median **ns per item** in batch mode (3-run medians of 11 rounds × 32 batches �
 
 | Kernel (`f32`) | `verim` (ns/op) | `glam 0.34.4` | `nalgebra 0.35.0` | Highlights |
 | --- | ---: | ---: | ---: | --- |
-| `Vec3::normalize_or_zero` | `1.574` | `1.505` | — | Overflow & subnormal safe |
-| `Quat` multiply + rotate `Vec3` | **`3.006`** | `4.837` | `2.645` | **1.61× faster than `glam`** |
-| `Quat::slerp` | `23.096` | `18.179` | `29.898` | **1.29× vs `nalgebra`**, single `sin_cos`, zero `libm` |
-| `Mat4` multiply | `4.735` | `3.787` | `8.039` | **1.70× faster than `nalgebra`** |
-| `Mat4` inverse (`inverse_or_zero`) | **`9.952`** | `7.245` | `36.136` | **3.63× faster than `nalgebra`** |
+| `Vec3::normalize_or_zero` | `3.055` | `1.513` | — | Overflow & subnormal safe |
+| `Vec3` dot + cross + `normalize_or_zero` | `5.271` | `2.232` | `2.682` | Bit-exact across all ISAs |
+| `Quat` multiply + rotate `Vec3` | `3.372` | `5.121` | `2.800` | **1.52× faster than `glam`** |
+| `Quat::slerp` | `23.168` | `19.227` | `27.345` | **1.18× faster than `nalgebra`**, zero `libm` |
+| `Mat4` multiply | **`4.454`** | `6.482` | `7.085` | **1.46× faster than `glam`**, **1.59× vs `nalgebra`** |
+| `Mat4` inverse (`inverse_or_zero`) | `9.683` | `9.478` | `32.773` | **3.38× faster than `nalgebra`**, `f64` fallback |
 
 ### Deterministic transcendentals (`f32`, `verim` vs `simba 0.10.2` & `std`)
 
-| Kernel (`f32`) | verim scalar | Scalar4 | SSE2 (4×) | AVX2 (8×) | `simba` wide | `simba + libm_force` | `std` |
+| Kernel (`f32`) | verim scalar | Scalar4 | SSE2 (4×) | AVX2 (8×) | `simba` wide | `std` | Max ULP |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `sin_cos` | `7.114` | `4.079` | `2.064` | **`1.029`** | `2.212` | `15.788` | `12.750` |
-| `atan2` | `1.838` | `1.937` | `1.958` | **`0.992`** | `15.337` | `18.895` | `16.019` |
-| `exp` | `1.444` | `1.548` | `1.642` | **`1.184`** | `2.693` | `4.755` | `2.762` |
-| `ln` | `1.937` | `1.521` | `1.812` | **`1.365`** | `3.076` | `4.003` | `3.155` |
-| `powf` | `11.859` | `5.041` | `5.496` | **`2.831`** | `7.606` | `50.047` | `7.320` |
+| `sin_cos` | `6.479` | `3.833` | `1.730` | **`1.235`** | `2.027` | `12.024` | `1` |
+| `atan2` | `1.740` | `1.959` | `1.709` | **`1.449`** | `16.512` | `16.238` | `2` |
+| `exp` | `1.467` | `1.801` | `1.495` | **`1.143`** | `2.456` | `3.859` | `1` |
+| `ln` | `1.879` | `2.123` | `2.047` | **`1.237`** | `2.761` | `2.911` | `1` |
+| `powf` | `11.806` | `4.928` | `5.004` | **`2.487`** | `6.777` | `6.701` | `1` |
 
 ### Binary64 geometry (`Simd64`, 10M-centered coordinates) & quaternion wire quantization (`verim::quant`)
 
 | `f64` Kernel | Scalar2 | SSE2 (2×) | AVX2 (4×) | Quantization format | Pack (ns/op) | Unpack (ns/op) |
 | --- | ---: | ---: | ---: | --- | ---: | ---: |
-| `f64` distance (dot + sqrt) | `0.980` | `1.043` | **`0.828`** | `pack/unpack_quat_smallest_three_u32` (4 B) | **`11.372`** | **`7.601`** |
-| `f64` `slab_aabb` | `1.511` | `1.668` | **`0.849`** | `pack/unpack_quat_smallest_three_u64` (8 B) | **`10.594`** | **`7.778`** |
+| `f64` distance (dot + sqrt) | `1.311` | `1.172` | **`0.762`** | `pack/unpack_quat_smallest_three_u32` (4 B) | **`10.755`** | **`7.861`** |
+| `f64` `slab_aabb` | `1.503` | `1.521` | **`0.807`** | `pack/unpack_quat_smallest_three_u64` (8 B) | **`9.731`** | **`7.321`** |
 
-## Reproduce the comparison
+## Reproducing the comparison
 
-1. Set an external Cargo target directory and run each release process alone on an idle CPU. The optional PhysX build needs a C++ toolchain.
+1. Set an external Cargo target directory and run each release process alone on an idle CPU (use `--suite all` for all 40 scenarios or `--suite core` for the 26 core scenarios). The optional PhysX build requires a C++ toolchain.
 
 ```sh
 cargo run --locked --release --manifest-path bench/Cargo.toml --all-features -- --suite extensions --scale full
+cargo run --locked --release --manifest-path bench/Cargo.toml --all-features -- --soak b1 b5 b6
 cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench
-cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --suite core --engine all
-cargo run --locked --release --manifest-path bench/compare/Cargo.toml --features physx --bin physics-compare -- --suite core --engine physx
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --suite all --engine all --json
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --features physx --bin physics-compare -- --suite all --engine physx --json
 ```
 
-2. For native engines, supply Jolt, Box3D and Box2D checkouts as described in the [native setup](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md#build-and-run).
+2. For native engines, supply Jolt, Box3D, and Box2D checkouts as described in the [native setup](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md#build-and-run).
 
 ```powershell
 $build = Join-Path $env:CARGO_TARGET_DIR native
 cmake -S bench/compare-native -B $build -DCROSS_PLATFORM_DETERMINISTIC=ON
 cmake --build $build --config Release --parallel
-& "$build/Release/jolt_bench.exe" --suite core --json
-& "$build/Release/box3d_bench.exe" --suite core --json
-& "$build/Release/box2d_bench.exe" --suite core --json
+& "$build/Release/jolt_bench.exe" --suite all --json
+& "$build/Release/box3d_bench.exe" --suite all --json
+& "$build/Release/box2d_bench.exe" --suite all --json
 ```
 
-3. Combine JSON reports with `python bench/compare/tools/report.py`. Use `--soak` for 300 warm-up and 1,800 timed ticks. Compare [cross-ISA parity logs](/baryx/determinism/cross-isa-determinism/) separately.
+3. Combine JSON reports with `python bench/compare/tools/report.py` (swap `--suite all` for `--suite core` to run only the 26 core workloads). Compare [cross-ISA parity logs](/baryx/determinism/cross-isa-determinism/) separately.

@@ -3,108 +3,116 @@ title: "基准测试方法"
 description: "在七款物理引擎间同步对比步进耗时与稳定性门槛，并从仓库根目录完整复现同一套测试场景。"
 ---
 
-Baryx 的每一项基准测试都将耗时与独立的 `f64` 稳定性验证器绑定评测。[对比框架](https://github.com/Latias94/baryx/tree/main/bench/compare)采用默认求解器参数与统一的 C17 场景。耗时越低越快，`FAIL` 表示未达稳定性门槛，不参与排名。
+Baryx 的每一项基准测试都将耗时与独立的 `f64` 稳定性验证器绑定评测。[对比框架](https://github.com/Latias94/baryx/tree/main/bench/compare)在空闲 Intel Core i7-11700（8C/16T AVX2，Windows 11 x64，Rust 1.100.0，MSVC Release）上运行默认求解器参数与统一的 C17 场景。耗时越低越快，`FAIL` 表示未达稳定性门槛，不参与排名。
 
-核心套件包括 60 帧预热、120 帧计时、60 帧收尾验证和 9 批各 10,000 次查询，仿真采用 `f32`、60 Hz、摩擦系数 0.6、零恢复系数、零阻尼和 −9.81 m/s² 重力（CCD 为零）。滚筒场景计时 720 帧以完成一次旋转，RainChurn 预热 320 帧，CCD 测量 10,000 枚弹体同时发射的单步耗时。
+测试矩阵覆盖 40 项共享负载（26 项 `core` 与 14 项 `extended`），采用 `f32`、60 Hz（悬臂链为 240 Hz；摩擦系数 0.6、零恢复系数、零阻尼、−9.81 m/s² 重力，CCD 为零重力）。标准配置包含 60 帧预热、120 帧计时、60 帧收尾验证和 9 批各 10,000 次查询。滚筒场景计时 720 帧以完成完整旋转，RainChurn 预热 320 帧，CCD 测量 10,000 枚弹体同时发射的单步耗时。
 
-## v0.8 稳定性测试结果
+## 稳定性与通过率（v0.8，Windows i7-11700）
 
-| 套件 | Baryx 通过数 | 覆盖范围 |
+对照引擎涵盖 **Baryx 0.8**、**PhysX 5.1.3**（TGS）、**Rapier 0.36.1**（simd8）、**Jolt 5.7.0**（`CROSS_PLATFORM_DETERMINISTIC=ON`）、**Box3D 0.2.0** 与 **Box2D 3.3.0**。
+
+| 套件 | Baryx 0.8 | 其余引擎通过率与说明 |
 | --- | ---: | --- |
-| 核心仿真 | **34 / 34** | 22 项 3D（1T + 8T）与 12 项 2D（1T + 8T） |
-| 空间查询 | **7 / 7** | 4 项 3D 与 3 项 2D |
-| 玩法扩展、持久化与 VHACD | **16 / 16** | `E1–E15` 与 `V1`，所有运行时负载 **0** 稳态堆分配 |
+| 核心空间查询（`7` 项，1T） | **7 / 7（7/7 最快）** | Rapier `7/7`、Box3D+Box2D `7/7`、PhysX `4/4`（3D）、Jolt `4/4`（3D） |
+| 全量空间查询（`9` 项，1T） | **9 / 9（8/9 最快）** | Rapier `9/9`、Box3D+Box2D `9/9`、Jolt `6/6`（3D）、PhysX `5/6`（3D） |
+| 核心仿真（`34` 项运行） | **34 / 34（100% PASS）** | Box3D+Box2D `16/34`、Rapier `10/34`、PhysX `8/22`（3D）、Jolt `6/22`（3D） |
+| 全量 40 场景仿真（`57` 项运行） | **55 / 57** | Box3D+Box2D `31/57`、Rapier `29/57`、PhysX `18/42`（3D）、Jolt `16/42`（3D） |
+| 玩法扩展、持久化与 VHACD（`16` 项，1T） | **16 / 16** | `E1–E15` 与 `V1`，全部 13 项运行时负载 **0** 稳态堆分配 |
+| 长时浸泡压测（`b1`、`b5`、`b6`） | **3 / 3** | 物理精度与性能双门禁全部 PASS |
 
-在 v0.8 中，Baryx 通过全部 34 项核心仿真、全部 7 项空间查询与全部 16 项扩展门禁。默认开启的 `SolverConfig::enable_kinematic_containment = true` 通过 CCD 后的有界位置投影保证移动墙壁、压碎机与滚筒零逃逸；在无挤压墙壁的开放式平台上可将其设为 `false` 以换取更高吞吐。
+Baryx 通过全部 34 项 `core` 仿真、全部 9 项空间查询、全部 16 项扩展门禁以及全部 3 项长时浸泡压测。在全量 40 场景仿真矩阵（`55 / 57`）中，`3D-ConvexHullPile-2k`（1T 与 8T）的 `2 m/s` 滚动速度门禁令全部五款 3D 引擎均未通过，但 Baryx 取得了最低的最终堆叠高度（`2.96 m`，其余引擎为 `3.02–3.08 m`）。默认开启的 `SolverConfig::enable_kinematic_containment = true` 通过 CCD 后的有界位置投影确保移动墙壁与滚筒零逃逸；在开放式场景中可设为 `false` 以换取更高吞吐。
 
-## v0.8 CI 实测亮点（`ubuntu-latest`）
+## 空间查询（1T，ns/次）
 
-GitHub Actions `ubuntu-latest`（`x86_64`，Rust 1.100.0）Release 实测结果：
+Baryx 在 `core` 查询套件中包揽 **7 / 7 第一**，在全部 9 项查询中拿下 **8 / 9 第一**，并在 `3D-RayMesh-128k`（`224.1 ns` 对比 `290.9 ns`）与 `3D-CapsuleSweep-50k`（`577.8 ns` 对比 `696.3 ns`）上双双反超 PhysX。加粗表示该行通过验证的最快成绩。
 
-| 负载 | Baryx v0.8 | 门禁 | 亮点说明 |
-| --- | ---: | :---: | --- |
-| `3D-RayMesh-128k`（1T） | **210.3 ns/q** | PASS | 比 Rapier3D（`500.6 ns/q`）快 2.38× |
-| `3D-CapsuleSweep-50k`（1T） | **505.1 ns/q** | PASS | 比 Rapier3D（`1,777.3 ns/q`）快 3.52× |
-| `3D-CCD-Wall`（1T） | **13.39 ms** | PASS | 10,000 枚高速弹体零穿透（Rapier3D FAIL） |
-| `2D-CCD-Wall`（1T） | **12.71 ms** | PASS | 10,000 枚高速弹体零穿透（Rapier2D FAIL） |
-| `3D-MixedMesh-2k`（1T / 8T） | **21.74 / 15.86 ms** | PASS | 收尾穿透 `tail_pen 6.80 mm`，零逃逸（Rapier3D FAIL） |
-| `2D-SmallScene-100`（1T） | **0.069 ms** | PASS | 轻量 2D 刚体基准场景 |
-| `E1–E15, V1`（1T，Full） | **16 / 16** | PASS | `E1–E8`、`E11–E15` 全程 **0** 稳态堆分配 |
+| 负载 | 套件 | Baryx 0.8 | PhysX 5.1.3 | Rapier 0.36.1 | Jolt 5.7.0 | Box3D / Box2D |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `3D-Raycast-50k` | `core` | **231.3** | 423.7 | 301.1 | 410.9 | 722.1 |
+| `3D-RayMesh-128k` | `core` | **224.1** | 290.9 | 344.2 | 419.6 | 552.9 |
+| `3D-CapsuleSweep-50k` | `core` | **577.8** | 696.3 | 1,426.5 | 794.5 | 1,016.0 |
+| `3D-BoxOverlap-50k` | `core` | **170.0** | 412.2 | 428.6 | 1,236.5 | 905.3 |
+| `2D-Raycast-10k` | `core` | **207.0** | — | 404.8 | — | 532.1 |
+| `2D-CapsuleSweep-10k` | `core` | **221.9** | — | 741.8 | — | 659.0 |
+| `2D-BoxOverlap-10k` | `core` | **146.3** | — | 229.0 | — | 351.1 |
+| `3D-RayDiagonal-50k` | `extended` | **292.7** | FAIL | 360.5 | 328.1 | 917.9 |
+| `3D-RayMeshDiag-128k` | `extended` | 455.7 | **333.6** | 642.4 | 426.4 | 488.2 |
 
-## 七引擎参考对比（Windows i7-11700）
+## 3D 仿真（每步 p50，ms，1T / 8T）
 
-七引擎全量参考对比在空闲 Intel Core i7-11700（8C/16T，AVX2）、Windows 11 x64、Rust 1.100.0 与 MSVC Release 下顺序运行。对照引擎涵盖 Rapier 0.36.1 simd8、PhysX 5.1.3 TGS、Jolt 5.7.0（`CROSS_PLATFORM_DETERMINISTIC=ON`）、Box3D 0.2.0 与 Box2D 3.3.0。
+成对数值按 1T / 8T 中位步进耗时排列，`3D-Sleeping-50k` 与 `3D-CCD-Wall` 仅运行 1T。`MISSING` 表示对应引擎未提供约化坐标铰接适配器，加粗表示各线程数下通过验证的最快成绩。
 
-### 空间查询（1T，ns/次）
+| 负载 | 套件 | Baryx 0.8 | PhysX 5.1.3 | Rapier3D 0.36.1 | Jolt 5.7.0 | Box3D 0.2.0 |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `3D-OneIsland-4k` | `core` | **4.92 / 1.35** | FAIL | 18.25 / 2.83 | FAIL | 15.98 / 3.04 |
+| `3D-JointGrid-10k` | `core` | **11.12 / 3.82** | FAIL | FAIL | FAIL | 15.93 / 4.08 |
+| `3D-Pyramid-5k` | `core` | 14.32 / 4.15 | 9.90 / 2.44 | 14.05 / 3.96 | 14.85 / 3.56 | **5.18 / 1.95** |
+| `3D-Stacks-5k` | `core` | **7.48 / 2.42** | FAIL | FAIL | FAIL | FAIL |
+| `3D-Sleeping-50k` | `core` | 0.335 | 0.508 | FAIL | 0.524 | **0.104** |
+| `3D-ManyIslands-4k` | `core` | 5.34 / **1.11** | 4.26 / 1.33 | 4.90 / 1.78 | **4.25** / 1.15 | 4.71 / 1.37 |
+| `3D-MeshDrop-4k` | `core` | 10.38 / 2.83 | 4.83 / 1.90 | 5.92 / 2.22 | FAIL | **2.45 / 0.82** |
+| `3D-MixedMesh-2k` | `core` | **18.47 / 5.85** | FAIL | FAIL | FAIL | FAIL |
+| `3D-RainChurn-2k` | `core` | **3.19 / 1.15** | FAIL | FAIL | FAIL | FAIL |
+| `3D-HeavyOnLight-100` | `core` | **0.622 / 0.324** | FAIL | FAIL | FAIL | FAIL |
+| `3D-Tumbler-2k` | `core` | **59.02 / 36.76** | FAIL | FAIL | FAIL | FAIL |
+| `3D-CCD-Wall` | `core` | 15.02 | 26.48 | FAIL | **11.41** | FAIL |
+| `3D-ArticulationChain-100` | `extended` | 6.59 / 6.58 | MISSING | **6.07 / 6.25** | MISSING | MISSING |
+| `3D-BroadphaseChurn-10k` | `extended` | 5.07 / 2.28 | **2.10** / 1.45 | 5.50 / 3.85 | 4.01 / 2.19 | 2.43 / **1.34** |
+| `3D-CompoundPile-2k` | `extended` | 20.69 / 7.31 | 9.53 / 2.66 | 12.40 / 4.02 | 9.32 / 2.62 | **9.01 / 2.37** |
+| `3D-ConvexHullPile-2k` | `extended` | FAIL | FAIL | FAIL | FAIL | FAIL |
+| `3D-HighSpeed-DynamicWall` | `extended` | 5.07 / 2.36 | 1.29 / 0.86 | 1.38 / 0.95 | FAIL | **0.71 / 0.46** |
+| `3D-IrregularTerrain-2k` | `extended` | 18.48 / 4.76 | FAIL | 11.05 / 3.68 | **5.66 / 1.47** | FAIL |
+| `3D-JointChain-100` | `extended` | 2.32 / 0.55 | **0.92** / 0.40 | 1.05 / 0.40 | 1.02 / **0.33** | 1.25 / 0.43 |
+| `3D-QueryChurn-2k` | `extended` | 18.12 / 6.55 | FAIL | 7.55 / 2.96 | 8.49 / 3.58 | **3.53 / 2.36** |
+| `3D-RagdollPile-100` | `extended` | **7.99 / 3.74** | FAIL | FAIL | FAIL | FAIL |
+| `3D-WakeStorm-20k`† | `extended` | 23.21 / 7.42 | 19.64 / 7.35 | 20.32 / 6.96 | FAIL | **18.25 / 5.52** |
 
-| 负载 | Baryx | PhysX | Rapier | Jolt | Box3D / Box2D |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-Raycast-50k` | **255.3** | 489.5 | 592.9 | 728.0 | 818.8 |
-| `3D-RayMesh-128k` | 517.8 | **299.9** | 599.9 | 454.3 | 615.2 |
-| `3D-CapsuleSweep-50k` | 800.7 | **717.9** | 1605.3 | 1006.8 | 1026.3 |
-| `3D-BoxOverlap-50k` | **250.7** | 520.0 | 506.7 | 1625.6 | 918.4 |
-| `2D-Raycast-10k` | **201.5** | — | 340.8 | — | 402.0 |
-| `2D-CapsuleSweep-10k` | **305.2** | — | 678.6 | — | 694.3 |
-| `2D-BoxOverlap-10k` | **129.2** | — | 184.4 | — | 473.9 |
+† `3D-WakeStorm-20k` 首次唤醒步耗时（1T / 8T）：Baryx `52.07 / 35.18 ms`、PhysX `50.04 / 49.26 ms`、Rapier3D `61.78 / 48.73 ms`、Box3D `37.09 / 20.73 ms`。在 `3D-Sleeping-50k` 中，Baryx 速度分别为 PhysX 的 1.51 倍和 Jolt 的 1.56 倍；在 `3D-CCD-Wall` 中，Baryx 比 PhysX 快 1.76 倍且零穿透。
 
-### 3D 仿真（每步 p50，ms，1T / 8T）
+## 2D 仿真（每步 p50，ms，1T / 8T）
 
-成对数值按 1T / 8T 排列，休眠和 CCD 仅列 1T。破折号表示未列出数据，加粗表示表中通过验证的最快成绩。
+成对数值按 1T / 8T 中位步进耗时排列，`2D-Sleeping-10k`、`2D-CCD-Wall` 与 `2D-SmallScene-100` 仅运行 1T。
 
-| 负载 | Baryx | PhysX | Rapier | Jolt | Box3D |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-OneIsland-4k` | **4.49 / 1.50** | FAIL | 19.55 / 4.00 | FAIL | 20.72 / 3.85 |
-| `3D-JointGrid-10k` | **12.22 / 4.25** | FAIL | FAIL | FAIL | 47.55 / 119.81 |
-| `3D-Pyramid-5k` | 13.90 / 4.00 | **10.51** / 3.30 | — / 4.86 | — / 4.07 | 10.59 / **2.65** |
-| `3D-Stacks-5k` | **7.75 / 2.16** | FAIL | FAIL | FAIL | FAIL |
-| `3D-Sleeping-50k` | 0.330 | 0.55 | FAIL | 0.87 | **0.21** |
-| `3D-ManyIslands-4k` | 5.15 / 1.54 | — / 1.36 | — / 1.96 | — / **1.29** | — / 34.91 |
-| `3D-MeshDrop-4k` | 13.81 / 3.07 | 8.32 / 2.50 | 8.17 / 3.04 | FAIL | **3.22 / 0.84** |
-| `3D-MixedMesh-2k` | **27.14 / 7.80** | FAIL | FAIL | FAIL | FAIL |
-| `3D-RainChurn-2k` | **3.27 / 1.32** | FAIL | FAIL | FAIL | 4.69 / 1.50 |
-| `3D-HeavyOnLight-100` | **0.579 / 0.412** | FAIL | FAIL | FAIL | FAIL |
-| `3D-CCD-Wall` | 31.31 | 31.27 | FAIL | **10.71** | 17.48 |
+| 负载 | 套件 | Baryx 0.8 | Rapier2D 0.36.1 | Box2D 3.3.0 |
+| --- | :---: | ---: | ---: | ---: |
+| `2D-JointGrid-10k` | `core` | **2.74 / 0.96** | FAIL | 5.54 / 1.55 |
+| `2D-Pyramid-500` | `core` | 0.294 / 0.267 | 0.341 / 0.318 | **0.173 / 0.077** |
+| `2D-Sleeping-10k` | `core` | 0.069 | FAIL | **0.050** |
+| `2D-HeavyOnLight-100` | `core` | **0.167 / 0.192** | FAIL | FAIL |
+| `2D-RainChurn-1k` | `core` | **1.69 / 1.53** | FAIL | FAIL |
+| `2D-Tumbler-1k` | `core` | **4.13 / 3.79** | FAIL | FAIL |
+| `2D-CCD-Wall` | `core` | **13.78** | FAIL | FAIL |
+| `2D-ConvexPolyPile-2k` | `extended` | 2.18 / 1.49 | 1.71 / 1.05 | **0.57 / 0.37** |
+| `2D-SmallScene-100` | `extended` | 0.041 | 0.055 | **0.015** |
 
-在 `3D-Sleeping-50k` 中，Baryx 速度分别为 PhysX 的 1.67 倍和 Jolt 的 2.64 倍。在 v0.8 CI 实测中，`3D-CCD-Wall`、`3D-RayMesh-128k` 与 `3D-CapsuleSweep-50k` 的耗时进一步大幅下降（见上方 v0.8 亮点表）。
+## 玩法扩展、持久化与长时压测（`E1–E15`、`V1`，1T）
 
-### 2D 仿真（每步 p50，ms，1T / 8T）
-
-| 负载 | Baryx | Rapier | Box2D |
-| --- | ---: | ---: | ---: |
-| `2D-JointGrid-10k` | **3.24 / 1.32** | FAIL | 6.18 / 1.48 |
-| `2D-Pyramid-500` | 0.355 / 0.247 | 0.37 / 0.41 | **0.13 / 0.09** |
-| `2D-Sleeping-10k` | 0.083 | FAIL | **0.04** |
-| `2D-HeavyOnLight-100` | **0.184 / 0.225** | FAIL | FAIL |
-| `2D-CCD-Wall` | 33.14 | FAIL | **6.68** |
-
-## 玩法扩展、持久化与长时压测（`E1–E15`、`V1`，单线程）
-
-基于真实 `World3d` 与扩展模块的端到端全规模负载（`ubuntu-latest`，`--suite extensions --scale full`）**16 / 16 全部 PASS**，所有运行时仿真负载（`E1–E8`、`E11–E15`）保持 **0 稳态堆分配** 与 0 比特精确回滚重放：
+基于真实 `World3d` 的全规模扩展负载（Windows i7-11700，`--suite extensions --scale full`）**16 / 16 全部 PASS**，全部 13 项运行时仿真负载（`E1–E8`、`E11–E15`）保持 **0 稳态堆分配**与比特级精确回滚重放：
 
 | 编号 | 测试负载 | 门禁 | p50 / p99 ms | 稳态分配 | 关键验证指标 |
 | --- | --- | :---: | ---: | ---: | --- |
-| `E1` | 256 个 `CharacterVirtual3d` 攀爬阶梯与斜坡 | PASS | 2.56 / 3.69 | **0** | 宿主持有 `RollbackParticipant`，穿透 0.000 mm |
-| `E2` | 24 辆载具（轮式、摩托与履带车静止起步） | PASS | 4.45 / 4.75 | **0** | 世界持有 `VEH3` v1 `UserConstraint3d`，三类载具全过 |
-| `E3` | 24 个对象池布娃娃（被动坠落 vs `ActiveDrive`） | PASS | 5.80 / 6.26 | **0** | 零影子铰接树，宿主持有 `RollbackParticipant` |
-| `E4` | 900 质点 XPBD 布料帘幕（`baryx-softbody`） | PASS | 1.22 / 1.26 | **0** | AVX2 布料求解核，0 稳态分配 |
-| `E5` | 1,296 四面体 Neo-Hookean FEM 弹性软体 | PASS | 3.57 / 3.67 | **0** | `0` 次翻转，扫掠 OBB 面片 CCD |
-| `E6` | 4 片布料 + 刚体落球双向耦合 + CoW 回滚 | PASS | 0.853 / 1.15 | **0** | 含偏心解析 Sphere-vs-Triangle 快路径，`0` 回放偏差 |
-| `E7` | 64 个漂浮刚体（`BuoyancySurface3d`） | PASS | 1.51 / 4.99 | **0** | 吃水误差 `2.64e-7`，被动阻尼增益 `0.0 J` |
-| `E8` | 18 块桥板可断裂吊桥（24 次断裂 + 回滚） | PASS | 0.140 / 0.293 | **0** | 精确复现断裂帧回放 |
-| `E9` | 离线纯 Rust `baryx-vhacd`（拱门/U 形/座椅/圆环） | PASS | 3.46 / 79.92 | 离线烘焙 | 拱门/U 形/座椅 100% 凹度消减，SAT 级凸包 |
-| `E10` | `BARYXWLD` v1 二进制存读档（256 刚体 + 布料） | PASS | 0.976 / 1.65 | 存/读档 | 编码 **314.5 MiB/s**、解码 **240.5 MiB/s**（`185.8 KiB`），`0` 差异/偏差 |
-| `E11` | 二次元双层裙摆与 Cosserat 双马尾 | PASS | 1.76 / 2.11 | **0** | `0` 身体/层间穿模，`0` 回放偏差 |
-| `E12` | 载具 Pacejka / 空动 / ABS + 碎石路 | PASS | 0.452 / 0.592 | **0** | 完整回滚与路面材质表一致 |
-| `E13` | 主动 `PhysicsControl` 铰接布娃娃 + RNEA/IK | PASS | 3.40 / 3.47 | **0** | 原生铰接闭环（`loop_sep 9.28 mm`），`0` 回放偏差 |
-| `E14` | 36 槽深度回滚环（`RollbackRing`） | PASS | 1.39 / 1.40 | **0** | `0` 次 `CapacityExceeded`，`0` 回放偏差 |
-| `E15` | 核心特性综合演练 | PASS | 0.073 / 0.124 | **0** | 拉取步进、材质组合器、径向爆炸、高速撞击事件 |
-| `V1` | `baryx-vhacd` `MeshCut` vs `Voxel` 质量门禁 | PASS | 5.45 / 369.93 | 离线烘焙 | `0` 误穿孔命中，`BARYXVHC` 缓存往返一致 |
+| `E1` | 256 个 `CharacterVirtual3d` 攀爬阶梯与斜坡 | PASS | 3.68 / 6.03 | **0** | 穿透与漂移 `0.000 mm`，爬升 `0.997 m` |
+| `E2` | 24 辆载具（轮式、摩托与履带车静止起步） | PASS | 5.46 / 6.60 | **0** | 世界持有 `UserConstraint3d` 载具，`min_up 0.999`，三类全过 |
+| `E3` | 24 个对象池布娃娃（被动坠落 vs `ActiveDrive`） | PASS | 5.61 / 7.41 | **0** | 锚点误差 `14.0 mm`，主动驱动误差 `0.037 rad` |
+| `E4` | 900 质点 XPBD 布料帘幕（`baryx-softbody`） | PASS | 1.13 / 1.65 | **0** | AVX2 布料求解核，最大应变 `1.12%` |
+| `E5` | 1,296 四面体 Neo-Hookean FEM 弹性软体 | PASS | 3.42 / 4.33 | **0** | `0` 次翻转，最大体积漂移 `0.078%` |
+| `E6` | 4 片布料 + 刚体落球双向耦合 + CoW 回滚 | PASS | 0.814 / 1.78 | **0** | 穿透 `0.000 mm`，`0` 回放偏差 |
+| `E7` | 64 个漂浮刚体（`BuoyancySurface3d`） | PASS | 1.34 / 4.22 | **0** | 吃水误差 `2.64e-7`，被动阻尼增益 `0.0 J` |
+| `E8` | 18 块桥板可断裂吊桥（24 次断裂 + 回滚） | PASS | 0.186 / 0.371 | **0** | 精确复现断裂帧（`tick 24`）回放 |
+| `E9` | 离线纯 Rust `baryx-vhacd`（拱门/U 形/座椅/圆环） | PASS | 3.71 / 84.49 | 离线烘焙 | 拱门/U 形/座椅 `100%`、圆环 `99.3%` 凹度消减 |
+| `E10` | `BARYXWLD` 二进制存读档（256 刚体 + 布料） | PASS | 1.17 / 1.68 | 存/读档 | 编码 **330.0 MiB/s**、解码 **255.1 MiB/s**（`185,788 B`），`0` 差异/偏差 |
+| `E11` | 二次元双层裙摆与 Cosserat 双马尾 | PASS | 1.82 / 2.51 | **0** | `0` 身体/层间穿模，`0` 回放偏差 |
+| `E12` | 载具 Pacejka / 空动 / ABS + 碎石路 | PASS | 0.412 / 0.791 | **0** | `160` 碎石接触、`18` 次 ABS 介入，`0` 回放偏差 |
+| `E13` | 主动 `PhysicsControl` 铰接布娃娃 + RNEA/IK | PASS | 2.68 / 4.25 | **0** | 闭环分离 `9.28 mm`、IK 误差 `0.045 mm`，`0` 回放偏差 |
+| `E14` | 36 槽深度回滚环（`RollbackRing`） | PASS | 1.41 / 2.05 | **0** | `0` 容量错误、`256` 帧重放校验，`0` 回放偏差 |
+| `E15` | 核心特性综合演练 | PASS | 0.081 / 0.168 | **0** | 路径误差 `0.13 mm`，确定性爆炸与撞击事件，`0` 回放偏差 |
+| `V1` | `baryx-vhacd` `MeshCut` vs `Voxel` 质量门禁 | PASS | 6.05 / 364.90 | 离线烘焙 | `0` 误穿孔命中、`14` 实体探针命中，`BARYXVHC` 往返一致 |
 
-长时浸泡门禁（`--soak b1 b5 b6`）**3 / 3 全绿**：`b1` 3,600 帧 5k 金字塔（p50 `3.65 ms` / p99 `5.25 ms`、`1.00 mm` 穿透、`0.0000000 m` Z 扩散）、`b5` 50k 休眠/唤醒（p50 `0.350 ms`，**活跃树与休眠树全量 BVH 重建均为 `0` 次**），以及 `b6` 3,600 帧 10k 关节网格（p50 `7.03 ms` / p99 `9.24 ms`，`3.56 mm` RMS / `8.67 mm` 最大锚点误差）。
+长时浸泡门禁（`--soak b1 b5 b6`）在物理精度与性能两项指标上 **3 / 3 全部 PASS**：`b1` 8T 3,600 帧 5k 金字塔（p50 `4.55 ms` / p99 `5.85 ms`、最终穿透 `2.00 mm`、尾部漂移 `0.16 mm`、`0.0000000 m` Z 扩散）、`b5` 1T 50k 休眠 + 200 唤醒（p50 `0.386 ms` / p99 `0.843 ms`，**活跃树与休眠树全量 BVH 重建均为 `0` 次**），以及 `b6` 8T 3,600 帧 10k 关节网格（p50 `5.76 ms` / p99 `7.52 ms`、`3.56 mm` RMS / `8.67 mm` 最大锚点误差）。
 
 ## Verim 数学库（`verim-bench`）
 
-批处理模式下的每项中位耗时 **ns**（3 次运行中位数，每轮 11 轮 × 32 批 × 16,384 项，Intel Core i7-11700 Windows x86-64 AVX2，Rust 1.100.0，Release + thin LTO，与 [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) 保持同步）。跨指令集比特一致（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`）已在 Windows x86-64、Apple Silicon `aarch64` 与 `wasm32-wasip1 +simd128` 三平台实机校验通过（`parity_f32 = 0x3c70ddd09aecfda7`，`parity_f64 = 0xaa2e6373e1605cbe`）。
+批处理模式下的每项中位耗时 **ns**（11 轮 × 32 批 × 16,384 项，Intel Core i7-11700 Windows x86-64 AVX2，Rust 1.100.0，MSVC Release）。跨指令集比特一致（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`）在 `f32` 与 `f64` 语料上校验通过（`parity = true`）。
 
 ### 线性代数（`f32`，批处理）
 
@@ -112,38 +120,40 @@ GitHub Actions `ubuntu-latest`（`x86_64`，Rust 1.100.0）Release 实测结果�
 
 | 计算核（`f32`） | `verim`（ns/op） | `glam 0.34.4` | `nalgebra 0.35.0` | 核心亮点 |
 | --- | ---: | ---: | ---: | --- |
-| `Vec3::normalize_or_zero` | `1.574` | `1.505` | — | 溢出与次正规数安全 |
-| `Quat` 乘法 + 旋转 `Vec3` | **`3.006`** | `4.837` | `2.645` | **比 `glam` 快 1.61×** |
-| `Quat::slerp` | `23.096` | `18.179` | `29.898` | **比 `nalgebra` 快 1.29×**，单次 `sin_cos`，零 `libm` |
-| `Mat4` 乘法 | `4.735` | `3.787` | `8.039` | **比 `nalgebra` 快 1.70×** |
-| `Mat4` 求逆（`inverse_or_zero`） | **`9.952`** | `7.245` | `36.136` | **比 `nalgebra` 快 3.63×** |
+| `Vec3::normalize_or_zero` | `3.055` | `1.513` | — | 溢出与次正规数安全 |
+| `Vec3` 点积 + 叉积 + `normalize_or_zero` | `5.271` | `2.232` | `2.682` | 跨指令集比特一致 |
+| `Quat` 乘法 + 旋转 `Vec3` | `3.372` | `5.121` | `2.800` | **比 `glam` 快 1.52×** |
+| `Quat::slerp` | `23.168` | `19.227` | `27.345` | **比 `nalgebra` 快 1.18×**，零 `libm` |
+| `Mat4` 乘法 | **`4.454`** | `6.482` | `7.085` | **比 `glam` 快 1.46×**、**比 `nalgebra` 快 1.59×** |
+| `Mat4` 求逆（`inverse_or_zero`） | `9.683` | `9.478` | `32.773` | **比 `nalgebra` 快 3.38×**，`f64` 回退保护 |
 
 ### 确定性超越函数（`f32`，`verim` 对比 `simba 0.10.2` 与 `std`）
 
-| 计算核（`f32`） | verim 标量 | Scalar4 | SSE2（4×） | AVX2（8×） | `simba` wide | `simba + libm_force` | `std` |
+| 计算核（`f32`） | verim 标量 | Scalar4 | SSE2（4×） | AVX2（8×） | `simba` wide | `std` | 最大 ULP |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `sin_cos` | `7.114` | `4.079` | `2.064` | **`1.029`** | `2.212` | `15.788` | `12.750` |
-| `atan2` | `1.838` | `1.937` | `1.958` | **`0.992`** | `15.337` | `18.895` | `16.019` |
-| `exp` | `1.444` | `1.548` | `1.642` | **`1.184`** | `2.693` | `4.755` | `2.762` |
-| `ln` | `1.937` | `1.521` | `1.812` | **`1.365`** | `3.076` | `4.003` | `3.155` |
-| `powf` | `11.859` | `5.041` | `5.496` | **`2.831`** | `7.606` | `50.047` | `7.320` |
+| `sin_cos` | `6.479` | `3.833` | `1.730` | **`1.235`** | `2.027` | `12.024` | `1` |
+| `atan2` | `1.740` | `1.959` | `1.709` | **`1.449`** | `16.512` | `16.238` | `2` |
+| `exp` | `1.467` | `1.801` | `1.495` | **`1.143`** | `2.456` | `3.859` | `1` |
+| `ln` | `1.879` | `2.123` | `2.047` | **`1.237`** | `2.761` | `2.911` | `1` |
+| `powf` | `11.806` | `4.928` | `5.004` | **`2.487`** | `6.777` | `6.701` | `1` |
 
 ### 双精度几何（`Simd64`，千万级坐标中心）与四元数网络量化（`verim::quant`）
 
 | `f64` 计算核 | Scalar2 | SSE2（2×） | AVX2（4×） | 量化格式 | 打包（ns/op） | 解包（ns/op） |
 | --- | ---: | ---: | ---: | --- | ---: | ---: |
-| `f64` distance（dot + sqrt） | `0.980` | `1.043` | **`0.828`** | `pack/unpack_quat_smallest_three_u32`（4 B） | **`11.372`** | **`7.601`** |
-| `f64` `slab_aabb` | `1.511` | `1.668` | **`0.849`** | `pack/unpack_quat_smallest_three_u64`（8 B） | **`10.594`** | **`7.778`** |
+| `f64` distance（dot + sqrt） | `1.311` | `1.172` | **`0.762`** | `pack/unpack_quat_smallest_three_u32`（4 B） | **`10.755`** | **`7.861`** |
+| `f64` `slab_aabb` | `1.503` | `1.521` | **`0.807`** | `pack/unpack_quat_smallest_three_u64`（8 B） | **`9.731`** | **`7.321`** |
 
 ## 复现对比基准
 
-1. 指定外部 Cargo target 目录，并在空闲 CPU 上逐个单独运行以下 Release 进程（可选 PhysX 构建需本机配备 C++ 工具链）：
+1. 指定外部 Cargo target 目录，并在空闲 CPU 上逐个单独运行以下 Release 进程（`--suite all` 运行全部 40 项场景，`--suite core` 仅运行 26 项核心场景；可选 PhysX 构建需本机配备 C++ 工具链）：
 
 ```sh
 cargo run --locked --release --manifest-path bench/Cargo.toml --all-features -- --suite extensions --scale full
+cargo run --locked --release --manifest-path bench/Cargo.toml --all-features -- --soak b1 b5 b6
 cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench
-cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --suite core --engine all
-cargo run --locked --release --manifest-path bench/compare/Cargo.toml --features physx --bin physics-compare -- --suite core --engine physx
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --suite all --engine all --json
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --features physx --bin physics-compare -- --suite all --engine physx --json
 ```
 
 2. 对于 C/C++ 原生对比引擎，请按[原生源码准备说明](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md#build-and-run)提供 Jolt、Box3D 与 Box2D 源码检出，然后构建并导出 JSON：
@@ -152,9 +162,9 @@ cargo run --locked --release --manifest-path bench/compare/Cargo.toml --features
 $build = Join-Path $env:CARGO_TARGET_DIR native
 cmake -S bench/compare-native -B $build -DCROSS_PLATFORM_DETERMINISTIC=ON
 cmake --build $build --config Release --parallel
-& "$build/Release/jolt_bench.exe" --suite core --json
-& "$build/Release/box3d_bench.exe" --suite core --json
-& "$build/Release/box2d_bench.exe" --suite core --json
+& "$build/Release/jolt_bench.exe" --suite all --json
+& "$build/Release/box3d_bench.exe" --suite all --json
+& "$build/Release/box2d_bench.exe" --suite all --json
 ```
 
-3. 使用 `python bench/compare/tools/report.py` 汇总 JSON 报告；传入 `--soak` 可切换为 300 帧预热与 1,800 帧长时压测。关于跨指令集一致性校验日志，另请参阅[跨指令集确定性](/baryx/zh-cn/determinism/cross-isa-determinism/)。
+3. 使用 `python bench/compare/tools/report.py` 汇总 JSON 报告（可将 `--suite all` 替换为 `--suite core` 仅运行 26 项核心负载）。关于跨指令集一致性校验日志，另请参阅[跨指令集确定性](/baryx/zh-cn/determinism/cross-isa-determinism/)。

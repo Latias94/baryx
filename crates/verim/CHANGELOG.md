@@ -6,6 +6,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.4.4] - 2027-01-02
+
 ### Changed
 
 - **Guaranteed AVX2 kernel inlining (`verim::simd`)**: Eliminated internal vector closures in the `transcendental` and `parity` SIMD kernels for guaranteed AVX2 inlining, with zero public API changes.
@@ -86,7 +88,8 @@ Initial standalone release of `verim` (`#![no_std]`, zero mandatory dependencies
 - **5-backend bit-exact `Simd` abstraction**: Added `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128` backends with zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`, software subnormal flush at `1e-20`, transcendental kernels, `DeterministicFpGuard`, and `parity_digest`.
 - **Network quantization**: Added smallest-three quaternion packing (`pack_quat_smallest_three_u32` / `u64`), bounded uniform grids (`quantize_u16`, `quantize_u32`, `quantize_unit_i16`), and `pack_vec3_u16`.
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/verim-v0.4.3...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/verim-v0.4.4...HEAD
+[0.4.4]: https://github.com/Latias94/baryx/compare/verim-v0.4.3...verim-v0.4.4
 [0.4.3]: https://github.com/Latias94/baryx/compare/verim-v0.4.2...verim-v0.4.3
 [0.4.2]: https://github.com/Latias94/baryx/compare/verim-v0.4.1...verim-v0.4.2
 [0.4.1]: https://github.com/Latias94/baryx/compare/v0.4.0...verim-v0.4.1

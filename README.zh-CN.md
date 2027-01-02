@@ -117,84 +117,81 @@ fn main() -> Result<(), PhysicsError> {
 
 ## 基准测试
 
-Baryx v0.8 在核心仿真中达到 **34 / 34 PASS**、空间查询 **7 / 7 PASS**、全规模扩展 **16 / 16 PASS** 且运行时稳态零堆分配。全部场景均采用默认求解器参数、统一 C17 夹具与独立的 `f64` 稳定性验证器（`FAIL` 表示未过稳定性门禁，耗时越低越快）。
+以下全部结果均使用[对比框架](https://github.com/Latias94/baryx/tree/main/bench/compare)在空闲 Intel Core i7-11700（8C/16T，AVX2，Windows 11 x64，Rust 1.100.0，MSVC Release；Jolt 5.7.0 开启 `CROSS_PLATFORM_DETERMINISTIC=ON`）上实测。全部场景采用默认求解器参数、统一 C17 夹具与独立的 `f64` 稳定性验证器（`FAIL` 表示未过稳定性门禁，耗时越低越快）。所有运行均保持默认 `SolverConfig::enable_kinematic_containment = true`，为滚筒和压碎机提供 CCD 后的有界防穿出投影；开放式移动平台可将其关闭以获取更高吞吐。
 
-### v0.8 稳定性与吞吐亮点
+### 稳定性汇总（七引擎对比）
 
-- **稳定性里程碑（Windows i7-11700 与 `ubuntu-latest` CI）**：`physics-compare --suite core` 通过数由 v0.7 的 **28 / 34** 升至 **34 / 34（100% PASS）**，空间查询保持 **7 / 7 PASS**，确定性 `3D-MixedMesh-2k` 收尾穿透由 `12.19 mm` 降至 `6.80 mm`。
-- **空间查询与高速 CCD（`ubuntu-latest` CI，1T）**：`3D-RayMesh-128k` 达 **210.3 ns/次**（比 Rapier3D 的 `500.6 ns` 快 `2.38×`），`3D-CapsuleSweep-50k` 达 **505.1 ns/次**（比 Rapier3D 的 `1777.3 ns` 快 `3.52×`），`3D-CCD-Wall` 为 **13.39 ms**，`2D-CCD-Wall` 为 **12.71 ms**。
-- **扩展与小场景**：在 `ubuntu-latest` CI 上，`E1–E15, V1` 全部 **16 / 16 PASS** 且所有运行时负载维持 **0 稳态分配**（`E1` 256 角色 `2.56 ms`、`E2` 24 载具 `4.45 ms`、`E3` 24 布娃娃 `5.80 ms`、`E4` 布料 `1.22 ms`、`E10` `BARYXWLD` `314.5 / 240.5 MiB/s`、`E11` 二次元长发/裙 `1.76 ms`、`E14` 36 槽回滚 `1.39 ms`）；`2D-SmallScene-100` 在 Windows i7-11700 上耗时 **0.069 ms**。
-
-### 七引擎基线（v0.7，Windows i7-11700）
-
-下表记录基于[对比框架](https://github.com/Latias94/baryx/tree/main/bench/compare)在空闲 Intel Core i7-11700（8C/16T，AVX2，Windows 11 x64，Rust 1.100.0，MSVC Release；Jolt 5.7.0 开启 `CROSS_PLATFORM_DETERMINISTIC=ON`）测得的 v0.7 七引擎基线。该基线上 Baryx 核心仿真通过 **28 / 34**（Box3D/Box2D、PhysX、Rapier、Jolt 通过 6–10 / 34）、空间查询通过 **7 / 7**；v0.8 已攻克剩余三项场景（`3D-Tumbler-2k`、`2D-Tumbler-1k`、`2D-RainChurn-1k`）达成 **34 / 34**。
-
-所有运行均启用默认的 `SolverConfig::enable_kinematic_containment = true`，为滚筒和压碎机提供 CCD 后的有界防穿出投影。开放式移动平台可设为 `false` 以跳过该投影获取更高吞吐。
-
-### 空间查询（1T，ns/次，七引擎基线）
-
-| 负载 | Baryx 0.7 | PhysX | Rapier | Jolt | Box3D / Box2D |
+| 套件 | Baryx 0.8 | Box3D / Box2D | Rapier | PhysX（3D） | Jolt（3D） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-Raycast-50k` | **255.3** | 489.5 | 592.9 | 728.0 | 818.8 |
-| `3D-RayMesh-128k` | 517.8 | **299.9** | 599.9 | 454.3 | 615.2 |
-| `3D-CapsuleSweep-50k` | 800.7 | **717.9** | 1605.3 | 1006.8 | 1026.3 |
-| `3D-BoxOverlap-50k` | **250.7** | 520.0 | 506.7 | 1625.6 | 918.4 |
-| `2D-Raycast-10k` | **201.5** | — | 340.8 | — | 402.0 |
-| `2D-CapsuleSweep-10k` | **305.2** | — | 678.6 | — | 694.3 |
-| `2D-BoxOverlap-10k` | **129.2** | — | 184.4 | — | 473.9 |
+| 空间查询（核心，7 项） | **7 / 7** *（7/7 第 1）* | 7 / 7 | 7 / 7 | 4 / 4 | 4 / 4 |
+| 空间查询（全量，9 项） | **9 / 9** *（8/9 第 1）* | 9 / 9 | 9 / 9 | 5 / 6 | 6 / 6 |
+| 3D 核心仿真（22 项） | **22 / 22** | 11 / 22 | 8 / 22 | 8 / 22 | 6 / 22 |
+| 2D 核心仿真（12 项） | **12 / 12** | 5 / 12 | 2 / 12 | — | — |
+| **合并核心仿真（34 项）** | **34 / 34（100%）** | 16 / 34 | 10 / 34 | 8 / 22 | 6 / 22 |
+| 全量 40 场景仿真（57 次运行） | **55 / 57** | 31 / 57 | 29 / 57 | 18 / 42 | 16 / 42 |
 
-### 精选仿真（每步 p50，ms，七引擎基线）
+在全部 40 个场景（涵盖 1T 与 8T 的 57 次仿真运行）中，Baryx 通过 **55 / 57**——仅 1T 与 8T 的 `3D-ConvexHullPile-2k` 未过，且全部五款 3D 引擎在该场景均超过 `2 m/s` 滚动速度门禁。
 
-成对数值按 `1T / 8T` 排列（休眠与 CCD 行仅列 `1T`），破折号表示未列出数据。加粗表示表中通过验证的最快成绩。
+### 空间查询（1T，ns/次）
+
+| 负载 | Baryx 0.8 | PhysX | Rapier | Jolt | Box3D / Box2D |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `3D-Raycast-50k` *（核心）* | **231.3** | 423.7 | 301.1 | 410.9 | 722.1 |
+| `3D-RayMesh-128k` *（核心）* | **224.1** | 290.9 | 344.2 | 419.6 | 552.9 |
+| `3D-CapsuleSweep-50k` *（核心）* | **577.8** | 696.3 | 1426.5 | 794.5 | 1016.0 |
+| `3D-BoxOverlap-50k` *（核心）* | **170.0** | 412.2 | 428.6 | 1236.5 | 905.3 |
+| `2D-Raycast-10k` *（核心）* | **207.0** | — | 404.8 | — | 532.1 |
+| `2D-CapsuleSweep-10k` *（核心）* | **221.9** | — | 741.8 | — | 659.0 |
+| `2D-BoxOverlap-10k` *（核心）* | **146.3** | — | 229.0 | — | 351.1 |
+| `3D-RayDiagonal-50k` | **292.7** | FAIL | 360.5 | 328.1 | 917.9 |
+| `3D-RayMeshDiag-128k` | 455.7 | **333.6** | 642.4 | 426.4 | 488.2 |
+
+Baryx 在核心查询中 **7 / 7** 居首、全量查询 **8 / 9** 居首——在 `3D-RayMesh-128k`（`224.1` vs `290.9 ns`，较 v0.7 降 `-56.7%`）与 `3D-CapsuleSweep-50k`（`577.8` vs `696.3 ns`，较 v0.7 降 `-27.8%`）上超越 PhysX，`3D-BoxOverlap-50k` 降至 `170.0 ns`（较 v0.7 降 `-32.2%`）。
+
+### 精选仿真（每步 p50，ms）
+
+成对数值按 `1T / 8T` 排列（休眠、小场景与 CCD 行仅列 `1T`）。加粗表示表中通过验证的最快成绩。
 
 #### 3D 仿真
 
-| 负载 | Baryx 0.7 | PhysX | Rapier | Jolt | Box3D |
+| 负载 | Baryx 0.8 | PhysX | Rapier | Jolt | Box3D |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-OneIsland-4k` | **4.49 / 1.50** | FAIL | 19.55 / 4.00 | FAIL | 20.72 / 3.85 |
-| `3D-JointGrid-10k` | **12.22 / 4.25** | FAIL | FAIL | FAIL | 47.55 / 119.81 |
-| `3D-Pyramid-5k` | 13.90 / 4.00 | **10.51** / 3.30 | — / 4.86 | — / 4.07 | 10.59 / **2.65** |
-| `3D-Stacks-5k` | **7.75 / 2.16** | FAIL | FAIL | FAIL | FAIL |
-| `3D-Sleeping-50k` | 0.330 | 0.55 | FAIL | 0.87 | **0.21** |
-| `3D-ManyIslands-4k` | 5.15 / 1.54 | — / 1.36 | — / 1.96 | — / **1.29** | — / 34.91 |
-| `3D-MeshDrop-4k` | 13.81 / 3.07 | 8.32 / 2.50 | 8.17 / 3.04 | FAIL | **3.22 / 0.84** |
-| `3D-MixedMesh-2k` | **27.14 / 7.80** | FAIL | FAIL | FAIL | FAIL |
-| `3D-RainChurn-2k` | **3.27 / 1.32** | FAIL | FAIL | FAIL | 4.69 / 1.50 |
-| `3D-HeavyOnLight-100` | **0.579 / 0.412** | FAIL | FAIL | FAIL | FAIL |
-| `3D-CCD-Wall` | 31.31 | 31.27 | FAIL | **10.71** | 17.48 |
+| `3D-ManyIslands-4k` | 5.34 / **1.11** | 4.26 / 1.33 | 4.90 / 1.78 | **4.25** / 1.15 | 4.71 / 1.37 |
+| `3D-OneIsland-4k` | **4.92 / 1.35** | FAIL | 18.25 / 2.83 | FAIL | 15.98 / 3.04 |
+| `3D-JointGrid-10k` | **11.12 / 3.82** | FAIL | FAIL | FAIL | 15.93 / 4.08 |
+| `3D-Pyramid-5k` | 14.32 / 4.15 | 9.90 / 2.44 | 14.05 / 3.96 | 14.85 / 3.56 | **5.18 / 1.95** |
+| `3D-Stacks-5k` | **7.48 / 2.42** | FAIL | FAIL | FAIL | FAIL |
+| `3D-Sleeping-50k` | 0.335 | 0.508 | FAIL | 0.524 | **0.104** |
+| `3D-MeshDrop-4k` | 10.38 / 2.83 | 4.83 / 1.90 | 5.92 / 2.22 | FAIL | **2.45 / 0.82** |
+| `3D-MixedMesh-2k` | **18.47 / 5.85** | FAIL | FAIL | FAIL | FAIL |
+| `3D-IrregularTerrain-2k` | 18.48 / 4.76 | FAIL | 11.05 / 3.68 | **5.66 / 1.47** | FAIL |
+| `3D-RainChurn-2k` | **3.19 / 1.15** | FAIL | FAIL | FAIL | FAIL |
+| `3D-HeavyOnLight-100` | **0.622 / 0.324** | FAIL | FAIL | FAIL | FAIL |
+| `3D-RagdollPile-100` | **7.99 / 3.74** | FAIL | FAIL | FAIL | FAIL |
+| `3D-CCD-Wall` | 15.02 | 26.48 | FAIL | **11.41** | FAIL |
 
-上表为套件成绩；Windows i7-11700 单独运行时，`3D-MeshDrop-4k` 为 **11.08 / 2.42 ms**（零逃逸），`3D-MixedMesh-2k` 为 **24.09 / 7.20 ms**。在 `3D-Sleeping-50k` 中，Baryx 分别为 PhysX 的 1.67 倍与 Jolt 的 2.64 倍。
+`3D-MixedMesh-2k` 作为唯一通过验证的引擎，收尾穿透降至 `6.80 mm`（v0.7 为 `12.19 mm`）；`3D-CCD-Wall` 较 v0.7 提速 `-52.0%`（`15.02` vs `31.31 ms`）；`3D-ManyIslands-4k` 8T（`1.11 ms`）在五款 3D 引擎中排名第 1。
 
 #### 2D 仿真
 
-| 负载 | Baryx 0.7 | Rapier | Box2D |
+| 负载 | Baryx 0.8 | Rapier | Box2D |
 | --- | ---: | ---: | ---: |
-| `2D-JointGrid-10k` | **3.24 / 1.32** | FAIL | 6.18 / 1.48 |
-| `2D-Pyramid-500` | 0.355 / 0.247 | 0.37 / 0.41 | **0.13 / 0.09** |
-| `2D-Sleeping-10k` | 0.083 | FAIL | **0.04** |
-| `2D-HeavyOnLight-100` | **0.184 / 0.225** | FAIL | FAIL |
-| `2D-CCD-Wall` | 33.14 | FAIL | **6.68** |
+| `2D-JointGrid-10k` | **2.74 / 0.96** | FAIL | 5.54 / 1.55 |
+| `2D-Pyramid-500` | 0.294 / 0.267 | 0.341 / 0.318 | **0.173 / 0.077** |
+| `2D-Sleeping-10k` | 0.069 | FAIL | **0.050** |
+| `2D-SmallScene-100` | 0.041 | 0.055 | **0.015** |
+| `2D-HeavyOnLight-100` | **0.167 / 0.192** | FAIL | FAIL |
+| `2D-RainChurn-1k` | **1.69 / 1.53** | FAIL | FAIL |
+| `2D-Tumbler-1k` | **4.13 / 3.79** | FAIL | FAIL |
+| `2D-CCD-Wall` | **13.78** | FAIL | FAIL |
 
-### 全量扩展、持久化与长时压测（`baryx-bench`，**16 / 16 PASS**）
+`2D-CCD-Wall` 较 v0.7 提速 `-58.4%`（`13.78` vs `33.14 ms`）且是唯一通过验证的 2D 引擎；`2D-JointGrid-10k`（`2.74 / 0.96 ms`）在 1T 下比 Box2D 快 `2.02×`，8T 下快 `1.62×`。
 
-全部 16 项全规模门禁（`--suite extensions --scale full`）在 `ubuntu-latest` CI 上均通过，全部运行时扩展负载（`E1–E8`、`E11–E15`）维持 **0 稳态堆分配** 与跨 ISA / 1–16 线程 0 比特偏差：
+### 扩展、长时压测与独立数学库 `verim`
 
-- **玩法与柔体运行时（`ubuntu-latest` CI，`p50 ms`，0 稳态分配）**：`E1` 256 个 `CharacterVirtual3d` **2.56 ms**、`E2` 24 辆混合载具 **4.45 ms**、`E3` 24 具布娃娃 **5.80 ms**、`E4` 900 质点布料 **1.22 ms**、`E5` 1,296 四面体 Neo-Hookean FEM **3.57 ms**（0 翻转）、`E6` 4 片布料+动球 **0.85 ms**、`E7` 64 刚体浮力 **1.51 ms**、`E11` 二次元长发+双层裙 **1.76 ms**（0 穿模）、`E13` 主动 `PhysicsControl` 铰接布娃娃 **3.40 ms**、`E14` 36 槽深度回滚环 **1.39 ms**（0 分歧）。
-- **持久化、VHACD 与长时浸泡压测**：`ubuntu-latest` CI 上 `E10` `BARYXWLD` v1 编码 **314.5 MiB/s** / 解码 **240.5 MiB/s**（0 重编码差异 / 0 回放偏差），`V1` `baryx-vhacd` 零误穿孔洞通过；Windows i7-11700 上 `B1`/`B5`/`B6` 3,600 帧长时压测 **3 / 3 PASS**，`B5` 50k 休眠/唤醒全量 BVH 重建为 **0 次**，`B6` 10k 关节网格 8T `p99 = 9.24 ms`（`3.56 mm` RMS）。
-
-### 独立数学库 `verim`（`verim-bench`，ns/op，3 次中位数，16,384 项/批）
-
-`verim` 强制保障跨指令集逐比特一致（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`，零 FMA、零 `libm`；已于 Windows x86-64、Apple Silicon `aarch64` 及 `wasm32-wasip1 +simd128` via `wasmtime` 三平台实机验证：`0x3c70ddd09aecfda7` / `0xaa2e6373e1605cbe`）。下方 3 次空闲运行中位数与 [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) 完全同步（Intel Core i7-11700 Windows x86-64，Rust 1.100.0，Release + thin LTO）：
-
-| 线性代数（`f32`） | `verim`（ns/op） | 相对 `glam 0.34.4` / `nalgebra 0.35.0` 亮点 | 超越函数与 `f64` | 标量 / S2 | AVX2（8× / 4×） | 亮点 |
-| --- | ---: | --- | --- | ---: | ---: | --- |
-| `Quat` 乘法 + 旋转 `Vec3` | **3.006** | **比 `glam` 快 1.61×**（`4.837`） | `sin_cos`（`f32`） | `7.114` | **1.029** | **12.4× 快于 `std`**，**15.3× 快于 `simba + libm_force`** |
-| `Quat::slerp` | **23.096** | **比 `nalgebra` 快 1.29×**（`29.898`），零 `libm` | `atan2`（`f32`） | `1.838` | **0.992** | **16.1× 快于 `std`**，**19.0× 快于 `simba + libm_force`**，≤ 2 ULP |
-| `Mat4` 乘法 | **4.735** | **比 `nalgebra` 快 1.70×**（`8.039`） | `exp` / `ln`（`f32`） | `1.444` / `1.937` | **1.184** / **1.365** | **2.3× 快于 `std`**，≤ 1 ULP |
-| `Mat4` 求逆（`_or_zero`） | **9.952** | **比 `nalgebra` 快 3.63×**（`36.136`） | `powf`（`f32`） | `11.859` | **2.831** | **2.59× 快于 `std`**，**17.7× 快于 `simba + libm_force`** |
-| `Vec3::normalize_or_zero` | **1.574** | 溢出与次正规数安全（`glam` `1.505`） | `f64` distance / `slab_aabb` | `0.980` / `1.511` | **0.828** / **0.849** | 5 后端零 FMA `Simd64` |
-
-完整评测方法、p99 尾延迟、`E1–E15` 与 `V1` 明细、四元数网络量化耗时（`u32` 打包/解包 **11.372 / 7.601 ns**，`u64` **10.594 / 7.778 ns**）以及复现命令详见 [基准测试方法指南](https://frankorz.com/baryx/zh-cn/benchmarks/overview/)。
+- **全量扩展（`E1–E15, V1`，16 / 16 PASS）**：全部 13 项运行时负载（`E1–E8`、`E11–E15`）维持 **0 稳态堆分配** 与 0 比特重放一致（`E1` 256 角色 `3.68 ms`、`E2` 24 载具 `5.46 ms`、`E3` 24 布娃娃 `5.61 ms`、`E4` 布料 `1.13 ms`、`E5` 1,296 四面体 FEM `3.42 ms`、`E7` 64 刚体浮力 `1.34 ms`、`E11` 二次元长发/裙 `1.82 ms`、`E13` 铰接体 IK `2.68 ms`、`E14` 36 槽回滚 `1.41 ms`）；`E10` `BARYXWLD` v1 编解码速率 `330.0 / 255.1 MiB/s`（`0` 差异），`V1` `baryx-vhacd` 零误穿孔洞通过。
+- **长时浸泡压测（`b1` / `b5` / `b6`，3 / 3 PASS）**：3,600 帧 `b1` 8T 堆叠（`p50 = 4.55 ms`、`p99 = 5.85 ms`、尾部漂移 `0.16 mm`）、`b5` 50k 休眠/唤醒（`p50 = 0.39 ms`、`0` 次全量 BVH 重建）与 3,600 帧 `b6` 10k 关节网格 8T（`p50 = 5.76 ms`、`p99 = 7.52 ms`、`3.56 mm` RMS）全部通过。
+- **独立数学库 `verim`（`verim-bench`，`Scalar4 == Auto` 一致）**：16,384 项批处理在 AVX2 下达 `sin_cos 1.235 ns`、`atan2 1.449 ns`、`exp 1.143 ns`、`ln 1.237 ns`、`powf 2.487 ns`、`f64 distance 0.762 ns` 与 `f64 slab_aabb 0.807 ns`（零 FMA、零 `libm`）；完整线性代数与量化表格见 [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance)。
 
 [完整基准测试方法](https://frankorz.com/baryx/zh-cn/benchmarks/overview/) · [`verim` 数学基准测试](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) · [测试夹具与门禁](https://github.com/Latias94/baryx/blob/main/bench/README.md) · [跨引擎评测框架](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md)
 
