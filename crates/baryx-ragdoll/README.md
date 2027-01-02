@@ -1,9 +1,6 @@
 # baryx-ragdoll
 
-Deterministic 3D pooled and reduced-coordinate ragdolls with dual-space `PhysicsControl`,
-hit-reaction blending, partial limb simulation, limb detachment, and closed-loop
-attachments for `baryx-3d`. Both backends support `#![no_std]` with `alloc` and
-`#![forbid(unsafe_code)]`.
+Deterministic 3D pooled and reduced-coordinate ragdolls with dual-space `PhysicsControl`, passive joint friction, hit-reaction blending, partial limb simulation, limb detachment, and closed-loop attachments for `baryx-3d`. Both backends support `#![no_std]` with `alloc` and `#![forbid(unsafe_code)]`.
 
 ## Quick start
 
@@ -52,65 +49,28 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Authoring
 
-- Call `stabilized(Default::default())` to redistribute mass while preserving total mass
-  (default child-to-parent ratio `0.8..=1.2`) and raise small principal moments.
-- `calculate_constraint_priorities(base_priority)` computes Jolt-style topological
-  priorities increasing from leaves toward the root so spine, hip, and shoulder joints
-  solve with highest stability.
-- `disable_parent_child_collisions_with_separation(poses, min_separation)` (and
-  `with_auto_disabled_overlaps(metres)`) disables parent-child pairs plus any bone pairs
-  overlapping or closer than `min_separation` in the reference pose. The pool owns ignored-pair
-  layer 1. Detaching a limb only removes exclusions from this layer, preserving
-  host rules on layer 0. `pool.collision_filter()` borrows a read-only, thread-safe
-  view of the pool's current exclusions.
-- Use `EllipticalSwingTwist` for asymmetric normal/plane half-angles, `[-π, π]` twist
-  intervals for continuous rotation, and `with_additional_joints` for passive
-  cross-braces.
-- `local_to_world_poses` composes parent-local poses with a spawn frame; `SkeletonMapper`
-  gathers and scatters model-space poses using precomputed bind offsets.
+- **Mass stabilization & priorities**: Call `stabilized(Default::default())` to redistribute mass (default child-to-parent ratio `0.8..=1.2`) and raise small principal moments, and `calculate_constraint_priorities(base_priority)` to increase solver priorities from leaves toward the root.
+- **Passive joint friction**: Chain `RagdollAsset3d::with_passive_joint_friction(base_torque)` to assign passive friction torque proportionally to each tree joint's drive ceiling (or uniformly to `base_torque` when all drives are disabled), leaving loop constraints with their own caps.
+- **Self-collision filtering**: Call `disable_parent_child_collisions_with_separation(poses, min_separation)` (or `with_auto_disabled_overlaps(metres)`) to suppress parent-child and close-proximity pairs on ignored-pair layer 1. Detaching a limb clears only layer 1 exclusions while preserving host layer 0 rules, and `pool.collision_filter()` borrows a read-only filter view.
+- **Joint limits & mapping**: Use `EllipticalSwingTwist` for asymmetric normal/plane half-angles, `[-π, π]` twist intervals for continuous rotation, `with_additional_joints` for passive cross-braces, `local_to_world_poses` for frame composition, and `SkeletonMapper` for bind-offset pose gather/scatter.
 
 ## Pooled rigid bodies and dual-space PhysicsControl
 
-Create pools before capturing snapshots and keep their bodies, shapes, and joint topology
-intact. `activate` snaps a slot and transfers velocity from two world-space samples;
-`drive_kinematic_to` sweeps from the live pose; `park` retains all IDs. Use
-`reset_warm_start` after discontinuous pose corrections.
+Create pools before capturing snapshots and keep their bodies, shapes, and joint topology intact. `activate` snaps a slot and transfers velocity from two world-space samples, `drive_kinematic_to` sweeps from the live pose, `park` retains all IDs, and `reset_warm_start` clears cached impulses after discontinuous pose corrections.
 
-- **Active drives & dual-space control**: Configure `PhysicsControlSettings3d` with
-  `WorldSpaceControl3d` balance/tracking controllers, per-bone `BoneControl3d` stiffness,
-  damping, torque, and gravity-compensation multipliers, and localized `HitReactionBlend3d`
-  subtree relaxation via `apply_hit_reaction`.
-- **Partial ragdoll & limb detachment**: Switch individual subtrees between kinematic,
-  active-drive, and passive dynamic modes at runtime with `set_subtree_mode`, configure
-  automatic break thresholds with `set_limb_break_thresholds`, or sever a subtree
-  explicitly with `detach_limb`.
-- **Closed loops**: Connect rigid hands or four-bar linkages natively via
-  `attach_closed_loop_joint` or ERP/CFM `ClosedLoopJoint3d` (`ClosedLoopEndpoint3d::RigidBody`).
-- **Position projection** — Call `pool.project_joint_positions(&mut world, iterations)`
-  after a step to reduce anchor separation under extreme impulses. Zero iterations
-  leave the world unchanged. Detached constraints are skipped.
-- **Shared worlds** — Call `prepare_step` on each pool, advance the world once, then call
-  `finish_step` on each pool before taking snapshots. This retires broken joints and
-  releases collision exclusions across newly detached limbs.
-- **Rollback** — Both ragdoll types implement `baryx_core::RollbackParticipant`.
-  Capture each payload in a cleared, reusable buffer alongside the host snapshot.
-  Validate all payloads before restoring the world, then restore each participant
-  with the same topology. Include each participant when hashing simulation state
-  and forward origin shifts in the same stable order.
+- **Active drives & dual-space control**: Configure `PhysicsControlSettings3d` with `WorldSpaceControl3d` balance/tracking controllers, per-bone `BoneControl3d` stiffness, damping, torque, and gravity-compensation multipliers, and localized `HitReactionBlend3d` subtree relaxation via `apply_hit_reaction`.
+- **Partial ragdoll & limb detachment**: Switch subtrees between kinematic, active-drive, and passive dynamic modes via `set_subtree_mode`, set automatic break thresholds via `set_limb_break_thresholds`, or sever a subtree explicitly with `detach_limb`.
+- **Closed loops**: Connect rigid hands or four-bar linkages via `attach_closed_loop_joint` or ERP/CFM `ClosedLoopJoint3d` (`ClosedLoopEndpoint3d::RigidBody`).
+- **Position projection**: Call `pool.project_joint_positions(&mut world, iterations)` after a step to reduce anchor separation under extreme impulses (zero iterations are a no-op and detached constraints are skipped).
+- **Shared worlds**: Call `prepare_step` on each pool, advance the world once, then call `finish_step` on each pool before taking snapshots so broken joints retire and detached collision exclusions release cleanly.
+- **Rollback**: Both ragdoll types implement `baryx_core::RollbackParticipant`. Capture each payload into a cleared, reusable buffer alongside the world snapshot, validate all payloads before restoring the world, restore participants with matching topology, and include them in composite digests and origin shifts in a fixed order.
 
 ## Reduced coordinates (`articulation`)
 
-The `articulation` feature adds `ArticulatedRagdoll3d` backed by Featherstone reduced
-coordinates with full central inertia tensors, quaternion ball / revolute drives, RNEA
-gravity/Coriolis torque computation (`compute_gravity_torques`, `compute_coriolis_torques`),
-damped least-squares IK (`solve_ik`), and full `PhysicsControlSettings3d` /
-`HitReactionBlend3d` support via `spawn_with_control`, `prepare_control`, and `step_control`.
+The `articulation` feature adds `ArticulatedRagdoll3d` backed by Featherstone reduced coordinates with full central inertia tensors, quaternion ball/revolute drives, RNEA torque computation (`compute_gravity_torques`, `compute_coriolis_torques`), damped least-squares IK (`solve_ik`), and `PhysicsControlSettings3d` / `HitReactionBlend3d` via `spawn_with_control`, `prepare_control`, and `step_control`.
 
-Native articulation trees **do** support closed loops via `ClosedLoopJoint3d` using
-`ClosedLoopEndpoint3d::ArticulationLink` (paired same-tree spatial response) or mixed
-`ArticulationLink` / `RigidBody` endpoints (such as two-handed weapon grips and four-bar
-linkages). Use the rigid pool when you need elliptical swing-twist cones or per-limb
-body-handle detachment.
+- **Native world-owned closed loops**: Register `ClosedLoopJoint3d` natively in every world substep via `ClosedLoopJoint3d::attach_native(&mut world)` for same-tree `ArticulationLink` pairs or mixed `ArticulationLink` / `RigidBody` grips and four-bar linkages. Do not also call `ClosedLoopJoint3d::solve` on the same attachment while it is natively attached.
+- **When to choose the rigid pool**: Prefer `RagdollPool3d` when you need elliptical swing-twist cones or per-limb body-handle detachment.
 
 ## Cargo features
 
@@ -118,7 +78,7 @@ body-handle detachment.
 | --- | --- |
 | `std` (default) | Enable native runtime SIMD detection and standard library support. |
 | `f64-world` | Add `RagdollPool3dF64` and double-precision world pose APIs. |
-| `articulation` | Enable `ArticulatedRagdoll3d` and `ClosedLoopEndpoint3d::ArticulationLink`. |
+| `articulation` | Enable `ArticulatedRagdoll3d`, `ClosedLoopEndpoint3d::ArticulationLink`, and `ClosedLoopJoint3d::attach_native`. |
 | `glam` | Forward `glam` math conversions through `baryx-3d` and foundation crates. |
 | `bytemuck` | Forward `bytemuck` `Pod`/`Zeroable` derives on core math types. |
 | `serde` | Forward `#![no_std]` zero-allocation `serde` serialization on `verim` math types. |

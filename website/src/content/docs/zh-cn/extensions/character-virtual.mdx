@@ -70,6 +70,7 @@ fn main() -> Result<(), PhysicsError> {
 
 - **完整接触回调钩子**：实现 `CharacterContactListener::on_adjust_body_velocity` 可在接触求解前注入传送带或移动平台速度；实现 `on_contact_solve` 可在求解阶段直接检视或修正角色与接触体的求解速度。
 - **击退控制与增强内部边剔除**：通过 `KnockbackSettings` 精细调节受击退与动量传递行为；结合 `enhanced_internal_edge_removal` 进一步抑制凹三角网格与地块接缝处的幽灵边卡顿。
+- **封闭多平面挤压检测**：当多个移动平面或相向墙体将胶囊体夹紧且无脱困方向时，步进后可查询 `actor.is_crushed()`，或在 `CharacterContactListener::on_crushed()` 中按每次已提交挤压帧接收一次回调通知。
 - **姿态切换、攀爬边缘探测与游泳浮力**：2D 与 3D 均提供带净空校验的 `try_switch_shape_with_offset`（站立/蹲伏/匍匐切换）、`probe_ledge`（`LedgeProbeSettings` → `Option<LedgeHit>` 攀爬边缘检测），以及 `sample_swimming_state` / `apply_buoyancy`（`SwimmingSettings`、`SwimmingState` 水面浮力与阻力）。
 
 ```rust

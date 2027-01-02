@@ -15,9 +15,10 @@
 //!   relaxation, runtime [`RagdollPool3d::set_subtree_mode`], and
 //!   [`RagdollPool3d::detach_limb`].
 //! - Enabling the `articulation` feature adds `ArticulatedRagdoll3d` with Featherstone
-//!   reduced coordinates, RNEA gravity compensation, damped least-squares IK, and
-//!   closed-loop support via [`ClosedLoopJoint3d`] (`ClosedLoopEndpoint3d::ArticulationLink`
-//!   or [`ClosedLoopEndpoint3d::RigidBody`]).
+//!   reduced coordinates, RNEA gravity compensation, damped least-squares IK, and native
+//!   world-owned closed loops via [`ClosedLoopJoint3d`] (`attach_native`, backed by
+//!   `ArticulationLoopDesc3d::spherical` / `weld` and `create_articulation_loop`, with
+//!   `ClosedLoopEndpoint3d::ArticulationLink` or [`ClosedLoopEndpoint3d::RigidBody`] endpoints).
 //! - For `f64-world` skinning, subtract a nearby render origin before narrowing translations.
 //!
 //! ## Fixed tick and rollback

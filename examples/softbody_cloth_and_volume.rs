@@ -2,7 +2,7 @@
 //! colliding with rigid floor and crate geometry in one deterministic 3D world.
 
 use baryx::d3::prelude::*;
-use baryx::softbody::{LraDistanceMode, SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
+use baryx::softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -21,8 +21,8 @@ fn main() -> Result<(), PhysicsError> {
     world.attach_shape(crate_body, crate_shape)?;
 
     // 1. Cloth banner: top row pinned, geodesic Long-Range Attachments prevent excessive sag.
-    let cloth_asset = SoftBodyAsset3d::cloth_grid(11, 9, 0.22, 0.03, 1e-5, 0.012)?
-        .with_generated_lra(LraDistanceMode::Geodesic, 1.05)?;
+    let cloth_asset =
+        SoftBodyAsset3d::cloth_grid(11, 9, 0.22, 0.03, 1e-5, 0.012)?.with_default_geodesic_lra()?;
     let cloth_pose = BodyPose3d::new(Vec3::new(-2.2, 2.4, 0.0), Quat::IDENTITY);
     let mut cloth = SoftBodyController3d::new(
         cloth_asset,

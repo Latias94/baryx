@@ -18,6 +18,7 @@ fn shape_desc_differs_3d(da: &ShapeDesc3d, db: &ShapeDesc3d) -> bool {
         || da.restitution.to_bits() != db.restitution.to_bits()
         || da.density.to_bits() != db.density.to_bits()
         || da.is_sensor != db.is_sensor
+        || da.enable_contact_hooks != db.enable_contact_hooks
         || da.filter != db.filter
         || shape3d_geom_differs(&da.shape, &db.shape)
 }
@@ -48,6 +49,7 @@ fn shape_desc_differs_2d(da: &ShapeDesc2d, db: &ShapeDesc2d) -> bool {
         || da.restitution.to_bits() != db.restitution.to_bits()
         || da.density.to_bits() != db.density.to_bits()
         || da.is_sensor != db.is_sensor
+        || da.enable_contact_hooks != db.enable_contact_hooks
         || da.filter != db.filter
         || shape2d_geom_differs(&da.shape, &db.shape)
 }

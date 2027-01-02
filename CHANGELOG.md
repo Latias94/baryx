@@ -6,6 +6,45 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+Baryx v0.8 reaches **34/34 PASS** on core simulation stability while adding opt-in contact hooks, passive joint friction, native world-owned articulation closed loops, and multi-ray / rounded-cylinder wheel probes. Hosts implementing `PhysicsHooks` should review the two silent behavioral defaults below before upgrading.
+
+### Highlights
+
+- **100% core stability (`34/34 PASS`)**: Closed the remaining tumbler and rain-churn stability gates across both Windows and `ubuntu-latest` CI, while accelerating `3D-RayMesh-128k` to `210.3 ns/query` (`2.38×` faster than Rapier3D) and `3D-CapsuleSweep-50k` to `505.1 ns/query` (`3.52×` faster than Rapier3D) on `ubuntu-latest` CI.
+- **Opt-in contact hooks with 2D/3D symmetry**: Contact hooks now opt in per shape (`ShapeDesc::with_contact_hooks(true)`) and gate post-solve callbacks per manifold, bringing `ContactResponseMode`, `ContactMassScale2d`, and 2D `on_contact_solved` to parity with 3D.
+- **Passive joint friction**: Added configurable `max_friction_torque` on 2D/3D revolute joints, `SwingTwistJoint3d`, and ragdolls for naturally damped pivots without active motors.
+- **Native articulation closed loops**: Added world-owned spherical and weld closed-loop constraints (`create_articulation_loop`, `ClosedLoopJoint3d::attach_native`) that step and roll back natively inside `World3dCore`.
+- **Vehicle & character terrain upgrades**: Added `RoundedCylinder3d`, `WheelProbeMode::MultiRayPatch`, rounded-shoulder `CylinderCast`, and enclosed multi-plane crush detection (Farkas' lemma for 3+/4+ planes).
+
+### Breaking Changes
+
+- **Silent behavioral change — opt-in contact hook scope (`baryx-core`, `baryx-2d`, `baryx-3d`)**: Contact hooks now default to `ContactHookScope::OptInShapes`, so `modify_solver_contacts` only runs on shapes opted in via `ShapeDesc::with_contact_hooks(true)`, `ChainDesc2d::with_contact_hooks(true)`, or `set_shape_contact_hooks` (pass `ContactHookScope::All` to restore the previous global-hook behavior).
+- **Silent behavioral change — opt-in post-solve callbacks (`baryx-2d`, `baryx-3d`)**: `SolverContact2d::report_solved` and `SolverContact3d::report_solved` now default to `false`, so `on_contact_solved` only fires for manifolds where `modify_solver_contacts` explicitly sets `report_solved = true`.
+- **Revolute joint struct & passive friction fields (`baryx-2d`, `baryx-3d`, `baryx-ragdoll`)**: Changed `JointKind3d::Revolute` to `JointKind3d::Revolute(RevoluteJoint3d)` and added `max_friction_torque` fields on `JointKind2d::Revolute`, `SwingTwistJoint3d`, and ragdoll joint descriptors.
+- **2D contact hook struct, wheel probe enum & input validation (`baryx-geom2d`, `baryx-2d`, `baryx-vehicle`)**: Marked `SolverContact2d` `#[non_exhaustive]` with new fields (`response_mode`, `mass_scale`, `report_solved`), added `WheelProbeMode::MultiRayPatch`, tightened `ConvexPolygon2d::validate` to reject degenerate polygons, and enforced a `1e6` edit cap on 2D contact hook modifications.
+- **`BARYXWLD` v1 forward-flag compatibility (`baryx-core`, `baryx-2d`, `baryx-3d`)**: Existing `v0.7.0` `BARYXWLD` v1 checkpoints remain backward-compatible with v0.8 decoders, while frames encoded with new v0.8 flags require a v0.8 decoder.
+
+### Added
+
+- **Opt-in contact hooks & 2D/3D hook symmetry (`baryx-core`, `baryx-2d`, `baryx-3d`)**: Added `ShapeDesc::{with_contact_hooks, with_hit_events, with_sensor, with_user_data, with_density, with_filter}`, `ChainDesc2d::with_contact_hooks`, `set_shape_contact_hooks`, `ContactHookScope`, `ContactResponseMode`, `ContactMassScale2d` / `ContactMassScale3d`, and 2D `on_contact_solved`.
+- **Passive joint friction (`baryx-2d`, `baryx-3d`, `baryx-ragdoll`)**: Added `RevoluteJoint3d`, `with_max_friction_torque`, `set_joint_max_friction_torque`, `RagdollAsset3d::with_passive_joint_friction`, and `RagdollAsset3d::humanoid_with_passive_friction`.
+- **Native world-owned articulation closed loops (`baryx-3d`, `baryx-ragdoll`)**: Added `create_articulation_loop`, `destroy_articulation_loop`, `articulation_loop_count`, `ArticulationLoopDesc3d::spherical` / `weld`, `ArticulationLoopId::raw`, `ClosedLoopJoint3d::attach_native`, and `visit_articulation_shapes`.
+- **Rounded cylinders & multi-ray wheel probes (`baryx-geom3d`, `baryx-3d`, `baryx-vehicle`)**: Added `RoundedCylinder3d` (`Cylinder3d::rounded_support`, re-exported from `baryx-3d`), `WheelProbeMode::MultiRayPatch`, and rounded-shoulder `CylinderCast`.
+- **Soft-body LRA, mesh queries, diagnostics & dynamic BVH4 regrouping (`baryx-foundation`, `baryx-geom3d`, `baryx-2d`, `baryx-3d`, `baryx-softbody`)**: Added `SoftBodyAsset3d::with_default_geodesic_lra`, live `validate_invariants()`, `TriMesh3d::triangle_by_subshape` / `overlaps_local_aabb`, and dynamic BVH4 SAH sibling regrouping (`commit_updates_with_optimization`).
+
+### Changed
+
+- **Core stability & throughput (`baryx-foundation`, `baryx-core`, `baryx-geom2d`, `baryx-geom3d`, `baryx-2d`, `baryx-3d`)**: Raised `physics-compare --suite core` stability from `28/34` to `34/34` (100% PASS) across both Windows i7-11700 and `ubuntu-latest` CI; on `ubuntu-latest` CI `3D-RayMesh-128k` hit `210.3 ns/query` (`2.38×` faster than Rapier3D), `3D-CapsuleSweep-50k` hit `505.1 ns/query` (`3.52×` faster than Rapier3D), `3D-CCD-Wall` ran in `13.39 ms`, `2D-CCD-Wall` ran in `12.71 ms`, and `E1–E15, V1` passed `16/16` with `0` steady-state allocations; deterministic `3D-MixedMesh-2k` tail penetration improved from `12.19 mm` to `6.80 mm`, and `2D-SmallScene-100` ran in `0.069 ms` on Windows i7-11700.
+- **5k cloth self-collision, VHACD caching & 3D hook ergonomics (`baryx-softbody`, `baryx-vhacd`, `baryx-3d`)**: Added 5k colored cloth self-collision with dynamic split-seam CSR, cached `VHACD` `MeshCut` intermediates, and added a default empty `PhysicsHooks3d::modify_solver_contacts` implementation.
+- **Standalone `verim` dependency (`Cargo.toml`)**: Updated the workspace dependency on `verim` to `0.4.4` (`verim-v0.4.4`).
+
+### Fixed
+
+- **3D internal-edge welding & contact passivity (`baryx-geom3d`, `baryx-3d`)**: Fixed 3D convex-ridge and cliff-edge internal-edge welding via `face_extends_toward` and enforced contact passivity bounds.
+- **2D rollback capacity limits & `f64-world` precision parity (`baryx-2d`, `baryx`)**: Enforced 2D `BARYXWLD` `META` rollback capacity limits and fixed 2D `f64-world` precision parity across pair geometry, CCD, raycasts, reconciliation, and relative `LiveInspector` capture.
+- **Enclosed character crush detection & vehicle `f64-world` precision (`baryx-character`, `baryx-vehicle`)**: Fixed enclosed multi-plane character crush detection using Farkas' lemma for 3+/4+ planes, and fixed vehicle `f64-world` far-origin wheel probe tolerance and atomic edits.
+- **BVH4 hardening & CCD lifecycle edge cases (`baryx-foundation`, `baryx-2d`, `baryx-3d`)**: Hardened BVH4 sibling partitioning against degenerate inputs and hostile-mesh DoS patterns, and fixed CCD carry, rotational re-entry, and intra-step contact event lifecycle edge cases.
+
 ## [0.7.0] - 2026-12-30
 
 ### Breaking Changes

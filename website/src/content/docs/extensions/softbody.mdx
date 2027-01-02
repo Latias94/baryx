@@ -14,7 +14,7 @@ Build immutable rest geometry and pre-colored batches once during asset loading 
 
 - `SoftBodyAsset3d::cloth_grid(nx, ny, spacing, mass, stretch, bend)` (or `cloth_grid_with_options`) creates a particle sheet with structural edges, crossed double-diagonal shear edges, outward CCW surface triangles (`faces`), and signed dihedral bending hinges.
 - `SoftBodyAsset3d::tetrahedral_box(nx, ny, nz, cell_size, mass, stretch, volume)` subdivides `nx × ny × nz` cells into six conforming tetrahedra per cell and extracts exterior surface faces automatically.
-- `.with_generated_lra(LraDistanceMode::Geodesic, max_distance_multiplier)` generates unilateral Long-Range Attachments from pinned anchors to eliminate elastic droop on banners and capes without stiffening local folds.
+- `.with_default_geodesic_lra()` (2% rest-mesh slack) or `.with_generated_lra(LraDistanceMode::Geodesic, max_distance_multiplier)` generates unilateral Long-Range Attachments from pinned anchors to eliminate elastic droop on banners and capes without stiffening local folds.
 - `SkinnedConstraint3d` binds cloth particles to animated character skin targets with optional spherical backstop exclusion (`update_skinned_targets`).
 
 ## Controller lifecycle & tuning
@@ -26,7 +26,7 @@ Build immutable rest geometry and pre-colored batches once during asset loading 
 | `aerodynamic_drag` / `lift` | `1.0` / `0.5` | Per-face wind drag and lift driven by `set_wind(vec)` |
 | `pressure` | `0.0` | Closed-surface ideal-gas internal pressure (`nRT`) |
 | `enable_rigid_coupling` | `true` | Particle-rigid contacts, face CCD, and `attach_particle_to_body` |
-| `enable_self_collision` | `false` | Spatial-hash sphere separation excluding 1-ring neighbors |
+| `enable_self_collision` | `false` | Spatial-hash sphere separation excluding 1-ring neighbors; meshes at 1,024+ active vertices (including 5k-particle garments) use deterministic greedy pair coloring with fixed-order scatter |
 | `allow_sleeping` | `false` | Quiet-threshold sleeping with automatic wake on impulses or wind changes |
 
 Create a host-owned controller with `SoftBodyController3d::new`. Use `RollbackParticipant` to checkpoint its particles alongside the world. For a single controller call `controller.step(&mut world, dt)`. For several controllers call `prepare_step` in stable order, then call `world.step_with_scheduler` once.

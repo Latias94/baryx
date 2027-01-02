@@ -1,37 +1,20 @@
 # baryx-vehicle
 
-Deterministic 3D wheeled, motorcycle, and tracked vehicle physics for a host-owned
-`baryx-3d` world. Ray, multi-ray, sphere, and cylinder probes support double-sided
-triangle meshes and heightfields while respecting live gravity, axis locks, and pending kinematic
-platform motion. The crate is `#![no_std]` with `alloc` and `#![forbid(unsafe_code)]`.
+Deterministic 3D wheeled, motorcycle, and tracked vehicle physics for a host-owned `baryx-3d` world. Ray, multi-ray, sphere, and cylinder probes support double-sided triangle meshes and heightfields while respecting live gravity, axis locks, and pending kinematic platform motion. The crate is `#![no_std]` with `alloc` and `#![forbid(unsafe_code)]`.
 
-Use `WheelProbeMode::CylinderCast` with a positive `shoulder_radius` to sweep rounded
-rims. A zero radius keeps the sharp cylinder. `WheelProbeMode::MultiRayPatch` samples
-the center, both shoulders and two points on the tread arc every tick, even when
-`probe_skip_ticks` is set. First contact sets travel and identifies the material for
-sinkage and effects. Samples on that same body or articulation link contribute to the
-contact point, normal and grip when their normal dot product is at least 0.95. Their
-weight falls linearly to zero over a travel difference of 10% of the wheel radius.
-The friction combiner runs per contributing sample. Each wheel still uses one load
-and one tire force budget.
+## Wheel probe modes
+
+Choose the contact probe mode that matches your terrain geometry and rim profile:
+
+- **Rounded-shoulder `CylinderCast`**: Set a positive `shoulder_radius` on `WheelProbeMode::CylinderCast` to sweep a rounded rim (`RoundedCylinder3d`) over curbs without sharp-edge snags; a zero radius keeps a sharp cylinder.
+- **`WheelProbeMode::MultiRayPatch`**: Samples five points every tick (center, both shoulders, and two tread-arc points), even when `probe_skip_ticks` is set.
+- **Patch blending contract**: First contact sets travel and identifies the material for sinkage and effects, while same-body or same-link hits with normal dot product `>= 0.95` blend into contact point, normal, and grip with linear weight falloff across `10%` of wheel radius. The friction combiner runs per contributing sample while each wheel retains one load and one tire force budget.
 
 ## Controllers and capabilities
 
-- **Three chassis archetypes**: `VehicleController3d` (multi-axle wheeled cars/trucks
-  with differentials and anti-roll bars), `MotorcycleController3d` (rear-driven two-wheel
-  roll balance and counter-steering), and `TrackedVehicleController3d` (dual independent
-  suspended roadwheel banks with neutral pivot turns).
-- **Custom tire & surface hooks**: Supply per-surface friction laws via `FrictionCombiner`
-  (`set_friction_combiner`), custom tire force models via `TireForceCallback`
-  (`set_tire_force_callback`) including the built-in deterministic `PacejkaTireParams`
-  Magic Formula with aligning torque, and three-stage `VehicleStepHooks`
-  (`step_with_stage_hooks` / `prepare_step_with_hooks` / `set_step_hooks`) including the
-  built-in `AbsTcsEscAssist` stability controller.
-- **Aerodynamics, self-righting, trailers, and rubble stability**: Configure drag and
-  speed-squared downforce with `AeroSettings`, low-speed rollover recovery with
-  `SelfRightingSettings`, articulated tractor-trailer coupling with `TrailerHitchDesc3d`
-  (`attach_trailer_hitch`, `couple_trailer_controllers`, `trailer_yaw_angle`), and light
-  debris reaction attenuation with `VehicleDesc3d::rubble_mass_ratio_threshold`.
+- **Three chassis archetypes**: `VehicleController3d` (multi-axle wheeled cars/trucks with differentials and anti-roll bars), `MotorcycleController3d` (rear-driven two-wheel roll balance and counter-steering), and `TrackedVehicleController3d` (dual independent suspended roadwheel banks with neutral pivot turns).
+- **Custom tire & surface hooks**: Supply per-surface friction laws via `FrictionCombiner` (`set_friction_combiner`), custom tire force models via `TireForceCallback` (`set_tire_force_callback`, including deterministic `PacejkaTireParams` Magic Formula with aligning torque), and three-phase `VehicleStepHooks` (`step_with_stage_hooks` / `prepare_step_with_hooks` / `set_step_hooks`, including `AbsTcsEscAssist`).
+- **Aerodynamics, self-righting, trailers & rubble stability**: Configure drag and speed-squared downforce with `AeroSettings`, low-speed rollover recovery with `SelfRightingSettings`, articulated tractor-trailer coupling with `TrailerHitchDesc3d` (`attach_trailer_hitch`, `couple_trailer_controllers`, `trailer_yaw_angle`), and light debris attenuation with `VehicleDesc3d::rubble_mass_ratio_threshold`.
 
 ## Quick start
 
@@ -85,45 +68,19 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Rollback and steady-state allocation
 
-Register each controller with an enabled dynamic chassis before taking world snapshots.
-In shared worlds, call `prepare_step` on each controller, step the world once, then call
-`finish_step` on each controller before saving. Wheel telemetry filters quarantined links
-immediately. The final call also removes their cached witnesses and pair blocks from the
-world-owned constraint. For a single vehicle, `step` and `step_with_stage_hooks` handle all
-three stages. Failed calls roll back
-the core transaction, including all vehicle frames, solver caches, and published events. Reapply the same inputs when replaying.
+Register each controller with an enabled dynamic chassis before capturing world snapshots, and reuse controllers across ticks so query, contact, sweep, and checkpoint scratch stay allocation-free:
 
-Controllers reuse query, contact, and core checkpoint buffers after warm-up, including
-convex sweep storage for dense terrain, and release checkpoint rollback pages at the end
-of each call.
+- **Shared-world tick order**: Call `prepare_step` on each controller, advance the world once, then call `finish_step` on each controller before taking snapshots. For a single vehicle, `step` and `step_with_stage_hooks` run all three phases atomically.
+- **Quarantine & atomic rollback**: Wheel telemetry filters quarantined links immediately, and `finish_step` removes their cached witnesses and pair blocks from the world-owned constraint. Failed calls roll back the core transaction—including vehicle frames, solver caches, and published events—and release checkpoint rollback pages at the end of each call.
 
 ## World ownership and hot join
 
-Each chassis uses one world-owned solver block with four rows per wheel and five body
-rows. A 32-wheel model uses 133 rows. The integer passed to `register` orders the blocks.
-The world assigns each instance a local handle. Use the same world for all state reads
-and edits. After a world origin shift, call `shift_origin(&mut world, delta)` once on
-each vehicle controller to rebase cached wheel poses and witnesses.
+Each vehicle chassis owns one world-side `UserConstraint3d` block with 4 rows per wheel plus 5 body rows (133 rows for a 32-wheel model), ordered deterministically by the integer passed to `register`:
 
-Use `set_excluded_bodies` to replace the wheel probe filter's additional body list.
-The controller drops duplicates and the chassis, and rejects null handles. The filter
-matches full handles, so reusing a body slot does not exclude its next generation.
-Snapshots share the sorted list until it is replaced.
-
-Register `VehicleCodec3d` once per registry. Its `VEH3` version 1 payload includes the
-descriptor, surface table, controls, drivetrain, exclusions, wheel history and contact witnesses.
-The exclusion list starts with a little-endian `u32` count followed by that many sorted
-`(index, generation)` pairs of little-endian `u32` values. Send the raw
-ordinal from `controller.constraint_id().raw()` alongside the application's vehicle
-identity. Resolve it again after import and supply the local tire and hook callbacks.
-The motorcycle and tracked controllers have the same `rebind` API.
-
-When importing a binary checkpoint taken between `prepare_step` and the shared world
-step, call `prepare_step` once on each already prepared controller after rebinding,
-using the original duration. This rebuilds mobility and suspension data from the
-restored world and reevaluates the local tire model. It ignores the new input and
-leaves staged loads, hook effects and drivetrain progress intact. In-memory world
-snapshots already retain the prepared solver data.
+- **World binding & origin shifts**: Always pass the same world to state reads and edits, and call `shift_origin(&mut world, delta)` once per controller after a world origin shift to rebase cached wheel poses and witnesses.
+- **Wheel probe exclusions**: Call `set_excluded_bodies` to replace the wheel probe exclusion list. Duplicates and the chassis are dropped, null handles are rejected, full `(index, generation)` handles are matched, and snapshots share the sorted list until replaced.
+- **Binary codec (`VEH3` v1) & rebinding**: Register `VehicleCodec3d` once per `CustomConstraintRegistry3d` to serialize the descriptor, surface table, controls, drivetrain, sorted exclusion list (`u32` count + `(index, generation)` pairs), wheel history, and contact witnesses. Send `controller.constraint_id().raw()` alongside your vehicle ID, resolve the handle after import, and call `rebind` (symmetric across wheeled, motorcycle, and tracked controllers) with local tire and hook callbacks.
+- **Mid-tick binary checkpoint recovery**: If a binary checkpoint was captured between `prepare_step` and `world.step`, call `prepare_step` once with the original `dt` after rebinding to rebuild mobility and suspension caches and reevaluate the local tire model without altering staged loads, hook effects, or drivetrain progress. In-memory world snapshots already retain prepared solver data.
 
 ```rust
 use baryx_3d::{CustomConstraintRegistry3d, PhysicsError, Vec3, World3d};

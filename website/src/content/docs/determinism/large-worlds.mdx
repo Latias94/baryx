@@ -22,7 +22,7 @@ Enabling `f64-world` adds types without changing `World2d` / `World3d`. For a fl
 
 `World2dCore<P: WorldPos2>` and `World3dCore<P: WorldPos3>` expose matching stepping, fallible queries, rollback transactions, delta codecs and recording APIs. `World2d` and `World3d` use `Vec2` and `Vec3`. The `f64-world` aliases `World2dF64` and `World3dF64` use `DVec2` and `DVec3`. Keep the position type generic through the host adapter and narrow only at the render boundary.
 
-With `f64-world`, v0.7 adds these aliases in the corresponding modules.
+When `f64-world` is enabled, the corresponding modules also export these double-precision aliases:
 
 - `d2` — `ExplosionDamageSample2dF64`, `ExplosionScratch2dF64`
 - `d3` — `WorldStep3dF64`, `WorldStepExecutor3dF64`, `WorldRayHit3dF64`, `ReadOnlyQuerySnapshot3dF64`

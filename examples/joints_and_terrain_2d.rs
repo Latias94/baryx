@@ -1,6 +1,6 @@
 //! Showcase 2D Box2D-style building blocks: seamless `ChainSegment2d` terrain,
-//! a 6-plank `Revolute` suspension bridge, a motorized rotor, a `CharacterVirtual2d`
-//! climbing stairs onto a one-way platform, and floating-origin `shift_origin`.
+//! a 6-plank `Revolute` suspension bridge with passive joint friction, a motorized rotor,
+//! a `CharacterVirtual2d` climbing a step, and floating-origin `shift_origin`.
 
 use baryx::character::{CharacterSettings2d, CharacterVirtual2d, GroundState2d, UpdateSettings};
 use baryx::d2::geom::ChainSegment2d;
@@ -60,21 +60,17 @@ fn main() -> Result<(), PhysicsError> {
         } else {
             Vec2::new(0.5, 0.0)
         };
-        world.create_joint(JointDesc2d::revolute(
-            prev,
-            plank,
-            anchor_a,
-            Vec2::new(-0.5, 0.0),
-        ))?;
+        world.create_joint(
+            JointDesc2d::revolute(prev, plank, anchor_a, Vec2::new(-0.5, 0.0))
+                .with_max_friction_torque(0.15),
+        )?;
         planks.push(plank);
         prev = plank;
     }
-    world.create_joint(JointDesc2d::revolute(
-        prev,
-        right_post,
-        Vec2::new(0.5, 0.0),
-        Vec2::ZERO,
-    ))?;
+    world.create_joint(
+        JointDesc2d::revolute(prev, right_post, Vec2::new(0.5, 0.0), Vec2::ZERO)
+            .with_max_friction_torque(0.15),
+    )?;
 
     let crate_id = world.create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 4.6)))?;
     world.attach_shape(
@@ -117,7 +113,8 @@ fn main() -> Result<(), PhysicsError> {
     )?;
     let mut commands = baryx::d2::CommandBuffer2d::default();
 
-    for _ in 0..180 {
+    for tick in 0..180u64 {
+        commands.clear(tick);
         player.set_relative_velocity(Vec2::new(1.4, 0.0))?;
         player.extended_update(
             dt,
@@ -126,6 +123,7 @@ fn main() -> Result<(), PhysicsError> {
             &world.query_view()?,
             &mut commands,
         )?;
+        world.apply_batch_ordered(std::slice::from_mut(&mut commands))?;
         world.step(dt)?;
     }
 

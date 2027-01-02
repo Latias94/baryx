@@ -18,8 +18,12 @@
 //!   and `set_origin` to move only the local solver frame.
 //! - Supports ghost-vertex terrain chains ([ChainDesc2d]), radial explosions ([ExplosionDesc2d]),
 //!   aerodynamic wind ([WindDesc2d]), fluid buoyancy ([BuoyancySurface2d]), unified joint springs
-//!   ([JointSpring2d]), custom constraints ([UserConstraint2d]), transactional `BARYXWLD` binary
-//!   state frames ([BinaryLimits]), and RAII pull-model stepping ([WorldStep2d]).
+//!   ([JointSpring2d]), passive revolute joint friction ([JointDesc2d::with_max_friction_torque]),
+//!   opt-in per-shape contact hooks ([ShapeDesc2d::enable_contact_hooks] /
+//!   [ShapeDesc2d::with_contact_hooks], [ContactHookScope::OptInShapes], [ContactMassScale2d], and
+//!   [SolverContact2d::report_solved] -> [PhysicsHooks2d::on_contact_solved]), custom constraints
+//!   ([UserConstraint2d]), transactional `BARYXWLD` binary state frames ([BinaryLimits]), and RAII
+//!   pull-model stepping ([WorldStep2d]).
 //!
 //! ## Rollback across precisions
 //!

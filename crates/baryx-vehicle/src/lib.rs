@@ -8,6 +8,9 @@
 //!
 //! ## Custom tires, hooks, and chassis assists
 //!
+//! - Select per-wheel ground probes via [`WheelDesc3d::probe`]: centerline raycasts, sphere casts,
+//!   rounded-shoulder [`WheelProbeMode::CylinderCast`] sweeps (`WheelDesc3d::shoulder_radius`), or
+//!   five-ray [`WheelProbeMode::MultiRayPatch`] contact patches for smooth curb and bump traversal.
 //! - Customize surface friction with [`FrictionCombiner`] and replace the built-in cubic
 //!   brush tire curve with [`TireForceCallback`] or the deterministic [`PacejkaTireParams`]
 //!   Magic Formula.

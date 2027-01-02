@@ -53,22 +53,29 @@
 //! ## Capabilities & pull-model stepping
 //!
 //! - **Pull-model stepping & hooks**: [World3dCore::begin_step], [World3dCore::begin_step_with_hooks],
-//!   and [WorldStep3d] drive the fixed tick stage-by-stage with bit-exact parity to
+//!   and [WorldStep3d] drive the fixed tick step-by-step with bit-exact parity to
 //!   [World3dCore::step] and transactional rollback on drop or error, alongside composable
-//!   `PureParallelContactFilter` combinators (`FilterAnd`, `AllFilters`, `GroupFilterTable`) and
-//!   per-shape [ShapeDesc3d::enable_contact_hooks]. Set [SolverContact3d::report_solved]
-//!   to receive [PhysicsHooks3d::on_contact_solved] for a patch.
-//! - **Joints, cables & custom constraints**: 12 joint families including [SwingTwistJoint3d],
-//!   breakable limits (`set_joint_break_limits` / `joint_break_limits`), cubic Hermite
-//!   [PathConstraint3d] ([PathConstraintPathHermite3d]), obstacle-wrapping [Cable3d] winches, and
-//!   world-owned [UserConstraint3d] blocks (`register_user_constraint`).
-//! - **Terrain, streaming, areas & hydrostatics**: localized CoW
-//!   [World3dCore::modify_heightfield_samples] and [World3dCore::modify_voxel_cells], off-thread
-//!   halo-patched static chunk streaming (`commit_static_chunks_with_halos`), [OneWaySurface3d],
-//!   priority [PhysicsAreaSystem3d] force/gravity fields, occluded radial [ExplosionDesc3d] blasts,
-//!   [BuoyancySurface3d] / [submerged_volume_3d], and in-place [World3dCore::set_shape_tangent_speed].
+//!   `PureParallelContactFilter` combinators (`FilterAnd`, `AllFilters`, `GroupFilterTable`),
+//!   opt-in per-shape [ShapeDesc3d::enable_contact_hooks] / [ShapeDesc3d::with_contact_hooks]
+//!   under [ContactHookScope::OptInShapes], per-contact [ContactMassScale3d], and
+//!   [SolverContact3d::report_solved] -> [PhysicsHooks3d::on_contact_solved].
+//! - **Joints, cables & custom constraints**: 12 joint families including [RevoluteJoint3d] and
+//!   [SwingTwistJoint3d] with passive joint friction ([JointDesc3d::with_max_friction_torque],
+//!   [RevoluteJoint3d::with_max_friction_torque]), breakable limits
+//!   (`set_joint_break_limits` / `joint_break_limits`), cubic Hermite [PathConstraint3d]
+//!   ([PathConstraintPathHermite3d]), obstacle-wrapping [Cable3d] winches, and world-owned
+//!   [UserConstraint3d] blocks (`register_user_constraint`).
+//! - **Terrain, shapes, streaming, areas & hydrostatics**: [RoundedCylinder3d] sweeps and
+//!   colliders, localized CoW [World3dCore::modify_heightfield_samples] and
+//!   [World3dCore::modify_voxel_cells], off-thread halo-patched static chunk streaming
+//!   (`commit_static_chunks_with_halos`), [OneWaySurface3d], priority [PhysicsAreaSystem3d]
+//!   force/gravity fields, occluded radial [ExplosionDesc3d] blasts, [BuoyancySurface3d] /
+//!   [submerged_volume_3d], and in-place [World3dCore::set_shape_tangent_speed].
 //! - **Articulations (`articulation` feature)**: Featherstone ABA trees with soft limits, RNEA
-//!   [ArticulationTree::compute_inverse_dynamics], and DLS [ArticulationTree::solve_ik_target].
+//!   [ArticulationTree::compute_inverse_dynamics], DLS [ArticulationTree::solve_ik_target], native
+//!   world-owned closed loops ([ArticulationLoopDesc3d::spherical] / [ArticulationLoopDesc3d::weld],
+//!   [World3dCore::create_articulation_loop]), and collider traversal via
+//!   [World3dCore::visit_articulation_shapes].
 //! - **Lock-free queries, bounded binary state & telemetry**: detached [ReadOnlyQuerySnapshot3d],
 //!   borrowed slice exclusions on [QueryFilter3d], cumulative [BinaryLimits] `BARYXWLD` v1 codecs,
 //!   [WorldStats3d], and [ReconcilePolicy] rollback diagnostics.

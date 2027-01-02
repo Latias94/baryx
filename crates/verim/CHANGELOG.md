@@ -6,6 +6,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+### Changed
+
+- **Guaranteed AVX2 kernel inlining (`verim::simd`)**: Eliminated internal vector closures in the `transcendental` and `parity` SIMD kernels for guaranteed AVX2 inlining, with zero public API changes.
+
+### Fixed
+
+- **Non-`x86_64` test Clippy cleanliness (`verim`)**: Resolved test-target Clippy warnings on non-`x86_64` targets (such as `aarch64`).
+
 ## [0.4.3] - 2026-12-30
 
 ### Added

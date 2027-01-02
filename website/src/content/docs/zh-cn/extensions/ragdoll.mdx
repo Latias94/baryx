@@ -63,7 +63,8 @@ fn main() -> Result<(), PhysicsError> {
 
 - **减坐标 RNEA 逆动力学、多体 IK 与柔性限位（`articulation`）**：`ArticulationTree` 支持递推牛顿-欧拉逆动力学（`compute_inverse_dynamics` / `compute_generalized_gravity_force`）、逐关节重力补偿（`gravity_compensation`）、阻尼最小二乘多体逆运动学（`solve_ik_target`，配合 `IkTarget3d` / `IkSettings3d` / `IkResult3d`）以及柔性限位（`ArticulationSoftLimit`），可与 `ArticulatedRagdoll3d` 协同使用。
 - **约束优先级与父子间距去碰**：调用 `asset.calculate_constraint_priorities(base_priority)` 按根到叶分配求解优先级以增强重撞稳定性；调用 `asset.disable_parent_child_collisions_with_separation(None, margin)` 按绑定间距自动过滤相邻骨骼自碰撞。
-- **双空间控制、闭环约束与断肢/局部布娃娃**：通过 `PhysicsControlSettings3d`（`BoneControl3d`、`WorldSpaceControl3d`、`HitReactionBlend3d`）同时融合父空间姿态驱动与世界空间平衡目标；使用 `ClosedLoopJoint3d` 与 `attach_closed_loop_joint` 绑定双手持械或镣铐闭环；调用 `pool.set_subtree_mode(world, slot, bone, mode)` 实现局部布娃娃（如行走中单臂受击松弛），调用 `pool.detach_limb(world, slot, bone)` 在运行时分离肢体。
+- **双空间控制、原生铰接闭环与断肢/局部布娃娃**：通过 `PhysicsControlSettings3d`（`BoneControl3d`、`WorldSpaceControl3d`、`HitReactionBlend3d`）融合父空间姿态驱动与世界空间平衡目标。双手持械或镣铐等闭环约束可通过 `World3dCore::create_articulation_loop`（配合 `ArticulationLoopDesc3d::spherical` / `ArticulationLoopDesc3d::weld`）或 `ClosedLoopJoint3d::attach_native` 注册为世界原生闭环，在每个求解子步中自动联立求解（并可通过 `world.visit_articulation_shapes` 遍历活跃连杆形状）。使用 `pool.set_subtree_mode(world, slot, bone, mode)` 实现局部布娃娃，`pool.detach_limb(world, slot, bone)` 在运行时分离肢体。
+- **被动关节摩擦**：使用 `RagdollAsset3d::with_passive_joint_friction(base_torque)` 或预设构造器 `RagdollAsset3d::humanoid_with_passive_friction(base_torque)`，在无主动马达驱动时为布娃娃关节按比例添加被动阻力矩。
 
 ```rust
 use baryx::{d3::*, ragdoll::*};

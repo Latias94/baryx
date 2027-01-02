@@ -1,7 +1,8 @@
 //! Dual-space `PhysicsControl` on an `ArticulatedRagdoll3d` (world-space pelvis balance,
 //! parent-space PD gains, RNEA gravity compensation, and damped least-squares multibody IK),
-//! paired with a `ClosedLoopJoint3d` two-handed hold and a `RagdollPool3d` demonstrating
-//! partial ragdoll (`set_subtree_mode`) and runtime limb detachment (`detach_limb`).
+//! paired with native world-owned `ClosedLoopJoint3d` (`attach_native`) two-handed holds and
+//! a `RagdollPool3d` demonstrating partial ragdoll (`set_subtree_mode`) and runtime limb
+//! detachment (`detach_limb`).
 
 use baryx::d3::prelude::*;
 use baryx::math::{cos, sin};
@@ -139,6 +140,9 @@ fn main() -> Result<(), PhysicsError> {
         45.0,
         600.0,
     )?;
+    left_grip.attach_native(&mut world)?;
+    right_grip.attach_native(&mut world)?;
+    assert_eq!(world.articulation_loop_count(), 2);
 
     // 5. Maximal-coordinate `RagdollPool3d` slot for partial ragdoll (`set_subtree_mode`) + `detach_limb`.
     let pool_origin = BodyPose3d::new(Vec3::new(3.0, 1.05, 0.0), Quat::IDENTITY);
@@ -174,8 +178,6 @@ fn main() -> Result<(), PhysicsError> {
         max_torque: 240.0,
     };
 
-    let mut last_left_sep = 0.0_f32;
-    let mut last_right_sep = 0.0_f32;
     let mut ragdoll_ik_err = 0.0_f32;
 
     for tick in 1..=120u32 {
@@ -199,8 +201,6 @@ fn main() -> Result<(), PhysicsError> {
         }
 
         art.prepare_control(&mut world, &local_targets, gains, DT)?;
-        last_left_sep = left_grip.solve(&mut world, DT)?;
-        last_right_sep = right_grip.solve(&mut world, DT)?;
         pool.prepare_step(&mut world, DT)?;
         world.step(DT)?;
     }
@@ -208,7 +208,16 @@ fn main() -> Result<(), PhysicsError> {
     let mut art_poses = vec![Transform3::IDENTITY; art.link_ids().len()];
     art.read_world_poses(&world, &mut art_poses)?;
     let pelvis_y = art_poses[0].p.y;
-    let baton_y = world.body_transform(baton).unwrap().p.y;
+    let baton_tf = world.body_transform(baton).unwrap();
+    let baton_y = baton_tf.p.y;
+    let left_link = world.articulation_link_pose(art.link_ids()[5])?;
+    let right_link = world.articulation_link_pose(art.link_ids()[7])?;
+    let last_left_sep = (left_link.p + left_link.q.rotate(grip_in_link)
+        - (baton_tf.p + baton_tf.q.rotate(Vec3::new(-0.24, 0.0, 0.0))))
+    .length();
+    let last_right_sep = (right_link.p + right_link.q.rotate(Vec3::new(0.0, -0.10, 0.0))
+        - (baton_tf.p + baton_tf.q.rotate(Vec3::new(0.24, 0.0, 0.0))))
+    .length();
 
     assert!(
         pelvis_y > 0.70,

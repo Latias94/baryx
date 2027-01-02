@@ -2,9 +2,11 @@
 //!
 //! Use this crate directly to implement a host [scheduler::TaskScheduler], compose read-only
 //! contact filters ([PureParallelContactFilter], [FilterAnd], [AllFilters], [GroupFilterTable],
-//! [GroupFilterTag]), integrate host-owned controllers via zero-lock [RollbackParticipant], or
-//! manage [rollback::RollbackRing] slots. Both engines build on this layer and their own geometry
-//! crate. Core depends only on `baryx-foundation` and has no concrete world.
+//! [GroupFilterTag]), configure deterministic contact hooks via [hooks] ([ContactHookScope] /
+//! [ContactHookScope::OptInShapes], [ContactResponseMode], [ContactMassScale]), integrate
+//! host-owned controllers via zero-lock [RollbackParticipant], or manage [rollback::RollbackRing]
+//! slots. Both engines build on this layer and their own geometry crate. Core depends only on
+//! `baryx-foundation` and has no concrete world.
 //!
 //! ## Execution contract
 //!

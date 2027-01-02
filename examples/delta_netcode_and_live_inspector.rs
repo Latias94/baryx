@@ -1,17 +1,19 @@
-//! End-to-end v0.4 networking & diagnostics pipeline:
+//! End-to-end networking & diagnostics pipeline:
 //! 1. `BARYXREC` v1 sparse-keyframe command-stream recording with `BXLZ` compression and
 //!    embedded `RecordingStepProfile` telemetry + 0-bit random-seek verification.
 //! 2. `BARYXSTR` v1 bounded-RAM streaming chunked writer & lazy chunked reader.
 //! 3. `DeltaEncoder3d` / `DeltaDecoder3d` (`BARYXDLT` v1) quantized network sync showing
 //!    compact motion deltas AND exact 92-byte sleeping packets (`DELTA_HEADER_LEN`).
-//! 4. `capture_live_frame_3d` JSON v1 & non-blocking `LiveInspectorServer` WebSocket summary.
+//! 4. `capture_live_frame_3d` `BARYXLI1` v1 binary + JSON v1 round-trip & non-blocking
+//!    `LiveInspectorServer` WebSocket summary.
 
 use baryx::d3::prelude::*;
 use baryx::delta::{
     DELTA_HEADER_LEN, DELTA_MAGIC, DeltaDecoder3d, DeltaEncoder3d, DeltaQuantConfig,
 };
 use baryx::live_inspector::{
-    LIVE_INSPECTOR_PROTOCOL_VERSION, LiveInspectorServer, capture_live_frame_3d,
+    LIVE_INSPECTOR_BINARY_MAGIC, LIVE_INSPECTOR_PROTOCOL_VERSION, LiveInspectorServer,
+    LiveInspectorSession, capture_live_frame_3d,
 };
 use baryx::recording::{
     RECORDING_MAGIC, RecordedCommand3d, RecordingLimits, STREAM_RECORDING_MAGIC, StreamChunkConfig,
@@ -39,7 +41,7 @@ fn build_scene() -> Result<(World3d, BodyId), PhysicsError> {
 fn main() -> Result<(), PhysicsError> {
     // 1. Sparse-keyframe `BARYXREC` v1 archive with commands, `BXLZ` compression & step profiles.
     let (mut world, crate_id) = build_scene()?;
-    let mut recorder = WorldRecorder3d::try_new(DT, "v04-netcode-demo")?
+    let mut recorder = WorldRecorder3d::try_new(DT, "netcode-demo")?
         .with_keyframe_interval(15)
         .with_profile_capture(true)
         .with_compression(true);
@@ -50,7 +52,7 @@ fn main() -> Result<(), PhysicsError> {
     let mut stream_rec = StreamingWorldRecorder3d::try_new(
         Vec::new(),
         DT,
-        "v04-stream-demo",
+        "stream-demo",
         StreamChunkConfig {
             frames_per_chunk: 16,
             compress: true,
@@ -174,12 +176,22 @@ fn main() -> Result<(), PhysicsError> {
     }
     assert_eq!(streamed_frames, 46);
 
-    // 4. Capture a deterministic `LiveInspectorFrame` JSON v1 payload & test non-blocking server.
-    let live_frame = capture_live_frame_3d(&world, "v04-live-inspector", DT)?;
+    // 4. Capture a deterministic `LiveInspectorFrame`, verify `BARYXLI1` binary + JSON v1
+    //    round-trips, and test the non-blocking WebSocket broadcaster.
+    let live_frame = capture_live_frame_3d(&world, "live-inspector", DT)?;
     assert_eq!(live_frame.v, LIVE_INSPECTOR_PROTOCOL_VERSION);
     assert_eq!(live_frame.dim, 3);
     let json = live_frame.to_json();
     assert!(json.contains("\"v\":1") && json.contains("\"bodies\":["));
+
+    let mut live_bin = Vec::new();
+    live_frame.write_binary(None, &mut live_bin)?;
+    assert_eq!(&live_bin[..8], LIVE_INSPECTOR_BINARY_MAGIC);
+    let mut session = LiveInspectorSession::new();
+    let decoded = session.ingest_binary(&live_bin)?;
+    assert_eq!(decoded.tick, live_frame.tick);
+    assert_eq!(decoded.bodies.len(), live_frame.bodies.len());
+    assert_eq!(decoded.digest, live_frame.digest);
 
     let mut server =
         LiveInspectorServer::bind("127.0.0.1:0").map_err(|_| PhysicsError::InvalidParameter)?;
@@ -191,11 +203,12 @@ fn main() -> Result<(), PhysicsError> {
     let sent_clients = server.broadcast_frame(&live_frame);
 
     println!(
-        "baryxrec_raw={}B baryxrec_bxlz={}B seek_tick={restored_tick} (0-bit exact) | baryxstr={}B ({streamed_frames} frames) | baryxdlt_motion={motion_packet_bytes}B baryxdlt_sleep={}B | live_json={}B ws_port={bound_port} clients={sent_clients}",
+        "baryxrec_raw={}B baryxrec_bxlz={}B seek_tick={restored_tick} (0-bit exact) | baryxstr={}B ({streamed_frames} frames) | baryxdlt_motion={motion_packet_bytes}B baryxdlt_sleep={}B | live_bin={}B live_json={}B ws_port={bound_port} clients={sent_clients}",
         rec_uncompressed.len(),
         rec_compressed.len(),
         stream_bytes.len(),
         idle_wire.len(),
+        live_bin.len(),
         json.len(),
     );
     Ok(())

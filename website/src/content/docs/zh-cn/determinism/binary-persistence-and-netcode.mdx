@@ -9,7 +9,7 @@ description: "以规范的 BARYXWLD v1 帧格式序列化完整模拟状态，�
 
 2D 与 3D 物理世界（`World2d`、`World2dF64`、`World3d`、`World3dF64`）均可将完整的权威状态——包括刚体、碰撞形状、关节、休眠孤岛、接触热启动冲量、带代际版本号的 ID 池以及世界持有的用户约束（如经 `VehicleCodec3d` 持久化的载具）——序列化为单一确定性的 `BARYXWLD` v1 数据帧（宿主持有的 `RollbackParticipant` 控制器如角色、布娃娃与柔体由宿主按自身帧协议并列序列化）：
 
-- `world.encode_binary_state(&mut bytes)?` 写出以 `b"BARYXWLD"` 开头的规范小端序帧。71 字节的 `SolverConfig` 包含 `enable_kinematic_containment`。帧版本仍为 v1，但布局已改变。旧版检查点须用 v0.7 写入器重新编码，才能在 v0.7 中加载。
+- `world.encode_binary_state(&mut bytes)?` 写出规范小端序的 `BARYXWLD` v1 数据帧。v0.8 编解码器向下兼容 `v0.7.0` 检查点：按位标记的 `enable_contact_hooks`、关节被动摩擦标签以及原生铰接闭环仅在实际启用时才写出额外字节。
 - 2D 和 3D 均持久化 `QUARANTINED` 标记，省略临时的 `DeterminismLog` 条目，解码时清空日志。重放可疑帧前调用 `world.set_determinism_log_enabled(true)`，结束后传入 `false` 关闭，切换耗时为 O(1)。
 - `VoxelGrid3d` 用标志位记录是否存在非零单元材质。若没有，`16^3` 区块只需约 550 B，原先约为 8.7 KiB。省略的 `u16` 数组也不消耗 `Vertices` 预算。
 - `world.decode_binary_state(&bytes)`（以及 `CookedMeshBlob::load_bytes`、`CookedCompoundBlob::decode_bytes` 与 `WorldReplayer::from_bytes`）默认自动强制执行安全上限 `BinaryLimits::default()`（`32 MiB` 总字节、`65,536` 刚体/关节、`131,072` 形状、`1,048,576` 顶点/三角形、`64` 节区，通过 `BinaryBudget` 累计扣减）并以事务语义恢复目标世界；若超出限额，解码器会返回 `PhysicsError::BinaryLimitExceeded { kind, limit, requested }` 并保持目标世界不被破坏。加载受信任的大型归档时，可改用 `decode_binary_state_with_limits(&bytes, limits)` 指定上限或使用 `decode_binary_state_unchecked(&bytes)` 关闭资源限额。

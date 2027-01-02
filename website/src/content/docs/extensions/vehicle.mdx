@@ -10,12 +10,12 @@ The chassis is a rigid body. Each virtual wheel probes the road and converts spr
 
 ## Concept
 
-Use +Z forward, +Y up and +X right. The probe starts at the hardpoint. A ray is cheap, a sphere rounds a curb, and a cylinder accounts for width. Leave the virtual wheels out of the chassis collision hull.
+Use +Z forward, +Y up and +X right. The probe starts at the hardpoint. A ray is cheap, `MultiRayPatch` casts five steered rays sharing one suspension and tire budget, a sphere rounds a curb, and `CylinderCast` accounts for width (set `shoulder_radius > 0` for rounded tire shoulders). Leave the virtual wheels out of the chassis collision hull.
 
 | Setting | Default | Tuning effect |
 | --- | --- | --- |
 | `radius` / `width` | 0.35 / 0.22 m | Probe clearance |
-| `probe` | `Raycast` | Compare `SphereCast` and `CylinderCast` on curbs |
+| `probe` | `Raycast` | Compare `MultiRayPatch`, `SphereCast`, and `CylinderCast` (`shoulder_radius > 0` rounds tire rims) |
 | Rest / min / max length | 0.4 / 0.12 / 0.55 m | Travel from hardpoint to hub |
 | Spring rate | 32,000 N/m | Static deflection under corner load |
 | Bump / rebound damping | 3,400 / 4,200 N·s/m | Compression and extension velocities |

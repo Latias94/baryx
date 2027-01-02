@@ -1,5 +1,6 @@
 //! Kinematic 2D and 3D characters with support tracking, slope limits, stairs, floor snap,
-//! ledge probing, swimming buoyancy, bidirectional knockback, and contact policy hooks.
+//! ledge probing, swimming buoyancy, enclosed crush detection, bidirectional knockback, and
+//! contact policy hooks.
 //!
 //! Choose this extension to move a player against a published query view from either
 //! engine. Select only the dimensions you need. A virtual character can run without a
@@ -10,9 +11,9 @@
 //! Set kinematic platform targets first. Supply ground-relative velocity, run
 //! `extended_update` (or `extended_update_with` for peer characters and
 //! [`CharacterContactListener`] hooks including `on_adjust_body_velocity` and
-//! `on_contact_solve`), apply the ordered command stream (`baryx_3d::CommandBuffer3d` in 3D,
-//! covering both rigid bodies and articulated links, or `baryx_2d::CommandBuffer2d` in 2D),
-//! then step the world.
+//! `on_contact_solve`), inspect `is_crushed()` when enclosed multi-plane compression occurs,
+//! apply the ordered command stream (`baryx_3d::CommandBuffer3d` in 3D, covering both rigid
+//! bodies and articulated links, or `baryx_2d::CommandBuffer2d` in 2D), then step the world.
 //! Reuse the controller and buffers to retain sweep capacity with zero steady-state
 //! allocations. For deterministic replay, capture and restore the controller as a
 //! `baryx_core::RollbackParticipant` alongside the world. Compare `state_digest()`

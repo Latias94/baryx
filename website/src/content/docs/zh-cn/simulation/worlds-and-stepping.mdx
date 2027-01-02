@@ -53,6 +53,14 @@ fn advance(w: &mut World3d, body: BodyId, jobs: &dyn TaskScheduler)
 
 切忌将渲染卡顿累积成单次超大步长。应限制单帧追赶的最大步数，并与网络时钟协同处理时间丢失。
 
+## 按需接触钩子与响应模式
+
+`PhysicsHooks2d::hook_scope` 与 `PhysicsHooks3d::hook_scope` 默认返回 `ContactHookScope::OptInShapes`，让未标记形状留在高速求解路径上（如需审查所有实体接触对，可覆写返回 `ContactHookScope::All`）。
+
+- **逐形状按需开启**：创建时通过 `ShapeDesc2d::with_contact_hooks(true)` / `ShapeDesc3d::with_contact_hooks(true)` 启用，或在运行时调用 `world.set_shape_contact_hooks(shape, enabled)` 原地切换。
+- **求解后冲量回调**：在 `modify_solver_contacts` / `ordered_pre_solve` 中将 `SolverContact2d` 或 `SolverContact3d` 的 `report_solved` 设为 `true`，即可在 `on_contact_solved` 中按规范顺序获取最终提交的接触冲量。
+- **统一响应模式与质量缩放**：2D 与 3D 共用 `ContactResponseMode`（`Solve`、`Sensor`、`Ignore`）与 `ContactMassScale`（`ContactMassScale2d` / `ContactMassScale3d`），以确定性方式转换、屏蔽或按侧缩放单个接触面的有效质量与惯量。
+
 ## 拉取式步进与阶段耗时剖析
 
 - **统一 RAII 拉取步进（`WorldStep2d` / `WorldStep3d`）**：对接按帧预算调度的作业系统或协程调度器时，在 2D（`World2d` / `World2dF64`）与 3D（`World3d` / `World3dF64`）世界上均可调用 `let mut step = world.begin_step(dt)?;` 获取 RAII 步进守卫，使用 `step.continue_step()?` 或 `step.continue_step_batched(max_units)?` 按批次推进，最后调用 `step.finish_step()?` 原子提交。提前释放（`drop`）未完成的 `step` 守卫会自动事务性回滚世界状态；完整提交后的结果与 `step()` 逐比特一致。

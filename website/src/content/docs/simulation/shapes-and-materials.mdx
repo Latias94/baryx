@@ -14,7 +14,7 @@ Both dimensions support multiple shapes per body: each `ShapeId` identifies one 
 
 | 3D Shape | Dynamic / Static | Highlights |
 | --- | --- | --- |
-| `Sphere3d`, `Box3d`, `Capsule3d`, `Cylinder3d` | Both | Analytic primitives and fast SAT narrowphase |
+| `Sphere3d`, `Box3d`, `Capsule3d`, `Cylinder3d`, `RoundedCylinder3d` | Both | Analytic primitives, fast SAT narrowphase, and `Cylinder3d::rounded_support(shoulder)` for beveled-rim sweeps |
 | `TaperedCapsule3d`, `TaperedCylinder3d` | Both | Convex hulls of two unequal radii (`try_new`, `try_vertical`) with analytic inertia |
 | `OffsetCenterOfMassShape3d`, `EmptyShape3d` | Both | Custom center-of-mass decorator (roly-poly / low-CG vehicles) and zero-collision mass/anchor proxy |
 | `ConvexHull3d` | Both | Zero-EPA `FastSimdSat` tier (`V, F, E <= 128`) and `LargeGjkEpa` fallback |
@@ -22,7 +22,7 @@ Both dimensions support multiple shapes per body: each `ShapeId` identifies one 
 | `TriMesh3d`, `HeightField3d`, `VoxelGrid3d` | Static only | QBVH4 active-edge meshes, hot-editable terrain grids, and `4×4×4` block-BVH voxel worlds |
 | `ScaledShape3d` | Matches child | Baked scale (including signed reflections on supported terrain/hulls) |
 
-In 2D, `decompose_polygon_2d` splits concave polygons into convex `ConvexPolygon2d` sets deterministically, while `ChainDesc2d` (`world.attach_chain(ground, &ChainDesc2d::open(pts).with_material(mat))`) welds ghost vertices across continuous terrain contours with per-segment `set_chain_segment_material` editing and `detach_chain`.
+In 2D, `decompose_polygon_2d` splits concave polygons into convex `ConvexPolygon2d` sets deterministically, while `ChainDesc2d` (`world.attach_chain(ground, &ChainDesc2d::open(pts).with_material(mat).with_contact_hooks(true))`) welds ghost vertices across continuous terrain contours with per-segment `set_chain_segment_material` editing and `detach_chain`.
 
 | Descriptor field | Default | Effect |
 | --- | --- | --- |
@@ -31,6 +31,7 @@ In 2D, `decompose_polygon_2d` splits concave polygons into convex `ConvexPolygon
 | `restitution` | 0 | Bounce above the speed threshold |
 | `rolling_resistance` | 0 | Resists rolling |
 | `is_sensor` | false | Switch to trigger detection |
+| `enable_contact_hooks` | false | Opt into `PhysicsHooks` via `ShapeDesc::with_contact_hooks(true)` or `set_shape_contact_hooks` |
 
 In either dimension, `set_shape_material(shape, friction, restitution, rolling_resistance)` updates contact coefficients in place without spurious `End`/`Begin` events. Set conveyor speed separately with `set_shape_tangent_speed(shape, speed)`. Choose a per-shape `CoefficientCombineRule` (`Average`, `Min`, `Multiply`, `Max`) or install `set_friction_combiner` and `set_restitution_combiner` callbacks. A dynamic body with only zero-density sensors or no fixtures needs an explicit mass override to accelerate under gravity.
 

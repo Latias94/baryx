@@ -14,7 +14,7 @@ import Preview from '../../../../components/Preview.astro';
 
 | 3D 形状 | 动态 / 静态 | 特性亮点 |
 | --- | --- | --- |
-| `Sphere3d`、`Box3d`、`Capsule3d`、`Cylinder3d` | 两者皆可 | 解析基础图元与高速 SAT 窄相检测 |
+| `Sphere3d`、`Box3d`、`Capsule3d`、`Cylinder3d`、`RoundedCylinder3d` | 两者皆可 | 解析基础图元、高速 SAT 窄相检测，以及 `Cylinder3d::rounded_support(shoulder)` 圆角肩部圆柱扫掠 |
 | `TaperedCapsule3d`、`TaperedCylinder3d` | 两者皆可 | 两端不等半径的锥形胶囊与锥形圆柱（`try_new`、`try_vertical`），支持解析转动惯量 |
 | `OffsetCenterOfMassShape3d`、`EmptyShape3d` | 两者皆可 | 偏移质心包装（不倒翁 / 低重心载具）与零碰撞纯质量/锚点占位形状 |
 | `ConvexHull3d` | 两者皆可 | 零 EPA 的 `FastSimdSat` 快速路径（`V, F, E <= 128`），超规模时自动回退至 `LargeGjkEpa` |
@@ -22,7 +22,7 @@ import Preview from '../../../../components/Preview.astro';
 | `TriMesh3d`、`HeightField3d`、`VoxelGrid3d` | 仅静态 | 支持有效边的 QBVH4 三角网格、支持局部热更新的地形高度场与 `4×4×4` 分块 BVH 体素世界 |
 | `ScaledShape3d` | 与子形状一致 | 烘焙缩放包装（在支持的地形/凸包上兼容带符号镜像翻转） |
 
-在 2D 中，`decompose_polygon_2d` 可将凹多边形确定性地拆分为一组 `ConvexPolygon2d`；`ChainDesc2d`（`world.attach_chain(ground, &ChainDesc2d::open(pts).with_material(mat))`）可自动焊接连续链式地形的幽灵顶点，并支持逐段 `set_chain_segment_material` 与 `detach_chain`。
+在 2D 中，`decompose_polygon_2d` 可将凹多边形确定性地拆分为一组 `ConvexPolygon2d`；`ChainDesc2d`（`world.attach_chain(ground, &ChainDesc2d::open(pts).with_material(mat).with_contact_hooks(true))`）可自动焊接连续链式地形的幽灵顶点，并支持逐段 `set_chain_segment_material` 与 `detach_chain`。
 
 | 描述符字段 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -31,6 +31,7 @@ import Preview from '../../../../components/Preview.astro';
 | `restitution` | 0 | 超过速度阈值时的弹跳恢复系数 |
 | `rolling_resistance` | 0 | 抑制滚动的滚动阻力 |
 | `is_sensor` | false | 开启后作为触发器传感器，不产生接触冲量 |
+| `enable_contact_hooks` | false | 通过 `ShapeDesc::with_contact_hooks(true)` 或 `set_shape_contact_hooks` 按需开启接触钩子 |
 
 两个维度都可调用 `set_shape_material(shape, friction, restitution, rolling_resistance)` 原地修改摩擦、恢复系数与滚动阻力，不会触发虚假的 `End`/`Begin` 事件。传送带速度单独用 `set_shape_tangent_speed(shape, speed)` 设置。可以逐形状指定 `CoefficientCombineRule`（`Average`、`Min`、`Multiply`、`Max`），也可安装 `set_friction_combiner` 和 `set_restitution_combiner` 回调。动态刚体若仅有零密度传感器或没有挂载形状，需显式指定质量才能在重力下加速。
 

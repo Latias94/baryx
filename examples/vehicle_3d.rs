@@ -23,10 +23,12 @@ fn main() -> Result<(), PhysicsError> {
     hull.density = 1200.0 / (8.0 * half.x * half.y * half.z);
     world.attach_shape(chassis, hull)?;
 
-    // Front wheels steer. The open differential drives the rear pair.
+    // Front wheels steer. All four wheels probe bumps with a five-ray contact patch,
+    // and the open differential drives the rear pair.
     let wheels = [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)].map(|(x, z)| {
         let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
         wheel.steer = z > 0.0;
+        wheel.probe = WheelProbeMode::MultiRayPatch;
         wheel
     });
     let mut desc = VehicleDesc3d::new(wheels.into());

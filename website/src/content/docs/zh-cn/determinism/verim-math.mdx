@@ -19,7 +19,7 @@ import Preview from '../../../../components/Preview.astro';
 | `pack_quat_smallest_three_u64` | 8 字节 | 保留更高的旋转精度 |
 | `pack_vec3_u16` | 6 字节 | 需收发双方预先约定各轴边界范围 |
 
-## Wave D1 与 Phase G 新能力
+## 双精度 SIMD、切片批处理与 serde
 
 - **可选 `#![no_std]` 零分配 `serde`**：启用 `features = ["serde"]` 即可将全部 22 个公开数学结构体（含 `WorldTransform2F64` 与 `WorldTransform3F64`）按定长字段元组序列化/反序列化，全程零堆分配。
 - **5 后端零 FMA `f64` SIMD（`Simd64`）**：`dispatch_simd64`、`dot3_f64` 与 `parity_digest_f64` 在 `Scalar2`、`Sse2`（2 路）、`Avx2`（4 路）、`Neon`（2 路）与 `Wasm128`（2 路）之间逐比特一致。
@@ -29,7 +29,7 @@ import Preview from '../../../../components/Preview.astro';
 
 ## 性能表现（`verim-bench`，3 次中位数）
 
-空闲 CPU Release 3 次运行中位数，与 [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) 完全同步（Intel Core i7-11700 Windows x86-64 AVX2，Rust 1.100.0，Release + thin LTO，每批 16,384 项，Tier A + Tier B 优化内核）：
+空闲 CPU Release 3 次运行中位数，与 [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) 保持同步（Intel Core i7-11700 Windows x86-64 AVX2，Rust 1.100.0，Release + thin LTO，每批 16,384 项）：
 
 | 计算核 | `verim`（ns/op） | 核心亮点 |
 | --- | ---: | --- |

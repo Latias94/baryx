@@ -21,7 +21,7 @@
 //! | Pooled & Featherstone articulated ragdolls | `ragdoll` | `ragdoll` (+ `articulation`) |
 //! | XPBD cloth, Cosserat hair & Neo-Hookean FEM | `softbody` | `softbody` |
 //! | Offline pure-Rust convex decomposition | `vhacd` | `vhacd` |
-//! | Rollback, schedulers & contact filters | [crate::core], [RollbackParticipant], [GroupFilterTable], [FilterAnd], [AllFilters] | always |
+//! | Rollback, schedulers & contact hooks | [crate::core], [core::hooks], [RollbackParticipant], [GroupFilterTable], [FilterAnd], [AllFilters] | always |
 //! | Network deltas, recording & live inspector | [delta], [recording], [live_inspector] | always |
 //! | Deterministic math, BVH4, CoW & binary limits | [math], [foundation] | always |
 //!
@@ -31,17 +31,24 @@
 //!    call `sync_queries()` once before parallel read-only queries so static and dynamic BVHs
 //!    publish in one optimal SAH pass. In 3D, capture a detached `ReadOnlyQuerySnapshot3d`
 //!    before stepping if readers run concurrently with `step()`.
-//! 2. Submit stable, ordered input (`CommandBuffer`) and advance by a fixed duration (`step`
-//!    or RAII pull-model `begin_step`). Supported SIMD widths and worker counts from 1 through
-//!    16 preserve the same result bits.
+//! 2. Submit stable, ordered input (`CommandBuffer`) and advance by a fixed duration (`step`,
+//!    `step_with_hooks`, or RAII pull-model `begin_step`). Flag individual colliders with
+//!    `ShapeDesc::with_contact_hooks` to stay on the [core::ContactHookScope::OptInShapes] fast
+//!    path while selectively editing [core::ContactMassScale] or requesting `report_solved`
+//!    impulses. Supported SIMD widths and worker counts from 1 through 16 preserve the same
+//!    result bits.
 //! 3. Read `moved_bodies()` and `events()` (including `quarantined` `QuarantineEvent` records)
 //!    before stepping again. A solid ray starting within a collider or on its boundary reports
 //!    `started_inside` at `t = 0`.
-//! 4. Capture and restore host-owned controllers (`CharacterVirtual`, `RagdollPool3d`,
-//!    `ArticulatedRagdoll3d`, `SoftBodyController3d`) alongside world snapshots via zero-lock
-//!    [RollbackParticipant], and persist world-owned vehicles via `VehicleCodec3d` + `rebind`.
-//!    With warmed scratch and `reserve_rollback_capacity`, steps, snapshot capture/restore,
-//!    and ray casts allocate nothing in steady state.
+//! 4. Capture and restore host-owned controllers (`CharacterVirtual` with enclosed crush
+//!    detection `is_crushed()`, `RagdollPool3d`, `ArticulatedRagdoll3d` with native world-owned
+//!    closed loops via `ArticulationLoopDesc3d` / `ClosedLoopJoint3d::attach_native`,
+//!    `SoftBodyController3d`) alongside world snapshots via zero-lock [RollbackParticipant], and
+//!    persist world-owned vehicles (`WheelProbeMode::MultiRayPatch`, rounded-shoulder
+//!    `CylinderCast`) via `VehicleCodec3d` + `rebind`. Passive revolute friction
+//!    (`RevoluteJoint3d`, `with_max_friction_torque`) and `RoundedCylinder3d` geometry work
+//!    across snapshots and binary codecs. With warmed scratch and `reserve_rollback_capacity`,
+//!    steps, snapshot capture/restore, and ray casts allocate nothing in steady state.
 //!
 //! Keep local coordinates small with `shift_origin` or select `f64-world` for large
 //! absolute positions. Both approaches keep local solver arithmetic in `f32`.

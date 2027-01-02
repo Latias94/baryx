@@ -14,7 +14,7 @@ import Preview from '../../../../components/Preview.astro';
 
 - `SoftBodyAsset3d::cloth_grid(nx, ny, spacing, mass, stretch, bend)`（或 `cloth_grid_with_options`）创建粒子布片，自动生成结构拉伸边、交叉双对角剪切边、朝外逆时针（CCW）表面三角形（`faces`）以及带符号二面角弯曲铰链。
 - `SoftBodyAsset3d::tetrahedral_box(nx, ny, nz, cell_size, mass, stretch, volume)` 将 `nx × ny × nz` 网格单元逐个剖分为 6 个共形四面体，并自动提取外表面三角形。
-- `.with_generated_lra(LraDistanceMode::Geodesic, max_distance_multiplier)` 从固定锚点生成单向长距附着约束（Long-Range Attachments，LRA），消除旗帜与披风的过度弹性下垂，同时不会让局部褶皱变得僵硬。
+- `.with_default_geodesic_lra()`（默认允许沿静止网格最短路径保留 2% 松弛度）或 `.with_generated_lra(LraDistanceMode::Geodesic, max_distance_multiplier)` 从固定锚点生成单向长距附着约束（LRA），消除旗帜与披风的过度弹性下垂，同时保持局部褶皱自然。
 - `SkinnedConstraint3d` 将布料粒子绑定至角色蒙皮动画目标点，并支持可选的球面防穿透回推（Backstop）约束（`update_skinned_targets`）。
 
 ## 控制器生命周期与参数调校
@@ -26,7 +26,7 @@ import Preview from '../../../../components/Preview.astro';
 | `aerodynamic_drag` / `lift` | `1.0` / `0.5` | 由 `set_wind(vec)` 驱动的逐面气动阻力与升力 |
 | `pressure` | `0.0` | 封闭曲面的理想气体内压系数（`nRT`） |
 | `enable_rigid_coupling` | `true` | 粒子-刚体接触、表面连续碰撞检测（CCD）以及 `attach_particle_to_body` 附着约束 |
-| `enable_self_collision` | `false` | 基于空间哈希的球体分离自碰撞（自动排除一环邻接粒子） |
+| `enable_self_collision` | `false` | 基于空间哈希的球体分离自碰撞（排除一环邻接粒子）；活跃顶点达 1,024 以上（含 5k 粒子布料）时自动采用确定性贪心对着色与固定顺序写回 |
 | `allow_sleeping` | `false` | 低速阈值休眠，受到冲量或风场变化时自动唤醒 |
 
 宿主用 `SoftBodyController3d::new` 创建控制器，并用 `RollbackParticipant` 单独保存和恢复粒子状态。单个软体可调用 `controller.step(&mut world, dt)`。多个控制器按固定顺序调用 `prepare_step` 后，再统一调用一次 `world.step_with_scheduler`。

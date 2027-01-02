@@ -1,26 +1,14 @@
 # baryx-geom2d
 
-Stateless, deterministic 2D collision geometry, narrowphase manifolds, concave polygon decomposition,
-ghost-connected terrain chains, and standalone spatial queries for the [Baryx](https://frankorz.com/baryx/)
-physics workspace. The crate is `#![no_std]` (`alloc`-backed) and `#![forbid(unsafe_code)]`.
+Stateless, deterministic 2D collision geometry, narrowphase manifolds, concave polygon decomposition, ghost-connected terrain chains, and standalone spatial queries for the [Baryx](https://frankorz.com/baryx/) physics workspace. The crate is `#![no_std]` (`alloc`-backed) and `#![forbid(unsafe_code)]`.
 
 ## Capabilities
 
-- **Primitives & scaled shapes**: `Circle2d`, `Box2d`, `Capsule2d`, `ConvexPolygon2d`, `Segment2d`,
-  `ChainSegment2d` (with ghost-vertex Voronoi cones), `ScaledShape2d`, and `MutableCompoundShape2d`
-  (keyed by generational `CompoundChildId`).
-- **Narrowphase & sweeps**: deterministic SAT/GJK contact manifolds (`collide_shapes_2d`,
-  `collide_shape_2d`), linear and rotating conservative-advancement shape casts (`cast_shape_2d`,
-  `cast_shape_nonlinear_2d`), sliding constraint-plane solver (`solve_planes_2d`), and
-  `InternalEdgeRemovingCollector2d` seam welding.
-- **Distance & point queries**: checked boundary projection (`try_project_point_2d`), closed-set
-  separation (`shape_distance_2d`, `closest_points_2d`, `intersection_test_2d`), convex hulls,
-  bounding circles, and minimum-area OBBs.
-- **Terrain & decomposition**: deterministic concave polygon decomposition (`decompose_polygon_2d`),
-  ghost-vertex chain builders (`build_chain_segments_2d`), tile-loop welding (`compute_chains_2d`),
-  `HeightField2d`, `PolylineBvh2d`, `TriangleMesh2d`, and `StaticScene2d`.
-- **Fluid displacement**: analytic submerged area and center-of-buoyancy clipping
-  (`submerged_area_2d`, `submerged_area_relative_2d`).
+- **Primitives & scaled shapes**: `Circle2d`, `Box2d`, `Capsule2d`, `ConvexPolygon2d`, `Segment2d`, `ChainSegment2d` (with ghost-vertex Voronoi cones), `ScaledShape2d`, and `MutableCompoundShape2d` (keyed by generational `CompoundChildId`).
+- **Narrowphase & sweeps**: deterministic SAT/GJK contact manifolds (`collide_shapes_2d`, `collide_shape_2d`), configurable warm-start matching (`Manifold2d::match_warm_start_with_anchor_tol`), linear and rotating conservative-advancement shape casts (`cast_shape_2d`, `cast_shape_nonlinear_2d`), sliding constraint-plane solver (`solve_planes_2d`), and `InternalEdgeRemovingCollector2d` seam welding.
+- **Distance, rays & point queries**: exact analytic raycasts (`raycast_shape_2d`, `RayDirection2d::cast`, and fixture-relative `f64` `RayDirection2d::cast_relative_f64`), checked boundary projection (`try_project_point_2d`), closed-set separation (`shape_distance_2d`, `closest_points_2d`, `intersection_test_2d`), convex hulls, bounding circles, and minimum-area OBBs.
+- **Terrain & decomposition**: deterministic concave polygon decomposition (`decompose_polygon_2d`), ghost-vertex chain builders (`build_chain_segments_2d`), tile-loop welding (`compute_chains_2d`), `HeightField2d`, `PolylineBvh2d`, `TriangleMesh2d`, and `StaticScene2d`.
+- **Fluid displacement**: analytic submerged area and center-of-buoyancy clipping (`submerged_area_2d`, `submerged_area_relative_2d`).
 
 ## Quick Start
 

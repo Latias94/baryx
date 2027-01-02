@@ -10,12 +10,12 @@ import Preview from '../../../../components/Preview.astro';
 
 ## 核心概念
 
-坐标系约定为 +Z 向前、+Y 向上、+X 向右。路面探测从悬架硬点（Hardpoint）发出：射线（`Raycast`）开销最低，球体扫掠（`SphereCast`）可平滑过渡路缘石，圆柱扫掠（`CylinderCast`）则能准确体现轮胎宽度。请勿将虚拟车轮包含在底盘碰撞体中。
+坐标系约定为 +Z 向前、+Y 向上、+X 向右。路面探测从悬架硬点（Hardpoint）发出：射线（`Raycast`）开销最低，多射线面片（`MultiRayPatch`）沿转向方向发射 5 条共享悬架与轮胎预算的射线，球体扫掠（`SphereCast`）可平滑过渡路缘石，圆柱扫掠（`CylinderCast`）则体现轮胎宽度（设置 `shoulder_radius > 0` 可启用圆角胎肩）。请勿将虚拟车轮包含在底盘碰撞体中。
 
 | 参数项 | 默认值 | 调校效果 |
 | --- | --- | --- |
 | `radius` / `width` | 0.35 / 0.22 m | 探测净空尺寸 |
-| `probe` | `Raycast` | 应对路缘石时可对比 `SphereCast` 与 `CylinderCast` |
+| `probe` | `Raycast` | 应对路缘石与起伏路面时可对比 `MultiRayPatch`、`SphereCast` 与 `CylinderCast`（`shoulder_radius > 0` 启用圆角胎肩） |
 | 静止 / 最小 / 最大长度 | 0.4 / 0.12 / 0.55 m | 硬点至轮毂的悬架行程 |
 | 弹簧刚度 | 32,000 N/m | 单轮载荷下的静态压缩量 |
 | 压缩 / 回弹阻尼 | 3,400 / 4,200 N·s/m | 抑制悬架压缩与回弹速度 |

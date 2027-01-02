@@ -1,4 +1,4 @@
-//! Integrate a fixed tick with host jobs, deferred writes and a sparse transform update.
+//! Integrate a fixed tick with host jobs, opt-in contact hooks, deferred writes and a sparse transform update.
 
 use baryx::{d3::prelude::*, foundation::fp_guard::DeterministicFpGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +36,31 @@ impl DebugDraw3d for Overlay {
     fn point(&mut self, _: Vec3, _: f32, _: u32) {}
 }
 
+#[derive(Default)]
+struct OptInContactHooks {
+    modified: AtomicUsize,
+    solved: AtomicUsize,
+}
+
+impl PhysicsHooks3d for OptInContactHooks {
+    fn hook_scope(&self) -> ContactHookScope {
+        ContactHookScope::OptInShapes
+    }
+
+    fn modify_solver_contacts(&self, contact: &mut SolverContact3d) {
+        self.modified.fetch_add(1, Ordering::Relaxed);
+        // Scale per-contact inverse mass on opted-in pairs without affecting unflagged shapes.
+        contact.mass_scale = ContactMassScale3d::new(0.5, 0.5, 1.0, 1.0);
+        contact.report_solved = true;
+    }
+
+    fn on_contact_solved(&self, _pair: ContactContext3d, impulse: ContactImpulse3d) {
+        if impulse.load > 0.0 {
+            self.solved.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn main() -> Result<(), PhysicsError> {
     let mut world = World3d::new();
     let scheduler = PhysicsScheduler::default();
@@ -55,10 +80,9 @@ fn main() -> Result<(), PhysicsError> {
         let mut body = BodyDesc3d::dynamic_at(*position);
         body.user_data = entity as u64;
         let id = world.create_body(body)?;
-        world.attach_shape(
-            id,
-            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5)?)),
-        )?;
+        let shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5)?))
+            .with_contact_hooks(entity == 1);
+        world.attach_shape(id, shape)?;
         ids.push(id);
     }
     world.ignore_body_pair(ids[0], ids[1])?;
@@ -68,7 +92,12 @@ fn main() -> Result<(), PhysicsError> {
     commands[0].push(ids[0], BodyWrite3d::Impulse(Vec3::Y));
     commands[1].push(ids[1], BodyWrite3d::Impulse(Vec3::Z));
     world.apply_batch_ordered(&mut commands)?;
-    world.step_with_scheduler(1.0 / 60.0, &scheduler)?;
+    let hooks = OptInContactHooks::default();
+    world.step_with_hooks(1.0 / 60.0, &scheduler, &hooks)?;
+    let hook_modified = hooks.modified.load(Ordering::Relaxed);
+    let hook_solved = hooks.solved.load(Ordering::Relaxed);
+    assert_eq!(hook_modified, 1);
+    assert_eq!(hook_solved, 1);
 
     // This example maps entity bits to dense indices. A host ECS can look up handles here.
     for change in world.moved_bodies() {
@@ -86,7 +115,7 @@ fn main() -> Result<(), PhysicsError> {
     let mut overlay = Overlay::default();
     world.debug_draw(DebugDrawFlags::ALL, &mut overlay);
     println!(
-        "workers={} jobs={} moved={} entity0_y={:.4} ignored={} ray_entity={} lines={}",
+        "workers={} jobs={} moved={} entity0_y={:.4} ignored={} hook_modified={hook_modified} hook_solved={hook_solved} ray_entity={} lines={}",
         scheduler.worker_count(),
         scheduler.jobs.load(Ordering::Relaxed),
         world.moved_bodies().len(),

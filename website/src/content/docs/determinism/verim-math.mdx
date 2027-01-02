@@ -19,7 +19,7 @@ Use Verim independently for allocation-free deterministic math and compact netwo
 | `pack_quat_smallest_three_u64` | 8 bytes | More retained precision |
 | `pack_vec3_u16` | 6 bytes | Requires agreed bounds per axis |
 
-## Wave D1 & Phase G capabilities
+## f64 SIMD, slice operations & serde
 
 - **Optional `#![no_std]` zero-allocation `serde`**: Enabling `features = ["serde"]` serializes all 22 public math structs (including `WorldTransform2F64` and `WorldTransform3F64`) as fixed-size field tuples with zero heap allocations.
 - **5-backend zero-FMA `f64` SIMD (`Simd64`)**: `dispatch_simd64`, `dot3_f64`, and `parity_digest_f64` run bit-identically across `Scalar2`, `Sse2` (2-lane), `Avx2` (4-lane), `Neon` (2-lane), and `Wasm128` (2-lane).
@@ -29,7 +29,7 @@ Use Verim independently for allocation-free deterministic math and compact netwo
 
 ## Performance (`verim-bench`, 3-run medians)
 
-Verified idle-CPU release 3-run medians matching [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) (Intel Core i7-11700 Windows x86-64 AVX2, Rust 1.100.0, release + thin LTO, 16,384 items/batch, post-Tier A + Tier B kernels):
+Verified idle-CPU release 3-run medians matching [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) (Intel Core i7-11700 Windows x86-64 AVX2, Rust 1.100.0, release + thin LTO, 16,384 items/batch):
 
 | Kernel | `verim` (ns/op) | Highlights |
 | --- | ---: | --- |

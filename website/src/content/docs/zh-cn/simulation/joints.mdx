@@ -32,6 +32,7 @@ import Preview from '../../../../components/Preview.astro';
 | `zeta` | 1 | 相对临界阻尼比 |
 | `collide_connected` | false | 相连刚体对碰撞过滤 |
 | `break_force` / `break_torque` | `None` | 峰值反作用力/力矩断裂阈值，单位 N / N·m（3D） |
+| `max_friction_torque` | `0.0` | 马达未激活时的被动关节摩擦力矩上限，单位 N·m |
 | `extra_substeps` | 0 | 附加求解子步数 |
 
 `World2d` 与 `World3d` 均支持在运行时调用 **`set_joint_collide_connected(id, enabled)`**，无需销毁并重建关节即可动态切换相连两端刚体的碰撞屏蔽状态。
@@ -61,6 +62,7 @@ fn hinge(w: &mut World3d, a: BodyId, b: BodyId) -> Result<JointId, PhysicsError>
 
 - **3D 机械联动与样条轨道**：`baryx-3d` 原生内置齿轮/齿条/滑轮耦合（`JointDesc3d::gear`、`JointDesc3d::rack_and_pinion`、`JointDesc3d::pulley`）、椭圆锥摆动与扭转约束（`JointDesc3d::swing_twist` / `swing_twist_from_axes` 配合 `SwingTwistJoint3d`），以及基于 `PathConstraintPathHermite3d`、`world.register_path(path)` 与 `JointKind3d::Path` 的开闭 Hermite 轨道约束（`PathConstraint3d`、`PathRotationMode3d`、`PathMotor3d`）。
 - **2D 悬架、统一弹簧与自定义约束**：`baryx-2d` 提供 `JointKind2d::Wheel`（弹簧阻尼悬架与车轮马达，可在[在线演练场](/baryx/zh-cn/showcase/playground/?scene=wheel-car-2d)体验 **2D 悬挂赛车**）、`Filter`、`Mover`、`Pogo` 关节，面向旋转/滑块/定距关节的统一 `JointSpring2d`（`set_joint_spring`）、`BreakableJointDesc2d`，以及支持自定义 TGS 约束行的 `UserConstraint2d`（`world.register_user_constraint` + `CustomConstraintRegistry2d`）。
+- **被动关节摩擦**：创建关节时可通过 `RevoluteJoint3d::with_max_friction_torque`、`SwingTwistJoint3d::with_max_friction_torque`、`JointDesc2d::with_max_friction_torque` 或 `JointDesc3d::with_max_friction_torque` 为未驱动通道设置被动阻力上限，并在运行时调用 `world.set_joint_max_friction_torque(id, torque)` 动态调整。
 - **可断裂关节**：2D 与 3D 均支持通过 `.with_break_force(newtons)` 与 `.with_break_torque(newton_meters)` 配置断裂阈值（亦可调用 2D/3D 对称的 `set_joint_break_limits` / `joint_break_limits` 原地调整或读取），步进后通过 `world.broken_joints()` 读取 `JointBrokenEvent`。完整可运行示例参见 [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs) 与 [wheel_car_and_wind_2d.rs](https://github.com/Latias94/baryx/blob/main/examples/wheel_car_and_wind_2d.rs)。
 
 ```rust

@@ -22,7 +22,7 @@ import Preview from '../../../../components/Preview.astro';
 
 `World2dCore<P: WorldPos2>` 与 `World3dCore<P: WorldPos3>` 在步进、返回 `Result` 的查询、回滚事务、增量编解码和录制方面提供对称接口。`World2d` 和 `World3d` 分别使用 `Vec2` 和 `Vec3`。启用 `f64-world` 后，`World2dF64` 和 `World3dF64` 分别使用 `DVec2` 和 `DVec3`。宿主适配层可保留泛型位置类型，直到渲染边界再收窄精度。
 
-启用 `f64-world` 后，v0.7 在对应模块中提供以下新别名。
+启用 `f64-world` 后，对应模块还会额外导出以下双精度类型别名：
 
 - `d2` — `ExplosionDamageSample2dF64`, `ExplosionScratch2dF64`
 - `d3` — `WorldStep3dF64`, `WorldStepExecutor3dF64`, `WorldRayHit3dF64`, `ReadOnlyQuerySnapshot3dF64`

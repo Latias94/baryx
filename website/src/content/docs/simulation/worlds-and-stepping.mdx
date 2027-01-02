@@ -53,6 +53,14 @@ fn advance(w: &mut World3d, body: BodyId, jobs: &dyn TaskScheduler)
 
 Avoid feeding a render stall into one huge step. Cap catch-up work and coordinate time loss with the network clock.
 
+## Opt-in contact hooks & response modes
+
+`PhysicsHooks2d::hook_scope` and `PhysicsHooks3d::hook_scope` default to `ContactHookScope::OptInShapes`, keeping unflagged shapes on the fast solver path (override with `ContactHookScope::All` to inspect every solid pair).
+
+- **Per-shape opt-in**: Enable callbacks at creation with `ShapeDesc2d::with_contact_hooks(true)` / `ShapeDesc3d::with_contact_hooks(true)`, or toggle them in place with `world.set_shape_contact_hooks(shape, enabled)`.
+- **Post-solve impulse reporting**: Set `contact.report_solved = true` on `SolverContact2d` or `SolverContact3d` inside `modify_solver_contacts` / `ordered_pre_solve` to receive canonical post-commit impulses in `on_contact_solved`.
+- **Unified response & mass scaling**: Both dimensions share `ContactResponseMode` (`Solve`, `Sensor`, `Ignore`) and `ContactMassScale` (`ContactMassScale2d` / `ContactMassScale3d`) to convert, suppress, or reweight individual contact patches deterministically.
+
 ## Pull-model stepping & per-stage profiling
 
 - **Unified RAII pull-step (`WorldStep2d` / `WorldStep3d`)**: When integrating with a frame-budgeted job system or custom async executor, call `let mut step = world.begin_step(dt)?;` on either 2D (`World2d` / `World2dF64`) or 3D (`World3d` / `World3dF64`) worlds, advance work incrementally via `step.continue_step()?` or `step.continue_step_batched(max_units)?`, and commit atomically with `step.finish_step()?`. Dropping an unfinished `step` guard rolls back transactional world state automatically; completed pull steps are bit-identical to `step()`.

@@ -16,8 +16,9 @@
 //! - [StaticScene3d] shares picking meshes and collision shapes across instances.
 //! - [get_triangles_in_aabb_3d] selects complete intersecting triangles for tile baking.
 //!   [split_mesh_by_plane_3d] creates new cut vertices and optionally caps closed loops.
-//! - [TaperedCylinder3d], [OffsetCenterOfMassShape3d], and [EmptyShape3d] extend convex
-//!   and mass-property modeling alongside [FluidPlane3d] / [submerged_volume_3d] hydrostatics.
+//! - [RoundedCylinder3d] (via [Cylinder3d::rounded_support]), [TaperedCylinder3d],
+//!   [OffsetCenterOfMassShape3d], and [EmptyShape3d] extend convex and mass-property modeling
+//!   alongside [FluidPlane3d] / [submerged_volume_3d] hydrostatics.
 //! - [HeightField3d::try_modify_samples] and [VoxelGrid3d::try_modify_cells] support local
 //!   in-place terrain edits with localized BVH4 refits. [VoxelBoundaryHalo3d] supplies six
 //!   face bitmaps and optional strips for twelve diagonal edges to weld chunk seams.

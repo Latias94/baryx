@@ -32,6 +32,7 @@ A joint relates two local frames. Limits bound a coordinate while a drive target
 | `zeta` | 1 | Ratio to critical damping |
 | `collide_connected` | false | Pair filtering |
 | `break_force` / `break_torque` | `None` | Peak reaction thresholds in N / N·m (3D) |
+| `max_friction_torque` | `0.0` | Passive joint friction cap in N·m when motor is inactive |
 | `extra_substeps` | 0 | Additional solver work |
 
 Both `World2d` and `World3d` also support **`set_joint_collide_connected(id, enabled)`** at runtime to toggle endpoint collision suppression without destroying and recreating the joint.
@@ -61,6 +62,7 @@ A high frequency cannot compensate for poor anchor placement. The soft solve cap
 
 - **3D mechanical & spline constraints**: `baryx-3d` includes built-in mechanical couplings (`JointDesc3d::gear`, `JointDesc3d::rack_and_pinion`, `JointDesc3d::pulley`), native elliptical cone-and-twist joints (`JointDesc3d::swing_twist` / `swing_twist_from_axes` with `SwingTwistJoint3d`), and closed or open Hermite rail constraints via `PathConstraintPathHermite3d`, `world.register_path(path)`, and `JointKind3d::Path` (`PathConstraint3d`, `PathRotationMode3d`, `PathMotor3d`).
 - **2D suspension, springs & custom constraints**: `baryx-2d` provides `JointKind2d::Wheel` (sprung suspension + motor drive; try **2D Suspension Car** in the [Playground](/baryx/showcase/playground/?scene=wheel-car-2d)), `Filter`, `Mover`, and `Pogo` joints, unified `JointSpring2d` (`set_joint_spring`), `BreakableJointDesc2d`, and custom solver rows via `UserConstraint2d` (`world.register_user_constraint` + `CustomConstraintRegistry2d`).
+- **Passive joint friction**: Cap passive resistance on unpowered joints at creation via `RevoluteJoint3d::with_max_friction_torque`, `SwingTwistJoint3d::with_max_friction_torque`, `JointDesc2d::with_max_friction_torque`, or `JointDesc3d::with_max_friction_torque`, and adjust it at runtime with `world.set_joint_max_friction_torque(id, torque)`.
 - **Breakable joints**: Attach fracture thresholds in 2D or 3D via `.with_break_force(newtons)` and `.with_break_torque(newton_meters)` (or adjust them in place via symmetric `set_joint_break_limits` / `joint_break_limits`) and inspect snapped joints after stepping via `world.broken_joints()` (`JointBrokenEvent`). See [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs) and [wheel_car_and_wind_2d.rs](https://github.com/Latias94/baryx/blob/main/examples/wheel_car_and_wind_2d.rs) for complete runnable scenes.
 
 ```rust

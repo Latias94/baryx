@@ -1,10 +1,6 @@
 # baryx-vhacd
 
-Cook triangle meshes into reusable `baryx_geom3d::ConvexHull3d` collision assets.
-The crate uses pure Rust, `no_std` and `alloc`. It depends only on Baryx foundation
-and geometry. Cooking allocates and belongs in an asset pipeline, outside the
-simulation step. The Baryx facade re-exports this crate as `baryx::vhacd` with
-the `vhacd` feature enabled.
+Cook triangle meshes into reusable `baryx_geom3d::ConvexHull3d` collision assets using pure Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`). It depends only on `baryx-foundation` and `baryx-geom3d` and is re-exported as `baryx::vhacd` when the `vhacd` feature is enabled. Because cooking allocates, run it in an offline asset pipeline rather than inside the simulation step.
 
 ## Cooking a mesh
 
@@ -23,10 +19,7 @@ fn cook(vertices: &[Vec3], faces: &[[u32; 3]]) -> Result<VhacdOutput, PhysicsErr
 }
 ```
 
-For a cooked `TriMesh3d`, call `decompose_trimesh(&mesh, &params)`. It reads the
-compacted triangles and ignores adjacency ghosts. Both entry points validate
-parameters. Each hull retains the mesh's local coordinates, so all children can
-share the same transform. Use `Shape3d::ConvexHull(hull.into())` for queries.
+For a cooked `TriMesh3d`, call `decompose_trimesh(&mesh, &params)` to read compacted triangles while ignoring adjacency ghosts. Both entry points validate parameters and preserve the mesh's local coordinates so all resulting hulls share one transform (`Shape3d::ConvexHull(hull.into())`).
 
 ## Choosing settings
 
@@ -56,83 +49,41 @@ Additional pipeline APIs:
 
 ## Direct mesh cutting (`DecomposeMode::MeshCut`)
 
-Set `VhacdParams { mode: DecomposeMode::MeshCut, ..Default::default() }` for CoACD-style direct
-3D surface decomposition without voxel staircase artifacts:
+Set `VhacdParams { mode: DecomposeMode::MeshCut, ..Default::default() }` for CoACD-style direct 3D surface decomposition without voxel staircase artifacts:
 
-- **When to choose `MeshCut` vs `Voxel`**: prefer `MeshCut` for thin architectural shells, sharp
-  hard-surface cutouts, doorways, or meshes where preserving original surface planes matters;
-  prefer `Voxel` (the default) for heavily non-manifold/self-intersecting game art or when
-  `FillMode::RaycastParity` repair of pinholes is needed.
-- **Deterministic MCTS lookahead**: evaluates candidate cutting planes with boundary-preserving
-  two-sided Hausdorff / `Rv` concavity (`hausdorff_threshold`) and bounded deterministic
-  SplitMix64 MCTS lookahead (`mcts_iterations`, `mcts_max_depth`), producing bit-identical hulls
-  across platforms.
-- **Output metadata**: `MeshCut` skips grid rasterization (`voxel_count = 0`,
-  `grid_dims = [0, 0, 0]`, `voxel_size = 0.0`) and reports worst-part normalized concavity in
-  `total_concavity`, while still enforcing `max_convex_hulls`, `max_vertices_per_hull`, and
-  `enforce_fast_sat_tier`.
+- **When to choose `MeshCut` vs `Voxel`**: Prefer `MeshCut` for thin architectural shells, sharp hard-surface cutouts, doorways, or meshes where preserving original surface planes matters; prefer `Voxel` (the default) for heavily non-manifold or self-intersecting game art or when `FillMode::RaycastParity` repair of pinholes is needed.
+- **Deterministic MCTS lookahead**: Evaluates candidate cutting planes with boundary-preserving two-sided Hausdorff / `Rv` concavity (`hausdorff_threshold`) and bounded deterministic SplitMix64 MCTS lookahead (`mcts_iterations`, `mcts_max_depth`), producing bit-identical hulls across platforms.
+- **Output metadata**: `MeshCut` skips grid rasterization (`voxel_count = 0`, `grid_dims = [0, 0, 0]`, `voxel_size = 0.0`) and reports worst-part normalized concavity in `total_concavity`, while still enforcing `max_convex_hulls`, `max_vertices_per_hull`, and `enforce_fast_sat_tier`.
 
 ## Safe-default `BinaryLimits` on `CookedCompoundBlob`
 
-All untrusted `CookedCompoundBlob` decode entry points (`decode`, `decode_bytes`, `from_bytes`,
-`decode_cooked_hulls`) apply `BinaryLimits::default()` via cumulative `BinaryBudget` charging
-across `TotalBytes`, `Shapes` (hulls), `Vertices`, and triangulated polygon `Triangles` **before**
-allocating per-hull buffers:
+All untrusted `CookedCompoundBlob` decode entry points (`decode`, `decode_bytes`, `from_bytes`, `decode_cooked_hulls`) apply `BinaryLimits::default()` via cumulative `BinaryBudget` charging across `TotalBytes`, `Shapes` (hulls), `Vertices`, and triangulated polygon `Triangles` **before** allocating per-hull buffers:
 
-- Use `decode_with_limits` / `from_bytes_with_limits` / `decode_bytes_with_limits` (or
-  `decode_cooked_hulls_with_budget` across multiple archives) to customize ceilings.
-- Use `decode_unchecked` / `from_bytes_unchecked` / `decode_bytes_unchecked` only for trusted
-  local assets (wire structure, BLAKE3 checksum, and topology validation remain active).
+- Use `decode_with_limits` / `from_bytes_with_limits` / `decode_bytes_with_limits` (or `decode_cooked_hulls_with_budget` across multiple archives) to customize ceilings.
+- Use `decode_unchecked` / `from_bytes_unchecked` / `decode_bytes_unchecked` only for trusted local assets (wire structure, BLAKE3 checksum, and topology validation remain active).
 - Overruns return `PhysicsError::BinaryLimitExceeded { kind, limit, requested }`.
 
-Fast SAT requires at most 128 vertices, 128 faces and 128 undirected edges.
-With `enforce_fast_sat_tier: true` (the default), every cooked hull is simplified
-conservatively from the outside until all three Euler caps satisfy `FastSimdSat`.
-Set `enforce_fast_sat_tier: false` to opt into `HullDispatchTier::LargeGjkEpa`
-for high-vertex convex shells.
+Fast SAT requires at most 128 vertices, 128 faces, and 128 undirected edges. With `enforce_fast_sat_tier: true` (the default), every cooked hull is simplified conservatively from the outside until all three Euler caps satisfy `FastSimdSat`; set `enforce_fast_sat_tier: false` to opt into `HullDispatchTier::LargeGjkEpa` for high-vertex convex shells.
 
 ## How the approximation works
 
-1. Validate indices, skip zero-area sliver triangles, and canonically sort the
-   surviving triangles for bit-exact permutation and winding invariance. Compute
-   a deterministic 3×3 symmetric Jacobi PCA frame and adopt it whenever it
-   tightens the bounding box. When aspect ratio exceeds `8:1`, allocate an
-   anisotropic voxel grid distributing resolution across thin axes.
-2. Rasterize triangles in the local grid frame:
-   - `FloodFill` pads the grid by one exterior sentinel ring (`+2` per axis) and
-     floods exterior empty cells uniformly before unpadding.
-   - `SurfaceOnly` keeps intersected cells and uses 26-connectivity so diagonal
-     walls do not shatter into 1-voxel specks.
-   - `RaycastParity` casts 3-axis Simulation-of-Simplicity scanlines and takes a
-     majority vote (`>= 2` of 3 axes) so pinhole cracks stay solid.
-3. Label connected components (pre-clustering `> 64` islands deterministically
-   along a 3D Morton curve) and associate each triangle with its component.
-4. Recursively split the highest-error part across `[X, Y, Z, pca1, pca2, pca3]`
-   (plus 45° symmetry bisectors when eigenvalues tie), over-splitting up to
-   `2 * max_convex_hulls` before merging. Accepted cuts clip each part's exact
-   mesh polygons and record half-space slabs.
-5. Greedily merge spatially neighboring parts (`K` closest AABBs plus touching
-   pairs) down to `<= max_convex_hulls`.
-6. Cook each part with conservative outer hull simplification (exact `f64`
-   half-space clipping and outward-pushed vertex hulls, picking the tighter
-   conservative bound), optional per-part surface-aware `shrink_wrap` guarded by
-   `[0.5x, 1.05x]` volume and slab bounds, and graceful recovery of thin
-   sub-parts by absorbing degenerate slivers into their nearest neighbor.
+1. **Canonicalization & PCA frame**: Validate indices, drop zero-area slivers, and canonically sort surviving triangles for permutation and winding invariance. Adopt a deterministic 3×3 symmetric Jacobi PCA frame whenever it tightens the AABB, and use an anisotropic voxel grid when the aspect ratio exceeds `8:1`.
+2. **Grid rasterization**: Rasterize triangles in the local grid frame using `FloodFill` (one-cell exterior sentinel ring flooded uniformly), `SurfaceOnly` (26-connected intersected shell), or `RaycastParity` (3-axis Simulation-of-Simplicity majority vote tolerant to pinhole cracks).
+3. **Component labeling**: Label connected components (pre-clustering `> 64` islands deterministically along a 3D Morton curve) and associate each triangle with its component.
+4. **Recursive splitting**: Split the highest-error part across `[X, Y, Z, pca1, pca2, pca3]` (plus 45° symmetry bisectors on eigenvalue ties) up to `2 * max_convex_hulls`, clipping exact mesh polygons and recording half-space slabs.
+5. **Neighborhood merging**: Greedily merge spatially neighboring parts (`K` closest AABBs plus touching pairs) down to `<= max_convex_hulls`.
+6. **Conservative hull cooking**: Cook each part via exact `f64` half-space clipping and outward-pushed vertex hulls (picking the tighter conservative bound), optional `[0.5x, 1.05x]` volume- and slab-guarded `shrink_wrap`, and sliver absorption into the nearest neighbor.
 
 ## Limits and errors
 
-Input limits are 1,048,576 vertices and 1,048,576 triangles; disconnected island
-counts above 64 are pre-clustered spatially rather than failing.
+Input limits are 1,048,576 vertices and 1,048,576 triangles; disconnected island counts above 64 are pre-clustered spatially rather than failing.
 
 - `NonFinite` covers NaN or infinite coordinates and parameters.
 - `InvalidParameter` covers out-of-range settings and invalid indices.
 - `CapacityExceeded` covers input vertex/triangle and grid budget overruns.
-- `BinaryLimitExceeded` covers `CookedCompoundBlob` resource limit overruns (`max_total_bytes`,
-  `max_shapes`, `max_vertices`, `max_triangles`).
-- `BinarySchema` / `BinaryChecksum` / `BinaryMalformed` cover invalid `BARYXVHC` headers,
-  tampered BLAKE3 digests, and truncated or inconsistent binary payloads.
-- `DegenerateShape` covers empty input, meshes where zero valid triangles
-  survive, flat solid bounds, and meshes that cannot form any cookable volume.
+- `BinaryLimitExceeded` covers `CookedCompoundBlob` resource limit overruns (`max_total_bytes`, `max_shapes`, `max_vertices`, `max_triangles`).
+- `BinarySchema` / `BinaryChecksum` / `BinaryMalformed` cover invalid `BARYXVHC` headers, tampered BLAKE3 digests, and truncated or inconsistent binary payloads.
+- `DegenerateShape` covers empty input, meshes where zero valid triangles survive, flat solid bounds, and meshes that cannot form any cookable volume.
 
 ## Cargo features
 
