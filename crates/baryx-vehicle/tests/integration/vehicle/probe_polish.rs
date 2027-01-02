@@ -186,11 +186,31 @@ fn five_rays_match_a_single_flat_road_contact_bit_for_bit() {
         };
         let ray = flat(WheelDesc3d::new(Vec3::ZERO));
         assert!(ray.grounded);
-        for width in [0.22, 0., -0.5] {
+        for width in [0.22, 0.] {
             let mut wheel = patch_wheel();
             wheel.width = width;
             assert_eq!(flat(wheel), ray);
         }
+        let mut neg = patch_wheel();
+        neg.width = -0.5;
+        let mut w = world();
+        floor(&mut w);
+        let chassis = box_body(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::Y * height),
+            Vec3::new(0.8, 0.2, 1.45),
+            MASS,
+        );
+        assert_eq!(
+            VehicleController3d::register(
+                &mut w,
+                0x63617232,
+                chassis,
+                VehicleDesc3d::new(vec![neg])
+            )
+            .err(),
+            Some(baryx_3d::PhysicsError::InvalidParameter)
+        );
     }
 }
 
