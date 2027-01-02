@@ -139,6 +139,55 @@ impl ContactWelder {
             _ => false,
         }
     }
+    fn voxel_cell_support(grid: &VoxelGrid3d, subshape: u32, local_dir: Vec3) -> Option<f32> {
+        let (x, y, z, _, _) = grid.decode_subshape_id(subshape)?;
+        let cell = Vec3::new(x as f32, y as f32, z as f32);
+        Some(
+            local_dir.dot(product(cell + Vec3::splat(0.5), grid.voxel_size()))
+                + local_dir.abs().dot(grid.voxel_size()) * 0.5,
+        )
+    }
+
+    // A supporting face can only bury an edge whose contact normal leans in
+    // tangent direction `lean_dir` if the face itself strictly continues past
+    // `point` in `lean_dir`. Neither flank of a convex ridge or cliff edge
+    // extends past the ridge into its outward Voronoi cone.
+    fn face_extends_toward(
+        shape: &Shape3d,
+        subshape: u32,
+        tf: Transform3,
+        point: Vec3,
+        lean_dir: Vec3,
+    ) -> bool {
+        let local_p = tf.q.inv_rotate(point - tf.p);
+        let local_t = tf.q.inv_rotate(lean_dir);
+        match shape.baked() {
+            Shape3d::HalfSpace(_) => true,
+            Shape3d::TriMesh(mesh) => mesh.triangle_by_subshape(subshape).is_some_and(|verts| {
+                verts
+                    .into_iter()
+                    .any(|v| (v - local_p).dot(local_t) > PLANE_TOLERANCE)
+            }),
+            Shape3d::HeightField(grid) => grid
+                .decode_subshape_id(subshape)
+                .and_then(|(x, z, side)| grid.triangle(x, z, side))
+                .is_some_and(|verts| {
+                    verts
+                        .into_iter()
+                        .any(|v| (v - local_p).dot(local_t) > PLANE_TOLERANCE)
+                }),
+            Shape3d::Box(b) => {
+                b.half_extents.dot(local_t.abs()) - local_p.dot(local_t) > PLANE_TOLERANCE
+            }
+            Shape3d::ConvexHull(_) => {
+                support_height(shape, local_t) - local_p.dot(local_t) > PLANE_TOLERANCE
+            }
+            Shape3d::Voxels(g) => Self::voxel_cell_support(g, subshape, local_t)
+                .is_some_and(|support| support - local_p.dot(local_t) > PLANE_TOLERANCE),
+            _ => false,
+        }
+    }
+
     pub(super) fn hides(
         &self,
         face: ShapeCastHit3d,
@@ -162,6 +211,20 @@ impl ContactWelder {
         let n = face.surface_normal;
         let alignment = n.dot(edge.contact_normal);
         if alignment >= FACE_ALIGN_COS || alignment < -0.0001 {
+            return false;
+        }
+        let lean = edge.contact_normal - n * alignment;
+        if lean.length_squared() <= 1.0e-12 {
+            return false;
+        }
+        let lean_dir = lean.normalize_or_zero();
+        if !Self::face_extends_toward(
+            face_shape.0,
+            face.subshape,
+            face_shape.1,
+            edge.witness_target,
+            lean_dir,
+        ) {
             return false;
         }
         // At a shallow concave transition the new face tilts toward the
@@ -195,12 +258,10 @@ impl ContactWelder {
         let (shape, tf) = edge_shape;
         let local = tf.q.inv_rotate(n);
         let support = if let Shape3d::Voxels(g) = shape.baked() {
-            let Some((x, y, z, _, _)) = g.decode_subshape_id(edge.subshape) else {
+            let Some(support) = Self::voxel_cell_support(g, edge.subshape, local) else {
                 return false;
             };
-            let cell = Vec3::new(x as f32, y as f32, z as f32);
-            local.dot(product(cell + Vec3::splat(0.5), g.voxel_size()))
-                + local.abs().dot(g.voxel_size()) * 0.5
+            support
         } else {
             support_height(shape, local)
         };
@@ -364,5 +425,97 @@ mod tests {
                 Vec3::new(0.258819, 0.965926, 0.)
             ));
         }
+    }
+    #[test]
+    fn convex_ridge_and_cliff_wall_survive_along_and_at_edge() {
+        // Two slopes forming a sharp convex ridge along x = 1, y = 0.5, z in [0, 2]:
+        // left flank x in [0, 1], right flank x in [1, 2].
+        let ridge_mesh = Shape3d::TriMesh(
+            TriMesh3d::try_new(
+                alloc::vec![
+                    Vec3::new(0., 0.438, 0.),
+                    Vec3::new(0., 0.438, 2.),
+                    Vec3::new(1., 0.5, 0.),
+                    Vec3::new(1., 0.5, 2.),
+                    Vec3::new(2., 0.438, 0.),
+                    Vec3::new(2., 0.438, 2.),
+                ],
+                alloc::vec![[0, 1, 2], [1, 3, 2], [2, 3, 4], [3, 5, 4]],
+            )
+            .unwrap()
+            .into(),
+        );
+        let right_n = Vec3::new(0.062, 0.998, 0.).normalize_or_zero();
+        let left_n = Vec3::new(-0.062, 0.998, 0.).normalize_or_zero();
+        let ridge_n = Vec3::new(-0.032, 0.999, 0.).normalize_or_zero();
+        let welder = ContactWelder {
+            radius: 0.75,
+            movement: None,
+        };
+        // Both coincident (delta = 0) and along-ridge (delta = +0.745 Z) face witnesses
+        // on either flank must never hide a genuine convex-ridge contact.
+        for dz in [0.0f32, 0.745] {
+            let face_r = hit(1, 2, Vec3::new(1., 0.5, 0.5), right_n, right_n);
+            let edge_r = hit(1, 3, Vec3::new(1., 0.5, 0.5 + dz), ridge_n, right_n);
+            assert!(!welder.hides(
+                face_r,
+                edge_r,
+                (&ridge_mesh, Transform3::IDENTITY),
+                (&ridge_mesh, Transform3::IDENTITY),
+            ));
+            let face_l = hit(1, 0, Vec3::new(1., 0.5, 0.5), left_n, left_n);
+            let edge_l = hit(1, 1, Vec3::new(1., 0.5, 0.5 + dz), ridge_n, left_n);
+            assert!(!welder.hides(
+                face_l,
+                edge_l,
+                (&ridge_mesh, Transform3::IDENTITY),
+                (&ridge_mesh, Transform3::IDENTITY),
+            ));
+        }
+        // Outward cliff side wall of an adjacent box must survive even when face
+        // witness lies on the cliff edge displaced along Z.
+        let cliff_box = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+        let tf_a = Transform3 {
+            p: Vec3::new(0.5, -0.5, 0.5),
+            q: Quat::IDENTITY,
+        };
+        let tf_b = Transform3 {
+            p: Vec3::new(0.5, -0.5, 1.5),
+            q: Quat::IDENTITY,
+        };
+        let face_top = hit(1, 0, Vec3::new(1.0, 0.0, 0.5), Vec3::Y, Vec3::Y);
+        let cliff_wall = hit(2, 0, Vec3::new(1.0, 0.0, 1.0), Vec3::X, Vec3::X);
+        assert!(!welder.hides(face_top, cliff_wall, (&cliff_box, tf_a), (&cliff_box, tf_b),));
+        // Flush coplanar neighbor box seam with along-seam face witness (delta = +0.25 Z,
+        // proj == 0) still welds because the supporting box extends in lean direction -X.
+        let tf_next = Transform3 {
+            p: Vec3::new(1.5, -0.5, 0.5),
+            q: Quat::IDENTITY,
+        };
+        let seam_face = hit(1, 0, Vec3::new(1.0, 0.0, 0.25), Vec3::Y, Vec3::Y);
+        let seam_side = hit(2, 0, Vec3::new(1.0, 0.0, 0.5), -Vec3::X, -Vec3::X);
+        assert!(welder.hides(
+            seam_face,
+            seam_side,
+            (&cliff_box, tf_a),
+            (&cliff_box, tf_next),
+        ));
+        // Coplanar T-junction with coincident witness (delta = 0) still welds because
+        // the supporting face strictly extends past the seam in lean direction -X.
+        let flat = mesh();
+        let flat_face = hit(1, 0, Vec3::new(1., 0., 0.5), Vec3::Y, Vec3::Y);
+        let flat_edge = hit(
+            1,
+            1,
+            Vec3::new(1., 0., 0.5),
+            (Vec3::Y - Vec3::X).normalize_or_zero(),
+            Vec3::Y,
+        );
+        assert!(welder.hides(
+            flat_face,
+            flat_edge,
+            (&flat, Transform3::IDENTITY),
+            (&flat, Transform3::IDENTITY),
+        ));
     }
 }

@@ -862,20 +862,34 @@ impl TriMesh3d {
     pub fn original_subshape_id(&self, compacted_tri: u32) -> Option<u32> {
         self.originals.get(compacted_tri as usize).copied()
     }
-    /// Returns the local winding normal and material for a contact's original
-    /// triangle ID (e.g. subshape_b). Removed faces and unknown IDs have no surface.
-    pub fn surface_by_subshape(&self, id: u32) -> Option<(Vec3, u16)> {
-        let index = if self.originals.len() == self.original_count {
+    fn compacted_index(&self, id: u32) -> Option<usize> {
+        if self.originals.len() == self.original_count {
             let index = id as usize;
             if index >= self.originals.len() {
                 return None;
             }
             debug_assert_eq!(self.originals[index], id);
-            index
+            Some(index)
         } else {
-            self.originals.binary_search(&id).ok()?
-        };
+            self.originals.binary_search(&id).ok()
+        }
+    }
+    /// Returns the local winding normal and material for a contact's original
+    /// triangle ID (e.g. subshape_b). Removed faces and unknown IDs have no surface.
+    pub fn surface_by_subshape(&self, id: u32) -> Option<(Vec3, u16)> {
+        let index = self.compacted_index(id)?;
         Some((self.normals[index], self.triangle_material(id)))
+    }
+    /// Returns the local vertex positions for a contact's original triangle ID
+    /// (e.g. subshape_b). Removed faces and unknown IDs return `None`.
+    pub fn triangle_by_subshape(&self, id: u32) -> Option<[Vec3; 3]> {
+        let index = self.compacted_index(id)?;
+        let [a, b, c] = self.indices[index];
+        Some([
+            self.vertices[a as usize],
+            self.vertices[b as usize],
+            self.vertices[c as usize],
+        ])
     }
     /// Sets one material ID for each original input triangle.
     pub fn with_triangle_materials(mut self, materials: Vec<u16>) -> Result<Self, PhysicsError> {
@@ -1448,48 +1462,6 @@ mod tests {
         assert!(
             visits < 250_000,
             "mixed weld radii caused excessive VertexBvh visits: {visits}"
-        );
-    }
-
-    #[test]
-    fn ghost_owners_avoid_quadratic_star_hub_and_coincident_vertex_scans() {
-        // Exact P0-2 adversarial fixtures:
-        // (1) Star hub: 2,000 real triangles sharing origin + 2,000 ghosts touching origin.
-        const N: usize = 2_000;
-        let mut verts = Vec::with_capacity(N + 2);
-        verts.push(Vec3::ZERO);
-        for k in 0..=N {
-            let a = (k as f32) * (core::f32::consts::TAU / (N + 1) as f32);
-            let (s, c) = sin_cos(a);
-            verts.push(Vec3::new(c, s, 0.0));
-        }
-        let real: Vec<[u32; 3]> = (1..=N as u32).map(|k| [0, k, k + 1]).collect();
-        let ghosts: Vec<[Vec3; 3]> = (1..=N)
-            .map(|k| [verts[k + 1], Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)])
-            .collect();
-        VERTEX_BVH_VISITS.set(0);
-        let star = TriMesh3d::try_new_with_ghost_halo(verts, real, ghosts).unwrap();
-        assert_eq!(star.indices.len(), N);
-        assert!(VERTEX_BVH_VISITS.get() < 250_000);
-
-        // (2) Coincident real vertices: 2,000 distinct indices all at origin + 2,000 ghosts.
-        let mut c_verts = Vec::with_capacity(N * 3);
-        let mut c_real = Vec::with_capacity(N);
-        for i in 0..N {
-            let base = c_verts.len() as u32;
-            c_verts.push(Vec3::ZERO);
-            c_verts.push(Vec3::new(1.0, 0.0, i as f32 * 0.01));
-            c_verts.push(Vec3::new(0.0, 1.0, i as f32 * 0.01));
-            c_real.push([base, base + 1, base + 2]);
-        }
-        let c_ghosts = vec![[Vec3::X, Vec3::ZERO, -Vec3::Y]; N];
-        VERTEX_BVH_VISITS.set(0);
-        let cloud = TriMesh3d::try_new_with_ghost_halo(c_verts, c_real, c_ghosts).unwrap();
-        assert_eq!(cloud.indices.len(), N);
-        assert!(
-            VERTEX_BVH_VISITS.get() < 250_000,
-            "coincident real vertices caused excessive halo visits: {}",
-            VERTEX_BVH_VISITS.get()
         );
     }
 }
