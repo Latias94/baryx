@@ -22,6 +22,7 @@
 //!   and position-only endpoint adjustments. Hosts that prefer pure TGS Soft + bullet CCD
 //!   throughput (using thick walls, higher `substeps`, or motorized dynamic bodies) can disable
 //!   this pass via `SolverConfig { enable_kinematic_containment: false, ..Default::default() }`.
+use super::carried_fast::LinearContact;
 use super::*;
 
 // An overlap sampled by the iterative wall pass may lie off the final path.
@@ -41,17 +42,35 @@ struct ProjectionOverlap {
 /// remain atomic across steps.
 #[derive(Default)]
 pub(super) struct CarriedFrontier {
-    ccd_carried: Vec<bool>,
-    projection_sensors: Vec<(f32, SensorEvent)>,
+    pub(super) ccd_carried: Vec<bool>,
+    pub(super) projection_sensors: Vec<(f32, SensorEvent)>,
     endpoint_sensors: Vec<ProjectionOverlap>,
-    wall_pairs: Vec<(ShapeId, ShapeId)>,
-    dyn_pairs: Vec<(ShapeId, ShapeId)>,
-    before_projection: Vec<Vec3>,
-    moved: Vec<bool>,
-    next: Vec<bool>,
-    supports: Vec<bool>,
-    gather_pos: Vec<Option<Vec3>>,
-    index_pad: f32,
+    pub(super) wall_pairs: Vec<(ShapeId, ShapeId)>,
+    pub(super) dyn_pairs: Vec<(ShapeId, ShapeId)>,
+    pub(super) before_projection: Vec<Vec3>,
+    pub(super) moved: Vec<bool>,
+    pub(super) next: Vec<bool>,
+    pub(super) supports: Vec<bool>,
+    pub(super) gather_pos: Vec<Option<Vec3>>,
+    pub(super) wall_gather_pos: Vec<Option<Vec3>>,
+    pub(super) index_pad: f32,
+    pub(super) end_pos: Vec<DVec3>,
+    pub(super) end_rot: Vec<Quat>,
+    pub(super) end_inv_mass: Vec<Vec3>,
+    pub(super) end_aabb_targets: Vec<Aabb3>,
+    pub(super) end_aabb_base: Vec<Aabb3>,
+    pub(super) end_aabb: Vec<Aabb3>,
+    pub(super) wall_contacts: Vec<LinearContact>,
+    pub(super) dyn_contacts: Vec<LinearContact>,
+    pub(super) new_pairs: Vec<(ShapeId, ShapeId)>,
+    pub(super) merged_pairs: Vec<(ShapeId, ShapeId)>,
+    pub(super) merged_contacts: Vec<LinearContact>,
+    pub(super) dirty_pair_indices: Vec<usize>,
+    pub(super) dirty_eval_out: Vec<LinearContact>,
+    pub(super) wall_hit_masks: Vec<u32>,
+    pub(super) iter_shift: Vec<Vec3>,
+    pub(super) endpoint_tree: Bvh4Tree3d,
+    pub(super) endpoint_leaves: Vec<Bvh4Leaf3d>,
 }
 
 impl CarriedFrontier {
@@ -62,6 +81,23 @@ impl CarriedFrontier {
         reserve(&mut self.next, bodies)?;
         reserve(&mut self.supports, bodies)?;
         reserve(&mut self.gather_pos, bodies)?;
+        reserve(&mut self.wall_gather_pos, bodies)?;
+        reserve(&mut self.end_pos, bodies)?;
+        reserve(&mut self.end_rot, bodies)?;
+        reserve(&mut self.end_inv_mass, bodies)?;
+        reserve(&mut self.wall_hit_masks, bodies)?;
+        reserve(&mut self.iter_shift, bodies)?;
+        reserve(&mut self.end_aabb_targets, shapes)?;
+        reserve(&mut self.end_aabb_base, shapes)?;
+        reserve(&mut self.end_aabb, shapes)?;
+        reserve(&mut self.endpoint_leaves, shapes)?;
+        reserve(&mut self.wall_contacts, shapes)?;
+        reserve(&mut self.dyn_contacts, shapes)?;
+        reserve(&mut self.new_pairs, shapes)?;
+        reserve(&mut self.merged_pairs, shapes)?;
+        reserve(&mut self.merged_contacts, shapes)?;
+        reserve(&mut self.dirty_pair_indices, shapes)?;
+        reserve(&mut self.dirty_eval_out, shapes)?;
         reserve(&mut self.projection_sensors, shapes)?;
         reserve(&mut self.endpoint_sensors, shapes)?;
         reserve(&mut self.wall_pairs, shapes)?;
@@ -85,7 +121,7 @@ impl CarriedFrontier {
         }
     }
 
-    fn begin_projection(&mut self, states: &[BodyState3d]) {
+    pub(super) fn begin_projection(&mut self, states: &[BodyState3d]) {
         let len = states.len();
         self.endpoint_sensors.clear();
         self.before_projection.clear();
@@ -103,22 +139,22 @@ impl CarriedFrontier {
     }
 
     #[inline]
-    fn begin_iteration(&mut self) {
+    pub(super) fn begin_iteration(&mut self) {
         self.next.fill(false);
     }
 
     #[inline]
-    fn advance_iteration(&mut self) {
+    pub(super) fn advance_iteration(&mut self) {
         ::core::mem::swap(&mut self.moved, &mut self.next);
     }
 
     #[inline]
-    fn any_moved(&self) -> bool {
+    pub(super) fn any_moved(&self) -> bool {
         self.moved.iter().any(|&m| m)
     }
 
     #[inline]
-    fn record_shift(&mut self, idx: usize, new_delta_pos: Vec3) {
+    pub(super) fn record_shift(&mut self, idx: usize, new_delta_pos: Vec3) {
         self.next[idx] = true;
         self.moved[idx] = true;
         let shift = (new_delta_pos - self.before_projection[idx]).length();
@@ -126,7 +162,12 @@ impl CarriedFrontier {
     }
 
     #[inline]
-    fn needs_dynamic_gather(&self, idx: usize, cur_pos: Vec3, quarter_spec_sq: f32) -> bool {
+    pub(super) fn needs_dynamic_gather(
+        &self,
+        idx: usize,
+        cur_pos: Vec3,
+        quarter_spec_sq: f32,
+    ) -> bool {
         self.gather_pos[idx].is_none_or(|p| (cur_pos - p).length_squared() > quarter_spec_sq)
     }
 }
@@ -139,12 +180,24 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn limit_carried_pairs(
         &mut self,
         filter: &dyn PureParallelContactFilter,
+        scheduler: &dyn TaskScheduler,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
         if self.broad.ccd.moving.moving_kinematic_bounds.is_none() {
             return Ok(());
         }
         self.seed_fast_carried_contacts();
+        if hooks.is_some() || !self.s.passage.surfaces.is_empty() {
+            return self.limit_carried_pairs_serial(filter, hooks);
+        }
+        self.limit_carried_pairs_fast(filter, scheduler)
+    }
+
+    fn limit_carried_pairs_serial(
+        &mut self,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
+    ) -> Res {
         let scratch = &mut self.broad.ccd;
         // The index still describes the pre-CCD trajectories. Measure escaped
         // endpoints per fixture, including off-center shapes after a recast.
@@ -226,7 +279,7 @@ impl<P: WorldPos3> World3dCore<P> {
     // discrete solver. Its far side can meet an incoming body outside the
     // original contact shell, even when its near side needs no projection.
     // Read a frozen frontier so pair order cannot flood an entire island.
-    fn include_carried_supports(&mut self) {
+    pub(super) fn include_carried_supports(&mut self) {
         let scratch = &mut self.broad.ccd;
         let frontier = &mut scratch.carried;
         let moving = &scratch.moving;
@@ -295,9 +348,9 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     // Seed awake dynamic bodies already in discrete contact with a moving kinematic
-    // ONLY when the dynamic body's displacement exceeded speculative_distance (so
-    // fast discrete-contact pistons propagate into neighbors without pulling resting
-    // tumbler shells into the dynamic frontier unless the wall pass actually shifts them).
+    // ONLY when the wall advances inward along the contact normal or the dynamic body
+    // was driven inward past speculative_distance (avoiding tangential slide false seeds
+    // on rotating tumblers while preserving pistons and eccentric paddles).
     fn seed_fast_carried_contacts(&mut self) {
         let scratch = &mut self.broad.ccd;
         let spec = max_f32(
@@ -316,29 +369,69 @@ impl<P: WorldPos3> World3dCore<P> {
             let is_moving_kin = |slot: BodySlot| {
                 slot.body_type() == BodyType::Kinematic
                     && slot.set_index == SET_AWAKE
-                    && scratch
-                        .states
-                        .get(slot.local_index as usize)
-                        .is_some_and(|st| {
-                            st.delta_pos != Vec3::ZERO || st.delta_rot != Quat::IDENTITY
-                        })
+                    && (self.s.sim(slot).target.is_some()
+                        || scratch
+                            .states
+                            .get(slot.local_index as usize)
+                            .is_some_and(|st| {
+                                st.delta_pos != Vec3::ZERO || st.delta_rot != Quat::IDENTITY
+                            }))
             };
-            let seed_dyn = |slot: BodySlot, scratch: &mut CcdScratch| {
-                let idx = slot.local_index as usize;
-                if slot.body_type() == BodyType::Dynamic
-                    && slot.set_index == SET_AWAKE
-                    && scratch
-                        .states
-                        .get(idx)
-                        .is_some_and(|st| st.delta_pos.length_squared() > spec_sq)
-                {
-                    scratch.carried.mark_ccd_carried(idx);
-                }
-            };
-            if is_moving_kin(sa) {
-                seed_dyn(sb, scratch);
+            let (kin_slot, kin_side, dyn_slot) = if is_moving_kin(sa) {
+                (sa, 0usize, sb)
             } else if is_moving_kin(sb) {
-                seed_dyn(sa, scratch);
+                (sb, 1usize, sa)
+            } else {
+                continue;
+            };
+            if dyn_slot.body_type() != BodyType::Dynamic || dyn_slot.set_index != SET_AWAKE {
+                continue;
+            }
+            let dyn_idx = dyn_slot.local_index as usize;
+            let Some(dyn_state) = scratch.states.get(dyn_idx) else {
+                continue;
+            };
+            let dyn_delta = dyn_state.delta_pos;
+            let warm = self.s.contacts.warm(pair);
+            if warm.is_empty() {
+                if dyn_delta.length_squared() > spec_sq {
+                    scratch.carried.mark_ccd_carried(dyn_idx);
+                }
+                continue;
+            }
+            let kin_sim = self.s.sim(kin_slot);
+            let (kin_end_pos, kin_end_rot) = kin_sim.target.unwrap_or_else(|| {
+                kin_sim.integrated_pose(scratch.states[kin_slot.local_index as usize])
+            });
+            let kin_sh = self.s.by_index(pair.shapes[kin_side].index);
+            let kin_d = kin_sh.data();
+            let kin_pos_delta = kin_end_pos.sub_to_f32(kin_sim.position);
+            let mut inward = false;
+            for w in warm {
+                if w.count == 0 {
+                    continue;
+                }
+                let n_to_dyn = if kin_side == 0 { w.normal } else { -w.normal };
+                if n_to_dyn.dot(dyn_delta) > spec {
+                    inward = true;
+                    break;
+                }
+                for anchors in &w.anchors[..w.count] {
+                    let anchor = anchors[kin_side];
+                    let p_body = kin_d.local_transform.p + kin_d.local_transform.q.rotate(anchor);
+                    let kin_contact_delta = kin_pos_delta
+                        + (kin_end_rot.rotate(p_body) - kin_sim.rotation.rotate(p_body));
+                    if n_to_dyn.dot(kin_contact_delta) > spec * 0.5 {
+                        inward = true;
+                        break;
+                    }
+                }
+                if inward {
+                    break;
+                }
+            }
+            if inward {
+                scratch.carried.mark_ccd_carried(dyn_idx);
             }
         }
     }
@@ -819,7 +912,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
 
-    fn clamp_carried_motion(
+    pub(super) fn clamp_carried_motion(
         &mut self,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,

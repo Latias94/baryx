@@ -535,11 +535,24 @@ impl<P: WorldPos3> World3dCore<P> {
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
         let c = &mut self.broad.ccd;
+        let bullet_bounds = c.moving.bullet_bounds;
+        #[cfg(feature = "articulation")]
+        let has_tree = stopped_tree.is_some();
+        #[cfg(not(feature = "articulation"))]
+        let has_tree = false;
+        if bullet_bounds.is_none() && !has_tree {
+            return Ok(());
+        }
         let mut target = self.s.sets.awake_set.sims[index];
         let mut integrated = false;
         let bullets = c.moving.bullet_filter;
         c.recasts.clear();
-        let mut collect = |bounds, shape_filter| {
+        let mut collect = |bounds: Aabb3, shape_filter| {
+            if let Some(bb) = bullet_bounds
+                && !bounds.intersects(bb)
+            {
+                return;
+            }
             c.moving.visit(
                 (self.layers.awake.committed(), &self.s.shapes),
                 bounds,
@@ -710,7 +723,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if !indexed && !ordered && self.s.sensors.ids.is_empty() {
             // Each source owns its response and at most one tangent blocker.
             // Neither can invalidate another source or exhaust the pop budget.
-            self.stage_static_sweeps(filter, scheduler, dt)?;
+            self.stage_static_sweeps(filter, scheduler, dt, false)?;
             return Ok(true);
         }
         scratch.prepare_general(n);
@@ -734,6 +747,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 &self.s,
                 &self.solver,
                 self.layers.awake.committed(),
+                scheduler,
             )?;
         }
         let len = self.s.sets.awake_set.sims.len();
@@ -788,8 +802,10 @@ impl<P: WorldPos3> World3dCore<P> {
                         *v = awake.states[start + i];
                         *hit = (|| {
                             let slot = scene.s.slot(b.id)?;
-                            if local
-                                && !scene.moving.near_kinematic[start + i]
+                            let resting_non_bullet = slot.flags() & body_flags::IS_BULLET == 0
+                                && scene.moving.moving_kinematic_bounds.is_none();
+                            if ((local && !scene.moving.near_kinematic[start + i])
+                                || resting_non_bullet)
                                 && (scene.solver.tracks.static_limit.is_none()
                                     || !Self::body_needs_sweep(
                                         b,
@@ -1016,7 +1032,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         scratch.order.clear();
         if self.s.config.enable_kinematic_containment && self.solver.tracks.kinematic {
-            self.limit_carried_pairs(filter, hooks)?;
+            self.limit_carried_pairs(filter, scheduler, hooks)?;
         }
         self.finalize_ccd_contacts(prev_contacts);
         ::core::mem::swap(

@@ -336,89 +336,9 @@ impl<P: WorldPos3> World3dCore<P> {
             && !self.solver.tracks.kinematic
             && !self.solver.tracks.bullets
             && has_static;
-        let awake = &self.s.sets.awake_set;
-        let needs_static = |i: usize| {
-            let sim = &awake.sims[i];
-            let Ok(slot) = self.s.slot(sim.id) else {
-                return true;
-            };
-            Self::body_needs_sweep(
-                sim,
-                &awake.states[i],
-                slot,
-                &self.s.shapes,
-                &self.solver,
-                dt,
-            ) && self.s.static_sweep_candidate(
-                self.layers.static_tree.committed(),
-                &self.solver,
-                i,
-                children(&self.s.shapes, sim),
-            )
-        };
-        let mut sweep = false;
-        if ::core::mem::take(&mut self.broad.deferred_stage_moves) {
-            let sims = &awake.sims;
-            if scheduler.worker_count() > 1 && sims.len() >= 256 {
-                use ::core::sync::atomic::{AtomicBool, Ordering};
-                let any = AtomicBool::new(false);
-                let deferred = AtomicBool::new(false);
-                let margin_squared = c.speculative_distance * c.speculative_distance;
-                let outside_shell =
-                    |i: usize| awake.states[i].delta_pos.length_squared() > margin_squared;
-                self.staging.resize(sims.len(), BodyMoveRecord3d::empty());
-                for_each_dense_chunk(
-                    &mut self.staging,
-                    256,
-                    TaskKind::FinalizeBodies,
-                    scheduler,
-                    |base, dst| {
-                        let mut check = static_only && !any.load(Ordering::Relaxed);
-                        for (k, rec) in dst.iter_mut().enumerate() {
-                            *rec = BodyMoveRecord3d::initial(&sims[base + k]);
-                            if !check {
-                                continue;
-                            }
-                            if outside_shell(base + k) {
-                                deferred.store(true, Ordering::Relaxed);
-                            } else if needs_static(base + k) {
-                                any.store(true, Ordering::Relaxed);
-                                check = false;
-                            }
-                        }
-                    },
-                )?;
-                if deferred.into_inner() && !any.load(Ordering::Relaxed) {
-                    // Only visit deferred bodies. Every other child chain was
-                    // already certified while staging its move record.
-                    for_each_dense_chunk(
-                        &mut self.staging,
-                        256,
-                        TaskKind::FinalizeBodies,
-                        scheduler,
-                        |base, chunk| {
-                            if !any.load(Ordering::Relaxed)
-                                && (base..base + chunk.len())
-                                    .any(|i| outside_shell(i) && needs_static(i))
-                            {
-                                any.store(true, Ordering::Relaxed);
-                            }
-                        },
-                    )?;
-                }
-                sweep = any.into_inner();
-            } else {
-                self.staging.clear();
-                self.staging.extend(sims.iter().enumerate().map(|(i, b)| {
-                    sweep = sweep || (static_only && needs_static(i));
-                    BodyMoveRecord3d::initial(b)
-                }));
-            }
-        } else if static_only {
-            sweep = (0..awake.sims.len()).any(needs_static);
-        }
+        let sweep = self.collect_static_candidates(static_only, dt, scheduler)?;
         self.broad.sleep.clear();
-        let awake_before_sweeps = awake.sims.len();
+        let awake_before_sweeps = self.s.sets.awake_set.sims.len();
         let mut staged = self.time_ccd(|world| world.stage_sweeps(filter, scheduler, hooks, dt))?;
         // A force or constraint may accelerate a bullet after the initial wake sweep.
         // Rebuild from pending moves only if CCD actually migrated an island.
@@ -432,7 +352,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut in_place = in_place_base && hooks.is_none();
         if !staged && in_place_base && self.s.continuous.is_empty() && (!sweep || hooks.is_none()) {
             if sweep {
-                self.time_ccd(|world| world.stage_static_sweeps(filter, scheduler, dt))?;
+                self.time_ccd(|world| world.stage_static_sweeps(filter, scheduler, dt, true))?;
             }
             // No remaining moving targets or untested static sweeps.
             staged = true;
@@ -503,16 +423,20 @@ impl<P: WorldPos3> World3dCore<P> {
                         {
                             // No pose or BVH publication until the entire chain passes.
                             // A failed prefix is discarded before ordered CCD fallback.
+                            let basis = ccd::CompoundRotBasis::new::<P>(next.rotation);
                             let mut union = Aabb3::EMPTY;
                             let mut out = output.iter_mut();
                             for child in children(shapes, sim) {
                                 let child = child.ok()?;
-                                if child.data().shape.is_empty() {
+                                let d = child.data();
+                                if d.shape.is_empty() {
                                     continue;
                                 }
                                 let proxy = (*proxies.get(child.id.index as usize)?)?;
-                                let bounds =
-                                    proxy_bounds(&next, child.data(), c.speculative_distance);
+                                let bounds = match basis {
+                                    Some(b) => b.child_bounds(&next, d, c.speculative_distance),
+                                    None => proxy_bounds(&next, d, c.speculative_distance),
+                                };
                                 if !valid_bounds(bounds) {
                                     return None;
                                 }

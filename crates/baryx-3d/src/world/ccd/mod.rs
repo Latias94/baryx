@@ -9,6 +9,7 @@ use ::core::cmp::Reverse;
 use alloc::collections::BinaryHeap;
 
 mod carried;
+mod carried_fast;
 #[cfg(test)]
 mod hook_regressions;
 mod pipeline;
@@ -24,8 +25,17 @@ mod tests;
 mod toi;
 
 use pipeline::sample_path;
+pub(in crate::world) use static_sweep::CompoundRotBasis;
 use toi::*;
 pub(super) use toi::{path_threshold, rotation_radius, sweep_threshold, turn};
+
+#[inline]
+pub(in crate::world) fn is_concave_terrain(shape: &Shape3d) -> bool {
+    matches!(
+        shape.baked(),
+        Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_)
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum SensorLeg {
@@ -100,6 +110,9 @@ pub(super) struct CcdScratch {
     hits: Vec<Res<Option<SweepHit>>>,
     // Same dense indices as the finalize proxies. A tangent recast can add a second impact.
     static_impacts: Vec<StaticResult>,
+    pub(in crate::world) static_candidates: Vec<usize>,
+    pub(in crate::world) static_mask: Vec<u8>,
+    static_sparse_states: Vec<BodyState3d>,
     order: BinaryHeap<Reverse<SweepOrder>>,
     clamped: Vec<bool>,
     solid_time: Vec<f32>,
@@ -128,6 +141,7 @@ struct PreparedShape {
     local_bounds: Aabb3,
     travel: f32,
     kinematic: bool,
+    bullet: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -146,6 +160,7 @@ enum MovingTargets {
 #[derive(Default)]
 struct MovingShapes {
     bullet_filter: CollisionFilter,
+    bullet_bounds: Option<Aabb3>,
     moving_kinematic_bounds: Option<Aabb3>,
     near_kinematic: Vec<bool>,
     kinematic_leaves: Vec<Bvh4Leaf3d>,
@@ -331,6 +346,7 @@ pub(super) fn box_radius_bound(center: Vec3, offset: Vec3, h: Vec3, axis: Vec3) 
 impl SweptShape {
     // Apply the same clearance test during dispatch and search. An unrelated
     // fast mover staging a static pass must not change a resting contact.
+    #[allow(clippy::too_many_arguments)]
     fn can_cross(
         &self,
         a: &Shape3d,
@@ -339,6 +355,7 @@ impl SweptShape {
         tb: Transform3,
         slop: f32,
         mode: SimdMode,
+        check_mesh_bvh: bool,
     ) -> bool {
         // A persistent box overlap deeper than every point's travel cannot
         // separate and re-enter. The discrete solver owns that overlap.
@@ -354,6 +371,9 @@ impl SweptShape {
         let overlap = (self.bounds.max - bounds.min).min(bounds.max - self.bounds.min);
         if min_component(overlap) <= penetration_budget(a, b, slop) {
             return false;
+        }
+        if !check_mesh_bvh && matches!(b.baked(), Shape3d::TriMesh(_)) {
+            return true;
         }
         // Large concave static shapes (terrains, level meshes, voxel worlds) have
         // a single giant world AABB. Reject swept paths in open space before staging
@@ -395,9 +415,14 @@ impl<P: WorldPos3> State<P> {
     ) -> bool {
         let b = &self.sets.awake_set.sims[i];
         let v = &self.sets.awake_set.states[i];
+        let is_bullet = self
+            .slot(b.id)
+            .is_ok_and(|slot| slot.flags() & body_flags::IS_BULLET != 0);
         let path = solver.path(i);
         let end = [(v.delta_pos, v.delta_rot)];
         let points = if path.is_empty() { &end[..] } else { path };
+        let static_root = tree.root_bounds();
+        let no_planes_or_chunks = self.ids.planes.is_empty() && self.chunks.entries.is_empty();
         shapes.any(|child| {
             let Ok(sh) = child else { return true };
             let d = sh.data();
@@ -405,16 +430,16 @@ impl<P: WorldPos3> State<P> {
                 return false;
             }
             let core = sweep_threshold(&d.shape);
-            if solver.fast_translation(i, v.delta_pos, core) {
-                return true;
-            }
             let (origin, ta) = sweep_frame(b, d);
             let arm = b.rotation.rotate(d.local_transform.p - b.center);
             let swept = swept_points(b, d, ta, arm, points.iter().copied());
-            if swept.travel >= core {
+            let area = Aabb3::from_f64_offset(swept.bounds, origin);
+            if no_planes_or_chunks && !area.intersects(static_root) {
+                return false;
+            }
+            if solver.fast_translation(i, v.delta_pos, core) || swept.travel >= core {
                 return true;
             }
-            let area = Aabb3::from_f64_offset(swept.bounds, origin);
             if self.ids.planes.iter().any(|plane| {
                 let target = self.by_index(plane.index);
                 let other = target.data();
@@ -434,6 +459,9 @@ impl<P: WorldPos3> State<P> {
                 if candidate || other.is_sensor {
                     return;
                 }
+                if !is_bullet && path.is_empty() && is_concave_terrain(&other.shape) {
+                    return;
+                }
                 let Ok(slot) = self.slot(target.owner) else {
                     candidate = true;
                     return;
@@ -446,6 +474,7 @@ impl<P: WorldPos3> State<P> {
                     tb,
                     self.config.linear_slop,
                     mode,
+                    true,
                 );
             });
             if !candidate {
@@ -526,6 +555,9 @@ impl CcdScratch {
         reserve(&mut self.states, bodies)?;
         reserve(&mut self.hits, bodies)?;
         reserve(&mut self.static_impacts, bodies)?;
+        reserve(&mut self.static_candidates, bodies)?;
+        reserve(&mut self.static_mask, bodies)?;
+        reserve(&mut self.static_sparse_states, bodies)?;
         reserve(&mut self.clamped, bodies)?;
         reserve(&mut self.solid_time, bodies)?;
         reserve(&mut self.bends, bodies)?;
@@ -560,6 +592,7 @@ impl CcdScratch {
 impl MovingShapes {
     fn clear(&mut self) {
         self.bullet_filter = CollisionFilter::NONE;
+        self.bullet_bounds = None;
         self.by_shape.clear();
         self.leaves.clear();
         self.local_bounds.clear();
@@ -632,6 +665,10 @@ impl MovingShapes {
                         .map_or(p.bounds, |a| a.union(p.bounds)),
                 );
             }
+            if p.bullet && !p.kinematic {
+                self.bullet_bounds =
+                    Some(self.bullet_bounds.map_or(p.bounds, |a| a.union(p.bounds)));
+            }
             if !p.kinematic {
                 // Prescribed motion always has its own swept leaves; keep kinematic
                 // entries at usize::MAX so committed-tree reuse never double-visits them.
@@ -661,6 +698,7 @@ impl MovingShapes {
                              v: BodyState3d,
                              path: &[Pose],
                              kinematic: bool,
+                             bullet: bool,
                              sh: &ShapeSlot3d|
          -> Option<PreparedShape> {
             let d = sh.data();
@@ -683,6 +721,7 @@ impl MovingShapes {
                 local_bounds: swept.bounds,
                 travel: swept.travel,
                 kinematic,
+                bullet,
             })
         };
 
@@ -715,7 +754,8 @@ impl MovingShapes {
                             continue;
                         };
                         let kinematic = slot.body_type() == BodyType::Kinematic;
-                        out.entry = compute_shape(b, v, solver.path(i), kinematic, sh);
+                        let bullet = slot.flags() & body_flags::IS_BULLET != 0;
+                        out.entry = compute_shape(b, v, solver.path(i), kinematic, bullet, sh);
                     }
                 },
             )?;
@@ -724,14 +764,16 @@ impl MovingShapes {
                 let item = self.prepared[i];
                 if item.multi {
                     let b = &awake.sims[i];
-                    let kinematic = s.slot(b.id)?.body_type() == BodyType::Kinematic;
+                    let slot = s.slot(b.id)?;
+                    let kinematic = slot.body_type() == BodyType::Kinematic;
+                    let bullet = slot.flags() & body_flags::IS_BULLET != 0;
                     let v = awake.states[i];
                     let path = solver.path(i);
                     let mut cursor = b.head;
                     while let Some(id) = cursor {
                         let sh = s.shape(id)?;
                         cursor = sh.next;
-                        if let Some(p) = compute_shape(b, v, path, kinematic, sh) {
+                        if let Some(p) = compute_shape(b, v, path, kinematic, bullet, sh) {
                             push_shape(p, &mut inflation);
                         }
                     }
@@ -741,7 +783,9 @@ impl MovingShapes {
             }
         } else {
             for (i, b) in awake.sims.iter().enumerate() {
-                let kinematic = s.slot(b.id)?.body_type() == BodyType::Kinematic;
+                let slot = s.slot(b.id)?;
+                let kinematic = slot.body_type() == BodyType::Kinematic;
+                let bullet = slot.flags() & body_flags::IS_BULLET != 0;
                 let v = awake.states[i];
                 if v.flags != 0 {
                     continue;
@@ -751,7 +795,7 @@ impl MovingShapes {
                 while let Some(id) = cursor {
                     let sh = s.shape(id)?;
                     cursor = sh.next;
-                    if let Some(p) = compute_shape(b, v, path, kinematic, sh) {
+                    if let Some(p) = compute_shape(b, v, path, kinematic, bullet, sh) {
                         push_shape(p, &mut inflation);
                     }
                 }
@@ -785,9 +829,126 @@ impl MovingShapes {
         s: &State<P>,
         solver: &Scratch,
         awake: &Bvh4Tree3d,
+        scheduler: &dyn TaskScheduler,
     ) -> Res {
         let mut near = ::core::mem::take(&mut self.near_kinematic);
-        near.resize(s.sets.awake_set.sims.len(), false);
+        let len = s.sets.awake_set.sims.len();
+        near.clear();
+        near.resize(len, false);
+        if self.kinematic_leaves.is_empty() {
+            self.near_kinematic = near;
+            return Ok(());
+        }
+        const DIRECT_WALL_CAP: usize = 32;
+        if self.kinematic_leaves.len() <= DIRECT_WALL_CAP
+            && len >= 128
+            && scheduler.worker_count() > 1
+        {
+            #[derive(Clone, Copy)]
+            struct WallEntry {
+                bounds: Aabb3,
+                filter: CollisionFilter,
+                wall: u32,
+                travel: f32,
+                slot: BodySlot,
+                arm: Vec3,
+                single_arc: bool,
+                cube: Option<Box3d>,
+            }
+            let mut walls = [None; DIRECT_WALL_CAP];
+            let mut wall_count = 0usize;
+            let mut all_kin_bounds = Aabb3::EMPTY;
+            for leaf in &self.kinematic_leaves {
+                let (wall, travel) = self.targets[leaf.leaf_id as usize];
+                let target = s.by_index(wall);
+                let slot = s.slot(target.owner)?;
+                let sim = s.sim(slot);
+                let d = target.data();
+                let arm = sim.rotation.rotate(d.local_transform.p - sim.center);
+                let single_arc = solver.path(slot.local_index as usize).is_empty();
+                let cube = match d.shape.baked() {
+                    Shape3d::Box(c) => Some(*c),
+                    _ => None,
+                };
+                all_kin_bounds = all_kin_bounds.union(leaf.bounds);
+                walls[wall_count] = Some(WallEntry {
+                    bounds: leaf.bounds,
+                    filter: leaf.filter,
+                    wall,
+                    travel,
+                    slot,
+                    arm,
+                    single_arc,
+                    cube,
+                });
+                wall_count += 1;
+            }
+            let walls = &walls[..wall_count];
+            let sims = &s.sets.awake_set.sims;
+            let by_shape = &self.by_shape;
+            let leaves = &self.leaves;
+            let local_bounds = &self.local_bounds;
+            for_each_dense_chunk(
+                &mut near,
+                CCD_BLOCK,
+                TaskKind::ContinuousCcd,
+                scheduler,
+                |base, chunk| {
+                    for (k, flag) in chunk.iter_mut().enumerate() {
+                        let b = &sims[base + k];
+                        let mut cursor = b.head;
+                        let mut hit = false;
+                        while let Some(id) = cursor {
+                            let sh = s.by_index(id.index);
+                            cursor = sh.next;
+                            let idx = by_shape[id.index as usize];
+                            if idx == usize::MAX {
+                                continue;
+                            }
+                            let dyn_leaf = leaves[idx];
+                            if !dyn_leaf.bounds.intersects(all_kin_bounds) {
+                                continue;
+                            }
+                            let bounds = local_bounds[idx];
+                            for entry in walls.iter().flatten() {
+                                if !dyn_leaf.bounds.intersects(entry.bounds)
+                                    || !dyn_leaf.filter.matches(entry.filter)
+                                {
+                                    continue;
+                                }
+                                if let Some(cube) = entry.cube {
+                                    let target = s.by_index(entry.wall);
+                                    let wsim = s.sim(entry.slot);
+                                    let wv = s.state(entry.slot);
+                                    let origin = instance(b, sh.data());
+                                    let tb = relative_instance(wsim, target.data(), origin);
+                                    if box_wall_disjoint(
+                                        cube,
+                                        tb,
+                                        bounds,
+                                        entry.travel,
+                                        wv.delta_pos,
+                                        wv.delta_rot,
+                                        entry.arm,
+                                        entry.single_arc,
+                                    ) {
+                                        continue;
+                                    }
+                                }
+                                hit = true;
+                                break;
+                            }
+                            if hit {
+                                break;
+                            }
+                        }
+                        *flag = hit;
+                    }
+                },
+            )?;
+            self.near_kinematic = near;
+            return Ok(());
+        }
         for leaf in &self.kinematic_leaves {
             let (wall, travel) = self.targets[leaf.leaf_id as usize];
             let target = s.by_index(wall);

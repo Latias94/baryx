@@ -44,9 +44,18 @@ pub(in crate::sweep) struct ArcFaceCache {
     end_axes: Option<[DVec3; 3]>,
     spans: [Option<(Vec3, DVec3, f64, f64)>; 3],
     next: usize,
+    pub(in crate::sweep) swept_bounds: Option<Aabb3>,
 }
 
 impl ArcFaceCache {
+    #[inline]
+    pub(in crate::sweep) fn with_bounds(bounds: Aabb3) -> Self {
+        Self {
+            swept_bounds: Some(bounds),
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub(super) fn ensure_end_pose(&mut self, motion: &Motion<'_>) -> (Quat, Vec3) {
         *self.end_pose.get_or_insert_with(|| {
@@ -495,6 +504,21 @@ impl Motion<'_> {
         }
         if self.target_angular != Vec3::ZERO {
             return Some(None);
+        }
+        // Fast f32 triangle-AABB vs swept-AABB reject before f64 vertex rotation
+        // and 4-plane prism projection (eliminates non-overlapping QBVH leaf siblings).
+        let [va, vb, vc] = f.vertices;
+        let tri_min = va.min(vb).min(vc);
+        let tri_max = va.max(vb).max(vc);
+        let swept = *planes.swept_bounds.get_or_insert_with(|| self.bounds());
+        if tri_max.x < swept.min.x
+            || tri_min.x > swept.max.x
+            || tri_max.y < swept.min.y
+            || tri_min.y > swept.max.y
+            || tri_max.z < swept.min.z
+            || tri_min.z > swept.max.z
+        {
+            return None;
         }
         if let Shape3d::Box(cube) = self.shape {
             let offset = self.target_position - wide(self.start.p);

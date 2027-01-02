@@ -119,13 +119,41 @@ impl Motion<'_> {
         let offset = self.target_position - wide(self.start.p);
         let velocity = wide(self.d);
         let end = f64::from(self.end);
+        let wa = wide(self.angular);
+        let wb = wide(self.target_angular);
+        let wa_len = wa.length();
+        let wb_len = wb.length();
         let ra = f64::from(self.radius); // already includes arm and extra skin
-        let rb = if self.target_angular != Vec3::ZERO {
-            // target_radius can be only the perpendicular lever. Normalization
-            // can move a vertex even along the spin axis, so use the full one.
-            f64::from(self.target_full_radius) + wide(self.target_arm).length()
+        let (rb_spin, rb_scale) = if self.target_angular != Vec3::ZERO {
+            // `n . (wb x p) = (n x wb) . p` depends only on the perpendicular lever
+            // around `wb`; `target_full_radius` covers initial quaternion defect.
+            let u = wb * (1. / wb_len);
+            let perp = |v: DVec3| (v - u * v.dot(u)).length();
+            let arm = wide(self.target_arm);
+            let perp_r = match b {
+                Shape3d::Box(c) => {
+                    let q = self.target.q.normalize();
+                    let ax = rotate(q, DVec3::X) * f64::from(c.half_extents.x);
+                    let ay = rotate(q, DVec3::Y) * f64::from(c.half_extents.y);
+                    let az = rotate(q, DVec3::Z) * f64::from(c.half_extents.z);
+                    let mut best = 0.0_f64;
+                    for sx in [-1.0, 1.0] {
+                        for sy in [-1.0, 1.0] {
+                            for sz in [-1.0, 1.0] {
+                                best = max_f64(best, perp(arm + ax * sx + ay * sy + az * sz));
+                            }
+                        }
+                    }
+                    best
+                }
+                _ => max_f64(
+                    f64::from(self.target_radius),
+                    f64::from(self.target_full_radius) + perp(arm),
+                ),
+            };
+            (perp_r, f64::from(self.target_full_radius) + arm.length())
         } else {
-            match b {
+            let r = match b {
                 Shape3d::Box(c) => wide(c.half_extents).length(),
                 Shape3d::Sphere(s) => wide(s.center).length() + f64::from(s.radius),
                 Shape3d::Capsule(c) => {
@@ -136,15 +164,14 @@ impl Motion<'_> {
                     wide(bounds.min.abs().max(bounds.max.abs())).length()
                 }
                 _ => return false,
-            }
+            };
+            (r, r)
         };
-        let wa = wide(self.angular);
-        let wb = wide(self.target_angular);
-        let travel = end * (velocity.length() + wa.length() * ra + wb.length() * rb);
+        let travel = end * (velocity.length() + wa_len * ra + wb_len * rb_spin);
         // Include the raw-to-normalized jump at zero, the contact band and
         // rounded f32 pose/lever arithmetic, including cancellation at large
         // offsets. The remaining projections and bounds stay in f64.
-        let scale = 1. + offset.length() + travel + ra + rb;
+        let scale = 1. + offset.length() + travel + ra + rb_scale;
         let pad = self.initial_rotation_defect()
             + Self::rotation_defect(self.target.q, self.target_full_radius)
             + 128. * f64::from(f32::EPSILON) * scale
@@ -152,7 +179,10 @@ impl Motion<'_> {
         if !pad.is_finite() {
             return false;
         }
-        let clear = |axis: DVec3| {
+        let phi_a = wa_len * end;
+        let phi_b = wb_len * end;
+        let mut end_poses: Option<(Quat, Quat, DVec3)> = None;
+        let mut clear = |axis: DVec3| {
             let n = if offset.dot(axis) < 0. { -axis } else { axis };
             // (1 + |n|^2)/2 >= |n| even for a non-unit proposal. Project
             // cores in double precision, dilate spherical margins only once.
@@ -181,12 +211,52 @@ impl Motion<'_> {
                 - support(b, self.target.q, -n)
                 - len * f64::from(self.options.extra_convex_radius))
             .next_down();
+            if !gap.is_finite() || gap <= len * pad {
+                return false;
+            }
             // n . (omega x r) = (n x omega) . r for every material point.
-            let spin = n.cross(wa).length() * ra + n.cross(wb).length() * rb;
+            let cross_a = n.cross(wa).length();
+            let cross_b = n.cross(wb).length();
+            let spin = cross_a * ra + cross_b * rb_spin;
             let close = (end * (max_f64(0., n.dot(velocity)) + spin) + len * pad).next_up();
-            gap.is_finite() && close.is_finite() && gap > close
+            if close.is_finite() && gap > close {
+                return true;
+            }
+            // Endpoint + chord-sagitta bound: `O(phi^2 R / 8)` instead of `O(phi R)`,
+            // rejecting near-wall rotating box pairs without entering GJK advancement.
+            let (qa_end, qb_end, offset_end) = *end_poses.get_or_insert_with(|| {
+                let (qa, arm_a) = self.rotation_at(self.angular.length(), end);
+                let mut rel = offset - velocity * end - (wide(arm_a) - wide(self.arm));
+                let mut qb = self.target.q;
+                if self.target_angular != Vec3::ZERO && end > 0. {
+                    let dq = Quat::from_axis_angle(
+                        self.target_angular.normalize_or_zero(),
+                        (f64::from(self.target_angular.length()) * end) as f32,
+                    );
+                    rel += wide(dq.rotate(self.target_arm)) - wide(self.target_arm);
+                    qb = (dq * qb).normalize();
+                }
+                (qa, qb, rel)
+            });
+            let gap_end = (offset_end.dot(n)
+                - support(a, qa_end, n)
+                - support(b, qb_end, -n)
+                - len * f64::from(self.options.extra_convex_radius))
+            .next_down();
+            let sag_a = if wa_len > 0. {
+                phi_a * phi_a * 0.125 * ra * (cross_a / wa_len)
+            } else {
+                0.
+            };
+            let sag_b = if wb_len > 0. {
+                phi_b * phi_b * 0.125 * rb_spin * (cross_b / wb_len)
+            } else {
+                0.
+            };
+            let bound = (sag_a + sag_b + len * pad).next_up();
+            gap_end.is_finite() && bound.is_finite() && min_f64(gap, gap_end) > bound
         };
-        let faces = |q| {
+        let mut faces = |q| {
             [DVec3::X, DVec3::Y, DVec3::Z]
                 .into_iter()
                 .any(|e| clear(rotate(q, e)))
@@ -1102,7 +1172,7 @@ impl<'a> Motion<'a> {
                 });
                 let lower_end = support_plane(n, q_end, target_q_end, relative_end).0;
                 let rem = end - time;
-                let radius_a = f64::from(self.radius) + f64::from(self.arm.length());
+                let radius_a = f64::from(self.radius);
                 let sag_a = if angle > 0. {
                     let phi_a = f64::from(angle) * rem;
                     phi_a * phi_a * 0.125 * radius_a * min_f64(transverse_a, 1.)

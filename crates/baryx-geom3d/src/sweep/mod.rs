@@ -112,7 +112,8 @@ impl MeshSweepContext {
         }
         motion.mesh = Some(mesh);
         let side = mesh.back_face_mode();
-        let mut planes = motion::ArcFaceCache::default();
+        let bounds = motion.bounds();
+        let mut planes = motion::ArcFaceCache::with_bounds(bounds);
         let mut pending = [(0., 0u32, false); 32];
         let mut count = 0;
         let mut flush =
@@ -136,27 +137,21 @@ impl MeshSweepContext {
                     }
                 }
             };
-        mesh.visit_packets(
-            motion.bounds(),
-            mode,
-            true,
-            Some(&mut self.candidates),
-            |face| {
-                if let Some(seed) = motion.face_start(face, side, &mut planes, false) {
-                    let (time, interior) = seed.unwrap_or((0., false));
-                    let lower = baryx_foundation::math::narrow_down_f32(time);
-                    if baryx_foundation::math::flush_subnormal_f32(lower) > limit {
-                        return;
-                    }
-                    if count == pending.len() {
-                        flush(&mut pending, &mut limit, None);
-                        count = 0;
-                    }
-                    pending[count] = (time, face.tri_idx, interior);
-                    count += 1;
+        mesh.visit_packets(bounds, mode, true, Some(&mut self.candidates), |face| {
+            if let Some(seed) = motion.face_start(face, side, &mut planes, false) {
+                let (time, interior) = seed.unwrap_or((0., false));
+                let lower = baryx_foundation::math::narrow_down_f32(time);
+                if baryx_foundation::math::flush_subnormal_f32(lower) > limit {
+                    return;
                 }
-            },
-        );
+                if count == pending.len() {
+                    flush(&mut pending, &mut limit, None);
+                    count = 0;
+                }
+                pending[count] = (time, face.tri_idx, interior);
+                count += 1;
+            }
+        });
         flush(
             &mut pending[..count],
             &mut limit,
@@ -240,30 +235,25 @@ impl MeshSweepContext {
         // complete. On overflow stream the prefix and remainder in visit order.
         let mut pending = [None; 8];
         let mut count = 0;
-        let mut planes = motion::ArcFaceCache::default();
-        mesh.visit_packets(
-            motion.bounds(),
-            mode,
-            true,
-            Some(&mut self.candidates),
-            |face| {
-                if let Some(hit) =
-                    motion.cast_mesh_face(face, side, &mut planes, ignore_initial_penetration)
-                {
-                    if let Some(slot) = pending.get_mut(count) {
-                        *slot = Some(hit);
-                    } else {
-                        if count == pending.len() {
-                            for saved in pending.iter().flatten() {
-                                emit(*saved, None);
-                            }
+        let bounds = motion.bounds();
+        let mut planes = motion::ArcFaceCache::with_bounds(bounds);
+        mesh.visit_packets(bounds, mode, true, Some(&mut self.candidates), |face| {
+            if let Some(hit) =
+                motion.cast_mesh_face(face, side, &mut planes, ignore_initial_penetration)
+            {
+                if let Some(slot) = pending.get_mut(count) {
+                    *slot = Some(hit);
+                } else {
+                    if count == pending.len() {
+                        for saved in pending.iter().flatten() {
+                            emit(*saved, None);
                         }
-                        emit(hit, None);
                     }
-                    count += 1;
+                    emit(hit, None);
                 }
-            },
-        );
+                count += 1;
+            }
+        });
         if count <= pending.len() {
             for hit in pending.into_iter().flatten() {
                 emit(hit, Some(&mut self.candidates));

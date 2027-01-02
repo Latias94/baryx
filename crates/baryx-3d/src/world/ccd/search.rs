@@ -380,22 +380,49 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 {
                     return;
                 }
+                if s.body_type() == BodyType::Dynamic
+                    && kinematic_push
+                    && !is_bullet
+                    && self.s.config.enable_kinematic_containment
+                    && let Some(h) = push
+                {
+                    let min_thresh = min_f32(thresh, sweep_threshold(&dc.shape));
+                    if h.carry.length_squared() < min_thresh * min_thresh {
+                        return;
+                    }
+                }
+                if !ordered
+                    && push.is_none()
+                    && is_bullet
+                    && s.body_type() == BodyType::Dynamic
+                    && !self.solver.fast_translation(body_index, d, thresh)
+                {
+                    let spec = max_f32(
+                        self.s.config.linear_slop,
+                        self.s.config.speculative_distance,
+                    );
+                    let limit = min_f32(spec, min_f32(thresh, sweep_threshold(&dc.shape)));
+                    if swept.travel + travel.unwrap_or(0.) < limit {
+                        return;
+                    }
+                }
                 let frame = LocalFrameCollider3d::new(self.s.sim(s), dc, origin);
                 let tb = frame.pose;
-                if !core_sweep
-                    && !ordered
-                    && s.set_index == SET_STATIC
-                    && frame.plane().is_none()
-                    && !swept.can_cross(
+                if !core_sweep && !ordered && s.set_index == SET_STATIC && frame.plane().is_none() {
+                    if !bullet && path.is_empty() && is_concave_terrain(&dc.shape) {
+                        return;
+                    }
+                    if !swept.can_cross(
                         &da.shape,
                         ta,
                         &dc.shape,
                         tb,
                         self.s.config.linear_slop,
                         mode,
-                    )
-                {
-                    return;
+                        !matches!(dc.shape.baked(), Shape3d::TriMesh(_)),
+                    ) {
+                        return;
+                    }
                 }
                 let target_path = if s.set_index == SET_AWAKE {
                     self.solver.path(s.local_index as usize)
