@@ -23,30 +23,18 @@ pub(crate) struct Node {
 }
 const _: () = assert!(size_of::<Node>() == 64);
 #[derive(Debug, Default)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub(crate) struct Packet {
     pub v: [[[f32; 4]; 3]; 3],
     pub ids: [u32; 4],
     pub valid: u32,
-}
-const _: () = assert!(size_of::<Packet>() == 164);
-
-#[derive(Debug, Default)]
-#[repr(C, align(16))]
-pub(crate) struct PacketMeta {
+    angles: [[i8; 3]; 4],
     pub(crate) normal: [[f32; 4]; 3],
-    pub(crate) angles: [[i8; 3]; 4],
 }
-const _: () = assert!(size_of::<PacketMeta>() == 64);
+const _: () = assert!(size_of::<Packet>() == 224);
 
 pub(super) fn xyz(v: Vec3) -> [f32; 3] {
     [v.x, v.y, v.z]
-}
-impl PacketMeta {
-    #[inline(always)]
-    pub(super) fn normal(&self, l: usize) -> Vec3 {
-        Vec3::new(self.normal[0][l], self.normal[1][l], self.normal[2][l])
-    }
 }
 impl Packet {
     pub fn vertices(&self, l: usize) -> [Vec3; 3] {
@@ -55,7 +43,11 @@ impl Packet {
             .map(|p| Vec3::new(p[0][l], p[1][l], p[2][l]))
     }
     #[inline(always)]
-    fn overlaps<S: Simd4>(&self, meta: &PacketMeta, s: S, b: Aabb3, plane: bool) -> u32 {
+    pub(super) fn normal(&self, l: usize) -> Vec3 {
+        Vec3::new(self.normal[0][l], self.normal[1][l], self.normal[2][l])
+    }
+    #[inline(always)]
+    fn overlaps<S: Simd4>(&self, s: S, b: Aabb3, plane: bool) -> u32 {
         let mut keep = self.valid;
         let mut near = s.splat_f32(0.);
         let mut far = near;
@@ -81,7 +73,7 @@ impl Packet {
                 let low = s.splat_f32(xyz(b.min)[k]);
                 let high = s.splat_f32(xyz(b.max)[k]);
                 // Project the padded query interval relative to vertex zero.
-                let n = s.load_f32s(&meta.normal[k]);
+                let n = s.load_f32s(&self.normal[k]);
                 let x = s.mul(n, s.sub(low, a));
                 let y = s.mul(n, s.sub(high, a));
                 near = s.add(near, s.min(x, y));
@@ -110,13 +102,11 @@ impl Packet {
     }
 }
 mod axial;
-pub(super) use axial::ObliqueEntry;
 
 #[derive(Debug)]
 pub(crate) struct Accel {
     pub nodes: Vec<Node>,
     pub packets: Vec<Packet>,
-    pub packet_meta: Vec<PacketMeta>,
     base: [f32; 3],
     step: [f64; 3],
     pub(super) inverse: [f32; 3],
@@ -250,13 +240,7 @@ pub(crate) struct Geometry<'a> {
     pub angles: &'a [[i8; 3]],
 }
 impl Packet {
-    pub(crate) fn insert(
-        &mut self,
-        meta: &mut PacketMeta,
-        l: usize,
-        id: u32,
-        g: &Geometry<'_>,
-    ) -> Aabb3 {
+    pub(crate) fn insert(&mut self, l: usize, id: u32, g: &Geometry<'_>) -> Aabb3 {
         let i = id as usize;
         let mut bounds = Aabb3::EMPTY;
         for (v, index) in self.v.iter_mut().zip(g.indices[i]) {
@@ -266,11 +250,11 @@ impl Packet {
                 dst[l] = x;
             }
         }
-        for (dst, x) in meta.normal.iter_mut().zip(xyz(g.normals[i])) {
+        for (dst, x) in self.normal.iter_mut().zip(xyz(g.normals[i])) {
             dst[l] = x;
         }
         self.ids[l] = id;
-        meta.angles[l] = g.angles[i];
+        self.angles[l] = g.angles[i];
         self.valid |= 1 << l;
         bounds
     }
@@ -452,47 +436,31 @@ impl Accel {
         }
         tree
     }
-    /// Packs the top 5 levels (`0..=4`, up to 341 nodes = ~21.8 KB) contiguously at the tail
-    /// of `self.nodes` in reverse-BFS order, preserving strict postorder (`child < parent`),
-    /// root at `nodes.len() - 1`, and untouched `Node::EMPTY_NODE` lanes.
+    /// Packs internal nodes in reverse-BFS order (top levels contiguous at the tail),
+    /// preserving strict postorder (`child < parent`), root at `nodes.len() - 1`,
+    /// sibling contiguity, and untouched `Node::EMPTY_NODE` lanes.
     fn pack_top_levels(&mut self) {
-        const TOP_MAX_DEPTH: usize = 4;
         let n = self.nodes.len();
         if n <= 2 {
             return;
         }
         let root = (n - 1) as u32;
-        let mut top_bfs: Vec<u32> = Vec::with_capacity(n.min(341));
-        let mut is_top = alloc::vec![false; n];
-        top_bfs.push(root);
-        is_top[root as usize] = true;
-        let mut level_start = 0usize;
-        for _ in 0..TOP_MAX_DEPTH {
-            let level_end = top_bfs.len();
-            if level_start == level_end {
-                break;
-            }
-            for cursor in level_start..level_end {
-                let node = &self.nodes[top_bfs[cursor] as usize];
-                for child in node.child {
-                    if child != EMPTY && (child & LEAF) == 0 {
-                        debug_assert!(!is_top[child as usize]);
-                        is_top[child as usize] = true;
-                        top_bfs.push(child);
-                    }
+        let mut bfs: Vec<u32> = Vec::with_capacity(n);
+        bfs.push(root);
+        let mut cursor = 0usize;
+        while cursor < bfs.len() {
+            let node = &self.nodes[bfs[cursor] as usize];
+            for child in node.child {
+                if child != EMPTY && (child & LEAF) == 0 {
+                    bfs.push(child);
                 }
             }
-            level_start = level_end;
+            cursor += 1;
         }
+        debug_assert_eq!(bfs.len(), n);
         let mut remap = alloc::vec![0u32; n];
         let mut new_nodes: Vec<Node> = Vec::with_capacity(n);
-        for (old_idx, &top) in is_top.iter().enumerate() {
-            if !top {
-                remap[old_idx] = new_nodes.len() as u32;
-                new_nodes.push(self.nodes[old_idx]);
-            }
-        }
-        for &old_id in top_bfs.iter().rev() {
+        for &old_id in bfs.iter().rev() {
             let old_idx = old_id as usize;
             remap[old_idx] = new_nodes.len() as u32;
             new_nodes.push(self.nodes[old_idx]);
@@ -536,7 +504,6 @@ impl Accel {
             step,
             nodes: Vec::new(),
             packets: Vec::new(),
-            packet_meta: Vec::new(),
             fans,
         }
     }
@@ -545,14 +512,25 @@ impl Accel {
         let mut ends = [faces.len(); 4];
         if faces.len() > 4 {
             let mid = split(faces, depth);
-            ends[1] = mid;
-            ends[0] = if mid > 4 {
-                split(&mut faces[..mid], depth)
-            } else {
-                mid
+            // When the estimated leaf count lies in `(4^k, 2 * 4^k]` (e.g. every
+            // `2 * (2^m)^2` grid terrain), emit a single 2-way split at the L1-hot
+            // root instead of `leaf_count / 2` half-empty 2-lane nodes at the bottom.
+            let binary_root = depth == 0 && {
+                let leaves = faces.len().div_ceil(4);
+                leaves > 4 && leaves <= (2usize << ((leaves - 1).ilog2() & !1))
             };
-            if faces.len() - mid > 4 {
-                ends[2] = mid + split(&mut faces[mid..], depth);
+            if binary_root {
+                ends[0] = mid;
+            } else {
+                ends[1] = mid;
+                ends[0] = if mid > 4 {
+                    split(&mut faces[..mid], depth)
+                } else {
+                    mid
+                };
+                if faces.len() - mid > 4 {
+                    ends[2] = mid + split(&mut faces[mid..], depth);
+                }
             }
         }
         let mut start = 0;
@@ -564,13 +542,11 @@ impl Accel {
             let group = &mut faces[start..end];
             let child = if group.len() <= 4 {
                 let mut p = Packet::default();
-                let mut meta = PacketMeta::default();
                 for (l, f) in group.iter().enumerate() {
-                    p.insert(&mut meta, l, f.0, g);
+                    p.insert(l, f.0, g);
                 }
                 let id = LEAF | self.packets.len() as u32;
                 self.packets.push(p);
-                self.packet_meta.push(meta);
                 id
             } else {
                 self.build_node(group, depth + 1, g)
@@ -837,9 +813,7 @@ impl Accel {
             #[inline(always)]
             fn call<S: Simd4>(self, s: S) -> bool {
                 !self.tree.visit_while(s, self.area, |id| {
-                    let idx = id as usize;
-                    self.tree.packets[idx].overlaps(&self.tree.packet_meta[idx], s, self.area, true)
-                        == 0
+                    self.tree.packets[id as usize].overlaps(s, self.area, true) == 0
                 })
             }
         }
@@ -908,10 +882,9 @@ impl<F: FnMut(u32, u32)> Simd4Dispatch for Query<'_, F> {
             if mask == 0 {
                 return;
             }
-            let idx = id as usize;
-            let p = &tree.packets[idx];
+            let p = &tree.packets[id as usize];
             if let Some(filter) = filter {
-                mask &= filter.survivors(s, p, &tree.packet_meta[idx], mask);
+                mask &= filter.survivors(s, p, mask);
             }
             if mask != 0 {
                 emit(id, mask);
@@ -919,11 +892,7 @@ impl<F: FnMut(u32, u32)> Simd4Dispatch for Query<'_, F> {
         };
         let Some(cache) = cache else {
             return tree.visit(s, b, |id| {
-                let idx = id as usize;
-                packet(
-                    id,
-                    tree.packets[idx].overlaps(&tree.packet_meta[idx], s, b, plane),
-                )
+                packet(id, tree.packets[id as usize].overlaps(s, b, plane))
             });
         };
         // Weak keeps the allocation identity unique without pinning mesh data.
@@ -942,8 +911,7 @@ impl<F: FnMut(u32, u32)> Simd4Dispatch for Query<'_, F> {
             let previous = cache.masks;
             cache.active = 0;
             for (i, &id) in cache.packets[..cache.len].iter().enumerate() {
-                let idx = id as usize;
-                let mask = tree.packets[idx].overlaps(&tree.packet_meta[idx], s, b, plane);
+                let mask = tree.packets[id as usize].overlaps(s, b, plane);
                 cache.masks[i] = mask as u8;
                 if mask != 0 {
                     cache.active |= 1 << i;
@@ -965,8 +933,7 @@ impl<F: FnMut(u32, u32)> Simd4Dispatch for Query<'_, F> {
         cache.last_query = b;
         cache.last_plane = plane;
         tree.visit(s, cache.bounds, |id| {
-            let idx = id as usize;
-            let mask = tree.packets[idx].overlaps(&tree.packet_meta[idx], s, b, plane);
+            let mask = tree.packets[id as usize].overlaps(s, b, plane);
             if let Some(slot) = cache.packets.get_mut(cache.len) {
                 *slot = id;
                 cache.masks[cache.len] = mask as u8;
@@ -1099,16 +1066,14 @@ impl TriMesh3d {
         mut mask: u32,
         mut emit: impl FnMut(SurfaceTriangle),
     ) {
-        let idx = id as usize;
-        let p = &self.accel.packets[idx];
-        let meta = &self.accel.packet_meta[idx];
+        let p = &self.accel.packets[id as usize];
         while mask != 0 {
             let l = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             emit(SurfaceTriangle {
                 vertices: p.vertices(l),
-                normal: meta.normal(l),
-                angles: meta.angles[l],
+                normal: p.normal(l),
+                angles: p.angles[l],
                 id: self.originals[p.ids[l] as usize],
                 tri_idx: p.ids[l],
             });

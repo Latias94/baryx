@@ -6,7 +6,7 @@ use crate::{
     TriMesh3d,
     trimesh::{
         WeldGeometry, accumulate_weld_radii,
-        qbvh::{Accel, EMPTY, Geometry, LEAF, MAX_DEPTH, Node, Packet, PacketMeta, VertexFans},
+        qbvh::{Accel, EMPTY, Geometry, LEAF, MAX_DEPTH, Node, Packet, VertexFans},
         triangle_normal,
     },
 };
@@ -143,12 +143,8 @@ pub(super) fn restore(
     tree.packets
         .try_reserve_exact(count)
         .map_err(|_| CapacityExceeded)?;
-    tree.packet_meta
-        .try_reserve_exact(count)
-        .map_err(|_| CapacityExceeded)?;
     for chunk in ids.as_chunks::<16>().0 {
         let mut packet = Packet::default();
-        let mut meta = PacketMeta::default();
         let mut b = Aabb3::EMPTY;
         for (lane, id) in chunk.as_chunks::<4>().0.iter().map(|b| word(b)).enumerate() {
             if id == EMPTY {
@@ -159,7 +155,7 @@ pub(super) fn restore(
             {
                 return Err(BinaryMalformed);
             }
-            b = b.union(packet.insert(&mut meta, lane, id, g));
+            b = b.union(packet.insert(lane, id, g));
             if b.union(bounds) != bounds {
                 return Err(BinaryMalformed);
             }
@@ -168,7 +164,6 @@ pub(super) fn restore(
             return Err(BinaryMalformed);
         }
         tree.packets.push(packet);
-        tree.packet_meta.push(meta);
         packets.push(Some((b, 0usize)));
     }
     if seen.contains(&false) {

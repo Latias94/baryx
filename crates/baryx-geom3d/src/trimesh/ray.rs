@@ -1,10 +1,7 @@
 //! Closest-only traversal. Collectors must still be allowed to reject a hit.
 use super::{
     TriMesh3d,
-    qbvh::{
-        Accel, EMPTY, LEAF, Node, ObliqueEntry, Packet, PacketMeta, STACK, Threshold,
-        quantize_interval, xyz,
-    },
+    qbvh::{Accel, EMPTY, LEAF, Node, Packet, STACK, Threshold, quantize_interval, xyz},
 };
 use crate::{
     BackFaceMode,
@@ -142,15 +139,16 @@ impl TriMesh3d {
     }
 }
 
-struct GeneralSetup<S: Simd4> {
-    o_i: S::F32s,
-    o_j: S::F32s,
-    o_k: S::F32s,
-    shear_i: S::F32s,
-    shear_j: S::F32s,
-    eo_i: S::F32s,
-    eo_j: S::F32s,
-    eo_k: S::F32s,
+#[derive(Clone, Copy)]
+struct GeneralSetup {
+    o_i: f32,
+    o_j: f32,
+    o_k: f32,
+    shear_i: f32,
+    shear_j: f32,
+    eo_i: f32,
+    eo_j: f32,
+    eo_k: f32,
 }
 
 // Slab entries are finite and clamped to zero. Clear the sign of -0,
@@ -203,47 +201,46 @@ impl Cast<'_> {
     }
 
     #[inline(always)]
-    fn candidates<
-        S: Simd4,
-        const K: usize,
-        const I: usize,
-        const J: usize,
-        const EXACT_ORIGIN: bool,
-    >(
+    fn candidates<S: Simd4, const K: usize, const I: usize, const J: usize>(
         &self,
         s: S,
         p: &Packet,
-        setup: &GeneralSetup<S>,
+        setup: GeneralSetup,
     ) -> u32 {
         let d = [self.dir.x, self.dir.y, self.dir.z];
-        let rk0 = s.sub(s.load_f32s(&p.v[0][K]), setup.o_k);
-        let rk1 = s.sub(s.load_f32s(&p.v[1][K]), setup.o_k);
-        let rk2 = s.sub(s.load_f32s(&p.v[2][K]), setup.o_k);
+        let o_k = s.splat_f32(setup.o_k);
+        let o_i = s.splat_f32(setup.o_i);
+        let o_j = s.splat_f32(setup.o_j);
+        let rk0 = s.sub(s.load_f32s(&p.v[0][K]), o_k);
+        let rk1 = s.sub(s.load_f32s(&p.v[1][K]), o_k);
+        let rk2 = s.sub(s.load_f32s(&p.v[2][K]), o_k);
         let [a0, b0, c0] = {
-            let r0 = s.sub(s.load_f32s(&p.v[0][I]), setup.o_i);
-            let r1 = s.sub(s.load_f32s(&p.v[1][I]), setup.o_i);
-            let r2 = s.sub(s.load_f32s(&p.v[2][I]), setup.o_i);
+            let r0 = s.sub(s.load_f32s(&p.v[0][I]), o_i);
+            let r1 = s.sub(s.load_f32s(&p.v[1][I]), o_i);
+            let r2 = s.sub(s.load_f32s(&p.v[2][I]), o_i);
             if d[I] == 0. {
                 [r0, r1, r2]
             } else {
+                let shear_i = s.splat_f32(setup.shear_i);
                 [
-                    s.sub(r0, s.mul(rk0, setup.shear_i)),
-                    s.sub(r1, s.mul(rk1, setup.shear_i)),
-                    s.sub(r2, s.mul(rk2, setup.shear_i)),
+                    s.sub(r0, s.mul(rk0, shear_i)),
+                    s.sub(r1, s.mul(rk1, shear_i)),
+                    s.sub(r2, s.mul(rk2, shear_i)),
                 ]
             }
         };
         let [a1, b1, c1] = {
-            let r0 = s.sub(s.load_f32s(&p.v[0][J]), setup.o_j);
-            let r1 = s.sub(s.load_f32s(&p.v[1][J]), setup.o_j);
-            let r2 = s.sub(s.load_f32s(&p.v[2][J]), setup.o_j);
+            let r0 = s.sub(s.load_f32s(&p.v[0][J]), o_j);
+            let r1 = s.sub(s.load_f32s(&p.v[1][J]), o_j);
+            let r2 = s.sub(s.load_f32s(&p.v[2][J]), o_j);
             if d[J] == 0. {
                 [r0, r1, r2]
             } else {
+                let shear_j = s.splat_f32(setup.shear_j);
                 [
-                    s.sub(r0, s.mul(rk0, setup.shear_j)),
-                    s.sub(r1, s.mul(rk1, setup.shear_j)),
-                    s.sub(r2, s.mul(rk2, setup.shear_j)),
+                    s.sub(r0, s.mul(rk0, shear_j)),
+                    s.sub(r1, s.mul(rk1, shear_j)),
+                    s.sub(r2, s.mul(rk2, shear_j)),
                 ]
             }
         };
@@ -258,27 +255,18 @@ impl Cast<'_> {
         let rk = s.max(s.abs(rk0), s.max(s.abs(rk1), s.abs(rk2)));
         let eps4 = s.splat_f32(4. * f32::EPSILON);
         let eps8 = s.splat_f32(8. * f32::EPSILON);
-        let d0 = if EXACT_ORIGIN {
-            if d[I] == 0. {
-                s.mul(eps4, m0)
-            } else {
-                s.mul(eps8, s.add(m0, rk))
-            }
-        } else if d[I] == 0. {
-            s.add(setup.eo_i, s.mul(eps4, m0))
+        let eo_i = s.splat_f32(setup.eo_i);
+        let eo_j = s.splat_f32(setup.eo_j);
+        let eo_k = s.splat_f32(setup.eo_k);
+        let d0 = if d[I] == 0. {
+            s.add(eo_i, s.mul(eps4, m0))
         } else {
-            s.add(s.add(setup.eo_i, setup.eo_k), s.mul(eps8, s.add(m0, rk)))
+            s.add(s.add(eo_i, eo_k), s.mul(eps8, s.add(m0, rk)))
         };
-        let d1 = if EXACT_ORIGIN {
-            if d[J] == 0. {
-                s.mul(eps4, m1)
-            } else {
-                s.mul(eps8, s.add(m1, rk))
-            }
-        } else if d[J] == 0. {
-            s.add(setup.eo_j, s.mul(eps4, m1))
+        let d1 = if d[J] == 0. {
+            s.add(eo_j, s.mul(eps4, m1))
         } else {
-            s.add(s.add(setup.eo_j, setup.eo_k), s.mul(eps8, s.add(m1, rk)))
+            s.add(s.add(eo_j, eo_k), s.mul(eps8, s.add(m1, rk)))
         };
         let cross_err = s.mul(
             s.splat_f32(4.),
@@ -336,18 +324,12 @@ impl Cast<'_> {
     }
 
     #[inline(always)]
-    fn test_packet_mask(
-        &mut self,
-        p: &Packet,
-        meta: &PacketMeta,
-        mut mask: u32,
-        best: &mut Option<(f64, u32, Vec3)>,
-    ) {
+    fn test_packet_mask(&mut self, p: &Packet, mut mask: u32, best: &mut Option<(f64, u32, Vec3)>) {
         while mask != 0 {
             let l = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if self.back_face_mode == BackFaceMode::IgnoreBackFaces
-                && wide(meta.normal(l)).dot(self.dir) > 0.0
+                && wide(p.normal(l)).dot(self.dir) > 0.0
             {
                 continue;
             }
@@ -356,7 +338,7 @@ impl Cast<'_> {
                 && t <= self.limit
                 && best.is_none_or(|(_, old, _)| t < self.limit || i < old)
             {
-                *best = Some((t, i, meta.normal(l)));
+                *best = Some((t, i, p.normal(l)));
                 self.limit = t;
             }
         }
@@ -366,7 +348,6 @@ impl Cast<'_> {
     fn test_packet_general<const K: usize, const I: usize, const J: usize>(
         &mut self,
         p: &Packet,
-        meta: &PacketMeta,
         mut mask: u32,
         best: &mut Option<(f64, u32, Vec3)>,
     ) {
@@ -374,7 +355,7 @@ impl Cast<'_> {
             let l = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if self.back_face_mode == BackFaceMode::IgnoreBackFaces
-                && wide(meta.normal(l)).dot(self.dir) > 0.0
+                && wide(p.normal(l)).dot(self.dir) > 0.0
             {
                 continue;
             }
@@ -382,7 +363,7 @@ impl Cast<'_> {
             if let Some(t) = self.ray.triangle_packet::<I, J, K>(&p.v, l, self.limit)
                 && best.is_none_or(|(_, old, _)| t < self.limit || i < old)
             {
-                *best = Some((t, i, meta.normal(l)));
+                *best = Some((t, i, p.normal(l)));
                 self.limit = t;
             }
         }
@@ -394,7 +375,6 @@ impl Cast<'_> {
         &mut self,
         s: S,
         p: &Packet,
-        meta: &PacketMeta,
         oi: S::F32s,
         oj: S::F32s,
         errors: Option<(S::F32s, S::F32s)>,
@@ -406,7 +386,7 @@ impl Cast<'_> {
             let l = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if self.back_face_mode == BackFaceMode::IgnoreBackFaces
-                && f64::from(meta.normal[K][l]) * dk > 0.0
+                && f64::from(p.normal[K][l]) * dk > 0.0
             {
                 continue;
             }
@@ -414,7 +394,7 @@ impl Cast<'_> {
             if let Some(t) = self.ray.triangle_axial::<I, J, K>(&p.v, l, self.limit)
                 && best.is_none_or(|(_, old, _)| t < self.limit || i < old)
             {
-                *best = Some((t, i, meta.normal(l)));
+                *best = Some((t, i, p.normal(l)));
                 self.limit = t;
             }
         }
@@ -434,9 +414,8 @@ impl Cast<'_> {
                 continue;
             }
             if id & LEAF != 0 {
-                let idx = (id & !LEAF) as usize;
-                let p = &tree.packets[idx];
-                self.test_packet_mask(p, &tree.packet_meta[idx], p.valid, &mut best);
+                let p = &tree.packets[(id & !LEAF) as usize];
+                self.test_packet_mask(p, p.valid, &mut best);
             } else {
                 let node = &tree.nodes[id as usize];
                 let (mut mask, times) = self.precise_children(s, tree, node);
@@ -505,11 +484,9 @@ impl Cast<'_> {
         // The guarded tile excludes every sibling along the entire column.
         // The packet test already enforces the original f64 segment limit.
         if id & LEAF != 0 {
-            let idx = (id & !LEAF) as usize;
             self.test_packet_axial::<S, A1, A2, AXIS>(
                 s,
-                &tree.packets[idx],
-                &tree.packet_meta[idx],
+                &tree.packets[(id & !LEAF) as usize],
                 oi_v,
                 oj_v,
                 errors,
@@ -575,12 +552,10 @@ impl Cast<'_> {
         let mut len = 0usize;
         loop {
             if id & LEAF != 0 {
-                let idx = (id & !LEAF) as usize;
                 let old_limit = self.limit;
                 self.test_packet_axial::<S, A1, A2, AXIS>(
                     s,
-                    &tree.packets[idx],
-                    &tree.packet_meta[idx],
+                    &tree.packets[(id & !LEAF) as usize],
                     oi_v,
                     oj_v,
                     errors,
@@ -713,46 +688,29 @@ impl Cast<'_> {
         }
     }
 
-    #[inline(always)]
-    fn walk_subtree<
-        S: Simd4,
-        const K: usize,
-        const I: usize,
-        const J: usize,
-        const EXACT_ORIGIN: bool,
-    >(
-        &mut self,
+    #[inline]
+    fn walk_fast<S: Simd4, const K: usize, const I: usize, const J: usize>(
+        mut self,
         s: S,
-        start_id: u32,
-        setup: &GeneralSetup<S>,
-        children: &impl Fn(&Node, S::F32s) -> (u32, S::F32s),
-        best: &mut Option<(f64, u32, Vec3)>,
-    ) {
+        setup: GeneralSetup,
+        children: impl Fn(&Node, S::F32s) -> (u32, S::F32s),
+    ) -> Option<(f64, u32, Vec3)> {
         let tree = &self.mesh.accel;
-        if start_id & LEAF != 0 {
-            let idx = (start_id & !LEAF) as usize;
-            let p = &tree.packets[idx];
-            let mask = self.candidates::<S, K, I, J, EXACT_ORIGIN>(s, p, setup);
-            if mask != 0 {
-                self.test_packet_general::<K, I, J>(p, &tree.packet_meta[idx], mask, best);
-            }
-            return;
-        }
         // Three deferred siblings per level fit even at maximum build depth.
         let mut stack = [(0.0_f32, 0u32); STACK];
         let mut len = 0usize;
-        let mut id = start_id;
+        let mut id = (tree.nodes.len() - 1) as u32;
+        let mut best = None;
         let mut limit_f32 = narrow_up_f32(self.limit);
         let mut limit_v = s.splat_f32(limit_f32);
 
         loop {
             if id & LEAF != 0 {
-                let idx = (id & !LEAF) as usize;
-                let p = &tree.packets[idx];
-                let mask = self.candidates::<S, K, I, J, EXACT_ORIGIN>(s, p, setup);
+                let p = &tree.packets[(id & !LEAF) as usize];
+                let mask = self.candidates::<S, K, I, J>(s, p, setup);
                 if mask != 0 {
                     let old_limit = self.limit;
-                    self.test_packet_general::<K, I, J>(p, &tree.packet_meta[idx], mask, best);
+                    self.test_packet_general::<K, I, J>(p, mask, &mut best);
                     if self.limit < old_limit {
                         limit_f32 = narrow_up_f32(self.limit);
                         limit_v = s.splat_f32(limit_f32);
@@ -806,11 +764,11 @@ impl Cast<'_> {
             }
             loop {
                 if len == 0 {
-                    return;
+                    return best;
                 }
                 len -= 1;
                 let (entry, child) = stack[len];
-                if f64::from(entry) <= self.limit {
+                if entry <= limit_f32 {
                     id = child;
                     break;
                 }
@@ -819,56 +777,16 @@ impl Cast<'_> {
     }
 
     #[inline(always)]
-    fn walk_fast<
-        S: Simd4,
-        const K: usize,
-        const I: usize,
-        const J: usize,
-        const EXACT_ORIGIN: bool,
-    >(
-        mut self,
-        s: S,
-        entry: ObliqueEntry,
-        setup: &GeneralSetup<S>,
-        children: impl Fn(&Node, S::F32s) -> (u32, S::F32s),
-    ) -> Option<(f64, u32, Vec3)> {
-        let mut best = None;
-        match entry {
-            ObliqueEntry::Single(id) => {
-                self.walk_subtree::<S, K, I, J, EXACT_ORIGIN>(s, id, setup, &children, &mut best);
-            }
-            ObliqueEntry::Split {
-                near,
-                far,
-                t_split_min,
-            } => {
-                self.walk_subtree::<S, K, I, J, EXACT_ORIGIN>(s, near, setup, &children, &mut best);
-                if self.limit >= t_split_min {
-                    self.walk_subtree::<S, K, I, J, EXACT_ORIGIN>(
-                        s, far, setup, &children, &mut best,
-                    );
-                }
-            }
-        }
-        best
-    }
-
-    #[inline(always)]
     fn dispatch_walk_fast<S: Simd4>(
         self,
         s: S,
-        entry: ObliqueEntry,
-        exact_origin: bool,
-        setup: &GeneralSetup<S>,
+        setup: GeneralSetup,
         children: impl Fn(&Node, S::F32s) -> (u32, S::F32s),
     ) -> Option<(f64, u32, Vec3)> {
-        match (self.axis, exact_origin) {
-            (0, true) => self.walk_fast::<S, 0, 1, 2, true>(s, entry, setup, children),
-            (0, false) => self.walk_fast::<S, 0, 1, 2, false>(s, entry, setup, children),
-            (1, true) => self.walk_fast::<S, 1, 2, 0, true>(s, entry, setup, children),
-            (1, false) => self.walk_fast::<S, 1, 2, 0, false>(s, entry, setup, children),
-            (_, true) => self.walk_fast::<S, 2, 0, 1, true>(s, entry, setup, children),
-            (_, false) => self.walk_fast::<S, 2, 0, 1, false>(s, entry, setup, children),
+        match self.axis {
+            0 => self.walk_fast::<S, 0, 1, 2>(s, setup, children),
+            1 => self.walk_fast::<S, 1, 2, 0>(s, setup, children),
+            _ => self.walk_fast::<S, 2, 0, 1>(s, setup, children),
         }
     }
 }
@@ -902,24 +820,10 @@ impl Simd4Dispatch for Cast<'_> {
         }
 
         let o = [self.origin.x, self.origin.y, self.origin.z];
-        // Root-AABB `[t_enter, t_exit]` clip: fast miss reject and tight oblique footprint.
-        let (t_enter, t_exit) = tree.clip_root_ray(self.origin, self.dir, self.limit)?;
-
         let o_f32 = [o[0] as f32, o[1] as f32, o[2] as f32];
         let eo = core::array::from_fn::<f32, 3, _>(|k| {
             narrow_up_f32((o[k] - f64::from(o_f32[k])).abs())
         });
-        let exact_origin = eo == [0.0; 3];
-        let setup = GeneralSetup {
-            o_i: s.splat_f32(o_f32[a1]),
-            o_j: s.splat_f32(o_f32[a2]),
-            o_k: s.splat_f32(o_f32[axis]),
-            shear_i: s.splat_f32((d[a1] / d[axis]) as f32),
-            shear_j: s.splat_f32((d[a2] / d[axis]) as f32),
-            eo_i: s.splat_f32(eo[a1]),
-            eo_j: s.splat_f32(eo[a2]),
-            eo_k: s.splat_f32(eo[axis]),
-        };
         let pad = core::array::from_fn::<f32, 3, _>(|k| {
             (self.extent[k] + o[k].abs() as f32) * (16. * f32::EPSILON) + 1e-20
         });
@@ -927,12 +831,12 @@ impl Simd4Dispatch for Cast<'_> {
         // Pre-folded `(scale, bias_near, bias_far)` with sign-selected near/far slabs
         // when the quantized grid is in fast f32 range and all affine factors stay finite.
         if let Some((base, step)) = quant {
-            let entry = tree.oblique_entry(self.origin, self.dir, t_enter, t_exit, base, step)?;
             let mut scale_f = [0.0_f32; 3];
             let mut bias_near_f = [0.0_f32; 3];
             let mut bias_far_f = [0.0_f32; 3];
             let mut min_q_zero = [0u16; 3];
             let mut max_q_zero = [u16::MAX; 3];
+            let mut inv_d_axis = 0.0_f64;
             let mut ok = true;
             for k in 0..3 {
                 if d[k] == 0. {
@@ -946,12 +850,16 @@ impl Simd4Dispatch for Cast<'_> {
                     min_q_zero[k] = lo_q;
                     max_q_zero[k] = hi_q;
                 } else {
-                    let scale_64 = f64::from(step[k]) / d[k];
+                    let inv_d = 1.0 / d[k];
+                    if k == axis {
+                        inv_d_axis = inv_d;
+                    }
+                    let scale_64 = f64::from(step[k]) * inv_d;
                     let sc = scale_64 as f32;
                     let scale_err = (f64::from(sc) - scale_64).abs() * 65535.0;
-                    let base_t = (f64::from(base[k]) - o[k]) / d[k];
+                    let base_t = (f64::from(base[k]) - o[k]) * inv_d;
                     let max_t_mag = f64::from(sc.abs()) * 65535.0 + base_t.abs();
-                    let t_pad = (f64::from(pad[k]) / d[k].abs())
+                    let t_pad = (f64::from(pad[k]) * inv_d.abs())
                         + scale_err
                         + max_t_mag * (8. * f64::from(f32::EPSILON))
                         + 1e-20;
@@ -972,6 +880,16 @@ impl Simd4Dispatch for Cast<'_> {
                 }
             }
             if ok {
+                let setup = GeneralSetup {
+                    o_i: o_f32[a1],
+                    o_j: o_f32[a2],
+                    o_k: o_f32[axis],
+                    shear_i: (d[a1] * inv_d_axis) as f32,
+                    shear_j: (d[a2] * inv_d_axis) as f32,
+                    eo_i: eo[a1],
+                    eo_j: eo[a2],
+                    eo_k: eo[axis],
+                };
                 let scale_v = scale_f.map(|v| s.splat_f32(v));
                 let bias_near_v = bias_near_f.map(|v| s.splat_f32(v));
                 let bias_far_v = bias_far_f.map(|v| s.splat_f32(v));
@@ -1004,13 +922,9 @@ impl Simd4Dispatch for Cast<'_> {
                         let mask = s.bitmask(s.mask_and(s.cmp_le(near, far), inside));
                         (mask, near)
                     };
-                    return match self.axis {
-                        0 => self.walk_fast::<S, 0, 1, 2, false>(s, entry, &setup, children),
-                        1 => self.walk_fast::<S, 1, 2, 0, false>(s, entry, &setup, children),
-                        _ => self.walk_fast::<S, 2, 0, 1, false>(s, entry, &setup, children),
-                    };
+                    return self.dispatch_walk_fast(s, setup, children);
                 }
-                return self.dispatch_walk_fast(s, entry, exact_origin, &setup, |node, limit_v| {
+                return self.dispatch_walk_fast(s, setup, |node, limit_v| {
                     let (nx, fx) = slab(node, 0);
                     let (ny, fy) = slab(node, 1);
                     let (nz, fz) = slab(node, 2);

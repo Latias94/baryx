@@ -29,14 +29,6 @@ pub(in crate::world) use static_sweep::CompoundRotBasis;
 use toi::*;
 pub(super) use toi::{path_threshold, rotation_radius, sweep_threshold, turn};
 
-#[inline]
-pub(in crate::world) fn is_concave_terrain(shape: &Shape3d) -> bool {
-    matches!(
-        shape.baked(),
-        Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_)
-    )
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum SensorLeg {
     Initial,
@@ -415,9 +407,6 @@ impl<P: WorldPos3> State<P> {
     ) -> bool {
         let b = &self.sets.awake_set.sims[i];
         let v = &self.sets.awake_set.states[i];
-        let is_bullet = self
-            .slot(b.id)
-            .is_ok_and(|slot| slot.flags() & body_flags::IS_BULLET != 0);
         let path = solver.path(i);
         let end = [(v.delta_pos, v.delta_rot)];
         let points = if path.is_empty() { &end[..] } else { path };
@@ -457,9 +446,6 @@ impl<P: WorldPos3> State<P> {
                 let target = self.by_index(j);
                 let other = target.data();
                 if candidate || other.is_sensor {
-                    return;
-                }
-                if !is_bullet && path.is_empty() && is_concave_terrain(&other.shape) {
                     return;
                 }
                 let Ok(slot) = self.slot(target.owner) else {

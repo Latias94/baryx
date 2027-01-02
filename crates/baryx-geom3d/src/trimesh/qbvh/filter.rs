@@ -1,5 +1,5 @@
 //! Conservative packet rejection. Ambiguous lanes continue to scalar witnesses.
-use super::{Packet, PacketMeta, Simd4, Vec3, xyz};
+use super::{Packet, Simd4, Vec3, xyz};
 
 #[derive(Clone, Copy)]
 pub(crate) enum PacketFilter<'a> {
@@ -24,8 +24,8 @@ pub(crate) enum PacketFilter<'a> {
 }
 impl PacketFilter<'_> {
     #[inline]
-    pub(super) fn survivors<S: Simd4>(self, s: S, p: &Packet, meta: &PacketMeta, mask: u32) -> u32 {
-        let n = meta.normal.each_ref().map(|v| s.load_f32s(v));
+    pub(super) fn survivors<S: Simd4>(self, s: S, p: &Packet, mask: u32) -> u32 {
+        let n = p.normal.each_ref().map(|v| s.load_f32s(v));
         let a = p.v[0].each_ref().map(|v| s.load_f32s(v));
         let dot = |x: [S::F32s; 3], y: [S::F32s; 3]| {
             s.add(
@@ -193,7 +193,7 @@ impl PacketFilter<'_> {
                     let lane = check.trailing_zeros() as usize;
                     check &= check - 1;
                     let mut vertices = p.vertices(lane);
-                    let mut normal = meta.normal(lane);
+                    let mut normal = p.normal(lane);
                     if reverse & (1 << lane) != 0 {
                         vertices.reverse();
                         normal = -normal;

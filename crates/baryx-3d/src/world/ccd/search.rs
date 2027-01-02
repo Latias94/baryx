@@ -408,11 +408,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 }
                 let frame = LocalFrameCollider3d::new(self.s.sim(s), dc, origin);
                 let tb = frame.pose;
-                if !core_sweep && !ordered && s.set_index == SET_STATIC && frame.plane().is_none() {
-                    if !bullet && path.is_empty() && is_concave_terrain(&dc.shape) {
-                        return;
-                    }
-                    if !swept.can_cross(
+                if !core_sweep
+                    && !ordered
+                    && s.set_index == SET_STATIC
+                    && frame.plane().is_none()
+                    && !swept.can_cross(
                         &da.shape,
                         ta,
                         &dc.shape,
@@ -420,9 +420,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         self.s.config.linear_slop,
                         mode,
                         !matches!(dc.shape.baked(), Shape3d::TriMesh(_)),
-                    ) {
-                        return;
-                    }
+                    )
+                {
+                    return;
                 }
                 let target_path = if s.set_index == SET_AWAKE {
                     self.solver.path(s.local_index as usize)

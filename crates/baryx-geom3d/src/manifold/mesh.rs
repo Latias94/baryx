@@ -790,15 +790,13 @@ impl Simd4Dispatch for BoxPackets<'_> {
         let h = splat(self.cube.half);
         let limit = s.splat_f32(self.limit);
         for (id, mask) in self.packets {
-            let idx = *id as usize;
-            let packet = &self.mesh.accel.packets[idx];
-            let meta = &self.mesh.accel.packet_meta[idx];
+            let packet = &self.mesh.accel.packets[*id as usize];
             let p = packet
                 .v
                 .each_ref()
                 .map(|v| core::array::from_fn(|i| s.add(s.load_f32s(&v[i]), offset[i])));
             let scales = p.map(magnitude);
-            let n = meta.normal.each_ref().map(|v| s.load_f32s(v));
+            let n = packet.normal.each_ref().map(|v| s.load_f32s(v));
             // Mirror Quat::inv_rotate in MeshBox::collide, including the
             // order of both cross products. The absolute radius is even in n.
             let t = cross(qv, n).map(|x| s.add(x, x));

@@ -318,39 +318,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let shell = max_f32(cfg.linear_slop, cfg.speculative_distance);
         tracks.passage_limit = (!s.passage.surfaces.is_empty()).then_some(shell);
         // A reversal can cross the static shell and return to its starting pose.
-        // Sampling and final sweep admission must use the same shell width for
-        // finite convex/plane static shapes. When every static fixture is
-        // concave terrain without contact hooks, keep `body_needs_sweep`
-        // at the Box3D `0.25 * width` core threshold (`static_limit = Some(INF)`).
+        // Sampling and final sweep admission must use the same shell width.
         let has_static = !s.cold.static_set.sims.is_empty() || !s.chunks.entries.is_empty();
-        let all_static_concave_terrain = has_static
-            && s.ids.planes.is_empty()
-            && s.chunks.entries.is_empty()
-            && s.cold.static_set.sims.len() <= 32
-            && s.cold.static_set.sims.iter().all(|b| {
-                let mut cursor = b.head;
-                while let Some(id) = cursor {
-                    let Some(sh) = s.shapes.get(id.index as usize) else {
-                        return false;
-                    };
-                    cursor = sh.next;
-                    let d = sh.data();
-                    if d.is_sensor || d.shape.is_empty() {
-                        continue;
-                    }
-                    if d.enable_contact_hooks || !ccd::is_concave_terrain(&d.shape) {
-                        return false;
-                    }
-                }
-                true
-            });
-        tracks.static_limit = if !has_static {
-            None
-        } else if all_static_concave_terrain {
-            Some(f32::INFINITY)
-        } else {
-            Some(shell)
-        };
+        tracks.static_limit = has_static.then_some(shell);
 
         let gravity = s.gravity;
         let sims = &s.sets.awake_set.sims;
