@@ -196,6 +196,7 @@ fn rotated_bounds_contain_both_vertex_evaluations_and_margin() {
 #[test]
 fn speculative_slabs_preserve_closest_segment_witness() {
     use crate::manifold::capsule::closest_segments;
+    use baryx_foundation::simd::Scalar4Token;
     let shape = ellipsoid(0.003);
     let a = Poly::new_with_extra(&shape, Transform3::IDENTITY, SimdMode::Auto, 0.002).unwrap();
     let mut corners = [Vec3::ZERO; 8];
@@ -212,20 +213,32 @@ fn speculative_slabs_preserve_closest_segment_witness() {
         let max_gap = limit + a.poly.margin() + b.poly.margin();
         let fa = super::super::sat::face_axis(a.poly, b.poly, f32::INFINITY).unwrap();
         let fb = super::super::sat::face_axis(b.poly, a.poly, f32::INFINITY).unwrap();
-        let mut transformed = [Vec3::ZERO; NV];
-        for (dst, &p) in transformed.iter_mut().zip(b.vertices) {
-            *dst = world(tf, p);
-        }
-        let m = speculative_edges(a, b, &transformed, fa, fb, limit, max_gap);
+        let ab = Frame {
+            r: Mat3::from_quat(tf.q),
+            p: tf.p,
+        };
+        let inv = ab.r.transpose();
+        let sup_b = b.support(Scalar4Token, -inv.mul_vec3(fa.n));
+        let sup_a = a.support(Scalar4Token, -fb.n);
+        let m = speculative_gjk(
+            Scalar4Token,
+            a,
+            b,
+            ab,
+            inv,
+            fa.n,
+            sup_a,
+            sup_b,
+            limit,
+            max_gap,
+        );
         let mut best = f32::INFINITY;
-        let mut pair = (0, 0);
         for ea in a.poly.edges() {
             for eb in b.poly.edges() {
                 let (x, y) = closest_segments(ea.line, eb.line);
                 let d = (y - x).length_squared();
                 if d < best {
                     best = d;
-                    pair = (ea.id, eb.id);
                 }
             }
         }
@@ -233,8 +246,11 @@ fn speculative_slabs_preserve_closest_segment_witness() {
         if m.point_count != 0 {
             assert_eq!(
                 m.points[0].feature_id,
-                crate::FeatureId3d::new(7, pair.0 as u8, pair.1 as u8, false)
+                crate::FeatureId3d::new(7, 0, 0, false)
             );
+            let expected_sep =
+                baryx_foundation::math::sqrt_f32(best) - a.poly.margin() - b.poly.margin();
+            assert!((m.points[0].separation - expected_sep).abs() < 1e-4);
         }
     }
 }
@@ -384,7 +400,7 @@ fn edge_query_cap_tiers_match_full_capacity_and_eager_transforms() {
     impl SimdDispatch for Query<'_> {
         type Output = Option<EdgeAxis>;
         fn call<S: Simd>(self, s: S) -> Self::Output {
-            self.0.run(s, HullFeature::None)
+            self.0.run(s)
         }
     }
     let h = ellipsoid(0.);
@@ -398,7 +414,7 @@ fn edge_query_cap_tiers_match_full_capacity_and_eager_transforms() {
             [axis.n.x.to_bits(), axis.n.y.to_bits(), axis.n.z.to_bits()],
         )
     };
-    for len in [1, 7, 8, 9, 16, 17, 32, 33, 90] {
+    for len in [1, 7, 8, 9, 16, 17, 32, 33, 64, 65, 90] {
         let mut hits = 0;
         for i in 1..=24 {
             let tf = pose(i);
@@ -408,15 +424,13 @@ fn edge_query_cap_tiers_match_full_capacity_and_eager_transforms() {
                 r: Mat3::from_quat(tf.q),
                 p: tf.p,
             };
-            let vertices: [_; 32] = core::array::from_fn(|j| ab.point(b.vertices[j]));
             let ids: [_; 90] = core::array::from_fn(|j| ((j + 7 * i) % 90) as u8);
-            for count in [8, 9, 90] {
+            for count in [4, 5, 90] {
                 let query = EdgeQuery {
                     a,
                     b,
                     ca: &ids[..len],
                     cb: &ids[..count],
-                    vertices: Some(&vertices),
                     ab,
                     threshold: f32::NEG_INFINITY,
                     max_gap: f32::INFINITY,
@@ -427,12 +441,9 @@ fn edge_query_cap_tiers_match_full_capacity_and_eager_transforms() {
                     .map(key);
                 hits += usize::from(expected.is_some());
                 for &mode in MODES {
-                    let q = Query(EdgeQuery {
-                        vertices: (count > 8).then_some(vertices.as_slice()),
-                        ..query
-                    });
                     assert_eq!(
-                        dispatch_simd(SimdLevel::resolve(mode), q).map(key),
+                        dispatch_simd(SimdLevel::resolve(mode), Query(EdgeQuery { ..query }))
+                            .map(key),
                         expected
                     );
                 }
@@ -448,7 +459,10 @@ fn packed_edge_planes_match_scalar_arc_filter_in_order() {
     impl SimdDispatch for Collect<'_> {
         type Output = Candidates;
         fn call<S: Simd>(self, s: S) -> Candidates {
-            Candidates::collect(s, self.0, self.1, self.2, &mut [0.; NF])
+            let mut dots = [0.; NF];
+            self.0
+                .dots::<S, false>(s, self.1 - self.0.center, &mut dots);
+            Candidates::collect_from_dots(s, self.0, &mut dots, self.2)
         }
     }
     let h = ellipsoid(0.);
@@ -459,20 +473,36 @@ fn packed_edge_planes_match_scalar_arc_filter_in_order() {
         for i in 0..48 {
             let p = pose(i).p;
             for bound in [-2., -0.25, 0., 0.15, 0.9, 2.] {
-                let mut scalar = Candidates {
-                    indices: [0; NE],
-                    len: 0,
-                };
-                scalar.filter::<_, true>(
-                    baryx_foundation::simd::Scalar4Token,
-                    a,
-                    p,
-                    bound,
-                    &mut [0.; NF],
-                );
+                let mut dots = [0.; NF];
+                let scalar_s = baryx_foundation::simd::Scalar4Token;
+                a.dots::<_, false>(scalar_s, p - a.center, &mut dots);
+                if let Core::Hull(hull, _) = a.poly.core {
+                    for (d, &c) in dots.iter_mut().zip(&hull.face_centroid_sep) {
+                        *d += c;
+                    }
+                } else {
+                    let ext = a.bounds.max;
+                    for (k, e) in [ext.x, ext.y, ext.z].into_iter().enumerate() {
+                        dots[2 * k] -= e;
+                        dots[2 * k + 1] -= e;
+                    }
+                }
+                let mut scalar_indices = [0u8; NE];
+                let mut scalar_len = 0;
+                for (id, e) in a.edges.iter().enumerate() {
+                    if test_edge_candidate_sorted(
+                        dots[e.face0 as usize],
+                        dots[e.face1 as usize],
+                        e.cos_dihedral,
+                        bound,
+                    ) {
+                        scalar_indices[scalar_len] = id as u8;
+                        scalar_len += 1;
+                    }
+                }
                 for &mode in MODES {
                     let packed = dispatch_simd(SimdLevel::resolve(mode), Collect(a, p, bound));
-                    assert_eq!(packed.slice(), scalar.slice());
+                    assert_eq!(packed.slice(), &scalar_indices[..scalar_len]);
                 }
             }
         }
@@ -527,7 +557,14 @@ fn check_hints(shape: &Shape3d, ta: Transform3, tb: Transform3, limit: f32) -> M
         assert_bits(expected, query(&mut hint));
         assert_bits(expected, query(&mut hint));
         for i in 0..=u8::MAX {
-            for mut wrong in [AxisHint::FaceA(i), AxisHint::FaceB(i)] {
+            for mut wrong in [
+                AxisHint::FaceA(i),
+                AxisHint::FaceB(i),
+                AxisHint::Edge {
+                    a: i,
+                    b: i.wrapping_mul(7),
+                },
+            ] {
                 assert_bits(expected, query(&mut wrong));
                 if expected.point_count != 0 {
                     assert_eq!(wrong, AxisHint::None);
@@ -729,4 +766,75 @@ fn triangular_hull_clipping_matches_original_capacity() {
         }
     }
     assert!(count > 0);
+}
+
+#[test]
+fn separating_edge_hint_and_direct_hull_entry_match_cold_sat() {
+    let shape = ellipsoid(0.006);
+    let Shape3d::ConvexHull(hull) = &shape else {
+        unreachable!()
+    };
+    let cube = ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap();
+    // Two 45°-rotated cubes facing edge-to-edge along +X separate strictly on an edge axis.
+    let ta = Transform3 {
+        p: Vec3::new(0.5, -0.25, 0.75),
+        q: Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_4),
+    };
+    let tb = Transform3 {
+        p: ta.p + Vec3::X * 1.44,
+        q: Quat::from_axis_angle(Vec3::Y, core::f32::consts::FRAC_PI_4),
+    };
+    let mut hint = AxisHint::None;
+    let mut feature = HullFeature::None;
+    let m1 = crate::manifold::collide_hulls_direct(
+        &cube,
+        ta,
+        &cube,
+        tb,
+        0.01,
+        SimdMode::Scalar4,
+        &mut hint,
+        &mut feature,
+    );
+    assert_eq!(m1.point_count, 0);
+    assert!(
+        matches!(hint, AxisHint::Edge { .. }),
+        "expected separating edge hint, got {hint:?}"
+    );
+    // Re-running with cached `AxisHint::Edge` rejects immediately and matches cold SAT.
+    let m2 = crate::manifold::collide_hulls_direct(
+        &cube,
+        ta,
+        &cube,
+        tb,
+        0.01,
+        SimdMode::Auto,
+        &mut hint,
+        &mut feature,
+    );
+    assert_eq!(m2.point_count, 0);
+    assert!(matches!(hint, AxisHint::Edge { .. }));
+
+    // Direct entry matches `collide_shapes_3d` bit-for-bit across all SIMD modes.
+    for i in 0..48 {
+        let tf_a = Transform3 {
+            p: Vec3::new(1.25, -0.5, 0.25),
+            q: Quat::from_axis_angle(Vec3::Z, 0.17 * i as f32),
+        };
+        let mut tf_b = pose(i);
+        tf_b.p += tf_a.p;
+        let expected = collide_shapes_3d(&shape, tf_a, &shape, tf_b, 0.025, SimdMode::Scalar4);
+        for &mode in MODES {
+            let mut h = AxisHint::None;
+            let mut f = HullFeature::None;
+            let direct = crate::manifold::collide_hulls_direct(
+                hull, tf_a, hull, tf_b, 0.025, mode, &mut h, &mut f,
+            );
+            assert_bits(expected, direct);
+            let cached = crate::manifold::collide_hulls_direct(
+                hull, tf_a, hull, tf_b, 0.025, mode, &mut h, &mut f,
+            );
+            assert_bits(expected, cached);
+        }
+    }
 }

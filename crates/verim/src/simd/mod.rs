@@ -437,6 +437,13 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     /// Horizontally extracts the winning 7-bit embedded index from the minimum lane of `embedded`.
     fn min_index(self, embedded: Self::F32s) -> u32;
 
+    /// Horizontally reduces all lanes in register using canonical [`Self::max`] (`(a > b) ? a : b`)
+    /// in `(lo, hi)` then `(0, 2) / (1, 3)` fold order and canonicalizes `-0.0` to `+0.0`.
+    ///
+    /// Guarantees bit-exact `Avx2 (W8) == Sse2 (W4) == Neon (W4) == Wasm128 (W4) == Scalar4`
+    /// when reducing an 8-element (or multiple-of-8) array via `best = s.max(best, chunk)`.
+    fn horizontal_max_f32(self, v: Self::F32s) -> f32;
+
     /// Rounds each finite lane in `[-4_194_303.0, +4_194_303.0]` to nearest integer (RNE) via the
     /// 2-instruction IEEE-754 magic-constant trick, returning `(rounded_f32, rounded_i32_as_u32)`.
     #[inline(always)]

@@ -325,6 +325,18 @@ impl Simd for NeonToken {
         // SAFETY: NEON `vminvq_f32` across distinct positive lanes extracts the minimum value.
         unsafe { vminvq_f32(embedded).to_bits() & 0x7F }
     }
+
+    #[inline(always)]
+    fn horizontal_max_f32(self, v: Self::F32s) -> f32 {
+        // SAFETY: NEON is baseline; uses canonical `self.max` (`vcgtq + vbslq`) in `(0,2)/(1,3)` order.
+        unsafe {
+            let shuf1 = vextq_f32::<2>(v, v);
+            let m1 = self.max(v, shuf1);
+            let shuf2 = vrev64q_f32(m1);
+            let m2 = self.max(m1, shuf2);
+            vgetq_lane_f32::<0>(m2) + 0.0
+        }
+    }
 }
 
 impl Simd4 for NeonToken {

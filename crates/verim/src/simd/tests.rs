@@ -1061,3 +1061,69 @@ fn dispatch_simd_w4_and_w8_match_dispatch_simd() {
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     assert!(super::dispatch_simd_w8(Probe(sample)).is_none());
 }
+
+#[test]
+fn horizontal_max_f32_matches_across_all_backends() {
+    struct Reduce<'a>(&'a [f32]);
+    impl SimdDispatch for Reduce<'_> {
+        type Output = u32;
+        #[inline(always)]
+        fn call<S: Simd>(self, s: S) -> Self::Output {
+            let mut best = s.splat_f32(f32::NEG_INFINITY);
+            let mut offset = 0usize;
+            while offset < self.0.len() {
+                best = s.max(best, s.load_f32s(&self.0[offset..]));
+                offset += S::LANES;
+            }
+            s.horizontal_max_f32(best).to_bits()
+        }
+    }
+
+    let _guard = DeterministicFpGuard::enter();
+    let cases: [&[f32]; 9] = [
+        &[-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
+        &[-1.0, 0.0, -0.0, -2.0, -3.0, -0.0, 0.0, -4.0],
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        &[8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0],
+        &[
+            -10.0,
+            f32::NEG_INFINITY,
+            -1e-30,
+            -0.0,
+            -5.0,
+            -2.0,
+            -1.0,
+            -0.5,
+        ],
+        &[1.0, f32::NAN, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, f32::NAN],
+        &[
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            1.0,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+        ],
+        &[
+            -5.0, 1.5, -0.0, 2.25, 0.0, -3.0, 9.75, 4.0, 3.0, -1.0, 9.75, -0.0, 2.0, 6.0, 1.0, -8.0,
+        ],
+    ];
+    for case in cases {
+        let baseline = dispatch_simd(SimdLevel::Scalar4, Reduce(case));
+        for level in native_test_levels() {
+            let got = dispatch_simd(level, Reduce(case));
+            assert_eq!(
+                got, baseline,
+                "horizontal_max_f32 mismatch on {level:?} for {case:?}"
+            );
+        }
+    }
+    // Canonical `-0.0 -> +0.0` verification on all-negative-zero vector.
+    assert_eq!(
+        dispatch_simd(SimdLevel::Scalar4, Reduce(cases[0])),
+        0.0_f32.to_bits()
+    );
+}

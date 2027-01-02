@@ -44,7 +44,7 @@ use baryx_foundation::{
 };
 
 /// Transient rejection hint. Boxes use faces 0..3 and encode their nine
-/// cross axes in the unused FaceA range 3..12. Hulls use face indices only.
+/// cross axes in the unused FaceA range 3..12. Hulls use faces and separating edges.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AxisHint {
@@ -52,6 +52,10 @@ pub enum AxisHint {
     None,
     FaceA(u8),
     FaceB(u8),
+    Edge {
+        a: u8,
+        b: u8,
+    },
 }
 
 /// Transient active SAT feature. Indices are hints only, never contact identities.
@@ -208,6 +212,16 @@ pub fn collide_hulls_cached(
     hint: &mut AxisHint,
     feature: &mut HullFeature,
 ) -> Manifold3d {
+    if let (Shape3d::ConvexHull(ha), Shape3d::ConvexHull(hb)) = (a.baked(), b.baked())
+        && ha.tier() == crate::HullDispatchTier::FastSimdSat
+        && hb.tier() == crate::HullDispatchTier::FastSimdSat
+        && valid_tf(ta)
+        && valid_tf(tb)
+        && limit.is_finite()
+        && limit >= 0.0
+    {
+        return collide_hulls_direct(ha, ta, hb, tb, limit, mode, hint, feature);
+    }
     collide_with_hint(
         a,
         ta,
@@ -219,6 +233,58 @@ pub fn collide_hulls_cached(
         hint,
         feature,
     )
+}
+
+/// Direct convex-hull-vs-convex-hull SAT entry point for pre-validated transforms and hulls.
+///
+/// Skips redundant shape dispatch, `valid_tf` checks, and box-corner scratch initialization.
+/// Falls back cleanly to GJK/EPA + face clipping when either hull is `LargeGjkEpa`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn collide_hulls_direct(
+    a: &crate::ConvexHull3d,
+    ta: Transform3,
+    b: &crate::ConvexHull3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    hint: &mut AxisHint,
+    feature: &mut HullFeature,
+) -> Manifold3d {
+    if a.tier() == crate::HullDispatchTier::FastSimdSat
+        && b.tier() == crate::HullDispatchTier::FastSimdSat
+    {
+        return hull_sat::collide_hulls_direct(a, ta, b, tb, limit, mode, hint, feature);
+    }
+    *hint = AxisHint::None;
+    *feature = HullFeature::None;
+    let origin = ta.p;
+    let (ta_rel, tb_rel) = crate::relative_pair(ta, tb);
+    let sa = crate::gjk::ShapeSupport::Hull(a, mode);
+    let sb = crate::gjk::ShapeSupport::Hull(b, mode);
+    let base = collide_supports(
+        &InflatedSupport {
+            inner: sa,
+            extra: 0.0,
+        },
+        ta_rel,
+        &sb,
+        tb_rel,
+        limit,
+    );
+    if base.point_count == 0 {
+        return Manifold3d::default();
+    }
+    let mut fa = clip::SupportingFace::EMPTY;
+    let mut fb = clip::SupportingFace::EMPTY;
+    clip::hull_supporting_face(a, ta_rel, base.normal, 0.0, mode, &mut fa);
+    clip::hull_supporting_face(b, tb_rel, -base.normal, 0.0, mode, &mut fb);
+    let m = clip_supporting_faces(ta_rel, tb_rel, &fa, &fb, base, limit);
+    if m.point_count == 0 {
+        Manifold3d::default()
+    } else {
+        m.translated(origin)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

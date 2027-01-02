@@ -520,6 +520,13 @@ impl Simd for Scalar4Token {
         let m23 = min_f32(embedded.0[2], embedded.0[3]);
         min_f32(m01, m23).to_bits() & 0x7F
     }
+
+    #[inline(always)]
+    fn horizontal_max_f32(self, v: Self::F32s) -> f32 {
+        let m0 = max_f32(v.0[0], v.0[2]);
+        let m1 = max_f32(v.0[1], v.0[3]);
+        max_f32(m0, m1) + 0.0
+    }
 }
 
 impl Simd4 for Scalar4Token {

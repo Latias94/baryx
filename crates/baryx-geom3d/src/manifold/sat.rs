@@ -330,9 +330,9 @@ struct EdgeQuery<'a, const CAP: usize> {
     threshold: f32,
 }
 pub(super) struct DirPacket<S: Simd> {
-    x: S::F32s,
-    y: S::F32s,
-    z: S::F32s,
+    pub(super) x: S::F32s,
+    pub(super) y: S::F32s,
+    pub(super) z: S::F32s,
 }
 impl<S: Simd> DirPacket<S> {
     #[inline(always)]
@@ -1117,7 +1117,7 @@ pub(super) struct IncidentVertex {
 #[derive(Clone, Copy)]
 pub(super) struct FaceChoice {
     faces: [FaceAxis; 2],
-    use_fb: bool,
+    pub(super) use_fb: bool,
     pub(super) gap: f32,
     one_sided_tri: Option<Vec3>,
 }

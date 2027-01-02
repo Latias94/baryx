@@ -455,6 +455,86 @@ impl Simplex {
         best
     }
 }
+/// Caller-supplied Minkowski-difference support sampler in A's local coordinates.
+pub(crate) trait SupportSampler {
+    /// Returns `(support_a(dir), support_b(-dir))` in A's local frame.
+    fn sample(&mut self, dir: Vec3) -> Option<(Vec3, Vec3)>;
+}
+
+/// Bounded warm-started GJK distance query for separated cores in A's local frame.
+///
+/// Seeds vertex 0 from `(seed_a, seed_b)` and queries `sampler.sample(dir)` returning
+/// `(support_a(dir), support_b(-dir))` in A's local coordinates. Early-outs as
+/// soon as the supporting-plane lower bound strictly exceeds `max_gap`.
+#[inline(always)]
+pub(crate) fn distance_seeded<F: SupportSampler>(
+    seed: (Vec3, Vec3),
+    max_gap: f32,
+    mut sampler: F,
+) -> Option<(Vec3, Vec3)> {
+    let p0 = seed.0 - seed.1;
+    if !p0.is_finite() || !max_gap.is_finite() || max_gap < 0.0 {
+        return None;
+    }
+    let mut simplex = Simplex::default();
+    simplex.v[0] = Vertex {
+        local: Default::default(),
+        p: p0,
+        a: seed.0,
+        b: seed.1,
+    };
+    simplex.n = 1;
+    let mut closest = simplex.v[0];
+    let max_gap_sq = f64::from(max_gap) * f64::from(max_gap);
+    for _ in 0..24 {
+        let v = wide(closest.p);
+        let d2 = v.length_squared();
+        let scale2 = simplex.v[..simplex.n]
+            .iter()
+            .map(|s| wide(s.p).length_squared())
+            .fold(0.0, max_f64);
+        let tol2 = (32.0 * f64::EPSILON) * (32.0 * f64::EPSILON) * scale2;
+        if d2 <= tol2 || simplex.n == 4 {
+            return Some((closest.a, closest.b));
+        }
+        let (a, b) = sampler.sample(-closest.p)?;
+        let p = a - b;
+        if !p.is_finite() {
+            return None;
+        }
+        let next = Vertex {
+            local: Default::default(),
+            p,
+            a,
+            b,
+        };
+        let lower = v.dot(wide(next.p));
+        // Supporting plane certifies `dist(A, B) >= lower / sqrt(d2)`.
+        if lower > 0.0 && lower * lower > max_gap_sq * d2 * (1.0 + 1.0e-5) {
+            return None;
+        }
+        if lower > tol2 && d2 - lower <= 1.0e-6 * d2 {
+            return Some((closest.a, closest.b));
+        }
+        if simplex.v[..simplex.n].iter().any(|s| s.p == next.p) {
+            return Some((closest.a, closest.b));
+        }
+        let backup_closest = closest;
+        simplex.v[simplex.n] = next;
+        simplex.n += 1;
+        let next_closest = simplex.reduce();
+        let next_d2 = wide(next_closest.p).length_squared();
+        if next_closest.p == Vec3::ZERO || simplex.n == 4 {
+            return Some((next_closest.a, next_closest.b));
+        }
+        if next_d2 >= d2 * (1.0 - 4.0 * f64::EPSILON) {
+            return Some((backup_closest.a, backup_closest.b));
+        }
+        closest = next_closest;
+    }
+    Some((closest.a, closest.b))
+}
+
 /// Simplex retained for one moving pair across conservative ray advances.
 #[derive(Default)]
 pub(crate) struct CastCache(Simplex);

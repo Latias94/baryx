@@ -320,6 +320,18 @@ impl Simd for Sse2Token {
             (_mm_cvtsi128_si32(_mm_castps_si128(m2)) as u32) & 0x7F
         }
     }
+
+    #[inline(always)]
+    fn horizontal_max_f32(self, v: Self::F32s) -> f32 {
+        // SAFETY: SSE2 is baseline; `_mm_max_ps(a, b)` matches `(a > b) ? a : b` in `(0,2)/(1,3)` order.
+        unsafe {
+            let shuf1 = _mm_shuffle_ps::<0b01_00_11_10>(v, v);
+            let m1 = _mm_max_ps(v, shuf1);
+            let shuf2 = _mm_shuffle_ps::<0b00_00_00_01>(m1, m1);
+            let m2 = _mm_max_ps(m1, shuf2);
+            _mm_cvtss_f32(m2) + 0.0
+        }
+    }
 }
 
 impl Simd4 for Sse2Token {
@@ -812,6 +824,21 @@ impl Simd for Avx2Token {
             let shuf2 = _mm_shuffle_ps::<0b00_00_00_01>(m2, m2);
             let m1 = _mm_min_ps(m2, shuf2);
             (_mm_cvtsi128_si32(_mm_castps_si128(m1)) as u32) & 0x7F
+        }
+    }
+
+    #[inline(always)]
+    fn horizontal_max_f32(self, v: Self::F32s) -> f32 {
+        // SAFETY: `Avx2Token` witness guarantees `avx2`; folds `(lo, hi)` then `(0,2)/(1,3)` to match W4.
+        unsafe {
+            let lo = _mm256_castps256_ps128(v);
+            let hi = _mm256_extractf128_ps::<1>(v);
+            let m4 = _mm_max_ps(lo, hi);
+            let shuf1 = _mm_shuffle_ps::<0b01_00_11_10>(m4, m4);
+            let m2 = _mm_max_ps(m4, shuf1);
+            let shuf2 = _mm_shuffle_ps::<0b00_00_00_01>(m2, m2);
+            let m1 = _mm_max_ps(m2, shuf2);
+            _mm_cvtss_f32(m1) + 0.0
         }
     }
 }

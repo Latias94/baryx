@@ -131,6 +131,40 @@ impl TriangleRay {
     }
 
     #[inline(always)]
+    pub(crate) fn triangle_packet<const I: usize, const J: usize, const K: usize>(
+        &self,
+        v: &[[[f32; 4]; 3]; 3],
+        lane: usize,
+        limit: f64,
+    ) -> Option<f64> {
+        let o = [self.origin.x, self.origin.y, self.origin.z];
+        let (oi, oj, ok) = (o[I], o[J], o[K]);
+        let [di, dj, dk] = self.direction;
+        let p0i = v[0][I][lane] as f64 - oi;
+        let p0j = v[0][J][lane] as f64 - oj;
+        let p0k = v[0][K][lane] as f64 - ok;
+        let ax = p0i * dk - p0k * di;
+        let ay = p0j * dk - p0k * dj;
+
+        let p1i = v[1][I][lane] as f64 - oi;
+        let p1j = v[1][J][lane] as f64 - oj;
+        let p1k = v[1][K][lane] as f64 - ok;
+        let bx = p1i * dk - p1k * di;
+        let by = p1j * dk - p1k * dj;
+
+        let p2i = v[2][I][lane] as f64 - oi;
+        let p2j = v[2][J][lane] as f64 - oj;
+        let p2k = v[2][K][lane] as f64 - ok;
+        let cx = p2i * dk - p2k * di;
+        let cy = p2j * dk - p2k * dj;
+
+        let u = bx * cy - by * cx;
+        let v_ = cx * ay - cy * ax;
+        let w = ax * by - ay * bx;
+        Self::resolve_t([u, v_, w], [p0k, p1k, p2k], dk, limit)
+    }
+
+    #[inline(always)]
     pub(crate) fn triangle_axial<const I: usize, const J: usize, const K: usize>(
         &self,
         v: &[[[f32; 4]; 3]; 3],

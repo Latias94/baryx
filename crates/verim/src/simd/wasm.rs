@@ -276,6 +276,15 @@ impl Simd for Wasm128Token {
         let m2 = f32x4_pmin(shuf2, m1);
         u32x4_extract_lane::<0>(m2) & 0x7F
     }
+
+    #[inline(always)]
+    fn horizontal_max_f32(self, v: Self::F32s) -> f32 {
+        let shuf1 = u32x4_shuffle::<2, 3, 0, 1>(v, v);
+        let m1 = f32x4_pmax(shuf1, v);
+        let shuf2 = u32x4_shuffle::<1, 0, 3, 2>(m1, m1);
+        let m2 = f32x4_pmax(shuf2, m1);
+        f32x4_extract_lane::<0>(m2) + 0.0
+    }
 }
 
 impl Simd4 for Wasm128Token {

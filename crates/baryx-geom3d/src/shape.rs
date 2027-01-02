@@ -636,10 +636,78 @@ impl ConvexHull3d {
     /// Rotation-only extrema including local error padding, before translation or rounding.
     #[doc(hidden)]
     pub fn rotated_bounds(&self, q: baryx_foundation::math::Quat) -> [DVec3; 2] {
+        use baryx_foundation::math::Mat3;
+        use baryx_foundation::simd::{Simd, SimdDispatch, SimdLevel, dispatch_simd};
+        struct Scan<'a> {
+            hull: &'a ConvexHull3d,
+            r: Mat3,
+        }
+        impl SimdDispatch for Scan<'_> {
+            type Output = (Vec3, Vec3);
+            #[inline(always)]
+            fn call<S: Simd>(self, s: S) -> (Vec3, Vec3) {
+                let r = self.r;
+                let r0x = s.splat_f32(r.x_axis.x);
+                let r0y = s.splat_f32(r.y_axis.x);
+                let r0z = s.splat_f32(r.z_axis.x);
+                let r1x = s.splat_f32(r.x_axis.y);
+                let r1y = s.splat_f32(r.y_axis.y);
+                let r1z = s.splat_f32(r.z_axis.y);
+                let r2x = s.splat_f32(r.x_axis.z);
+                let r2y = s.splat_f32(r.y_axis.z);
+                let r2z = s.splat_f32(r.z_axis.z);
+                let neg_inf = s.splat_f32(f32::NEG_INFINITY);
+                let mut neg_lo_x = neg_inf;
+                let mut neg_lo_y = neg_inf;
+                let mut neg_lo_z = neg_inf;
+                let mut hi_x = neg_inf;
+                let mut hi_y = neg_inf;
+                let mut hi_z = neg_inf;
+                for i in (0..self.hull.soa_x.len()).step_by(S::LANES) {
+                    let vx = s.load_f32s(&self.hull.soa_x[i..]);
+                    let vy = s.load_f32s(&self.hull.soa_y[i..]);
+                    let vz = s.load_f32s(&self.hull.soa_z[i..]);
+                    let wx = s.add(s.add(s.mul(r0x, vx), s.mul(r0y, vy)), s.mul(r0z, vz));
+                    let wy = s.add(s.add(s.mul(r1x, vx), s.mul(r1y, vy)), s.mul(r1z, vz));
+                    let wz = s.add(s.add(s.mul(r2x, vx), s.mul(r2y, vy)), s.mul(r2z, vz));
+                    neg_lo_x = s.max(neg_lo_x, s.neg(wx));
+                    neg_lo_y = s.max(neg_lo_y, s.neg(wy));
+                    neg_lo_z = s.max(neg_lo_z, s.neg(wz));
+                    hi_x = s.max(hi_x, wx);
+                    hi_y = s.max(hi_y, wy);
+                    hi_z = s.max(hi_z, wz);
+                }
+                (
+                    Vec3::new(
+                        -s.horizontal_max_f32(neg_lo_x),
+                        -s.horizontal_max_f32(neg_lo_y),
+                        -s.horizontal_max_f32(neg_lo_z),
+                    ),
+                    Vec3::new(
+                        s.horizontal_max_f32(hi_x),
+                        s.horizontal_max_f32(hi_y),
+                        s.horizontal_max_f32(hi_z),
+                    ),
+                )
+            }
+        }
         let local = self.aabb;
         let r = f64::from(self.radius());
         if q.x == 0. && q.y == 0. && q.z == 0. {
             return [wide(local.min), wide(local.max)];
+        }
+        let s = wide(local.min.abs().max(local.max.abs()));
+        let pad = 32. * f64::from(f32::EPSILON) * (s.x + s.y + s.z + r);
+        let extent = DVec3::splat(pad);
+        let (lo_f32, hi_f32) = dispatch_simd(
+            SimdLevel::detect(),
+            Scan {
+                hull: self,
+                r: Mat3::from_quat(q),
+            },
+        );
+        if lo_f32.is_finite() && hi_f32.is_finite() && pad.is_finite() {
+            return [wide(lo_f32) - extent, wide(hi_f32) + extent];
         }
         let [rx, ry, rz] = [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| rotate(q, axis));
         let mut lo = DVec3::splat(f64::INFINITY);
@@ -649,11 +717,6 @@ impl ConvexHull3d {
             lo = lo.min(w);
             hi = hi.max(w);
         }
-        // Bound both the basis scan and f32 quaternion evaluation before
-        // translation. Local magnitudes still bound error under cancellation.
-        let s = wide(local.min.abs().max(local.max.abs()));
-        let pad = 16. * f64::from(f32::EPSILON) * (s.x + s.y + s.z + r);
-        let extent = DVec3::splat(pad);
         [lo - extent, hi + extent]
     }
 }

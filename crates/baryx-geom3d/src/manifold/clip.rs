@@ -197,53 +197,65 @@ pub(super) fn supporting_face_along(
             }
         }
         Shape3d::ConvexHull(h) => {
-            // Vertex-rooted face most aligned with +d (most anti-parallel to -d).
-            let face_idx = h.find_incident_face(-d, mode);
-            let f = h.faces()[face_idx];
-            let margin = h.radius() + extra_radius;
-            let shift = outward_dir * margin;
-            let count = f.edge_count as usize;
-            let ring = || {
-                let mut edge = f.first_edge;
-                (0..count).map(move |_| {
-                    let e = h.half_edges()[edge as usize];
-                    edge = e.next;
-                    h.vertices()[e.origin as usize]
-                })
-            };
-            if count <= FACE_SAMPLES {
-                for v in ring() {
-                    out.push(world(tf, v) + shift);
-                }
-            } else {
-                // Reserve each distinct axial extreme, then distribute the remaining
-                // samples uniformly around the ring without changing its winding.
-                let mut extremes = [0usize; 6];
-                let mut best = [f32::NEG_INFINITY; 6];
-                for (i, v) in ring().enumerate() {
-                    for (k, x) in [v.x, -v.x, v.y, -v.y, v.z, -v.z].into_iter().enumerate() {
-                        if x > best[k] {
-                            best[k] = x;
-                            extremes[k] = i;
-                        }
-                    }
-                }
-                extremes.sort_unstable();
-                let reserved = 1 + extremes.windows(2).filter(|w| w[0] != w[1]).count();
-                let mut stride = 0;
-                for (i, v) in ring().enumerate() {
-                    if !extremes.contains(&i) {
-                        stride += FACE_SAMPLES - reserved;
-                        if stride < count - reserved {
-                            continue;
-                        }
-                        stride -= count - reserved;
-                    }
-                    out.push(world(tf, v) + shift);
+            hull_supporting_face(h, tf, outward_dir, extra_radius, mode, out);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn hull_supporting_face(
+    h: &crate::ConvexHull3d,
+    tf: Transform3,
+    outward_dir: Vec3,
+    extra_radius: f32,
+    mode: SimdMode,
+    out: &mut SupportingFace,
+) {
+    let d = tf.q.inv_rotate(outward_dir);
+    // Vertex-rooted face most aligned with +d (most anti-parallel to -d).
+    let face_idx = h.find_incident_face(-d, mode);
+    let f = h.faces()[face_idx];
+    let margin = h.radius() + extra_radius;
+    let shift = outward_dir * margin;
+    let count = f.edge_count as usize;
+    let ring = || {
+        let mut edge = f.first_edge;
+        (0..count).map(move |_| {
+            let e = h.half_edges()[edge as usize];
+            edge = e.next;
+            h.vertices()[e.origin as usize]
+        })
+    };
+    if count <= FACE_SAMPLES {
+        for v in ring() {
+            out.push(world(tf, v) + shift);
+        }
+    } else {
+        // Reserve each distinct axial extreme, then distribute the remaining
+        // samples uniformly around the ring without changing its winding.
+        let mut extremes = [0usize; 6];
+        let mut best = [f32::NEG_INFINITY; 6];
+        for (i, v) in ring().enumerate() {
+            for (k, x) in [v.x, -v.x, v.y, -v.y, v.z, -v.z].into_iter().enumerate() {
+                if x > best[k] {
+                    best[k] = x;
+                    extremes[k] = i;
                 }
             }
         }
-        _ => {}
+        extremes.sort_unstable();
+        let reserved = 1 + extremes.windows(2).filter(|w| w[0] != w[1]).count();
+        let mut stride = 0;
+        for (i, v) in ring().enumerate() {
+            if !extremes.contains(&i) {
+                stride += FACE_SAMPLES - reserved;
+                if stride < count - reserved {
+                    continue;
+                }
+                stride -= count - reserved;
+            }
+            out.push(world(tf, v) + shift);
+        }
     }
 }
 

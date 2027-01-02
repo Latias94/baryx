@@ -23,17 +23,30 @@ pub(crate) struct Node {
 }
 const _: () = assert!(size_of::<Node>() == 64);
 #[derive(Debug, Default)]
-#[repr(C, align(16))]
+#[repr(C)]
 pub(crate) struct Packet {
     pub v: [[[f32; 4]; 3]; 3],
     pub ids: [u32; 4],
     pub valid: u32,
-    angles: [[i8; 3]; 4],
-    pub(crate) normal: [[f32; 4]; 3],
 }
-const _: () = assert!(size_of::<Packet>() == 224);
+const _: () = assert!(size_of::<Packet>() == 164);
+
+#[derive(Debug, Default)]
+#[repr(C, align(16))]
+pub(crate) struct PacketMeta {
+    pub(crate) normal: [[f32; 4]; 3],
+    pub(crate) angles: [[i8; 3]; 4],
+}
+const _: () = assert!(size_of::<PacketMeta>() == 64);
+
 pub(super) fn xyz(v: Vec3) -> [f32; 3] {
     [v.x, v.y, v.z]
+}
+impl PacketMeta {
+    #[inline(always)]
+    pub(super) fn normal(&self, l: usize) -> Vec3 {
+        Vec3::new(self.normal[0][l], self.normal[1][l], self.normal[2][l])
+    }
 }
 impl Packet {
     pub fn vertices(&self, l: usize) -> [Vec3; 3] {
@@ -41,11 +54,8 @@ impl Packet {
             .each_ref()
             .map(|p| Vec3::new(p[0][l], p[1][l], p[2][l]))
     }
-    pub(super) fn normal(&self, l: usize) -> Vec3 {
-        Vec3::new(self.normal[0][l], self.normal[1][l], self.normal[2][l])
-    }
     #[inline(always)]
-    fn overlaps<S: Simd4>(&self, s: S, b: Aabb3, plane: bool) -> u32 {
+    fn overlaps<S: Simd4>(&self, meta: &PacketMeta, s: S, b: Aabb3, plane: bool) -> u32 {
         let mut keep = self.valid;
         let mut near = s.splat_f32(0.);
         let mut far = near;
@@ -71,7 +81,7 @@ impl Packet {
                 let low = s.splat_f32(xyz(b.min)[k]);
                 let high = s.splat_f32(xyz(b.max)[k]);
                 // Project the padded query interval relative to vertex zero.
-                let n = s.load_f32s(&self.normal[k]);
+                let n = s.load_f32s(&meta.normal[k]);
                 let x = s.mul(n, s.sub(low, a));
                 let y = s.mul(n, s.sub(high, a));
                 near = s.add(near, s.min(x, y));
@@ -100,11 +110,13 @@ impl Packet {
     }
 }
 mod axial;
+pub(super) use axial::ObliqueEntry;
 
 #[derive(Debug)]
 pub(crate) struct Accel {
     pub nodes: Vec<Node>,
     pub packets: Vec<Packet>,
+    pub packet_meta: Vec<PacketMeta>,
     base: [f32; 3],
     step: [f64; 3],
     pub(super) inverse: [f32; 3],
@@ -238,7 +250,13 @@ pub(crate) struct Geometry<'a> {
     pub angles: &'a [[i8; 3]],
 }
 impl Packet {
-    pub(crate) fn insert(&mut self, l: usize, id: u32, g: &Geometry<'_>) -> Aabb3 {
+    pub(crate) fn insert(
+        &mut self,
+        meta: &mut PacketMeta,
+        l: usize,
+        id: u32,
+        g: &Geometry<'_>,
+    ) -> Aabb3 {
         let i = id as usize;
         let mut bounds = Aabb3::EMPTY;
         for (v, index) in self.v.iter_mut().zip(g.indices[i]) {
@@ -248,11 +266,11 @@ impl Packet {
                 dst[l] = x;
             }
         }
-        for (dst, x) in self.normal.iter_mut().zip(xyz(g.normals[i])) {
+        for (dst, x) in meta.normal.iter_mut().zip(xyz(g.normals[i])) {
             dst[l] = x;
         }
         self.ids[l] = id;
-        self.angles[l] = g.angles[i];
+        meta.angles[l] = g.angles[i];
         self.valid |= 1 << l;
         bounds
     }
@@ -518,6 +536,7 @@ impl Accel {
             step,
             nodes: Vec::new(),
             packets: Vec::new(),
+            packet_meta: Vec::new(),
             fans,
         }
     }
@@ -545,11 +564,13 @@ impl Accel {
             let group = &mut faces[start..end];
             let child = if group.len() <= 4 {
                 let mut p = Packet::default();
+                let mut meta = PacketMeta::default();
                 for (l, f) in group.iter().enumerate() {
-                    p.insert(l, f.0, g);
+                    p.insert(&mut meta, l, f.0, g);
                 }
                 let id = LEAF | self.packets.len() as u32;
                 self.packets.push(p);
+                self.packet_meta.push(meta);
                 id
             } else {
                 self.build_node(group, depth + 1, g)
@@ -816,7 +837,9 @@ impl Accel {
             #[inline(always)]
             fn call<S: Simd4>(self, s: S) -> bool {
                 !self.tree.visit_while(s, self.area, |id| {
-                    self.tree.packets[id as usize].overlaps(s, self.area, true) == 0
+                    let idx = id as usize;
+                    self.tree.packets[idx].overlaps(&self.tree.packet_meta[idx], s, self.area, true)
+                        == 0
                 })
             }
         }
@@ -885,9 +908,10 @@ impl<F: FnMut(u32, u32)> Simd4Dispatch for Query<'_, F> {
             if mask == 0 {
                 return;
             }
-            let p = &tree.packets[id as usize];
+            let idx = id as usize;
+            let p = &tree.packets[idx];
             if let Some(filter) = filter {
-                mask &= filter.survivors(s, p, mask);
+                mask &= filter.survivors(s, p, &tree.packet_meta[idx], mask);
             }
             if mask != 0 {
                 emit(id, mask);
@@ -895,7 +919,11 @@ impl<F: FnMut(u32, u32)> Simd4Dispatch for Query<'_, F> {
         };
         let Some(cache) = cache else {
             return tree.visit(s, b, |id| {
-                packet(id, tree.packets[id as usize].overlaps(s, b, plane))
+                let idx = id as usize;
+                packet(
+                    id,
+                    tree.packets[idx].overlaps(&tree.packet_meta[idx], s, b, plane),
+                )
             });
         };
         // Weak keeps the allocation identity unique without pinning mesh data.
@@ -914,7 +942,8 @@ impl<F: FnMut(u32, u32)> Simd4Dispatch for Query<'_, F> {
             let previous = cache.masks;
             cache.active = 0;
             for (i, &id) in cache.packets[..cache.len].iter().enumerate() {
-                let mask = tree.packets[id as usize].overlaps(s, b, plane);
+                let idx = id as usize;
+                let mask = tree.packets[idx].overlaps(&tree.packet_meta[idx], s, b, plane);
                 cache.masks[i] = mask as u8;
                 if mask != 0 {
                     cache.active |= 1 << i;
@@ -936,7 +965,8 @@ impl<F: FnMut(u32, u32)> Simd4Dispatch for Query<'_, F> {
         cache.last_query = b;
         cache.last_plane = plane;
         tree.visit(s, cache.bounds, |id| {
-            let mask = tree.packets[id as usize].overlaps(s, b, plane);
+            let idx = id as usize;
+            let mask = tree.packets[idx].overlaps(&tree.packet_meta[idx], s, b, plane);
             if let Some(slot) = cache.packets.get_mut(cache.len) {
                 *slot = id;
                 cache.masks[cache.len] = mask as u8;
@@ -1069,14 +1099,16 @@ impl TriMesh3d {
         mut mask: u32,
         mut emit: impl FnMut(SurfaceTriangle),
     ) {
-        let p = &self.accel.packets[id as usize];
+        let idx = id as usize;
+        let p = &self.accel.packets[idx];
+        let meta = &self.accel.packet_meta[idx];
         while mask != 0 {
             let l = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             emit(SurfaceTriangle {
                 vertices: p.vertices(l),
-                normal: p.normal(l),
-                angles: p.angles[l],
+                normal: meta.normal(l),
+                angles: meta.angles[l],
                 id: self.originals[p.ids[l] as usize],
                 tri_idx: p.ids[l],
             });
