@@ -1049,15 +1049,15 @@ fn dispatch_simd_w4_and_w8_match_dispatch_simd() {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match super::dispatch_simd_w8(Probe(sample)) {
         Some((lanes, got_level, bits)) => {
             assert_eq!(lanes, 8);
             assert_eq!(bits, expected);
             assert_eq!(got_level, SimdLevel::detect());
         }
-        None => {
-            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            assert!(super::Avx2Token::try_new().is_none());
-        }
+        None => assert!(super::Avx2Token::try_new().is_none()),
     }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    assert!(super::dispatch_simd_w8(Probe(sample)).is_none());
 }

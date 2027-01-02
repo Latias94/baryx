@@ -161,8 +161,8 @@ pub use foundation::{
 };
 pub use geom::{
     Box3d, Capsule3d, CompoundChild3d, CompoundChildId, ConvexHull3d, Cylinder3d, EmptyShape3d,
-    HalfSpace3d, MutableCompoundShape3d, OffsetCenterOfMassShape3d, Shape3d, Sphere3d,
-    TaperedCapsule3d, TaperedCylinder3d, TriMesh3d, VoxelBoundaryHalo3d, VoxelGrid3d,
+    HalfSpace3d, MutableCompoundShape3d, OffsetCenterOfMassShape3d, RoundedCylinder3d, Shape3d,
+    Sphere3d, TaperedCapsule3d, TaperedCylinder3d, TriMesh3d, VoxelBoundaryHalo3d, VoxelGrid3d,
 };
 #[cfg(feature = "articulation")]
 pub mod articulation;

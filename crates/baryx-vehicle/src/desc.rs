@@ -439,8 +439,7 @@ impl WheelDesc3d {
                 && abs_f32(self.orientation.dot(self.orientation) - 1.) < 1e-5,
         )?;
         nonnegative(&[self.angular_damping, self.probe_clearance])?;
-        if self.probe == WheelProbeMode::MultiRayPatch && self.width <= 0. {
-            finite(self.width.is_finite())?;
+        if self.probe == WheelProbeMode::MultiRayPatch && self.width == 0. {
             require(self.shoulder_radius == 0.)?;
         } else {
             positive(&[self.width])?;

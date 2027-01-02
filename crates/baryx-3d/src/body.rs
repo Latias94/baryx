@@ -168,6 +168,48 @@ impl ShapeDesc3d {
             user_data: 0,
         }
     }
+
+    /// Sets the volume density in `kg / m^3`.
+    #[inline]
+    pub fn with_density(mut self, density: f32) -> Self {
+        self.density = density;
+        self
+    }
+
+    /// Sets the bilateral collision filter.
+    #[inline]
+    pub fn with_filter(mut self, filter: CollisionFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Marks this shape as a sensor (reports overlaps without physical impulses).
+    #[inline]
+    pub fn with_sensor(mut self, is_sensor: bool) -> Self {
+        self.is_sensor = is_sensor;
+        self
+    }
+
+    /// Enables or disables `ContactEventKind::Hit` impact events.
+    #[inline]
+    pub fn with_hit_events(mut self, enabled: bool) -> Self {
+        self.enable_hit_events = enabled;
+        self
+    }
+
+    /// Opts this shape into or out of `PhysicsHooks3d` contact modification callbacks.
+    #[inline]
+    pub fn with_contact_hooks(mut self, enabled: bool) -> Self {
+        self.enable_contact_hooks = enabled;
+        self
+    }
+
+    /// Associates opaque 64-bit host metadata (such as a `GroupFilterTag`) with this shape.
+    #[inline]
+    pub fn with_user_data(mut self, user_data: u64) -> Self {
+        self.user_data = user_data;
+        self
+    }
 }
 
 /// One cache line of mutable solver state. Deltas are in the world frame.

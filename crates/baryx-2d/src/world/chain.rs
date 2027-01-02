@@ -82,6 +82,8 @@ pub struct ChainDesc2d {
     pub is_sensor: bool,
     /// If `true`, segments emit `ContactEventKind::Hit` on impacts.
     pub enable_hit_events: bool,
+    /// If `true`, opts all segments into `PhysicsHooks2d` contact modification callbacks.
+    pub enable_contact_hooks: bool,
 }
 
 impl ChainDesc2d {
@@ -97,6 +99,7 @@ impl ChainDesc2d {
             filter: CollisionFilter::ALL,
             is_sensor: false,
             enable_hit_events: false,
+            enable_contact_hooks: false,
         }
     }
 
@@ -143,6 +146,12 @@ impl ChainDesc2d {
     /// Enables or disables hit events on all segments.
     pub fn with_hit_events(mut self, enable_hit_events: bool) -> Self {
         self.enable_hit_events = enable_hit_events;
+        self
+    }
+
+    /// Opts all segments into or out of `PhysicsHooks2d` contact modification callbacks.
+    pub fn with_contact_hooks(mut self, enable_contact_hooks: bool) -> Self {
+        self.enable_contact_hooks = enable_contact_hooks;
         self
     }
 }
@@ -240,7 +249,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 filter: desc.filter,
                 is_sensor: desc.is_sensor,
                 enable_hit_events: desc.enable_hit_events,
-                enable_contact_hooks: false,
+                enable_contact_hooks: desc.enable_contact_hooks,
                 user_data: mat.user_data,
             };
             let (rec, _) = self.prepare_shape(body_id, sdesc)?;

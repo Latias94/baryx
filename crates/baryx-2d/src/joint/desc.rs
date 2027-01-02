@@ -317,7 +317,7 @@ impl JointDesc2d {
 
     /// Sets a revolute joint's passive friction budget in N*m. Other kinds are unchanged.
     /// Creation rejects non-finite and negative torques.
-    pub fn with_max_friction_torque(mut self, torque: f32) -> Self {
+    pub const fn with_max_friction_torque(mut self, torque: f32) -> Self {
         if let JointKind2d::Revolute {
             max_friction_torque,
             ..

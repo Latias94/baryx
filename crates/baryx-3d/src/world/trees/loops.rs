@@ -10,6 +10,14 @@ use block::Block;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ArticulationLoopId(u64);
 
+impl ArticulationLoopId {
+    /// Returns the raw monotonic handle value.
+    #[inline]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// A local attachment frame belongs to a link pivot or a rigid body origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ArticulationLoopEndpoint3d {
@@ -51,6 +59,54 @@ pub struct ArticulationLoopDesc3d {
     pub max_torque: f32,
 }
 impl ArticulationLoopDesc3d {
+    /// Constructs a spherical (3-DOF anchor) closed-loop descriptor.
+    #[inline]
+    pub const fn spherical(
+        endpoints: [ArticulationLoopEndpoint3d; 2],
+        frames: [Transform3; 2],
+        linear_stiffness: f32,
+        linear_damping: f32,
+        max_force: f32,
+    ) -> Self {
+        Self {
+            endpoints,
+            frames,
+            kind: ArticulationLoopKind3d::Spherical,
+            linear_stiffness,
+            linear_damping,
+            max_force,
+            angular_stiffness: 0.0,
+            angular_damping: 0.0,
+            max_torque: 0.0,
+        }
+    }
+
+    /// Constructs a 6-DOF weld closed-loop descriptor.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn weld(
+        endpoints: [ArticulationLoopEndpoint3d; 2],
+        frames: [Transform3; 2],
+        linear_stiffness: f32,
+        linear_damping: f32,
+        max_force: f32,
+        angular_stiffness: f32,
+        angular_damping: f32,
+        max_torque: f32,
+    ) -> Self {
+        Self {
+            endpoints,
+            frames,
+            kind: ArticulationLoopKind3d::Weld,
+            linear_stiffness,
+            linear_damping,
+            max_force,
+            angular_stiffness,
+            angular_damping,
+            max_torque,
+        }
+    }
+
     fn gains(self) -> [f32; 6] {
         [
             self.linear_stiffness,

@@ -115,9 +115,11 @@ pub use manifold::{
 };
 pub use query::{ShapeRayHit2d, point_in_shape_2d, raycast_shape_2d};
 pub use scaled::*;
+#[doc(hidden)]
+pub use shape::ValidatedShape2d;
 pub use shape::{
     Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, MAX_POLYGON_VERTICES_2D,
-    MIN_SHAPE_THICKNESS_2D, MassProperties2d, Segment2d, Shape2d, ValidatedShape2d,
+    MIN_SHAPE_THICKNESS_2D, MassProperties2d, Segment2d, Shape2d,
 };
 pub use sweep::*;
 

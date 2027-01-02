@@ -53,6 +53,7 @@ impl ContactResponseMode {
 /// Validates a finite nonnegative hook scalar `<= max_value` before canonicalizing `-0.0`
 /// and flushing subnormals, ensuring tiny negative values (e.g. `-1e-25`) are rejected
 /// identically across 2D and 3D instead of silently flushing to `+0.0`.
+#[doc(hidden)]
 #[inline]
 pub fn validate_nonnegative_hook_scalar(value: f32, max_value: f32) -> Result<f32, PhysicsError> {
     if !max_value.is_finite() {
@@ -72,6 +73,7 @@ pub fn validate_nonnegative_hook_scalar(value: f32, max_value: f32) -> Result<f3
 
 /// Validates a finite hook scalar in `[0.0, 1.0]` before canonicalizing `-0.0` and flushing
 /// subnormals.
+#[doc(hidden)]
 #[inline]
 pub fn validate_unit_hook_scalar(value: f32) -> Result<f32, PhysicsError> {
     validate_nonnegative_hook_scalar(value, 1.0)
@@ -79,6 +81,7 @@ pub fn validate_unit_hook_scalar(value: f32) -> Result<f32, PhysicsError> {
 
 /// Validates a finite signed hook scalar with `|value| <= max_abs` before canonicalizing
 /// `-0.0` and flushing subnormals.
+#[doc(hidden)]
 #[inline]
 pub fn validate_signed_hook_scalar(value: f32, max_abs: f32) -> Result<f32, PhysicsError> {
     if !max_abs.is_finite() {
@@ -100,6 +103,7 @@ pub fn validate_signed_hook_scalar(value: f32, max_abs: f32) -> Result<f32, Phys
 ///
 /// Non-touching speculative manifolds with zero impulse stay silent, while continuous
 /// impacts and touching contacts always publish.
+#[doc(hidden)]
 #[inline]
 pub const fn should_publish_solved_contact(
     continuous: bool,

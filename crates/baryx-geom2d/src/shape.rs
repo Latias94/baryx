@@ -552,32 +552,37 @@ pub enum Shape2d {
 }
 
 /// Immutable collision geometry checked and canonicalized at ingestion.
-///
-/// Unchecked input cannot enter a prepared or validated path.
-/// ~~~compile_fail
-/// use baryx_geom2d::{Shape2d, prepare_polygon_2d};
-/// fn prepare(raw: &Shape2d) { let _ = prepare_polygon_2d(raw, Default::default()); }
-/// ~~~
-/// ~~~compile_fail
-/// use baryx_geom2d::PreparedPolygon2d;
-/// let forged = PreparedPolygon2d::default();
-/// ~~~
-/// ~~~compile_fail
-/// use baryx_geom2d::{PreparedPolygon2d, collide_prepared_shapes_2d};
-/// use baryx_foundation::math::Transform2;
-/// fn change_rotation(cache: &PreparedPolygon2d, pose: Transform2) {
-///     collide_prepared_shapes_2d(cache, pose, cache, pose, 0.);
-/// }
-/// ~~~
-///
-/// ~~~compile_fail
-/// use baryx_geom2d::{Shape2d, ValidatedShape2d};
-/// fn corrupt(shape: &mut ValidatedShape2d) {
-///     if let Shape2d::Polygon(p) = shape.shape() { p.count = 9; }
-/// }
-/// ~~~
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidatedShape2d(Shape2d);
+
+#[cfg(doctest)]
+#[allow(dead_code)]
+mod validated_shape_doctests {
+    /// Unchecked input cannot enter a prepared or validated path.
+    /// ~~~compile_fail
+    /// use baryx_geom2d::{Shape2d, prepare_polygon_2d};
+    /// fn prepare(raw: &Shape2d) { let _ = prepare_polygon_2d(raw, Default::default()); }
+    /// ~~~
+    /// ~~~compile_fail
+    /// use baryx_geom2d::PreparedPolygon2d;
+    /// let forged = PreparedPolygon2d::default();
+    /// ~~~
+    /// ~~~compile_fail
+    /// use baryx_geom2d::{PreparedPolygon2d, collide_prepared_shapes_2d};
+    /// use baryx_foundation::math::Transform2;
+    /// fn change_rotation(cache: &PreparedPolygon2d, pose: Transform2) {
+    ///     collide_prepared_shapes_2d(cache, pose, cache, pose, 0.);
+    /// }
+    /// ~~~
+    /// ~~~compile_fail
+    /// use baryx_geom2d::{Shape2d, ValidatedShape2d};
+    /// fn corrupt(shape: &mut ValidatedShape2d) {
+    ///     if let Shape2d::Polygon(p) = shape.shape() { p.count = 9; }
+    /// }
+    /// ~~~
+    pub struct Seal;
+}
 
 impl ValidatedShape2d {
     /// Checks all active geometry. Scaled assets are already canonical at bake time.

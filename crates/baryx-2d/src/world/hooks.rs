@@ -48,6 +48,7 @@ pub struct ContactContext2d {
 }
 /// Editable solver parameters for this pair only.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct SolverContact2d {
     /// Coulomb coefficient in the range 0 to 1e6.
     pub friction: f32,

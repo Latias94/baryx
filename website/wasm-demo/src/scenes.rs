@@ -373,7 +373,7 @@ impl Space {
                         hinge.with_break_force(if i == 4 {
                             230.
                         } else if i == 3 || i == 5 {
-                            900.
+                            600.
                         } else {
                             1600.
                         })

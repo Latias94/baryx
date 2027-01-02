@@ -816,7 +816,7 @@ class PublishTests(unittest.TestCase):
 
     def test_changelog_extraction_for_baryx_and_verim(self):
         baryx_notes = release_notes("0.3.0", scope="baryx")
-        self.assertIn("Highlights", baryx_notes)
+        self.assertIn("### Changed", baryx_notes)
         verim_notes = release_notes("0.3.0", scope="verim")
         self.assertIn("SymMat3", verim_notes)
         with self.assertRaises(ValueError):

@@ -78,6 +78,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod binary;
+#[doc(hidden)]
 pub mod capacity;
 mod debug_draw;
 pub use debug_draw::{DebugColorMode, DebugDrawFlags, DebugShapeMode};
@@ -111,6 +112,7 @@ pub use reconcile::{
 };
 pub mod rollback;
 pub mod scheduler;
+#[doc(hidden)]
 pub mod sleep;
 pub mod solver_sets;
 
